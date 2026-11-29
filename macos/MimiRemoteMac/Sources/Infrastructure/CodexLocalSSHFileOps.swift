@@ -281,8 +281,45 @@ extension CodexLocalSSHConfigurator {
         case removed, missing, notOwned, notEmpty
     }
 
-    /// 缺失也要同步父目录，覆盖上次 rmdir 已成功但目录同步失败的重试。
-    func removeOwnedMimiSSHDirectoryIfEmpty(_ identity: FileIdentity) throws -> MimiDirectoryRemoval {
+    struct MimiDirectoryQuarantine: Codable, Equatable, Sendable {
+        let name: String
+        let identity: FileIdentity
+    }
+
+    enum MimiRemovalParent {
+        case opened(Int32), missing, replaced
+    }
+
+    /// 撤销时固定实际核验的父目录，后续操作通过同一描述符访问子项。
+    func openMimiDirectoryForRemoval(_ identity: FileIdentity?) throws -> MimiRemovalParent {
+        let label = "~/.ssh/mimi"
+        guard try validateDirectoryIfPresent(mimiSSHDirectory, label: label) != nil else { return .missing }
+        let fd = Darwin.open(mimiSSHDirectory.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+        guard fd >= 0 else {
+            let err = errno
+            if err == ENOENT { return .missing }
+            throw ConfigError.fileOperationFailed("无法打开 \(label)：\(Self.posixErrorMessage(err))")
+        }
+        var verified = false
+        defer { if !verified { Darwin.close(fd) } }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            throw ConfigError.fileOperationFailed("无法检查 \(label)：\(Self.posixErrorMessage())")
+        }
+        guard st.st_uid == Darwin.geteuid() else { throw ConfigError.unsafeFileSystemTarget(label) }
+        guard identity?.matches(st) != false else { return .replaced }
+        try ensureNotGroupOrWorldWritable(
+            LStatInfo(stat: st), label: label,
+            reason: "请先手工核对目录内容并在终端执行 chmod 700 ~/.ssh/mimi 后再试。"
+        )
+        verified = true
+        return .opened(fd)
+    }
+
+    func removeOwnedMimiSSHDirectoryIfEmpty(
+        _ identity: FileIdentity, quarantine: MimiDirectoryQuarantine?,
+        journal: (MimiDirectoryQuarantine) throws -> Void
+    ) throws -> MimiDirectoryRemoval {
         let label = "~/.ssh/mimi"
         if try validateDirectoryIfPresent(sshDirectory, label: "~/.ssh") == nil {
             let resolvedSSHPath = homeDirectory.resolvingSymlinksInPath().appendingPathComponent(".ssh")
@@ -293,30 +330,95 @@ extension CodexLocalSSHConfigurator {
         }
         let parentFD = try openVerifiedParentDirectoryFD(for: mimiSSHDirectory, label: label)
         defer { Darwin.close(parentFD) }
-        var st = stat()
         let name = Self.mimiDirectoryName
-        guard Darwin.fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
-            let err = errno
-            guard err == ENOENT else {
-                throw ConfigError.fileOperationFailed("无法检查 \(label)：\(Self.posixErrorMessage(err))")
-            }
+        func entry(in fd: Int32, name: String) throws -> LStatInfo? {
+            var st = stat()
+            if Darwin.fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 { return LStatInfo(stat: st) }
+            let error = errno
+            if error == ENOENT { return nil }
+            throw ConfigError.fileOperationFailed("无法检查 \(label)：\(Self.posixErrorMessage(error))")
+        }
+        func isOwnedDirectory(_ entry: LStatInfo, identity: FileIdentity) -> Bool {
+            entry.isDirectory && entry.uid == Darwin.geteuid() && identity.matches(entry)
+        }
+        func syncMissing() throws -> MimiDirectoryRemoval {
+            // 上次 rmdir 可能已完成，但父目录还未同步。
             try syncCommittedDirectory(parentFD, label: label)
             return .missing
         }
-        guard identity.matches(st), (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == Darwin.geteuid() else {
-            return .notOwned
+
+        let record: MimiDirectoryQuarantine
+        let quarantineFD: Int32
+        if let quarantine {
+            record = quarantine
+            guard Self.isValidQuarantineDirectoryName(record.name) else {
+                throw ConfigError.unsafeFileSystemTarget("Mimi 目录隔离记录无效。")
+            }
+            quarantineFD = Darwin.openat(parentFD, record.name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+            if quarantineFD < 0, errno == ENOENT { return try syncMissing() }
+            guard quarantineFD >= 0 else { throw ConfigError.unsafeFileSystemTarget(record.name) }
+        } else {
+            guard let original = try entry(in: parentFD, name: name) else { return try syncMissing() }
+            guard isOwnedDirectory(original, identity: identity) else { return .notOwned }
+            try afterVerifyBeforeDelete?(mimiSSHDirectory)
+            (record, quarantineFD) = try createRemovalQuarantine(in: parentFD, label: label)
         }
-        let err = simulateUnlinkFailure?(label) == true ? EIO :
-            (Darwin.unlinkat(parentFD, name, AT_REMOVEDIR) == 0 ? 0 : errno)
-        switch err {
-        case 0, ENOENT:
-            try syncCommittedDirectory(parentFD, label: label)
-            return err == 0 ? .removed : .missing
-        case ENOTEMPTY, EEXIST:
-            return .notEmpty
-        default:
-            throw ConfigError.fileOperationFailed("无法删除 \(label)：\(Self.posixErrorMessage(err))")
+        defer { Darwin.close(quarantineFD) }
+        var opened = stat()
+        guard Darwin.fstat(quarantineFD, &opened) == 0, opened.st_uid == Darwin.geteuid(),
+              record.identity.matches(opened), (opened.st_mode & 0o7777) == 0o700 else {
+            throw ConfigError.unsafeFileSystemTarget(record.name)
         }
+
+        if quarantine == nil {
+            do {
+                // 先同步并登记独占容器，再移动公开目录项，确保可按记录恢复。
+                try syncDescriptor(parentFD, target: .directory, label: record.name)
+                try journal(record)
+            } catch {
+                if let container = try? entry(in: parentFD, name: record.name),
+                   isOwnedDirectory(container, identity: record.identity) {
+                    _ = Darwin.unlinkat(parentFD, record.name, AT_REMOVEDIR)
+                }
+                throw error
+            }
+            if Darwin.renameatx_np(parentFD, name, quarantineFD, "item", UInt32(RENAME_EXCL)) != 0, errno != ENOENT {
+                throw ConfigError.fileOperationFailed("无法隔离 \(label)：\(Self.posixErrorMessage())")
+            }
+        }
+
+        var result = MimiDirectoryRemoval.missing
+        var removalError: ConfigError?
+        if let isolated = try entry(in: quarantineFD, name: "item") {
+            if isOwnedDirectory(isolated, identity: identity) {
+                // rmdir 原子核验目录为空。核验身份后只在私有容器内删除。
+                let error = simulateUnlinkFailure?(label) == true ? EIO :
+                    (Darwin.unlinkat(quarantineFD, "item", AT_REMOVEDIR) == 0 ? 0 : errno)
+                switch error {
+                case 0: result = .removed
+                case ENOTEMPTY, EEXIST: result = .notEmpty
+                default:
+                    removalError = .fileOperationFailed("无法删除 \(label)：\(Self.posixErrorMessage(error))")
+                }
+            } else {
+                result = .notOwned
+            }
+            if result != .removed {
+                // 公共名称被再次占用时保留隔离项和账本，绝不覆盖新目录。
+                guard Darwin.renameatx_np(quarantineFD, "item", parentFD, name, UInt32(RENAME_EXCL)) == 0 else {
+                    throw ConfigError.fileOperationFailed("无法还原 \(label)，已保留隔离目录 \(record.name)：\(Self.posixErrorMessage())")
+                }
+            }
+        }
+        try syncCommittedDirectory(quarantineFD, label: record.name)
+        guard let container = try entry(in: parentFD, name: record.name),
+              isOwnedDirectory(container, identity: record.identity),
+              Darwin.unlinkat(parentFD, record.name, AT_REMOVEDIR) == 0 else {
+            throw ConfigError.fileOperationFailed("无法清理 \(label) 的隔离目录 \(record.name)。")
+        }
+        try syncCommittedDirectory(parentFD, label: label)
+        if let removalError { throw removalError }
+        return result
     }
 
     /// 绝不放宽目录权限：仅当存在 group/other 权限位时收紧（与 0700 做按位与）。
@@ -916,6 +1018,7 @@ extension CodexLocalSSHConfigurator {
         expectedSnapshot: FileSnapshot,
         label: String,
         invokeHook: Bool,
+        verifiedParentFD: Int32? = nil,
         journalQuarantine: ((QuarantinedFileArtifact) throws -> Void)? = nil,
         clearQuarantine: ((QuarantinedFileArtifact) throws -> Void)? = nil
     ) throws {
@@ -924,8 +1027,8 @@ extension CodexLocalSSHConfigurator {
             try beforeAtomicCommit(url)
         }
 
-        let dirFD = try openVerifiedParentDirectoryFD(for: url, label: label)
-        defer { Darwin.close(dirFD) }
+        let dirFD = try verifiedParentFD ?? openVerifiedParentDirectoryFD(for: url, label: label)
+        defer { if verifiedParentFD == nil { Darwin.close(dirFD) } }
 
         let parentDir = url.deletingLastPathComponent()
         let parentScope = Self.quarantineParentScope(forParentDirectory: parentDir, mimiDir: mimiSSHDirectory, sshDir: sshDirectory)
@@ -1005,7 +1108,7 @@ extension CodexLocalSSHConfigurator {
     /// 恢复因崩溃或 `unlink` 失败滞留在 `.mimi-quarantine-*` 中的受管文件：
     /// 逐级校验隔离目录名、属主、隔离目录 `(dev, ino)`、目录内仅含 `item`、文件 `(dev, ino)` 与 SHA256+size 指纹，
     /// 全部一致才删除并回收空隔离目录；任何不匹配一律拒绝删除并保守保留。
-    func recoverQuarantinedFileArtifact(_ artifact: QuarantinedFileArtifact) throws -> Bool {
+    func recoverQuarantinedFileArtifact(_ artifact: QuarantinedFileArtifact, verifiedMimiFD: Int32?) throws -> Bool {
         guard Self.isValidQuarantineDirectoryName(artifact.quarantineDirectoryName) else {
             throw ConfigError.fileOperationFailed("隔离文件记录的目录名非法（\(artifact.quarantineDirectoryName)），已保守保留。")
         }
@@ -1022,25 +1125,22 @@ extension CodexLocalSSHConfigurator {
             throw ConfigError.fileOperationFailed("隔离文件记录的父目录域未知（\(artifact.parentScope)），已保守保留。")
         }
 
-        switch try probePath(parentDir, label: parentLabel) {
-        case .missing:
-            return true
-        case .present:
-            if let info = try validateDirectoryIfPresent(parentDir, label: parentLabel) {
-                try ensureNotGroupOrWorldWritable(
-                    info,
-                    label: parentLabel,
-                    reason: "请先手工修复目录权限后再重试移除。"
-                )
+        let parentFD: Int32
+        if artifact.parentScope == "mimi" {
+            guard let verifiedMimiFD else { return false }
+            parentFD = verifiedMimiFD
+        } else {
+            guard let info = try validateDirectoryIfPresent(parentDir, label: parentLabel) else { return true }
+            try ensureNotGroupOrWorldWritable(
+                info, label: parentLabel, reason: "请先手工修复目录权限后再重试移除。"
+            )
+            parentFD = Darwin.open(parentDir.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+            guard parentFD >= 0 else {
+                if errno == ENOENT { return true }
+                throw ConfigError.fileOperationFailed("无法打开 \(parentLabel) 恢复隔离文件：\(Self.posixErrorMessage())")
             }
         }
-
-        let parentFD = Darwin.open(parentDir.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
-        guard parentFD >= 0 else {
-            if errno == ENOENT { return true }
-            throw ConfigError.fileOperationFailed("无法打开 \(parentLabel) 恢复隔离文件：\(Self.posixErrorMessage())")
-        }
-        defer { Darwin.close(parentFD) }
+        defer { if artifact.parentScope != "mimi" { Darwin.close(parentFD) } }
 
         let currentUID = Darwin.geteuid()
         var parentSt = stat()
@@ -1172,6 +1272,37 @@ extension CodexLocalSSHConfigurator {
 
     /// 原子移入独占 `0700` 隔离目录 -> 移动前先通过 `beforeMoveJournal` 落盘登记隔离目录名与 `(dev, ino)` ->
     /// 在隔离目录内执行 `verify(qDirFD)` -> 通过才删除并清理账本；失败则 `RENAME_EXCL` 无覆盖恢复。
+    private func createRemovalQuarantine(in dirFD: Int32, label: String) throws -> (MimiDirectoryQuarantine, Int32) {
+        let qDirName = "\(Self.keyQuarantineDirectoryPrefix)\(UUID().uuidString)"
+        guard Darwin.mkdirat(dirFD, qDirName, 0o700) == 0 else {
+            throw ConfigError.fileOperationFailed("无法创建独占隔离目录删除 \(label)：\(Self.posixErrorMessage())")
+        }
+        let qDirFD = Darwin.openat(dirFD, qDirName, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+        guard qDirFD >= 0 else {
+            _ = Darwin.unlinkat(dirFD, qDirName, AT_REMOVEDIR)
+            throw ConfigError.fileOperationFailed("无法打开隔离目录删除 \(label)：\(Self.posixErrorMessage())")
+        }
+        var qDirSt = stat()
+        guard Darwin.fstat(qDirFD, &qDirSt) == 0,
+              (qDirSt.st_mode & S_IFMT) == S_IFDIR,
+              qDirSt.st_uid == Darwin.geteuid() else {
+            Darwin.close(qDirFD)
+            _ = Darwin.unlinkat(dirFD, qDirName, AT_REMOVEDIR)
+            throw ConfigError.unsafeFileSystemTarget("隔离目录状态异常：\(qDirName)")
+        }
+        let qDirIdentity = FileIdentity(dev: qDirSt.st_dev, ino: qDirSt.st_ino)
+        guard Darwin.fchmod(qDirFD, 0o700) == 0 else {
+            let error = errno
+            var named = stat()
+            if Darwin.fstatat(dirFD, qDirName, &named, AT_SYMLINK_NOFOLLOW) == 0, qDirIdentity.matches(named) {
+                _ = Darwin.unlinkat(dirFD, qDirName, AT_REMOVEDIR)
+            }
+            Darwin.close(qDirFD)
+            throw ConfigError.fileOperationFailed("无法设置隔离目录权限：\(Self.posixErrorMessage(error))")
+        }
+        return (MimiDirectoryQuarantine(name: qDirName, identity: qDirIdentity), qDirFD)
+    }
+
     private func quarantineVerifyAndUnlink(
         inParentFD dirFD: Int32,
         parentDir: URL,
@@ -1182,25 +1313,8 @@ extension CodexLocalSSHConfigurator {
         afterUnlinkOrRestoreClear: (() -> Void)?,
         verify: (Int32) throws -> Void
     ) throws {
-        let qDirName = "\(Self.keyQuarantineDirectoryPrefix)\(UUID().uuidString)"
-        guard Darwin.mkdirat(dirFD, qDirName, 0o700) == 0 else {
-            throw ConfigError.fileOperationFailed("无法创建独占隔离目录删除 \(label)：\(Self.posixErrorMessage())")
-        }
-        let qDirFD = Darwin.openat(dirFD, qDirName, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
-        guard qDirFD >= 0 else {
-            _ = Darwin.unlinkat(dirFD, qDirName, AT_REMOVEDIR)
-            throw ConfigError.fileOperationFailed("无法打开隔离目录删除 \(label)：\(Self.posixErrorMessage())")
-        }
-        _ = Darwin.fchmod(qDirFD, 0o700)
-        var qDirSt = stat()
-        guard Darwin.fstat(qDirFD, &qDirSt) == 0,
-              (qDirSt.st_mode & S_IFMT) == S_IFDIR,
-              qDirSt.st_uid == Darwin.geteuid() else {
-            Darwin.close(qDirFD)
-            _ = Darwin.unlinkat(dirFD, qDirName, AT_REMOVEDIR)
-            throw ConfigError.unsafeFileSystemTarget("隔离目录状态异常：\(qDirName)")
-        }
-        let qDirIdentity = FileIdentity(dev: qDirSt.st_dev, ino: qDirSt.st_ino)
+        let (quarantine, qDirFD) = try createRemovalQuarantine(in: dirFD, label: label)
+        let qDirName = quarantine.name
 
         var keepQuarantineDir = false
         defer {
@@ -1212,7 +1326,7 @@ extension CodexLocalSSHConfigurator {
 
         // 先持久化隔离记录，再原子移入隔离目录；若入账失败则终止于移动之前，不产生未登记的滞留隔离文件。
         if let beforeMoveJournal {
-            try beforeMoveJournal(qDirName, qDirIdentity)
+            try beforeMoveJournal(qDirName, quarantine.identity)
         }
 
         if Darwin.renameatx_np(dirFD, fileName, qDirFD, "item", UInt32(RENAME_EXCL)) != 0 {
@@ -1423,26 +1537,6 @@ extension CodexLocalSSHConfigurator {
             defer { Darwin.close(fd) }
             try syncCommittedDirectory(fd, label: child.lastPathComponent)
             child = parent
-        }
-    }
-
-    func syncAuthorizedKeysDirectory() throws {
-        let label = "~/.ssh/authorized_keys"
-        do {
-            if try validateDirectoryIfPresent(sshDirectory, label: "~/.ssh") != nil {
-                let fd = try openVerifiedParentDirectoryFD(for: authorizedKeysURL, label: label)
-                defer { Darwin.close(fd) }
-                try syncDescriptor(fd, target: .directory, label: label)
-            }
-            // 若 .ssh 整体已缺失，仍需确认它在主目录中的目录项已持久化。
-            let resolvedSSHPath = homeDirectory.resolvingSymlinksInPath().appendingPathComponent(".ssh")
-            let homeFD = try openVerifiedParentDirectoryFD(for: resolvedSSHPath, label: "~/.ssh")
-            defer { Darwin.close(homeFD) }
-            try syncDescriptor(homeFD, target: .directory, label: "~/.ssh")
-        } catch ConfigError.fileOperationFailed(let detail) {
-            throw ConfigError.committedDirectorySyncFailed(detail)
-        } catch {
-            throw ConfigError.committedDirectorySyncFailed(error.localizedDescription)
         }
     }
 

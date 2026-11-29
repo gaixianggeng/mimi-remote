@@ -280,15 +280,24 @@ extension CodexLocalSSHConfigurator {
     }
 
     func cleanupMimiDirectoryAfterStagingFailure(_ identity: FileIdentity) throws {
+        var state = try loadManagedState() ?? ManagedState()
+        let previousIdentity = state.mimiDirectoryIdentity
         do {
-            _ = try removeOwnedMimiSSHDirectoryIfEmpty(identity)
+            let result = try removeOwnedMimiSSHDirectoryIfEmpty(identity, quarantine: nil) { quarantine in
+                state.mimiDirectoryIdentity = identity
+                state.mimiDirectoryQuarantine = quarantine
+                try saveManagedState(state, invokeHook: false)
+            }
+            if state.mimiDirectoryQuarantine != nil {
+                state.mimiDirectoryQuarantine = nil
+                state.mimiDirectoryIdentity = result == .notEmpty ? previousIdentity : nil
+                if state.isEmpty { try removeManagedState() }
+                else { try saveManagedState(state, invokeHook: false) }
+            }
         } catch let cleanupError {
             do {
-                var state = try loadManagedState() ?? ManagedState()
-                if state.mimiDirectoryIdentity != identity {
-                    state.mimiDirectoryIdentity = identity
-                    try saveManagedState(state, invokeHook: false)
-                }
+                state.mimiDirectoryIdentity = identity
+                try saveManagedState(state, invokeHook: false)
             } catch {
                 throw ConfigError.fileOperationFailed("\(cleanupError.localizedDescription)；保留目录清理记录失败：\(error.localizedDescription)")
             }
@@ -441,22 +450,23 @@ extension CodexLocalSSHConfigurator {
     /// 3. 任何未记录 inode 或 inode 不匹配的目录/文件一律保守保留，返回 `cleaned = false` 并保留账本供用户核对。
     func cleanupStagedKeyArtifactWithLedger(
         _ artifact: StagedKeyArtifact,
+        verifiedMimiFD: Int32? = nil,
         persistQuarantine: ((StagedKeyArtifact) throws -> Void)?
     ) throws -> StagedCleanupResult {
         let dirName = artifact.directoryName
         guard Self.isValidStagedKeyDirectoryName(dirName) else {
             return StagedCleanupResult(cleaned: false, artifact: artifact)
         }
-        guard (try? validateDirectoryIfPresent(mimiSSHDirectory, label: "~/.ssh/mimi")) != nil else {
+        if verifiedMimiFD == nil, (try? validateDirectoryIfPresent(mimiSSHDirectory, label: "~/.ssh/mimi")) == nil {
             var st = stat()
             let missing = Darwin.lstat(mimiSSHDirectory.path, &st) != 0 && errno == ENOENT
             return StagedCleanupResult(cleaned: missing, artifact: artifact)
         }
-        let parentFD = Darwin.open(mimiSSHDirectory.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+        let parentFD = verifiedMimiFD ?? Darwin.open(mimiSSHDirectory.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
         guard parentFD >= 0 else {
             return StagedCleanupResult(cleaned: errno == ENOENT, artifact: artifact)
         }
-        defer { Darwin.close(parentFD) }
+        defer { if verifiedMimiFD == nil { Darwin.close(parentFD) } }
 
         let currentUID = Darwin.geteuid()
         var parentSt = stat()
@@ -746,22 +756,15 @@ extension CodexLocalSSHConfigurator {
 
     func removeOwnedKeyFilesIfVerified(
         state: ManagedState,
+        mimiFD: Int32,
         journalQuarantine: ((QuarantinedFileArtifact) throws -> Void)? = nil,
         clearQuarantine: ((QuarantinedFileArtifact) throws -> Void)? = nil
-    ) async throws -> Bool {
-        let privateProbe = try probePath(privateKeyURL, label: Self.keyFileName)
-        let publicProbe = try probePath(publicKeyURL, label: "\(Self.keyFileName).pub")
-        let hasPrivate: Bool
-        switch privateProbe {
-        case .missing: hasPrivate = false
-        case .present: hasPrivate = true
-        }
-        let hasPublic: Bool
-        switch publicProbe {
-        case .missing: hasPublic = false
-        case .present: hasPublic = true
-        }
-        guard hasPrivate || hasPublic else { return true }
+    ) throws -> Bool {
+        let privateName = Self.keyFileName
+        let publicName = "\(privateName).pub"
+        let privateSnapshot = try captureSnapshot(inDirectoryFD: mimiFD, fileName: privateName, label: privateName)
+        let publicSnapshot = try captureSnapshot(inDirectoryFD: mimiFD, fileName: publicName, label: publicName)
+        guard privateSnapshot.exists || publicSnapshot.exists else { return true }
 
         guard let expectedBody = state.effectiveKeyBody,
               let expectedFP = state.effectiveKeyFingerprint else {
@@ -773,29 +776,25 @@ extension CodexLocalSSHConfigurator {
         var verifiedPrivateSnapshot: FileSnapshot?
         var verifiedPublicSnapshot: FileSnapshot?
 
-        if hasPrivate {
-            try validateRegularFileIfPresent(privateKeyURL, label: Self.keyFileName)
-            let snapshot = try captureSnapshot(of: privateKeyURL, label: Self.keyFileName)
-            if let info = snapshot.info,
+        if privateSnapshot.exists {
+            if let info = privateSnapshot.info,
                state.pendingKeyIdentities?[Self.keyFileName]?.matches(info) ?? (state.pendingKeyIdentities == nil),
-               let derived = Self.derivePublicKeyBody(fromOpenSSHPrivateKeyData: snapshot.data),
+               let derived = Self.derivePublicKeyBody(fromOpenSSHPrivateKeyData: privateSnapshot.data),
                let derivedFP = Self.computeOpenSSHSHA256Fingerprint(fromKeyBody: derived),
                derived == expectedBody, derivedFP == expectedFP {
-                verifiedPrivateSnapshot = snapshot
+                verifiedPrivateSnapshot = privateSnapshot
             } else {
                 mismatchDetails.append(Self.keyFileName)
             }
         }
-        if hasPublic {
-            try validateRegularFileIfPresent(publicKeyURL, label: "\(Self.keyFileName).pub")
-            let snapshot = try captureSnapshot(of: publicKeyURL, label: "\(Self.keyFileName).pub")
-            if let info = snapshot.info,
+        if publicSnapshot.exists {
+            if let info = publicSnapshot.info,
                state.pendingKeyIdentities?["\(Self.keyFileName).pub"]?.matches(info) ?? (state.pendingKeyIdentities == nil),
-               let raw = String(data: snapshot.data, encoding: .utf8),
+               let raw = String(data: publicSnapshot.data, encoding: .utf8),
                let pubBody = Self.extractPublicKeyBody(from: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
                let pubFP = Self.computeOpenSSHSHA256Fingerprint(fromKeyBody: pubBody),
                pubBody == expectedBody, pubFP == expectedFP {
-                verifiedPublicSnapshot = snapshot
+                verifiedPublicSnapshot = publicSnapshot
             } else {
                 mismatchDetails.append("\(Self.keyFileName).pub")
             }
@@ -808,6 +807,7 @@ extension CodexLocalSSHConfigurator {
                     expectedSnapshot: privSnapshot,
                     label: Self.keyFileName,
                     invokeHook: true,
+                    verifiedParentFD: mimiFD,
                     journalQuarantine: journalQuarantine,
                     clearQuarantine: clearQuarantine
                 )
@@ -825,6 +825,7 @@ extension CodexLocalSSHConfigurator {
                     expectedSnapshot: pubSnapshot,
                     label: "\(Self.keyFileName).pub",
                     invokeHook: true,
+                    verifiedParentFD: mimiFD,
                     journalQuarantine: journalQuarantine,
                     clearQuarantine: clearQuarantine
                 )
@@ -1416,7 +1417,15 @@ extension CodexLocalSSHConfigurator {
 
         if let identity = rollback.mimiDirectoryIdentity {
             do {
-                switch try removeOwnedMimiSSHDirectoryIfEmpty(identity) {
+                let result = try removeOwnedMimiSSHDirectoryIfEmpty(identity, quarantine: nil) { quarantine in
+                    var persisted = try loadRollbackJournal()
+                    persisted.mimiDirectoryIdentity = identity
+                    persisted.mimiDirectoryQuarantine = quarantine
+                    fallbackState.mimiDirectoryQuarantine = quarantine
+                    try saveManagedState(persisted, invokeHook: false)
+                }
+                fallbackState.mimiDirectoryQuarantine = nil
+                switch result {
                 case .removed, .missing: break
                 case .notEmpty, .notOwned:
                     if !fallbackState.isEmpty { fallbackState.mimiDirectoryIdentity = identity }

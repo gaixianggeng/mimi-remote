@@ -31,6 +31,7 @@ final class CodexLocalSSHConfiguratorTests: XCTestCase {
 
     /// 放行真实 `/usr/bin/ssh-keygen` 与只读 `/usr/bin/ssh -G`，仅桩化真正发起 TCP 22 连接的验连命令。
     private func makeConfigurator(
+        home: URL? = nil,
         username: String = "tester",
         systemSSHConfigPath: String? = "/etc/ssh/ssh_config",
         sshExitStatus: Int32 = 0,
@@ -47,7 +48,7 @@ final class CodexLocalSSHConfiguratorTests: XCTestCase {
     ) -> (CodexLocalSSHConfigurator, CommandRecorder) {
         let recorder = CommandRecorder()
         let configurator = CodexLocalSSHConfigurator(
-            homeDirectory: tempHome,
+            homeDirectory: home ?? tempHome,
             username: username,
             systemSSHConfigPath: systemSSHConfigPath,
             runCommand: { executable, arguments, timeout, standardInput in
@@ -1949,20 +1950,40 @@ final class CodexLocalSSHConfiguratorTests: XCTestCase {
     }
 
     func testRemovePreservesSameByteConfigInReplacementMimiDirectoryAndRevokesAuthorization() async throws {
-        let (configurator, _) = makeConfigurator()
-        try await configurator.configure(verifyConnection: false)
-        let state = try XCTUnwrap(configurator.loadManagedState())
-        XCTAssertNotNil(state.mimiDirectoryIdentity)
-        let original = tempHome.appendingPathComponent("original-mimi", isDirectory: true)
-        let contents = try Data(contentsOf: configurator.mimiConfigURL)
-        try FileManager.default.moveItem(at: configurator.mimiSSHDirectory, to: original)
-        try FileManager.default.createDirectory(at: configurator.mimiSSHDirectory, withIntermediateDirectories: false)
-        try contents.write(to: configurator.mimiConfigURL)
+        enum ReplacementTime: String { case beforeRemoval, duringRevocation, beforeDirectoryDeletion }
+        for time in [ReplacementTime.beforeRemoval, .duringRevocation, .beforeDirectoryDeletion] {
+            let home = tempHome.appendingPathComponent(time.rawValue, isDirectory: true)
+            let replacement = home.appendingPathComponent("replacement-mimi", isDirectory: true)
+            try FileManager.default.createDirectory(at: replacement, withIntermediateDirectories: true)
+            let (configurator, _) = makeConfigurator(home: home)
+            try await configurator.configure(verifyConnection: false)
+            XCTAssertNotNil(try configurator.loadManagedState()?.mimiDirectoryIdentity)
+            let directoryOnly = time == .beforeDirectoryDeletion
+            let contents = try Data(contentsOf: configurator.mimiConfigURL)
+            let replacementItem = directoryOnly ? replacement : replacement.appendingPathComponent("config")
+            let publicItem = directoryOnly ? configurator.mimiSSHDirectory : configurator.mimiConfigURL
+            if !directoryOnly { try contents.write(to: replacementItem) }
+            let expectedInode = try XCTUnwrap(FileManager.default.attributesOfItem(atPath: replacementItem.path)[.systemFileNumber] as? NSNumber)
 
-        try await configurator.remove()
-        XCTAssertEqual(try Data(contentsOf: configurator.mimiConfigURL), contents)
-        XCTAssertEqual(try Data(contentsOf: configurator.authorizedKeysURL), Data())
-        XCTAssertNil(try configurator.loadManagedState())
+            let trigger = directoryOnly ? configurator.mimiSSHDirectory : configurator.authorizedKeysURL
+            let replace: CodexLocalSSHConfigurator.CommitHook = { url in
+                guard url == trigger else { return }
+                try FileManager.default.moveItem(at: configurator.mimiSSHDirectory, to: home.appendingPathComponent("original-mimi"))
+                try FileManager.default.moveItem(at: replacement, to: configurator.mimiSSHDirectory)
+            }
+            if time == .beforeRemoval { try replace(trigger) }
+            let (remover, _) = makeConfigurator(home: home,
+                afterVerifyBeforeCommit: time == .duringRevocation ? replace : nil,
+                afterVerifyBeforeDelete: directoryOnly ? replace : nil
+            )
+            do { try await remover.remove() }
+            catch CodexLocalSSHConfigurator.ConfigError.concurrentModification where time != .beforeRemoval {}
+            let actualInode = try FileManager.default.attributesOfItem(atPath: publicItem.path)[.systemFileNumber] as? NSNumber
+            XCTAssertEqual(actualInode, expectedInode, time.rawValue)
+            if !directoryOnly { XCTAssertEqual(try Data(contentsOf: publicItem), contents) }
+            XCTAssertEqual(try Data(contentsOf: configurator.authorizedKeysURL), Data())
+            if time == .beforeRemoval { XCTAssertNil(try configurator.loadManagedState()) }
+        }
     }
 
     func testRemoveRetriesWhenOnlyOwnedMimiDirectoryCleanupFails() async throws {
@@ -1987,6 +2008,7 @@ final class CodexLocalSSHConfiguratorTests: XCTestCase {
                 }
             }
             XCTAssertEqual(try failing.loadManagedState()?.mimiDirectoryIdentity, identity)
+            XCTAssertNotNil(try failing.loadManagedState()?.mimiDirectoryQuarantine)
             XCTAssertEqual(FileManager.default.fileExists(atPath: baseline.mimiSSHDirectory.path), !syncFailure)
             try await baseline.remove()
             XCTAssertFalse(FileManager.default.fileExists(atPath: baseline.mimiSSHDirectory.path))

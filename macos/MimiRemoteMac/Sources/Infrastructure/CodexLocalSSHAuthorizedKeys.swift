@@ -337,12 +337,17 @@ extension CodexLocalSSHConfigurator {
                 }
             } catch let crash as SimulatedHardCrashError {
                 throw crash
-            } catch ConfigError.committedDirectorySyncFailed(let detail) where journalFailed {
-                throw ConfigError.committedDirectorySyncFailed(detail)
+            } catch where journalFailed {
+                throw error
             } catch let error as ConfigError {
                 errors.append(error)
                 // 只有账本已确认无需换回旧文件时，纯清理冲突才不阻断精确撤销。
-                if case .swapRecoveryUnconfirmed = error, cleanupConfirmed, !journalFailed { continue }
+                if cleanupConfirmed {
+                    switch error {
+                    case .swapRecoveryUnconfirmed, .committedDirectorySyncFailed: continue
+                    default: break
+                    }
+                }
                 return (false, errors)
             } catch {
                 errors.append(.fileOperationFailed(error.localizedDescription))
@@ -393,6 +398,26 @@ extension CodexLocalSSHConfigurator {
         return try recoverAuthorizedKeysSwap(artifact, parentFD: parentFD, stageFD: stageFD, journal: journal)
     }
 
+    func syncAuthorizedKeysDirectory() throws {
+        let label = "~/.ssh/authorized_keys"
+        do {
+            if try validateDirectoryIfPresent(sshDirectory, label: "~/.ssh") != nil {
+                let fd = try openVerifiedParentDirectoryFD(for: authorizedKeysURL, label: label)
+                defer { Darwin.close(fd) }
+                try syncDescriptor(fd, target: .directory, label: label)
+            }
+            // 若 .ssh 整体已缺失，仍需确认它在主目录中的目录项已持久化。
+            let resolvedSSHPath = homeDirectory.resolvingSymlinksInPath().appendingPathComponent(".ssh")
+            let homeFD = try openVerifiedParentDirectoryFD(for: resolvedSSHPath, label: "~/.ssh")
+            defer { Darwin.close(homeFD) }
+            try syncDescriptor(homeFD, target: .directory, label: "~/.ssh")
+        } catch ConfigError.fileOperationFailed(let detail) {
+            throw ConfigError.committedDirectorySyncFailed(detail)
+        } catch {
+            throw ConfigError.committedDirectorySyncFailed(error.localizedDescription)
+        }
+    }
+
     func finishAuthorizedKeysSwap(
         _ artifact: AuthorizedKeysSwapArtifact, cleaning version: AuthorizedKeysSwapArtifact.Version,
         parentFD: Int32, stageFD: Int32?, journal: AuthorizedKeysSwapJournal
@@ -402,14 +427,20 @@ extension CodexLocalSSHConfigurator {
         let identity = artifact.directoryIdentity
         var confirmed = artifact
         confirmed.confirmedCleanup = version
-        do {
-            if artifact.confirmedCleanup == nil {
-                // 先记下可删除的确切版本。重试即使只剩空目录，也不需要再次交换授权文件。
+        if artifact.confirmedCleanup == nil {
+            // 先提交已确认的旧版本，再进入隔离目录清理阶段。提交失败时不能继续撤销。
+            do {
                 try journal(identity, confirmed)
-                if simulateHardCrashPoint == .afterAuthorizedKeysSwapCleanupConfirmed {
-                    throw SimulatedHardCrashError(point: .afterAuthorizedKeysSwapCleanupConfirmed)
-                }
+            } catch ConfigError.committedDirectorySyncFailed(let detail) {
+                throw ConfigError.committedDirectorySyncFailed(detail)
+            } catch {
+                throw ConfigError.swapRecoveryUnconfirmed("无法登记已确认的授权交换 ~/.ssh/\(name)：\(error.localizedDescription)")
             }
+            if simulateHardCrashPoint == .afterAuthorizedKeysSwapCleanupConfirmed {
+                throw SimulatedHardCrashError(point: .afterAuthorizedKeysSwapCleanupConfirmed)
+            }
+        }
+        do {
             if let stageFD {
                 try verifyAuthorizedKeysSwapDirectory(name, identity: identity, parentFD: parentFD)
                 if let entry = try authorizedKeysSwapEntry(in: stageFD, name: "item") {
@@ -431,19 +462,19 @@ extension CodexLocalSSHConfigurator {
                 throw ConfigError.swapRecoveryUnconfirmed("授权交换隔离目录 ~/.ssh/\(name) 已被替换。")
             }
             try syncCommittedDirectory(parentFD, label: label)
-            do {
-                try journal(identity, nil)
-            } catch ConfigError.committedDirectorySyncFailed(let detail) {
-                // 清账的改名已可见但同步失败。尽力写回确认记录，让下次可从已删目录处续做。
-                try? journal(identity, confirmed)
-                throw ConfigError.committedDirectorySyncFailed(detail)
-            }
-        } catch let crash as SimulatedHardCrashError {
-            throw crash
         } catch ConfigError.committedDirectorySyncFailed(let detail) {
             throw ConfigError.committedDirectorySyncFailed(detail)
         } catch {
             throw ConfigError.swapRecoveryUnconfirmed("无法完成授权交换清理 ~/.ssh/\(name)：\(error.localizedDescription)")
+        }
+        do {
+            try journal(identity, nil)
+        } catch ConfigError.committedDirectorySyncFailed(let detail) {
+            // 清账的改名已可见但同步失败。尽力写回确认记录，让下次可从已删目录处续做。
+            try? journal(identity, confirmed)
+            throw ConfigError.committedDirectorySyncFailed(detail)
+        } catch {
+            throw ConfigError.swapRecoveryUnconfirmed("无法清除授权交换记录 ~/.ssh/\(name)：\(error.localizedDescription)")
         }
     }
 

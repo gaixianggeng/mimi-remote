@@ -350,6 +350,43 @@ extension CodexLocalSSHIsolationTests {
     }
 
 
+    func testRemovalRevokesActiveAuthorizationWhenConfirmedInstallationCleanupCannotSync() async throws {
+        let installing = makeConfigurator(simulateHardCrashPoint: .afterAuthorizedKeysSwapCleanupConfirmed)
+        try FileManager.default.createDirectory(at: installing.sshDirectory, withIntermediateDirectories: true)
+        let original = Data(Self.externalSwapTestKey.utf8)
+        try original.write(to: installing.authorizedKeysURL)
+        do {
+            try await installing.configure(verifyConnection: false)
+            XCTFail("应在首次授权交换确认后中断")
+        } catch let crash as CodexLocalSSHConfigurator.SimulatedHardCrashError {
+            XCTAssertEqual(crash.point, .afterAuthorizedKeysSwapCleanupConfirmed)
+        }
+        let state = try XCTUnwrap(installing.loadManagedState())
+        let oldSwap = try XCTUnwrap(state.authorizedKeysSwaps.first)
+        XCTAssertNotNil(oldSwap.confirmedCleanup)
+        let entry = try XCTUnwrap(state.effectiveAuthorizedKeyEntry)
+        XCTAssertEqual(try Data(contentsOf: installing.authorizedKeysURL), original + Data((entry + "\n").utf8))
+
+        let failing = makeConfigurator(
+            home: installing.homeDirectory,
+            simulateSyncFailure: { $0 == oldSwap.directoryName && $1 == .directory }
+        )
+        do {
+            try await failing.remove()
+            XCTFail("旧隔离目录同步失败必须报错")
+        } catch CodexLocalSSHConfigurator.ConfigError.committedDirectorySyncFailed(let detail) {
+            XCTAssertTrue(detail.contains(oldSwap.directoryName), detail)
+        }
+        XCTAssertEqual(try Data(contentsOf: installing.authorizedKeysURL), original)
+        XCTAssertEqual(try installing.loadManagedState()?.authorizedKeysSwaps, [oldSwap])
+
+        let restarted = makeConfigurator(home: installing.homeDirectory)
+        try await restarted.remove()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: installing.sshDirectory.appendingPathComponent(oldSwap.directoryName).path))
+        XCTAssertEqual(try Data(contentsOf: installing.authorizedKeysURL), original)
+        XCTAssertNil(try restarted.loadManagedState())
+    }
+
     func testAuthorizedKeysCleanupResumesAfterConfirmationUnlinkAndJournalFailures() async throws {
         for failure in ["confirmation", "unlink", "directorySync", "journal"] {
             let home = makeConfigurator().homeDirectory.appendingPathComponent(failure, isDirectory: true)

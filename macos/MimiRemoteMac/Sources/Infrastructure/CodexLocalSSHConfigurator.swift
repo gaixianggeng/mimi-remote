@@ -198,6 +198,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         // 首次发布未完成时，恢复按暂存 inode 和公钥指纹辨认已发布的文件。
         var pendingKeyIdentities: [String: FileIdentity]? = nil
         var mimiDirectoryIdentity: FileIdentity? = nil
+        var mimiDirectoryQuarantine: MimiDirectoryQuarantine? = nil
         /// 隔离删除前已入账的单文件隔离记录，确保崩溃或 `unlink` 失败后重试能回收滞留隔离文件。
         var quarantinedFileArtifacts: [QuarantinedFileArtifact] = []
         // 保留旧账本的单条记录格式，只有同时存在多个未决交换时才写入数组。
@@ -271,6 +272,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             case pendingTransaction
             case pendingKeyIdentities
             case mimiDirectoryIdentity
+            case mimiDirectoryQuarantine
         }
 
         init(from decoder: Decoder) throws {
@@ -295,6 +297,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             pendingTransaction = try container.decodeIfPresent(PendingTransaction.self, forKey: .pendingTransaction)
             pendingKeyIdentities = try container.decodeIfPresent([String: FileIdentity].self, forKey: .pendingKeyIdentities)
             mimiDirectoryIdentity = try container.decodeIfPresent(FileIdentity.self, forKey: .mimiDirectoryIdentity)
+            mimiDirectoryQuarantine = try container.decodeIfPresent(MimiDirectoryQuarantine.self, forKey: .mimiDirectoryQuarantine)
         }
 
         var effectiveKeyFingerprint: String? {
@@ -391,6 +394,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                 authorizedKeysSwaps.isEmpty &&
                 pendingTransaction == nil &&
                 pendingKeyIdentities == nil &&
+                mimiDirectoryQuarantine == nil &&
                 mimiDirectoryIdentity == nil
         }
     }
@@ -695,7 +699,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                 result.hasPersistedManagedState = true
             }
             if state.pendingTransaction != nil || state.pendingKeyIdentities != nil || !state.authorizedKeysSwaps.isEmpty ||
-                !state.stagedKeyArtifacts.isEmpty || !state.quarantinedFileArtifacts.isEmpty {
+                !state.stagedKeyArtifacts.isEmpty || !state.quarantinedFileArtifacts.isEmpty || state.mimiDirectoryQuarantine != nil {
                 result.hasPendingTransaction = true
             }
             if state.knownHostsConflict || state.mimiConfigConflict {
@@ -1396,7 +1400,8 @@ struct CodexLocalSSHConfigurator: Sendable {
         verifyConnection: Bool
     ) async throws {
         if previousState.pendingTransaction != nil || previousState.pendingKeyIdentities != nil || !previousState.authorizedKeysSwaps.isEmpty ||
-            !previousState.stagedKeyArtifacts.isEmpty || !previousState.quarantinedFileArtifacts.isEmpty {
+            !previousState.stagedKeyArtifacts.isEmpty || !previousState.quarantinedFileArtifacts.isEmpty ||
+            previousState.mimiDirectoryQuarantine != nil {
             throw ConfigError.conflictingKeyFiles(
                 "检测到上次本机 SSH 配置未完成或存在残留暂存/隔离记录，请先点击「移除本机 SSH 配置」清理后再重新配置。"
             )
@@ -1646,22 +1651,30 @@ struct CodexLocalSSHConfigurator: Sendable {
             let clearQuarantinedFile: (QuarantinedFileArtifact) throws -> Void = { artifact in
                 state.quarantinedFileArtifacts.removeAll { $0 == artifact }
             }
+            let journalMimiDirectory: (MimiDirectoryQuarantine) throws -> Void = { quarantine in
+                state.mimiDirectoryQuarantine = quarantine
+                try saveManagedState(state, invokeHook: false)
+            }
 
             // 清理任何 Mimi 子项前先核对父目录归属。活动授权使用独立的 .ssh 安全检查。
             var mimiDirSafe = true
-            var mimiDirPresent = false
+            var mimiFD: Int32?
+            defer { if let mimiFD { Darwin.close(mimiFD) } }
             do {
-                let info = try validateDirectoryIfPresent(mimiSSHDirectory, label: "~/.ssh/mimi")
-                if let info, state.mimiDirectoryIdentity?.matches(info) != false {
-                    try ensureNotGroupOrWorldWritable(
-                        info,
-                        label: "~/.ssh/mimi",
-                        reason: "请先手工核对目录内容并在终端执行 chmod 700 ~/.ssh/mimi 后再试。"
-                    )
-                    mimiDirPresent = true
-                } else {
+                // 隔离中的原目录可能仍需还原，先恢复账本再判断公开路径是否缺失。
+                if let quarantine = state.mimiDirectoryQuarantine {
+                    guard let identity = state.mimiDirectoryIdentity else {
+                        throw ConfigError.fileOperationFailed("Mimi 目录隔离记录缺少原目录身份。")
+                    }
+                    _ = try removeOwnedMimiSSHDirectoryIfEmpty(identity, quarantine: quarantine, journal: journalMimiDirectory)
+                    state.mimiDirectoryQuarantine = nil
+                }
+                let parent = try openMimiDirectoryForRemoval(state.mimiDirectoryIdentity)
+                switch parent {
+                case .opened(let fd): mimiFD = fd
+                case .missing, .replaced:
                     // 目录已被替换时，原目录及其子项已离开托管路径。
-                    if info != nil { state.mimiDirectoryIdentity = nil }
+                    if case .replaced = parent { state.mimiDirectoryIdentity = nil }
                     state.pendingKeyIdentities = nil
                     state.keyFingerprint = nil
                     state.publicKeyBody = nil
@@ -1685,12 +1698,12 @@ struct CodexLocalSSHConfigurator: Sendable {
             if !state.quarantinedFileArtifacts.isEmpty {
                 var remainingQuarantined: [QuarantinedFileArtifact] = []
                 for artifact in state.quarantinedFileArtifacts {
-                    if artifact.parentScope == "mimi", !mimiDirSafe {
+                    if artifact.parentScope == "mimi", mimiFD == nil {
                         remainingQuarantined.append(artifact)
                         continue
                     }
                     do {
-                        let cleaned = try recoverQuarantinedFileArtifact(artifact)
+                        let cleaned = try recoverQuarantinedFileArtifact(artifact, verifiedMimiFD: mimiFD)
                         if !cleaned {
                             remainingQuarantined.append(artifact)
                         }
@@ -1753,11 +1766,12 @@ struct CodexLocalSSHConfigurator: Sendable {
                 errors.append(.fileOperationFailed(error.localizedDescription))
             }
 
-            if mimiDirSafe && mimiDirPresent {
+            if let mimiFD {
                 // 2a. 仅删除经字节密码学指纹核验与隔离快照核验确属 Mimi 的专用密钥文件（隔离移动前先入账，崩溃/unlink 失败不丢归属记录）。
                 do {
-                    let removedKeys = try await removeOwnedKeyFilesIfVerified(
+                    let removedKeys = try removeOwnedKeyFilesIfVerified(
                         state: state,
+                        mimiFD: mimiFD,
                         journalQuarantine: persistQuarantinedFile,
                         clearQuarantine: clearQuarantinedFile
                     )
@@ -1786,6 +1800,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                         do {
                             let result = try cleanupStagedKeyArtifactWithLedger(
                                 artifact,
+                                verifiedMimiFD: mimiFD,
                                 persistQuarantine: { updated in
                                     var persistedState = state
                                     persistedState.stagedKeyArtifacts[index] = updated
@@ -1853,11 +1868,12 @@ struct CodexLocalSSHConfigurator: Sendable {
                 errors.append(.fileOperationFailed(error.localizedDescription))
             }
 
-            if mimiDirSafe && mimiDirPresent {
+            if let mimiFD {
                 // 4. 按版本指纹核验并清理 ~/.ssh/mimi/config（临时 I/O 错误不置位持久冲突标记，隔离前先入账）
                 do {
                     try removeVersionVerifiedManagedFile(
                         at: mimiConfigURL,
+                        mimiFD: mimiFD,
                         label: "~/.ssh/mimi/config",
                         expectedVersion: state.effectiveMimiConfigVersion,
                         hasConflictFlag: state.mimiConfigConflict,
@@ -1886,6 +1902,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                 do {
                     try removeVersionVerifiedManagedFile(
                         at: knownHostsURL,
+                        mimiFD: mimiFD,
                         label: "~/.ssh/mimi/\(Self.knownHostsFileName)",
                         expectedVersion: state.effectiveKnownHostsVersion,
                         hasConflictFlag: state.knownHostsConflict,
@@ -1916,7 +1933,9 @@ struct CodexLocalSSHConfigurator: Sendable {
 
             if mimiDirSafe, let identity = state.mimiDirectoryIdentity {
                 do {
-                    switch try removeOwnedMimiSSHDirectoryIfEmpty(identity) {
+                    let result = try removeOwnedMimiSSHDirectoryIfEmpty(identity, quarantine: nil, journal: journalMimiDirectory)
+                    state.mimiDirectoryQuarantine = nil
+                    switch result {
                     case .removed, .missing:
                         state.mimiDirectoryIdentity = nil
                     case .notOwned:
@@ -1954,34 +1973,28 @@ struct CodexLocalSSHConfigurator: Sendable {
 
     private func removeVersionVerifiedManagedFile(
         at url: URL,
+        mimiFD: Int32,
         label: String,
         expectedVersion: FileVersionFingerprint?,
         hasConflictFlag: Bool,
-        journalQuarantine: ((QuarantinedFileArtifact) throws -> Void)? = nil,
-        clearQuarantine: ((QuarantinedFileArtifact) throws -> Void)? = nil
+        journalQuarantine: @escaping (QuarantinedFileArtifact) throws -> Void,
+        clearQuarantine: @escaping (QuarantinedFileArtifact) throws -> Void
     ) throws {
-        switch try probePath(url, label: label) {
-        case .missing:
-            return
-        case .present:
-            try validateRegularFileIfPresent(url, label: label)
-            let snapshot = try captureSnapshot(of: url, label: label)
-            guard snapshot.exists else { return }
-            guard !hasConflictFlag,
-                  let expectedVersion,
-                  expectedVersion.matches(data: snapshot.data) else {
-                throw ConfigError.conflictingKeyFiles(
-                    "\(label) 已被外部修改、替换或缺少已证实的 Mimi 版本归属记录，撤销时已保留未删除，请手工核对。"
-                )
-            }
-            try removeFileMatchingSnapshot(
-                url,
-                expectedSnapshot: snapshot,
-                label: label,
-                invokeHook: true,
-                journalQuarantine: journalQuarantine,
-                clearQuarantine: clearQuarantine
+        let snapshot = try captureSnapshot(inDirectoryFD: mimiFD, fileName: url.lastPathComponent, label: label)
+        guard snapshot.exists else { return }
+        guard !hasConflictFlag, expectedVersion?.matches(data: snapshot.data) == true else {
+            throw ConfigError.conflictingKeyFiles(
+                "\(label) 已被外部修改、替换或缺少已证实的 Mimi 版本归属记录，撤销时已保留未删除，请手工核对。"
             )
         }
+        try removeFileMatchingSnapshot(
+            url,
+            expectedSnapshot: snapshot,
+            label: label,
+            invokeHook: true,
+            verifiedParentFD: mimiFD,
+            journalQuarantine: journalQuarantine,
+            clearQuarantine: clearQuarantine
+        )
     }
 }
