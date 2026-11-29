@@ -41,6 +41,9 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         afterVerifyBeforeCommit: CodexLocalSSHConfigurator.CommitHook? = nil,
         afterVerifyBeforeDelete: CodexLocalSSHConfigurator.CommitHook? = nil,
         afterStageQuarantineMove: CodexLocalSSHConfigurator.CommitHook? = nil,
+        afterStagedKeyCleanupScan: CodexLocalSSHConfigurator.CommitHook? = nil,
+        afterStagedKeyPublication: CodexLocalSSHConfigurator.CommitHook? = nil,
+        forceStagedKeyLinkPublication: Bool = false,
         afterFileQuarantineMove: CodexLocalSSHConfigurator.CommitHook? = nil,
         simulateUnlinkFailure: (@Sendable (_ label: String) -> Bool)? = nil,
         simulateSwapBackFailure: (@Sendable (_ label: String) -> Bool)? = nil,
@@ -82,6 +85,9 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
             afterVerifyBeforeCommit: afterVerifyBeforeCommit,
             afterVerifyBeforeDelete: afterVerifyBeforeDelete,
             afterStageQuarantineMove: afterStageQuarantineMove,
+            afterStagedKeyCleanupScan: afterStagedKeyCleanupScan,
+            afterStagedKeyPublication: afterStagedKeyPublication,
+            forceStagedKeyLinkPublication: forceStagedKeyLinkPublication,
             afterFileQuarantineMove: afterFileQuarantineMove,
             simulateUnlinkFailure: simulateUnlinkFailure,
             simulateSwapBackFailure: simulateSwapBackFailure,
@@ -111,6 +117,9 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
 
         try await configurator.configure(verifyConnection: true)
 
+        var directory = stat()
+        XCTAssertEqual(Darwin.lstat(configurator.mimiSSHDirectory.path, &directory), 0)
+        XCTAssertEqual(try configurator.loadManagedState()?.mimiDirectoryIdentity?.matches(directory), true)
         // 目录 700，Mimi 目录内全部文件 600
         XCTAssertEqual(try posixPermissions(of: configurator.mimiSSHDirectory), 0o700)
         XCTAssertEqual(try posixPermissions(of: configurator.mimiConfigURL), 0o600)
@@ -144,6 +153,65 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: extraFile, encoding: .utf8), "keep me")
         XCTAssertFalse(FileManager.default.fileExists(atPath: configurator.mimiConfigURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: configurator.knownHostsURL.path))
+    }
+
+    func testRemovePreservesPreexistingAndReplacementMimiDirectoriesAndLegacyState() async throws {
+        for scenario in ["preexisting", "replacement", "legacy"] {
+            let home = tempHome.appendingPathComponent(scenario, isDirectory: true)
+            let config = makeConfigurator(home: home, systemSSHConfigPath: nil)
+            try FileManager.default.createDirectory(
+                at: scenario == "preexisting" ? config.mimiSSHDirectory : home,
+                withIntermediateDirectories: true
+            )
+            if scenario == "preexisting" {
+                try await config.remove()
+                XCTAssertTrue(FileManager.default.fileExists(atPath: config.mimiSSHDirectory.path))
+            }
+            try await config.configure(verifyConnection: false)
+            var state = try XCTUnwrap(config.loadManagedState())
+            switch scenario {
+            case "preexisting":
+                XCTAssertNil(state.mimiDirectoryIdentity)
+            case "replacement":
+                let moved = home.appendingPathComponent("moved-mimi")
+                try FileManager.default.moveItem(at: config.mimiSSHDirectory, to: moved)
+                try FileManager.default.createDirectory(at: config.mimiSSHDirectory, withIntermediateDirectories: false)
+            default:
+                XCTAssertNotNil(state.mimiDirectoryIdentity)
+                state.mimiDirectoryIdentity = nil
+                try config.saveManagedState(state)
+                let encoded = try String(contentsOf: config.stateFileURL, encoding: .utf8)
+                XCTAssertFalse(encoded.contains("mimiDirectoryIdentity"))
+                XCTAssertNil(try config.loadManagedState()?.mimiDirectoryIdentity)
+            }
+            try await config.remove()
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: config.mimiSSHDirectory.path), [], scenario)
+            XCTAssertNil(try config.loadManagedState())
+        }
+    }
+
+    func testKnownHostsCommitRejectsMissingOrReplacedMimiDirectory() async throws {
+        for replace in [false, true] {
+            let home = tempHome.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            let base = makeConfigurator(home: home)
+            let moved = home.appendingPathComponent("moved-mimi")
+            let failing = makeConfigurator(home: home, beforeVerifySSH: {
+                guard !FileManager.default.fileExists(atPath: moved.path) else { return }
+                try FileManager.default.moveItem(at: base.mimiSSHDirectory, to: moved)
+                if replace {
+                    try FileManager.default.createDirectory(at: base.mimiSSHDirectory, withIntermediateDirectories: false)
+                }
+            })
+            do {
+                try await failing.configure(verifyConnection: true)
+                XCTFail("提交 known_hosts 前应发现目录消失或被替换")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("在提交主机信任文件前已消失或被替换"))
+            }
+            XCTAssertEqual(FileManager.default.fileExists(atPath: base.mimiSSHDirectory.path), replace)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: base.knownHostsURL.path))
+        }
     }
 
     // MARK: - r5 P1-1: NoHostAuthenticationForLocalhost & Reject Empty Trust File
@@ -718,24 +786,6 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         }
     }
 
-    func testStagedAuthorizedKeysSyncFailureStopsBeforeReplacingUserFile() async throws {
-        let authLabel = "~/.ssh/authorized_keys"
-        let failing = makeConfigurator(simulateSyncFailure: { $0 == authLabel && $1 == .file })
-        try FileManager.default.createDirectory(at: failing.sshDirectory, withIntermediateDirectories: true)
-        let originalAuth = Data("# existing user authorization file".utf8)
-        try originalAuth.write(to: failing.authorizedKeysURL)
-
-        do {
-            try await failing.configure(verifyConnection: false)
-            XCTFail("暂存授权文件同步失败后必须停止配置")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("同步 \(authLabel) 的文件失败"))
-        }
-        XCTAssertEqual(try Data(contentsOf: failing.authorizedKeysURL), originalAuth)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: failing.privateKeyURL.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: failing.stateFileURL.path))
-    }
-
     func testStagingJournalSyncFailureStopsBeforePublishingAuthorization() async throws {
         let restarted = makeConfigurator()
         let stateURL = restarted.stateFileURL
@@ -760,40 +810,6 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         try await restarted.remove()
         XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.privateKeyURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: stateURL.path))
-    }
-
-    func testAuthorizedKeysDirectorySyncFailurePreservesRecoveryUntilRetried() async throws {
-        let authLabel = "~/.ssh/authorized_keys"
-        let failing = makeConfigurator(simulateSyncFailure: { $0 == authLabel && $1 == .directory })
-
-        do {
-            try await failing.configure(verifyConnection: false)
-            XCTFail("授权父目录同步失败后必须停止配置")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("同步 \(authLabel) 的目录失败"))
-        }
-        XCTAssertTrue(try String(contentsOf: failing.authorizedKeysURL, encoding: .utf8).contains(
-            CodexLocalSSHConfigurator.keyComment
-        ))
-        XCTAssertNotNil(try failing.loadManagedState()?.pendingTransaction)
-
-        // 授权已撤销时，目录同步或清账失败仍须保留恢复入口。
-        for (label, target) in [(authLabel, CodexLocalSSHConfigurator.SyncTarget.directory), (failing.stateFileURL.lastPathComponent, .file)] {
-            let stillFailing = makeConfigurator(simulateSyncFailure: { $0 == label && $1 == target })
-            do {
-                try await stillFailing.remove()
-                XCTFail("授权父目录同步失败后必须保留撤销记录")
-            } catch {
-                XCTAssertTrue(error.localizedDescription.contains("同步 \(label)"))
-            }
-            XCTAssertEqual(try Data(contentsOf: stillFailing.authorizedKeysURL), Data())
-            XCTAssertNotNil(try stillFailing.loadManagedState()?.authorizedKeyEntry)
-        }
-
-        let restarted = makeConfigurator()
-        try await restarted.remove()
-        XCTAssertEqual(try Data(contentsOf: restarted.authorizedKeysURL), Data())
-        XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.stateFileURL.path))
     }
 
     func testFinalLedgerDirectorySyncFailureKeepsPublishedAuthorizationRevocable() async throws {
@@ -1824,7 +1840,7 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
             FileManager.default.fileExists(atPath: baseCfg.mimiSSHDirectory.appendingPathComponent(recordedQDir).path),
             "恢复 remove() 必须清理隔离目录"
         )
-        XCTAssertFalse(FileManager.default.fileExists(atPath: baseCfg.mimiSSHDirectory.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: baseCfg.mimiSSHDirectory.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: baseCfg.stateFileURL.path))
 
         // 2. 篡改对抗：隔离移动中断后，若隔离目录内的文件被替换为新 inode，恢复 remove() 必须拒绝删除并保留文件与账本！
@@ -1886,6 +1902,105 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         }
         XCTAssertEqual(try Data(contentsOf: tamperQPriv), replacementSentinel, "inode 不匹配的替换文件绝不得被删除")
         XCTAssertTrue(FileManager.default.fileExists(atPath: tamperBase.stateFileURL.path), "未能清理时必须保留状态账本")
+    }
+
+    func testStagedCleanupPreservesFileReplacedAfterScan() async throws {
+        try await assertStagedCleanupPreservesFileReplacedAfterScan(recovery: false)
+    }
+
+    func testStagedCleanupRecoveryPreservesFileReplacedAfterScan() async throws {
+        try await assertStagedCleanupPreservesFileReplacedAfterScan(recovery: true)
+    }
+
+    private func assertStagedCleanupPreservesFileReplacedAfterScan(recovery: Bool) async throws {
+        let name = CodexLocalSSHConfigurator.keyFileName
+        let base = makeConfigurator(beforeAtomicCommit: { url in
+            if url.lastPathComponent == name {
+                throw CodexLocalSSHConfigurator.SimulatedHardCrashError(point: .afterStageQuarantineMove)
+            }
+        })
+        do {
+            try await base.configure(verifyConnection: false)
+            XCTFail("应在密钥发布前留下暂存账本")
+        } catch is CodexLocalSSHConfigurator.SimulatedHardCrashError {}
+        if recovery {
+            let interrupted = makeConfigurator(afterStageQuarantineMove: { _ in
+                throw CodexLocalSSHConfigurator.SimulatedHardCrashError(point: .afterStageQuarantineMove)
+            })
+            do {
+                try await interrupted.remove()
+                XCTFail("应在移动暂存目录后中断")
+            } catch is CodexLocalSSHConfigurator.SimulatedHardCrashError {}
+        }
+        let external = Data("外部换入的文件".utf8)
+        let blocker = Data("外部还原路径占用项".utf8)
+        let moved = base.homeDirectory.appendingPathComponent("moved-key")
+        let remover = makeConfigurator(afterStagedKeyCleanupScan: { stage in
+            let file = stage.appendingPathComponent(name)
+            try FileManager.default.moveItem(at: file, to: moved)
+            try external.write(to: file)
+        }, afterFileQuarantineMove: { quarantine in
+            try blocker.write(to: quarantine.appendingPathComponent("dir").appendingPathComponent(name))
+        })
+        do {
+            try await remover.remove()
+            XCTFail("并发替换未解决时应报告清理未完成")
+        } catch CodexLocalSSHConfigurator.ConfigError.fileOperationFailed {}
+        let artifact = try XCTUnwrap(try base.loadManagedState()?.stagedKeyArtifacts.first)
+        let quarantine = base.mimiSSHDirectory.appendingPathComponent(try XCTUnwrap(artifact.quarantineDirectoryName))
+        let item = try XCTUnwrap(artifact.fileCleanup)
+        XCTAssertEqual(item.originalName, name)
+        for retry in [false, true] {
+            if retry {
+                do {
+                    try await makeConfigurator().remove()
+                    XCTFail("原名仍被占用时应继续保全隔离项")
+                } catch CodexLocalSSHConfigurator.ConfigError.fileOperationFailed {}
+            }
+            XCTAssertEqual(try Data(contentsOf: quarantine.appendingPathComponent(item.isolatedName)), external)
+            XCTAssertEqual(try Data(contentsOf: quarantine.appendingPathComponent("dir").appendingPathComponent(name)), blocker)
+            XCTAssertEqual(try base.loadManagedState()?.stagedKeyArtifacts.first?.fileCleanup, item)
+        }
+    }
+
+    func testStagedRenamePublicationPreservesReplacedTargetWithoutAuthorizing() async throws {
+        try await assertStagedPublicationPreservesReplacedTarget(forceLink: false)
+    }
+
+    func testStagedLinkPublicationPreservesReplacedTargetWithoutAuthorizing() async throws {
+        try await assertStagedPublicationPreservesReplacedTarget(forceLink: true)
+    }
+
+    private func assertStagedPublicationPreservesReplacedTarget(forceLink: Bool) async throws {
+        let original = makeConfigurator()
+        let authorization = Data("# external authorization\n".utf8)
+        try FileManager.default.createDirectory(at: original.sshDirectory, withIntermediateDirectories: true)
+        try authorization.write(to: original.authorizedKeysURL)
+        let moved = original.homeDirectory.appendingPathComponent("published-key")
+        let failing = makeConfigurator(afterStagedKeyPublication: { target in
+            guard target == original.publicKeyURL else { return }
+            let state = try XCTUnwrap(original.loadManagedState())
+            let artifact = try XCTUnwrap(state.pendingTransaction?.stagedKeyArtifact)
+            let source = original.mimiSSHDirectory.appendingPathComponent(artifact.directoryName)
+                .appendingPathComponent(target.lastPathComponent)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: source.path), forceLink)
+            // 字节相同的新 inode 也属于外部文件，恢复不能仅凭公钥指纹删除。
+            try FileManager.default.moveItem(at: target, to: moved)
+            try Data(contentsOf: moved).write(to: target)
+        }, forceStagedKeyLinkPublication: forceLink)
+        do {
+            try await failing.configure(verifyConnection: false)
+            XCTFail("目标回读发现换档时应停止配置")
+        } catch CodexLocalSSHConfigurator.ConfigError.conflictingKeyFiles {}
+        XCTAssertEqual(try Data(contentsOf: original.authorizedKeysURL), authorization)
+        XCTAssertNotNil(try original.loadManagedState()?.pendingTransaction)
+        do {
+            try await original.remove()
+            XCTFail("恢复应报告外部密钥冲突")
+        } catch CodexLocalSSHConfigurator.ConfigError.conflictingKeyFiles {}
+        XCTAssertEqual(try Data(contentsOf: original.publicKeyURL), try Data(contentsOf: moved))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: original.privateKeyURL.path))
+        XCTAssertEqual(try Data(contentsOf: original.authorizedKeysURL), authorization)
     }
 
     // MARK: - Scope 3 P1-3: Verify Key Ownership From Captured Bytes Without Live-Path ssh-keygen TOCTOU

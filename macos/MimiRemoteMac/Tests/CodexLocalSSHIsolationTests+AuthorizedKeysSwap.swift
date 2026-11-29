@@ -218,4 +218,129 @@ extension CodexLocalSSHIsolationTests {
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.publicKeyURL.path))
     }
+
+    func testStagedAuthorizedKeysSyncFailureStopsBeforeReplacingUserFile() async throws {
+        let authLabel = "~/.ssh/authorized_keys"
+        let failing = makeConfigurator(simulateSyncFailure: { $0 == authLabel && $1 == .file })
+        try FileManager.default.createDirectory(at: failing.sshDirectory, withIntermediateDirectories: true)
+        let originalAuth = Data("# existing user authorization file".utf8)
+        try originalAuth.write(to: failing.authorizedKeysURL)
+
+        do {
+            try await failing.configure(verifyConnection: false)
+            XCTFail("暂存授权文件同步失败后必须停止配置")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("同步 \(authLabel) 的文件失败"))
+        }
+        XCTAssertEqual(try Data(contentsOf: failing.authorizedKeysURL), originalAuth)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failing.privateKeyURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failing.stateFileURL.path))
+    }
+
+
+    func testAuthorizedKeysDirectorySyncFailurePreservesRecoveryUntilRetried() async throws {
+        let authLabel = "~/.ssh/authorized_keys"
+        let failing = makeConfigurator(simulateSyncFailure: { $0 == authLabel && $1 == .directory })
+
+        do {
+            try await failing.configure(verifyConnection: false)
+            XCTFail("授权父目录同步失败后必须停止配置")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("同步 \(authLabel) 的目录失败"))
+        }
+        XCTAssertTrue(try String(contentsOf: failing.authorizedKeysURL, encoding: .utf8).contains(
+            CodexLocalSSHConfigurator.keyComment
+        ))
+        XCTAssertNotNil(try failing.loadManagedState()?.pendingTransaction)
+
+        // 授权已撤销时，目录同步或清账失败仍须保留恢复入口。
+        for (label, target) in [(authLabel, CodexLocalSSHConfigurator.SyncTarget.directory), (failing.stateFileURL.lastPathComponent, .file)] {
+            let stillFailing = makeConfigurator(simulateSyncFailure: { $0 == label && $1 == target })
+            do {
+                try await stillFailing.remove()
+                XCTFail("授权父目录同步失败后必须保留撤销记录")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("同步 \(label)"))
+            }
+            XCTAssertEqual(try Data(contentsOf: stillFailing.authorizedKeysURL), Data())
+            XCTAssertNotNil(try stillFailing.loadManagedState()?.authorizedKeyEntry)
+        }
+
+        let restarted = makeConfigurator()
+        try await restarted.remove()
+        XCTAssertEqual(try Data(contentsOf: restarted.authorizedKeysURL), Data())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.stateFileURL.path))
+    }
+
+
+    func testAuthorizedKeysCleanupResumesAfterConfirmationUnlinkAndJournalFailures() async throws {
+        for failure in ["confirmation", "unlink", "directorySync", "journal"] {
+            let home = makeConfigurator().homeDirectory.appendingPathComponent(failure, isDirectory: true)
+            let baseline = makeConfigurator(home: home)
+            try FileManager.default.createDirectory(at: baseline.sshDirectory, withIntermediateDirectories: true)
+            let original = Data(Self.externalSwapTestKey.utf8)
+            try original.write(to: baseline.authorizedKeysURL)
+            try await baseline.configure(verifyConnection: false)
+
+            let clearFailed = OSAllocatedUnfairLock(initialState: false)
+            let failing = makeConfigurator(
+                home: home,
+                simulateUnlinkFailure: { failure == "unlink" && $0 == "~/.ssh/authorized_keys" },
+                simulateSyncFailure: { label, target in
+                    guard target == .directory, let state = try? baseline.loadManagedState() else { return false }
+                    if failure == "directorySync", let artifact = state.authorizedKeysSwaps.first,
+                       artifact.confirmedCleanup != nil, label == artifact.directoryName {
+                        return true
+                    }
+                    guard failure == "journal", label == baseline.stateFileURL.lastPathComponent,
+                          state.authorizedKeysSwaps.isEmpty else { return false }
+                    return clearFailed.withLock { failed in
+                        guard !failed else { return false }
+                        failed = true
+                        return true
+                    }
+                },
+                simulateHardCrashPoint: failure == "confirmation" ? .afterAuthorizedKeysSwapCleanupConfirmed : nil
+            )
+            do {
+                try await failing.remove()
+                XCTFail("应在授权交换清理过程中中断：\(failure)")
+            } catch let crash as CodexLocalSSHConfigurator.SimulatedHardCrashError {
+                XCTAssertEqual(failure, "confirmation")
+                XCTAssertEqual(crash.point, .afterAuthorizedKeysSwapCleanupConfirmed)
+            } catch let error as CodexLocalSSHConfigurator.ConfigError {
+                switch (failure, error) {
+                case ("unlink", .swapRecoveryUnconfirmed), ("directorySync", .committedDirectorySyncFailed),
+                     ("journal", .committedDirectorySyncFailed): break
+                default: XCTFail("未报告预期的清理错误：\(error)")
+                }
+            }
+            let swap = try XCTUnwrap(try baseline.loadManagedState()?.authorizedKeysSwaps.first)
+            XCTAssertEqual(swap.confirmedCleanup, swap.expectedDisplaced)
+            let directory = baseline.sshDirectory.appendingPathComponent(swap.directoryName)
+            let item = directory.appendingPathComponent("item")
+            XCTAssertEqual(FileManager.default.fileExists(atPath: item.path), failure == "confirmation" || failure == "unlink")
+            XCTAssertEqual(try Data(contentsOf: baseline.authorizedKeysURL), original)
+
+            if failure == "confirmation" {
+                let displaced = home.appendingPathComponent("displaced")
+                try FileManager.default.moveItem(at: item, to: displaced)
+                let replacement = Data("external replacement".utf8)
+                try replacement.write(to: item)
+                do {
+                    try await baseline.remove()
+                    XCTFail("确认后换入的同名项必须保留")
+                } catch CodexLocalSSHConfigurator.ConfigError.swapRecoveryUnconfirmed {}
+                XCTAssertEqual(try Data(contentsOf: item), replacement)
+                XCTAssertEqual(try baseline.loadManagedState()?.authorizedKeysSwaps, [swap])
+                try FileManager.default.removeItem(at: item)
+                try FileManager.default.moveItem(at: displaced, to: item)
+            }
+
+            try await baseline.remove()
+            XCTAssertEqual(try Data(contentsOf: baseline.authorizedKeysURL), original)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+            XCTAssertNil(try baseline.loadManagedState())
+        }
+    }
 }

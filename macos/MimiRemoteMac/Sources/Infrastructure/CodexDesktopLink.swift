@@ -1098,7 +1098,8 @@ enum CodexDesktopLink {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         expectedUID: uid_t = Darwin.geteuid(),
         agentdConfigURL: URL? = nil,
-        processes: [Int32: ProcessSnapshotEntry] = [:]
+        processes: [Int32: ProcessSnapshotEntry] = [:],
+        activeAgentdCodexHome: String? = nil
     ) -> SharedCodexSocketTarget? {
         guard let configURL = agentdConfigURL ?? Self.resolveAgentdConfigURL(
             processes: processes,
@@ -1129,11 +1130,13 @@ enum CodexDesktopLink {
                 return nil
             }
 
-            if let configuredHome = cfg.codex?.env?["CODEX_HOME"], !configuredHome.isEmpty {
-                guard let canonical = canonicalExistingDirectory(configuredHome) else {
+            let explicitHome = [cfg.codex?.env?["CODEX_HOME"], activeAgentdCodexHome]
+                .compactMap { $0 }.first { !$0.isEmpty }
+            if let explicitHome {
+                guard let canonical = canonicalExistingDirectory(explicitHome) else {
                     return nil
                 }
-                rawPublicHome = configuredHome
+                rawPublicHome = explicitHome
                 canonicalPublicHome = canonical
             } else {
                 let defaultURL = homeDirectory.appendingPathComponent(".codex", isDirectory: true)
@@ -1892,7 +1895,8 @@ enum CodexDesktopLink {
         guard let sharedTarget = resolveSharedCodexSocketTarget(
             expectedUID: currentUID,
             agentdConfigURL: activeAgentd.configURL,
-            processes: processes
+            processes: processes,
+            activeAgentdCodexHome: processes[activeAgentd.pid]?.environment?["CODEX_HOME"]
         ) else {
             return .separate
         }

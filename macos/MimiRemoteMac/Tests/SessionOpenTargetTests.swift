@@ -1436,6 +1436,55 @@ final class CodexSharedSetupStatusTests: XCTestCase {
 
     // MARK: - PR #1169 r1 P1-4 & P2-1: Active Mimi Agentd Live Backend Verification & Explicit Connections Fallback
 
+    func testSharedSocketUsesOnlyTheActiveAgentdCodexHome() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let config = home.appendingPathComponent("agentd.json")
+        let uid = Darwin.geteuid()
+        for name in [".codex", "configured", "active", "gui", "other"] {
+            try FileManager.default.createDirectory(at: home.appendingPathComponent(name), withIntermediateDirectories: true)
+        }
+        var processes = CodexDesktopLink.parseProcessesWithUID(psOutput: """
+            699 1 \(uid) /Applications/Mimi.app/Contents/MacOS/Mimi --agentd-supervisor
+            700 699 \(uid) /Applications/Mimi.app/Contents/Resources/agentd serve --config \(config.path)
+            888 1 \(uid) /usr/local/bin/agentd serve --config \(config.path)
+            999 1 \(uid) /Applications/Codex.app/Contents/MacOS/Codex
+            """)
+        processes[888]?.environment = ["CODEX_HOME": home.appendingPathComponent("other").path]
+        let guiEnvironment = ["CODEX_HOME": home.appendingPathComponent("gui").path]
+        processes[999]?.environment = guiEnvironment
+
+        let cases: [(configured: String, active: String?, expected: String?)] = [
+            ("configured", "active", "configured"), ("", "active", "active"),
+            ("", nil, ".codex"), ("", "", ".codex"), ("missing", "active", nil), ("", "missing", nil),
+        ]
+        for scenario in cases {
+            let configured = scenario.configured.isEmpty ? "" : home.appendingPathComponent(scenario.configured).path
+            try #"{"listen":"127.0.0.1:8787","app_server":{"transport":"local"},"codex":{"env":{"CODEX_HOME":"\#(configured)"}}}"#
+                .write(to: config, atomically: true, encoding: .utf8)
+            processes[700]?.environment = scenario.active.map {
+                ["CODEX_HOME": $0.isEmpty ? "" : home.appendingPathComponent($0).path]
+            }
+            let agentd = try XCTUnwrap(CodexDesktopLink.resolveActiveMimiAgentd(
+                processes: processes, listeningPortsByPID: [700: [8787], 888: [8787]],
+                launchdSupervisorPID: 699, homeDirectory: home, expectedUID: uid
+            ))
+            XCTAssertEqual(agentd.pid, 700)
+            let target = CodexDesktopLink.resolveSharedCodexSocketTarget(
+                homeDirectory: home, environment: guiEnvironment, expectedUID: uid,
+                agentdConfigURL: agentd.configURL, processes: processes,
+                activeAgentdCodexHome: processes[agentd.pid]?.environment?["CODEX_HOME"]
+            )
+            if let expected = scenario.expected {
+                let socket = home.appendingPathComponent(expected)
+                    .appendingPathComponent("app-server-control/app-server-control.sock").path
+                XCTAssertTrue(try XCTUnwrap(target).socketPaths.contains(socket), "\(scenario)")
+            } else {
+                XCTAssertNil(target, "\(scenario)")
+            }
+        }
+    }
+
     func testR1_P1VerifiesDesktopAndActiveMimiAgentdAgainstSameLiveBackend() throws {
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("mimi-r1-p1-4-\(UUID().uuidString)", isDirectory: true)

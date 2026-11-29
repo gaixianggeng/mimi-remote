@@ -1,7 +1,245 @@
 import Darwin
 import Foundation
 
+extension CodexLocalSSHConfigurator.ManagedState {
+    mutating func updateAuthorizedKeysSwap(
+        _ identity: CodexLocalSSHConfigurator.FileIdentity,
+        artifact: CodexLocalSSHConfigurator.AuthorizedKeysSwapArtifact?
+    ) {
+        if let index = authorizedKeysSwaps.firstIndex(where: { $0.directoryIdentity == identity }) {
+            if let artifact {
+                authorizedKeysSwaps[index] = artifact
+            } else {
+                authorizedKeysSwaps.remove(at: index)
+            }
+        } else if let artifact {
+            authorizedKeysSwaps.append(artifact)
+        }
+    }
+}
+
 extension CodexLocalSSHConfigurator {
+    typealias AuthorizedKeysSwapJournal = (FileIdentity, AuthorizedKeysSwapArtifact?) throws -> Void
+
+    static func authorizedKeysAccessVersion(_ snapshot: FileSnapshot) throws -> FileVersionFingerprint {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return .from(data: try encoder.encode(snapshot.metadata))
+    }
+
+    func replaceExistingFileWithSwapCAS(
+        _ data: Data,
+        to targetURL: URL,
+        mode: mode_t,
+        expectedSnapshot: FileSnapshot,
+        label: String,
+        invokeHook: Bool,
+        revokingAuthorization: Bool,
+        journalAuthorizedKeysSwap: AuthorizedKeysSwapJournal?
+    ) throws -> FileSnapshot {
+        let parentFD = try openVerifiedParentDirectoryFD(for: targetURL, label: label)
+        defer { Darwin.close(parentFD) }
+        let parentDir = targetURL.deletingLastPathComponent()
+        let targetName = targetURL.lastPathComponent
+
+        let stageDirName = ".mimi-cas-\(UUID().uuidString)"
+        guard Darwin.mkdirat(parentFD, stageDirName, 0o700) == 0 else {
+            throw ConfigError.fileOperationFailed("无法创建原子交换暂存目录更新 \(label)：\(Self.posixErrorMessage())")
+        }
+        let stageDirFD = Darwin.openat(parentFD, stageDirName, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+        guard stageDirFD >= 0 else {
+            _ = Darwin.unlinkat(parentFD, stageDirName, AT_REMOVEDIR)
+            throw ConfigError.fileOperationFailed("无法打开原子交换暂存目录更新 \(label)：\(Self.posixErrorMessage())")
+        }
+        _ = Darwin.fchmod(stageDirFD, 0o700)
+
+        var keepStageDir = false
+        var itemPresentInStage = false
+        defer {
+            if itemPresentInStage && !keepStageDir {
+                _ = Darwin.unlinkat(stageDirFD, "item", 0)
+            }
+            Darwin.close(stageDirFD)
+            if !keepStageDir {
+                _ = Darwin.unlinkat(parentFD, stageDirName, AT_REMOVEDIR)
+            }
+        }
+
+        let writtenSnapshot = try writeStagedItem(
+            data,
+            inDirectoryFD: stageDirFD,
+            fileName: "item",
+            mode: mode,
+            preserveFrom: expectedSnapshot,
+            label: label
+        )
+        itemPresentInStage = true
+
+        if invokeHook, let beforeAtomicCommit {
+            try beforeAtomicCommit(targetURL)
+        }
+
+        // 写前基于父目录描述符重验目标文件类型、属主与完整快照。
+        let preSwapSnapshot = try captureSnapshot(inDirectoryFD: parentFD, fileName: targetName, label: label)
+        try verifySnapshotUnchanged(expectedSnapshot, current: preSwapSnapshot, label: label)
+
+        // 确定性测试钩子：模拟在最终快照核验通过之后、原子交换之前瞬间发生外部换档/写入。
+        if invokeHook || revokingAuthorization, let afterVerifyBeforeCommit {
+            try afterVerifyBeforeCommit(targetURL)
+        }
+
+        var swapArtifact: AuthorizedKeysSwapArtifact?
+        if let journalAuthorizedKeysSwap {
+            var stageSt = stat()
+            guard Darwin.fstat(stageDirFD, &stageSt) == 0,
+                  stageSt.st_uid == Darwin.geteuid(), (stageSt.st_mode & 0o7777) == 0o700,
+                  let publishedInfo = writtenSnapshot.info else {
+                throw ConfigError.unsafeFileSystemTarget(stageDirName)
+            }
+            var artifact = try AuthorizedKeysSwapArtifact(
+                directoryName: stageDirName,
+                directoryIdentity: FileIdentity(dev: stageSt.st_dev, ino: stageSt.st_ino),
+                publishedInfo: publishedInfo,
+                publishedVersion: .from(data: writtenSnapshot.data),
+                publishedAccessVersion: Self.authorizedKeysAccessVersion(writtenSnapshot)
+            )
+            if revokingAuthorization, let info = expectedSnapshot.info {
+                artifact.expectedDisplaced = try .init(
+                    info: info,
+                    data: .from(data: expectedSnapshot.data),
+                    access: Self.authorizedKeysAccessVersion(expectedSnapshot)
+                )
+            }
+            // 先同步隔离位置，再持久化账本。交换中断后必须能按记录找到实际换下的文件。
+            try syncDescriptor(stageDirFD, target: .directory, label: stageDirName)
+            try syncDescriptor(parentFD, target: .directory, label: stageDirName)
+            do {
+                try journalAuthorizedKeysSwap(artifact.directoryIdentity, artifact)
+            } catch ConfigError.committedDirectorySyncFailed(let detail) {
+                keepStageDir = true
+                throw ConfigError.committedDirectorySyncFailed(detail)
+            }
+            swapArtifact = artifact
+            // 从入账起，只有可重试的清理流程可以删除该目录及其条目。
+            keepStageDir = true
+        }
+
+        // 原子交换：一次系统调用将目标换为新版本，同时把实际被换下的真实目录项保全在独占 0700 stageDirFD/item 中。
+        if Darwin.renameatx_np(stageDirFD, "item", parentFD, targetName, UInt32(RENAME_SWAP)) != 0 {
+            let err = errno
+            if let swapArtifact, let journalAuthorizedKeysSwap {
+                try finishAuthorizedKeysSwap(
+                    swapArtifact, cleaning: swapArtifact.publication, parentFD: parentFD,
+                    stageFD: stageDirFD, journal: journalAuthorizedKeysSwap
+                )
+            }
+            if err == ENOENT {
+                throw ConfigError.concurrentModification("\(label) 在原子替换瞬间已被外部删除。")
+            }
+            throw ConfigError.fileOperationFailed("原子交换 \(label) 失败：\(Self.posixErrorMessage(err))")
+        }
+        if swapArtifact != nil, revokingAuthorization, simulateHardCrashPoint == .afterAuthorizedKeysRevocationSwap {
+            keepStageDir = true
+            throw SimulatedHardCrashError(point: .afterAuthorizedKeysRevocationSwap)
+        }
+
+        let displacedMatch = Result {
+            try matchesDisplacedSwapFile(expectedSnapshot, stageFD: stageDirFD, label: label, revokingAuthorization: revokingAuthorization)
+        }
+        if revokingAuthorization, case .failure(let error) = displacedMatch {
+            // 无法确认换下的是外部版本时，保留已生效的撤销版和账本，避免恢复托管授权。
+            keepStageDir = true
+            _ = try? syncCommittedDirectory(stageDirFD, label: stageDirName)
+            _ = try? syncCommittedDirectory(parentFD, label: label)
+            throw error
+        }
+
+        if case .success(true) = displacedMatch {
+            if let swapArtifact, let journalAuthorizedKeysSwap, let info = expectedSnapshot.info {
+                try syncCommittedDirectory(stageDirFD, label: stageDirName)
+                try syncCommittedDirectory(parentFD, label: label)
+                let displaced = try AuthorizedKeysSwapArtifact.Version(
+                    info: info, data: .from(data: expectedSnapshot.data),
+                    access: Self.authorizedKeysAccessVersion(expectedSnapshot)
+                )
+                try finishAuthorizedKeysSwap(
+                    swapArtifact, cleaning: displaced, parentFD: parentFD,
+                    stageFD: stageDirFD, journal: journalAuthorizedKeysSwap
+                )
+                return writtenSnapshot
+            }
+            // 实际被换下的文件与预期快照完全一致，可以安全销毁旧版本。
+            _ = Darwin.unlinkat(stageDirFD, "item", 0)
+            itemPresentInStage = false
+            return writtenSnapshot
+        }
+
+        // 交换已发布新版本。只有确认外部版本已换回且父目录已同步，才允许清理暂存项。
+        keepStageDir = true
+        let preservedPath = parentDir.appendingPathComponent(stageDirName).appendingPathComponent("item").path
+        if let swapArtifact, let journalAuthorizedKeysSwap {
+            if !(invokeHook && simulateSwapBackFailure?(label) == true) {
+                do {
+                    if try recoverAuthorizedKeysSwap(
+                        swapArtifact, parentFD: parentFD, stageFD: stageDirFD, journal: journalAuthorizedKeysSwap
+                    ) {
+                        throw ConfigError.concurrentModification("\(label) 在最终校验后被外部修改，已无损恢复外部版本。")
+                    }
+                } catch let error as ConfigError {
+                    switch error {
+                    case .committedDirectorySyncFailed, .concurrentModification: throw error
+                    default: break
+                    }
+                    throw ConfigError.swapRecoveryUnconfirmed("无法确认已换回 \(label)，请核对 \(preservedPath)：\(error.localizedDescription)")
+                }
+            }
+            throw ConfigError.swapRecoveryUnconfirmed("无法确认已换回 \(label)，请核对已保全的 \(preservedPath)。")
+        }
+        var curTargetSt = stat()
+        if Darwin.fstatat(parentFD, targetName, &curTargetSt, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT,
+               Darwin.renameatx_np(stageDirFD, "item", parentFD, targetName, UInt32(RENAME_EXCL)) == 0 {
+                itemPresentInStage = false
+                try syncCommittedDirectory(parentFD, label: label)
+                keepStageDir = false
+                throw ConfigError.concurrentModification("\(label) 在最终校验后被外部修改，已无损恢复外部版本。")
+            }
+            throw ConfigError.swapRecoveryUnconfirmed("无法确认已换回 \(label)，已将外部版本完整保留于 \(preservedPath)。")
+        }
+
+        if Self.statMatchesSnapshot(curTargetSt, writtenSnapshot),
+           !(invokeHook && simulateSwapBackFailure?(label) == true),
+           Darwin.renameatx_np(stageDirFD, "item", parentFD, targetName, UInt32(RENAME_SWAP)) == 0 {
+            // 期间若又有外部进程换档，换入暂存目录的文件也必须保全。
+            var backSt = stat()
+            guard Darwin.fstatat(stageDirFD, "item", &backSt, AT_SYMLINK_NOFOLLOW) == 0,
+                  Self.statMatchesSnapshot(backSt, writtenSnapshot) else {
+                throw ConfigError.swapRecoveryUnconfirmed("换回 \(label) 时发生并发写入，已将冲突版本完整保留于 \(preservedPath)。")
+            }
+            try syncCommittedDirectory(parentFD, label: label)
+            keepStageDir = false
+            throw ConfigError.concurrentModification("\(label) 在最终校验后被外部修改，已无损恢复外部版本。")
+        }
+
+        throw ConfigError.swapRecoveryUnconfirmed("无法确认已换回 \(label)，已将外部版本完整保留于 \(preservedPath)。")
+    }
+
+    private func matchesDisplacedSwapFile(
+        _ expected: FileSnapshot, stageFD: Int32, label: String, revokingAuthorization: Bool
+    ) throws -> Bool {
+        guard let info = try authorizedKeysSwapEntry(in: stageFD, name: "item"),
+              info.isRegularFile, info.uid == Darwin.geteuid() else { return false }
+        if revokingAuthorization {
+            guard info == expected.info else { return false }
+            // 复用交换后的读取故障钩子，覆盖撤销时首次读取换下文件的路径。
+            if simulateRecoveredPublicationReadFailure?() == true {
+                throw ConfigError.fileOperationFailed("读取换下的授权文件失败（\(Self.posixErrorMessage(EIO))）。")
+            }
+        }
+        let snapshot = try captureSnapshot(inDirectoryFD: stageFD, fileName: "item", label: label)
+        return Self.snapshotsMatch(expected, snapshot)
+    }
+
     func authorizedKeysSwapEntry(in directoryFD: Int32, name: String) throws -> LStatInfo? {
         var st = stat()
         if Darwin.fstatat(directoryFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 { return LStatInfo(stat: st) }
@@ -23,8 +261,12 @@ extension CodexLocalSSHConfigurator {
         _ artifact: AuthorizedKeysSwapArtifact,
         parentFD: Int32,
         stageFD: Int32,
-        clearConfirmedRevocation: (() throws -> Void)? = nil
+        journal: AuthorizedKeysSwapJournal
     ) throws -> Bool {
+        if let confirmed = artifact.confirmedCleanup {
+            try finishAuthorizedKeysSwap(artifact, cleaning: confirmed, parentFD: parentFD, stageFD: stageFD, journal: journal)
+            return true
+        }
         let label = "~/.ssh/authorized_keys"
         let name = authorizedKeysURL.lastPathComponent
         let publication = artifact.publication
@@ -66,18 +308,112 @@ extension CodexLocalSSHConfigurator {
         try syncCommittedDirectory(parentFD, label: label)
         try stageSync.get()
         guard try verification.get() else { return false }
-        if staged != nil {
-            let current = try authorizedKeysSwapEntry(in: stageFD, name: "item")
-            guard try matchesAuthorizedKeysSwapVersion(versionToClean, entry: current, in: stageFD, name: "item") else { return false }
-            // 保留旧文件直到撤销已持久化清账，否则重启将无法区分已清理和外部隔离版本丢失。
-            if versionToClean != publication {
-                guard let clearConfirmedRevocation else { return false }
-                try clearConfirmedRevocation()
-            }
-            guard Darwin.unlinkat(stageFD, "item", 0) == 0 else { return false }
-            try syncCommittedDirectory(stageFD, label: artifact.directoryName)
-        }
+        try finishAuthorizedKeysSwap(artifact, cleaning: versionToClean, parentFD: parentFD, stageFD: stageFD, journal: journal)
         return true
+    }
+
+    func recoverAuthorizedKeysSwap(_ artifact: AuthorizedKeysSwapArtifact, journal: AuthorizedKeysSwapJournal) throws -> Bool {
+        let prefix = ".mimi-cas-"
+        let name = artifact.directoryName
+        let label = "~/.ssh/authorized_keys"
+        guard name.hasPrefix(prefix), UUID(uuidString: String(name.dropFirst(prefix.count))) != nil else {
+            throw ConfigError.swapRecoveryUnconfirmed("授权交换账本中的隔离目录名无效，请手工核对。")
+        }
+        if case .missing = try probePath(sshDirectory, label: "~/.ssh") {
+            try syncAuthorizedKeysDirectory()
+            try journal(artifact.directoryIdentity, nil)
+            return true
+        }
+        let parentFD = try openVerifiedParentDirectoryFD(for: authorizedKeysURL, label: label)
+        defer { Darwin.close(parentFD) }
+        let stageFD = Darwin.openat(parentFD, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+        if stageFD < 0, errno == ENOENT {
+            if let confirmed = artifact.confirmedCleanup {
+                try finishAuthorizedKeysSwap(artifact, cleaning: confirmed, parentFD: parentFD, stageFD: nil, journal: journal)
+                return true
+            }
+            let activeName = authorizedKeysURL.lastPathComponent
+            let active = try authorizedKeysSwapEntry(in: parentFD, name: activeName)
+            guard try !matchesAuthorizedKeysSwapVersion(artifact.publication, entry: active, in: parentFD, name: activeName) else {
+                throw ConfigError.swapRecoveryUnconfirmed("缺少授权交换隔离目录 ~/.ssh/\(name)，无法恢复此前的授权文件。")
+            }
+            try syncCommittedDirectory(parentFD, label: label)
+            try journal(artifact.directoryIdentity, nil)
+            return true
+        }
+        guard stageFD >= 0 else {
+            throw ConfigError.swapRecoveryUnconfirmed("无法打开授权交换隔离目录 ~/.ssh/\(name)，请手工核对。")
+        }
+        defer { Darwin.close(stageFD) }
+        var st = stat()
+        guard Darwin.fstat(stageFD, &st) == 0, st.st_uid == Darwin.geteuid(),
+              (st.st_mode & 0o7777) == 0o700, artifact.directoryIdentity.matches(st) else {
+            throw ConfigError.swapRecoveryUnconfirmed("授权交换隔离目录 ~/.ssh/\(name) 与账本不符，请手工核对。")
+        }
+        return try recoverAuthorizedKeysSwap(artifact, parentFD: parentFD, stageFD: stageFD, journal: journal)
+    }
+
+    func finishAuthorizedKeysSwap(
+        _ artifact: AuthorizedKeysSwapArtifact, cleaning version: AuthorizedKeysSwapArtifact.Version,
+        parentFD: Int32, stageFD: Int32?, journal: AuthorizedKeysSwapJournal
+    ) throws {
+        let name = artifact.directoryName
+        let label = "~/.ssh/authorized_keys"
+        let identity = artifact.directoryIdentity
+        var confirmed = artifact
+        confirmed.confirmedCleanup = version
+        do {
+            if artifact.confirmedCleanup == nil {
+                // 先记下可删除的确切版本。重试即使只剩空目录，也不需要再次交换授权文件。
+                try journal(identity, confirmed)
+                if simulateHardCrashPoint == .afterAuthorizedKeysSwapCleanupConfirmed {
+                    throw SimulatedHardCrashError(point: .afterAuthorizedKeysSwapCleanupConfirmed)
+                }
+            }
+            if let stageFD {
+                try verifyAuthorizedKeysSwapDirectory(name, identity: identity, parentFD: parentFD)
+                if let entry = try authorizedKeysSwapEntry(in: stageFD, name: "item") {
+                    guard try matchesAuthorizedKeysSwapVersion(version, entry: entry, in: stageFD, name: "item") else {
+                        throw ConfigError.swapRecoveryUnconfirmed("授权交换隔离项 ~/.ssh/\(name)/item 与已确认版本不符。")
+                    }
+                    let unlinkError = simulateUnlinkFailure?(label) == true ? EIO :
+                        (Darwin.unlinkat(stageFD, "item", 0) == 0 ? 0 : errno)
+                    guard unlinkError == 0 else {
+                        throw ConfigError.swapRecoveryUnconfirmed("删除授权交换隔离项失败：\(Self.posixErrorMessage(unlinkError))")
+                    }
+                }
+                try syncCommittedDirectory(stageFD, label: name)
+                try verifyAuthorizedKeysSwapDirectory(name, identity: identity, parentFD: parentFD)
+                guard Darwin.unlinkat(parentFD, name, AT_REMOVEDIR) == 0 else {
+                    throw ConfigError.swapRecoveryUnconfirmed("删除授权交换隔离目录失败：\(Self.posixErrorMessage())")
+                }
+            } else if try authorizedKeysSwapEntry(in: parentFD, name: name) != nil {
+                throw ConfigError.swapRecoveryUnconfirmed("授权交换隔离目录 ~/.ssh/\(name) 已被替换。")
+            }
+            try syncCommittedDirectory(parentFD, label: label)
+            do {
+                try journal(identity, nil)
+            } catch ConfigError.committedDirectorySyncFailed(let detail) {
+                // 清账的改名已可见但同步失败。尽力写回确认记录，让下次可从已删目录处续做。
+                try? journal(identity, confirmed)
+                throw ConfigError.committedDirectorySyncFailed(detail)
+            }
+        } catch let crash as SimulatedHardCrashError {
+            throw crash
+        } catch ConfigError.committedDirectorySyncFailed(let detail) {
+            throw ConfigError.committedDirectorySyncFailed(detail)
+        } catch {
+            throw ConfigError.swapRecoveryUnconfirmed("无法完成授权交换清理 ~/.ssh/\(name)：\(error.localizedDescription)")
+        }
+    }
+
+    private func verifyAuthorizedKeysSwapDirectory(_ name: String, identity: FileIdentity, parentFD: Int32) throws {
+        var st = stat()
+        guard Darwin.fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == Darwin.geteuid(),
+              (st.st_mode & 0o7777) == 0o700, identity.matches(st) else {
+            throw ConfigError.swapRecoveryUnconfirmed("授权交换隔离目录 ~/.ssh/\(name) 与账本不符。")
+        }
     }
 
     private func verifyRestoredAuthorizedKeys(
@@ -124,7 +460,7 @@ extension CodexLocalSSHConfigurator {
         expectedKeyBody: String?,
         addedLeadingNewline: Bool,
         trackedBodies: [String],
-        journalAuthorizedKeysSwap: @escaping (AuthorizedKeysSwapArtifact?) throws -> Void
+        journalAuthorizedKeysSwap: @escaping AuthorizedKeysSwapJournal
     ) throws -> AuthorizedKeysRemovalOutcome {
         let snapshot = try captureSnapshot(of: authorizedKeysURL, label: "~/.ssh/authorized_keys")
         guard snapshot.exists else {

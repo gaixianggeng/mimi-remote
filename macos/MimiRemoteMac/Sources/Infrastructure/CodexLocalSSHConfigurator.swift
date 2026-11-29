@@ -40,6 +40,7 @@ struct CodexLocalSSHConfigurator: Sendable {
     enum HardCrashSimulationPoint: Sendable {
         case afterAuthorizedKeysCommit
         case afterAuthorizedKeysRevocationSwap
+        case afterAuthorizedKeysSwapCleanupConfirmed
         case afterKnownHostsCommit
         case afterStageQuarantineMove
         case afterFileQuarantineMove
@@ -76,6 +77,10 @@ struct CodexLocalSSHConfigurator: Sendable {
             self.ino = UInt64(ino)
         }
 
+        func matches(_ info: LStatInfo) -> Bool {
+            self == FileIdentity(dev: info.dev, ino: info.ino)
+        }
+
         func matches(_ st: stat) -> Bool {
             Int64(st.st_dev) == dev && UInt64(st.st_ino) == ino
         }
@@ -84,12 +89,18 @@ struct CodexLocalSSHConfigurator: Sendable {
     /// 本次首次配置独占创建的密钥暂存目录及文件 inode 记录，调用 ssh-keygen 前先登记目录 inode，生成后补全文件 inode；
     /// 清理移入隔离目录前同时持久化隔离目录名与 `(dev, ino)`，确保中断恢复时可复核真实 inode 而不漏清或误删。
     struct StagedKeyArtifact: Codable, Equatable, Sendable {
+        struct FileCleanup: Codable, Equatable, Sendable {
+            let originalName: String
+            let isolatedName: String
+            let identity: FileIdentity
+        }
         var directoryName: String
         var directoryIdentity: FileIdentity
         var privateKeyIdentity: FileIdentity?
         var publicKeyIdentity: FileIdentity?
         var quarantineDirectoryName: String? = nil
         var quarantineDirectoryIdentity: FileIdentity? = nil
+        var fileCleanup: FileCleanup? = nil
     }
 
     /// 已移入独占隔离目录等待删除的单个托管文件记录：在 `renameatx_np` 之前持久化，确保崩溃或 `unlink` 失败后可复核 inode 与指纹并回收。
@@ -116,6 +127,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         let publishedVersion: FileVersionFingerprint
         let publishedAccessVersion: FileVersionFingerprint
         var expectedDisplaced: Version? = nil
+        var confirmedCleanup: Version? = nil
 
         var publication: Version {
             Version(info: publishedInfo, data: publishedVersion, access: publishedAccessVersion)
@@ -183,6 +195,9 @@ struct CodexLocalSSHConfigurator: Sendable {
         var knownHostsConflict: Bool = false
         /// 本次独占创建并已记录 inode 的 `~/.ssh/mimi/.mimi-keygen-*` 暂存产物。
         var stagedKeyArtifacts: [StagedKeyArtifact] = []
+        // 首次发布未完成时，恢复按暂存 inode 和公钥指纹辨认已发布的文件。
+        var pendingKeyIdentities: [String: FileIdentity]? = nil
+        var mimiDirectoryIdentity: FileIdentity? = nil
         /// 隔离删除前已入账的单文件隔离记录，确保崩溃或 `unlink` 失败后重试能回收滞留隔离文件。
         var quarantinedFileArtifacts: [QuarantinedFileArtifact] = []
         // 保留旧账本的单条记录格式，只有同时存在多个未决交换时才写入数组。
@@ -210,7 +225,9 @@ struct CodexLocalSSHConfigurator: Sendable {
             knownHostsConflict: Bool = false,
             stagedKeyArtifacts: [StagedKeyArtifact] = [],
             quarantinedFileArtifacts: [QuarantinedFileArtifact] = [],
-            pendingTransaction: PendingTransaction? = nil
+            pendingTransaction: PendingTransaction? = nil,
+            pendingKeyIdentities: [String: FileIdentity]? = nil,
+            mimiDirectoryIdentity: FileIdentity? = nil
         ) {
             self.version = version
             self.keyFingerprint = keyFingerprint
@@ -229,6 +246,8 @@ struct CodexLocalSSHConfigurator: Sendable {
             self.stagedKeyArtifacts = stagedKeyArtifacts
             self.quarantinedFileArtifacts = quarantinedFileArtifacts
             self.pendingTransaction = pendingTransaction
+            self.pendingKeyIdentities = pendingKeyIdentities
+            self.mimiDirectoryIdentity = mimiDirectoryIdentity
         }
 
         enum CodingKeys: String, CodingKey {
@@ -250,6 +269,8 @@ struct CodexLocalSSHConfigurator: Sendable {
             case quarantinedFileArtifacts
             case authorizedKeysSwap
             case pendingTransaction
+            case pendingKeyIdentities
+            case mimiDirectoryIdentity
         }
 
         init(from decoder: Decoder) throws {
@@ -272,6 +293,8 @@ struct CodexLocalSSHConfigurator: Sendable {
             quarantinedFileArtifacts = try container.decodeIfPresent([QuarantinedFileArtifact].self, forKey: .quarantinedFileArtifacts) ?? []
             authorizedKeysSwap = try container.decodeIfPresent(SwapJournal.self, forKey: .authorizedKeysSwap)
             pendingTransaction = try container.decodeIfPresent(PendingTransaction.self, forKey: .pendingTransaction)
+            pendingKeyIdentities = try container.decodeIfPresent([String: FileIdentity].self, forKey: .pendingKeyIdentities)
+            mimiDirectoryIdentity = try container.decodeIfPresent(FileIdentity.self, forKey: .mimiDirectoryIdentity)
         }
 
         var effectiveKeyFingerprint: String? {
@@ -366,7 +389,9 @@ struct CodexLocalSSHConfigurator: Sendable {
                 stagedKeyArtifacts.isEmpty &&
                 quarantinedFileArtifacts.isEmpty &&
                 authorizedKeysSwaps.isEmpty &&
-                pendingTransaction == nil
+                pendingTransaction == nil &&
+                pendingKeyIdentities == nil &&
+                mimiDirectoryIdentity == nil
         }
     }
 
@@ -559,6 +584,9 @@ struct CodexLocalSSHConfigurator: Sendable {
     let afterVerifyBeforeCommit: CommitHook?
     let afterVerifyBeforeDelete: CommitHook?
     let afterStageQuarantineMove: CommitHook?
+    let afterStagedKeyCleanupScan: CommitHook?
+    let afterStagedKeyPublication: CommitHook?
+    let forceStagedKeyLinkPublication: Bool
     let afterFileQuarantineMove: CommitHook?
     let simulateUnlinkFailure: (@Sendable (_ label: String) -> Bool)?
     let simulateRecoveredPublicationReadFailure: (@Sendable () -> Bool)?
@@ -577,6 +605,9 @@ struct CodexLocalSSHConfigurator: Sendable {
         afterVerifyBeforeCommit: CommitHook? = nil,
         afterVerifyBeforeDelete: CommitHook? = nil,
         afterStageQuarantineMove: CommitHook? = nil,
+        afterStagedKeyCleanupScan: CommitHook? = nil,
+        afterStagedKeyPublication: CommitHook? = nil,
+        forceStagedKeyLinkPublication: Bool = false,
         afterFileQuarantineMove: CommitHook? = nil,
         simulateUnlinkFailure: (@Sendable (_ label: String) -> Bool)? = nil,
         simulateRecoveredPublicationReadFailure: (@Sendable () -> Bool)? = nil,
@@ -598,6 +629,9 @@ struct CodexLocalSSHConfigurator: Sendable {
         self.afterVerifyBeforeCommit = afterVerifyBeforeCommit
         self.afterVerifyBeforeDelete = afterVerifyBeforeDelete
         self.afterStageQuarantineMove = afterStageQuarantineMove
+        self.afterStagedKeyCleanupScan = afterStagedKeyCleanupScan
+        self.afterStagedKeyPublication = afterStagedKeyPublication
+        self.forceStagedKeyLinkPublication = forceStagedKeyLinkPublication
         self.afterFileQuarantineMove = afterFileQuarantineMove
         self.simulateUnlinkFailure = simulateUnlinkFailure
         self.simulateRecoveredPublicationReadFailure = simulateRecoveredPublicationReadFailure
@@ -660,7 +694,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             if !state.isEmpty {
                 result.hasPersistedManagedState = true
             }
-            if state.pendingTransaction != nil || !state.authorizedKeysSwaps.isEmpty ||
+            if state.pendingTransaction != nil || state.pendingKeyIdentities != nil || !state.authorizedKeysSwaps.isEmpty ||
                 !state.stagedKeyArtifacts.isEmpty || !state.quarantinedFileArtifacts.isEmpty {
                 result.hasPendingTransaction = true
             }
@@ -1085,8 +1119,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         // 生成 Ed25519 密钥对，校验后把文件 inode 与完整 WAL 落盘，绝不产生任何额外私钥副本。
         // =========================================================================
         let createdSSHDirectory = try ensureSSHDirectory()
-        let createdMimiDirectory = try ensureMimiSSHDirectory()
-        try ensureStateDirectory()
+        let mimiDirectoryIdentity = try ensureMimiSSHDirectory()
 
         let plannedMimiConfigData = Data(candidateMimiConfigText.utf8)
         let plannedMimiConfigVersion = FileVersionFingerprint.from(data: plannedMimiConfigData)
@@ -1098,14 +1131,13 @@ struct CodexLocalSSHConfigurator: Sendable {
             let staged = try await stageFreshKeyPairAndPersistWAL(
                 plannedAuthorizedKeyAddedLeadingNewline: plannedAuthAddedLeadingNewline,
                 plannedUsername: trimmedUser,
-                plannedMimiConfigVersion: plannedMimiConfigVersion
+                plannedMimiConfigVersion: plannedMimiConfigVersion,
+                mimiDirectoryIdentity: mimiDirectoryIdentity
             )
             stagedKeyBundle = staged.bundle
             intentState = staged.intentState
         } catch {
-            if createdMimiDirectory {
-                removeDirectoryIfEmpty(mimiSSHDirectory, label: "~/.ssh/mimi")
-            }
+            _ = removeOwnedMimiSSHDirectoryIfEmpty(mimiDirectoryIdentity)
             throw error
         }
         let plannedAuthEntry = Self.formatManagedAuthorizedKeyEntry(publicKeyBody: stagedKeyBundle.publicKeyBody)
@@ -1115,7 +1147,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         // =========================================================================
         var rollback = RollbackRecord(
             createdSSHDirectory: createdSSHDirectory,
-            createdMimiDirectory: createdMimiDirectory
+            mimiDirectoryIdentity: mimiDirectoryIdentity
         )
         var trackedStagedArtifact = stagedKeyBundle.artifact
         let persistStagedQuarantine: (StagedKeyArtifact) throws -> Void = { updated in
@@ -1133,6 +1165,9 @@ struct CodexLocalSSHConfigurator: Sendable {
                 persistQuarantine: persistStagedQuarantine
             )
             trackedStagedArtifact = initialStageCleanup.artifact
+            guard initialStageCleanup.cleaned else {
+                throw ConfigError.fileOperationFailed("未能清理残留密钥暂存目录，已保留隔离项供撤销时核对。")
+            }
 
             // 2b. 独占新建 `~/.ssh/mimi/config`（0600）
             let writtenMimiSnapshot = try publishExclusiveNewFile(
@@ -1194,7 +1229,8 @@ struct CodexLocalSSHConfigurator: Sendable {
                 managedUsername: trimmedUser,
                 mimiConfigVersion: plannedMimiConfigVersion,
                 managedKnownHosts: false,
-                knownHostsVersion: nil
+                knownHostsVersion: nil,
+                mimiDirectoryIdentity: mimiDirectoryIdentity
             )
 
             let composed = Self.appendAuthorizedKeyEntry(plannedAuthEntry, to: latestAuthText)
@@ -1207,9 +1243,11 @@ struct CodexLocalSSHConfigurator: Sendable {
                 mode: authTargetMode,
                 expectedSnapshot: latestAuthSnapshot,
                 label: "~/.ssh/authorized_keys",
-                journalAuthorizedKeysSwap: { artifact in
-                    intentState.authorizedKeysSwaps = artifact.map { [$0] } ?? []
-                    try saveManagedState(intentState, invokeHook: false)
+                journalAuthorizedKeysSwap: { identity, artifact in
+                    var next = intentState
+                    next.updateAuthorizedKeysSwap(identity, artifact: artifact)
+                    try saveManagedState(next, invokeHook: false)
+                    intentState = next
                 }
             )
             rollback.wroteAuthorizedKeys = true
@@ -1308,6 +1346,9 @@ struct CodexLocalSSHConfigurator: Sendable {
         } catch let crash as SimulatedHardCrashError {
             // 仅测试崩溃模拟：跳过内存回滚与暂存清理，直接模拟进程被 SIGKILL 终止后的落盘现场。
             throw crash
+        } catch let error as StagedKeyPublicationUnconfirmed {
+            // 发布已发生，仅依靠预写账本识别文件，避免回滚把未经核验的同名文件当作本次产物。
+            throw ConfigError.conflictingKeyFiles(error.detail)
         } catch ConfigError.swapRecoveryUnconfirmed(let detail) {
             // 交换可能已发布授权行，但内存回滚尚无写入快照。保留完整 WAL 供下次撤销。
             throw ConfigError.swapRecoveryUnconfirmed(detail)
@@ -1352,7 +1393,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         knownHostsSnapshot: FileSnapshot,
         verifyConnection: Bool
     ) async throws {
-        if previousState.pendingTransaction != nil || !previousState.authorizedKeysSwaps.isEmpty ||
+        if previousState.pendingTransaction != nil || previousState.pendingKeyIdentities != nil || !previousState.authorizedKeysSwaps.isEmpty ||
             !previousState.stagedKeyArtifacts.isEmpty || !previousState.quarantinedFileArtifacts.isEmpty {
             throw ConfigError.conflictingKeyFiles(
                 "检测到上次本机 SSH 配置未完成或存在残留暂存/隔离记录，请先点击「移除本机 SSH 配置」清理后再重新配置。"
@@ -1500,68 +1541,24 @@ struct CodexLocalSSHConfigurator: Sendable {
         guard Self.containsValidKnownHostEntry(in: desiredData, expectedHostAlias: Self.hostAlias) else {
             throw ConfigError.verificationFailed("独立主机信任文件内容为空或缺少 \(Self.hostAlias) 的有效主机公钥，已拒绝提交。")
         }
-        _ = try ensureMimiSSHDirectory()
-        try validateRegularFileIfPresent(knownHostsURL, label: "~/.ssh/mimi/\(Self.knownHostsFileName)")
+        let label = "~/.ssh/mimi/\(Self.knownHostsFileName)"
+        guard let directory = try validateDirectoryIfPresent(mimiSSHDirectory, label: "~/.ssh/mimi"),
+              rollback.mimiDirectoryIdentity?.matches(directory) != false else {
+            throw ConfigError.concurrentModification("~/.ssh/mimi 在提交主机信任文件前已消失或被替换。")
+        }
+        try ensureNotGroupOrWorldWritable(directory, label: "~/.ssh/mimi", reason: "请核对目录权限后重试。")
+        try validateRegularFileIfPresent(knownHostsURL, label: label)
 
         let writtenSnapshot = try publishExclusiveNewFile(
             desiredData,
             to: knownHostsURL,
             mode: 0o600,
-            label: "~/.ssh/mimi/\(Self.knownHostsFileName)",
+            label: label,
             invokeHook: true,
-            reportExistAsConcurrentModification: true
+            reportExistAsConcurrentModification: true,
+            expectedParent: FileIdentity(dev: directory.dev, ino: directory.ino)
         )
         rollback.knownHostsMutation = .created(writtenSnapshot: writtenSnapshot)
-    }
-
-    static func authorizedKeysAccessVersion(_ snapshot: FileSnapshot) throws -> FileVersionFingerprint {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        return .from(data: try encoder.encode(snapshot.metadata))
-    }
-
-    private func recoverAuthorizedKeysSwap(
-        _ artifact: AuthorizedKeysSwapArtifact, clearConfirmedRevocation: @escaping () throws -> Void
-    ) throws -> Bool {
-        let prefix = ".mimi-cas-"
-        let name = artifact.directoryName
-        let label = "~/.ssh/authorized_keys"
-        guard name.hasPrefix(prefix), UUID(uuidString: String(name.dropFirst(prefix.count))) != nil else {
-            throw ConfigError.swapRecoveryUnconfirmed("授权交换账本中的隔离目录名无效，请手工核对。")
-        }
-        if case .missing = try probePath(sshDirectory, label: "~/.ssh") {
-            try syncAuthorizedKeysDirectory()
-            return true
-        }
-        let parentFD = try openVerifiedParentDirectoryFD(for: authorizedKeysURL, label: label)
-        defer { Darwin.close(parentFD) }
-        let stageFD = Darwin.openat(parentFD, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
-        if stageFD < 0, errno == ENOENT {
-            let activeName = authorizedKeysURL.lastPathComponent
-            let active = try authorizedKeysSwapEntry(in: parentFD, name: activeName)
-            guard try !matchesAuthorizedKeysSwapVersion(artifact.publication, entry: active, in: parentFD, name: activeName) else {
-                throw ConfigError.swapRecoveryUnconfirmed("缺少授权交换隔离目录 ~/.ssh/\(name)，无法恢复此前的授权文件。")
-            }
-            try syncCommittedDirectory(parentFD, label: label)
-            return true
-        }
-        guard stageFD >= 0 else {
-            throw ConfigError.swapRecoveryUnconfirmed("无法打开授权交换隔离目录 ~/.ssh/\(name)，请手工核对。")
-        }
-        defer { Darwin.close(stageFD) }
-        var st = stat()
-        guard Darwin.fstat(stageFD, &st) == 0, st.st_uid == Darwin.geteuid(),
-              (st.st_mode & 0o7777) == 0o700, artifact.directoryIdentity.matches(st) else {
-            throw ConfigError.swapRecoveryUnconfirmed("授权交换隔离目录 ~/.ssh/\(name) 与账本不符，请手工核对。")
-        }
-        guard try recoverAuthorizedKeysSwap(
-            artifact, parentFD: parentFD, stageFD: stageFD, clearConfirmedRevocation: clearConfirmedRevocation
-        ) else { return false }
-        guard Darwin.fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
-              artifact.directoryIdentity.matches(st) else { return false }
-        guard Darwin.unlinkat(parentFD, name, AT_REMOVEDIR) == 0 else { return false }
-        try syncCommittedDirectory(parentFD, label: label)
-        return true
     }
 
     private func removeLocked() async throws {
@@ -1624,23 +1621,22 @@ struct CodexLocalSSHConfigurator: Sendable {
         if sshDirectorySafe {
             // 必须先恢复实际换下的授权文件，否则仅删 Mimi 行可能让外部已撤销的旧授权继续生效。
             var canRemoveTrackedAuthorization = true
+            let journalSwap: AuthorizedKeysSwapJournal = { identity, artifact in
+                var next = state
+                next.updateAuthorizedKeysSwap(identity, artifact: artifact)
+                try saveManagedState(next, invokeHook: false)
+                state = next
+            }
             for artifact in state.authorizedKeysSwaps.reversed() {
                 do {
-                    var cleared = false
-                    if try recoverAuthorizedKeysSwap(artifact, clearConfirmedRevocation: {
-                        var next = state
-                        next.authorizedKeysSwaps.removeLast()
-                        try saveManagedState(next)
-                        state = next
-                        cleared = true
-                    }) {
-                        if !cleared { state.authorizedKeysSwaps.removeLast() }
-                    } else {
+                    if try !recoverAuthorizedKeysSwap(artifact, journal: journalSwap) {
                         errors.append(.swapRecoveryUnconfirmed(
                             "无法解决 ~/.ssh/authorized_keys 的交换冲突，请核对隔离目录 ~/.ssh/\(artifact.directoryName) 与当前授权文件。"
                         ))
                         break
                     }
+                } catch let crash as SimulatedHardCrashError {
+                    throw crash
                 } catch let error as ConfigError {
                     canRemoveTrackedAuthorization = false
                     errors.append(error)
@@ -1704,17 +1700,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                             expectedKeyBody: state.effectiveAuthorizedKeyBody,
                             addedLeadingNewline: state.authorizedKeyAddedLeadingNewline,
                             trackedBodies: trackedBodies,
-                            journalAuthorizedKeysSwap: { artifact in
-                                var next = state
-                                if let artifact {
-                                    next.authorizedKeysSwaps.append(artifact)
-                                    state = next
-                                } else {
-                                    next.authorizedKeysSwaps.removeLast()
-                                }
-                                try saveManagedState(next, invokeHook: false)
-                                state = next
-                            }
+                            journalAuthorizedKeysSwap: journalSwap
                         )
                         if state.authorizedKeysSwaps.isEmpty {
                             state.authorizedKeyEntry = nil
@@ -1744,6 +1730,8 @@ struct CodexLocalSSHConfigurator: Sendable {
                 switch try probePath(mimiSSHDirectory, label: "~/.ssh/mimi") {
                 case .missing:
                     mimiDirPresent = false
+                    state.mimiDirectoryIdentity = nil
+                    state.pendingKeyIdentities = nil
                     state.keyFingerprint = nil
                     state.publicKeyBody = nil
                     state.stagedKeyArtifacts = []
@@ -1784,6 +1772,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                             ($0.originalFileName == Self.keyFileName || $0.originalFileName == "\(Self.keyFileName).pub")
                     }
                     if removedKeys && !hasStrandedKeyQuarantine {
+                        state.pendingKeyIdentities = nil
                         state.keyFingerprint = nil
                         state.publicKeyBody = nil
                     }
@@ -1930,8 +1919,12 @@ struct CodexLocalSSHConfigurator: Sendable {
                     errors.append(.fileOperationFailed(error.localizedDescription))
                 }
 
-                // 6. 仅当 ~/.ssh/mimi 目录已空时安全移除空目录。
-                removeDirectoryIfEmpty(mimiSSHDirectory, label: "~/.ssh/mimi")
+                // 仅清理 Mimi 自己创建的空目录。其他托管项均清理后，可交还仍非空的目录。
+                let identity = state.mimiDirectoryIdentity
+                state.mimiDirectoryIdentity = nil
+                if !removeOwnedMimiSSHDirectoryIfEmpty(identity), !state.isEmpty {
+                    state.mimiDirectoryIdentity = identity
+                }
             }
         }
 

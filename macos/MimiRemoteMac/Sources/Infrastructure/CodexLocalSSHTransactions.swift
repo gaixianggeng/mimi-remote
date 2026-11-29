@@ -33,7 +33,8 @@ extension CodexLocalSSHConfigurator {
     func stageFreshKeyPairAndPersistWAL(
         plannedAuthorizedKeyAddedLeadingNewline: Bool,
         plannedUsername: String,
-        plannedMimiConfigVersion: FileVersionFingerprint
+        plannedMimiConfigVersion: FileVersionFingerprint,
+        mimiDirectoryIdentity: FileIdentity?
     ) async throws -> (bundle: StagedKeyPairBundle, intentState: ManagedState) {
         let dirName = "\(Self.keyStagingDirectoryPrefix)\(UUID().uuidString)"
         guard Self.isValidStagedKeyDirectoryName(dirName) else {
@@ -42,6 +43,12 @@ extension CodexLocalSSHConfigurator {
 
         let mimiDirFD = try openVerifiedParentDirectoryFD(for: privateKeyURL, label: "~/.ssh/mimi")
         defer { Darwin.close(mimiDirFD) }
+        if let mimiDirectoryIdentity {
+            var st = stat()
+            guard Darwin.fstat(mimiDirFD, &st) == 0, mimiDirectoryIdentity.matches(st) else {
+                throw ConfigError.concurrentModification("~/.ssh/mimi 在暂存密钥前已被替换。")
+            }
+        }
 
         // 1. 独占创建 staging 目录（遇 EEXIST 立即失败，不登记、不删除任何已有目录）。
         guard Darwin.mkdirat(mimiDirFD, dirName, 0o700) == 0 else {
@@ -75,7 +82,7 @@ extension CodexLocalSSHConfigurator {
 
         // 2. 调用 ssh-keygen 写盘前，先把独占创建的 staging 目录 inode 落盘登记。
         do {
-            try saveManagedState(ManagedState(stagedKeyArtifacts: [preKeygenArtifact]), invokeHook: false)
+            try saveManagedState(ManagedState(stagedKeyArtifacts: [preKeygenArtifact], mimiDirectoryIdentity: mimiDirectoryIdentity), invokeHook: false)
         } catch ConfigError.committedDirectorySyncFailed(let detail) {
             throw ConfigError.committedDirectorySyncFailed(detail)
         } catch {
@@ -156,7 +163,7 @@ extension CodexLocalSSHConfigurator {
 
             let pubFD = Darwin.openat(stageFD, pubFileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
             guard pubFD >= 0 else {
-                try? saveManagedState(ManagedState(stagedKeyArtifacts: [cleanupArtifact]), invokeHook: false)
+                try? saveManagedState(ManagedState(stagedKeyArtifacts: [cleanupArtifact], mimiDirectoryIdentity: mimiDirectoryIdentity), invokeHook: false)
                 throw ConfigError.keyGenerationFailed("未能在暂存目录打开新建公钥：\(Self.posixErrorMessage())")
             }
             let publicSnapshot: FileSnapshot
@@ -189,7 +196,7 @@ extension CodexLocalSSHConfigurator {
             )
             cleanupArtifact = artifact
             // 立即将双文件确切 inode 持久化落盘，保证后续校验或写入失败时能精准证明归属。
-            try saveManagedState(ManagedState(stagedKeyArtifacts: [artifact]), invokeHook: false)
+            try saveManagedState(ManagedState(stagedKeyArtifacts: [artifact], mimiDirectoryIdentity: mimiDirectoryIdentity), invokeHook: false)
 
             Darwin.close(stageFD)
             stageClosed = true
@@ -222,7 +229,9 @@ extension CodexLocalSSHConfigurator {
                     plannedMimiConfigVersion: plannedMimiConfigVersion,
                     plannedKnownHostsVersion: nil,
                     stagedKeyArtifact: artifact
-                )
+                ),
+                pendingKeyIdentities: [Self.keyFileName: privIdentity, pubFileName: pubIdentity],
+                mimiDirectoryIdentity: mimiDirectoryIdentity
             )
             try saveManagedState(intentState, invokeHook: false)
 
@@ -248,7 +257,7 @@ extension CodexLocalSSHConfigurator {
                 cleanupArtifact,
                 persistQuarantine: { updated in
                     cleanupArtifact = updated
-                    try saveManagedState(ManagedState(stagedKeyArtifacts: [updated]), invokeHook: false)
+                    try saveManagedState(ManagedState(stagedKeyArtifacts: [updated], mimiDirectoryIdentity: mimiDirectoryIdentity), invokeHook: false)
                 }
             )) ?? StagedCleanupResult(cleaned: false, artifact: cleanupArtifact)
             if cleanupResult.cleaned {
@@ -256,7 +265,7 @@ extension CodexLocalSSHConfigurator {
                 throw error
             }
             // 保守保留无法以已记录 inode 证明归属的文件，不删不覆盖，并明确提示用户手工核对。
-            try? saveManagedState(ManagedState(stagedKeyArtifacts: [cleanupResult.artifact]), invokeHook: false)
+            try? saveManagedState(ManagedState(stagedKeyArtifacts: [cleanupResult.artifact], mimiDirectoryIdentity: mimiDirectoryIdentity), invokeHook: false)
             let stagingPath = mimiSSHDirectory.appendingPathComponent(dirName, isDirectory: true).path
             if case ConfigError.conflictingKeyFiles(let detail) = error {
                 throw ConfigError.conflictingKeyFiles(
@@ -326,19 +335,82 @@ extension CodexLocalSSHConfigurator {
         return true
     }
 
-    /// 仅删除已记录确切 `(dev, ino)` 且刚通过 `verifyStagedDirectoryContents` 核验的密钥/公钥条目。
-    private func unlinkRecordedStagedKeyFiles(in stageFD: Int32, artifact: StagedKeyArtifact) -> Bool {
-        let recordedFiles: [(String, FileIdentity?)] = [
+    private func cleanupStagedKeyFiles(
+        stageFD: Int32, quarantineFD: Int32, directory: URL, artifact: inout StagedKeyArtifact,
+        persist: ((StagedKeyArtifact) throws -> Void)?
+    ) throws -> Bool {
+        let files = [
             (Self.keyFileName, artifact.privateKeyIdentity),
             ("\(Self.keyFileName).pub", artifact.publicKeyIdentity),
         ]
-        for (fileName, identity) in recordedFiles {
-            guard identity != nil else { continue }
-            if Darwin.unlinkat(stageFD, fileName, 0) != 0 && errno != ENOENT {
+
+        func finishFile(_ file: StagedKeyArtifact.FileCleanup) throws -> Bool {
+            // 先同步移动，再在紧邻 unlink 的位置核验实际目录项。
+            try syncCommittedDirectory(stageFD, label: artifact.directoryName)
+            try syncCommittedDirectory(quarantineFD, label: directory.lastPathComponent)
+            var st = stat()
+            var restoredConflict = false
+            if Darwin.fstatat(quarantineFD, file.isolatedName, &st, AT_SYMLINK_NOFOLLOW) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == Darwin.geteuid(), file.identity.matches(st) {
+                    guard simulateUnlinkFailure?(file.originalName) != true,
+                          Darwin.unlinkat(quarantineFD, file.isolatedName, 0) == 0 else { return false }
+                } else {
+                    // 扫描后换入的目录项归外部所有。原名被占用时，隔离项仍由账本定位。
+                    guard Darwin.renameatx_np(quarantineFD, file.isolatedName, stageFD, file.originalName, UInt32(RENAME_EXCL)) == 0 else {
+                        return false
+                    }
+                    restoredConflict = true
+                }
+            } else if errno != ENOENT {
                 return false
             }
+            // 同时保留原名和隔离名，直至移动、还原或删除已在两个目录同步。
+            if restoredConflict {
+                try syncCommittedDirectory(stageFD, label: artifact.directoryName)
+            }
+            try syncCommittedDirectory(quarantineFD, label: directory.lastPathComponent)
+            var updated = artifact
+            updated.fileCleanup = nil
+            try persist?(updated)
+            artifact = updated
+            return !restoredConflict
+        }
+
+        if let file = artifact.fileCleanup {
+            guard files.contains(where: { $0.0 == file.originalName && $0.1 == file.identity }),
+                  UUID(uuidString: file.isolatedName) != nil,
+                  try finishFile(file) else { return false }
+        }
+        guard verifyStagedDirectoryContents(stageFD: stageFD, artifact: artifact) else { return false }
+        try afterStagedKeyCleanupScan?(directory.appendingPathComponent("dir", isDirectory: true))
+        for (name, identity) in files {
+            guard let identity else { continue }
+            var st = stat()
+            if Darwin.fstatat(stageFD, name, &st, AT_SYMLINK_NOFOLLOW) != 0 {
+                guard errno == ENOENT else { return false }
+                continue
+            }
+            let file = StagedKeyArtifact.FileCleanup(originalName: name, isolatedName: UUID().uuidString, identity: identity)
+            // 独占隔离名先入账，移动后才按真实 inode 判定归属。
+            var updated = artifact
+            updated.fileCleanup = file
+            try persist?(updated)
+            artifact = updated
+            if Darwin.renameatx_np(stageFD, name, quarantineFD, file.isolatedName, UInt32(RENAME_EXCL)) == 0 {
+                try afterFileQuarantineMove?(directory)
+            } else if errno != ENOENT {
+                return false
+            }
+            guard try finishFile(file) else { return false }
         }
         return true
+    }
+
+    private func removeRecordedStagedDirectory(parentFD: Int32, name: String, identity: FileIdentity) -> Bool {
+        var st = stat()
+        guard Darwin.fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT }
+        guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == Darwin.geteuid(), identity.matches(st) else { return false }
+        return Darwin.unlinkat(parentFD, name, AT_REMOVEDIR) == 0
     }
 
     /// 兼容无持久化回调的直接调用入口（主要用于单元测试直接校验 inode 防护）。
@@ -399,29 +471,36 @@ extension CodexLocalSSHConfigurator {
 
                 let recoveredStageFD = Darwin.openat(existingQFD, "dir", O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
                 if recoveredStageFD >= 0 {
-                    var recoveredStageSt = stat()
-                    let verified = Darwin.fstat(recoveredStageFD, &recoveredStageSt) == 0 &&
-                        (recoveredStageSt.st_mode & S_IFMT) == S_IFDIR &&
-                        recoveredStageSt.st_uid == currentUID &&
-                        workingArtifact.directoryIdentity.matches(recoveredStageSt) &&
-                        verifyStagedDirectoryContents(stageFD: recoveredStageFD, artifact: workingArtifact)
-                    guard verified else {
-                        Darwin.close(recoveredStageFD)
+                    let cleaned: Bool
+                    do {
+                        defer { Darwin.close(recoveredStageFD) }
+                        var recoveredStageSt = stat()
+                        cleaned = try Darwin.fstat(recoveredStageFD, &recoveredStageSt) == 0 &&
+                            recoveredStageSt.st_uid == currentUID &&
+                            workingArtifact.directoryIdentity.matches(recoveredStageSt) &&
+                            cleanupStagedKeyFiles(
+                                stageFD: recoveredStageFD, quarantineFD: existingQFD,
+                                directory: mimiSSHDirectory.appendingPathComponent(recordedQDirName, isDirectory: true),
+                                artifact: &workingArtifact, persist: persistQuarantine
+                            )
+                    } catch {
+                        Darwin.close(existingQFD)
+                        throw error
+                    }
+                    guard cleaned else {
                         Darwin.close(existingQFD)
                         return StagedCleanupResult(cleaned: false, artifact: workingArtifact)
                     }
-                    let filesUnlinked = unlinkRecordedStagedKeyFiles(in: recoveredStageFD, artifact: workingArtifact)
-                    Darwin.close(recoveredStageFD)
-                    guard filesUnlinked else {
-                        Darwin.close(existingQFD)
-                        return StagedCleanupResult(cleaned: false, artifact: workingArtifact)
-                    }
-                    let removedInner = Darwin.unlinkat(existingQFD, "dir", AT_REMOVEDIR) == 0 || errno == ENOENT
+                    let removedInner = removeRecordedStagedDirectory(
+                        parentFD: existingQFD, name: "dir", identity: workingArtifact.directoryIdentity
+                    )
                     Darwin.close(existingQFD)
                     guard removedInner else {
                         return StagedCleanupResult(cleaned: false, artifact: workingArtifact)
                     }
-                    let removedOuter = Darwin.unlinkat(parentFD, recordedQDirName, AT_REMOVEDIR) == 0 || errno == ENOENT
+                    let removedOuter = removeRecordedStagedDirectory(
+                        parentFD: parentFD, name: recordedQDirName, identity: recordedQIdentity
+                    )
                     guard removedOuter else {
                         return StagedCleanupResult(cleaned: false, artifact: workingArtifact)
                     }
@@ -433,7 +512,7 @@ extension CodexLocalSSHConfigurator {
                     Darwin.close(existingQFD)
                     if innerErr == ENOENT {
                         // 可能在登记隔离目录后、移入 dir 前中断：隔离目录应为空，仅移除空隔离目录后继续处理原路径。
-                        if Darwin.unlinkat(parentFD, recordedQDirName, AT_REMOVEDIR) == 0 || errno == ENOENT {
+                        if removeRecordedStagedDirectory(parentFD: parentFD, name: recordedQDirName, identity: recordedQIdentity) {
                             workingArtifact.quarantineDirectoryName = nil
                             workingArtifact.quarantineDirectoryIdentity = nil
                         } else {
@@ -443,7 +522,7 @@ extension CodexLocalSSHConfigurator {
                         return StagedCleanupResult(cleaned: false, artifact: workingArtifact)
                     }
                 }
-            } else if errno == ENOENT {
+            } else if errno == ENOENT, workingArtifact.fileCleanup == nil {
                 workingArtifact.quarantineDirectoryName = nil
                 workingArtifact.quarantineDirectoryIdentity = nil
             } else {
@@ -497,20 +576,20 @@ extension CodexLocalSSHConfigurator {
 
         var quarantinedArtifact = workingArtifact
         quarantinedArtifact.quarantineDirectoryName = qDirName
-        quarantinedArtifact.quarantineDirectoryIdentity = FileIdentity(dev: qDirSt.st_dev, ino: qDirSt.st_ino)
+        let qDirIdentity = FileIdentity(dev: qDirSt.st_dev, ino: qDirSt.st_ino)
+        quarantinedArtifact.quarantineDirectoryIdentity = qDirIdentity
 
         var keepQuarantineDir = false
         defer {
             Darwin.close(qDirFD)
             if !keepQuarantineDir {
-                _ = Darwin.unlinkat(parentFD, qDirName, AT_REMOVEDIR)
+                _ = removeRecordedStagedDirectory(parentFD: parentFD, name: qDirName, identity: qDirIdentity)
             }
         }
 
-        if let persistQuarantine {
-            // 入账失败必须中止配置，调用方保留原事务供下次撤销。
-            try persistQuarantine(quarantinedArtifact)
-        }
+        try syncCommittedDirectory(parentFD, label: qDirName)
+        // 入账失败必须中止配置，调用方保留原事务供下次撤销。
+        try persistQuarantine?(quarantinedArtifact)
 
         if Darwin.renameatx_np(parentFD, dirName, qDirFD, "dir", UInt32(RENAME_EXCL)) != 0 {
             return StagedCleanupResult(cleaned: errno == ENOENT, artifact: workingArtifact)
@@ -518,9 +597,10 @@ extension CodexLocalSSHConfigurator {
 
         // 移入隔离目录后默认保留隔离目录，直到确认删除或成功恢复回原路径，确保测试钩子模拟中断时不误删。
         keepQuarantineDir = true
-        if let afterStageQuarantineMove {
-            try afterStageQuarantineMove(mimiSSHDirectory.appendingPathComponent(qDirName, isDirectory: true))
-        }
+        let quarantineURL = mimiSSHDirectory.appendingPathComponent(qDirName, isDirectory: true)
+        try syncCommittedDirectory(qDirFD, label: qDirName)
+        try syncCommittedDirectory(parentFD, label: qDirName)
+        try afterStageQuarantineMove?(quarantineURL)
 
         // 3. 在隔离目录内复核目录与全部文件的 inode 及属主；不匹配时原子无覆盖恢复。
         let isoStageFD = Darwin.openat(qDirFD, "dir", O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
@@ -530,8 +610,7 @@ extension CodexLocalSSHConfigurator {
             verifiedInQuarantine = Darwin.fstat(isoStageFD, &isoStageSt) == 0 &&
                 (isoStageSt.st_mode & S_IFMT) == S_IFDIR &&
                 isoStageSt.st_uid == currentUID &&
-                workingArtifact.directoryIdentity.matches(isoStageSt) &&
-                verifyStagedDirectoryContents(stageFD: isoStageFD, artifact: workingArtifact)
+                workingArtifact.directoryIdentity.matches(isoStageSt)
         } else {
             verifiedInQuarantine = false
         }
@@ -547,19 +626,27 @@ extension CodexLocalSSHConfigurator {
             return StagedCleanupResult(cleaned: false, artifact: quarantinedArtifact)
         }
 
-        // 4. 在隔离目录内仅安全删除已记录并核验 inode 的暂存文件，随后移除空目录。
-        guard unlinkRecordedStagedKeyFiles(in: isoStageFD, artifact: workingArtifact) else {
-            Darwin.close(isoStageFD)
-            if Darwin.renameatx_np(qDirFD, "dir", parentFD, dirName, UInt32(RENAME_EXCL)) == 0 {
+        let cleaned: Bool
+        do {
+            defer { Darwin.close(isoStageFD) }
+            cleaned = try cleanupStagedKeyFiles(
+                stageFD: isoStageFD, quarantineFD: qDirFD, directory: quarantineURL,
+                artifact: &quarantinedArtifact, persist: persistQuarantine
+            )
+        }
+        guard cleaned else {
+            if quarantinedArtifact.fileCleanup == nil,
+               Darwin.renameatx_np(qDirFD, "dir", parentFD, dirName, UInt32(RENAME_EXCL)) == 0 {
                 keepQuarantineDir = false
                 return StagedCleanupResult(cleaned: false, artifact: workingArtifact)
             }
             return StagedCleanupResult(cleaned: false, artifact: quarantinedArtifact)
         }
-        Darwin.close(isoStageFD)
 
-        if Darwin.unlinkat(qDirFD, "dir", AT_REMOVEDIR) == 0 || errno == ENOENT {
-            keepQuarantineDir = false
+        if removeRecordedStagedDirectory(parentFD: qDirFD, name: "dir", identity: workingArtifact.directoryIdentity) {
+            guard removeRecordedStagedDirectory(parentFD: parentFD, name: qDirName, identity: qDirIdentity) else {
+                return StagedCleanupResult(cleaned: false, artifact: quarantinedArtifact)
+            }
             return StagedCleanupResult(cleaned: true, artifact: workingArtifact)
         }
         if Darwin.renameatx_np(qDirFD, "dir", parentFD, dirName, UInt32(RENAME_EXCL)) == 0 {
@@ -672,7 +759,8 @@ extension CodexLocalSSHConfigurator {
         if hasPrivate {
             try validateRegularFileIfPresent(privateKeyURL, label: Self.keyFileName)
             let snapshot = try captureSnapshot(of: privateKeyURL, label: Self.keyFileName)
-            if snapshot.exists,
+            if let info = snapshot.info,
+               state.pendingKeyIdentities?[Self.keyFileName]?.matches(info) ?? (state.pendingKeyIdentities == nil),
                let derived = Self.derivePublicKeyBody(fromOpenSSHPrivateKeyData: snapshot.data),
                let derivedFP = Self.computeOpenSSHSHA256Fingerprint(fromKeyBody: derived),
                derived == expectedBody, derivedFP == expectedFP {
@@ -684,7 +772,8 @@ extension CodexLocalSSHConfigurator {
         if hasPublic {
             try validateRegularFileIfPresent(publicKeyURL, label: "\(Self.keyFileName).pub")
             let snapshot = try captureSnapshot(of: publicKeyURL, label: "\(Self.keyFileName).pub")
-            if snapshot.exists,
+            if let info = snapshot.info,
+               state.pendingKeyIdentities?["\(Self.keyFileName).pub"]?.matches(info) ?? (state.pendingKeyIdentities == nil),
                let raw = String(data: snapshot.data, encoding: .utf8),
                let pubBody = Self.extractPublicKeyBody(from: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
                let pubFP = Self.computeOpenSSHSHA256Fingerprint(fromKeyBody: pubBody),
@@ -877,7 +966,7 @@ extension CodexLocalSSHConfigurator {
 
     struct RollbackRecord {
         var createdSSHDirectory: Bool = false
-        var createdMimiDirectory: Bool = false
+        var mimiDirectoryIdentity: FileIdentity?
         var createdPrivateKey: Bool = false
         var createdPrivateKeySnapshot: FileSnapshot?
         var createdPublicKey: Bool = false
@@ -948,19 +1037,17 @@ extension CodexLocalSSHConfigurator {
             residualQuarantinedFiles.removeAll { $0 == artifact }
         }
         var hasPendingAuthorizedKeysSwap = false
-        let journalRollbackSwap: (AuthorizedKeysSwapArtifact?) throws -> Void = { artifact in
+        let journalRollbackSwap: AuthorizedKeysSwapJournal = { identity, artifact in
             var persisted = try loadRollbackJournal()
-            if let artifact {
+            if artifact != nil {
                 hasPendingAuthorizedKeysSwap = true
-                guard persisted.authorizedKeysSwaps.isEmpty else {
+                guard persisted.authorizedKeysSwaps.allSatisfy({ $0.directoryIdentity == identity }) else {
                     throw ConfigError.swapRecoveryUnconfirmed("回滚前仍有未完成的授权交换，请先撤销 Mimi SSH 配置。")
                 }
-                persisted.authorizedKeysSwaps = [artifact]
-            } else {
-                persisted.authorizedKeysSwaps = []
             }
+            persisted.updateAuthorizedKeysSwap(identity, artifact: artifact)
             try saveManagedState(persisted, invokeHook: false)
-            hasPendingAuthorizedKeysSwap = artifact != nil
+            hasPendingAuthorizedKeysSwap = !persisted.authorizedKeysSwaps.isEmpty
         }
 
         // 1. 回滚本次对 authorized_keys 的写入：
@@ -1269,9 +1356,7 @@ extension CodexLocalSSHConfigurator {
             }
         }
 
-        if rollback.createdMimiDirectory {
-            removeDirectoryIfEmpty(mimiSSHDirectory, label: "~/.ssh/mimi")
-        }
+        let removedMimiDirectory = removeOwnedMimiSSHDirectoryIfEmpty(rollback.mimiDirectoryIdentity)
 
         // 6. 恢复或保留可撤销状态账本（明确区分已证实归属版本与待处理冲突）。
         if let residualAuthorizedEntry {
@@ -1313,6 +1398,9 @@ extension CodexLocalSSHConfigurator {
             failures.append("未能清理隔离文件 ~/.ssh/mimi/\(artifact.quarantineDirectoryName)")
         }
 
+        if !removedMimiDirectory, !fallbackState.isEmpty {
+            fallbackState.mimiDirectoryIdentity = rollback.mimiDirectoryIdentity
+        }
         if rollbackJournalReadError == nil {
             do {
                 if !failures.isEmpty && !fallbackState.isEmpty {
