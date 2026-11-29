@@ -157,11 +157,21 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			}
 		}
 		if method == "thread/list" {
+			agySearch := agyThreadListUsesSearchTransaction(p.runtimeID, params)
+			explicitAgySearch := agySearch && params["cwd"] != nil
 			if err := validateGatewayThreadListParams(params); err != nil {
 				return err
 			}
+			if direction, ok := gatewayStringParam(params, "sortDirection"); ok {
+				if direction == "asc" && !explicitAgySearch {
+					return fmt.Errorf("thread/list.sortDirection 不支持：%s", params["sortDirection"])
+				}
+				if explicitAgySearch {
+					params["sortDirection"] = direction
+				}
+			}
 			var search *agyGlobalListSearch
-			if agyThreadListUsesSearchTransaction(p.runtimeID, params) {
+			if agySearch {
 				var authorizedDirs []string
 				if validated.hasCWD {
 					authorizedDirs = []string{scope.realPath}
@@ -222,6 +232,11 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 					agySearch:        search,
 					clientSinkGen:    clientSinkGen,
 				})
+			}
+			// 普通单目录列表仍透传适配器游标，网关签发的游标只能通过上面的授权查询解析。
+			if normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeAgyID &&
+				strings.HasPrefix(gatewayOptionalStringParam(params, "cursor"), gatewayGlobalListTokenPrefix) {
+				return fmt.Errorf("thread/list.cursor 已失效或不属于当前授权连接或查询")
 			}
 		}
 		if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
@@ -1267,9 +1282,8 @@ func validateGatewayThreadListParams(params map[string]any) error {
 		if !ok {
 			return fmt.Errorf("thread/list.sortDirection 必须是字符串")
 		}
-		switch strings.TrimSpace(text) {
-		case "desc":
-		default:
+		direction := strings.TrimSpace(text)
+		if direction != "desc" && direction != "asc" {
 			return fmt.Errorf("thread/list.sortDirection 不支持：%s", text)
 		}
 	}

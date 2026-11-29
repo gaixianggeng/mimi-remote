@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -110,6 +111,57 @@ func TestThreadListSearchForwardingByRuntime(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("agy/scoped list without search", func(t *testing.T) {
+		policy, projectDir, browseDir := newThreadSearchPolicy(t)
+		policy.runtimeID = appServerRuntimeAgyID
+		runGitTestCommand(t, projectDir, "init")
+		runGitTestCommand(t, projectDir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "initial")
+		siblingDir := filepath.Join(browseDir, "sibling")
+		runGitTestCommand(t, projectDir, "worktree", "add", "--detach", siblingDir, "HEAD")
+		root := agySearchTestRow("root", projectDir, 30)
+		sibling := agySearchTestRow("sibling", siblingDir, 29)
+		sibling["canAcceptDirectInput"] = true
+		params := map[string]any{"cwd": projectDir, "searchTerm": "needle", "limit": 2, "sortKey": "updated_at"}
+		if _, err := submitThreadListSearch(t, policy, 1, params); err != nil {
+			t.Fatal(err.message)
+		}
+		assertAgySearchPage(t, observeAgySearchPage(t, policy, 1, nil, nil, root, sibling), "root")
+		readSibling := func() *appServerGatewayPolicyError {
+			_, err := policy.validateClientFrame(websocket.TextMessage, []byte(`{"id":4,"method":"thread/read","params":{"threadId":"sibling"}}`))
+			return err
+		}
+		if err := readSibling(); err == nil {
+			t.Fatal("directory keyword search authorized a sibling worktree")
+		}
+
+		delete(params, "searchTerm")
+		if _, err := submitThreadListSearch(t, policy, 2, params); err != nil {
+			t.Fatal(err.message)
+		}
+		page := assertAgySearchPage(t, observeAgySearchPage(t, policy, 2, "adapter-next", nil, root, sibling), "root", "sibling")
+		if page.NextCursor != "adapter-next" {
+			t.Fatalf("scoped list changed the adapter cursor: %q", page.NextCursor)
+		}
+		budgetKey := gatewayHistoryBudgetKey(projectDir, "thread/list", "list")
+		requests := policy.historyBudgets[budgetKey].requests
+		params["cursor"] = page.NextCursor
+		forwarded, err := submitThreadListSearch(t, policy, 3, params)
+		if err != nil {
+			t.Fatal(err.message)
+		}
+		if decodeGatewayParamsForTest(t, forwarded)["cursor"] != "adapter-next" || requests == 0 ||
+			policy.historyBudgets[budgetKey].requests != requests {
+			t.Fatal("scoped continuation must forward the adapter cursor without spending a request credit")
+		}
+		assertAgySearchPage(t, observeAgySearchPage(t, policy, 3, nil, nil, sibling), "sibling")
+		if err := readSibling(); err != nil {
+			t.Fatal(err.message)
+		}
+		if thread, ok := policy.allowedThread("sibling"); !ok || !thread.readOnly || thread.canAcceptDirectInput {
+			t.Fatalf("scoped list did not grant read-only access to the sibling: %+v", thread)
+		}
+	})
 }
 
 func TestAgyGlobalListSearchAuthorizedPagination(t *testing.T) {
@@ -136,7 +188,8 @@ func TestAgyGlobalListSearchAuthorizedPagination(t *testing.T) {
 						rows[index].Preview = "Private needle preview"
 					}
 				}
-				rows[50].ID, rows[50].CWD, rows[50].Name, rows[50].Preview = "title", projectDir, "Visible NEEDLE", ""
+				rows[40] = row{ID: "unmatched", CWD: projectDir, Name: "Unrelated title", Preview: "Unrelated preview", UpdatedAt: rows[40].UpdatedAt}
+				rows[50].ID, rows[50].CWD, rows[50].Name, rows[50].Preview = "title", projectDir, "Unique Visible NEEDLE", ""
 				rows[50].CanAcceptDirectInput = true
 				rows[100].ID, rows[100].CWD, rows[100].Name, rows[100].Preview = "preview", projectDir, "", "Visible Needle"
 				if extraHit {
@@ -296,6 +349,8 @@ func TestAgyGlobalListSearchAuthorizedPagination(t *testing.T) {
 					}
 					page("NEEDLE", next, []string{"extra"}, false)
 				}
+				page("unique", "", []string{"title"}, false)
+				page("no matching text", "", nil, false)
 			})
 		}
 	}
@@ -353,6 +408,10 @@ func testAgyScopedListSearchAuthorizedPagination(t *testing.T) {
 		!slices.Equal(forwarded["cwd"].([]any), []any{matchedDir, browseDir}) {
 		t.Fatalf("next page changed the authorized adapter filters: %v", forwarded)
 	}
+	policy.globalListCursors = make(map[string]gatewayGlobalListCursor)
+	for index := 0; index < appServerGatewayGlobalCursorMax-1; index++ {
+		policy.globalListCursors[fmt.Sprint(index)] = gatewayGlobalListCursor{upstream: "old"}
+	}
 	page := assertAgySearchPage(t, observeAgySearchPage(t, policy, 1, nil, nil, second, extra), "first", "second")
 	assertCursor := func(token, wantID string, inclusive bool) {
 		t.Helper()
@@ -370,6 +429,47 @@ func testAgyScopedListSearchAuthorizedPagination(t *testing.T) {
 	}
 	assertCursor(page.NextCursor, "second", false)
 	assertCursor(page.BackwardsCursor, "first", true)
+	backwards := page.BackwardsCursor
+	reverse := maps.Clone(params)
+	reverse["cursor"] = backwards
+	if _, err := submitThreadListSearch(t, policy, 99, reverse); err == nil {
+		t.Fatal("backwards cursor was accepted in the original direction")
+	}
+	reverse["sortDirection"] = "asc"
+	for field, value := range map[string]string{"searchTerm": "another", "cwd": matchedDir} {
+		otherQuery := maps.Clone(reverse)
+		otherQuery[field] = value
+		if _, err := submitThreadListSearch(t, policy, 99, otherQuery); err == nil {
+			t.Fatalf("backwards cursor was accepted with a changed %s", field)
+		}
+	}
+	otherPolicy, _, _ := newThreadSearchPolicy(t)
+	otherPolicy.runtimeID = appServerRuntimeAgyID
+	otherPolicy.router = policy.router // 两条连接共享同一授权目录，游标仍只属于签发它的连接。
+	if _, err := submitThreadListSearch(t, otherPolicy, 99, reverse); err == nil {
+		t.Fatal("backwards cursor was accepted on another connection")
+	}
+	plainScoped := map[string]any{"cwd": matchedDir, "cursor": backwards, "sortKey": "updated_at"}
+	if _, err := submitThreadListSearch(t, policy, 99, plainScoped); err == nil {
+		t.Fatal("backwards cursor was accepted by a plain scoped list")
+	}
+	reversed, err := submitThreadListSearch(t, policy, 4, reverse)
+	if err != nil {
+		t.Fatal(err.message)
+	}
+	if forwarded := decodeGatewayParamsForTest(t, reversed); forwarded["sortDirection"] != "asc" ||
+		forwarded["cursor"] != policy.globalListCursors[backwards].upstream {
+		t.Fatalf("reverse list lost its inclusive anchor: %v", forwarded)
+	}
+	reversePage := assertAgySearchPage(t, observeAgySearchPage(t, policy, 4, nil, nil, first, outOfScope), "first")
+	assertCursor(reversePage.BackwardsCursor, "first", true)
+	descending := maps.Clone(params)
+	descending["cursor"] = reversePage.BackwardsCursor
+	if _, err := submitThreadListSearch(t, policy, 5, descending); err != nil {
+		t.Fatalf("backwards cursor from ascending page must allow the default descending direction: %s", err.message)
+	}
+	assertAgySearchPage(t, observeAgySearchPage(t, policy, 5, nil, nil, first, second), "first", "second")
+
 	if _, ok := policy.allowedThread("extra"); ok {
 		t.Fatal("lookahead row was authorized before being returned")
 	}

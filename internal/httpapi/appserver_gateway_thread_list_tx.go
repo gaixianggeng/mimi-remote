@@ -548,7 +548,7 @@ func generateRandomGlobalListToken() (string, error) {
 	if _, err := rand.Read(raw); err != nil {
 		return "", fmt.Errorf("生成 thread/list 安全 cursor 失败")
 	}
-	return "mimi_" + base64.RawURLEncoding.EncodeToString(raw), nil
+	return gatewayGlobalListTokenPrefix + base64.RawURLEncoding.EncodeToString(raw), nil
 }
 
 // prepareThreadListStageA 100% 纯只读阶段 A：零授权写入、零 forgetPending、零 lastSeen 刷新、零磁盘写盘。
@@ -1321,7 +1321,7 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 			if err != nil {
 				return p.finalizeThreadListErrorStageB(binding, malformedThreadListPolicyError(binding.frameID, err.Error())), false
 			}
-			searchBackwardsCursor = gatewayGlobalListCursor{upstream: upstream, query: search.query}
+			searchBackwardsCursor = gatewayGlobalListCursor{upstream: upstream, query: search.backwardsQuery()}
 			stageA.searchBackwardsToken = token
 		}
 	}
@@ -1524,19 +1524,23 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 		mediaRelease := mediaRes.commit()
 		outputRelease := outputRes.commit()
 
-		if stageA.preGeneratedToken != "" {
-			cursor := searchCursor
-			if search == nil {
-				if stageA.incomplete {
-					cursor.upstream = strings.TrimSpace(binding.pendingThread.upstreamCursor)
-				} else if stageA.hasNextCursor {
-					cursor.upstream = stageA.trimmedNextCursor
+		if stageA.preGeneratedToken != "" || stageA.searchBackwardsToken != "" {
+			cursors := make(map[string]gatewayGlobalListCursor, 2)
+			if stageA.preGeneratedToken != "" {
+				cursor := searchCursor
+				if search == nil {
+					if stageA.incomplete {
+						cursor.upstream = strings.TrimSpace(binding.pendingThread.upstreamCursor)
+					} else if stageA.hasNextCursor {
+						cursor.upstream = stageA.trimmedNextCursor
+					}
 				}
+				cursors[stageA.preGeneratedToken] = cursor
 			}
-			p.storeGlobalListCursorLocked(stageA.preGeneratedToken, cursor)
-		}
-		if stageA.searchBackwardsToken != "" {
-			p.storeGlobalListCursorLocked(stageA.searchBackwardsToken, searchBackwardsCursor)
+			if stageA.searchBackwardsToken != "" {
+				cursors[stageA.searchBackwardsToken] = searchBackwardsCursor
+			}
+			p.storeGlobalListCursorsLocked(cursors)
 		}
 
 		p.removeNonSearchThreadListBindingLocked(binding)

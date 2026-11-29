@@ -20,6 +20,8 @@ import (
 // 还没结论时返回重取游标，判定在后台继续并写入缓存。
 var appServerGatewayGlobalListGitWait = 300 * time.Millisecond
 
+const gatewayGlobalListTokenPrefix = "mimi_"
+
 type gatewayGlobalListCursor struct {
 	upstream      string
 	query         string
@@ -107,21 +109,34 @@ func (p *appServerGatewayPolicy) storeGlobalListCursorToken(upstream string) (st
 		return "", err
 	}
 	p.mu.Lock()
-	p.storeGlobalListCursorLocked(token, gatewayGlobalListCursor{upstream: upstream})
+	p.storeGlobalListCursorsLocked(map[string]gatewayGlobalListCursor{token: {upstream: upstream}})
 	p.mu.Unlock()
 	return token, nil
 }
 
-func (p *appServerGatewayPolicy) storeGlobalListCursorLocked(token string, cursor gatewayGlobalListCursor) {
-	if p.globalListCursors == nil || len(p.globalListCursors) >= appServerGatewayGlobalCursorMax {
-		// 容量到顶时整体换代，旧 cursor 明确失败。
+func (p *appServerGatewayPolicy) storeGlobalListCursorsLocked(cursors map[string]gatewayGlobalListCursor) {
+	if p.globalListCursors == nil || len(p.globalListCursors)+len(cursors) > appServerGatewayGlobalCursorMax {
+		// 按整页换代，避免后写的反向游标清掉同页的前向游标。
 		p.globalListCursors = map[string]gatewayGlobalListCursor{}
 	}
-	p.globalListCursors[token] = cursor
+	maps.Copy(p.globalListCursors, cursors)
 }
 
 func gatewayAgyGlobalListQuery(runtimeID string, params map[string]any, dirs []string) string {
-	return gatewayThreadListQueryFingerprint(gatewayThreadListHistoryParams(runtimeID, params, dirs))
+	query := gatewayThreadListHistoryParams(runtimeID, params, dirs)
+	if len(dirs) > 0 && query["sortDirection"] == nil {
+		query["sortDirection"] = "desc" // Agy 默认降序，省略和显式 desc 是同一个查询。
+	}
+	return gatewayThreadListQueryFingerprint(query)
+}
+
+func (search *agyGlobalListSearch) backwardsQuery() string {
+	params := maps.Clone(search.params)
+	params["sortDirection"] = "asc"
+	if search.params["sortDirection"] == "asc" {
+		params["sortDirection"] = "desc"
+	}
+	return gatewayAgyGlobalListQuery(appServerRuntimeAgyID, params, search.dirs)
 }
 
 func (search *agyGlobalListSearch) cursorAt(row threadListStageACandidate, inclusive bool) (string, error) {

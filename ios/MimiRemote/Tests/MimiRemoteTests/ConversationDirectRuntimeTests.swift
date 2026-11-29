@@ -2754,7 +2754,8 @@ extension ConversationDataFlowTests {
         }
         let page = try await searchTask.value
         let sent = await agyTransport.sentMessages()
-        XCTAssertEqual(try sent.map { try decodeAppServerRequest($0) }.filter { $0.method == "thread/list" }.count, retryDisposition == nil ? 1 : 2)
+        let sentMethods = try sent.map { try decodeAppServerNotification($0).method }
+        XCTAssertEqual(sentMethods.filter { $0 == "thread/list" }.count, retryDisposition == nil ? 1 : 2)
         return page
     }
 

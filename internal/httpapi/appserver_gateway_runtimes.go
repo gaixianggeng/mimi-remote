@@ -176,6 +176,8 @@ func agyGlobalThreadListSearchTerm(runtimeID string, params map[string]any) stri
 }
 
 func agyThreadListUsesSearchTransaction(runtimeID string, params map[string]any) bool {
+	_, scoped := gatewayStringParam(params, "cwd")
+	// 普通单目录列表保留同仓 worktree 授权。数组和格式非法的 cwd 仍走逐项校验。
 	return normalizeAppServerRuntimeID(runtimeID) == appServerRuntimeAgyID &&
-		(params["cwd"] != nil || gatewayOptionalStringParam(params, "searchTerm") != "")
+		(gatewayOptionalStringParam(params, "searchTerm") != "" || (params["cwd"] != nil && !scoped))
 }
