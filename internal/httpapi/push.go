@@ -446,6 +446,10 @@ func (r *Router) submitCodexApprovalDecision(ctx context.Context, action pushbri
 		// 会话已经回收：runtime 侧的请求要么已被处理，要么已随 turn 结束作废。
 		return fmt.Errorf("会话已结束，请打开 App 查看最新状态")
 	}
+	// 先取得 broker，再复核句柄。替代 broker 发布前会撤销旧句柄，即使它重用了请求 ID。
+	if current, ok := r.push.Actions().Get(action.ID); !ok || current.State != pushbridge.StateExecuting {
+		return fmt.Errorf("审批已失效，请打开 App 查看最新状态")
+	}
 	forwarded, rollback, policyErr := broker.policy.validatePushApprovalFrame(ctx, payload)
 	if policyErr != nil {
 		return fmt.Errorf("%s", policyErr.message)
