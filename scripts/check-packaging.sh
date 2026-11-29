@@ -38,6 +38,9 @@ for required_file in \
   scripts/check-pr-gate.sh \
   scripts/check-macos-installer.sh \
   scripts/check-macos-notices.sh \
+  scripts/macos-installer-publish.py \
+  scripts/macos-installer-signing.sh \
+  scripts/test-macos-installer-signing.sh \
   scripts/build-windows-installer.ps1 \
   scripts/check-windows-installer.ps1 \
   scripts/test-windows-install.ps1 \
@@ -62,7 +65,7 @@ for required_file in \
   [[ -f "$required_file" ]] || fail "缺少 ${required_file}。"
 done
 
-bash -n \
+for script_path in \
   scripts/build-macos-installer.sh \
   scripts/ci-pr-scope.sh \
   scripts/check-docs-static.sh \
@@ -70,6 +73,8 @@ bash -n \
   scripts/check-pr-gate.sh \
   scripts/check-macos-installer.sh \
   scripts/check-macos-notices.sh \
+  scripts/macos-installer-signing.sh \
+  scripts/test-macos-installer-signing.sh \
   scripts/check-release-prerequisites.sh \
   scripts/check-macos-release-signing.sh \
   scripts/check-release-artifacts.sh \
@@ -82,12 +87,15 @@ bash -n \
   scripts/test-install-linux-tray.sh \
   scripts/test-install-linux.sh \
   scripts/test-linux-tailcat-package.sh \
-  scripts/verify-release.sh
+  scripts/verify-release.sh; do
+  bash -n -- "$script_path"
+done
 bash ./scripts/check-release-prerequisites.sh --self-test >/dev/null
 bash ./scripts/check-macos-release-signing.sh --self-test >/dev/null
 bash ./scripts/check-macos-notices.sh --self-test >/dev/null
 bash ./scripts/restart-agentd-dev-macos.sh --self-test >/dev/null
 bash ./scripts/verify-release.sh --self-test >/dev/null
+bash ./scripts/test-macos-installer-signing.sh --static-only >/dev/null
 bash ./scripts/install-linux.sh --self-test >/dev/null
 bash ./scripts/test-install-linux.sh >/dev/null
 bash ./scripts/test-install-linux-tray.sh >/dev/null
@@ -117,7 +125,7 @@ bash ./scripts/package-skill.sh "$skill_dist" >/dev/null
 rm -rf "$skill_dist"
 trap - EXIT
 
-for tray_file in scripts/install-linux-tray.sh scripts/install-omarchy-tray-qr.py packaging/linux/omarchy/MimiPairingQR.qml packaging/linux/mimi-remote.desktop cmd/mimi-remote-tray/assets/mimi.png cmd/mimi-remote-tray/assets/*-symbolic.svg; do
+for tray_file in scripts/install-linux-tray.sh scripts/install-omarchy-tray-qr.py packaging/linux/mimi-remote.desktop cmd/mimi-remote-tray/assets/mimi.png cmd/mimi-remote-tray/assets/*-symbolic.svg; do
   [[ -f "$tray_file" ]] || fail "缺少 Linux 托盘文件 $tray_file。"
   grep -Fq "$tray_file" .goreleaser.yml || fail "Linux 归档没有包含 $tray_file。"
 done
@@ -134,6 +142,33 @@ grep -Fqx 'UMask=0077' "$service_file" \
   || fail "systemd service 没有使用私有文件 umask。"
 grep -Fqx 'NoNewPrivileges=true' "$service_file" \
   || fail "systemd service 缺少 NoNewPrivileges。"
+grep -Fqx 'PrivateTmp=true' "$service_file" \
+  || fail "systemd service 缺少 PrivateTmp=true 加固。"
+grep -Fqx 'RuntimeDirectory=mimi-remote' "$service_file" \
+  || fail "systemd service 缺少服务专属 RuntimeDirectory=mimi-remote。"
+grep -Fqx 'RuntimeDirectoryMode=0700' "$service_file" \
+  || fail "systemd service 缺少 RuntimeDirectoryMode=0700。"
+grep -Fqx 'RuntimeDirectoryPreserve=no' "$service_file" \
+  || fail "systemd service 缺少 RuntimeDirectoryPreserve=no，停止服务后无法自动清理预检标记。"
+grep -Fqx 'Environment=MIMI_SHARED_CODEX_UNSAFE_MARKER=%t/mimi-remote/codex-daemon.unsafe' "$service_file" \
+  || fail "systemd service 缺少服务专属环境变量 MIMI_SHARED_CODEX_UNSAFE_MARKER。"
+codex_bind_path="$(awk -F= '$1 == "BindPaths" { print $2; exit }' "$service_file")"
+[[ "$codex_bind_path" == "-%t/mimi-remote/codex-daemon:/tmp/codex-daemon-%U" ]] \
+  || fail "systemd service 缺少通过已校验暂存链接绑定共享 Codex 临时目录的 BindPaths=-%t/mimi-remote/codex-daemon:/tmp/codex-daemon-%U。"
+codex_stage_link="${codex_bind_path#-}"
+codex_stage_link="${codex_stage_link%%:*}"
+codex_daemon_dir="${codex_bind_path#*:}"
+exec_start_pre="$(awk '/^ExecStartPre=/{ sub(/^ExecStartPre=/, ""); print; exit }' "$service_file")"
+[[ "$exec_start_pre" == -+/bin/sh\ -c\ * ]] \
+  || fail "systemd service 缺少不阻断核心启动且在沙箱外执行的 ExecStartPre=-+/bin/sh -c 校验。"
+[[ "$exec_start_pre" == *"d=${codex_daemon_dir};"* ]] \
+  || fail "systemd service 的 ExecStartPre 与 BindPaths 目标目录未对齐（${codex_daemon_dir}）。"
+[[ "$codex_stage_link" == "%t/mimi-remote/codex-daemon" && "$exec_start_pre" == *'r=%t/mimi-remote; l="$$r/codex-daemon"; u="$$r/codex-daemon.unsafe";'* ]] \
+  || fail "systemd service 的 ExecStartPre 未管理 BindPaths 暂存链接与不安全标记。"
+for required_fragment in '/bin/chmod -R u+rwX -- "$$l"' '/bin/rm -rf -- "$$l"' '/bin/mkdir -m 0700' '[ -L "$$d" ]' '[ ! -d "$$d" ]' '/usr/bin/stat' '/bin/stat' '%%F:%%u' 'directory:%U' '/bin/chmod 0700' '"$$lnbin" -s -- "$$d" "$$l"'; do
+  [[ "$exec_start_pre" == *"$required_fragment"* ]] \
+    || fail "systemd service 的 ExecStartPre 缺少安全校验片段：${required_fragment}。"
+done
 grep -Fqx 'WantedBy=default.target' "$service_file" \
   || fail "systemd user service 没有挂到 default.target。"
 if grep -Eq '^(User=root|Group=root)|/root/' "$service_file"; then
@@ -201,13 +236,23 @@ grep -Fq 'com.gaixianggeng.mimi.mac.claude-bridge' scripts/build-macos-installer
   || fail "Mac 安装包构建没有为内嵌 Claude bridge 设置稳定签名 identifier。"
 grep -Fq 'com.gaixianggeng.mimi.mac.tailcat' scripts/build-macos-installer.sh \
   || fail "Mac 安装包构建没有为内嵌 Tailcat 设置稳定签名 identifier。"
-grep -Fq 'for binary_path in "$AGENT_PATH" "$BRIDGE_PATH" "$ADAPTER_PATH" "$TAILCAT_PATH"' scripts/build-macos-installer.sh \
+grep -Fq 'for binary_path in "$AGENT_PATH" "$BRIDGE_PATH" "$ADAPTER_PATH" "$AGY_ADAPTER_PATH" "$TAILCAT_PATH"' scripts/build-macos-installer.sh \
   || fail "Mac 安装包构建没有在公证前直接校验内嵌二进制签名。"
-# Claude 适配器（#660 起默认）：稳定 identifier，并且签名时带 JIT 权限，否则在 hardened runtime 下一启动就被终止。
+grep -Fq 'find -H "$physical_app_path" -type f -print0 > "$manifest_file"' scripts/build-macos-installer.sh \
+  || fail "Mac 安装包构建没有在封包/公证前枚举 App 内全部 Mach-O 并校验 find 状态。"
+grep -Fq 'codesign --verify --strict --verbose=2 "$candidate_path"' scripts/build-macos-installer.sh \
+  || fail "Mac 安装包构建没有对枚举到的全部 Mach-O 执行严格签名校验。"
+grep -Fq 'verify_macho_slice_policy \' scripts/build-macos-installer.sh \
+  || fail "Mac 安装包构建没有逐架构切片检查签名策略。"
+# Claude 与 Antigravity 适配器：稳定 identifier，并且签名时带 JIT 权限，否则在 hardened runtime 下一启动就被终止。
 grep -Fq 'com.gaixianggeng.mimi.mac.claude-adapter' scripts/build-macos-installer.sh \
   || fail "Mac 安装包构建没有为内嵌 Claude 适配器设置稳定签名 identifier。"
+grep -Fq 'com.gaixianggeng.mimi.mac.agy-adapter' scripts/build-macos-installer.sh \
+  || fail "Mac 安装包构建没有为内嵌 Antigravity 适配器设置稳定签名 identifier。"
+grep -Fq 'AGY_ADAPTER_PATH="$APP_PATH/Contents/Resources/mimi-agy-adapter"' scripts/build-macos-installer.sh \
+  || fail "Mac 安装包构建缺少内嵌 Antigravity 适配器路径检查。"
 grep -Fq -- '--entitlements "$ADAPTER_ENTITLEMENTS"' scripts/build-macos-installer.sh \
-  || fail "Mac 安装包构建没有给 Claude 适配器加上 JIT 权限。"
+  || fail "Mac 安装包构建没有给 Bun 适配器加上 JIT 权限。"
 grep -Fq 'com.apple.security.cs.allow-jit' macos/MimiRemoteMac/Resources/ClaudeAdapter.entitlements \
   || fail "Claude 适配器的 entitlements 缺少 JIT 权限。"
 grep -Fq 'ClaudeAdapter.entitlements' macos/MimiRemoteMac/Scripts/embed-agentd.sh \
@@ -252,20 +297,36 @@ grep -Fq 'BRIDGE_PATH="$APP_PATH/Contents/Resources/alleycat-claude-bridge"' scr
   || fail "Mac 安装包门禁没有校验内嵌 Claude bridge。"
 grep -Fq 'ADAPTER_PATH="$APP_PATH/Contents/Resources/mimi-claude-adapter"' scripts/check-macos-installer.sh \
   || fail "Mac 安装包门禁没有校验内嵌 Claude 适配器。"
+grep -Fq 'AGY_ADAPTER_PATH="$APP_PATH/Contents/Resources/mimi-agy-adapter"' scripts/check-macos-installer.sh \
+  || fail "Mac 安装包门禁没有校验内嵌 Antigravity 适配器。"
+grep -Fq 'Contents/Resources/mimi-agy-adapter|com.gaixianggeng.mimi.mac.agy-adapter' scripts/macos-installer-signing.sh \
+  || fail "Mac 安装包门禁没有校验内嵌 Antigravity 适配器的稳定 identifier。"
 grep -Fq 'com.apple.security.cs.allow-jit' scripts/check-macos-installer.sh \
-  || fail "Mac 安装包门禁没有校验 Claude 适配器的 JIT 权限。"
+  || fail "Mac 安装包门禁没有校验 Bun 适配器的 JIT 权限。"
 grep -Fq 'TAILCAT_PATH="$APP_PATH/Contents/Resources/mimi-tailcat-experiment"' scripts/check-macos-installer.sh \
   || fail "Mac 安装包门禁没有校验内嵌 Tailcat。"
 grep -Fq 'codesign --verify --strict --verbose=2 "$candidate_path"' scripts/check-macos-installer.sh \
   || fail "Mac 安装包门禁没有逐个校验 App 内 Mach-O 签名。"
+grep -Fq 'candidate_team_identifier' scripts/check-macos-installer.sh \
+  || fail "Mac 安装包门禁没有对枚举到的全部 Mach-O 校验 Team ID。"
+grep -Fq 'bash ./scripts/build-macos-installer.sh' scripts/verify-release.sh \
+  || fail "本地发布预检脚本没有在 macOS 上构建 Mac installer snapshot。"
+grep -Fq 'bash ./scripts/check-macos-installer.sh' scripts/verify-release.sh \
+  || fail "本地发布预检脚本没有在 macOS 上校验 Mac installer snapshot。"
 grep -Fq 'internal/claudebridge/version.go' scripts/check-macos-installer.sh \
   || fail "Mac 安装包门禁没有读取 agentd 的 Claude bridge 最低版本。"
 grep -Fq 'version_at_least "$bridge_version" "$minimum_bridge_version"' scripts/check-macos-installer.sh \
   || fail "Mac 安装包门禁没有校验内嵌 Claude bridge 与 agentd 的版本兼容性。"
 grep -Fq '/usr/bin/arch -arm64' scripts/check-macos-installer.sh \
   || fail "Mac 安装包门禁没有在 Apple silicon 上固定使用 arm64 执行版本探针。"
-grep -Fq 'find "$APP_PATH" -type f -print0' scripts/check-macos-installer.sh \
-  || fail "Mac 安装包门禁没有枚举 App 内全部 Mach-O。"
+grep -Fq 'find -H "$APP_PATH" -type f -print0 > "$manifest_file"' scripts/check-macos-installer.sh \
+  || fail "Mac 安装包门禁没有枚举 App 内全部 Mach-O 并校验 find 状态。"
+grep -Fq 'verify_macho_slice_policy \' scripts/check-macos-installer.sh \
+  || fail "Mac 安装包门禁没有逐架构切片检查签名策略。"
+grep -Fq 'read_codesign_details "$target" "$label" --arch "$slice_arch"' scripts/macos-installer-signing.sh \
+  || fail "Mac 安装包共用签名策略没有逐架构读取签名元数据。"
+grep -Fq 'plistlib.loads' scripts/check-macos-installer.sh \
+  || fail "Mac 安装包门禁没有使用 plist 解析器校验布尔 true entitlements。"
 grep -Fq 'xcrun vtool -arch' scripts/check-macos-installer.sh \
   || fail "Mac 安装包门禁没有逐架构检查 macOS 构建元数据。"
 grep -Fq 'gh release upload "$RELEASE_TAG"' .github/workflows/release.yml \

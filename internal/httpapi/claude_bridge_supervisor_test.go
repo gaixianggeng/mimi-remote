@@ -3,6 +3,7 @@ package httpapi
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,38 @@ func TestResidentAdapterReportsStartupExit(t *testing.T) {
 				t.Fatalf("start after early exit: %v", err)
 			}
 		})
+	}
+}
+
+func TestResidentAdapterRejectsStaleUnixSocketWhileExitPending(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("resident adapters use TCP on Windows")
+	}
+	bin := copyFakeBridge(t, t.TempDir(), "killed-bridge")
+	s := newClaudeBridgeSupervisor()
+	t.Cleanup(s.shutdown)
+	address, err := s.ensure(bin, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("killed bridge was not reaped")
+	}
+	info, err := os.Lstat(address)
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		t.Fatalf("expected a socket left by the killed bridge: %v, %v", info, err)
+	}
+
+	// 保持退出通知未送达，稳定复现 socket 残留且 done 仍打开的窗口。
+	exitPending := make(chan struct{})
+	err = waitForResidentAdapterEndpoint("Claude bridge", "unix", address, exitPending, 50*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "未监听本地端点") {
+		t.Fatalf("stale socket readiness error = %v, want listener timeout", err)
 	}
 }
 
