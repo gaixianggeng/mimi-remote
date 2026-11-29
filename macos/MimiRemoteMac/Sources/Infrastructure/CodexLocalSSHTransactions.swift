@@ -906,7 +906,7 @@ extension CodexLocalSSHConfigurator {
         var detail: String?
     }
 
-    func performRollback(_ rollback: RollbackRecord) async -> RollbackOutcome {
+    func performRollback(_ rollback: RollbackRecord) async throws -> RollbackOutcome {
         var failures: [String] = []
         var fallbackState = ManagedState()
 
@@ -921,19 +921,21 @@ extension CodexLocalSSHConfigurator {
         var residualQuarantinedFiles: [QuarantinedFileArtifact] = []
         var rollbackJournalReadError: Error?
 
-        let journalRollbackQuarantine: (QuarantinedFileArtifact) throws -> Void = { artifact in
+        func loadRollbackJournal() throws -> ManagedState {
             if let rollbackJournalReadError { throw rollbackJournalReadError }
-            var persisted: ManagedState
             do {
                 guard let state = try loadManagedState(), state.pendingTransaction != nil else {
-                    throw ConfigError.fileOperationFailed("回滚隔离前未找到完整的 Mimi SSH 事务账本。")
+                    throw ConfigError.fileOperationFailed("回滚前未找到完整的 Mimi SSH 事务账本。")
                 }
-                persisted = state
+                return state
             } catch {
-                // 隔离前无法核验完整账本时停止移动，保留原 WAL 供下次撤销。
+                // 无法核验完整账本时停止移动，保留原 WAL 供下次撤销。
                 rollbackJournalReadError = error
                 throw error
             }
+        }
+        let journalRollbackQuarantine: (QuarantinedFileArtifact) throws -> Void = { artifact in
+            var persisted = try loadRollbackJournal()
             if !residualQuarantinedFiles.contains(artifact) {
                 residualQuarantinedFiles.append(artifact)
             }
@@ -944,6 +946,21 @@ extension CodexLocalSSHConfigurator {
         }
         let clearRollbackQuarantine: (QuarantinedFileArtifact) throws -> Void = { artifact in
             residualQuarantinedFiles.removeAll { $0 == artifact }
+        }
+        var hasPendingAuthorizedKeysSwap = false
+        let journalRollbackSwap: (AuthorizedKeysSwapArtifact?) throws -> Void = { artifact in
+            var persisted = try loadRollbackJournal()
+            if let artifact {
+                hasPendingAuthorizedKeysSwap = true
+                guard persisted.authorizedKeysSwaps.isEmpty else {
+                    throw ConfigError.swapRecoveryUnconfirmed("回滚前仍有未完成的授权交换，请先撤销 Mimi SSH 配置。")
+                }
+                persisted.authorizedKeysSwaps = [artifact]
+            } else {
+                persisted.authorizedKeysSwaps = []
+            }
+            try saveManagedState(persisted, invokeHook: false)
+            hasPendingAuthorizedKeysSwap = artifact != nil
         }
 
         // 1. 回滚本次对 authorized_keys 的写入：
@@ -994,7 +1011,9 @@ extension CodexLocalSSHConfigurator {
                                     mode: mode,
                                     expectedSnapshot: snapshot,
                                     label: "~/.ssh/authorized_keys",
-                                    invokeHook: false
+                                    invokeHook: false,
+                                    revokingAuthorization: true,
+                                    journalAuthorizedKeysSwap: journalRollbackSwap
                                 )
                             }
                         } else {
@@ -1005,7 +1024,9 @@ extension CodexLocalSSHConfigurator {
                                 mode: mode,
                                 expectedSnapshot: snapshot,
                                 label: "~/.ssh/authorized_keys",
-                                invokeHook: false
+                                invokeHook: false,
+                                revokingAuthorization: true,
+                                journalAuthorizedKeysSwap: journalRollbackSwap
                             )
                         }
                         authReverted = true
@@ -1038,7 +1059,9 @@ extension CodexLocalSSHConfigurator {
                                 mode: mode,
                                 expectedSnapshot: snapshot,
                                 label: "~/.ssh/authorized_keys",
-                                invokeHook: false
+                                invokeHook: false,
+                                revokingAuthorization: true,
+                                journalAuthorizedKeysSwap: journalRollbackSwap
                             )
                         }
 
@@ -1059,7 +1082,11 @@ extension CodexLocalSSHConfigurator {
                 if authReverted {
                     try syncAuthorizedKeysDirectory()
                 }
+            } catch let crash as SimulatedHardCrashError {
+                throw crash
             } catch {
+                // 未决交换须与首次配置的完整账本一起保留，供重启后的撤销恢复。
+                if hasPendingAuthorizedKeysSwap { throw error }
                 authReverted = false
                 if let body = rollback.addedAuthorizedKeyBody ?? rollback.generatedKeyBody {
                     residualAuthBodies.append(body)
@@ -1550,6 +1577,66 @@ extension CodexLocalSSHConfigurator {
 
     // MARK: - Authorized Keys Helpers
 
+    func recoverAuthorizedKeysSwap(
+        _ artifact: AuthorizedKeysSwapArtifact,
+        parentFD: Int32,
+        stageFD: Int32,
+        clearConfirmedRevocation: (() throws -> Void)? = nil
+    ) throws -> Bool {
+        let label = "~/.ssh/authorized_keys"
+        let name = authorizedKeysURL.lastPathComponent
+        let publication = artifact.publication
+        let active = try authorizedKeysSwapEntry(in: parentFD, name: name)
+        let staged = try authorizedKeysSwapEntry(in: stageFD, name: "item")
+        var versionToClean = publication
+        var recovered = true
+        if try matchesAuthorizedKeysSwapVersion(publication, entry: active, in: parentFD, name: name) {
+            guard let staged, try !matchesAuthorizedKeysSwapVersion(publication, entry: staged, in: stageFD, name: "item") else {
+                throw ConfigError.swapRecoveryUnconfirmed("在 ~/.ssh/\(artifact.directoryName)/item 找不到此前的授权文件。")
+            }
+            if clearConfirmedRevocation != nil, let expected = artifact.expectedDisplaced,
+               try matchesAuthorizedKeysSwapVersion(expected, entry: staged, in: stageFD, name: "item") {
+                // 撤销已换下预期文件。重试只清理旧文件，避免重新启用托管授权。
+                versionToClean = expected
+            } else {
+                // 外部项可能是符号链接。只按目录项身份将它换回，不读取链接目标。
+                guard Darwin.renameatx_np(stageFD, "item", parentFD, name, UInt32(RENAME_SWAP)) == 0 else {
+                    let err = errno
+                    if err == ENOENT {
+                        let current = try authorizedKeysSwapEntry(in: parentFD, name: name)
+                        if try !matchesAuthorizedKeysSwapVersion(publication, entry: current, in: parentFD, name: name) {
+                            return false
+                        }
+                    }
+                    throw ConfigError.swapRecoveryUnconfirmed("换回隔离的授权文件失败：\(Self.posixErrorMessage(err))")
+                }
+                let moved = try authorizedKeysSwapEntry(in: stageFD, name: "item")
+                let current = try authorizedKeysSwapEntry(in: parentFD, name: name)
+                let movedIsPublication = (try? matchesAuthorizedKeysSwapVersion(
+                    publication, entry: moved, in: stageFD, name: "item"
+                )) == true
+                recovered = movedIsPublication && current == staged
+                if !movedIsPublication, current == staged {
+                    _ = Darwin.renameatx_np(stageFD, "item", parentFD, name, UInt32(RENAME_SWAP))
+                }
+            }
+        } else if staged != nil, try !matchesAuthorizedKeysSwapVersion(publication, entry: staged, in: stageFD, name: "item") {
+            return false
+        }
+        try syncCommittedDirectory(stageFD, label: artifact.directoryName)
+        try syncCommittedDirectory(parentFD, label: label)
+        guard recovered else { return false }
+        if staged != nil {
+            let current = try authorizedKeysSwapEntry(in: stageFD, name: "item")
+            guard try matchesAuthorizedKeysSwapVersion(versionToClean, entry: current, in: stageFD, name: "item") else { return false }
+            // 保留旧文件直到撤销已持久化清账，否则重启将无法区分已清理和外部隔离版本丢失。
+            if versionToClean != publication { try clearConfirmedRevocation?() }
+            guard Darwin.unlinkat(stageFD, "item", 0) == 0 else { return false }
+            try syncCommittedDirectory(stageFD, label: artifact.directoryName)
+        }
+        return true
+    }
+
     struct AuthorizedKeysRemovalOutcome {
         let removedAny: Bool
         let residualBodies: [String]
@@ -1559,7 +1646,8 @@ extension CodexLocalSSHConfigurator {
         entry: String?,
         expectedKeyBody: String?,
         addedLeadingNewline: Bool,
-        trackedBodies: [String]
+        trackedBodies: [String],
+        journalAuthorizedKeysSwap: @escaping (AuthorizedKeysSwapArtifact?) throws -> Void
     ) throws -> AuthorizedKeysRemovalOutcome {
         let snapshot = try captureSnapshot(of: authorizedKeysURL, label: "~/.ssh/authorized_keys")
         guard snapshot.exists else {
@@ -1597,7 +1685,9 @@ extension CodexLocalSSHConfigurator {
                 to: authorizedKeysURL,
                 mode: targetMode,
                 expectedSnapshot: snapshot,
-                label: "~/.ssh/authorized_keys"
+                label: "~/.ssh/authorized_keys",
+                revokingAuthorization: true,
+                journalAuthorizedKeysSwap: journalAuthorizedKeysSwap
             )
         }
 

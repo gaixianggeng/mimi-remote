@@ -428,109 +428,125 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: existingAuthRace.privateKeyURL.path))
     }
 
-    func testAuthorizedKeysSwapBackFailureKeepsWALAndExternalFile() async throws {
-        try await assertAuthorizedKeysSwapRecovery(failSwapBack: true)
+    func testAuthorizedKeysSwapRecoveryPreservesExternalVersions() async throws {
+        for scenario in [SwapScenario.install, .directorySync, .laterEdit, .laterDeletion] {
+            try await assertAuthorizedKeysSwapRecovery(scenario)
+        }
     }
 
-    func testAuthorizedKeysSwapBackDirectorySyncFailureKeepsWALAndBothVersions() async throws {
-        try await assertAuthorizedKeysSwapRecovery(failSwapBack: false)
+    func testInterruptedAuthorizedKeysRemovalAndRollbackRecoverExternalRevocation() async throws {
+        for scenario in [SwapScenario.remove, .rollback] {
+            try await assertAuthorizedKeysSwapRecovery(scenario)
+        }
     }
 
-    func testAuthorizedKeysSwapRecoveryPreservesLaterEdit() async throws {
-        try await assertAuthorizedKeysSwapRecovery(failSwapBack: true, laterChange: .edit)
+    func testAuthorizedKeysSwapRecoveryRestoresExternalSymlink() async throws {
+        try await assertAuthorizedKeysSwapRecovery(.symlink)
     }
 
-    func testAuthorizedKeysSwapRecoveryPreservesLaterDeletion() async throws {
-        try await assertAuthorizedKeysSwapRecovery(failSwapBack: true, laterChange: .delete)
+    private enum SwapScenario: String, Sendable {
+        case install, directorySync, laterEdit, laterDeletion, remove, rollback, symlink
+
+        var isRevocation: Bool { self == .remove || self == .rollback }
     }
 
-    private enum LaterAuthorizedKeysChange {
-        case edit
-        case delete
-    }
-
-    private func assertAuthorizedKeysSwapRecovery(
-        failSwapBack: Bool,
-        laterChange: LaterAuthorizedKeysChange? = nil
-    ) async throws {
-        let restarted = makeConfigurator()
+    private func assertAuthorizedKeysSwapRecovery(_ scenario: SwapScenario) async throws {
+        let home = tempHome.appendingPathComponent(scenario.rawValue, isDirectory: true)
+        let restarted = makeConfigurator(home: home)
+        let authURL = restarted.authorizedKeysURL
+        let linkTarget = home.appendingPathComponent("external-authorization")
         let authLabel = "~/.ssh/authorized_keys"
         let external = "# external authorization file\n"
         let revoked = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH old@host\n"
         let original = external + revoked
         try FileManager.default.createDirectory(at: restarted.sshDirectory, withIntermediateDirectories: true)
-        try original.write(to: restarted.authorizedKeysURL, atomically: true, encoding: .utf8)
+        try original.write(to: authURL, atomically: true, encoding: .utf8)
+        if scenario == .remove { try await restarted.configure(verifyConnection: false) }
+        if scenario == .symlink { try external.write(to: linkTarget, atomically: true, encoding: .utf8) }
+
         let failing = makeConfigurator(
+            home: home,
+            sshExitStatus: scenario == .rollback ? 255 : 0,
             afterVerifyBeforeCommit: { url in
-                if url == restarted.authorizedKeysURL {
+                guard url == authURL else { return }
+                if scenario == .rollback,
+                   try !String(contentsOf: url, encoding: .utf8).contains(CodexLocalSSHConfigurator.keyComment) { return }
+                if scenario == .symlink {
+                    try FileManager.default.removeItem(at: url)
+                    try FileManager.default.createSymbolicLink(at: url, withDestinationURL: linkTarget)
+                } else {
                     try external.write(to: url, atomically: true, encoding: .utf8)
                 }
             },
-            simulateSwapBackFailure: { failSwapBack && $0 == authLabel },
-            simulateSyncFailure: { !failSwapBack && $0 == authLabel && $1 == .directory }
+            simulateSwapBackFailure: { scenario != .directorySync && $0 == authLabel },
+            simulateSyncFailure: { scenario == .directorySync && $0 == authLabel && $1 == .directory },
+            simulateHardCrashPoint: scenario.isRevocation ? .afterAuthorizedKeysRevocationSwap : nil
         )
 
         do {
-            try await failing.configure(verifyConnection: false)
-            XCTFail("无法确认授权文件已换回时必须停止配置")
+            if scenario == .remove { try await failing.remove() }
+            else { try await failing.configure(verifyConnection: scenario == .rollback) }
+            XCTFail("预期授权交换中断：\(scenario)")
+        } catch let crash as CodexLocalSSHConfigurator.SimulatedHardCrashError {
+            XCTAssertTrue(scenario.isRevocation)
+            XCTAssertEqual(crash.point, .afterAuthorizedKeysRevocationSwap)
         } catch let error as CodexLocalSSHConfigurator.ConfigError {
-            switch (failSwapBack, error) {
-            case (true, .swapRecoveryUnconfirmed), (false, .committedDirectorySyncFailed): break
-            default: return XCTFail("未报告预期的换回或目录同步失败：\(error)")
+            switch (scenario, error) {
+            case (.directorySync, .committedDirectorySyncFailed): break
+            case (.install, .swapRecoveryUnconfirmed), (.laterEdit, .swapRecoveryUnconfirmed),
+                 (.laterDeletion, .swapRecoveryUnconfirmed), (.symlink, .swapRecoveryUnconfirmed): break
+            default: return XCTFail("未报告预期的交换中断：\(error)")
             }
         }
 
         let state = try XCTUnwrap(restarted.loadManagedState())
-        let pending = try XCTUnwrap(state.pendingTransaction)
-        let swap = try XCTUnwrap(state.authorizedKeysSwap)
-        XCTAssertEqual(pending.publicKeyBody, try XCTUnwrap(restarted.readPublicKeyBody()))
-        XCTAssertEqual(pending.plannedAuthorizedKeyBody, pending.publicKeyBody)
-        let published = original + pending.plannedAuthorizedKeyEntry + "\n"
-        let stages = try FileManager.default.contentsOfDirectory(
-            at: restarted.sshDirectory, includingPropertiesForKeys: nil
-        ).filter { $0.lastPathComponent.hasPrefix(".mimi-cas-") }
-        XCTAssertEqual(stages.count, 1)
-        let preserved = try XCTUnwrap(stages.first).appendingPathComponent("item")
-        XCTAssertEqual(swap.directoryName, preserved.deletingLastPathComponent().lastPathComponent)
-        XCTAssertEqual(try String(contentsOf: restarted.authorizedKeysURL, encoding: .utf8), failSwapBack ? published : external)
-        XCTAssertEqual(try String(contentsOf: preserved, encoding: .utf8), failSwapBack ? external : published)
+        XCTAssertEqual(state.authorizedKeysSwaps.count, 1)
+        let swap = try XCTUnwrap(state.authorizedKeysSwaps.first)
+        let entry = try XCTUnwrap(state.effectiveAuthorizedKeyEntry)
+        XCTAssertEqual(state.pendingTransaction != nil, scenario != .remove)
+        XCTAssertEqual(state.effectiveAuthorizedKeyBody, try XCTUnwrap(restarted.readPublicKeyBody()))
+        let preserved = restarted.sshDirectory.appendingPathComponent(swap.directoryName).appendingPathComponent("item")
+        let published = scenario.isRevocation ? original : original + entry + "\n"
+        let swappedBack = scenario == .directorySync
+        XCTAssertEqual(try String(contentsOf: authURL, encoding: .utf8), swappedBack ? external : published)
+        XCTAssertEqual(try String(contentsOf: preserved, encoding: .utf8), swappedBack ? published : external)
 
-        if let laterChange {
+        if scenario == .laterEdit || scenario == .laterDeletion {
             let later = external + "# later external edit\n"
-            switch laterChange {
-            case .edit:
-                try (later + pending.plannedAuthorizedKeyEntry + "\n").write(
-                    to: restarted.authorizedKeysURL, atomically: false, encoding: .utf8
-                )
-            case .delete:
-                try FileManager.default.removeItem(at: restarted.authorizedKeysURL)
-            }
+            if scenario == .laterEdit { try (later + entry + "\n").write(to: authURL, atomically: false, encoding: .utf8) }
+            else { try FileManager.default.removeItem(at: authURL) }
             do {
                 try await restarted.remove()
-                XCTFail("无法确认先前隔离版本已合并时，撤销必须报告冲突")
-            } catch let error as CodexLocalSSHConfigurator.ConfigError {
-                guard case .swapRecoveryUnconfirmed = error else { return XCTFail("未报告授权交换冲突：\(error)") }
-            }
-            switch laterChange {
-            case .edit:
-                XCTAssertEqual(try String(contentsOf: restarted.authorizedKeysURL, encoding: .utf8), later)
-            case .delete:
-                XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.authorizedKeysURL.path))
-            }
+                XCTFail("撤销必须报告未决交换")
+            } catch CodexLocalSSHConfigurator.ConfigError.swapRecoveryUnconfirmed { }
+            XCTAssertEqual(try restarted.readRegularFileDataIfPresent(authURL), scenario == .laterEdit ? Data(later.utf8) : nil)
             XCTAssertEqual(try String(contentsOf: preserved, encoding: .utf8), external)
-            XCTAssertEqual(try restarted.loadManagedState()?.authorizedKeysSwap, swap)
-            XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.publicKeyURL.path))
-            return
+            XCTAssertEqual(try restarted.loadManagedState()?.authorizedKeysSwaps, [swap])
+        } else {
+            var externalInfo = stat()
+            XCTAssertEqual(Darwin.lstat((swappedBack ? authURL : preserved).path, &externalInfo), 0)
+            for _ in 0..<(scenario.isRevocation ? 2 : 1) {
+                do {
+                    try await restarted.remove()
+                    XCTAssertNotEqual(scenario, .symlink)
+                } catch CodexLocalSSHConfigurator.ConfigError.unsafeFileSystemTarget {
+                    XCTAssertEqual(scenario, .symlink)
+                }
+                var activeInfo = stat()
+                XCTAssertEqual(Darwin.lstat(authURL.path, &activeInfo), 0)
+                XCTAssertEqual(activeInfo.st_ino, externalInfo.st_ino)
+                XCTAssertEqual(try String(contentsOf: authURL, encoding: .utf8), external)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: preserved.path))
+            }
+            if scenario == .symlink {
+                XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: authURL.path), linkTarget.path)
+                XCTAssertEqual(try String(contentsOf: linkTarget, encoding: .utf8), external)
+                XCTAssertEqual(try restarted.loadManagedState()?.authorizedKeysSwaps, [])
+            } else {
+                XCTAssertNil(try restarted.loadManagedState())
+            }
         }
-
-        let externalURL = failSwapBack ? preserved : restarted.authorizedKeysURL
-        let externalInfo = try XCTUnwrap(restarted.captureSnapshot(of: externalURL).info)
-        try await restarted.remove()
-        XCTAssertEqual(try String(contentsOf: restarted.authorizedKeysURL, encoding: .utf8), external)
-        XCTAssertEqual(try restarted.captureSnapshot(of: restarted.authorizedKeysURL).info?.ino, externalInfo.ino)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: preserved.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.publicKeyURL.path))
-        XCTAssertNil(try restarted.loadManagedState())
     }
 
     // MARK: - r5 P1-4: Retry Remove Preserves External Known Hosts Protected by Rollback
@@ -880,17 +896,16 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         XCTAssertTrue(try String(contentsOf: failing.authorizedKeysURL, encoding: .utf8).contains(
             CodexLocalSSHConfigurator.keyComment
         ))
-        let interrupted = try XCTUnwrap(failing.loadManagedState())
-        XCTAssertNotNil(interrupted.pendingTransaction)
+        XCTAssertNotNil(try failing.loadManagedState()?.pendingTransaction)
 
-        // 第一次撤销已去掉授权。第二次撤销看到条目缺失，仍须确认目录同步成功才可清账。
-        let stillFailing = makeConfigurator(simulateSyncFailure: { $0 == authLabel && $1 == .directory })
-        for _ in 0..<2 {
+        // 授权已撤销时，目录同步或清账失败仍须保留恢复入口。
+        for (label, target) in [(authLabel, CodexLocalSSHConfigurator.SyncTarget.directory), (failing.stateFileURL.lastPathComponent, .file)] {
+            let stillFailing = makeConfigurator(simulateSyncFailure: { $0 == label && $1 == target })
             do {
                 try await stillFailing.remove()
                 XCTFail("授权父目录同步失败后必须保留撤销记录")
             } catch {
-                XCTAssertTrue(error.localizedDescription.contains("同步 \(authLabel) 的目录失败"))
+                XCTAssertTrue(error.localizedDescription.contains("同步 \(label)"))
             }
             XCTAssertEqual(try Data(contentsOf: stillFailing.authorizedKeysURL), Data())
             XCTAssertNotNil(try stillFailing.loadManagedState()?.authorizedKeyEntry)

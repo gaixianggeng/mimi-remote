@@ -300,6 +300,23 @@ extension CodexLocalSSHConfigurator {
         return try captureSnapshot(fromFD: fd, label: label)
     }
 
+    func authorizedKeysSwapEntry(in directoryFD: Int32, name: String) throws -> LStatInfo? {
+        var st = stat()
+        if Darwin.fstatat(directoryFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 { return LStatInfo(stat: st) }
+        let err = errno
+        if err == ENOENT { return nil }
+        throw ConfigError.fileOperationFailed("无法检查授权交换目录项 \(name)：\(Self.posixErrorMessage(err))")
+    }
+
+    func matchesAuthorizedKeysSwapVersion(
+        _ version: AuthorizedKeysSwapArtifact.Version, entry: LStatInfo?, in directoryFD: Int32, name: String
+    ) throws -> Bool {
+        guard entry == version.info else { return false }
+        let snapshot = try captureSnapshot(inDirectoryFD: directoryFD, fileName: name, label: name)
+        guard snapshot.info == version.info, version.data.matches(data: snapshot.data) else { return false }
+        return try version.access == Self.authorizedKeysAccessVersion(snapshot)
+    }
+
     private func captureSnapshot(fromFD fd: Int32, label: String) throws -> FileSnapshot {
         var st = stat()
         guard Darwin.fstat(fd, &st) == 0 else {
@@ -1214,6 +1231,7 @@ extension CodexLocalSSHConfigurator {
         expectedSnapshot: FileSnapshot?,
         label: String,
         invokeHook: Bool = true,
+        revokingAuthorization: Bool = false,
         journalAuthorizedKeysSwap: ((AuthorizedKeysSwapArtifact?) throws -> Void)? = nil
     ) throws -> FileSnapshot {
         if let expectedSnapshot {
@@ -1234,6 +1252,7 @@ extension CodexLocalSSHConfigurator {
                 expectedSnapshot: expectedSnapshot,
                 label: label,
                 invokeHook: invokeHook,
+                revokingAuthorization: revokingAuthorization,
                 journalAuthorizedKeysSwap: journalAuthorizedKeysSwap
             )
         }
@@ -1274,6 +1293,7 @@ extension CodexLocalSSHConfigurator {
         expectedSnapshot: FileSnapshot,
         label: String,
         invokeHook: Bool,
+        revokingAuthorization: Bool,
         journalAuthorizedKeysSwap: ((AuthorizedKeysSwapArtifact?) throws -> Void)?
     ) throws -> FileSnapshot {
         let parentFD = try openVerifiedParentDirectoryFD(for: targetURL, label: label)
@@ -1323,7 +1343,7 @@ extension CodexLocalSSHConfigurator {
         try verifySnapshotUnchanged(expectedSnapshot, current: preSwapSnapshot, label: label)
 
         // 确定性测试钩子：模拟在最终快照核验通过之后、原子交换之前瞬间发生外部换档/写入。
-        if invokeHook, let afterVerifyBeforeCommit {
+        if invokeHook || revokingAuthorization, let afterVerifyBeforeCommit {
             try afterVerifyBeforeCommit(targetURL)
         }
 
@@ -1335,13 +1355,20 @@ extension CodexLocalSSHConfigurator {
                   let publishedInfo = writtenSnapshot.info else {
                 throw ConfigError.unsafeFileSystemTarget(stageDirName)
             }
-            let artifact = try AuthorizedKeysSwapArtifact(
+            var artifact = try AuthorizedKeysSwapArtifact(
                 directoryName: stageDirName,
                 directoryIdentity: FileIdentity(dev: stageSt.st_dev, ino: stageSt.st_ino),
                 publishedInfo: publishedInfo,
                 publishedVersion: .from(data: writtenSnapshot.data),
                 publishedAccessVersion: Self.authorizedKeysAccessVersion(writtenSnapshot)
             )
+            if revokingAuthorization, let info = expectedSnapshot.info {
+                artifact.expectedDisplaced = try .init(
+                    info: info,
+                    data: .from(data: expectedSnapshot.data),
+                    access: Self.authorizedKeysAccessVersion(expectedSnapshot)
+                )
+            }
             // 先同步隔离位置，再持久化账本。交换中断后必须能按记录找到实际换下的文件。
             try syncDescriptor(stageDirFD, target: .directory, label: stageDirName)
             try syncDescriptor(parentFD, target: .directory, label: stageDirName)
@@ -1371,6 +1398,10 @@ extension CodexLocalSSHConfigurator {
                 throw ConfigError.concurrentModification("\(label) 在原子替换瞬间已被外部删除。")
             }
             throw ConfigError.fileOperationFailed("原子交换 \(label) 失败：\(Self.posixErrorMessage(err))")
+        }
+        if swapArtifact != nil, revokingAuthorization, simulateHardCrashPoint == .afterAuthorizedKeysRevocationSwap {
+            keepStageDir = true
+            throw SimulatedHardCrashError(point: .afterAuthorizedKeysRevocationSwap)
         }
 
         // 在独占暂存目录内核验实际被换下的文件是否与预期快照完全一致。
