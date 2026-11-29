@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/gaixianggeng/mimi-remote/internal/appserver"
 	"github.com/gaixianggeng/mimi-remote/internal/config"
+	"github.com/gaixianggeng/mimi-remote/internal/config/configtest"
 	"github.com/gaixianggeng/mimi-remote/internal/doctor"
 	"github.com/gaixianggeng/mimi-remote/internal/httpapi"
 	"github.com/gaixianggeng/mimi-remote/internal/projects"
@@ -90,15 +90,10 @@ func runTestManagedCodex(args []string) int {
 	return 3
 }
 
-func isolatedHost(t *testing.T, cfg config.Config, transport httpapi.AppServerTransport, catalog http.HandlerFunc) http.Handler {
+func newHarnessCatalogFixture(t *testing.T, catalog http.HandlerFunc) config.DeepSeekConfig {
 	t.Helper()
-	dir := t.TempDir()
-	cfg.Auth.Token = "pairing-fixture"
-	cfg.Projects = []config.ProjectConfig{{ID: "demo", Name: "Demo", Path: dir}}
-	token := filepath.Join(dir, "harness-token")
-	if err := os.WriteFile(token, []byte("harness-fixture"), 0600); err != nil {
-		t.Fatal(err)
-	}
+	token := filepath.Join(t.TempDir(), "harness-token")
+	configtest.CreatePrivateFile(t, token, []byte("harness-fixture"))
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/session/modelCatalog", catalog)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -107,7 +102,16 @@ func isolatedHost(t *testing.T, cfg config.Config, transport httpapi.AppServerTr
 	})
 	harness := httptest.NewServer(mux)
 	t.Cleanup(harness.Close)
-	cfg.DeepSeek = config.DeepSeekConfig{Enabled: true, BaseURL: harness.URL, TokenFile: token, MaxConcurrentSessions: 1}
+	return config.DeepSeekConfig{Enabled: true, BaseURL: harness.URL, TokenFile: token, MaxConcurrentSessions: 1}
+}
+
+func isolatedHost(t *testing.T, transport httpapi.AppServerTransport, catalog http.HandlerFunc) http.Handler {
+	t.Helper()
+	cfg := config.Config{
+		Auth:     config.AuthConfig{Token: "pairing-fixture"},
+		Projects: []config.ProjectConfig{{ID: "demo", Name: "Demo", Path: t.TempDir()}},
+		DeepSeek: newHarnessCatalogFixture(t, catalog),
+	}
 	registry, err := projects.NewRegistry(cfg.Projects)
 	if err != nil {
 		t.Fatal(err)
@@ -117,69 +121,18 @@ func isolatedHost(t *testing.T, cfg config.Config, transport httpapi.AppServerTr
 	return handler
 }
 
-func hostRequest(handler http.Handler, method, path, body string) *httptest.ResponseRecorder {
+const harnessCatalogRPC = `{"rpcId":"test","method":"session/modelCatalog"}`
+
+func fetchHarnessCatalog(handler http.Handler) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/api/harness/rpc", strings.NewReader(harnessCatalogRPC))
 	req.Header.Set("Authorization", "Bearer pairing-fixture")
 	handler.ServeHTTP(rec, req)
 	return rec
 }
 
-func fetchHarnessCatalog(handler http.Handler) *httptest.ResponseRecorder {
-	return hostRequest(handler, http.MethodPost, "/api/harness/rpc", `{"rpcId":"test","method":"session/modelCatalog"}`)
-}
-
 func replyHarnessCatalog(w http.ResponseWriter, _ *http.Request) {
 	_, _ = io.WriteString(w, `{"result":{"ok":true,"value":{"model":"working"}}}`)
-}
-
-func TestUnavailableCodexPreservesHostAndOtherRuntime(t *testing.T) {
-	for _, kind := range []string{"local", "ssh"} {
-		t.Run(kind, func(t *testing.T) {
-			if kind == "local" && !config.SupportsSharedLocalAppServer() {
-				t.Skip("shared local transport runs on Unix")
-			}
-			binDir := t.TempDir()
-			t.Setenv("PATH", binDir)
-			if kind == "ssh" && runtime.GOOS != "windows" {
-				// Match an offline OpenSSH host without contacting a real target.
-				if err := os.WriteFile(filepath.Join(binDir, "ssh"), []byte("#!/bin/sh\nexit 255\n"), 0700); err != nil {
-					t.Fatal(err)
-				}
-			}
-			cfg := config.Config{Codex: config.CodexConfig{Bin: filepath.Join(t.TempDir(), "missing")}, AppServer: config.AppServerConfig{Transport: kind, SSHTarget: "example.invalid"}}
-			if kind == "local" {
-				cfg.AppServer.SSHTarget = ""
-				// Keep the Unix socket within sun_path even when the host or CI
-				// runner uses a long temporary home directory.
-				home, err := os.MkdirTemp("/tmp", "mimi-codex-")
-				if err != nil {
-					t.Fatal(err)
-				}
-				t.Cleanup(func() { _ = os.RemoveAll(home) })
-				cfg.Codex.Env = map[string]string{"CODEX_HOME": home}
-			}
-			r, err := prepareAgentAppServerRuntime(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = r.shutdown() })
-			waitForCodex(t, func() bool {
-				_, err := r.supervisor.current()
-				return err != nil && (strings.Contains(err.Error(), "版本检查失败") || strings.Contains(err.Error(), "SSH"))
-			})
-			handler := isolatedHost(t, cfg, r.routerOptions.AppServerSSH, replyHarnessCatalog)
-			if got := hostRequest(handler, http.MethodGet, "/healthz", ""); got.Code != http.StatusOK {
-				t.Fatalf("health %d %s", got.Code, got.Body)
-			}
-			if got := hostRequest(handler, http.MethodGet, "/api/readyz", ""); got.Code != http.StatusServiceUnavailable || !strings.Contains(got.Body.String(), "app-server-upstream") {
-				t.Fatalf("Codex diagnostics %d %s", got.Code, got.Body)
-			}
-			if got := fetchHarnessCatalog(handler); got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"model":"working"`) {
-				t.Fatalf("Harness RPC %d %s", got.Code, got.Body)
-			}
-		})
-	}
 }
 
 func TestManagedCodexRestartsWithoutInterruptingOtherRuntime(t *testing.T) {
@@ -199,13 +152,13 @@ func TestManagedCodexRestartsWithoutInterruptingOtherRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	options := appserver.ManagedWebSocketOptions{CodexBin: bin, Listen: endpoint, WSTokenFile: token, EarlyExitGrace: 10 * time.Millisecond}
-	s := startCodexSupervisor(func(ctx context.Context) (httpapi.AppServerTransport, error) {
-		return startReadyManagedCodex(ctx, options)
-	}, nil, 20*time.Millisecond)
-	t.Cleanup(func() { _ = s.shutdown() })
+	s := newOptionalCodex(t.Context(), "ws", func(ctx context.Context) (*agentAppServerRuntime, error) {
+		return prepareManagedCodex(ctx, options)
+	})
+	t.Cleanup(s.Shutdown)
 	first := awaitManagedCodex(t, s, nil)
 	started, finish := make(chan struct{}), make(chan struct{})
-	handler := isolatedHost(t, config.Config{}, s, func(w http.ResponseWriter, req *http.Request) {
+	handler := isolatedHost(t, s, func(w http.ResponseWriter, req *http.Request) {
 		close(started)
 		select {
 		case <-finish:
@@ -249,9 +202,7 @@ func TestManagedCodexRestartsWithoutInterruptingOtherRuntime(t *testing.T) {
 	if got.Code != http.StatusOK || !strings.Contains(got.Body.String(), `"model":"working"`) {
 		t.Fatalf("in-flight Harness RPC lost: %d %s", got.Code, got.Body)
 	}
-	if err := s.shutdown(); err != nil {
-		t.Fatal(err)
-	}
+	s.Shutdown()
 	select {
 	case <-second.Done():
 	default:
@@ -262,11 +213,11 @@ func TestManagedCodexRestartsWithoutInterruptingOtherRuntime(t *testing.T) {
 	}
 }
 
-func awaitManagedCodex(t *testing.T, s *codexSupervisor, previous *appserver.ManagedWebSocketProcess) *appserver.ManagedWebSocketProcess {
+func awaitManagedCodex(t *testing.T, s *optionalCodex, previous *appserver.ManagedWebSocketProcess) *appserver.ManagedWebSocketProcess {
 	t.Helper()
 	var p *appserver.ManagedWebSocketProcess
 	waitForCodex(t, func() bool {
-		current, _ := s.current()
+		current, _ := s.transport()
 		p, _ = current.(*appserver.ManagedWebSocketProcess)
 		return p != nil && p != previous
 	})

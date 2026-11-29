@@ -29,6 +29,7 @@ for script_path in \
   scripts/verify-change.sh \
   scripts/test-verify-change.sh \
   scripts/test-macos-app.sh \
+  scripts/test-macos-installer-signing.sh \
   macos/MimiRemoteMac/Scripts/embed-agentd.sh; do
   bash -n -- "$script_path"
 done
@@ -76,10 +77,13 @@ assert_scope rust_only false false true false false bridges/claude/crates/claude
 assert_scope claude_sdk_adapter false false true false false bridges/claude-sdk/src/main.ts
 assert_scope macos_only false false false true false macos/MimiRemoteMac/Sources/App/MimiRemoteMacApp.swift
 assert_scope macos_runner false false false true false scripts/test-macos-app.sh
+assert_scope macos_installer_builder true false false true false scripts/build-macos-installer.sh
+assert_scope macos_installer_checker true false false true false scripts/check-macos-installer.sh
+assert_scope macos_installer_signing_test true false false true false scripts/test-macos-installer-signing.sh
 assert_scope release true false false false false scripts/check-release-artifacts.sh
 assert_scope release_source true false false false false scripts/check-release-source.sh
 assert_scope windows_release true false false false false scripts/build-windows-installer.ps1
-assert_scope host_cli_contract true false false true false contracts/host-cli/relay-cases.json
+assert_scope host_cli_contract true true false true false contracts/host-cli/relay-cases.json
 assert_scope ios_release false true false false false scripts/ios_testflight_ci.sh
 assert_scope ios_asc_pin false true false false false config/release/ios-asc-cli.env
 assert_scope ios_asc_test false true false false false scripts/test-ios-asc-cli.sh
@@ -602,6 +606,11 @@ Dir.mktmpdir("mimi-pr-gate-eval.") do |summary_dir|
     abort("PR Gate 自检失败：未命中的 scoped 检查跳过且 safety 成功时 PR Gate 必须通过：#{stderr}")
   end
 
+  stdout, _stderr, status = run_gate_step.call("GO_REQUIRED" => "true", "GO_RESULT" => "failure")
+  if status.success? || !stdout.include?("Go and release")
+    abort("PR Gate 自检失败：必需的 Go CI 失败时必须阻断并指出 Go and release。")
+  end
+
   %w[failure cancelled skipped].push("").each do |bad_safety_result|
     stdout, _stderr, status = run_gate_step.call("SAFETY_RESULT" => bad_safety_result)
     if status.success?
@@ -618,7 +627,10 @@ macos_workflow = load_workflow(macos_path)
 macos_triggers = triggers(macos_workflow, macos_path)
 macos_push_paths = Array(macos_triggers.dig("push", "paths"))
 unless macos_push_paths.include?("macos/MimiRemoteMac/**") &&
-       macos_push_paths.include?("scripts/test-macos-app.sh")
+       macos_push_paths.include?("scripts/test-macos-app.sh") &&
+       macos_push_paths.include?("scripts/build-macos-installer.sh") &&
+       macos_push_paths.include?("scripts/check-macos-installer.sh") &&
+       macos_push_paths.include?("scripts/test-macos-installer-signing.sh")
   abort("PR Gate 自检失败：Mac App CI 的 main push paths 与 PR scope 不一致。")
 end
 macos_job = macos_workflow.fetch("jobs").fetch("build-and-test")
@@ -672,6 +684,22 @@ if docs_script.match?(/\b(?:go test|cargo test|xcodebuild|ios-dev\.sh)\b/)
 end
 
 go_workflow = load_workflow(".github/workflows/go-ci.yml")
+windows_go_steps = go_workflow.fetch("jobs").fetch("verify-windows").fetch("steps")
+# pwsh 步骤以最后一个原生命令的退出码结束，每条独立检查必须单独返回结果。
+required_windows_commands = [
+  "go mod tidy",
+  "git diff --exit-code -- go.mod go.sum",
+  "go vet ./...",
+  "go test ./... -count=1",
+  /\Ago build [^\n;&|]+ \.\/cmd\/agentd\z/,
+  /\Ago build [^\n;&|]+ \.\/cmd\/mimi-remote-tray\z/,
+]
+required_windows_commands.each do |command|
+  step = windows_go_steps.find { |entry| command === entry["run"].to_s.strip }
+  check_fail("Windows Go CI 缺少独立步骤 #{command}。") unless step
+  assert_no_if_or_continue_on_error(step, "Windows Go CI #{step.fetch("name")}")
+end
+
 ios_workflow = load_workflow(".github/workflows/ios-ci.yml")
 [go_workflow, ios_workflow].each do |workflow|
   push_paths = Array(triggers(workflow, "language workflow").dig("push", "paths"))
