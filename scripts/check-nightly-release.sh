@@ -1148,13 +1148,16 @@ case "$1" in
 esac
 MOCK
 FileUtils.chmod(0755, git_path)
-tap_dir = File.join(root, "tap", "Formula")
+tap_dir = File.join(root, "tap")
 FileUtils.mkdir_p(tap_dir)
-tap_formula_path = File.join(tap_dir, "mimi-remote.rb")
+tap_formula_path = File.join(tap_dir, "Formula", "mimi-remote.rb")
 git_log = File.join(root, "tap-git.log")
-{ "old rerun" => "1.10.0", "same version repair" => version, "upgrade" => "1.2.2" }.each do |name, current_version|
-  current_formula = formula.gsub(version, current_version).sub("1" * 64, "f" * 64)
-  File.write(tap_formula_path, current_formula)
+{ "first publish" => nil, "old rerun" => "1.10.0", "same version repair" => version, "upgrade" => "1.2.2" }.each do |name, current_version|
+  if current_version
+    FileUtils.mkdir_p(File.dirname(tap_formula_path))
+    current_formula = formula.gsub(version, current_version).sub("1" * 64, "f" * 64)
+    File.write(tap_formula_path, current_formula)
+  end
   File.write(git_log, "")
   stdout, stderr, status = Open3.capture3(env.merge("TAP_GIT_LOG" => git_log), "bash", publish_path, chdir: root)
   abort "Homebrew Tap #{name} failed: #{stderr}" unless status.success?

@@ -543,6 +543,7 @@ jobs:
               exit 0
             fi
           fi
+          mkdir -p -- "$(dirname "$tap_formula")"
           cp homebrew-formula/mimi-remote.rb "$tap_formula"
           git -C tap add -- Formula/mimi-remote.rb
           if ! git -C tap diff --cached --quiet; then
