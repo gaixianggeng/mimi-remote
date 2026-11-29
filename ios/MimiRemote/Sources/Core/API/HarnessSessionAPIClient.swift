@@ -493,7 +493,12 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         let created = HarnessSubmissionController(
             sendPrompt: { [weak self] sessionID, requestID, text in
                 guard let self else { throw HarnessTransportError.notConnected }
-                try await self.submitPrompt(
+                do {
+                    try await self.enforceRPCGate()
+                } catch {
+                    throw HarnessSubmissionController.PromptNotSent(underlyingError: error)
+                }
+                try await self.sendPromptRPC(
                     sessionID: sessionID, requestID: requestID, text: text,
                     mode: Self.defaultPromptMode, clientTimeZone: TimeZone.current.identifier
                 )
@@ -1112,6 +1117,20 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         mode: String,
         clientTimeZone: String?
     ) async throws {
+        try await enforceRPCGate()
+        try await sendPromptRPC(
+            sessionID: sessionID, requestID: requestID, text: text,
+            mode: mode, clientTimeZone: clientTimeZone
+        )
+    }
+
+    private func sendPromptRPC(
+        sessionID: String,
+        requestID: String,
+        text: String,
+        mode: String,
+        clientTimeZone: String?
+    ) async throws {
         var request: [String: HarnessJSONValue] = [
             "requestId": .string(requestID),
             "sessionId": .string(sessionID),
@@ -1124,7 +1143,7 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         if let zone = clientTimeZone?.trimmedNonEmpty {
             request["clientTimeZone"] = .string(zone)
         }
-        _ = try await callRPC(
+        _ = try await runtime.call(
             method: HarnessWireMethod.sessionPrompt,
             args: .object(["request": .object(request)]),
             cwd: nil

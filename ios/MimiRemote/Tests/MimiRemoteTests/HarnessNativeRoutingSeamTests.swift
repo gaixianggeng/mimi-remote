@@ -779,7 +779,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
                 token: "fixture",
                 initialConfig: initialConfig,
                 configProvider: {
-                    _ = configState.recordConfigRead()
+                    _ = try configState.recordConfigRead()
                     throw AgentAPIError.server(status: 500, message: "config endpoint failed")
                 }
             )
@@ -801,7 +801,16 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
             } catch {
                 guard case .server(500, _)? = error as? AgentAPIError else { throw error }
             }
-            XCTAssertEqual(configState.configRequestCount, 2)
+            do {
+                try await harness.submitPrompt(
+                    sessionID: "open-session", requestID: "direct-prompt", text: "hello",
+                    mode: HarnessSessionAPIClient.defaultPromptMode, clientTimeZone: nil
+                )
+                XCTFail("直接提交 API 必须透传配置读取错误")
+            } catch {
+                guard case .server(500, _)? = error as? AgentAPIError else { throw error }
+            }
+            XCTAssertEqual(configState.configRequestCount, 3)
             XCTAssertEqual(rpc.callCount, 0)
         }
     }
@@ -862,6 +871,73 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
             XCTFail("bundle 释放后不得发送原生 RPC")
         } catch is CancellationError {}
         XCTAssertEqual(rpc.callCount, 0)
+    }
+
+    func testAppStoreHostSwitchImmediatelyRetiresOldHarnessGate() async throws {
+        let appStore = makeIsolatedAppStore()
+
+        func prepareHost(
+            _ name: String, enabled: Bool, rpc: OpenSessionGateRPCTransport
+        ) -> (PreparedConnectionSettings, HarnessSessionAPIClient) {
+            let endpoint = "https://\(name).example.invalid"
+            let token = "fixture-\(name)"
+            let installationID = "installation-\(name)"
+            let target = PreparedConnectionProfileTarget.newProfile(id: name, displayName: name)
+            let project = AgentProject(id: name, name: name, path: "/tmp/seam")
+            let config = makeDirectAppServerConfig(
+                project: project,
+                channels: [makeCodexChannelMetadata(), makeNativeHarnessChannelMetadata(enabled: enabled)]
+            )
+            let harness = HarnessSessionAPIClient(endpoint: endpoint, token: token, rpc: rpc)
+            let bundle = AppServerRuntimeBundle(
+                endpoint: endpoint, token: token, preparedConfig: config, harnessFactory: { _, _ in harness }
+            )
+            let context = PreparedHostContext(
+                lease: PreparedHostLease(
+                    endpoint: endpoint, installationID: installationID, profileTarget: target,
+                    profileRevision: nil, tokenFingerprint: connectionCredentialFingerprint(token)
+                ),
+                runtimeBundle: bundle,
+                expiresAt: Date().addingTimeInterval(8)
+            )
+            return (PreparedConnectionSettings(
+                endpoint: endpoint, token: token, profileTarget: target,
+                installationID: installationID, hostContext: context
+            ), harness)
+        }
+
+        let oldRPC = OpenSessionGateRPCTransport()
+        let (oldHost, oldHarness) = prepareHost("old-host", enabled: true, rpc: oldRPC)
+        try await appStore.commitConnectionSettings(oldHost)
+        let oldBundle = try XCTUnwrap(appStore.activeRuntimeBundle)
+        XCTAssertEqual(try oldBundle.loadedNativeHarnessConfigured(), true)
+        let oldChannelAvailable = try await oldHarness.channelAvailable()
+        XCTAssertTrue(oldChannelAvailable)
+        let oldCalls = oldRPC.recordedMethods
+
+        let newRPC = OpenSessionGateRPCTransport()
+        let (newHost, newHarness) = prepareHost("new-host", enabled: false, rpc: newRPC)
+        try await appStore.commitConnectionSettings(newHost)
+        // 切换返回后先同步检查，异步清理不能替代这一步。
+        XCTAssertThrowsError(try oldBundle.loadedNativeHarnessConfigured()) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+        do {
+            _ = try await oldHarness.channelAvailable()
+            XCTFail("切换后旧客户端必须拒绝原生 RPC")
+        } catch is CancellationError {}
+        XCTAssertEqual(oldRPC.recordedMethods, oldCalls)
+
+        let newBundle = try XCTUnwrap(appStore.activeRuntimeBundle)
+        XCTAssertFalse(newBundle === oldBundle)
+        XCTAssertEqual(try newBundle.loadedNativeHarnessConfigured(), false)
+        do {
+            _ = try await newHarness.channelAvailable()
+            XCTFail("新宿主必须按自己的禁用配置拒绝原生 RPC")
+        } catch {
+            assertGatewayUnavailable(error)
+        }
+        XCTAssertTrue(newRPC.recordedMethods.isEmpty)
     }
 
     /// 生产配对路径采纳的 `AppServerRuntimeBundle` 必须绑定实时 `configProvider`，
@@ -976,7 +1052,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         defer { oldConfig.release() }
         let codex = CodexAppServerSessionRuntime(
             endpoint: "http://127.0.0.1:8787", token: "fixture", initialConfig: enabledConfig,
-            configProvider: { configState.recordConfigRead() }
+            configProvider: { try configState.recordConfigRead() }
         )
         let claude = CodexAppServerSessionRuntime(
             endpoint: "http://127.0.0.1:8787", token: "fixture", runtimeProvider: "claude",
@@ -1107,6 +1183,32 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
             HarnessWireMethod.sessionPrompt, HarnessWireMethod.sessionSelectModel, HarnessWireMethod.sessionCancel
         ])
 
+        let callsBeforeConfigFailure = rpcSpy.recordedMethods.count
+        let configError = AgentAPIError.server(status: 500, message: "config endpoint failed")
+        configState.setReadError(configError)
+        await codex.invalidateConfigSnapshot()
+        lastOutcome = nil
+        XCTAssertTrue(eventClient.sendInput("during-config-failure", clientMessageID: "req-config-failure"))
+        try await waitUntilCondition { lastOutcome != nil }
+        XCTAssertEqual(lastOutcome, .rejected(message: configError.localizedDescription))
+        XCTAssertEqual(rpcSpy.recordedMethods.count, callsBeforeConfigFailure)
+
+        configState.setReadError(nil)
+        try await bundle.refreshConfiguration()
+        lastOutcome = nil
+        XCTAssertTrue(eventClient.sendInput("after-config-recovery", clientMessageID: "req-config-recovery"))
+        try await waitUntilCondition { lastOutcome != nil }
+        XCTAssertEqual(lastOutcome, .accepted(turnID: nil))
+        XCTAssertEqual(Array(rpcSpy.recordedMethods.dropFirst(callsBeforeConfigFailure)), [HarnessWireMethod.sessionPrompt])
+
+        let timeout = HarnessTransportError.timedOut
+        rpcSpy.setNextError(timeout)
+        lastOutcome = nil
+        XCTAssertTrue(eventClient.sendInput("transport-timeout", clientMessageID: "req-timeout"))
+        try await waitUntilCondition { lastOutcome != nil }
+        XCTAssertEqual(lastOutcome, .uncertain(message: timeout.diagnosticSummary))
+        XCTAssertEqual(Array(rpcSpy.recordedMethods.dropFirst(callsBeforeConfigFailure + 1)), [HarnessWireMethod.sessionPrompt])
+
         eventClient.disconnect()
     }
 
@@ -1144,7 +1246,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
             token: "fixture",
             preparedConfig: disabledConfig,
             harnessFactory: { _, _ in harnessAPI },
-            configProvider: { configState.recordConfigRead() },
+            configProvider: { try configState.recordConfigRead() },
             transportFactory: { codexPool.make() }
         )
         defer { Task { await bundle.shutdownForHostSwitch() } }
@@ -1914,6 +2016,7 @@ private final class DeferredHarnessConfiguration {
 private final class LiveConfigStubState: @unchecked Sendable {
     private let lock = NSLock()
     private var currentConfig: CodexAppServerConfigResponse
+    private var readError: AgentAPIError?
     private var _configRequestCount = 0
 
     init(currentConfig: CodexAppServerConfigResponse) {
@@ -1928,9 +2031,14 @@ private final class LiveConfigStubState: @unchecked Sendable {
         lock.withLock { currentConfig = config }
     }
 
-    func recordConfigRead() -> CodexAppServerConfigResponse {
-        lock.withLock {
+    func setReadError(_ error: AgentAPIError?) {
+        lock.withLock { readError = error }
+    }
+
+    func recordConfigRead() throws -> CodexAppServerConfigResponse {
+        try lock.withLock {
             _configRequestCount += 1
+            if let readError { throw readError }
             return currentConfig
         }
     }
@@ -1971,7 +2079,7 @@ private final class LiveConfigStubURLProtocol: URLProtocol {
             status = 200
             body = versionData
         case "/api/app-server/config":
-            if let config = state?.recordConfigRead(), let encoded = try? JSONEncoder().encode(config) {
+            if let config = try? state?.recordConfigRead(), let encoded = try? JSONEncoder().encode(config) {
                 status = 200
                 body = encoded
             } else {

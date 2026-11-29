@@ -66,7 +66,10 @@ final class AppStore: ObservableObject {
     var tailcatExperimentEndpoint: String?
     private(set) var activeRuntimeBundle: AppServerRuntimeBundle? {
         didSet {
-            if let activeRuntimeBundle, activeRuntimeBundle !== oldValue {
+            guard activeRuntimeBundle !== oldValue else { return }
+            // 异步清理传输前，旧客户端必须立即停止放行 RPC。
+            oldValue?.retireConfiguration()
+            if let activeRuntimeBundle {
                 installSessionIndexObserver(on: activeRuntimeBundle)
             }
         }

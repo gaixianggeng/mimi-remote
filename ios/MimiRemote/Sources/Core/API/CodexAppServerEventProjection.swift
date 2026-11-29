@@ -430,10 +430,7 @@ extension CodexAppServerSessionRuntime {
     }
 
     func projectsFromCache() throws -> [AgentProject] {
-        guard let config else {
-            return []
-        }
-        return config.projects
+        configState.cachedProjects()
     }
 
     func withUpdatedSession(_ sessionID: SessionID, update: (inout AgentSession) -> Void) -> AgentSession? {

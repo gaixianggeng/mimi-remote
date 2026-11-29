@@ -402,8 +402,12 @@ final class AppServerRuntimeBundle {
         try await runtime(for: preferred).prepareForHostActivation(handshakeTimeout: handshakeTimeout)
     }
 
-    func shutdownForHostSwitch() async {
+    func retireConfiguration() {
         configState.retire()
+    }
+
+    func shutdownForHostSwitch() async {
+        retireConfiguration()
         await harness?.shutdownForHostSwitch()
         for provider in appServerRuntimeOrder {
             if let runtime = appServerRuntimes[provider] {
@@ -488,6 +492,10 @@ final class AppServerConfigState: @unchecked Sendable {
         }
     }
 
+    func cachedProjects() -> [AgentProject] {
+        lock.withLock { config?.projects ?? [] }
+    }
+
     func nativeHarnessConfigured() throws -> Bool? {
         try lock.withLock {
             guard !retired, !Task.isCancelled else { throw CancellationError() }
@@ -513,7 +521,8 @@ final class AppServerConfigState: @unchecked Sendable {
     }
 
     func retire() {
-        let task = lock.withLock {
+        let task = lock.withLock { () -> Task<CodexAppServerConfigResponse, Error>? in
+            guard !retired else { return nil }
             retired = true
             return supersedeRead()
         }
