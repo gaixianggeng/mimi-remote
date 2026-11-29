@@ -46,7 +46,7 @@ func TestGatewayThreadListInflightUsesForwardedFilters(t *testing.T) {
 
 	// Responses return out of order and release only their own reservation.
 	for id := len(filters); id > 0; id-- {
-		payload := []byte(fmt.Sprintf(`{"id":%d,"result":{"data":[]}}`, id))
+		payload := []byte(fmt.Sprintf(`{"id":%d,"result":{"data":[],"nextCursor":null}}`, id))
 		response, ok, policyErr := policy.observeUpstreamFrame(websocket.TextMessage, payload)
 		if policyErr != nil || !ok {
 			t.Fatalf("response %d was rejected: %+v", id, policyErr)
