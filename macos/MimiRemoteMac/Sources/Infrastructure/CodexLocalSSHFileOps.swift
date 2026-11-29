@@ -1352,38 +1352,36 @@ extension CodexLocalSSHConfigurator {
             return writtenSnapshot
         }
 
-        // 检测到比对之后发生了外部保存或替换：绝不销毁外部版本，无覆盖恢复回原路径！
+        // 交换已发布新版本。只有确认外部版本已换回且父目录已同步，才允许清理暂存项。
+        keepStageDir = true
+        let preservedPath = parentDir.appendingPathComponent(stageDirName).appendingPathComponent("item").path
         var curTargetSt = stat()
         if Darwin.fstatat(parentFD, targetName, &curTargetSt, AT_SYMLINK_NOFOLLOW) != 0 {
             if errno == ENOENT,
                Darwin.renameatx_np(stageDirFD, "item", parentFD, targetName, UInt32(RENAME_EXCL)) == 0 {
                 itemPresentInStage = false
+                try syncCommittedDirectory(parentFD, label: label)
+                keepStageDir = false
                 throw ConfigError.concurrentModification("\(label) 在最终校验后被外部修改，已无损恢复外部版本。")
             }
-            keepStageDir = true
-            let preservedPath = parentDir.appendingPathComponent(stageDirName).appendingPathComponent("item").path
-            throw ConfigError.concurrentModification("\(label) 在最终校验后被外部修改，已将外部版本完整保留于 \(preservedPath)。")
+            throw ConfigError.swapRecoveryUnconfirmed("无法确认已换回 \(label)，已将外部版本完整保留于 \(preservedPath)。")
         }
 
-        if Self.statMatchesSnapshot(curTargetSt, writtenSnapshot) {
-            if Darwin.renameatx_np(stageDirFD, "item", parentFD, targetName, UInt32(RENAME_SWAP)) == 0 {
-                // 确认换回暂存目录的确实是我们刚写的版本；若期间又被第三者换走则完整保留暂存目录绝不删除。
-                var backSt = stat()
-                if Darwin.fstatat(stageDirFD, "item", &backSt, AT_SYMLINK_NOFOLLOW) == 0,
-                   Self.statMatchesSnapshot(backSt, writtenSnapshot) {
-                    _ = Darwin.unlinkat(stageDirFD, "item", 0)
-                    itemPresentInStage = false
-                    throw ConfigError.concurrentModification("\(label) 在最终校验后被外部修改，已无损恢复外部版本。")
-                }
-                keepStageDir = true
-                let preservedPath = parentDir.appendingPathComponent(stageDirName).appendingPathComponent("item").path
-                throw ConfigError.concurrentModification("\(label) 在最终校验后发生并发写入，已将冲突版本完整保留于 \(preservedPath)。")
+        if Self.statMatchesSnapshot(curTargetSt, writtenSnapshot),
+           !(invokeHook && simulateSwapBackFailure?(label) == true),
+           Darwin.renameatx_np(stageDirFD, "item", parentFD, targetName, UInt32(RENAME_SWAP)) == 0 {
+            // 期间若又有外部进程换档，换入暂存目录的文件也必须保全。
+            var backSt = stat()
+            guard Darwin.fstatat(stageDirFD, "item", &backSt, AT_SYMLINK_NOFOLLOW) == 0,
+                  Self.statMatchesSnapshot(backSt, writtenSnapshot) else {
+                throw ConfigError.swapRecoveryUnconfirmed("换回 \(label) 时发生并发写入，已将冲突版本完整保留于 \(preservedPath)。")
             }
+            try syncCommittedDirectory(parentFD, label: label)
+            keepStageDir = false
+            throw ConfigError.concurrentModification("\(label) 在最终校验后被外部修改，已无损恢复外部版本。")
         }
 
-        keepStageDir = true
-        let preservedPath = parentDir.appendingPathComponent(stageDirName).appendingPathComponent("item").path
-        throw ConfigError.concurrentModification("\(label) 在最终校验后被外部修改且目标已再次更新，已将原外部版本完整保留于 \(preservedPath)。")
+        throw ConfigError.swapRecoveryUnconfirmed("无法确认已换回 \(label)，已将外部版本完整保留于 \(preservedPath)。")
     }
 
     func loadManagedState() throws -> ManagedState? {

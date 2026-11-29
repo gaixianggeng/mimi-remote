@@ -359,6 +359,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         case effectiveConfigConflict(String)
         case unsafeFileSystemTarget(String)
         case concurrentModification(String)
+        case swapRecoveryUnconfirmed(String)
         case invalidManagedBlock
         case keyGenerationFailed(String)
         case verificationFailed(String)
@@ -389,7 +390,8 @@ struct CodexLocalSSHConfigurator: Sendable {
                 detail.isEmpty
                     ? "本机免密验证未通过。请确认第 1 步「远程登录」已开启。"
                     : "本机免密验证未通过：\(detail)"
-            case .fileOperationFailed(let detail), .committedDirectorySyncFailed(let detail):
+            case .fileOperationFailed(let detail), .committedDirectorySyncFailed(let detail),
+                 .swapRecoveryUnconfirmed(let detail):
                 "读写 SSH 配置文件失败：\(detail)"
             }
         }
@@ -503,6 +505,7 @@ struct CodexLocalSSHConfigurator: Sendable {
     let afterStageQuarantineMove: CommitHook?
     let afterFileQuarantineMove: CommitHook?
     let simulateUnlinkFailure: (@Sendable (_ label: String) -> Bool)?
+    let simulateSwapBackFailure: (@Sendable (_ label: String) -> Bool)?
     let simulateSyncFailure: (@Sendable (_ label: String, _ target: SyncTarget) -> Bool)?
     let injectMetadataPreservationError: (@Sendable (_ label: String) -> String?)?
     let simulateHardCrashPoint: HardCrashSimulationPoint?
@@ -519,6 +522,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         afterStageQuarantineMove: CommitHook? = nil,
         afterFileQuarantineMove: CommitHook? = nil,
         simulateUnlinkFailure: (@Sendable (_ label: String) -> Bool)? = nil,
+        simulateSwapBackFailure: (@Sendable (_ label: String) -> Bool)? = nil,
         simulateSyncFailure: (@Sendable (_ label: String, _ target: SyncTarget) -> Bool)? = nil,
         injectMetadataPreservationError: (@Sendable (_ label: String) -> String?)? = nil,
         simulateHardCrashPoint: HardCrashSimulationPoint? = nil
@@ -538,6 +542,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         self.afterStageQuarantineMove = afterStageQuarantineMove
         self.afterFileQuarantineMove = afterFileQuarantineMove
         self.simulateUnlinkFailure = simulateUnlinkFailure
+        self.simulateSwapBackFailure = simulateSwapBackFailure
         self.simulateSyncFailure = simulateSyncFailure
         self.injectMetadataPreservationError = injectMetadataPreservationError
         self.simulateHardCrashPoint = simulateHardCrashPoint
@@ -1239,6 +1244,9 @@ struct CodexLocalSSHConfigurator: Sendable {
         } catch let crash as SimulatedHardCrashError {
             // 仅测试崩溃模拟：跳过内存回滚与暂存清理，直接模拟进程被 SIGKILL 终止后的落盘现场。
             throw crash
+        } catch ConfigError.swapRecoveryUnconfirmed(let detail) {
+            // 交换可能已发布授权行，但内存回滚尚无写入快照。保留完整 WAL 供下次撤销。
+            throw ConfigError.swapRecoveryUnconfirmed(detail)
         } catch ConfigError.committedDirectorySyncFailed(let detail) {
             // 名称已提交，磁盘重启后可能看到任一版本。保留可撤销账本供下次恢复。
             throw ConfigError.committedDirectorySyncFailed(detail)

@@ -43,6 +43,7 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         afterStageQuarantineMove: CodexLocalSSHConfigurator.CommitHook? = nil,
         afterFileQuarantineMove: CodexLocalSSHConfigurator.CommitHook? = nil,
         simulateUnlinkFailure: (@Sendable (_ label: String) -> Bool)? = nil,
+        simulateSwapBackFailure: (@Sendable (_ label: String) -> Bool)? = nil,
         simulateSyncFailure: (@Sendable (_ label: String, _ target: CodexLocalSSHConfigurator.SyncTarget) -> Bool)? = nil,
         injectMetadataPreservationError: (@Sendable (_ label: String) -> String?)? = nil,
         simulateHardCrashPoint: CodexLocalSSHConfigurator.HardCrashSimulationPoint? = nil,
@@ -83,6 +84,7 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
             afterStageQuarantineMove: afterStageQuarantineMove,
             afterFileQuarantineMove: afterFileQuarantineMove,
             simulateUnlinkFailure: simulateUnlinkFailure,
+            simulateSwapBackFailure: simulateSwapBackFailure,
             simulateSyncFailure: simulateSyncFailure,
             injectMetadataPreservationError: injectMetadataPreservationError,
             simulateHardCrashPoint: simulateHardCrashPoint
@@ -424,6 +426,60 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: existingAuthRace.authorizedKeysURL, encoding: .utf8), externalSavedAuth)
         XCTAssertFalse(FileManager.default.fileExists(atPath: existingAuthRace.sshConfigURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: existingAuthRace.privateKeyURL.path))
+    }
+
+    func testAuthorizedKeysSwapBackFailureKeepsWALAndExternalFile() async throws {
+        try await assertAuthorizedKeysSwapRecovery(failSwapBack: true)
+    }
+
+    func testAuthorizedKeysSwapBackDirectorySyncFailureKeepsWALAndBothVersions() async throws {
+        try await assertAuthorizedKeysSwapRecovery(failSwapBack: false)
+    }
+
+    private func assertAuthorizedKeysSwapRecovery(failSwapBack: Bool) async throws {
+        let restarted = makeConfigurator()
+        let authLabel = "~/.ssh/authorized_keys"
+        let original = "# original authorization file\n"
+        let external = original + "# external update\n"
+        try FileManager.default.createDirectory(at: restarted.sshDirectory, withIntermediateDirectories: true)
+        try original.write(to: restarted.authorizedKeysURL, atomically: true, encoding: .utf8)
+        let failing = makeConfigurator(
+            afterVerifyBeforeCommit: { url in
+                if url == restarted.authorizedKeysURL {
+                    try external.write(to: url, atomically: true, encoding: .utf8)
+                }
+            },
+            simulateSwapBackFailure: { failSwapBack && $0 == authLabel },
+            simulateSyncFailure: { !failSwapBack && $0 == authLabel && $1 == .directory }
+        )
+
+        do {
+            try await failing.configure(verifyConnection: false)
+            XCTFail("无法确认授权文件已换回时必须停止配置")
+        } catch let error as CodexLocalSSHConfigurator.ConfigError {
+            switch (failSwapBack, error) {
+            case (true, .swapRecoveryUnconfirmed), (false, .committedDirectorySyncFailed): break
+            default: return XCTFail("未报告预期的换回或目录同步失败：\(error)")
+            }
+        }
+
+        let pending = try XCTUnwrap(restarted.loadManagedState()?.pendingTransaction)
+        XCTAssertEqual(pending.publicKeyBody, try XCTUnwrap(restarted.readPublicKeyBody()))
+        XCTAssertEqual(pending.plannedAuthorizedKeyBody, pending.publicKeyBody)
+        let published = original + pending.plannedAuthorizedKeyEntry + "\n"
+        let stages = try FileManager.default.contentsOfDirectory(
+            at: restarted.sshDirectory, includingPropertiesForKeys: nil
+        ).filter { $0.lastPathComponent.hasPrefix(".mimi-cas-") }
+        XCTAssertEqual(stages.count, 1)
+        let preserved = try XCTUnwrap(stages.first).appendingPathComponent("item")
+        XCTAssertEqual(try String(contentsOf: restarted.authorizedKeysURL, encoding: .utf8), failSwapBack ? published : external)
+        XCTAssertEqual(try String(contentsOf: preserved, encoding: .utf8), failSwapBack ? external : published)
+
+        try await restarted.remove()
+        XCTAssertEqual(try String(contentsOf: restarted.authorizedKeysURL, encoding: .utf8), failSwapBack ? original : external)
+        XCTAssertEqual(try String(contentsOf: preserved, encoding: .utf8), failSwapBack ? external : published)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.publicKeyURL.path))
+        XCTAssertNil(try restarted.loadManagedState())
     }
 
     // MARK: - r5 P1-4: Retry Remove Preserves External Known Hosts Protected by Rollback
@@ -842,6 +898,42 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         try await restarted.remove()
         XCTAssertFalse(FileManager.default.fileExists(atPath: authURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.stateFileURL.path))
+    }
+
+    func testRollbackOfNewAuthorizedKeysPreservesWALWhenLedgerCannotBeRead() async throws {
+        let restarted = makeConfigurator()
+        let stateURL = restarted.stateFileURL
+        let originalWAL = tempHome.appendingPathComponent("original-wal.json")
+        let failing = makeConfigurator(sshExitStatus: 255, beforeVerifySSH: {
+            try Data(contentsOf: stateURL).write(to: originalWAL)
+            // 保持原账本的内容和目录可写，模拟读取失败但原子替换仍可成功。
+            try FileManager.default.setAttributes([.posixPermissions: 0o200], ofItemAtPath: stateURL.path)
+        })
+
+        do {
+            try await failing.configure(verifyConnection: true)
+            XCTFail("回滚新建授权文件时读不到账本必须停止移动")
+        } catch let error as CodexLocalSSHConfigurator.ConfigError {
+            guard case .fileOperationFailed(let detail) = error else {
+                return XCTFail("期望回滚读账失败，实际：\(error)")
+            }
+            XCTAssertTrue(detail.contains("未能自动回滚 ~/.ssh/authorized_keys"))
+            XCTAssertTrue(detail.contains("无法读取 \(stateURL.lastPathComponent)"))
+        }
+
+        XCTAssertEqual(try posixPermissions(of: stateURL), 0o200)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateURL.path)
+        XCTAssertEqual(try Data(contentsOf: stateURL), try Data(contentsOf: originalWAL))
+        let pending = try XCTUnwrap(restarted.loadManagedState()?.pendingTransaction)
+        let publicKey = try XCTUnwrap(restarted.readPublicKeyBody())
+        XCTAssertEqual(pending.publicKeyBody, publicKey)
+        XCTAssertEqual(pending.plannedAuthorizedKeyBody, publicKey)
+        XCTAssertEqual(try String(contentsOf: restarted.authorizedKeysURL, encoding: .utf8), pending.plannedAuthorizedKeyEntry + "\n")
+
+        try await restarted.remove()
+        XCTAssertEqual(try Data(contentsOf: restarted.authorizedKeysURL), Data())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.publicKeyURL.path))
+        XCTAssertNil(try restarted.loadManagedState())
     }
 
     // MARK: - Final Round P0-1: Validate Source Owner/Permissions & Block Match exec Before ssh -G

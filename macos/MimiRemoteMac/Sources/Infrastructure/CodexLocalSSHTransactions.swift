@@ -919,12 +919,24 @@ extension CodexLocalSSHConfigurator {
         var residualKnownHostsVersion: FileVersionFingerprint?
         var residualKnownHostsConflict = false
         var residualQuarantinedFiles: [QuarantinedFileArtifact] = []
+        var rollbackJournalReadError: Error?
 
         let journalRollbackQuarantine: (QuarantinedFileArtifact) throws -> Void = { artifact in
+            if let rollbackJournalReadError { throw rollbackJournalReadError }
+            var persisted: ManagedState
+            do {
+                guard let state = try loadManagedState(), state.pendingTransaction != nil else {
+                    throw ConfigError.fileOperationFailed("回滚隔离前未找到完整的 Mimi SSH 事务账本。")
+                }
+                persisted = state
+            } catch {
+                // 隔离前无法核验完整账本时停止移动，保留原 WAL 供下次撤销。
+                rollbackJournalReadError = error
+                throw error
+            }
             if !residualQuarantinedFiles.contains(artifact) {
                 residualQuarantinedFiles.append(artifact)
             }
-            var persisted = (try? loadManagedState()) ?? ManagedState()
             if !persisted.quarantinedFileArtifacts.contains(artifact) {
                 persisted.quarantinedFileArtifacts.append(artifact)
             }
@@ -1274,14 +1286,16 @@ extension CodexLocalSSHConfigurator {
             failures.append("未能清理隔离文件 ~/.ssh/mimi/\(artifact.quarantineDirectoryName)")
         }
 
-        do {
-            if !failures.isEmpty && !fallbackState.isEmpty {
-                try saveManagedState(fallbackState, invokeHook: false)
-            } else {
-                try removeManagedState()
+        if rollbackJournalReadError == nil {
+            do {
+                if !failures.isEmpty && !fallbackState.isEmpty {
+                    try saveManagedState(fallbackState, invokeHook: false)
+                } else {
+                    try removeManagedState()
+                }
+            } catch {
+                failures.append("未能恢复 Mimi SSH 状态文件（\(error.localizedDescription)）")
             }
-        } catch {
-            failures.append("未能恢复 Mimi SSH 状态文件（\(error.localizedDescription)）")
         }
 
         if failures.isEmpty {
