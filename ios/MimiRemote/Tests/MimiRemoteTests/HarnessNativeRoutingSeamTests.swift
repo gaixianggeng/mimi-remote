@@ -1252,6 +1252,23 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         defer { Task { await bundle.shutdownForHostSwitch() } }
         let client = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: bundle)
 
+        struct DisconnectTimeout: LocalizedError {
+            let stage: String
+            var errorDescription: String? { "\(stage)：等待 Codex 运行时清空连接超时" }
+        }
+
+        func waitForCodexDisconnect(stage: String) async throws {
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(2))
+            while clock.now < deadline {
+                // 运行时在同一个 actor 上清空连接并同步使配置失效。
+                if await bundle.codex.connection == nil { return }
+                let nextPoll = clock.now.advanced(by: .milliseconds(10))
+                try await clock.sleep(until: min(nextPoll, deadline))
+            }
+            throw DisconnectTimeout(stage: stage)
+        }
+
         // 先建立首条 Codex 连接，再模拟底层连接断开触发 handleNotificationStreamEnded -> invalidateConfigSnapshot。
         let firstActivation = Task { try await bundle.prepareForHostActivation() }
         let firstTransport = try await waitForFakeAppServerTransport(in: codexPool, index: 0)
@@ -1260,10 +1277,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         XCTAssertEqual(configState.configRequestCount, 0, "初始 preparedConfig 尚未触发额外配置读取")
 
         firstTransport.failReceive()
-        for _ in 0..<100 {
-            guard await bundle.codex.hasReadyConnectionForTesting() else { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await waitForCodexDisconnect(stage: "首次连接断开")
         let stillReadyAfterFirstDrop = await bundle.codex.hasReadyConnectionForTesting()
         XCTAssertFalse(stillReadyAfterFirstDrop)
 
@@ -1335,10 +1349,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         // 3) 宿主启用 DeepSeek 后发生断线重连：Codex ensureConfig 重读新配置即发布到门控，立即放行并透传真实 Harness 错误。
         configState.setConfig(enabledConfig)
         secondTransport.failReceive()
-        for _ in 0..<100 {
-            guard await bundle.codex.hasReadyConnectionForTesting() else { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await waitForCodexDisconnect(stage: "禁用态重连后断开")
         let reconnectEnableTask = Task {
             try await client.sessionsPage(
                 workspace: workspace, runtimeProvider: "codex", cursor: nil, limit: nil, consistency: .fastIndexed
@@ -1367,10 +1378,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         // 4) 已启用宿主断线后首次 Harness 请求先读取新配置，读到禁用时不得发送 RPC。
         configState.setConfig(disabledConfig)
         thirdTransport.failReceive()
-        for _ in 0..<100 {
-            guard await bundle.codex.hasReadyConnectionForTesting() else { break }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
+        try await waitForCodexDisconnect(stage: "启用态重连后断开")
         let stateWhileEnabledInvalidated = try bundle.loadedNativeHarnessConfigured()
         XCTAssertNil(stateWhileEnabledInvalidated)
         do {
