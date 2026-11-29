@@ -1472,15 +1472,15 @@ public sealed class WindowsMaintenanceTests
         {
             if (attributeType == typeof(AssemblyMetadataAttribute) && publisherSha256 is not null)
             {
-                return [new AssemblyMetadataAttribute(WindowsMaintenanceClient.PublisherMetadataKey, publisherSha256)];
+                return new[] { new AssemblyMetadataAttribute(WindowsMaintenanceClient.PublisherMetadataKey, publisherSha256) };
             }
-            return [];
+            return Array.Empty<AssemblyMetadataAttribute>();
         }
 
         public override object[] GetCustomAttributes(bool inherit) =>
             publisherSha256 is not null
-                ? [new AssemblyMetadataAttribute(WindowsMaintenanceClient.PublisherMetadataKey, publisherSha256)]
-                : [];
+                ? new[] { new AssemblyMetadataAttribute(WindowsMaintenanceClient.PublisherMetadataKey, publisherSha256) }
+                : Array.Empty<AssemblyMetadataAttribute>();
     }
 
     private sealed class FakePinnedDirectory : IPinnedMaintenanceDirectory
@@ -1656,7 +1656,7 @@ public sealed class WindowsMaintenanceTests
                     endpoint = "http://192.168.1.20:8787",
                     network = "lan",
                     pair_url = "mimiremote://pair?pair_sig=pinned-lan-ticket",
-                    pair_expires_at = DateTimeOffset.UtcNow.AddMinutes(5).ToString("O", CultureInfo.InvariantCulture),
+                    pair_expires_at = DateTime.UtcNow.AddMinutes(5).ToString("O", CultureInfo.InvariantCulture),
                 });
                 return Task.FromResult(new MaintenanceBrokerProcessResult(ticketJson, "", 0));
             }
