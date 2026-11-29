@@ -390,7 +390,15 @@ extension CodexLocalSSHConfigurator {
         guard let lastByte = data.last, lastByte != 0x0A else { return nil }
         // 指纹包含原末行的裸 CR，区分 Mimi 补的 LF 与外部编辑器补的 CRLF。
         let tailStart = data.lastIndex(of: 0x0A).map { data.index(after: $0) } ?? data.startIndex
-        return .from(data: Data(data[tailStart...]))
+        return .from(data: authorizedKeysTailFingerprintBytes(data[tailStart...], atFileStart: tailStart == data.startIndex))
+    }
+
+    private static func authorizedKeysTailFingerprintBytes(_ line: Data, atFileStart: Bool) -> Data {
+        // 文件头 BOM 属于文件，前面插入新行时不会跟着原末行移动。
+        if atFileStart, line.starts(with: [0xEF, 0xBB, 0xBF]) {
+            return line.dropFirst(3)
+        }
+        return line
     }
 
     /// 仅移除与记录完全匹配且带有 Mimi 标记与 `restrict,from="127.0.0.1,::1"` 的托管授权行，绝不动其他任何行（含用户同公钥行、UTF-8 BOM、CRLF、空行）。
@@ -417,8 +425,13 @@ extension CodexLocalSSHConfigurator {
                targetRanges.last?.upperBound != start {
                 let previous = utf8[slices[idx - 1].fullRange]
                 // 只有紧邻的原末行字节和 LF 均可核对时才删除分隔符，旧账本缺少指纹时保留换行。
-                if previous.last == 0x0A, originalTailFingerprint.matches(data: Data(previous.dropLast())) {
-                    start = previous.index(before: previous.endIndex)
+                if previous.last == 0x0A {
+                    let raw = Data(previous.dropLast())
+                    let normalized = authorizedKeysTailFingerprintBytes(raw, atFileStart: idx == 1)
+                    if originalTailFingerprint.matches(data: normalized)
+                        || (normalized.count != raw.count && originalTailFingerprint.matches(data: raw)) {
+                        start = previous.index(before: previous.endIndex)
+                    }
                 }
             }
             targetRanges.append(start..<slice.fullRange.upperBound)

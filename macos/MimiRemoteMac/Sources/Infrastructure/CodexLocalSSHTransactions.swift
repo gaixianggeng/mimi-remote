@@ -1382,10 +1382,12 @@ extension CodexLocalSSHConfigurator {
                     try saveManagedState(persisted, invokeHook: false)
                 }
                 fallbackState.mimiDirectoryQuarantine = nil
-                fallbackState.mimiDirectoryIdentity = nil
                 switch result {
-                case .removed, .missing: break
+                case .removed, .missing:
+                    // 保留原身份供后续撤销识别替换目录，同时交还整目录删除权。
+                    fallbackState.mimiDirectoryCreatedByMimi = false
                 case .notEmpty, .notOwned:
+                    fallbackState.mimiDirectoryIdentity = nil
                     if !fallbackState.isEmpty { fallbackState.mimiDirectoryIdentity = identity }
                 }
             } catch {

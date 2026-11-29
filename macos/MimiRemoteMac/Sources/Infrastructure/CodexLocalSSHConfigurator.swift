@@ -1928,7 +1928,8 @@ struct CodexLocalSSHConfigurator: Sendable {
                     state.mimiDirectoryQuarantine = nil
                     switch result {
                     case .removed, .missing:
-                        state.mimiDirectoryIdentity = nil
+                        // 授权若仍需撤销，账本用原身份跳过重试前新建的同名目录。
+                        state.mimiDirectoryCreatedByMimi = false
                     case .notOwned:
                         throw ConfigError.concurrentModification("~/.ssh/mimi 在撤销期间已被替换。")
                     case .notEmpty:

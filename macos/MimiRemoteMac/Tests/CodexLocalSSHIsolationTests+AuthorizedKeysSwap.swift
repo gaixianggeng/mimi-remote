@@ -150,6 +150,93 @@ extension CodexLocalSSHIsolationTests {
         XCTAssertNil(try baseline.loadManagedState())
     }
 
+    func testRemovalRetrySkipsMimiDirectoryCreatedAfterMissingDirectoryAndAuthorizationFailure() async throws {
+        let initial = makeConfigurator(systemSSHConfigPath: nil)
+        let original = Data(Self.externalSwapTestKey.utf8)
+        try FileManager.default.createDirectory(at: initial.sshDirectory, withIntermediateDirectories: true)
+        try original.write(to: initial.authorizedKeysURL)
+        try await initial.configure(verifyConnection: false)
+        let installed = try XCTUnwrap(initial.loadManagedState())
+        let identity = try XCTUnwrap(installed.ownedMimiDirectoryIdentity)
+        let entry = try XCTUnwrap(installed.authorizedKeyEntry)
+        let externalDirectory = initial.homeDirectory.appendingPathComponent("external-mimi", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalDirectory, withIntermediateDirectories: false)
+        try FileManager.default.removeItem(at: initial.mimiSSHDirectory)
+
+        let failing = makeConfigurator(simulateSyncFailure: { $0 == "~/.ssh/authorized_keys" && $1 == .file })
+        do {
+            try await failing.remove()
+            XCTFail("首次授权撤销失败时必须保留撤销账本")
+        } catch CodexLocalSSHConfigurator.ConfigError.fileOperationFailed(let detail) {
+            XCTAssertTrue(detail.contains("同步 ~/.ssh/authorized_keys 的文件失败"), detail)
+        }
+        let residual = try XCTUnwrap(initial.loadManagedState())
+        XCTAssertEqual(residual.authorizedKeyEntry, entry)
+        XCTAssertEqual(residual.mimiDirectoryIdentity, identity)
+        XCTAssertEqual(residual.mimiDirectoryCreatedByMimi, false)
+
+        try await assertRetryPreservesExternalMimiConfig(initial, externalDirectory: externalDirectory, original: original)
+    }
+
+    func testRollbackRetrySkipsMimiDirectoryCreatedAfterDirectoryCleanupAndAuthorizationFailure() async throws {
+        let initial = makeConfigurator(systemSSHConfigPath: nil)
+        let original = Data(Self.externalSwapTestKey.utf8)
+        try FileManager.default.createDirectory(at: initial.sshDirectory, withIntermediateDirectories: true)
+        try original.write(to: initial.authorizedKeysURL)
+        let externalDirectory = initial.homeDirectory.appendingPathComponent("external-mimi", isDirectory: true)
+        try FileManager.default.createDirectory(at: externalDirectory, withIntermediateDirectories: false)
+
+        let originalIdentity = OSAllocatedUnfairLock<CodexLocalSSHConfigurator.FileIdentity?>(initialState: nil)
+        let failing = makeConfigurator(
+            systemSSHConfigPath: nil,
+            sshExitStatus: 255,
+            simulateSyncFailure: { label, target in
+                label == "~/.ssh/authorized_keys" && target == .file && originalIdentity.withLock { $0 != nil }
+            },
+            beforeVerifySSH: {
+                let identity = try XCTUnwrap(initial.loadManagedState()?.ownedMimiDirectoryIdentity)
+                originalIdentity.withLock { $0 = identity }
+            }
+        )
+        do {
+            try await failing.configure(verifyConnection: true)
+            XCTFail("首次授权回滚失败时必须保留撤销账本")
+        } catch CodexLocalSSHConfigurator.ConfigError.fileOperationFailed(let detail) {
+            XCTAssertTrue(detail.contains("未能自动回滚 ~/.ssh/authorized_keys"), detail)
+            XCTAssertTrue(detail.contains("同步 ~/.ssh/authorized_keys 的文件失败"), detail)
+        }
+        let residual = try XCTUnwrap(initial.loadManagedState())
+        let identity = try XCTUnwrap(originalIdentity.withLock { $0 })
+        XCTAssertNotNil(residual.authorizedKeyEntry)
+        XCTAssertEqual(residual.mimiDirectoryIdentity, identity)
+        XCTAssertEqual(residual.mimiDirectoryCreatedByMimi, false)
+
+        try await assertRetryPreservesExternalMimiConfig(initial, externalDirectory: externalDirectory, original: original)
+    }
+
+    private func assertRetryPreservesExternalMimiConfig(
+        _ initial: CodexLocalSSHConfigurator, externalDirectory: URL, original: Data
+    ) async throws {
+        XCTAssertFalse(FileManager.default.fileExists(atPath: initial.mimiSSHDirectory.path))
+        // 预留外部目录的 inode，首次失败后才移入托管路径，避免原 inode 被复用。
+        try FileManager.default.moveItem(at: externalDirectory, to: initial.mimiSSHDirectory)
+        let externalConfig = Data("Host other\n    HostName other.example.invalid\n".utf8)
+        try externalConfig.write(to: initial.mimiConfigURL)
+        var replacement = stat()
+        XCTAssertEqual(Darwin.lstat(initial.mimiConfigURL.path, &replacement), 0)
+
+        let restarted = makeConfigurator(home: initial.homeDirectory, systemSSHConfigPath: nil)
+        try await restarted.remove()
+
+        var remaining = stat()
+        XCTAssertEqual(Darwin.lstat(restarted.mimiConfigURL.path, &remaining), 0)
+        XCTAssertEqual(remaining.st_dev, replacement.st_dev)
+        XCTAssertEqual(remaining.st_ino, replacement.st_ino)
+        XCTAssertEqual(try Data(contentsOf: restarted.mimiConfigURL), externalConfig)
+        XCTAssertEqual(try Data(contentsOf: restarted.authorizedKeysURL), original)
+        XCTAssertNil(try restarted.loadManagedState())
+    }
+
     func testAuthorizedKeysRemovalRestoresOriginalTrailingCR() async throws {
         let config = makeConfigurator()
         let original = Data(Self.externalSwapTestKey.utf8.dropLast()) + Data([0x0D])
