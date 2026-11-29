@@ -5,7 +5,7 @@ import { ErrorCode, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
 import { logger } from "../util/logging.ts";
 import { AcpClient, DEFAULT_ACP_INITIALIZE_TIMEOUT_MS, type AcpClientOptions, type AcpTransport } from "../acp/client.ts";
-import type { AcpSessionUpdate } from "../acp/types.ts";
+import type { AcpSessionSummary, AcpSessionUpdate } from "../acp/types.ts";
 import { MINIMUM_AGY_VERSION, ADAPTER_NAME, ADAPTER_VERSION } from "../version.ts";
 import { resolveAgyDataPaths, sanitizeAgyEnv } from "./env.ts";
 
@@ -210,6 +210,8 @@ export async function startAgyAcpClient(
   }
 }
 
+type AcquireOptions = { timeoutMs?: number; signal?: AbortSignal; trackTurn?: boolean };
+
 /**
  * 每个 `appDataDir`（`antigravity-cli` / `antigravity`）只维护唯一一个常驻 `agy acp` 服务进程，
  * 复用于目录查询、历史回放、模型/命令发现以及所有活跃对话回合。
@@ -243,7 +245,11 @@ export class SharedReadonlyAcp {
     return this.retiring?.client.pid ?? (this.client && !this.client.isClosed ? this.client.pid : undefined);
   }
 
-  async acquire(options?: { timeoutMs?: number; signal?: AbortSignal; trackTurn?: boolean }): Promise<AcpClient> {
+  acquire(options?: AcquireOptions): Promise<AcpClient> {
+    return this.acquireClient(options);
+  }
+
+  private async acquireClient(options?: AcquireOptions, allowRetiringList = false): Promise<AcpClient> {
     if (this.disposed) {
       throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp has been closed");
     }
@@ -252,8 +258,11 @@ export class SharedReadonlyAcp {
       throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp acquire aborted");
     }
     if (this.retiring) {
-      await this.waitForAcquire(this.retiring.exited, signal);
-      return this.acquire(options);
+      const { client, exited } = this.retiring;
+      // 只有列表可复用仍由回合持有的旧客户端。最后一个回合释放后，所有请求都要等退出。
+      if (allowRetiringList && this.turnUsers.has(client) && !client.isClosed) return client;
+      await this.waitForAcquire(exited, signal);
+      return this.acquireClient(options, allowRetiringList);
     }
     if (this.client && !this.client.isClosed) {
       if (options?.trackTurn) {
@@ -273,7 +282,7 @@ export class SharedReadonlyAcp {
     const flight = this.connecting;
     if (flight.controller.signal.aborted) {
       await this.waitForAcquire(flight.ready.catch(() => {}), signal);
-      return this.acquire(options);
+      return this.acquireClient(options, allowRetiringList);
     }
     const waiter = Symbol();
     flight.waiters.add(waiter);
@@ -289,7 +298,7 @@ export class SharedReadonlyAcp {
       flight.waiters.delete(waiter);
     }
     // 初始化完成后重新检查回收状态，并在交给回合前登记该客户端。
-    return this.acquire(options);
+    return this.acquireClient(options, allowRetiringList);
   }
 
   private async waitForAcquire<T>(pending: Promise<T>, signal?: AbortSignal, onCancel?: () => void): Promise<T> {
@@ -363,13 +372,35 @@ export class SharedReadonlyAcp {
     await exited;
   }
 
-  async use<T>(fn: (client: AcpClient) => Promise<T>, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
+  async sessionList(timeoutMs: number): Promise<AcpSessionSummary[]> {
+    // 同一个时限覆盖取客户端、等待旧进程退出、RPC 和断线重试。
+    const signal = AbortSignal.timeout(timeoutMs);
+    try {
+      return await this.useClient(
+        (client) => client.sessionList(timeoutMs, signal),
+        () => this.acquireClient({ timeoutMs, signal }, true),
+      );
+    } catch (error) {
+      if (!signal.aborted) throw error;
+      throw new RpcError(ErrorCode.internalError, `ACP session/list timed out after ${timeoutMs}ms`);
+    }
+  }
+
+  use<T>(fn: (client: AcpClient) => Promise<T>, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
+    return this.useClient(fn, () => this.acquire(options), options?.signal);
+  }
+
+  private async useClient<T>(
+    fn: (client: AcpClient) => Promise<T>,
+    acquire: () => Promise<AcpClient>,
+    retireOnAbort?: AbortSignal,
+  ): Promise<T> {
     for (let attempt = 0; ; attempt++) {
-      const client = await this.acquire(options);
+      const client = await acquire();
       try {
         return await fn(client);
       } catch (error) {
-        if (options?.signal?.aborted) {
+        if (retireOnAbort?.aborted) {
           if (!this.hasActiveTurn() && !this.turnUsers.has(client) && !client.hasPendingWork) void this.retire(client);
           throw error;
         }

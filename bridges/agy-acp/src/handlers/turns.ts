@@ -95,7 +95,15 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
   async function openExisting(threadId: string, cwd: string | undefined, params: Params) {
     await overlay.load();
     const existingRuntime = manager.get(threadId);
-    const record = (await catalog.get(threadId)) ?? (existingRuntime ? newRecord(threadId, existingRuntime.cwd) : undefined);
+    const env = deps.env?.() ?? process.env;
+    // 活跃回合可能持有正在回收的 CLI 进程。恢复必须先能接手待审批请求。
+    const record = (existingRuntime?.isBusy()
+      ? await catalog.getForRuntime(
+          threadId,
+          existingRuntime,
+          existingRuntime.appDataDirName === appDataDirForOrigin("other", env) ? "other" : "cli",
+        )
+      : await catalog.get(threadId)) ?? (existingRuntime ? newRecord(threadId, existingRuntime.cwd) : undefined);
     if (!record) {
       throw RpcError.invalidParams(`找不到 Antigravity 会话 ${threadId}`);
     }
@@ -116,7 +124,7 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
       cwd ?? record.cwd,
       initialSettings,
       record.name,
-      appDataDirForOrigin(record.origin, deps.env?.() ?? process.env),
+      appDataDirForOrigin(record.origin, env),
       { createdAt: record.createdAt, updatedAt: record.updatedAt },
       preserveExistingMode,
     );

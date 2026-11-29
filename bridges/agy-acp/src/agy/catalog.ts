@@ -137,6 +137,7 @@ async function statSizeAndMtime(targetPath: string | undefined): Promise<{ size:
   }
 }
 
+const CLI_LIST_TIMEOUT_MS = 15_000;
 const DEFAULT_OTHER_LIST_TIMEOUT_MS = 2_500;
 const DEFAULT_OTHER_LIST_HARD_TIMEOUT_MS = 12_000;
 const OTHER_WARM_SNAPSHOT_REUSE_MS = 1_500;
@@ -198,6 +199,8 @@ export function createAcpSessionBackend(
         startedAt: number;
       }
     | undefined;
+
+  const queryCli = () => cliSharedAcp.sessionList(CLI_LIST_TIMEOUT_MS);
 
   const recordOtherDiag = (diag: OtherListDiagnostic) => {
     if (diag.status === "timeout") {
@@ -271,7 +274,7 @@ export function createAcpSessionBackend(
       const currentEnv = env();
       const probeStatus = await probeOther(currentEnv);
       if (probeStatus === "absent_or_empty") {
-        const cliList = await cliSharedAcp.use((client) => client.sessionList());
+        const cliList = await queryCli();
         return {
           summaries: cliList,
           listMeta: freezeListMeta({ schemaVersion: 1, complete: true, sources: ["cli"] }),
@@ -281,7 +284,7 @@ export function createAcpSessionBackend(
         const degradedReason: AgyListDegradedReason =
           probeStatus === "permission_denied" ? "other_probe_permission_denied" : "other_probe_io_error";
         logger.info("agy.other_probe.degraded", { status: probeStatus, degradedReason });
-        const cliList = await cliSharedAcp.use((client) => client.sessionList());
+        const cliList = await queryCli();
         return {
           summaries: cliList,
           listMeta: freezeListMeta({
@@ -337,7 +340,7 @@ export function createAcpSessionBackend(
       };
 
       const [cliList, otherOutcome] = await Promise.all([
-        cliSharedAcp.use((client) => client.sessionList()),
+        queryCli(),
         queryOtherBounded(),
       ]);
       const summaries = mergeSessionSummaries(cliList, otherOutcome.summaries);
@@ -610,6 +613,15 @@ export class AgyCatalog {
       ),
     );
     return { records, listMeta: freezeListMeta(listMeta) };
+  }
+
+  async getForRuntime(
+    sessionId: string,
+    runtime: { cwd: string; createdAt: number; updatedAt: number; title: string | null },
+    origin: AgySessionOrigin,
+  ): Promise<SessionRecord> {
+    await this.deps.overlay.load();
+    return this.toRecord({ sessionId, updatedAt: new Date(runtime.updatedAt * 1000).toISOString() }, origin, runtime);
   }
 
   async get(sessionId: string): Promise<SessionRecord | undefined> {

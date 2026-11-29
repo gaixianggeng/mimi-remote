@@ -61,6 +61,20 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
     });
     registry.onCreate = (session) => session.setBusyCheck(() => app.manager.isSessionBusy(session));
 
+    const connect = (sessionKey: string) => connectTestClient(app, registry, sessionKey);
+    const connection = await connect("ios-test-device");
+    return {
+      ...connection,
+      app,
+      connect,
+      async close() {
+        await connection.disconnect();
+        await app.close();
+      },
+    };
+  }
+
+  async function connectTestClient(app: ReturnType<typeof createApp>, registry: SessionRegistry, sessionKey: string) {
     const clientToServer = new PassThrough();
     const serverToClient = new PassThrough();
     const connDone = serveConnection(clientToServer, serverToClient, {
@@ -113,22 +127,20 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
       clientToServer.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
     };
 
-    clientToServer.write(`${JSON.stringify({ jsonrpc: "2.0", method: "_alleycat/attach", params: { sessionKey: "ios-test-device" } })}\n`);
+    clientToServer.write(`${JSON.stringify({ jsonrpc: "2.0", method: "_alleycat/attach", params: { sessionKey } })}\n`);
     for (let i = 0; i < 20; i += 1) {
       if (notifications.some((n) => n.method === "_alleycat/attached")) break;
       await new Promise((r) => setTimeout(r, 10));
     }
 
     return {
-      app,
       rpc,
       respondServerRequest,
       notifications,
       serverRequests,
-      async close() {
+      async disconnect() {
         clientToServer.end();
         await connDone;
-        await app.close();
       },
     };
   }
@@ -669,6 +681,136 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
       await harness.close();
     }
   }, 8_000);
+
+  test.each(["healthy", "hung"])("explicit interrupt hands pending CLI approval to a new connection with a %s list", async (listMode) => {
+    const stalledId = "cli-stalled";
+    const approvalId = "cli-approval";
+    const cliDir = path.join(fakeHome, ".gemini", "antigravity-cli", "conversations");
+    await Promise.all([stalledId, approvalId].map((id) => writeFile(path.join(cliDir, `${id}.db`), "fixture")));
+
+    let cancelReceived = false;
+    let closing = false;
+    let observeLists = false;
+    let listRequests = 0;
+    let releaseList!: () => void;
+    const listReleased = new Promise<void>((resolve) => { releaseList = resolve; });
+    let releaseExit!: () => void;
+    const exitReleased = new Promise<void>((resolve) => { releaseExit = resolve; });
+    let approval: unknown;
+    const prompts: string[] = [];
+    const world = new FakeAgyWorld({
+      sessions: [stalledId, approvalId].map((sessionId) => ({
+        sessionId, appDataDirName: "antigravity-cli", cwd: workspaceDir, title: sessionId,
+        updatedAt: "2026-01-01T00:00:00Z", model: "gemini-4-carbon", modeId: "default", thoughtLevel: "medium",
+        replayUpdates: [],
+      })),
+      beforeListReply: async () => {
+        if (!observeLists) return;
+        listRequests++;
+        if (listMode === "hung" && world.spawns.length === 1) await listReleased;
+      },
+      onPrompt: async ({ session, prompt, signal, requestPermission }) => {
+        const text = prompt[0]?.type === "text" ? prompt[0].text : "";
+        prompts.push(session.sessionId);
+        if (text === "Stall this prompt") {
+          signal.addEventListener("abort", () => { cancelReceived = true; }, { once: true });
+          await new Promise<never>(() => {});
+        }
+        if (session.sessionId === approvalId) {
+          approval = await requestPermission({ toolCallId: "approval-tool", kind: "execute" }, [
+            { optionId: "allow", name: "Allow once", kind: "allow_once" },
+          ]);
+        }
+        return { stopReason: "end_turn" };
+      },
+    });
+    const original = await createTestHarness(world, {
+      spawnTransport: (options) => {
+        const transport = world.spawnTransport(options);
+        if (world.spawns.length !== 1) return transport;
+        return {
+          ...transport,
+          async close() {
+            closing = true;
+            await exitReleased;
+            await transport.close();
+          },
+        };
+      },
+    });
+    let fresh: Awaited<ReturnType<typeof connectTestClient>> | undefined;
+    const sandbox = { type: "workspaceWrite", writableRoots: [workspaceDir], networkAccess: false };
+    const startTurn = (rpc: typeof original.rpc, threadId: string, text: string) => rpc<{ turn: { id: string } }>("turn/start", {
+      threadId, cwd: workspaceDir, approvalPolicy: "on-request", sandboxPolicy: sandbox,
+      input: [{ type: "text", text, text_elements: [] }],
+    });
+    const completed = (connection: Pick<typeof original, "notifications">, threadId: string) =>
+      connection.notifications.filter((n) => n.method === "turn/completed" && (n.params as { threadId: string }).threadId === threadId);
+    try {
+      const { turn: stalled } = await startTurn(original.rpc, stalledId, "Stall this prompt");
+      const { turn: waiting } = await startTurn(original.rpc, approvalId, "Approve this prompt");
+      for (let i = 0; i < 50 && !original.serverRequests.length; i++) await Bun.sleep(10);
+      expect(original.serverRequests).toMatchObject([
+        { method: "item/commandExecution/requestApproval", params: { threadId: approvalId } },
+      ]);
+      await original.rpc("thread/name/set", { threadId: approvalId, name: "Pending CLI approval" });
+      await original.rpc("turn/interrupt", { threadId: stalledId, turnId: stalled.id });
+      for (let i = 0; i < 450 && !completed(original, stalledId).length; i++) await Bun.sleep(10);
+      expect(cancelReceived).toBe(true);
+      expect(completed(original, stalledId)).toMatchObject([{ params: { turn: { id: stalled.id, status: "interrupted" } } }]);
+      expect(closing).toBe(false);
+      await original.disconnect();
+
+      // 使用不同的会话键，确保审批由 thread/resume 订阅送达。
+      const connection = fresh = await original.connect("new-ios-test-device");
+      expect(connection.serverRequests).toHaveLength(0);
+      observeLists = true;
+      const listing = connection.rpc("thread/list").catch((error: unknown) => error);
+      for (let i = 0; i < 50 && listRequests === 0; i++) await Bun.sleep(10);
+      expect(listRequests).toBe(1);
+      expect(await connection.rpc("thread/resume", { threadId: approvalId })).toMatchObject({
+        cwd: workspaceDir, approvalPolicy: "on-request", sandbox,
+        thread: { id: approvalId, cwd: workspaceDir, name: "Pending CLI approval", source: "cli", status: { type: "active" } },
+      });
+      expect(connection.serverRequests).toMatchObject([
+        { id: original.serverRequests[0]?.id, method: "item/commandExecution/requestApproval", params: { threadId: approvalId } },
+      ]);
+      if (listMode === "healthy") {
+        expect(await listing).toMatchObject({ data: expect.arrayContaining([expect.objectContaining({ id: approvalId })]) });
+      } else {
+        const outcome = await listing;
+        expect(outcome).toBeInstanceOf(Error);
+        expect(String(outcome)).toContain("ACP session/list timed out after 15000ms");
+      }
+      expect(listRequests).toBe(1);
+      expect(completed(connection, approvalId)).toHaveLength(0);
+      expect(world.spawns).toHaveLength(1);
+      expect(closing).toBe(false);
+
+      connection.respondServerRequest(connection.serverRequests[0]?.id, { decision: "accept" });
+      for (let i = 0; i < 50 && (!completed(connection, approvalId).length || !closing); i++) await Bun.sleep(10);
+      expect(completed(connection, approvalId)).toMatchObject([{ params: { turn: { id: waiting.id, status: "completed" } } }]);
+      expect(approval).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+      expect(connection.serverRequests).toHaveLength(1);
+      expect(prompts).toEqual([stalledId, approvalId]);
+      expect(closing).toBe(true);
+
+      const next = startTurn(connection.rpc, stalledId, "Finish on the replacement process");
+      await Bun.sleep(25);
+      expect(world.spawns).toHaveLength(1);
+      releaseExit();
+      const { turn: restarted } = await next;
+      for (let i = 0; i < 50 && !completed(connection, stalledId).length; i++) await Bun.sleep(10);
+      expect(completed(connection, stalledId)).toMatchObject([{ params: { turn: { id: restarted.id, status: "completed" } } }]);
+      expect(world.spawns).toHaveLength(2);
+      expect(prompts).toEqual([stalledId, approvalId, stalledId]);
+    } finally {
+      releaseList();
+      releaseExit();
+      await fresh?.disconnect();
+      await original.close();
+    }
+  }, 24_000);
 
   test("forwards ACP session/request_permission to client approval card and returns selected option", async () => {
     let observedOutcome: unknown;
