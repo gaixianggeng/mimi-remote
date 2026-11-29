@@ -22,6 +22,8 @@ interface PendingRequest {
 
 export interface ManagerOptions {
   acquireClient(appDataDirName?: string): Promise<AcpClient>;
+  releaseClient(client: AcpClient, appDataDirName?: string): void;
+  retireClient(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs?: number;
   externalWritePollMs?: number;
   onSessionOpen?: (openResult: AcpSessionOpenResult) => void;
@@ -65,8 +67,8 @@ export interface ManagerOptions {
       startedAtMs?: number;
     },
   ) => Promise<{ turnId: string; attemptId: string }>;
-  existingTurnCount?: (threadId: string) => Promise<number>;
-  existingTurnInfo?: (threadId: string) => Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }>;
+  existingTurnCount?: RuntimeHost["existingTurnCount"];
+  existingTurnInfo?: RuntimeHost["existingTurnInfo"];
   hasCustomTitle?: (threadId: string) => boolean;
   inspectTranscriptState?: (threadId: string) => Promise<TranscriptSnapshotResult | TranscriptTurnSnapshot | undefined>;
   externalActivity?: (threadId: string, options?: { bypassProcessCache?: boolean }) => Promise<TranscriptActivityInfo | undefined>;
@@ -86,6 +88,8 @@ export class ThreadManager {
       publish: (threadId, method, params) => this.publish(threadId, method, params),
       request: (threadId, method, params, signal) => this.request(threadId, method, params, signal),
       acquireClient: options.acquireClient,
+      releaseClient: options.releaseClient,
+      retireClient: options.retireClient,
       idleCloseMs: options.idleCloseMs ?? 10 * 60_000,
       ...(options.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
       onSessionOpen: options.onSessionOpen,
@@ -234,6 +238,13 @@ export class ThreadManager {
       .filter((runtime) => runtime.isLoaded())
       .map((runtime) => runtime.threadId)
       .sort();
+  }
+
+  hasBusyTurnInDirectory(appDataDirName: string): boolean {
+    for (const runtime of this.runtimes.values()) {
+      if (runtime.appDataDirName === appDataDirName && runtime.isBusy()) return true;
+    }
+    return false;
   }
 
   isSessionBusy(session: Session): boolean {

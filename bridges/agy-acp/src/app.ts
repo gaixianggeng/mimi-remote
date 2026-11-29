@@ -101,8 +101,12 @@ export function createApp(options: AppOptions): App {
   const overlay = new AgyOverlay(path.join(stateDir, "overlay.json"));
   const git = new GitRepoIndex();
   const cliSharedAcp = new SharedReadonlyAcp(agyExecutable, spawnTransport, env, appDataDirForOrigin("cli", env()));
-  const otherSharedAcp = new SharedReadonlyAcp(agyExecutable, spawnTransport, env, appDataDirForOrigin("other", env()));
   let managerRef: ThreadManager | undefined;
+  const otherAppDataDir = appDataDirForOrigin("other", env());
+  const otherSharedAcp = new SharedReadonlyAcp(
+    agyExecutable, spawnTransport, env, otherAppDataDir,
+    () => managerRef?.hasBusyTurnInDirectory(otherAppDataDir) ?? false,
+  );
   let catalogRef: AgyCatalog | undefined;
   let historyRef: AgyHistoryStore | undefined;
   const backend =
@@ -132,9 +136,12 @@ export function createApp(options: AppOptions): App {
     onUpdated: (snapshot) => managerRef?.broadcast("account/rateLimits/updated", { rateLimits: snapshot }),
   });
 
-  const otherAppDataDir = appDataDirForOrigin("other", env());
+  const originFor = (appDataDirName?: string) => appDataDirName === otherAppDataDir ? "other" : "cli";
+  const sharedAcpFor = (appDataDirName?: string) => originFor(appDataDirName) === "other" ? otherSharedAcp : cliSharedAcp;
   const manager = new ThreadManager({
-    acquireClient: (appDataDirName) => (appDataDirName === otherAppDataDir ? otherSharedAcp.acquire() : cliSharedAcp.acquire()),
+    acquireClient: (appDataDirName) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true }),
+    releaseClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).release(client),
+    retireClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).retire(client),
     ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
     ...(options.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
     onSessionOpen: (open) => {
@@ -152,9 +159,11 @@ export function createApp(options: AppOptions): App {
       void overlay.recordSession(threadId, patch);
     },
     reserveTurnAttempt: (threadId, info) => overlay.reserveTurnAttempt(threadId, info),
-    existingTurnCount: (threadId) => historyRef?.persistedTurnCount(threadId) ?? Promise.resolve(0),
-    existingTurnInfo: (threadId) =>
-      historyRef?.persistedTurnInfo(threadId) ?? Promise.resolve({ nativeTurnCount: 0, maxTurnOrdinal: 0 }),
+    existingTurnCount: (threadId, cwd, appDataDirName) =>
+      historyRef?.persistedTurnCount(threadId, cwd, originFor(appDataDirName)) ?? Promise.resolve(0),
+    existingTurnInfo: (threadId, cwd, appDataDirName) =>
+      historyRef?.persistedTurnInfo(threadId, cwd, originFor(appDataDirName))
+      ?? Promise.resolve({ nativeTurnCount: 0, maxTurnOrdinal: 0 }),
     hasCustomTitle: (threadId) => Boolean(overlay.get(threadId)?.customTitle?.trim()),
     inspectTranscriptState: (threadId) => catalogRef?.transcriptStateDetailed(threadId) ?? Promise.resolve({ kind: "missing" as const }),
     externalActivity: (threadId, opts) => catalogRef?.externalActivity(threadId, opts) ?? Promise.resolve(undefined),

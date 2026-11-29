@@ -46,6 +46,7 @@ interface ReplayCapture {
   onClose?: () => void;
 }
 
+export const DEFAULT_ACP_INITIALIZE_TIMEOUT_MS = 15_000;
 const DEFAULT_REPLAY_SETTLE_MS = 200;
 const MAX_REPLAY_SETTLE_MS = 5_000;
 
@@ -61,6 +62,7 @@ export class AcpClient {
     (params: AcpRequestPermissionParams, signal: AbortSignal) => Promise<AcpRequestPermissionResult>
   >();
   private readonly readerDone: Promise<void>;
+  private closePromise: Promise<void> | undefined;
 
   constructor(
     private readonly transport: AcpTransport,
@@ -75,6 +77,10 @@ export class AcpClient {
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  get hasPendingWork(): boolean {
+    return this.pending.size > 0 || this.inboundControllers.size > 0 || this.replayCaptures.size > 0;
   }
 
   onSession(sessionId: string, listener: (update: AcpSessionUpdate) => void): () => void {
@@ -104,7 +110,7 @@ export class AcpClient {
     };
   }
 
-  async initialize(timeoutMs = 15_000, signal?: AbortSignal): Promise<AcpInitializeResult> {
+  async initialize(timeoutMs = DEFAULT_ACP_INITIALIZE_TIMEOUT_MS, signal?: AbortSignal): Promise<AcpInitializeResult> {
     return (await this.call(
       "initialize",
       {
@@ -203,8 +209,8 @@ export class AcpClient {
     };
   }
 
-  async sessionPrompt(sessionId: string, prompt: AcpContentBlock[]): Promise<AcpPromptResult> {
-    return (await this.call("session/prompt", { sessionId, prompt })) as AcpPromptResult;
+  async sessionPrompt(sessionId: string, prompt: AcpContentBlock[], signal?: AbortSignal): Promise<AcpPromptResult> {
+    return (await this.call("session/prompt", { sessionId, prompt }, undefined, signal)) as AcpPromptResult;
   }
 
   sessionCancel(sessionId: string): void {
@@ -213,13 +219,13 @@ export class AcpClient {
   }
 
   async close(): Promise<void> {
-    if (this.closed) {
-      await this.readerDone;
-      return;
-    }
     this.failAll(new Error("ACP client closed"));
-    await this.transport.close();
-    await this.readerDone;
+    // stdout 可能先于进程退出关闭。回收仍需等待 transport 确认进程退出。
+    this.closePromise ??= (async () => {
+      await this.transport.close();
+      await this.readerDone;
+    })();
+    await this.closePromise;
   }
 
   private call(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<unknown> {

@@ -1106,16 +1106,14 @@ test("#1177: preserving existing agy session permissions skips session/set_mode,
 
 test("#1177: reloading a detached external session refreshes preserved baseline before transient plan", async () => {
   const setModeCalls: string[] = [];
-  let upstreamMode = "auto";
   let closed = false;
-  const fakeClient = {
+  const fakeClient = (upstreamMode: string, isClosed = () => false) => ({
     get isClosed() {
-      return closed;
+      return isClosed();
     },
     onSession: () => () => {},
     onPermission: () => () => {},
     sessionLoadWithReplay: async () => {
-      closed = false;
       return {
         result: {
           sessionId: "ext-reload",
@@ -1130,12 +1128,14 @@ test("#1177: reloading a detached external session refreshes preserved baseline 
     sessionSetConfigOption: async () => {},
     sessionPrompt: async () => ({ stopReason: "end_turn" }),
     sessionCancel: () => {},
-  } as unknown as AcpClient;
+  }) as unknown as AcpClient;
+  const initialClient = fakeClient("auto", () => closed);
+  const replacementClient = fakeClient("default");
 
   const host: RuntimeHost = {
     publish: () => {},
     request: async () => ({}),
-    acquireClient: async () => fakeClient,
+    acquireClient: async () => closed ? replacementClient : initialClient,
     idleCloseMs: 60_000,
   };
 
@@ -1165,7 +1165,6 @@ test("#1177: reloading a detached external session refreshes preserved baseline 
 
   // 2) Simulate detach (e.g. idle close) and upstream mode change to "default".
   closed = true;
-  upstreamMode = "default";
 
   // 3) Reload on transient Plan turn must refresh baseMode to "default", then restore "default" on next normal turn.
   await runtime.startTurn({

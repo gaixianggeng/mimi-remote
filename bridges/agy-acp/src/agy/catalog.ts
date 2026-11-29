@@ -137,6 +137,7 @@ async function statSizeAndMtime(targetPath: string | undefined): Promise<{ size:
   }
 }
 
+const CLI_LIST_TIMEOUT_MS = 15_000;
 const DEFAULT_OTHER_LIST_TIMEOUT_MS = 2_500;
 const DEFAULT_OTHER_LIST_HARD_TIMEOUT_MS = 12_000;
 const OTHER_WARM_SNAPSHOT_REUSE_MS = 1_500;
@@ -198,6 +199,8 @@ export function createAcpSessionBackend(
         startedAt: number;
       }
     | undefined;
+
+  const queryCli = () => cliSharedAcp.sessionList(CLI_LIST_TIMEOUT_MS);
 
   const recordOtherDiag = (diag: OtherListDiagnostic) => {
     if (diag.status === "timeout") {
@@ -271,7 +274,7 @@ export function createAcpSessionBackend(
       const currentEnv = env();
       const probeStatus = await probeOther(currentEnv);
       if (probeStatus === "absent_or_empty") {
-        const cliList = await cliSharedAcp.use((client) => client.sessionList());
+        const cliList = await queryCli();
         return {
           summaries: cliList,
           listMeta: freezeListMeta({ schemaVersion: 1, complete: true, sources: ["cli"] }),
@@ -281,7 +284,7 @@ export function createAcpSessionBackend(
         const degradedReason: AgyListDegradedReason =
           probeStatus === "permission_denied" ? "other_probe_permission_denied" : "other_probe_io_error";
         logger.info("agy.other_probe.degraded", { status: probeStatus, degradedReason });
-        const cliList = await cliSharedAcp.use((client) => client.sessionList());
+        const cliList = await queryCli();
         return {
           summaries: cliList,
           listMeta: freezeListMeta({
@@ -337,7 +340,7 @@ export function createAcpSessionBackend(
       };
 
       const [cliList, otherOutcome] = await Promise.all([
-        cliSharedAcp.use((client) => client.sessionList()),
+        queryCli(),
         queryOtherBounded(),
       ]);
       const summaries = mergeSessionSummaries(cliList, otherOutcome.summaries);
@@ -612,6 +615,15 @@ export class AgyCatalog {
     return { records, listMeta: freezeListMeta(listMeta) };
   }
 
+  async getForRuntime(
+    sessionId: string,
+    runtime: { cwd: string; createdAt: number; updatedAt: number; title: string | null },
+    origin: AgySessionOrigin,
+  ): Promise<SessionRecord> {
+    await this.deps.overlay.load();
+    return this.toRecord({ sessionId, updatedAt: new Date(runtime.updatedAt * 1000).toISOString() }, origin, runtime);
+  }
+
   async get(sessionId: string): Promise<SessionRecord | undefined> {
     await this.deps.overlay.load();
     const activeMap = this.deps.inMemorySessions?.() ?? new Map();
@@ -746,23 +758,17 @@ export class AgyHistoryStore {
    * 查询已落盘历史的回合数，用于在发起新回合时生成与历史快照一致的确定性 `turnId`。
    * 仅优先读取内存缓存或 transcript 文件，避免在活跃会话上额外触发 `session/load`。
    */
-  async persistedTurnCount(sessionId: string): Promise<number> {
-    const info = await this.persistedTurnInfo(sessionId);
+  async persistedTurnCount(sessionId: string, cwd: string, origin: AgySessionOrigin): Promise<number> {
+    const info = await this.persistedTurnInfo(sessionId, cwd, origin);
     return info.nativeTurnCount;
   }
 
-  async persistedTurnInfo(sessionId: string): Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }> {
+  async persistedTurnInfo(sessionId: string, cwd: string, origin: AgySessionOrigin): Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }> {
     const cached = this.cache.get(sessionId);
-    const record = await this.catalog.get(sessionId);
-    if (!record) {
-      return {
-        nativeTurnCount: cached?.nativeTurnCount ?? 0,
-        maxTurnOrdinal: cached?.maxTurnOrdinal ?? 0,
-      };
-    }
-    const disk = await this.backend.diskRevision?.(sessionId, record.origin);
+    // 启动中的回合已占用 ACP 客户端，不能经目录查询再次等待共享进程。
+    const disk = await this.backend.diskRevision?.(sessionId, origin);
     if (disk?.transcriptPath && this.backend.loadTranscriptTurns) {
-      const nativeTurns = await this.backend.loadTranscriptTurns(sessionId, record.cwd, disk.transcriptPath, false, false);
+      const nativeTurns = await this.backend.loadTranscriptTurns(sessionId, cwd, disk.transcriptPath, false, false);
       const merged = this.applyKnownTurnOutcomes(sessionId, nativeTurns);
       let maxOrd = nativeTurns.length;
       for (const turn of merged) {
