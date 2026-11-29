@@ -241,7 +241,7 @@ jobs:
           path: dist-windows/
           if-no-files-found: error
 
-  release:
+  prepare-release:
     needs:
       - source-trust
       - verify-safety
@@ -251,8 +251,10 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 45
     environment: production-release
-    permissions:
-      contents: write
+    outputs:
+      linux_artifacts: ${{ steps.linux-assets.outputs.artifact-id }}
+      other_artifacts: ${{ steps.other-assets.outputs.artifact-id }}
+      formula_artifact: ${{ steps.formula-asset.outputs.artifact-id }}
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -294,16 +296,16 @@ jobs:
       - name: Check signed Mac installer
         run: bash ./scripts/check-macos-installer.sh --require-notarization dist-macos/Mimi-Remote-Mac.dmg
 
-      - name: Release
+      - name: Prepare signed release artifacts
         uses: goreleaser/goreleaser-action@e435ccd777264be153ace6237001ef4d979d3a7a # v6
         with:
           distribution: goreleaser
           version: "v2.15.3"
-          args: release --clean
+          args: release --clean --skip=publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_CURRENT_TAG: ${{ env.RELEASE_TAG }}
-          TAP_DEPLOY_KEY: ${{ secrets.TAP_DEPLOY_KEY }}
+          TAP_DEPLOY_KEY: build-only-not-used
           GOTOOLCHAIN: local
           MIMI_MACOS_SIGNING: required
           MACOS_SIGN_P12: ${{ secrets.MACOS_SIGN_P12 }}
@@ -312,22 +314,242 @@ jobs:
           MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           MACOS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
 
-      - name: Upload Mac installer to GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release upload "$RELEASE_TAG" \
-            dist-macos/Mimi-Remote-Mac.dmg \
-            dist-macos/Mimi-Remote-Mac.dmg.sha256 \
-            dist-skill/install-mimi-remote.zip \
-            dist-skill/install-mimi-remote.zip.sha256 \
-            --clobber \
-            --repo "$GITHUB_REPOSITORY"
-
-      - name: Check published release artifacts
+      - name: Check signed release artifacts
         env:
           MIMI_REQUIRE_MACOS_SIGNATURE: "1"
         run: bash ./scripts/check-release-artifacts.sh
+
+      - name: Stage Linux archives and checksums
+        id: linux-assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: linux-release-${{ github.run_attempt }}
+          path: |
+            dist/*_linux_*.tar.gz
+            dist/checksums.txt
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Stage remaining release artifacts
+        id: other-assets
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: remaining-release-${{ github.run_attempt }}
+          path: |
+            dist/*_darwin_*.tar.gz
+            dist/CHANGELOG.md
+            dist-macos/Mimi-Remote-Mac.dmg*
+            dist-skill/install-mimi-remote.zip*
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Stage Homebrew Formula
+        id: formula-asset
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: homebrew-formula-${{ github.run_attempt }}
+          path: dist/homebrew/Formula/mimi-remote.rb
+          if-no-files-found: error
+
+  linux-smoke:
+    needs: [source-trust, prepare-release]
+    if: github.repository == 'gaixianggeng/mimi-remote'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout verified release source
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: ${{ needs.source-trust.outputs.tag_sha }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: experiments/tailcat/go.mod
+          cache-dependency-path: experiments/tailcat/go.sum
+      - name: Require the prepared Linux artifact ID
+        env:
+          LINUX_ARTIFACT_ID: ${{ needs.prepare-release.outputs.linux_artifacts }}
+        run: '[[ "$LINUX_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.prepare-release.outputs.linux_artifacts }}
+          path: linux-dist
+          merge-multiple: true
+      - name: Pair with the released Linux executable
+        shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          host="$(go env GOHOSTOS)/$(go env GOHOSTARCH)"
+          [[ "$host" == "linux/$TARGET_ARCH" ]] || { echo "Expected linux/$TARGET_ARCH, got $host" >&2; exit 1; }
+          archive="mimi-remote_${RELEASE_TAG#v}_linux_${TARGET_ARCH}.tar.gz"
+          (cd linux-dist && sha256sum --strict --check --ignore-missing checksums.txt)
+          digest="$(sha256sum "linux-dist/$archive" | cut -d' ' -f1)"
+          grep -Fxq "$digest  $archive" linux-dist/checksums.txt
+          tar -xzf "linux-dist/$archive" -C "$RUNNER_TEMP" mimi-tailcat-experiment
+          binary="$RUNNER_TEMP/mimi-tailcat-experiment"
+          version="$("$binary" version)"
+          [[ "$version" == "${RELEASE_TAG#v}" ]] || { echo "Archive version $version differs from $RELEASE_TAG" >&2; exit 1; }
+          GOFLAGS=-json bash ./scripts/test-linux-tailcat-package.sh "$binary" | tee "$RUNNER_TEMP/pairing.jsonl"
+          jq -es '[.[] | select(.Test == "TestPackagedTailcatStartsAndPairs" and .Action == "pass")] | length == 1' "$RUNNER_TEMP/pairing.jsonl"
+          echo "Passed Linux $TARGET_ARCH pairing: \`$archive\` SHA-256 \`$digest\`" >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs:
+      - source-trust
+      - verify-safety
+      - prepare-release
+      - linux-smoke
+    if: github.repository == 'gaixianggeng/mimi-remote'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: production-release
+    permissions:
+      contents: write
+    steps:
+      - name: Require both prepared artifact IDs
+        env:
+          LINUX_ARTIFACT_ID: ${{ needs.prepare-release.outputs.linux_artifacts }}
+          OTHER_ARTIFACT_ID: ${{ needs.prepare-release.outputs.other_artifacts }}
+        run: '[[ "$LINUX_ARTIFACT_ID" =~ ^[1-9][0-9]*$ && "$OTHER_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - name: Download smoke-tested Linux archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.prepare-release.outputs.linux_artifacts }}
+          path: dist
+          merge-multiple: true
+      - name: Download remaining verified release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.prepare-release.outputs.other_artifacts }}
+          merge-multiple: true
+      - name: Publish verified artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --strict --check checksums.txt)
+          (cd dist-macos && sha256sum --strict --check Mimi-Remote-Mac.dmg.sha256)
+          (cd dist-skill && sha256sum --strict --check install-mimi-remote.zip.sha256)
+          if ! draft="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --title "$RELEASE_TAG" --notes-file dist/CHANGELOG.md
+            draft=true
+          fi
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+            dist/*.tar.gz dist/checksums.txt dist-macos/Mimi-Remote-Mac.dmg{,.sha256} dist-skill/install-mimi-remote.zip{,.sha256}
+          assets="$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets)"
+          for archive in dist/*_linux_*.tar.gz; do
+            digest="$(sha256sum "$archive" | cut -d' ' -f1)"
+            jq -e --arg name "${archive##*/}" --arg digest "sha256:$digest" \
+              'any(.assets[]; .name == $name and .digest == $digest)' <<< "$assets"
+          done
+          if [[ "$draft" == true ]]; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+          fi
+
+  # Tap 推送失败可单独重跑，避免再次替换已公开的 Release 附件。
+  publish-homebrew:
+    needs:
+      - source-trust
+      - verify-safety
+      - prepare-release
+      - release
+    if: github.repository == 'gaixianggeng/mimi-remote'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production-release
+    steps:
+      - name: Require the prepared Formula artifact ID
+        env:
+          FORMULA_ARTIFACT_ID: ${{ needs.prepare-release.outputs.formula_artifact }}
+        run: '[[ "$FORMULA_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - name: Download verified Homebrew Formula
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.prepare-release.outputs.formula_artifact }}
+          path: homebrew-formula
+          merge-multiple: true
+      - name: Verify public Release archives against Homebrew Formula
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 同 tag 的后续构建可能已替换公开归档，旧 Formula 必须在使用 Tap 密钥前通过核对。
+          gh api --method GET "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" |
+            ruby -rjson -e '
+              repo, tag = ARGV
+              release = JSON.parse(STDIN.read)
+              abort "Expected a public Release for #{tag}" unless release.fetch("tag_name") == tag && release.fetch("draft") == false
+
+              base_url = "https://github.com/#{repo}/releases/download/#{tag}"
+              archives = %w[darwin_amd64 darwin_arm64 linux_amd64 linux_arm64].to_h do |platform|
+                name = "mimi-remote_#{tag.delete_prefix("v")}_#{platform}.tar.gz"
+                ["#{base_url}/#{name}", name]
+              end
+              entries = File.readlines("homebrew-formula/mimi-remote.rb").map(&:strip).grep(/\A(?:url|sha256)\b/)
+              abort "Expected four URL and SHA-256 pairs in the Homebrew Formula" unless entries.size == archives.size * 2
+
+              assets = release.fetch("assets")
+              entries.each_slice(2) do |url_line, sha_line|
+                url = url_line[/\Aurl "([^"]+)"\z/, 1]
+                sha = sha_line[/\Asha256 "([0-9a-f]{64})"\z/, 1]
+                name = archives.delete(url)
+                abort "Unexpected archive URL or invalid SHA-256 in the Homebrew Formula: #{url_line}" unless name && sha
+
+                matches = assets.select { |asset| asset["name"] == name }
+                asset = matches.first
+                unless matches.size == 1 && asset["state"] == "uploaded" &&
+                       asset["browser_download_url"] == url && asset["digest"] == "sha256:#{sha}"
+                  abort "Public Release archive URL or SHA-256 does not match the Homebrew Formula, or the archive is missing: #{name}"
+                end
+              end
+            ' "$GITHUB_REPOSITORY" "$RELEASE_TAG"
+      - name: Checkout Homebrew Tap
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          repository: gaixianggeng/homebrew-tap
+          ref: main
+          path: tap
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+      - name: Publish verified Homebrew Formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          tap_formula=tap/Formula/mimi-remote.rb
+          if [[ -e "$tap_formula" || -L "$tap_formula" ]]; then
+            # 旧版本重跑不能覆盖新版，同版本仍可修复 Formula。
+            newer_version="$(ruby -e '
+              formula, tag = ARGV
+              entries = File.readlines(formula).map(&:strip).grep(/\Aversion\b/)
+              version = entries.first.to_s[/\Aversion[ \t]+(["\x27])([0-9]+\.[0-9]+\.[0-9]+)\1(?:[ \t]*#.*)?\z/, 2]
+              abort "Cannot parse the current Homebrew Formula version in #{formula}" unless entries.size == 1 && version
+
+              current = version.split(".").map(&:to_i)
+              incoming = tag.delete_prefix("v").split(".").map(&:to_i)
+              puts version if (current <=> incoming).positive?
+            ' "$tap_formula" "$RELEASE_TAG")"
+            if [[ -n "$newer_version" ]]; then
+              echo "Skipping Homebrew Formula update for $RELEASE_TAG because the Tap already has newer version $newer_version."
+              exit 0
+            fi
+          fi
+          mkdir -p -- "$(dirname "$tap_formula")"
+          cp homebrew-formula/mimi-remote.rb "$tap_formula"
+          git -C tap add -- Formula/mimi-remote.rb
+          if ! git -C tap diff --cached --quiet; then
+            git -C tap -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "Update mimi-remote to $RELEASE_TAG"
+            git -C tap push origin HEAD:main
+          fi
 
   publish-windows:
     needs:

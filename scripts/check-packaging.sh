@@ -194,7 +194,7 @@ release_target="$(awk '
 grep -Fqx '  mode: keep-existing' .goreleaser.yml \
   || fail "GoReleaser 必须保留已有 Release 说明，支持同 tag 恢复。"
 grep -Fqx '  replace_existing_artifacts: true' .goreleaser.yml \
-  || fail "GoReleaser 必须允许 tap 失败后重跑同 tag 附件。"
+  || fail "GoReleaser 必须允许同 tag 恢复时替换已有附件。"
 grep -Fq 'scripts/install-linux.sh' .goreleaser.yml \
   || fail "GoReleaser 归档没有包含 Linux 安装脚本。"
 grep -Fq 'envOrDefault "MIMI_MACOS_SIGNING" "disabled"' .goreleaser.yml \
@@ -363,8 +363,8 @@ if [[ -f docs/p0-p1-roadmap.md ]]; then
 fi
 grep -Fq 'bash ./scripts/install-linux.sh install' docs/install-upgrade-rollback.md \
   || fail "Linux 安装文档没有使用归档内的一键安装入口。"
-grep -Fq 'replace_existing_artifacts' docs/install-upgrade-rollback.md \
-  || fail "运维文档没有说明 Release/tap 部分失败的恢复边界。"
+grep -Fq '单独重跑 `publish-homebrew`' docs/install-upgrade-rollback.md \
+  || fail "运维文档没有说明如何单独重跑 Homebrew Tap 发布。"
 
 echo "Packaging 门禁通过：Homebrew、systemd、Codex Skill 与本地发布入口保持一致。"
 

@@ -84,7 +84,7 @@ bash ./scripts/verify-release.sh
 - GitHub Actions 文件只有推送后才能获得托管环境的最终证明；本地 YAML 解析和命令通过不能替代真实 CI。
 - 本地发布只使用 `scripts/verify-release.sh` 下载并校验的 GoReleaser 预编译包；不要用 `go run` 编译 GoReleaser，否则它可能自动切换 Go 工具链，让本地快照与 CI 正式产物不一致。
 - GoReleaser 已显式固定 `release.github=gaixianggeng/mimi-remote`，快照 Formula 必须生成完整源码仓库的下载 URL；产物门禁会拒绝任何非 canonical 仓库的 Release 下载地址。
-- 同 tag 重跑会替换已有同名附件，只能用于“同 tag、同提交”的 Release/tap 部分失败恢复；如果 tag 被移动，必须停止而不是覆盖公开产物。
+- 重跑 `release` job 会替换已有同名附件。Tap 推送失败时可单独重跑 `publish-homebrew`，复用同一个构建生成的 Formula。部分失败只在同一个 tag、同一个提交上恢复；如果 tag 被移动，必须停止重跑。
 - 当前 Homebrew Formula 仍使用 GoReleaser 已弃用的 `brews` 生成器；首个版本先保持已经验证的安装方式，后续再单独迁移 `homebrew_casks` 并验证 `brew services` 替代方案。
 - 新版本只从唯一完整源码仓库发布；迁移完成后不再维护第二份源码或导出镜像，也不创建额外的仓库 tag。
 - Tailscale HTTP 的 ATS 与应用层边界已经收窄，但 App Store 公开发布前仍需要用真机验证 Tailscale IP、后台切换和弱网恢复。
