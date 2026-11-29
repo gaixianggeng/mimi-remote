@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -51,6 +52,33 @@ func TestTrayBoundProcessHelper(t *testing.T) {
 		if err := writeMarkerAtomically(args[0], "touched"); err != nil {
 			os.Exit(3)
 		}
+		os.Exit(0)
+	case "spawn-descendant":
+		if len(args) != 1 {
+			os.Exit(2)
+		}
+		selfExe, err := os.Executable()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "resolve helper executable: %v\n", err)
+			os.Exit(3)
+		}
+		child := exec.Command(selfExe, "-test.run=^TestTrayBoundProcessHelper$", "--", "tray-bound-helper", "descendant", args[0])
+		child.Stderr = os.Stderr
+		if err := child.Run(); err != nil {
+			fmt.Fprintf(os.Stderr, "run descendant helper: %v\n", err)
+			os.Exit(4)
+		}
+		os.Exit(0)
+	case "descendant":
+		if len(args) != 1 {
+			os.Exit(2)
+		}
+		// 由后代报告自己的 PID，确保握手完成时真实子进程已开始运行。
+		if err := writeMarkerAtomically(args[0], strconv.Itoa(os.Getpid())); err != nil {
+			fmt.Fprintf(os.Stderr, "write descendant PID marker: %v\n", err)
+			os.Exit(3)
+		}
+		time.Sleep(time.Minute)
 		os.Exit(0)
 	case "modify":
 		if len(args) != 3 {
@@ -188,33 +216,34 @@ func TestBoundTrayBrokerVerifiesImageIdentityBeforeResume(t *testing.T) {
 }
 
 func TestBoundTrayBrokerTimeoutTerminatesEntireJobTreeBeforeReturning(t *testing.T) {
-	systemDir, err := windows.GetSystemDirectory()
+	selfExe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	powershellPath := filepath.Join(systemDir, "WindowsPowerShell", "v1.0", "powershell.exe")
-	valid := inspectNativeBrokerImage(t, powershellPath)
+	valid := inspectNativeBrokerImage(t, selfExe)
 
 	tempDir := t.TempDir()
 	pidFile := filepath.Join(tempDir, "descendant.pid")
-	tmpFile := pidFile + ".tmp"
-	escapedTmp := strings.ReplaceAll(tmpFile, "'", "''")
-	escapedPID := strings.ReplaceAll(pidFile, "'", "''")
-	script := `$child = Start-Process -FilePath "$env:SystemRoot\System32\ping.exe" -ArgumentList '-n','60','127.0.0.1' -NoNewWindow -PassThru; ` +
-		`[IO.File]::WriteAllText('` + escapedTmp + `', [string]$child.Id); ` +
-		`[IO.File]::Move('` + escapedTmp + `', '` + escapedPID + `'); ` +
-		`$child.WaitForExit()`
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	type runOutcome struct {
-		err error
+		exitCode int
+		err      error
+		stderr   []byte
 	}
 	done := make(chan runOutcome, 1)
 	go func() {
-		_, _, _, runErr := runBoundTrayProcess(ctx, valid, []string{"-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script}, systemDir, 4096, 4096)
-		done <- runOutcome{err: runErr}
+		_, stderr, code, runErr := runBoundTrayProcess(
+			ctx,
+			valid,
+			[]string{"-test.run=^TestTrayBoundProcessHelper$", "--", "tray-bound-helper", "spawn-descendant", pidFile},
+			tempDir,
+			4096,
+			4096,
+		)
+		done <- runOutcome{exitCode: code, err: runErr, stderr: stderr}
 	}()
 
 	var descendantPID int
@@ -228,14 +257,14 @@ func TestBoundTrayBrokerTimeoutTerminatesEntireJobTreeBeforeReturning(t *testing
 		}
 		select {
 		case res := <-done:
-			t.Fatalf("bound process exited before spawning descendant: %v", res.err)
+			t.Fatalf("bound process exited before descendant PID handshake: code=%d err=%v stderr=%q", res.exitCode, res.err, res.stderr)
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
 	if descendantPID <= 0 {
 		cancel()
-		<-done
-		t.Fatal("timed out waiting for descendant PID file")
+		res := <-done
+		t.Fatalf("timed out waiting for descendant PID file: code=%d err=%v stderr=%q", res.exitCode, res.err, res.stderr)
 	}
 
 	// Open a handle to the live descendant BEFORE cancelling so Windows cannot
@@ -243,8 +272,8 @@ func TestBoundTrayBrokerTimeoutTerminatesEntireJobTreeBeforeReturning(t *testing
 	descendantHandle, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, uint32(descendantPID))
 	if err != nil {
 		cancel()
-		<-done
-		t.Fatalf("open descendant PID %d: %v", descendantPID, err)
+		res := <-done
+		t.Fatalf("open descendant PID %d: %v (broker code=%d err=%v stderr=%q)", descendantPID, err, res.exitCode, res.err, res.stderr)
 	}
 	defer func() {
 		if res, _ := windows.WaitForSingleObject(descendantHandle, 0); res != windows.WAIT_OBJECT_0 {
@@ -254,8 +283,8 @@ func TestBoundTrayBrokerTimeoutTerminatesEntireJobTreeBeforeReturning(t *testing
 	}()
 	if res, waitErr := windows.WaitForSingleObject(descendantHandle, 0); waitErr != nil || res != uint32(windows.WAIT_TIMEOUT) {
 		cancel()
-		<-done
-		t.Fatalf("descendant PID %d was not alive before cancellation (wait=%d err=%v)", descendantPID, res, waitErr)
+		outcome := <-done
+		t.Fatalf("descendant PID %d was not alive before cancellation (wait=%d err=%v, broker code=%d err=%v stderr=%q)", descendantPID, res, waitErr, outcome.exitCode, outcome.err, outcome.stderr)
 	}
 
 	cancelStart := time.Now()

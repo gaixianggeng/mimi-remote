@@ -28,28 +28,8 @@ $result = [ordered]@{
     unsafe_rules = @()
 }
 
-$rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop |
-    Where-Object DisplayName -eq $env:MIMI_FIREWALL_RULE_NAME |
-    Where-Object { ($_ | Get-NetFirewallApplicationFilter).Program -eq $env:MIMI_FIREWALL_AGENT_PATH })
-if ($rules.Count -eq 1) {
-    $rule = $rules[0]
-    $application = $rule | Get-NetFirewallApplicationFilter
-    $address = $rule | Get-NetFirewallAddressFilter
-    $profile = Get-NetFirewallProfile -PolicyStore ActiveStore -Name Private -ErrorAction Stop
-    $result.firewall_valid = (
-        $profile.Enabled -eq 'True' -and
-        $profile.DefaultInboundAction -ne 'Allow' -and
-        $rule.Enabled -eq 'True' -and
-        $rule.Profile -eq 'Private' -and
-        $rule.Direction -eq 'Inbound' -and
-        $rule.Action -eq 'Allow' -and
-        $application.Program -eq $env:MIMI_FIREWALL_AGENT_PATH -and
-        @($address.RemoteAddress).Count -eq 1 -and
-        $address.RemoteAddress -contains 'LocalSubnet'
-    )
-}
 # 先枚举有效策略再匹配路径，空匹配时不触发提供程序的查询错误。
-$unsafeRules = @(
+$inboundAllows = @(
     Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -ErrorAction Stop |
         Where-Object Program -eq $env:MIMI_FIREWALL_AGENT_PATH |
         ForEach-Object {
@@ -58,13 +38,31 @@ $unsafeRules = @(
         Where-Object {
             $_.Enabled -eq 'True' -and
             $_.Direction -eq 'Inbound' -and
-            $_.Action -eq 'Allow' -and
-            $_.DisplayName -ne $env:MIMI_FIREWALL_RULE_NAME
+            $_.Action -eq 'Allow'
         }
 )
-$result.unsafe_rules = @($unsafeRules | ForEach-Object { [string]$_.DisplayName })
-if ($unsafeRules.Count -gt 0) {
-    $result.firewall_valid = $false
+
+# 同名规则也可能放宽入站范围，只豁免一条符合预期范围的规则。
+$hasExpectedRule = $false
+$result.unsafe_rules = @(
+    foreach ($rule in $inboundAllows) {
+        if (!$hasExpectedRule -and $rule.DisplayName -eq $env:MIMI_FIREWALL_RULE_NAME -and $rule.Profile -eq 'Private') {
+            $address = $rule | Get-NetFirewallAddressFilter -ErrorAction Stop
+            if (@($address.RemoteAddress).Count -eq 1 -and $address.RemoteAddress -contains 'LocalSubnet') {
+                $hasExpectedRule = $true
+                continue
+            }
+        }
+        [string]$rule.DisplayName
+    }
+)
+if ($hasExpectedRule) {
+    $profile = Get-NetFirewallProfile -PolicyStore ActiveStore -Name Private -ErrorAction Stop
+    $result.firewall_valid = (
+        $profile.Enabled -eq 'True' -and
+        $profile.DefaultInboundAction -ne 'Allow' -and
+        $result.unsafe_rules.Count -eq 0
+    )
 }
 
 $routeCandidates = @(
