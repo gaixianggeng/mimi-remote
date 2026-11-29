@@ -216,6 +216,40 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertTrue(appStore.connectionProfiles.isEmpty)
     }
 
+    func testForegroundPairingKeepsAdmittedAttemptFeedback() async throws {
+        let gate = RouteProbeGate()
+        let firstEndpoint = "http://100.64.0.1:8787"
+        let lanLink = try XCTUnwrap(URL(
+            string: "mimiremote://pair?endpoint=http%3A%2F%2F192.168.1.20%3A8787&token=test-token"
+        ))
+        var probedEndpoints: [String] = []
+        let (store, appStore) = makeStores(routeProbe: { endpoint, _, _ in
+            probedEndpoints.append(endpoint)
+            // 只暂停 A 的首次探测，避免意外进入探测的请求占用同一个 continuation。
+            if endpoint == firstEndpoint, !gate.isWaiting {
+                try await gate.wait()
+            }
+        })
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+
+        await store.openPairingLink(lanLink)
+        XCTAssertEqual(store.pairingLinkAttempt, .connecting)
+        XCTAssertEqual(store.lastPairingLinkRoute, .tailscale)
+        XCTAssertNil(appStore.lastError)
+
+        gate.succeed()
+        await opening.value
+
+        XCTAssertEqual(probedEndpoints, [firstEndpoint])
+        XCTAssertEqual(appStore.connectionProfiles.map(\.endpoint), [firstEndpoint])
+        XCTAssertEqual(store.pairingLinkAttempt, .idle)
+        XCTAssertNil(store.activePairingLinkAttempt)
+        XCTAssertNil(store.lastPairingLinkRoute)
+        XCTAssertNil(store.lastPairingOnboardingError)
+        XCTAssertNil(appStore.lastError)
+    }
+
     func testLatePairingFailureDoesNotReplaceNewerAttemptFeedback() async throws {
         let gate = ControlledFailureGate()
         let (store, appStore) = makeStores(routeProbe: { _, _, _ in

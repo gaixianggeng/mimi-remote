@@ -10,6 +10,7 @@ enum PairingLinkAttempt: Equatable {
 /// 跟踪当前持有外部配对展示所有权的尝试及其进入前的稳定反馈，防止旧取消覆盖同路由新尝试。
 struct PairingLinkAttemptOwnership {
     let token: UUID
+    var preparationGeneration: Int?
     let previousRoute: ConnectionProfileRoute?
     let previousOnboardingError: MappedPairingError?
     let previousReportedFailure: String?
@@ -328,6 +329,12 @@ extension SessionStore {
         _ url: URL,
         foregroundWaitTimeoutNanoseconds: UInt64 = 5_000_000_000
     ) async {
+        // 仍有提交资格的配对保留展示所有权；等待前台或已失效的尝试可以被接替。
+        if let generation = activePairingLinkAttempt?.preparationGeneration,
+           generation == inFlightConnectionChangeGeneration,
+           generation == connectionChangeGeneration {
+            return
+        }
         let reportsToFirstConnectionPage = appStore.activeConnectionProfile == nil
         let attemptToken = UUID()
         let priorFeedback: PairingLinkAttemptOwnership
@@ -367,7 +374,7 @@ extension SessionStore {
         let wasConfigured = appStore.isConfigured
         do {
             try Task.checkCancellation()
-            _ = try await applyPairingURL(url)
+            _ = try await applyPairingURL(url, pairingLinkAttemptToken: attemptToken)
             guard activePairingLinkAttempt?.token == attemptToken else { return }
             activePairingLinkAttempt = nil
             lastPairingLinkRoute = nil
@@ -425,8 +432,8 @@ extension SessionStore {
     }
 
     @discardableResult
-    func applyPairingURL(_ url: URL) async throws -> Bool {
-        let changed = try await performPreparedConnectionChange {
+    func applyPairingURL(_ url: URL, pairingLinkAttemptToken: UUID? = nil) async throws -> Bool {
+        let changed = try await performPreparedConnectionChange(pairingLinkAttemptToken: pairingLinkAttemptToken) {
             if let controller = self.tailcatExperimentController,
                try TailcatPairingLink.parse(url) != nil {
                 return try await controller.preparePairingURL(
@@ -514,9 +521,13 @@ extension SessionStore {
     func performPreparedConnectionChange(
         switchTargetProfileID: String? = nil,
         isNavigationCurrent: @escaping () -> Bool = { true },
+        pairingLinkAttemptToken: UUID? = nil,
         _ prepare: @escaping () async throws -> PreparedConnectionSettings
     ) async throws -> Bool {
         let operationGeneration = try beginPreparedConnectionChange(isSwitch: switchTargetProfileID != nil)
+        if let pairingLinkAttemptToken, activePairingLinkAttempt?.token == pairingLinkAttemptToken {
+            activePairingLinkAttempt?.preparationGeneration = operationGeneration
+        }
         if let switchTargetProfileID {
             connectionSwitchTargetGeneration = operationGeneration
             setConnectionSwitchTargetProfileID(switchTargetProfileID)
