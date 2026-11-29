@@ -763,107 +763,105 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         XCTAssertEqual(rpcSpy.callCount, 0, "channel.enabled == false 时不得发出任何 /api/harness/rpc")
     }
 
-    /// 门控只读宿主已加载的配置快照，不发起 `GET /api/app-server/config`；
-    /// 冷启动或快照失效时保留既有直达 Harness 行为，让真实 Harness 错误原样透传而不被配置读取错误替代。
-    func testGateNeverFetchesConfigAndPropagatesHarnessErrorsOnColdOrInvalidatedSnapshot() async throws {
+    func testConfigReadFailureBlocksHarnessOnColdStartAndAfterInvalidation() async throws {
         let project = AgentProject(id: "seam", name: "Seam", path: "/tmp/seam")
-        let workspace = AgentWorkspace(project: project)
-        let expectedHarnessError = HarnessTransportError.server(status: 502, message: "real harness error")
-
-        // 1) 冷启动快照尚未加载：门控不得调用 configProvider，直达 Harness 并透传真实 Harness 错误。
-        var coldConfigReads = 0
-        let coldRPC = FailingHarnessRPCTransport(error: expectedHarnessError)
-        let coldHarness = HarnessSessionAPIClient(endpoint: "http://127.0.0.1:8787", token: "fixture", rpc: coldRPC)
-        let coldRuntime: (String) -> CodexAppServerSessionRuntime = { provider in
-            CodexAppServerSessionRuntime(
-                endpoint: "http://127.0.0.1:8787",
-                token: "fixture",
-                runtimeProvider: provider,
-                transportFactory: { FakeCodexAppServerTransport() },
-                configProvider: {
-                    coldConfigReads += 1
-                    throw AgentAPIError.server(status: 500, message: "config endpoint failed")
-                }
-            )
-        }
-        let coldBundle = AppServerRuntimeBundle(
-            codexRuntime: coldRuntime("codex"),
-            claudeRuntime: coldRuntime("claude"),
-            harness: coldHarness
-        )
-        let coldClient = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: coldBundle)
-        coldClient.rememberRuntimeRoute("deepseek", forSessionID: "cold-session")
-
-        do {
-            _ = try await coldClient.sessionsPage(
-                workspace: workspace, runtimeProvider: "deepseek", cursor: nil, limit: nil, consistency: .fastIndexed
-            )
-            XCTFail("冷快照下应直达 Harness 并透传 Harness 错误")
-        } catch let error as HarnessTransportError {
-            XCTAssertEqual(error, expectedHarnessError)
-        }
-        do {
-            _ = try await coldClient.controlledGlobalSessionsPage(runtimeProvider: "deepseek", cursor: nil, limit: 20)
-            XCTFail("应透传 Harness 错误")
-        } catch let error as HarnessTransportError {
-            XCTAssertEqual(error, expectedHarnessError)
-        }
-        do {
-            _ = try await coldClient.modelOptions(runtimeProvider: "deepseek")
-            XCTFail("应透传 Harness 错误")
-        } catch let error as HarnessTransportError {
-            XCTAssertEqual(error, expectedHarnessError)
-        }
-        do {
-            try await coldClient.stopSession(id: "cold-session")
-            XCTFail("应透传 Harness 错误")
-        } catch let error as HarnessTransportError {
-            XCTAssertEqual(error, expectedHarnessError)
-        }
-        XCTAssertEqual(coldConfigReads, 0, "门控不得触发 GET /api/app-server/config")
-        XCTAssertEqual(coldRPC.callCount, 4)
-
-        // 2) 已加载快照随后因断线失效：门控仍不得调用失败的 configProvider，真实 Harness 错误必须原样透传。
-        var invalidatedConfigReads = 0
-        let invalidatedRPC = FailingHarnessRPCTransport(error: expectedHarnessError)
-        let invalidatedHarness = HarnessSessionAPIClient(
-            endpoint: "http://127.0.0.1:8787", token: "fixture", rpc: invalidatedRPC
-        )
         let enabledConfig = makeDirectAppServerConfig(
             project: project,
             channels: [makeCodexChannelMetadata(), makeNativeHarnessChannelMetadata(enabled: true)]
         )
-        let invalidatedBundle = AppServerRuntimeBundle(
-            endpoint: "http://127.0.0.1:8787",
-            token: "fixture",
-            preparedConfig: enabledConfig,
-            harnessFactory: { _, _ in invalidatedHarness },
-            configProvider: {
-                invalidatedConfigReads += 1
-                throw AgentAPIError.server(status: 500, message: "config endpoint failed")
+
+        for initialConfig in [nil, enabledConfig] {
+            let rpc = FailingHarnessRPCTransport(error: HarnessTransportError.notConnected)
+            let harness = HarnessSessionAPIClient(endpoint: "http://127.0.0.1:8787", token: "fixture", rpc: rpc)
+            let configState = LiveConfigStubState(currentConfig: enabledConfig)
+            let runtime = CodexAppServerSessionRuntime(
+                endpoint: "http://127.0.0.1:8787",
+                token: "fixture",
+                initialConfig: initialConfig,
+                configProvider: {
+                    _ = configState.recordConfigRead()
+                    throw AgentAPIError.server(status: 500, message: "config endpoint failed")
+                }
+            )
+            let bundle = AppServerRuntimeBundle(codexRuntime: runtime, claudeRuntime: runtime, harness: harness)
+            let client = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: bundle)
+            if initialConfig != nil {
+                await runtime.invalidateConfigSnapshot()
             }
+
+            do {
+                _ = try await client.modelOptions(runtimeProvider: "deepseek")
+                XCTFail("配置读取失败时不得发原生模型目录 RPC")
+            } catch {
+                guard case .server(500, _)? = error as? AgentAPIError else { throw error }
+            }
+            do {
+                try await harness.cancelSession(sessionID: "open-session")
+                XCTFail("配置读取失败时不得直发原生取消 RPC")
+            } catch {
+                guard case .server(500, _)? = error as? AgentAPIError else { throw error }
+            }
+            XCTAssertEqual(configState.configRequestCount, 2)
+            XCTAssertEqual(rpc.callCount, 0)
+        }
+    }
+
+    func testColdHarnessGateUsesInFlightConfigurationAndBlocksDisabledRPC() async throws {
+        let project = AgentProject(id: "seam", name: "Seam", path: "/tmp/seam")
+        let disabledConfig = makeDirectAppServerConfig(
+            project: project,
+            channels: [makeCodexChannelMetadata(), makeNativeHarnessChannelMetadata(enabled: false)]
         )
-        let invalidatedClient = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: invalidatedBundle)
-        await invalidatedBundle.codex.invalidateConfigSnapshot()
+        let deferredConfig = DeferredHarnessConfiguration(disabledConfig)
+        defer { deferredConfig.release() }
+        let rpc = FailingHarnessRPCTransport(error: HarnessTransportError.notConnected)
+        let harness = HarnessSessionAPIClient(endpoint: "http://127.0.0.1:8787", token: "fixture", rpc: rpc)
+        let codex = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:8787", token: "fixture",
+            configProvider: { throw MockError.unimplemented }
+        )
+        let claude = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:8787", token: "fixture", runtimeProvider: "claude",
+            configProvider: { await deferredConfig.read() }
+        )
+        let bundle = AppServerRuntimeBundle(codexRuntime: codex, claudeRuntime: claude, harness: harness)
+        let reading = Task { try await claude.ensureConfig() }
+        try await waitUntilCondition { deferredConfig.isWaiting }
+        let sending = Task {
+            try await harness.cancelSession(sessionID: "cold-session")
+        }
+        await Task.yield()
+        deferredConfig.release()
+        _ = try await reading.value
 
         do {
-            _ = try await invalidatedClient.sessionsPage(
-                workspace: workspace, runtimeProvider: "deepseek", cursor: nil, limit: nil, consistency: .fastIndexed
-            )
-            XCTFail("快照失效后应保留直达 Harness 行为")
-        } catch let error as HarnessTransportError {
-            XCTAssertEqual(error, expectedHarnessError)
+            try await sending.value
+            XCTFail("冷启动必须等待在途配置确认，禁用时不得发 RPC")
+        } catch {
+            assertGatewayUnavailable(error)
         }
+        XCTAssertEqual(rpc.callCount, 0)
+        withExtendedLifetime(bundle) {}
+    }
+
+    func testRetiredOrReleasedBundleBlocksHarnessRPC() async throws {
+        let rpc = FailingHarnessRPCTransport(error: HarnessTransportError.notConnected)
+        let harness = HarnessSessionAPIClient(endpoint: "http://127.0.0.1:8787", token: "fixture", rpc: rpc)
+        var bundle: AppServerRuntimeBundle? = makeBundle(harness: harness)
+        try await bundle?.refreshConfiguration()
+
+        await bundle?.shutdownForHostSwitch()
         do {
-            try await invalidatedHarness.submitPrompt(
-                sessionID: "open-session", requestID: "req-1", text: "hi", mode: "queue", clientTimeZone: nil
-            )
-            XCTFail("快照失效后直接 RPC 应透传真实 Harness 错误")
-        } catch let error as HarnessTransportError {
-            XCTAssertEqual(error, expectedHarnessError)
-        }
-        XCTAssertEqual(invalidatedConfigReads, 0, "失效快照上走门控不得发起 GET /api/app-server/config")
-        XCTAssertEqual(invalidatedRPC.callCount, 2)
+            try await harness.cancelSession(sessionID: "open-session")
+            XCTFail("退役后不得发送原生 RPC")
+        } catch is CancellationError {}
+
+        bundle = nil
+        do {
+            try await harness.cancelSession(sessionID: "open-session")
+            XCTFail("bundle 释放后不得发送原生 RPC")
+        } catch is CancellationError {}
+        XCTAssertEqual(rpc.callCount, 0)
     }
 
     /// 生产配对路径采纳的 `AppServerRuntimeBundle` 必须绑定实时 `configProvider`，
@@ -917,7 +915,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         defer { Task { await bundle.shutdownForHostSwitch() } }
 
         let initialConfigRequests = stubState.configRequestCount
-        let initialEnabled = try await bundle.loadedNativeHarnessConfigured()
+        let initialEnabled = try bundle.loadedNativeHarnessConfigured()
         XCTAssertEqual(initialEnabled, false, "初始配对快照 DeepSeek 为禁用")
         do {
             try await bundle.requireLoadedNativeHarnessAllowed()
@@ -931,7 +929,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         stubState.setConfig(enabledConfig)
         try await bundle.refreshConfiguration()
         XCTAssertEqual(stubState.configRequestCount, initialConfigRequests + 1, "刷新必须调用实时 configProvider")
-        let afterEnable = try await bundle.loadedNativeHarnessConfigured()
+        let afterEnable = try bundle.loadedNativeHarnessConfigured()
         XCTAssertEqual(afterEnable, true, "刷新后应立即观测到 DeepSeek 已启用")
         try await bundle.requireLoadedNativeHarnessAllowed()
         XCTAssertEqual(stubState.configRequestCount, initialConfigRequests + 1)
@@ -940,7 +938,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         stubState.setConfig(disabledConfig)
         try await bundle.refreshConfiguration()
         XCTAssertEqual(stubState.configRequestCount, initialConfigRequests + 2, "再次刷新必须再次读取实时配置")
-        let afterDisable = try await bundle.loadedNativeHarnessConfigured()
+        let afterDisable = try bundle.loadedNativeHarnessConfigured()
         XCTAssertEqual(afterDisable, false, "刷新后应立即观测到 DeepSeek 已禁用")
         do {
             try await bundle.requireLoadedNativeHarnessAllowed()
@@ -955,7 +953,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
     /// 宿主刷新配置禁用渠道后，正在运行的事件客户端发起 prompt / selectModel / cancel 均不得再 POST `/api/harness/rpc`；
     /// 启用状态下真实 Harness 错误仍原样透传，重新启用后该会话仍可继续发送。
     @MainActor
-    func testAlreadyOpenDeepSeekSessionBlocksPromptModelSelectAndCancelRPCsAfterDisable() async throws {
+    func testLateClaudeConfigCannotReenableRPCsForAnOpenDeepSeekSession() async throws {
         let project = AgentProject(id: "open-gate", name: "OpenGate", path: "/tmp/open-gate")
         let enabledConfig = makeDirectAppServerConfig(
             project: project,
@@ -974,15 +972,17 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
             rpc: rpcSpy,
             stream: stream
         )
-        let bundle = AppServerRuntimeBundle(
-            endpoint: "http://127.0.0.1:8787",
-            token: "fixture",
-            preparedConfig: enabledConfig,
-            harnessFactory: { _, _ in api },
-            configProvider: {
-                configState.recordConfigRead()
-            }
+        let oldConfig = DeferredHarnessConfiguration(enabledConfig)
+        defer { oldConfig.release() }
+        let codex = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:8787", token: "fixture", initialConfig: enabledConfig,
+            configProvider: { configState.recordConfigRead() }
         )
+        let claude = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:8787", token: "fixture", runtimeProvider: "claude",
+            initialConfig: enabledConfig, configProvider: { await oldConfig.read() }
+        )
+        let bundle = AppServerRuntimeBundle(codexRuntime: codex, claudeRuntime: claude, harness: api)
         defer { Task { await bundle.shutdownForHostSwitch() } }
 
         // 打开会话并建立 opening snapshot 基线（带活跃轮次 turn=1）。
@@ -1046,9 +1046,19 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         XCTAssertEqual(rpcSpy.recordedMethods, [HarnessWireMethod.sessionPrompt, HarnessWireMethod.sessionCancel])
         rpcSpy.setNextError(nil)
 
-        // 2) 宿主刷新配置禁用 DeepSeek：已打开会话的 prompt / selectModel / cancel 全部在 RPC 边界拦下，零新 RPC。
+        // 2) Claude 的旧启用响应在途时使配置失效，先完成禁用刷新，再交付旧响应。
+        let oldRead = Task { try await claude.ensureConfig(forceRefresh: true) }
+        try await waitUntilCondition { oldConfig.isWaiting }
+        await codex.invalidateConfigSnapshot()
         configState.setConfig(disabledConfig)
         try await bundle.refreshConfiguration()
+        oldConfig.release()
+        do {
+            _ = try await oldRead.value
+            XCTFail("已失效的配置读取不得返回旧启用响应")
+        } catch is CancellationError {}
+        let currentClaudeConfig = try await claude.ensureConfig()
+        XCTAssertFalse(try AppServerRuntimeBundle.nativeHarnessIsConfigured(in: currentClaudeConfig))
         let rpcCountAtDisable = rpcSpy.recordedMethods.count
         let configReadsAtDisable = configState.configRequestCount
 
@@ -1089,8 +1099,13 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         if case .accepted? = lastOutcome {} else {
             XCTFail("重新启用后发送应恢复成功，实际是 \(String(describing: lastOutcome))")
         }
-        XCTAssertEqual(rpcSpy.recordedMethods.count, rpcCountAtDisable + 1)
-        XCTAssertEqual(rpcSpy.recordedMethods.last, HarnessWireMethod.sessionPrompt)
+        try await api.selectModel(
+            sessionID: sessionID, provider: "deepseek", model: "deepseek-chat", reasoningEffort: nil
+        )
+        try await api.cancelSession(sessionID: sessionID)
+        XCTAssertEqual(Array(rpcSpy.recordedMethods.dropFirst(rpcCountAtDisable)), [
+            HarnessWireMethod.sessionPrompt, HarnessWireMethod.sessionSelectModel, HarnessWireMethod.sessionCancel
+        ])
 
         eventClient.disconnect()
     }
@@ -1151,7 +1166,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         XCTAssertFalse(stillReadyAfterFirstDrop)
 
         // 1) 禁用宿主断线失效、尚未重读前：显式 disabled 必须保留，零 config 请求、零 Harness RPC。
-        let stateWhileInvalidated = try await bundle.loadedNativeHarnessConfigured()
+        let stateWhileInvalidated = try bundle.loadedNativeHarnessConfigured()
         XCTAssertEqual(stateWhileInvalidated, false, "禁用宿主断线失效后必须保留显式禁用状态")
         do {
             _ = try await client.controlledGlobalSessionsPage(runtimeProvider: "deepseek", cursor: nil, limit: 20)
@@ -1234,7 +1249,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         _ = try await reconnectEnableTask.value
 
         XCTAssertEqual(configState.configRequestCount, configReadsAfterReconnectRefresh + 1)
-        let stateAfterEnableReconnect = try await bundle.loadedNativeHarnessConfigured()
+        let stateAfterEnableReconnect = try bundle.loadedNativeHarnessConfigured()
         XCTAssertEqual(stateAfterEnableReconnect, true, "重连加载到启用配置后应立即发布给门控")
         do {
             try await harnessAPI.submitPrompt(
@@ -1247,25 +1262,25 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         XCTAssertEqual(rpcSpy.callCount, 1)
         XCTAssertEqual(configState.configRequestCount, configReadsAfterReconnectRefresh + 1)
 
-        // 4) 已启用宿主随后关闭 DeepSeek 并断线重连：断线重读前仍放行透传真实错误，重连读到禁用配置后立即恢复拦截。
+        // 4) 已启用宿主断线后首次 Harness 请求先读取新配置，读到禁用时不得发送 RPC。
         configState.setConfig(disabledConfig)
         thirdTransport.failReceive()
         for _ in 0..<100 {
             guard await bundle.codex.hasReadyConnectionForTesting() else { break }
             try await Task.sleep(nanoseconds: 10_000_000)
         }
-        let stateWhileEnabledInvalidated = try await bundle.loadedNativeHarnessConfigured()
+        let stateWhileEnabledInvalidated = try bundle.loadedNativeHarnessConfigured()
         XCTAssertNil(stateWhileEnabledInvalidated)
         do {
             try await harnessAPI.submitPrompt(
                 sessionID: "enabled-native", requestID: "req-while-enabled-down", text: "hi", mode: "queue", clientTimeZone: nil
             )
-            XCTFail("启用宿主断线失效前仍应透传真实 Harness 错误")
-        } catch let error as HarnessTransportError {
-            XCTAssertEqual(error, expectedHarnessError)
+            XCTFail("断线失效后读取到禁用配置时不得发送 Harness RPC")
+        } catch {
+            assertGatewayUnavailable(error)
         }
-        XCTAssertEqual(rpcSpy.callCount, 2)
-        XCTAssertEqual(configState.configRequestCount, configReadsAfterReconnectRefresh + 1)
+        XCTAssertEqual(rpcSpy.callCount, 1)
+        XCTAssertEqual(configState.configRequestCount, configReadsAfterReconnectRefresh + 2)
 
         let reconnectDisableTask = Task {
             try await client.sessionsPage(
@@ -1279,7 +1294,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         _ = try await reconnectDisableTask.value
 
         XCTAssertEqual(configState.configRequestCount, configReadsAfterReconnectRefresh + 2)
-        let stateAfterDisableReconnect = try await bundle.loadedNativeHarnessConfigured()
+        let stateAfterDisableReconnect = try bundle.loadedNativeHarnessConfigured()
         XCTAssertEqual(stateAfterDisableReconnect, false, "重连加载到禁用配置后门控应立即恢复拦截")
         do {
             _ = try await client.controlledGlobalSessionsPage(runtimeProvider: "deepseek", cursor: nil, limit: 20)
@@ -1295,7 +1310,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         } catch {
             assertGatewayUnavailable(error)
         }
-        XCTAssertEqual(rpcSpy.callCount, 2, "重连读到禁用配置后不得再发出任何 /api/harness/rpc")
+        XCTAssertEqual(rpcSpy.callCount, 1, "重连读到禁用配置后不得再发出任何 /api/harness/rpc")
         XCTAssertEqual(configState.configRequestCount, configReadsAfterReconnectRefresh + 2)
     }
 
@@ -1867,6 +1882,32 @@ private extension HarnessNativeRoutingSeamTests {
         }
         XCTFail("等待 session/follow 订阅超时", file: file, line: line)
         throw MockError.unimplemented
+    }
+}
+
+@MainActor
+private final class DeferredHarnessConfiguration {
+    private let config: CodexAppServerConfigResponse
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    init(_ config: CodexAppServerConfigResponse) {
+        self.config = config
+    }
+
+    var isWaiting: Bool { continuation != nil }
+
+    func read() async -> CodexAppServerConfigResponse {
+        if !released {
+            await withCheckedContinuation { continuation = $0 }
+        }
+        return config
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
     }
 }
 

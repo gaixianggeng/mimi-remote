@@ -363,13 +363,13 @@ extension SessionStore {
             pairingLinkAttempt = .connecting
         }
         await waitForForegroundResumeIfNeeded(timeoutNanoseconds: foregroundWaitTimeoutNanoseconds)
+        guard activePairingLinkAttempt?.token == attemptToken else { return }
         let wasConfigured = appStore.isConfigured
         do {
             try Task.checkCancellation()
             _ = try await applyPairingURL(url)
-            if activePairingLinkAttempt?.token == attemptToken {
-                activePairingLinkAttempt = nil
-            }
+            guard activePairingLinkAttempt?.token == attemptToken else { return }
+            activePairingLinkAttempt = nil
             lastPairingLinkRoute = nil
             lastPairingOnboardingError = nil
             if RelayServiceChoice.fromPairingURL(url) == .mimi {
@@ -398,12 +398,8 @@ extension SessionStore {
                 }
             }
         } catch let pairingError as PairingOnboardingAPIError {
-            guard activePairingLinkAttempt == nil || activePairingLinkAttempt?.token == attemptToken else {
-                return
-            }
-            if activePairingLinkAttempt?.token == attemptToken {
-                activePairingLinkAttempt = nil
-            }
+            guard activePairingLinkAttempt?.token == attemptToken else { return }
+            activePairingLinkAttempt = nil
             lastPairingOnboardingError = pairingError.mapped
             let message = pairingError.userFacingMessage
             // 401 短票等配对失败绝不破坏已连接的既有档案或触发凭据失效。
@@ -415,12 +411,8 @@ extension SessionStore {
                 pairingLinkAttempt = .failed(message)
             }
         } catch {
-            guard activePairingLinkAttempt == nil || activePairingLinkAttempt?.token == attemptToken else {
-                return
-            }
-            if activePairingLinkAttempt?.token == attemptToken {
-                activePairingLinkAttempt = nil
-            }
+            guard activePairingLinkAttempt?.token == attemptToken else { return }
+            activePairingLinkAttempt = nil
             lastPairingOnboardingError = nil
             if appStore.activeConnectionProfile == nil || !appStore.connectionStatus.isConnected {
                 appStore.connectionStatus = .failed(error.localizedDescription)
@@ -529,6 +521,7 @@ extension SessionStore {
             connectionSwitchTargetGeneration = operationGeneration
             setConnectionSwitchTargetProfileID(switchTargetProfileID)
         }
+        let pairingAttemptToken = activePairingLinkAttempt?.token
         let previousStatus = appStore.connectionStatus
         let previousError = appStore.lastError
         let previousDuration = appStore.lastConnectionTestDurationMillis
@@ -578,8 +571,9 @@ extension SessionStore {
                 appStore: appStore
             )
             // 失败时恢复验证前的展示状态，但若等待期间旧 WS 已进入鉴权终态，必须保留
-            // 新终态；否则一次失败的切换会把“访问码已失效”错误覆盖回已连接。
-            if connectionTermination == previousSessionTermination,
+            // 新终态。新配对尝试接手展示后，旧尝试也不能恢复它之前的反馈。
+            if pairingAttemptToken == activePairingLinkAttempt?.token,
+               connectionTermination == previousSessionTermination,
                appStore.connectionTermination == previousAppTermination {
                 appStore.connectionStatus = previousStatus
                 appStore.lastError = previousError
@@ -587,9 +581,10 @@ extension SessionStore {
                 appStore.lastConnectionTestReport = previousReport
                 appStore.recentConnectionTestReports = previousRecentReports
             }
-            // 被改选、取消或退后台撤销的候选，底层可能以 URLError.cancelled 等形式结束；
-            // 统一按取消上报，界面不把用户自己的改选显示成切换失败（#801）。
-            if isCancellationError(error) || operationGeneration != connectionChangeGeneration {
+            // 退后台会撤销提交资格，但配对仍要上报底层返回的真实错误。
+            // 换电脑菜单继续将改选或取消后的旧候选按取消处理（#801）。
+            if isCancellationError(error)
+                || (switchTargetProfileID != nil && operationGeneration != connectionChangeGeneration) {
                 throw CancellationError()
             }
             throw error
@@ -649,9 +644,11 @@ extension SessionStore {
             }
         }
         connectionTermination = nil
-        activePairingLinkAttempt = nil
-        lastPairingLinkRoute = nil
-        lastPairingOnboardingError = nil
+        // 外部链接的反馈由 openPairingLink 按尝试 token 收尾。
+        if activePairingLinkAttempt == nil {
+            lastPairingLinkRoute = nil
+            lastPairingOnboardingError = nil
+        }
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
         // 必须在三个 Store 仍指向旧 Profile 时退役旧 socket；disconnect 会把旧主机中

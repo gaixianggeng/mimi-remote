@@ -199,49 +199,20 @@ struct CodexAppServerDeferredEventAttachment: Sendable {
 }
 
 actor CodexAppServerSessionRuntime {
-    private final class ConfigObserverBox: @unchecked Sendable {
+    private final class ConfigStateReference: @unchecked Sendable {
         private let lock = NSLock()
-        private var onLoad: (@Sendable (CodexAppServerConfigResponse) -> Void)?
-        private var onInvalidate: (@Sendable () -> Void)?
-        private var latestConfig: CodexAppServerConfigResponse?
-        private var invalidatedAfterLoad = false
+        private var state: AppServerConfigState
 
-        init(initialConfig: CodexAppServerConfigResponse?) {
-            latestConfig = initialConfig
+        init(_ initialConfig: CodexAppServerConfigResponse?) {
+            state = AppServerConfigState(initialConfig)
         }
 
-        func setObservers(
-            onLoad: (@Sendable (CodexAppServerConfigResponse) -> Void)?,
-            onInvalidate: (@Sendable () -> Void)?
-        ) {
-            let replay: (config: CodexAppServerConfigResponse?, invalidated: Bool) = lock.withLock {
-                self.onLoad = onLoad
-                self.onInvalidate = onInvalidate
-                return (latestConfig, invalidatedAfterLoad)
-            }
-            if let config = replay.config {
-                onLoad?(config)
-                if replay.invalidated {
-                    onInvalidate?()
-                }
-            }
+        func get() -> AppServerConfigState {
+            lock.withLock { state }
         }
 
-        func publish(_ config: CodexAppServerConfigResponse) {
-            let handler: (@Sendable (CodexAppServerConfigResponse) -> Void)? = lock.withLock {
-                latestConfig = config
-                invalidatedAfterLoad = false
-                return onLoad
-            }
-            handler?(config)
-        }
-
-        func invalidate() {
-            let handler: (@Sendable () -> Void)? = lock.withLock {
-                invalidatedAfterLoad = true
-                return onInvalidate
-            }
-            handler?()
+        func set(_ shared: AppServerConfigState) {
+            lock.withLock { state = shared }
         }
     }
 
@@ -251,11 +222,12 @@ actor CodexAppServerSessionRuntime {
     let transportFactory: () -> CodexAppServerTransport
     let configProvider: () async throws -> CodexAppServerConfigResponse
     let deprecationDiagnosticSink: (CodexAppServerDeprecationDiagnostic) -> Void
-    private let configObserverBox: ConfigObserverBox
-    var config: CodexAppServerConfigResponse?
-    /// 丢弃配置的次数。Bundle 用它判断共享快照是否还有效：daemon 重载可能只让其中一个
-    /// Runtime 断线，而能力判断读的是同一份 channels，所以任一端失效都要让另一个也重读。
-    private(set) var configInvalidationSequence: UInt64 = 0
+    private let configStateReference: ConfigStateReference
+
+    nonisolated var configState: AppServerConfigState {
+        configStateReference.get()
+    }
+
     var connection: CodexAppServerConnection?
     var connectionAttempt: CodexAppServerConnectionAttempt?
     var connectionAttemptWaiters: [UUID: CheckedContinuation<CodexAppServerPreparedConnection, Error>] = [:]
@@ -409,8 +381,7 @@ actor CodexAppServerSessionRuntime {
         self.turnStartedSignalTimeoutNanoseconds = turnStartedSignalTimeoutNanoseconds
         self.gatewayDefaults = gatewayDefaults
         self.deprecationDiagnosticSink = deprecationDiagnosticSink
-        self.config = initialConfig
-        self.configObserverBox = ConfigObserverBox(initialConfig: initialConfig)
+        self.configStateReference = ConfigStateReference(initialConfig)
         self.configProvider = configProvider ?? {
             try await AgentAPIClient(endpoint: normalizedEndpoint, token: token).appServerConfig()
         }
@@ -3697,37 +3668,22 @@ actor CodexAppServerSessionRuntime {
         )
     }
 
-    nonisolated func setConfigObserver(
-        onLoad: (@Sendable (CodexAppServerConfigResponse) -> Void)?,
-        onInvalidate: (@Sendable () -> Void)?
-    ) {
-        configObserverBox.setObservers(onLoad: onLoad, onInvalidate: onInvalidate)
+    nonisolated func useConfigState(_ state: AppServerConfigState) {
+        configStateReference.set(state)
     }
 
     func ensureConfig(forceRefresh: Bool = false) async throws -> CodexAppServerConfigResponse {
-        if let config, !forceRefresh {
-            return config
-        }
-        let next = try await configProvider()
-        config = next
-        configObserverBox.publish(next)
-        return next
+        let state = configState
+        let config = try await state.load(
+            refreshProvider: forceRefresh ? runtimeProvider : nil,
+            using: configProvider
+        )
+        guard state === configState else { throw CancellationError() }
+        return config
     }
 
-    func installConfigSnapshot(_ snapshot: CodexAppServerConfigResponse) {
-        config = snapshot
-    }
-
-    func configSnapshot() -> CodexAppServerConfigResponse? {
-        config
-    }
-
-    /// 断线、换代或 daemon 重载后共享的 channels 快照不再可信。清空并递增计数，
-    /// 让持有本 Runtime 的一方（AppServerRuntimeBundle）能发现快照已经失效。
     func invalidateConfigSnapshot() {
-        config = nil
-        configInvalidationSequence &+= 1
-        configObserverBox.invalidate()
+        configState.invalidate()
     }
 
     func sendRecoveringFromStaleInitialization(

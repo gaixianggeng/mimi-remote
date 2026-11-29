@@ -271,14 +271,14 @@ struct ManagedConnectionSubscriptionView: View {
         }
     }
 
-    /// 扫码配对失败的统一反馈：显式取消先于错误文案处理，绝不把 `Swift.CancellationError` 原文露给用户。
+    /// 显式取消结束扫码，真实错误保留原有配对指引。
     static func pairingScanFailureResult(
         for error: Error,
         url: URL,
         hasActiveMimiEntitlement: Bool
     ) -> QRCodeScannerSubmissionResult {
         if isCancellationError(error) {
-            return .rejected(L10n.text("ui.the_code_scan_has_been_cancelled_please_scan"))
+            return .cancelled
         }
         if let pairingError = error as? PairingOnboardingAPIError {
             if pairingError.action == .openManagedConnection {

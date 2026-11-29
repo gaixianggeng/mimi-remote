@@ -370,7 +370,7 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
                 let secondaryOptions: [CodexAppServerModelOption]
                 if let native = bundle.nativeClient(for: secondary.provider) {
                     // 原生通道：Codex 上游不可用时依然能独立进入准备流程并给出模型目录。
-                    guard (try await bundle.loadedNativeHarnessConfigured()) != false else { continue }
+                    guard try await bundle.nativeHarnessAllowed() else { continue }
                     guard try await native.channelAvailable() else { continue }
                     secondaryOptions = try await native.modelOptions()
                 } else {
@@ -431,9 +431,7 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         }
         // 非原生承接时必须走 bundle 的**共享**快照，而不是 Codex 自己的缓存：两个
         // Runtime 共用同一份 `/api-app-server/config`，任一 Runtime 断线、换代或 daemon
-        // 重载都会让这份快照失效。`bundle.channelAvailable` 会比对两端的失效代次并重读，
-        // 直接用 `bundle.codex.channelAvailable` 就会丢掉 Claude 那一侧的失效信号——
-        // 表现为切换 Agent 后可用性仍停在旧配置（Codex 已可用却报不可用）。
+        // 重载都会让这份快照失效。查询时复用当前有效快照或合并到在途读取。
         return try await bundle.channelAvailable(runtimeProvider: runtimeProvider)
     }
 
@@ -611,8 +609,8 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
             do {
                 let page: ThreadSearchPage
                 if let native = bundle.nativeClient(for: provider) {
-                    // 原生通道与 Codex wire 完全无关：宿主已加载快照声明未启用时不发探测，启用后失败只把自己记成 unavailable。
-                    guard (try await bundle.loadedNativeHarnessConfigured()) != false else { continue }
+                    // 原生通道先核对宿主配置，再独立探测；探测失败只把该通道记成 unavailable。
+                    guard try await bundle.nativeHarnessAllowed() else { continue }
                     guard try await native.channelAvailable() else { continue }
                     page = try await native.searchSessions(query: query, cursor: nil, limit: limit)
                 } else {

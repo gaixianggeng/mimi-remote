@@ -56,10 +56,7 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         )
     }
 
-    /// 托管连接页扫码配对被取消（如退后台取消准备任务）时，必须先按显式取消处理并返回本地化重扫提示，
-    /// 绝不暴露 `Swift.CancellationError` 原文。
-    func testManagedScannerCancellationReturnsLocalizedRescanFeedbackWithoutRawSwiftText() async throws {
-        let expectedRescan = L10n.text("ui.the_code_scan_has_been_cancelled_please_scan")
+    func testManagedScannerCancellationDismissesWithoutFeedbackWhileSubmissionIsActive() async throws {
         let link = try XCTUnwrap(URL(string: "mimiremote://pair?endpoint=http%3A%2F%2F100.64.0.1%3A8787&token=t"))
 
         for cancelError in [
@@ -72,10 +69,7 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
                 url: link,
                 hasActiveMimiEntitlement: false
             )
-            XCTAssertEqual(result, .rejected(expectedRescan))
-            if case .rejected(let message) = result {
-                XCTAssertFalse(message.contains("CancellationError"))
-            }
+            XCTAssertEqual(result, .cancelled)
         }
 
         // 端到端模拟退后台导致 applyPairingURL 在扫码任务仍活跃时抛出 CancellationError。
@@ -83,11 +77,18 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        let probeStarted = expectation(description: "配对正在验证")
+        let (releaseProbe, probe) = AsyncStream<Void>.makeStream()
+        defer { probe.finish() }
         let appStore = MimiRemote.AppStore(
             defaults: defaults,
             tokenStore: tokenStore,
             prefersLocalConnection: false,
-            routeProbe: { _, _, _ in }
+            routeProbe: { _, _, _ in
+                probeStarted.fulfill()
+                for await _ in releaseProbe { break }
+                try Task.checkCancellation()
+            }
         )
         let controller = TailcatExperimentController(appStore: appStore, defaults: defaults, tokenStore: tokenStore)
         let sessionStore = SessionStore(
@@ -98,25 +99,61 @@ final class ManagedConnectionEntitlementStoreTests: XCTestCase {
             clientFactory: { MockSessionStoreClient(projects: [], sessions: []) }
         )
         let entitlements = makeRedemptionStore().store
+        let presentation = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+        var scannerFailure: QRCodeScannerFailure?
+        var completionMessage: String?
+        presentation.request(.initialConnection, from: .relaySubscription)
+
+        let submission = Task { @MainActor in
+            let result = await ManagedConnectionSubscriptionView.submitScannedConnection(
+                link.absoluteString,
+                intent: .initialConnection,
+                appStore: appStore,
+                sessionStore: sessionStore,
+                tailcatController: controller,
+                entitlementStore: entitlements
+            )
+            XCTAssertFalse(Task.isCancelled, "只取消底层配对准备，扫码提交任务保持活跃")
+            XCTAssertEqual(result, .cancelled)
+            await QRCodeScannerSheet.presentSubmissionResult(
+                result,
+                showFailure: { scannerFailure = $0 },
+                showCompletion: { message, _ in completionMessage = message },
+                dismiss: presentation.dismiss
+            )
+        }
+        await fulfillment(of: [probeStarted], timeout: 2)
+        XCTAssertNotNil(presentation.intent)
+        XCTAssertTrue(presentation.isCoverPresented)
         sessionStore.suspendForBackground()
+        probe.finish()
+        await submission.value
 
-        let result = await ManagedConnectionSubscriptionView.submitScannedConnection(
-            link.absoluteString,
-            intent: .initialConnection,
-            appStore: appStore,
-            sessionStore: sessionStore,
-            tailcatController: controller,
-            entitlementStore: entitlements
-        )
-        XCTAssertEqual(result, .rejected(expectedRescan))
+        XCTAssertNil(presentation.intent, "取消应请求扫码层收起")
+        XCTAssertNil(scannerFailure)
+        XCTAssertNil(completionMessage)
+        XCTAssertNil(appStore.lastError)
+        XCTAssertTrue(appStore.connectionProfiles.isEmpty)
+        presentation.didDismiss()
+        XCTAssertFalse(presentation.isCoverPresented)
 
-        // 非取消错误仍按原有网络/引导规则返回，不被误当取消。
+        // 真实网络失败仍保留扫码层并展示失败。
+        presentation.request(.initialConnection, from: .relaySubscription)
         let networkFailure = ManagedConnectionSubscriptionView.pairingScanFailureResult(
             for: URLError(.cannotConnectToHost),
             url: link,
             hasActiveMimiEntitlement: false
         )
-        XCTAssertEqual(networkFailure, .rejected(L10n.text("ui.managed_devices_pairing_network_error")))
+        await QRCodeScannerSheet.presentSubmissionResult(
+            networkFailure,
+            showFailure: { scannerFailure = $0 },
+            showCompletion: { message, _ in completionMessage = message },
+            dismiss: presentation.dismiss
+        )
+        XCTAssertNotNil(presentation.intent)
+        XCTAssertTrue(presentation.isCoverPresented)
+        XCTAssertEqual(scannerFailure, .rejectedCode(L10n.text("ui.managed_devices_pairing_network_error")))
+        XCTAssertNil(completionMessage)
     }
 
     // MARK: - 内测兑换码（#949）

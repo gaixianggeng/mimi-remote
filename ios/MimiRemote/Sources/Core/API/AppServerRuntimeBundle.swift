@@ -94,6 +94,7 @@ final class AppServerRuntimeBundle {
 
     private let appServerRuntimeOrder: [String]
     private let appServerRuntimes: [String: CodexAppServerSessionRuntime]
+    private let configState: AppServerConfigState
 
     var codex: CodexAppServerSessionRuntime {
         appServerRuntimes["codex"]!
@@ -139,6 +140,7 @@ final class AppServerRuntimeBundle {
         }
         appServerRuntimeOrder = providers
         appServerRuntimes = built
+        configState = built["codex"]!.configState
         harness = harnessFactory?(endpoint, token)
         self.routes = routes
         installThreadRuntimeOwnerLookup()
@@ -172,6 +174,7 @@ final class AppServerRuntimeBundle {
         }
         appServerRuntimeOrder = providers
         appServerRuntimes = built
+        configState = built["codex"]!.configState
         harness = harnessFactory?(endpoint, token)
         self.routes = routes
         installThreadRuntimeOwnerLookup()
@@ -200,31 +203,21 @@ final class AppServerRuntimeBundle {
         }
         appServerRuntimeOrder = order
         appServerRuntimes = built
+        configState = built["codex"]!.configState
         self.harness = harness
         self.routes = routes
         installThreadRuntimeOwnerLookup()
         installNativeHarnessRPCGate()
     }
 
-    /// 共享宿主级原生 Harness RPC 门控：订阅所有 Runtime 的配置加载/失效信号，并让经本宿主
-    /// 发出的全部 Harness RPC（含已打开会话的 prompt / selectModel / cancel）在发送前
-    /// 核对当前门控状态；门控本身绝不发起网络请求。
+    /// 同宿主的 Runtime 共用配置。已打开会话的 RPC 也必须在发送前通过门控。
     private func installNativeHarnessRPCGate() {
-        // 逆序注册使主通道 `codex` 最后回放初始快照，确保初始门控以 `codex` 配置为准。
-        for provider in appServerRuntimeOrder.reversed() {
-            guard let runtime = appServerRuntimes[provider] else { continue }
-            runtime.setConfigObserver(
-                onLoad: { [weak self] config in
-                    self?.observeConfigurationForNativeHarnessGate(config)
-                },
-                onInvalidate: { [weak self] in
-                    self?.noteRuntimeConfigInvalidated()
-                }
-            )
+        for runtime in appServerRuntimes.values {
+            runtime.useConfigState(configState)
         }
         guard let apiClient = harness as? HarnessSessionAPIClient else { return }
         apiClient.setRPCGate { [weak self] in
-            guard let self else { return }
+            guard let self else { throw CancellationError() }
             try await self.requireLoadedNativeHarnessAllowed()
         }
     }
@@ -313,65 +306,8 @@ final class AppServerRuntimeBundle {
         return channel.gatewayAvailable
     }
 
-    /// 多个 Runtime 共享同一份 channels 快照。记录安装快照时各自丢弃配置的次数，
-    /// 任一 Runtime 后来丢过配置（断线、换代、daemon 重载）就说明这份快照不再可信。
-    private struct ConfigGeneration: Equatable {
-        var sequences: [String: UInt64]
-
-        var isInitialZero: Bool {
-            sequences.values.allSatisfy { $0 == 0 }
-        }
-    }
-
-    /// 宿主级原生 Harness RPC 门控状态。
-    /// - `unknown`：尚未加载过配置，或启用态配置在断线失效后尚未重读；保持直达 Harness（不额外发 config 请求）。
-    /// - `allowed`：最近已加载的配置明确声明原生 Harness 可用。
-    /// - `disabled`：最近已加载的配置明确缺少或禁用原生 Harness；跨断线/配置失效保留，直至重新加载到启用配置。
-    /// - `upgradeRequired`：宿主声明了 DeepSeek 但协议/类型不兼容。
-    private enum NativeHarnessGateState: Equatable {
-        case unknown
-        case allowed
-        case disabled
-        case upgradeRequired
-    }
-
-    private let configLock = NSLock()
-    private var sharedConfig: CodexAppServerConfigResponse?
-    private var installedGeneration: ConfigGeneration?
-    private var nativeHarnessGateState: NativeHarnessGateState = .unknown
-    private var isRetired = false
-    private var configRefreshTask: Task<CodexAppServerConfigResponse, Error>?
-
-    private func currentConfigGeneration() async -> ConfigGeneration {
-        var sequences: [String: UInt64] = [:]
-        for provider in appServerRuntimeOrder {
-            if let runtime = appServerRuntimes[provider] {
-                sequences[provider] = await runtime.configInvalidationSequence
-            }
-        }
-        return ConfigGeneration(sequences: sequences)
-    }
-
-    private func cachedConfigIfStillValid() async -> CodexAppServerConfigResponse? {
-        let generation = await currentConfigGeneration()
-        let snapshot = await codex.configSnapshot()
-        return configLock.withLock {
-            guard let installedGeneration else {
-                guard generation.isInitialZero, let snapshot else {
-                    return nil
-                }
-                self.installedGeneration = generation
-                sharedConfig = snapshot
-                return snapshot
-            }
-            guard installedGeneration == generation, let sharedConfig else { return nil }
-            return sharedConfig
-        }
-    }
-
     func currentConfiguration() async throws -> CodexAppServerConfigResponse {
-        if let cached = await cachedConfigIfStillValid() { return cached }
-        return try await readConfiguration()
+        try await codex.ensureConfig()
     }
 
     func refreshConfiguration() async throws {
@@ -400,53 +336,22 @@ final class AppServerRuntimeBundle {
     }
 
     func nativeHarnessConfigured() async throws -> Bool {
-        try Self.nativeHarnessIsConfigured(in: try await currentConfiguration())
+        _ = try await currentConfiguration()
+        // 等待期间可能失效或退役，必须再读当前门控。
+        return try loadedNativeHarnessConfigured() == true
     }
 
-    private func observeConfigurationForNativeHarnessGate(_ config: CodexAppServerConfigResponse) {
-        let nextState: NativeHarnessGateState
-        do {
-            nextState = try Self.nativeHarnessIsConfigured(in: config) ? .allowed : .disabled
-        } catch HarnessNativeUnavailableError.agentdUpgradeRequired {
-            nextState = .upgradeRequired
-        } catch {
-            return
-        }
-        configLock.withLock {
-            nativeHarnessGateState = nextState
-        }
+    func nativeHarnessAllowed() async throws -> Bool {
+        if let configured = try loadedNativeHarnessConfigured() { return configured }
+        return try await nativeHarnessConfigured()
     }
 
-    /// 断线或 daemon 重载导致配置快照失效时，明示“未启用/缺失”的宿主必须继续阻止原生 RPC，
-    /// 避免一次 Codex 断线把门控冲回“未知放行”；已启用宿主则回到未知态以继续透传真实 Harness 错误。
-    private func noteRuntimeConfigInvalidated() {
-        configLock.withLock {
-            if nativeHarnessGateState != .disabled {
-                nativeHarnessGateState = .unknown
-            }
-        }
+    func loadedNativeHarnessConfigured() throws -> Bool? {
+        try configState.nativeHarnessConfigured()
     }
 
-    /// 仅基于已发布到门控的配置状态判断原生 Harness 是否启用；从未加载或启用态失效后尚未重读时
-    /// 返回 `nil`，保留直达 Harness 的既有行为，不在门控路径触发额外网络请求。
-    func loadedNativeHarnessConfigured() async throws -> Bool? {
-        let state = configLock.withLock { nativeHarnessGateState }
-        switch state {
-        case .unknown:
-            return nil
-        case .allowed:
-            return true
-        case .disabled:
-            return false
-        case .upgradeRequired:
-            throw HarnessNativeUnavailableError.agentdUpgradeRequired
-        }
-    }
-
-    /// 共享宿主级门控：仅在门控记录到未启用或协议不兼容时阻止调用；
-    /// 快照尚未加载或启用态失效等待重读时放行（不发起 `GET /api/app-server/config`）。
     func requireLoadedNativeHarnessAllowed() async throws {
-        if let configured = try await loadedNativeHarnessConfigured(), !configured {
+        guard try await nativeHarnessAllowed() else {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
         }
     }
@@ -473,37 +378,7 @@ final class AppServerRuntimeBundle {
 
     @discardableResult
     func readConfiguration() async throws -> CodexAppServerConfigResponse {
-        let basis = await currentConfigGeneration()
-        let (task, ownsRefresh) = try configLock.withLock {
-            guard !isRetired, !Task.isCancelled else { throw CancellationError() }
-            if let configRefreshTask { return (configRefreshTask, false) }
-            let task = Task {
-                try Task.checkCancellation()
-                return try await codex.ensureConfig(forceRefresh: true)
-            }
-            configRefreshTask = task
-            return (task, true)
-        }
-        guard ownsRefresh else { return try await task.value }
-        let refreshed: CodexAppServerConfigResponse
-        do {
-            refreshed = try await task.value
-        } catch {
-            configLock.withLock {
-                if configRefreshTask == task { configRefreshTask = nil }
-            }
-            throw error
-        }
-        for (provider, runtime) in appServerRuntimes where provider != "codex" {
-            await runtime.installConfigSnapshot(refreshed)
-        }
-        let settled = await currentConfigGeneration() == basis ? basis : nil
-        configLock.withLock {
-            installedGeneration = settled
-            sharedConfig = refreshed
-            if configRefreshTask == task { configRefreshTask = nil }
-        }
-        return refreshed
+        try await codex.ensureConfig(forceRefresh: true)
     }
 
     func prepareForHostActivation(handshakeTimeout: TimeInterval? = nil) async throws {
@@ -528,16 +403,120 @@ final class AppServerRuntimeBundle {
     }
 
     func shutdownForHostSwitch() async {
-        let refresh = configLock.withLock {
-            isRetired = true
-            return configRefreshTask
-        }
-        refresh?.cancel()
+        configState.retire()
         await harness?.shutdownForHostSwitch()
         for provider in appServerRuntimeOrder {
             if let runtime = appServerRuntimes[provider] {
                 await runtime.shutdownForHostSwitch()
             }
         }
+    }
+}
+
+/// 同宿主的配置缓存、读取序号和 RPC 门控在同一把锁下更新。
+final class AppServerConfigState: @unchecked Sendable {
+    private struct Read {
+        let sequence: UInt64
+        let refreshProvider: String?
+        let task: Task<CodexAppServerConfigResponse, Error>
+    }
+
+    private let lock = NSLock()
+    private var config: CodexAppServerConfigResponse?
+    private var harnessGate: Result<Bool, Error>?
+    private var sequence: UInt64 = 0
+    private var inFlight: Read?
+    private var retired = false
+
+    init(_ initialConfig: CodexAppServerConfigResponse?) {
+        config = initialConfig
+        harnessGate = initialConfig.map { config in
+            Result { try AppServerRuntimeBundle.nativeHarnessIsConfigured(in: config) }
+        }
+    }
+
+    func load(
+        refreshProvider: String?,
+        using provider: @escaping () async throws -> CodexAppServerConfigResponse
+    ) async throws -> CodexAppServerConfigResponse {
+        var supersededTask: Task<CodexAppServerConfigResponse, Error>?
+        let (cached, read) = try lock.withLock { () throws -> (CodexAppServerConfigResponse?, Read?) in
+            guard !retired, !Task.isCancelled else { throw CancellationError() }
+            if refreshProvider == nil, let config { return (config, nil) }
+            if let inFlight, refreshProvider == nil || inFlight.refreshProvider == refreshProvider {
+                return (nil, inFlight)
+            }
+
+            // 发起读取时就分配序号，迟到的响应不能覆盖更新的配置。
+            supersededTask = supersedeRead()
+            let requestSequence = sequence
+            let task = Task {
+                let result: Result<CodexAppServerConfigResponse, Error>
+                do {
+                    try Task.checkCancellation()
+                    result = .success(try await provider())
+                } catch {
+                    result = .failure(error)
+                }
+                return try self.publish(result, sequence: requestSequence)
+            }
+            let read = Read(sequence: requestSequence, refreshProvider: refreshProvider, task: task)
+            inFlight = read
+            return (nil, read)
+        }
+        supersededTask?.cancel()
+        if let cached { return cached }
+        guard let read else { throw CancellationError() }
+        let loaded = try await read.task.value
+        try lock.withLock {
+            guard !retired, sequence == read.sequence, !Task.isCancelled else { throw CancellationError() }
+        }
+        return loaded
+    }
+
+    private func publish(
+        _ result: Result<CodexAppServerConfigResponse, Error>,
+        sequence requestSequence: UInt64
+    ) throws -> CodexAppServerConfigResponse {
+        try lock.withLock {
+            guard !retired, sequence == requestSequence else { throw CancellationError() }
+            inFlight = nil
+            let loaded = try result.get()
+            config = loaded
+            harnessGate = Result { try AppServerRuntimeBundle.nativeHarnessIsConfigured(in: loaded) }
+            return loaded
+        }
+    }
+
+    func nativeHarnessConfigured() throws -> Bool? {
+        try lock.withLock {
+            guard !retired, !Task.isCancelled else { throw CancellationError() }
+            return try harnessGate?.get()
+        }
+    }
+
+    private func supersedeRead() -> Task<CodexAppServerConfigResponse, Error>? {
+        sequence &+= 1
+        let task = inFlight?.task
+        inFlight = nil
+        config = nil
+        // 只有仍有效的启用配置可以放行。禁用和协议不兼容继续阻止发送，直至新配置发布。
+        if case .success(true)? = harnessGate {
+            harnessGate = nil
+        }
+        return task
+    }
+
+    func invalidate() {
+        let task = lock.withLock { supersedeRead() }
+        task?.cancel()
+    }
+
+    func retire() {
+        let task = lock.withLock {
+            retired = true
+            return supersedeRead()
+        }
+        task?.cancel()
     }
 }

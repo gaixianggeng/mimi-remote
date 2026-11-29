@@ -134,11 +134,15 @@ final class ExternalPairingLinkTests: XCTestCase {
         await cancelledTask.value
     }
 
-    /// 真实失败（凭据被拒、短票过期）与任务取消竞态时，不得被裸 `Task.isCancelled` 改写成 CancellationError。
-    func testRealFailureWhileTaskCancelledStillSurfacesInsteadOfConvertingToCancellation() async throws {
-        // 1) performPreparedConnectionChange：任务已取消但 prepare 返回 401 凭据失效，仍原样抛出。
+    func testBackgroundInvalidationPreservesCredentialAndExpiredTicketErrors() async throws {
         let credGate = ControlledFailureGate()
-        let (credStore, _) = makeStores(routeProbe: { _, _, _ in })
+        let (credStore, credAppStore) = makeStores(routeProbe: { _, _, _ in })
+        _ = try await credAppStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://100.64.0.30:8787", token: "existing-token"
+        ))
+        credAppStore.markLiveConnectionEstablished()
+        let existingProfiles = credAppStore.connectionProfiles
+        let existingStatus = credAppStore.connectionStatus
         let credTask = Task { @MainActor in
             try await credStore.performPreparedConnectionChange {
                 try await credGate.waitIgnoringCancellation()
@@ -146,18 +150,21 @@ final class ExternalPairingLinkTests: XCTestCase {
             }
         }
         try await waitUntil { credGate.isWaiting }
-        credTask.cancel()
+        credStore.suspendForBackground()
         credGate.fail(AgentAPIError.credentialsInvalid(status: 401))
         do {
             _ = try await credTask.value
             XCTFail("真实凭据失效不得吞掉或成功")
-        } catch let error as AgentAPIError {
-            XCTAssertTrue(error.invalidatesCredentials, "应保留原始 401 凭据失效，而不是改写成 CancellationError")
         } catch {
-            XCTFail("预期 AgentAPIError.credentialsInvalid，实际是 \(error)")
+            guard case .credentialsInvalid(401, _)? = error as? AgentAPIError else {
+                XCTFail("预期 AgentAPIError.credentialsInvalid(401)，实际是 \(error)")
+                return
+            }
         }
+        XCTAssertEqual(credAppStore.connectionProfiles, existingProfiles)
+        XCTAssertEqual(credAppStore.connectionStatus, existingStatus)
 
-        // 2) openPairingLink：任务已取消但底层返回过期的配对短票，页面仍收到真实过期反馈。
+        // 前后台切换作废提交资格，但当前链接仍要收到结构化的过期票据指引。
         let ticketGate = ControlledFailureGate()
         let (ticketStore, ticketAppStore) = makeStores(routeProbe: { _, _, _ in
             try await ticketGate.waitIgnoringCancellation()
@@ -178,13 +185,63 @@ final class ExternalPairingLinkTests: XCTestCase {
         )
         let opening = Task { await ticketStore.openPairingLink(Self.tokenLink) }
         try await waitUntil { ticketGate.isWaiting }
-        opening.cancel()
+        ticketStore.suspendForBackground()
         ticketGate.fail(expiredError)
         await opening.value
 
-        XCTAssertEqual(ticketStore.lastPairingOnboardingError?.code, "pair_ticket_expired")
+        XCTAssertEqual(ticketStore.lastPairingOnboardingError, expiredError.mapped)
+        XCTAssertEqual(ticketStore.lastPairingOnboardingError?.action, .retry)
         XCTAssertEqual(ticketAppStore.lastError, expiredError.userFacingMessage)
         XCTAssertEqual(ticketStore.pairingLinkAttempt, .failed(expiredError.userFacingMessage))
+        XCTAssertTrue(ticketAppStore.connectionProfiles.isEmpty)
+    }
+
+    func testExplicitCancellationAfterSuspendingRestoresPairingFeedback() async throws {
+        let gate = ControlledFailureGate()
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in
+            try await gate.waitIgnoringCancellation()
+        })
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+
+        store.suspendForBackground()
+        gate.fail(URLError(.cancelled))
+        await opening.value
+
+        XCTAssertEqual(store.pairingLinkAttempt, .idle)
+        XCTAssertNil(store.lastPairingLinkRoute)
+        XCTAssertNil(store.lastPairingOnboardingError)
+        XCTAssertNil(appStore.lastError)
+        XCTAssertEqual(appStore.connectionStatus, .idle)
+        XCTAssertTrue(appStore.connectionProfiles.isEmpty)
+    }
+
+    func testLatePairingFailureDoesNotReplaceNewerAttemptFeedback() async throws {
+        let gate = ControlledFailureGate()
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in
+            try await gate.waitIgnoringCancellation()
+        })
+        let older = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+        store.suspendForBackground()
+        await store.resumeFromForeground()
+
+        let lanLink = try XCTUnwrap(URL(
+            string: "mimiremote://pair?endpoint=http%3A%2F%2F192.168.1.20%3A8787&token=test-token"
+        ))
+        await store.openPairingLink(lanLink)
+        let newerMessage = ConnectionProfileError.operationInProgress.localizedDescription
+        XCTAssertEqual(store.pairingLinkAttempt, .failed(newerMessage))
+
+        gate.fail(AgentAPIError.credentialsInvalid(status: 401))
+        await older.value
+
+        XCTAssertEqual(store.pairingLinkAttempt, .failed(newerMessage))
+        XCTAssertEqual(store.lastPairingLinkRoute, .lan)
+        XCTAssertNil(store.lastPairingOnboardingError)
+        XCTAssertEqual(appStore.lastError, newerMessage)
+        XCTAssertEqual(appStore.connectionStatus, .failed(newerMessage))
+        XCTAssertTrue(appStore.connectionProfiles.isEmpty)
     }
 
     /// 生产快速路径中 WebSocket `initialized` 发送因取消失败并被包装进 `CodexAppServerConnectionError.transport`：
