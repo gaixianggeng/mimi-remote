@@ -72,6 +72,13 @@ assert_scope() {
 }
 
 assert_scope go_only true false false false false internal/httpapi/router.go
+assert_scope darwin_only true false false false false internal/appserver/front_door_darwin.go
+assert_scope go_testdata_only true false false false false internal/appserver/testdata/protocol_samples.jsonl
+snapshot_readme=internal/httpapi/testdata/codex-protocol/README.md
+assert_scope codex_snapshot_docs false false false false true "$snapshot_readme"
+assert_scope codex_snapshot_docs_with_go true false false false true \
+  "$snapshot_readme" internal/doctor/file_access_test.go
+assert_scope windows_go_only true false false false false internal/config/path_case_windows.go
 assert_scope ios_only false true false false false ios/MimiRemote/Sources/App/MimiRemoteApp.swift
 assert_scope rust_only false false true false false bridges/claude/crates/claude-bridge/src/main.rs
 assert_scope claude_sdk_adapter false false true false false bridges/claude-sdk/src/main.ts
@@ -84,11 +91,22 @@ assert_scope release true false false false false scripts/check-release-artifact
 assert_scope release_source true false false false false scripts/check-release-source.sh
 assert_scope windows_release true false false false false scripts/build-windows-installer.ps1
 assert_scope host_cli_contract true true false true false contracts/host-cli/relay-cases.json
+assert_scope host_cli_contract_ndjson true true false true false \
+  contracts/host-cli/preflight-progress-slow-assistant.ndjson
 assert_scope ios_release false true false false false scripts/ios_testflight_ci.sh
 assert_scope ios_asc_pin false true false false false config/release/ios-asc-cli.env
 assert_scope ios_asc_test false true false false false scripts/test-ios-asc-cli.sh
 assert_scope mimi_contract true true false false false contracts/mimi-protocol/contract.json
 assert_scope file_reference_cases true true false false false contracts/file-references/detector-cases.json
+assert_scope mimi_version_fixture true true false false false contracts/mimi-protocol/fixtures/version-current.json
+assert_scope mimi_matrix_fixture true true false false false contracts/mimi-protocol/fixtures/client-matrix.json
+assert_scope mimi_journey_fixture true true false false false contracts/mimi-protocol/fixtures/critical-journey.json
+assert_scope mux_carrier_fixture true true false false false contracts/harness-native/fixtures/stream/mux-carrier.json
+assert_scope phase0_accepted_fixture false false false false false \
+  scripts/testdata/all-runtimes-phase0/accepted/codex-recency-at-null.json
+assert_scope phase0_malformed_fixture false false false false false \
+  scripts/testdata/all-runtimes-phase0/malformed/missing-next-cursor-key.json
+assert_scope history_sync_regression false false false false false scripts/history-sync-regression.sh
 assert_scope mimi_contract_generator true true false false false internal/protocolcontract/cmd/generate/main.go
 assert_scope mimi_contract_checker true false false false false scripts/check-mimi-protocol-contract.sh
 assert_scope critical_runner true true false false false scripts/test-conversation-regressions.sh
@@ -119,6 +137,15 @@ assert_scope tailcat_fixture false true false false false scripts/testdata/tailc
 assert_scope docs_only false false false false true CONTRIBUTING.md
 assert_scope config_example false false false false true config.example.json
 assert_scope workflow true true true true true .github/workflows/pr-gate.yml
+for case_name in go_only darwin_only go_testdata_only codex_snapshot_docs_with_go \
+  file_reference_cases mimi_version_fixture mimi_matrix_fixture mimi_journey_fixture \
+  mux_carrier_fixture host_cli_contract host_cli_contract_ndjson phase0_accepted_fixture \
+  phase0_malformed_fixture history_sync_regression workflow; do
+  grep -Fqx 'darwin_go=true' "$test_root/${case_name}.output" || fail "$case_name 缺少 Darwin Go。"
+done
+for case_name in windows_go_only docs_only codex_snapshot_docs tailcat_source ios_only; do
+  grep -Fqx 'darwin_go=false' "$test_root/${case_name}.output" || fail "$case_name 不需要 Darwin Go。"
+done
 assert_scope mixed true true true false true \
   cmd/agentd/main.go \
   ios/MimiRemote/project.yml \
@@ -142,6 +169,81 @@ assert_windows_scope true scripts/publish-windows-client.ps1
 assert_windows_scope true scripts/copy-windows-client-notices.ps1
 assert_windows_scope true contracts/host-cli/relay-cases.json
 assert_windows_scope false internal/httpapi/router.go
+
+# 用固定的包清单验证选包逻辑，让门禁自检无需下载 Go 依赖。
+mkdir "$test_root/bin"
+cat > "$test_root/bin/go" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+case "$*" in
+  'list -m') echo example.invalid/mimi ;;
+  'list -f '*)
+    cat <<'EOF'
+example.invalid/mimi/cmd/agentd|example.invalid/mimi/internal/appserver example.invalid/mimi/internal/harnessclient example.invalid/mimi/internal/httpapi example.invalid/mimi/internal/tailscaleinfo|
+example.invalid/mimi/cmd/mimi-remote-tray||
+example.invalid/mimi/internal/appserver||
+example.invalid/mimi/internal/doctor||
+example.invalid/mimi/internal/harnessclient||
+example.invalid/mimi/internal/httpapi||
+example.invalid/mimi/internal/tailscaleinfo||
+EOF
+    ;;
+  *) exit 1 ;;
+esac
+SH
+chmod +x "$test_root/bin/go"
+
+assert_darwin_plan() {
+  local expected="$1"
+  shift
+  if [[ -n "$expected" ]]; then
+    expected="go test -count=1 $expected"
+  else
+    expected='No affected packages build on macOS.'
+  fi
+  local result
+  result="$(printf '%s\0' "$@" | PATH="$test_root/bin:$PATH" python3 scripts/test-darwin-go.py --plan)"
+  [[ "$result" == "$expected" ]] || fail "Darwin Go 选包错误：$*（$result）。"
+}
+
+assert_darwin_plan 'example.invalid/mimi/internal/appserver' \
+  internal/appserver/testdata/protocol_samples.jsonl
+assert_darwin_plan 'example.invalid/mimi/internal/appserver example.invalid/mimi/internal/doctor' \
+  internal/appserver/testdata/protocol_samples.jsonl internal/doctor/file_access_test.go
+assert_darwin_plan 'example.invalid/mimi/cmd/agentd example.invalid/mimi/internal/httpapi' \
+  cmd/agentd/preflight.go
+assert_darwin_plan 'example.invalid/mimi/cmd/agentd example.invalid/mimi/internal/appserver example.invalid/mimi/internal/httpapi' \
+  internal/appserver/front_door_darwin.go
+assert_darwin_plan 'example.invalid/mimi/cmd/agentd' cmd/agentd/preflight_subprocess_test.go
+assert_darwin_plan '' "$snapshot_readme"
+assert_darwin_plan 'example.invalid/mimi/internal/doctor' "$snapshot_readme" internal/doctor/file_access_test.go
+for fixture_path in \
+  contracts/file-references/detector-cases.json \
+  contracts/mimi-protocol/fixtures/version-current.json \
+  contracts/mimi-protocol/fixtures/client-matrix.json \
+  contracts/mimi-protocol/fixtures/critical-journey.json \
+  scripts/testdata/all-runtimes-phase0/accepted/codex-recency-at-null.json \
+  scripts/testdata/all-runtimes-phase0/malformed/missing-next-cursor-key.json; do
+  assert_darwin_plan 'example.invalid/mimi/internal/httpapi' "$fixture_path"
+done
+assert_darwin_plan 'example.invalid/mimi/internal/harnessclient example.invalid/mimi/internal/httpapi' \
+  contracts/harness-native/fixtures/stream/mux-carrier.json
+for fixture_path in contracts/host-cli/relay-cases.json contracts/host-cli/preflight-progress-slow-assistant.ndjson; do
+  assert_darwin_plan 'example.invalid/mimi/cmd/mimi-remote-tray example.invalid/mimi/internal/httpapi' "$fixture_path"
+done
+assert_darwin_plan 'example.invalid/mimi/internal/tailscaleinfo' scripts/history-sync-regression.sh
+all_darwin_packages=(
+  example.invalid/mimi/cmd/agentd
+  example.invalid/mimi/cmd/mimi-remote-tray
+  example.invalid/mimi/internal/appserver
+  example.invalid/mimi/internal/doctor
+  example.invalid/mimi/internal/harnessclient
+  example.invalid/mimi/internal/httpapi
+  example.invalid/mimi/internal/tailscaleinfo
+)
+for gate_path in .github/workflows/pr-gate.yml scripts/ci-pr-scope.sh; do
+  assert_darwin_plan "${all_darwin_packages[*]}" "$gate_path"
+done
 
 ruby <<'RUBY'
 require "open3"
@@ -462,7 +564,7 @@ scope_checkout = Array(scope_job["steps"]).find { |step| step["name"] == "Checko
 unless scope_checkout&.dig("with", "fetch-depth") == 0
   check_fail("Change scope 必须保留 fetch-depth: 0。")
 end
-expected_scope_outputs = %w[go ios rust macos windows docs]
+expected_scope_outputs = %w[go darwin_go ios rust macos windows docs]
 unless scope_job.fetch("outputs").keys.sort == expected_scope_outputs.sort
   check_fail("Change scope 输出集合不完整。")
 end
@@ -549,9 +651,15 @@ unless jobs.dig("docs", "if").to_s.include?("needs.scope.outputs.docs")
 end
 
 final_gate = jobs.fetch("gate")
+darwin_job = jobs.fetch("darwin-go")
+unless darwin_job["runs-on"] == "macos-26" && darwin_job["needs"] == "scope" &&
+       darwin_job["if"] == "needs.scope.outputs.darwin_go == 'true'" &&
+       darwin_job.fetch("steps").any? { |step| step["run"].to_s.include?("python3 scripts/test-darwin-go.py") }
+  check_fail("Darwin Go 必须按受影响路径在 macOS 上运行后端测试。")
+end
 check_fail("最终 check 名称必须为 PR Gate。") unless final_gate["name"] == "PR Gate"
 assert_no_if_or_continue_on_error(final_gate, "最终聚合 job", allow_if: "always()")
-expected_needs = %w[scope codex-protocol repository-safety go ios rust macos windows docs]
+expected_needs = %w[scope codex-protocol repository-safety go darwin-go ios rust macos windows docs]
 unless Array(final_gate["needs"]).sort == expected_needs.sort
   check_fail("最终聚合 job 的 needs 不完整。")
 end
@@ -620,6 +728,13 @@ Dir.mktmpdir("mimi-pr-gate-eval.") do |summary_dir|
       abort("PR Gate 自检失败：Repository safety 为 #{bad_safety_result.inspect} 失败时未报告 Repository safety 错误。")
     end
   end
+
+  stdout, _stderr, status = run_gate_step.call("DARWIN_GO_RESULT" => "failure")
+  if status.success? || !stdout.include?("Darwin Go")
+    abort("PR Gate 自检失败：Darwin 后端检查失败时必须阻止合并并指出 Darwin Go。")
+  end
+  _stdout, _stderr, status = run_gate_step.call("DARWIN_GO_REQUIRED" => "false", "DARWIN_GO_RESULT" => "skipped")
+  abort("PR Gate 自检失败：无需 Darwin 后端检查时允许跳过。") unless status.success?
 end
 
 macos_path = ".github/workflows/macos-ci.yml"
