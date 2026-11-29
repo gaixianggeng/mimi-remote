@@ -277,18 +277,20 @@ type appServerBridgeMetadata struct {
 }
 
 type appServerChannelCapability struct {
-	IdleTakeover     bool `json:"idle_takeover,omitempty"`
-	Streaming        bool `json:"streaming"`
-	History          bool `json:"history"`
-	ApprovalRequests bool `json:"approval_requests"`
-	FileDiffs        bool `json:"file_diffs"`
-	Goals            bool `json:"goals"`
-	Archive          bool `json:"archive"`
-	Fork             bool `json:"fork"`
-	Rename           bool `json:"rename"`
-	Compact          bool `json:"compact"`
-	Review           bool `json:"review"`
-	RateLimits       bool `json:"rate_limits"`
+	IdleTakeover                bool `json:"idle_takeover,omitempty"`
+	PreserveThreadPermissions   bool `json:"preserve_thread_permissions,omitempty"`
+	Streaming                   bool `json:"streaming"`
+	History                     bool `json:"history"`
+	ApprovalRequests            bool `json:"approval_requests"`
+	FileDiffs                   bool `json:"file_diffs"`
+	Goals                       bool `json:"goals"`
+	Archive                     bool `json:"archive"`
+	Fork                        bool `json:"fork"`
+	Rename                      bool `json:"rename"`
+	Compact                     bool `json:"compact"`
+	Review                      bool `json:"review"`
+	RateLimits                  bool `json:"rate_limits"`
+	GlobalListPageDispositionV1 bool `json:"global_list_page_disposition_v1,omitempty"`
 }
 
 type appServerChannelPolicy struct {
@@ -316,6 +318,7 @@ type appServerGatewayPolicyError struct {
 	message                string
 	data                   map[string]any
 	target                 string
+	targetSinkGen          uint64
 	historyResponseBlocked bool
 	historyBudgetRejected  bool
 	// resetConnection 表示写回错误后必须关闭连接（broker 连同上游一起关闭）。
@@ -328,33 +331,48 @@ type appServerGatewayPolicy struct {
 	mu        sync.Mutex
 	closed    bool
 
+	nextPendingSeq           uint64
+	restrictionEvictionEpoch uint64
+	currentSinkGen           func() uint64
+	nowFunc                  func() time.Time
+
 	pendingThreads        map[string]appServerGatewayPendingThreadRequest
 	pendingClientRequests map[string]appServerGatewayPendingClientRequest
 	pendingServerRequests map[string]appServerGatewayPendingServerRequest
 	// activeServerTurns 让 Claude 观察者在客户端断开时继承真实运行态，避免把仍在
 	// 执行、尚未产生审批的 turn 误判为空闲并提前关闭 bridge 读端。
-	activeServerTurns     map[string]struct{}
-	pendingHistory        map[string]appServerGatewayPendingHistoryRequest
-	historyBudgets        map[string]appServerGatewayHistoryBudget
-	historyContinuations  map[string]time.Time
-	allowedThreads        map[string]appServerGatewayAllowedThread
-	globalListCursors     map[string]string
-	beforePendingRemember func()
-	beforeManagedComplete func()
-	mimiTaskToolsEnabled  bool
+	activeServerTurns                 map[string]struct{}
+	pendingHistory                    map[string]appServerGatewayPendingHistoryRequest
+	historyBudgets                    map[string]appServerGatewayHistoryBudget
+	historyContinuations              map[string]time.Time
+	allowedThreads                    map[string]appServerGatewayAllowedThread
+	globalListCursors                 map[string]gatewayGlobalListCursor
+	beforePendingRemember             func()
+	beforeManagedComplete             func()
+	onAfterResponseClaim              func()
+	onStageAAfterPathProbe            func(attempt int)
+	onStageBBeforeFinalCommitLock     func(attempt int)
+	onStageBAfterFinalLockBeforeWrite func()
+	mimiTaskToolsEnabled              bool
 }
 
 type appServerGatewayPendingThreadRequest struct {
-	method              string
-	cwd                 string
-	scopeID             string
-	responseLimit       int64
-	responseLimitSet    bool
-	globalDiscovery     bool
-	upstreamCursor      string
-	threadID            string
-	managedWorktreePath string
-	createdAt           time.Time
+	pendingSeq             uint64
+	clientSinkGen          uint64
+	method                 string
+	cwd                    string
+	scopeID                string
+	responseLimit          int64
+	responseLimitSet       bool
+	globalDiscovery        bool
+	upstreamCursor         string
+	agySearch              *agyGlobalListSearch
+	threadID               string
+	requireReadValidation  bool
+	expectedReadScopeID    string
+	expectedReadCWDMissing bool
+	managedWorktreePath    string
+	createdAt              time.Time
 	// expired 表示已超过网关等待时长，客户端早已放弃。登记保留到响应到达或连接
 	// 关闭：迟到的成功响应据此丢弃，同 id 的新请求也据此拒绝，不能因为登记消失
 	// 就把未裁剪的响应原样放行。
@@ -432,6 +450,23 @@ type gatewayScope struct {
 	missing  bool
 }
 
+type rawDirectInputState uint8
+
+const (
+	rawDirectInputUnknown rawDirectInputState = iota
+	rawDirectInputAllow
+	rawDirectInputDeny
+)
+
+type gatewayThreadRestrictionFloor struct {
+	readOnlyPermanent          bool
+	readOnlySubagent           bool
+	readOnlyBrowseScope        bool
+	explicitDirectInputDenied  bool
+	explicitDirectInputVersion uint64
+	lastUpdated                time.Time
+}
+
 type appServerGatewayAllowedThread struct {
 	id                   string
 	runtimeID            string
@@ -440,13 +475,21 @@ type appServerGatewayAllowedThread struct {
 	canAcceptDirectInput bool
 	directInputKnown     bool
 	readOnly             bool
-	// 区分永久只读来源（子会话 / browse_roots 跨作用域）与瞬态目录缺失（cwdMissing），
-	// 确保目录恢复时只解除目录缺失限制，绝不丢失独立的子会话或浏览根只读约束（C14/C15）。
-	readOnlySubagent    bool
-	readOnlyBrowseScope bool
-	cwdMissing          bool
-	autoTitleEligible   bool
-	lastSeen            time.Time
+	// 区分永久只读来源（子会话 / browse_roots 跨作用域 / 其他非缺失只读）、
+	// 独立显式禁写约束与瞬态目录缺失（cwdMissing），确保目录恢复仅解除瞬态缺失。
+	readOnlySubagent           bool
+	readOnlyBrowseScope        bool
+	readOnlyPermanent          bool
+	explicitDirectInputDenied  bool
+	explicitDirectInputVersion uint64
+	pushSeededOnly             bool
+	// clearPushSeeded 仅在经作用域校验的 thread/read（或 thread/start / thread/fork）响应中置位，
+	// 防止普通 thread/list 或 thread/resume 绕过 thread/read 恢复门禁清除 pushSeededOnly。
+	clearPushSeeded   bool
+	rawDirectInput    rawDirectInputState
+	cwdMissing        bool
+	autoTitleEligible bool
+	lastSeen          time.Time
 }
 
 type appServerGatewayThreadWire struct {
@@ -457,6 +500,7 @@ type appServerGatewayThreadWire struct {
 	Path                 string `json:"path"`
 	ParentThreadID       string `json:"parentThreadId"`
 	CanAcceptDirectInput *bool  `json:"canAcceptDirectInput"`
+	CWDMissing           *bool  `json:"cwdMissing"`
 	Turns                []struct {
 		Items []struct {
 			Type              string         `json:"type"`
@@ -472,7 +516,6 @@ func (r *Router) appServerConfigHandler(w http.ResponseWriter, req *http.Request
 		return
 	}
 	r.refreshClaudeBridgeProbeIfStale()
-	r.refreshAgyAdapterProbeIfStale()
 	projectList := r.projects.List()
 	runtimeMeta := r.appServerRuntimeMetadata()
 	log.Printf("app-server config response remote=%s host=%s projects=%d transport=%s gateway_available=%t", requestRemoteHost(req), req.Host, len(projectList), runtimeMeta.Transport, runtimeMeta.GatewayAvailable)
@@ -761,23 +804,6 @@ func (r *Router) appServerCodexGatewayWS(w http.ResponseWriter, req *http.Reques
 	defer r.releaseCodexGateway(gateway)
 	req = req.WithContext(gatewayCtx)
 
-	upstreamURL, err := r.appServerUpstreamWebSocketURL()
-	if err != nil {
-		// 底层错误可能带配置内容；外侧只返回可操作但不泄漏本机信息的固定文案。
-		writeError(w, http.StatusServiceUnavailable, "Codex app-server 上游配置不可用，请在电脑运行 agentd doctor")
-		return
-	}
-	upstreamHeaders, err := r.appServerUpstreamHeaders()
-	if err != nil {
-		// token file 错误通常含电脑绝对路径，不能回显给移动端。
-		writeError(w, http.StatusServiceUnavailable, "Codex app-server 上游鉴权不可用，请在电脑运行 agentd doctor")
-		return
-	}
-	dialer, err := r.appServerUpstreamDialer(4 * time.Second)
-	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "Codex app-server 上游配置不可用，请在电脑运行 agentd doctor")
-		return
-	}
 	client, err := r.upgrader.Upgrade(w, req, nil)
 	if err != nil {
 		log.Printf("app-server gateway ws upgrade failed err=%v", err)
@@ -795,6 +821,26 @@ func (r *Router) appServerCodexGatewayWS(w http.ResponseWriter, req *http.Reques
 		brokerKey = codexGatewayBrokerKey(req)
 	}
 	if brokerKey != "" && r.serveAttachedCodexGatewayBroker(req, client, brokerKey) {
+		return
+	}
+
+	// Transport lookup can start an SSH preparation retry. Only a newly
+	// upgraded client that needs an upstream connection should trigger it.
+	upstreamURL, err := r.appServerUpstreamWebSocketURL()
+	if err != nil {
+		// 底层错误可能带配置内容；外侧只返回可操作但不泄漏本机信息的固定文案。
+		writeCodexGatewayRuntimeError(client, "CODEX_UPSTREAM_UNAVAILABLE", "Codex app-server 上游配置不可用，请在电脑运行 agentd doctor")
+		return
+	}
+	upstreamHeaders, err := r.appServerUpstreamHeaders()
+	if err != nil {
+		// token file 错误通常含电脑绝对路径，不能回显给移动端。
+		writeCodexGatewayRuntimeError(client, "CODEX_UPSTREAM_UNAVAILABLE", "Codex app-server 上游鉴权不可用，请在电脑运行 agentd doctor")
+		return
+	}
+	dialer, err := r.appServerUpstreamDialer(4 * time.Second)
+	if err != nil {
+		writeCodexGatewayRuntimeError(client, "CODEX_UPSTREAM_UNAVAILABLE", "Codex app-server 上游配置不可用，请在电脑运行 agentd doctor")
 		return
 	}
 

@@ -1,19 +1,28 @@
 package httpapi
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
 
 func TestThreadListSearchForwardingByRuntime(t *testing.T) {
-	request := []byte(`{"id":1,"method":"thread/list","params":{"searchTerm":"Desktop","sortKey":"updated_at","sortDirection":"desc","archived":false,"limit":50,"useStateDbOnly":false}}`)
+	request := []byte(`{"id":1,"method":"thread/list","params":{"searchTerm":"Desktop","sortKey":"updated_at","sortDirection":"desc","archived":false,"limit":10,"useStateDbOnly":false}}`)
 	for _, runtimeID := range []string{"agy", "claude", "codex"} {
 		t.Run(runtimeID, func(t *testing.T) {
 			policy, _, _ := newThreadSearchPolicy(t)
@@ -23,16 +32,251 @@ func TestThreadListSearchForwardingByRuntime(t *testing.T) {
 				t.Fatal(err.message)
 			}
 			params := decodeGatewayParamsForTest(t, frame)
-			if runtimeID == "codex" {
-				if _, ok := params["searchTerm"]; ok {
-					t.Fatal("Codex has a dedicated thread/search method")
+			id := json.RawMessage("1")
+			pending := policy.pendingThreads[gatewayRequestIDKey(&id)]
+			wantTerm, wantLimit := "", int64(10)
+			switch runtimeID {
+			case "agy":
+				wantLimit = appServerGatewayThreadListMaxLimit
+				if pending.agySearch == nil || pending.agySearch.term != "desktop" || pending.responseLimit != 10 {
+					t.Fatalf("Antigravity search was not registered for gateway filtering: %+v", pending)
 				}
-			} else if params["searchTerm"] != "Desktop" {
-				t.Fatalf("thread/list lost the adapter search term: %v", params)
+				if _, err := policy.validateClientFrame(websocket.TextMessage, []byte(`{"id":2,"method":"thread/list","params":{"searchTerm":"Desktop"}}`)); err != nil {
+					t.Fatal(err.message)
+				}
+				defaultID := json.RawMessage("2")
+				if pending := policy.pendingThreads[gatewayRequestIDKey(&defaultID)]; pending.responseLimit != 25 {
+					t.Fatalf("Antigravity search changed the default client page size: %d", pending.responseLimit)
+				}
+			case "claude":
+				wantTerm = "Desktop"
 			}
-			if params["sortKey"] != "updated_at" || params["sortDirection"] != "desc" || params["archived"] != false {
-				t.Fatalf("thread/list filters changed: %v", params)
+			if term, exists := params["searchTerm"]; (wantTerm != "" && term != wantTerm) || (wantTerm == "" && exists) {
+				t.Fatalf("unexpected forwarded search term: %v", params)
 			}
+			if params["sortKey"] != "updated_at" || params["sortDirection"] != "desc" || params["archived"] != false ||
+				gatewayOptionalInt64Param(params, "limit") != wantLimit {
+				t.Fatalf("unexpected thread/list filters or upstream limit: %v", params)
+			}
+		})
+	}
+}
+
+func TestAgyGlobalListSearchAuthorizedPagination(t *testing.T) {
+	for _, extraHit := range []bool{false, true} {
+		for _, privateMatches := range []bool{false, true} {
+			t.Run(fmt.Sprintf("extra_hit_%t/private_text_matches_%t", extraHit, privateMatches), func(t *testing.T) {
+				policy, projectDir, _ := newThreadSearchPolicy(t)
+				policy.runtimeID = appServerRuntimeAgyID
+				outside := t.TempDir()
+				type row struct {
+					ID                   string `json:"id"`
+					CWD                  string `json:"cwd"`
+					Name                 string `json:"name"`
+					Preview              string `json:"preview"`
+					UpdatedAt            int    `json:"updatedAt"`
+					CanAcceptDirectInput bool   `json:"canAcceptDirectInput"`
+				}
+				rows := make([]row, 155)
+				for index := range rows {
+					rows[index] = row{ID: fmt.Sprintf("private-%03d", index), CWD: outside, UpdatedAt: len(rows) - index}
+					if privateMatches {
+						rows[index].Name = "Private NEEDLE title"
+						rows[index].Preview = "Private needle preview"
+					}
+				}
+				rows[50].ID, rows[50].CWD, rows[50].Name, rows[50].Preview = "title", projectDir, "Visible NEEDLE", ""
+				rows[50].CanAcceptDirectInput = true
+				rows[100].ID, rows[100].CWD, rows[100].Name, rows[100].Preview = "preview", projectDir, "", "Visible Needle"
+				if extraHit {
+					rows[101].ID, rows[101].CWD, rows[101].Name, rows[101].Preview = "extra", projectDir, "", "Another needle"
+				}
+				cursorForRow := func(item row) string {
+					return base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"v":%d,"id":%q}`, item.UpdatedAt, item.ID)))
+				}
+
+				upstream, adapter := net.Pipe()
+				defer upstream.Close()
+				defer adapter.Close()
+				adapterErrors := make(chan error, 1)
+				go func() {
+					doList := func() error {
+						defer adapter.Close()
+						read := bufio.NewReader(adapter)
+						write := json.NewEncoder(adapter)
+						for {
+							var req struct {
+								ID     json.RawMessage `json:"id"`
+								Method string          `json:"method"`
+								Params map[string]any  `json:"params"`
+							}
+							line, err := read.ReadBytes('\n')
+							if err != nil {
+								return err
+							}
+							dec := json.NewDecoder(bytes.NewReader(line))
+							dec.UseNumber()
+							if err := dec.Decode(&req); err != nil {
+								return err
+							}
+							if _, exists := req.Params["searchTerm"]; exists || req.Method != "thread/list" {
+								return fmt.Errorf("expected unfiltered adapter list, got %+v", req)
+							}
+							limit := int(gatewayOptionalInt64Param(req.Params, "limit"))
+							if limit != appServerGatewayThreadListMaxLimit || req.Params["sortKey"] != "updated_at" {
+								return fmt.Errorf("unexpected internal list parameters: %v", req.Params)
+							}
+							start := 0
+							if cursor, _ := gatewayStringParam(req.Params, "cursor"); cursor != "" {
+								index := slices.IndexFunc(rows, func(item row) bool { return cursorForRow(item) == cursor })
+								if index < 0 {
+									return fmt.Errorf("unknown adapter cursor %q", cursor)
+								}
+								start = index + 1
+							}
+							if start == 100 {
+								// 补页期间收到更新的禁写证据，已缓存的第一页命中不能解除它。
+								policy.router.allowGatewayThread(appServerGatewayAllowedThread{
+									id: "title", runtimeID: appServerRuntimeAgyID, cwd: canonicalPathBestEffort(projectDir), scopeID: "demo",
+									directInputKnown: true, rawDirectInput: rawDirectInputDeny,
+								})
+							}
+							end := min(start+limit, len(rows))
+							var next any
+							if end < len(rows) {
+								next = cursorForRow(rows[end-1])
+							}
+							if err := write.Encode(map[string]any{"id": req.ID, "result": map[string]any{
+								"data": rows[start:end], "nextCursor": next,
+							}}); err != nil {
+								return err
+							}
+						}
+					}
+					adapterErrors <- doList()
+				}()
+
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+					upgrader := websocket.Upgrader{}
+					serverConn, err := upgrader.Upgrade(w, req, nil)
+					if err != nil {
+						return
+					}
+					defer serverConn.Close()
+					defer upstream.Close()
+					var clientWriteMu, upstreamWriteMu sync.Mutex
+					go func() {
+						_ = copyClientFramesToClaudeBridge(serverConn, upstream, &clientWriteMu, &upstreamWriteMu, policy, nil)
+						_ = upstream.Close()
+					}()
+					copyClaudeBridgeFrames(context.Background(), bufio.NewReader(upstream), serverConn, &clientWriteMu, policy, nil, nil, "", 0, func(payload []byte) error {
+						return writeStdioBridgeCompactedFrame(upstream, &upstreamWriteMu, payload)
+					})
+				}))
+				defer server.Close()
+				client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+
+				var requestID int
+				page := func(term, cursor string, wantIDs []string, wantNext bool) string {
+					t.Helper()
+					requestID++
+					params := map[string]any{"searchTerm": term, "limit": 2, "sortKey": "updated_at"}
+					if cursor != "" {
+						params["cursor"] = cursor
+					}
+					if err := client.WriteJSON(map[string]any{"id": requestID, "method": "thread/list", "params": params}); err != nil {
+						t.Fatal(err)
+					}
+					var response struct {
+						ID     int             `json:"id"`
+						Error  json.RawMessage `json:"error"`
+						Result struct {
+							Data       []row  `json:"data"`
+							NextCursor string `json:"nextCursor"`
+						} `json:"result"`
+					}
+					if err := client.ReadJSON(&response); err != nil {
+						select {
+						case adapterErr := <-adapterErrors:
+							t.Fatalf("read search response: %v (adapter: %v)", err, adapterErr)
+						default:
+							t.Fatal(err)
+						}
+					}
+					gotIDs := make([]string, 0, len(response.Result.Data))
+					for _, item := range response.Result.Data {
+						gotIDs = append(gotIDs, item.ID)
+						if item.ID == "title" && item.CanAcceptDirectInput {
+							t.Fatal("search restored a revoked direct-input permission")
+						}
+					}
+					next := response.Result.NextCursor
+					if response.ID != requestID || response.Error != nil || !slices.Equal(gotIDs, wantIDs) || (next != "") != wantNext {
+						t.Fatalf("response ID=%d error=%s ids=%v next=%t, want ids=%v next=%t", response.ID, response.Error, gotIDs, next != "", wantIDs, wantNext)
+					}
+					return next
+				}
+
+				next := page(" needle ", "", []string{"title", "preview"}, extraHit)
+				if extraHit {
+					if !strings.HasPrefix(next, "mimi_") {
+						t.Fatalf("gateway did not issue an opaque cursor: %q", next)
+					}
+					otherPolicy, _, _ := newThreadSearchPolicy(t)
+					otherPolicy.runtimeID = appServerRuntimeAgyID
+					differentConnection := fmt.Sprintf(`{"id":1,"method":"thread/list","params":{"searchTerm":"needle","sortKey":"updated_at","cursor":%q}}`, next)
+					if _, err := otherPolicy.validateClientFrame(websocket.TextMessage, []byte(differentConnection)); err == nil {
+						t.Fatal("search cursor was accepted on another connection")
+					}
+					differentQuery := fmt.Sprintf(`{"id":99,"method":"thread/list","params":{"searchTerm":"another","sortKey":"updated_at","cursor":%q}}`, next)
+					if err := client.WriteMessage(websocket.TextMessage, []byte(differentQuery)); err != nil {
+						t.Fatal(err)
+					}
+					var rejected struct {
+						Error json.RawMessage `json:"error"`
+					}
+					if err := client.ReadJSON(&rejected); err != nil || len(rejected.Error) == 0 {
+						t.Fatalf("search cursor was accepted for another query: %+v %v", rejected, err)
+					}
+					page("NEEDLE", next, []string{"extra"}, false)
+				}
+			})
+		}
+	}
+}
+
+func TestThreadListSearchInflightByRuntime(t *testing.T) {
+	for _, runtimeID := range []string{"agy", "claude", "codex"} {
+		t.Run(runtimeID, func(t *testing.T) {
+			policy, _, _ := newThreadSearchPolicy(t)
+			policy.runtimeID = runtimeID
+			validate := func(id int, term string) *appServerGatewayPolicyError {
+				t.Helper()
+				req := fmt.Sprintf(`{"id":%d,"method":"thread/list","params":{"searchTerm":%q,"limit":10}}`, id, term)
+				_, err := policy.validateClientFrame(websocket.TextMessage, []byte(req))
+				return err
+			}
+			assertInFlight := func(err *appServerGatewayPolicyError) {
+				t.Helper()
+				if err == nil || err.data["reason"] != "history_request_in_flight" {
+					t.Fatalf("expected history_request_in_flight, got %+v", err)
+				}
+			}
+
+			if err := validate(1, "Desktop"); err != nil {
+				t.Fatal(err.message)
+			}
+			if err := validate(2, "Mobile"); runtimeID == "codex" {
+				assertInFlight(err)
+			} else if err != nil {
+				t.Fatalf("different search term was rejected: %+v", err)
+			}
+			assertInFlight(validate(3, " DESKTOP "))
 		})
 	}
 }

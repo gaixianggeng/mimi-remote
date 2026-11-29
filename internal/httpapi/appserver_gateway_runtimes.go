@@ -42,7 +42,7 @@ type appServerRuntimeSpec struct {
 	Experimental bool
 	// UsesAdapterSandbox 表示该 runtime 经本地常驻适配器承载，sandboxPolicy 按适配器契约归一化。
 	UsesAdapterSandbox bool
-	// ThreadListSearch 表示适配器通过 thread/list 的 searchTerm 过滤会话。
+	// ThreadListSearch 表示 runtime 支持 thread/list 的 searchTerm。
 	ThreadListSearch bool
 }
 
@@ -53,17 +53,19 @@ var appServerRuntimeSpecs = map[string]appServerRuntimeSpec{
 		Aliases: []string{"openai", "codex_app_server", "codex-app-server"},
 		Methods: appServerAllowedMethods,
 		Capabilities: appServerChannelCapability{
-			Streaming:        true,
-			History:          true,
-			ApprovalRequests: true,
-			FileDiffs:        true,
-			Goals:            true,
-			Archive:          true,
-			Fork:             true,
-			Rename:           true,
-			Compact:          true,
-			Review:           true,
-			RateLimits:       true,
+			PreserveThreadPermissions:   true,
+			Streaming:                   true,
+			History:                     true,
+			ApprovalRequests:            true,
+			FileDiffs:                   true,
+			Goals:                       true,
+			Archive:                     true,
+			Fork:                        true,
+			Rename:                      true,
+			Compact:                     true,
+			Review:                      true,
+			RateLimits:                  true,
+			GlobalListPageDispositionV1: true,
 		},
 		Policy: appServerChannelPolicy{
 			// Codex 侧 never 与 danger-full-access 是一组：完全访问必须免审批，
@@ -84,7 +86,8 @@ var appServerRuntimeSpecs = map[string]appServerRuntimeSpec{
 			ApprovalRequests: true,
 			FileDiffs:        true,
 			// RateLimits 由 bridge 探测结果决定，这里只是默认关闭的基线。
-			RateLimits: false,
+			RateLimits:                  false,
+			GlobalListPageDispositionV1: true,
 		},
 		Policy: appServerChannelPolicy{
 			ApprovalPolicies: []string{"on-request"},
@@ -101,12 +104,13 @@ var appServerRuntimeSpecs = map[string]appServerRuntimeSpec{
 		Aliases: []string{"antigravity", "antigravity_cli", "antigravity-cli", "agy_cli", "agy-cli"},
 		Methods: appServerAgyAllowedMethods,
 		Capabilities: appServerChannelCapability{
-			Streaming:        true,
-			History:          true,
-			ApprovalRequests: true,
-			FileDiffs:        true,
-			Rename:           true,
-			RateLimits:       false,
+			Streaming:                   true,
+			History:                     true,
+			ApprovalRequests:            true,
+			FileDiffs:                   true,
+			Rename:                      true,
+			RateLimits:                  false,
+			GlobalListPageDispositionV1: true,
 		},
 		Policy: appServerChannelPolicy{
 			ApprovalPolicies: []string{"on-request"},
@@ -162,4 +166,14 @@ func normalizeAppServerRuntimeID(raw string) string {
 		}
 	}
 	return value
+}
+
+func agyGlobalThreadListSearchTerm(runtimeID string, params map[string]any) string {
+	if normalizeAppServerRuntimeID(runtimeID) != appServerRuntimeAgyID {
+		return ""
+	}
+	if _, hasCWD := gatewayStringParam(params, "cwd"); hasCWD {
+		return ""
+	}
+	return strings.ToLower(gatewayOptionalStringParam(params, "searchTerm"))
 }
