@@ -112,6 +112,9 @@ func resolveLanMaintenanceAction(status agentStatus, statusErr error, preflightP
 		needsFirstSetup(status, statusErr, preflightPending) || network == nil || !network.PolicyChecked || network.PolicyInspectionErr {
 		return lanMaintenanceNone
 	}
+	if network.UnsafeRuleCount > 0 {
+		return lanMaintenanceRepair
+	}
 	if !statusHasLANEnabled(status) {
 		switch network.Mode {
 		case "loopback", "tailscale", "specific":

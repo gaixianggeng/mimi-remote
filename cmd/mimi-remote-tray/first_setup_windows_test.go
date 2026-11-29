@@ -326,6 +326,8 @@ func TestStaleLanMaintenanceMenuDoesNotLaunchModify(t *testing.T) {
 	}{
 		{"now healthy", &networkStatus{Mode: "lan", AllowLAN: true, PolicyChecked: true, PolicyOK: true, FirewallValid: true}, nil},
 		{"refresh failed", nil, errors.New("status read failed")},
+		{"policy inspection failed", &networkStatus{Mode: "lan", AllowLAN: true, PolicyChecked: true, PolicyInspectionErr: true}, nil},
+		{"policy inspection failed while disabled", &networkStatus{Mode: "loopback", PolicyChecked: true, PolicyInspectionErr: true}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			confirmed := true
@@ -345,6 +347,9 @@ func TestStaleLanMaintenanceMenuDoesNotLaunchModify(t *testing.T) {
 			updated := app.status
 			updated.NetworkStatus = tc.network
 			app.completeStatusRequest(app.beginStatusRequest(), updated, tc.err)
+			if got := resolveLanMaintenanceAction(app.status, app.statusErr, false, false, false); got != lanMaintenanceNone {
+				t.Fatalf("updated menu action = %q, want hidden", got)
+			}
 
 			app.executeLanFirewallMaintenance(func(_ uintptr, _, _ string, _ uint32) int {
 				t.Fatal("stale menu click should not show a maintenance dialog")

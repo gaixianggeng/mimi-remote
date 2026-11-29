@@ -58,6 +58,9 @@ func maintenanceRequest(args []string) (maintenanceAction, error) {
 }
 
 func runInstallerMaintenance(args []string) error {
+	if len(args) == 1 && args[0] == "read-lan-choice" {
+		return writeInstallerLANChoice(config.PlatformDefaultPath(), config.LegacyDefaultPath(), os.Stdout)
+	}
 	if len(args) == 1 && args[0] == "workspace-confirmed" {
 		if installerWorkspaceConfirmed(config.PlatformDefaultPath(), config.LegacyDefaultPath()) {
 			return nil

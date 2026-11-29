@@ -28,7 +28,8 @@ $result = [ordered]@{
     unsafe_rules = @()
 }
 
-$rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -DisplayName $env:MIMI_FIREWALL_RULE_NAME -ErrorAction SilentlyContinue |
+$rules = @(Get-NetFirewallRule -PolicyStore ActiveStore -ErrorAction Stop |
+    Where-Object DisplayName -eq $env:MIMI_FIREWALL_RULE_NAME |
     Where-Object { ($_ | Get-NetFirewallApplicationFilter).Program -eq $env:MIMI_FIREWALL_AGENT_PATH })
 if ($rules.Count -eq 1) {
     $rule = $rules[0]
@@ -47,8 +48,10 @@ if ($rules.Count -eq 1) {
         $address.RemoteAddress -contains 'LocalSubnet'
     )
 }
+# 先枚举有效策略再匹配路径，空匹配时不触发提供程序的查询错误。
 $unsafeRules = @(
-    Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -Program $env:MIMI_FIREWALL_AGENT_PATH -ErrorAction SilentlyContinue -ErrorVariable appFilterErrors |
+    Get-NetFirewallApplicationFilter -PolicyStore ActiveStore -ErrorAction Stop |
+        Where-Object Program -eq $env:MIMI_FIREWALL_AGENT_PATH |
         ForEach-Object {
             Get-NetFirewallRule -AssociatedNetFirewallApplicationFilter $_ -ErrorAction Stop
         } |
@@ -60,7 +63,7 @@ $unsafeRules = @(
         }
 )
 $result.unsafe_rules = @($unsafeRules | ForEach-Object { [string]$_.DisplayName })
-if ($unsafeRules.Count -gt 0 -or $appFilterErrors.Count -gt 0) {
+if ($unsafeRules.Count -gt 0) {
     $result.firewall_valid = $false
 }
 
@@ -210,15 +213,19 @@ func Check(ctx context.Context, agentPath string) (Status, error) {
 		}
 		agentPath = canonical
 	}
+	return checkPolicyScript(ctx, resolvedPath, agentPath, policyScript)
+}
+
+func checkPolicyScript(ctx context.Context, shell, agentPath, script string) (Status, error) {
 	output, diagnostic, err := cliinspect.Output(ctx, func() (*exec.Cmd, error) {
 		cmd := exec.CommandContext(
 			ctx,
-			resolvedPath,
+			shell,
 			"-NoLogo",
 			"-NoProfile",
 			"-NonInteractive",
 			"-Command",
-			policyScript,
+			script,
 		)
 		cmd.Env = append(
 			os.Environ(),

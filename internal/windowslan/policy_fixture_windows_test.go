@@ -11,26 +11,32 @@ import (
 	"time"
 )
 
-// Execute the production PowerShell expression against synthetic cmdlet
-// results. No real network, firewall rule, profile or scheduler is touched.
-func TestWindowsLANPolicyEvaluatesMixedProfilesAndRuleScope(t *testing.T) {
-	const mocks = `
+const policyFixtureCmdlets = `
 function Get-NetFirewallRule {
-    param($DisplayName,$AssociatedNetFirewallApplicationFilter)
-    $rule=[pscustomobject]@{DisplayName=$env:MIMI_FIREWALL_RULE_NAME;Enabled='True';Profile='Private';Direction='Inbound';Action='Allow';Program=$env:MIMI_FIREWALL_AGENT_PATH}
+    [CmdletBinding()]
+    param($PolicyStore,$AssociatedNetFirewallApplicationFilter)
+    if ($case -eq 'rule-query-failed') { Write-Error 'fixture firewall rule query failed' }
+    $program=$env:MIMI_FIREWALL_AGENT_PATH
+    if ($case -eq 'no-match') { $program='other-install.exe' }
+    $rule=[pscustomobject]@{DisplayName=$env:MIMI_FIREWALL_RULE_NAME;Enabled='True';Profile='Private';Direction='Inbound';Action='Allow';Program=$program}
     $rule
-    if ($DisplayName -and $case -eq 'other-install') {
+    if (!$AssociatedNetFirewallApplicationFilter -and $case -eq 'other-install') {
         [pscustomobject]@{DisplayName=$rule.DisplayName;Enabled='True';Profile='Private';Direction='Inbound';Action='Allow';Program='other-install.exe'}
     }
-    if ($DisplayName -and $case -eq 'same-program') { $rule }
+    if (!$AssociatedNetFirewallApplicationFilter -and $case -eq 'same-program') { $rule }
     if ($AssociatedNetFirewallApplicationFilter -and $case -eq 'unsafe') {
         [pscustomobject]@{DisplayName='extra';Enabled='True';Profile='Any';Direction='Inbound';Action='Allow'}
     }
 }
 function Get-NetFirewallApplicationFilter {
-    $rules = @($input)
-    if ($rules.Count) { $rules | Select-Object Program }
-    else { [pscustomobject]@{Program=$env:MIMI_FIREWALL_AGENT_PATH} }
+    [CmdletBinding()]
+    param($PolicyStore,[Parameter(ValueFromPipeline=$true)]$Rule)
+    process {
+        if ($null -ne $Rule) { $Rule | Select-Object Program }
+        elseif ($case -eq 'application-query-failed') { Write-Error 'fixture firewall application filter query failed' }
+        elseif ($case -eq 'no-match') { [pscustomobject]@{Program='other-install.exe'} }
+        else { [pscustomobject]@{Program=$env:MIMI_FIREWALL_AGENT_PATH} }
+    }
 }
 function Get-NetFirewallAddressFilter {
     $scope=@('LocalSubnet')
@@ -59,6 +65,12 @@ function Get-NetConnectionProfile {
         [pscustomobject]@{InterfaceIndex=2;InterfaceAlias='fixture-2';NetworkCategory=$category}
     }
 }
+`
+
+// Execute the production PowerShell expression against synthetic cmdlet
+// results. No real network, firewall rule, profile or scheduler is touched.
+func TestWindowsLANPolicyEvaluatesMixedProfilesAndRuleScope(t *testing.T) {
+	const cases = `
 foreach ($case in @('private','public','mixed','unknown','wide','unsafe','other-install','same-program')) {
  & {
 `
@@ -68,7 +80,7 @@ foreach ($case in @('private','public','mixed','unknown','wide','unsafe','other-
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, shell, "-NoProfile", "-NoLogo", "-NonInteractive", "-Command", mocks+policyScript+"\n}\n}")
+	cmd := exec.CommandContext(ctx, shell, "-NoProfile", "-NoLogo", "-NonInteractive", "-Command", policyFixtureCmdlets+cases+policyScript+"\n}\n}")
 	cmd.Env = append(os.Environ(), "MIMI_FIREWALL_RULE_NAME=policy-fixture", "MIMI_FIREWALL_AGENT_PATH=policy-fixture.exe")
 	raw, err := cmd.CombinedOutput()
 	if err != nil {
@@ -84,5 +96,36 @@ foreach ($case in @('private','public','mixed','unknown','wide','unsafe','other-
 		if err != nil || status.Ready() != expected[i] {
 			t.Fatalf("fixture %d: %+v (%v)", i, status, err)
 		}
+	}
+}
+
+func TestWindowsLANPolicyDistinguishesQueryFailureFromNoMatch(t *testing.T) {
+	shell, err := systemPowerShell()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name       string
+		diagnostic string
+	}{
+		{name: "no-match"},
+		{name: "rule-query-failed", diagnostic: "fixture firewall rule query failed"},
+		{name: "application-query-failed", diagnostic: "fixture firewall application filter query failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			script := policyFixtureCmdlets + "\n$case = '" + tc.name + "'\n" + policyScript
+			status, err := checkPolicyScript(ctx, shell, "policy-fixture.exe", script)
+			if tc.diagnostic != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.diagnostic) {
+					t.Fatalf("expected query error %q, got %+v (%v)", tc.diagnostic, status, err)
+				}
+				return
+			}
+			if err != nil || status.FirewallValid || !status.ProfilePrivate || len(status.UnsafeRules) != 0 {
+				t.Fatalf("expected successful inspection with no matching rules, got %+v (%v)", status, err)
+			}
+		})
 	}
 }

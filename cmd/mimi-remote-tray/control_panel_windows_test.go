@@ -18,11 +18,13 @@ func TestLanMaintenancePresentationForNetworkStates(t *testing.T) {
 		label   string
 	}{
 		{"disabled", &networkStatus{Mode: "loopback", PolicyChecked: true, PolicyOK: true}, nil, "开启专用局域网访问…"},
+		{"disabled with extra unsafe rules", &networkStatus{Mode: "loopback", PolicyChecked: true, UnsafeRuleCount: 1}, nil, "修复专用局域网防火墙…"},
 		{"policy violation", &networkStatus{Mode: "lan", AllowLAN: true, PolicyChecked: true}, nil, "修复专用局域网防火墙…"},
 		{"healthy", &networkStatus{Mode: "lan", AllowLAN: true, PolicyChecked: true, PolicyOK: true, FirewallValid: true}, nil, ""},
 		{"unknown", nil, nil, ""},
 		{"not inspected", &networkStatus{Mode: "lan", AllowLAN: true}, nil, ""},
 		{"inspection failed", &networkStatus{Mode: "lan", AllowLAN: true, PolicyChecked: true, PolicyInspectionErr: true}, nil, ""},
+		{"inspection failed while disabled", &networkStatus{Mode: "loopback", PolicyChecked: true, PolicyInspectionErr: true}, nil, ""},
 		{"status read failed", &networkStatus{Mode: "loopback", PolicyChecked: true, PolicyOK: true}, errors.New("status read failed"), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

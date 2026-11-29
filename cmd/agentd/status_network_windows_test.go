@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -47,23 +48,28 @@ func TestInspectPlatformNetworkStatusRedactsUnsafeRuleNames(t *testing.T) {
 	}
 }
 
-func TestInspectPlatformNetworkStatusDoesNotRequireManagedRuleWhenLANDisabled(t *testing.T) {
+func TestInspectPlatformNetworkStatusDistinguishesFirewallQueryFailureFromNoMatch(t *testing.T) {
 	previous := windowsLANStatusCheck
-	windowsLANStatusCheck = func(context.Context, string) (windowslan.Status, error) {
-		return windowslan.Status{
-			FirewallValid:   false,
-			ProfilePrivate:  false,
-			InterfaceAlias:  "WLAN",
-			NetworkCategory: "Public",
-		}, nil
-	}
 	t.Cleanup(func() { windowsLANStatusCheck = previous })
 
-	status := inspectPlatformNetworkStatus(context.Background(), config.Config{
-		Listen: "127.0.0.1:8787",
-	})
-	if !status.PolicyChecked || !status.PolicyOK || status.Mode != "loopback" {
-		t.Fatalf("loopback-only mode must not require a LAN firewall rule: %+v", status)
+	for _, tc := range []struct {
+		name   string
+		err    error
+		wantOK bool
+	}{
+		{name: "no matching rule", wantOK: true},
+		{name: "query failed", err: errors.New("firewall application filter query failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			windowsLANStatusCheck = func(context.Context, string) (windowslan.Status, error) {
+				return windowslan.Status{}, tc.err
+			}
+			status := inspectPlatformNetworkStatus(t.Context(), config.Config{Listen: "127.0.0.1:8787"})
+			if !status.PolicyChecked || status.PolicyInspectionErr != (tc.err != nil) ||
+				status.PolicyOK != tc.wantOK || status.FirewallValid || status.UnsafeRuleCount != 0 || status.Mode != "loopback" {
+				t.Fatalf("unexpected Windows network status: %+v", status)
+			}
+		})
 	}
 }
 

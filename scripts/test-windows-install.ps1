@@ -199,6 +199,7 @@ if (-not $common.Contains('MaintenanceUacCancelledExitCode = 1223')) {
     throw 'Installer common script must propagate distinct UAC cancellation exit code 1223.'
 }
 if (-not $common.Contains("ExecConsoleHidden(AgentExecutable, 'installer-maintenance '") -or
+    -not $common.Contains("ExecAndCaptureOutput(AgentExecutable, 'installer-maintenance read-lan-choice'") -or
     -not $common.Contains('ExecAndCaptureOutput(AgentExecutable, Parameters')) {
     throw 'Installer common script must invoke agentd.exe through AgentExecutable so maintenance uses its pinned volume-GUID path.'
 }
@@ -295,6 +296,9 @@ if ($env:OS -eq 'Windows_NT') {
         # Keep the real wizard, preparation and apply handlers. The fixture runs
         # the interactive code path with Inno driving the pages noninteractively.
         $fixtureStubs = @'
+var
+  FixtureTaskRegistered: Boolean;
+
 function LanCase: String;
 begin
   Result := ExpandConstant('{param:LANCASE|}');
@@ -312,15 +316,23 @@ begin
   Result := True;
   Code := 0;
   Output.Error := False;
-  if (Filename = AgentExecutable) and
-     (Params = 'status --json --config "' + ExpandConstant('{userappdata}\mimi-remote\config.json') + '"') then begin
+  if (Filename = AgentExecutable) and (Params = 'installer-maintenance read-lan-choice') then begin
     Log('LAN fixture: read');
-    Output.StdOut := ['{', '  "network_status": {', '    "allow_lan": true,', '    "policy_checked": false', '  }', '}'];
-    if LanCase = 'keep-off' then Output.StdOut[2] := '    "allow_lan": false,';
-    if LanCase = 'unknown' then Output.StdOut[2] := '    "mode": "unknown",';
+    Output.StdOut := ['true'];
+    if LanCase = 'keep-off' then Output.StdOut[0] := 'false';
+    if LanCase = 'unknown' then Output.StdOut[0] := 'unknown';
     if LanCase = 'read-failed' then Code := 1;
-  end else if Params = 'stop' then Log('LAN fixture: stop')
-  else if Pos(' -HostPath ', Params) > 0 then Log('LAN fixture: register')
+    if LanCase = 'invalid-current' then begin
+      SetArrayLength(Output.StdOut, 0);
+      Code := 1;
+    end;
+  end else if Params = 'stop' then begin
+    Log('LAN fixture: stop');
+    if (LanCase = 'missing-task') and (not FixtureTaskRegistered) then Code := 1;
+  end else if Pos(' -HostPath ', Params) > 0 then begin
+    Log('LAN fixture: register');
+    FixtureTaskRegistered := True;
+  end
   else if Params = 'installer-maintenance workspace-confirmed' then Log('LAN fixture: workspace')
   else if Params = 'installer-maintenance disable-lan' then Log('LAN fixture: disable-lan')
   else if Pos(' -Mode ValidateNetwork', Params) > 0 then Log('LAN fixture: network')
@@ -378,6 +390,8 @@ end;
             'keep-off' = 'read,unselected,stop,register,bootstrap false,delete bootstrap marker'
             'read-failed' = 'read,unselected'
             'unknown' = 'read,unselected'
+            'missing-task' = 'read,selected,stop,register,stop,register,workspace,network,firewall,bootstrap true,delete bootstrap marker'
+            'invalid-current' = 'read,unselected'
         }
         foreach ($case in $expectedEvents.Keys) {
             $caseLog = Join-Path $fixture "$case.log"
@@ -385,7 +399,7 @@ end;
                 '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LANCASE=$case", "/LOG=`"$caseLog`"") -PassThru -Wait
             $log = Get-Content -LiteralPath $caseLog -Raw
             $events = [regex]::Matches($log, 'LAN fixture: ([^\r\n]+)') | ForEach-Object { $_.Groups[1].Value }
-            $expectedExit = if ($case -in @('read-failed', 'unknown')) { 7 } else { 0 }
+            $expectedExit = if ($case -in @('read-failed', 'unknown', 'invalid-current')) { 7 } else { 0 }
             if ($run.ExitCode -ne $expectedExit -or ($events -join ',') -ne $expectedEvents[$case]) {
                 throw "Modify LAN case '$case' returned $($run.ExitCode) with events: $($events -join ',')"
             }
