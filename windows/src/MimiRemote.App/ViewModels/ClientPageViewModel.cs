@@ -25,7 +25,7 @@ public abstract class ClientPageViewModel : PageState, IDisposable
                 Report(MaintenanceRunResult.DescribeFailure(Context.MaintenanceRejectionLatch.FailureKind).Message, error: true);
                 return Task.CompletedTask;
             }
-            return RefreshAsync(true);
+            return Context.IsMaintenanceRunning ? Task.CompletedTask : RefreshAsync(true);
         }));
         context.StatusChanged += ContextChanged;
     }
@@ -36,23 +36,18 @@ public abstract class ClientPageViewModel : PageState, IDisposable
     {
         Interlocked.Increment(ref maintenanceDepth);
         Interlocked.Exchange(ref maintenanceFocusLossObserved, Active ? 0 : 1);
-        MaintenanceRunResult? result = null;
         try
         {
-            result = await Context.RunMaintenanceAsync(purpose, cancellationToken);
-            return result;
+            return await Context.RunMaintenanceAsync(purpose, cancellationToken);
         }
         finally
         {
             var focusLost = Interlocked.Exchange(ref maintenanceFocusLossObserved, 0) != 0 || !Active;
             Interlocked.Decrement(ref maintenanceDepth);
-            var missingVerifiedPreflight = result is null
-                || !result.BrokerVerified
-                || result.PostRunPreflight is null;
-            if (focusLost || missingVerifiedPreflight || Context.IsMaintenanceIdentityRejected)
+            // 保留向导回读的配对票据，避免页面在焦点恢复时重新生成票据。
+            if (focusLost)
             {
-                var suppressUpcoming = !Active || (!focusLost && missingVerifiedPreflight);
-                SuppressWizardReturnActivationRefresh(suppressUpcoming);
+                SuppressWizardReturnActivationRefresh(suppressUpcoming: !Active);
             }
         }
     }
@@ -97,7 +92,7 @@ public abstract class ClientPageViewModel : PageState, IDisposable
             }
             if (activation != Volatile.Read(ref activationSequence)
                 || activation <= Volatile.Read(ref suppressedThroughActivation)
-                || Context.IsMaintenanceIdentityRejected)
+                || !Context.CanRefreshAutomatically)
             {
                 return;
             }
@@ -115,7 +110,7 @@ public abstract class ClientPageViewModel : PageState, IDisposable
     private async void ContextChanged(object? sender, EventArgs args)
     {
         await WhenIdle;
-        if (Active && !Lifetime.IsCancellationRequested && !Context.IsMaintenanceIdentityRejected)
+        if (Active && !Lifetime.IsCancellationRequested && Context.CanRefreshAutomatically)
         {
             await RunAsync(() => RefreshAsync(true));
         }
@@ -130,5 +125,100 @@ public abstract class ClientPageViewModel : PageState, IDisposable
         Lifetime.Cancel();
         Lifetime.Dispose();
         GC.SuppressFinalize(this);
+    }
+}
+
+// 生产上下文和页面测试夹具共用预检判断及结果发布，避免在夹具中复刻维护时序。
+internal sealed class ClientGateRefresh
+{
+    private readonly object sync = new();
+    private long gateRequest;
+    private int activeMaintenanceRuns;
+    private bool awaitingExplicitRefresh;
+
+    internal bool IsMaintenanceRunning => Volatile.Read(ref activeMaintenanceRuns) > 0;
+
+    internal bool CanRefreshAutomatically(MaintenanceRejectionLatch latch)
+    {
+        lock (sync)
+        {
+            return !IsMaintenanceRunning && !awaitingExplicitRefresh && !latch.IsRejected;
+        }
+    }
+
+    internal void BeginMaintenance()
+    {
+        lock (sync)
+        {
+            activeMaintenanceRuns++;
+            gateRequest++;
+        }
+    }
+
+    internal void EndMaintenance(bool acceptedPreflight)
+    {
+        lock (sync)
+        {
+            awaitingExplicitRefresh = !acceptedPreflight;
+            activeMaintenanceRuns--;
+        }
+    }
+
+    internal async Task<string> ResolveActivationRouteAsync(bool pairRequested, MaintenanceRejectionLatch latch,
+        Func<OnboardingGateState> currentState, Func<Task<OnboardingGateState>> refresh)
+    {
+        var state = CanRefreshAutomatically(latch) ? await refresh() : currentState();
+        return OnboardingNavigationGate.ResolveActivationRoute(state, pairRequested);
+    }
+
+    internal async Task<OnboardingPreflightReport> ReadAsync(Func<Task<OnboardingPreflightReport>> read,
+        Action<OnboardingPreflightReport?, OnboardingResolvedDiagnostic?> publish,
+        MaintenanceRejectionLatch latch, CancellationToken token)
+    {
+        long request;
+        lock (sync)
+        {
+            latch.ThrowIfRejected();
+            if (IsMaintenanceRunning)
+            {
+                throw new OperationCanceledException("安装维护正在运行。", token);
+            }
+            request = ++gateRequest;
+        }
+        OnboardingPreflightReport report;
+        try
+        {
+            report = await read();
+        }
+        catch (MaintenanceFailureException)
+        {
+            throw;
+        }
+        catch (Exception error) when (error is InvalidOperationException or InvalidDataException or IOException
+            or TimeoutException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            Publish(null, error);
+            throw;
+        }
+        Publish(report, null);
+        return report;
+
+        void Publish(OnboardingPreflightReport? current, Exception? error)
+        {
+            lock (sync)
+            {
+                token.ThrowIfCancellationRequested();
+                if (request != gateRequest)
+                {
+                    throw new OperationCanceledException("已有更新的预检结果。", error, token);
+                }
+                latch.ThrowIfRejected();
+                if (current is not null)
+                {
+                    awaitingExplicitRefresh = false;
+                }
+                publish(current, (error as OnboardingCliException)?.Diagnostic);
+            }
+        }
     }
 }

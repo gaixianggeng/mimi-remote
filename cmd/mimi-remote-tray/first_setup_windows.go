@@ -97,24 +97,32 @@ func statusHasLANEnabled(status agentStatus) bool {
 		(status.NetworkStatus != nil && status.NetworkStatus.AllowLAN)
 }
 
-func canRunLanMaintenance(status agentStatus, statusErr error, preflightPending bool, brokerMissing bool, identityRejected bool) bool {
-	if brokerMissing || identityRejected || needsFirstSetup(status, statusErr, preflightPending) {
-		return false
-	}
-	if status.Version == "" {
-		return false
-	}
-	// Limit the tray entry to enable/repair only: when LAN is already healthy,
-	// opening Modify (whose lanfirewall task starts unchecked) would default to
-	// disabling working LAN.
-	return !(statusHasLANEnabled(status) && isAffirmativeLANPolicyOK(status))
-}
+type lanMaintenanceAction string
 
-func lanMaintenanceMenuLabel(status agentStatus) string {
-	if status.NetworkStatus != nil && status.NetworkStatus.PolicyChecked && !status.NetworkStatus.PolicyOK {
-		return "修复专用局域网防火墙…"
+const (
+	lanMaintenanceNone   lanMaintenanceAction = ""
+	lanMaintenanceEnable lanMaintenanceAction = "开启专用局域网访问…"
+	lanMaintenanceRepair lanMaintenanceAction = "修复专用局域网防火墙…"
+)
+
+func resolveLanMaintenanceAction(status agentStatus, statusErr error, preflightPending bool, brokerMissing bool, identityRejected bool) lanMaintenanceAction {
+	network := status.NetworkStatus
+	// 刷新失败时旧状态仍用于显示，但必须有本次有效的网络策略检查才能启动维护。
+	if brokerMissing || identityRejected || statusErr != nil || status.Version == "" ||
+		needsFirstSetup(status, statusErr, preflightPending) || network == nil || !network.PolicyChecked || network.PolicyInspectionErr {
+		return lanMaintenanceNone
 	}
-	return "开启专用局域网访问…"
+	if !statusHasLANEnabled(status) {
+		switch network.Mode {
+		case "loopback", "tailscale", "specific":
+			return lanMaintenanceEnable
+		}
+		return lanMaintenanceNone
+	}
+	if !isAffirmativeLANPolicyOK(status) {
+		return lanMaintenanceRepair
+	}
+	return lanMaintenanceNone
 }
 
 func (a *trayApplication) runFirstSetupMaintenance() {
@@ -261,11 +269,15 @@ func (a *trayApplication) executeLanFirewallMaintenance(
 	show func(uintptr, string, string, uint32) int,
 	openURL func(string) error,
 ) {
-	if a.isMaintenanceIdentityRejected() {
+	a.mu.RLock()
+	identityRejected := a.isMaintenanceIdentityRejected()
+	action := resolveLanMaintenanceAction(a.status, a.statusErr, a.preflightSetupPending, a.controller == nil, identityRejected)
+	a.mu.RUnlock()
+	if identityRejected {
 		a.promptIdentityRejectedRecovery(show, openURL)
 		return
 	}
-	if a.firstSetupRequired() {
+	if action == lanMaintenanceNone {
 		return
 	}
 

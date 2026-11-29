@@ -270,10 +270,7 @@ func TestConfirmedWorkspaceLanMaintenanceVerifiesPolicyAndUpdatesCache(t *testin
 		},
 		maintenanceOverride: &runner,
 	}
-	if !canRunLanMaintenance(app.status, nil, false, false, false) {
-		t.Fatal("confirmed workspace with LAN disabled must expose Private LAN maintenance action")
-	}
-	if got := lanMaintenanceMenuLabel(app.status); got != "开启专用局域网访问…" {
+	if got := resolveLanMaintenanceAction(app.status, nil, false, false, false); got != lanMaintenanceEnable {
 		t.Fatalf("LAN disabled label = %q", got)
 	}
 	prePresentation := makeControlPanelPresentation(app.status, nil, false, false)
@@ -286,10 +283,7 @@ func TestConfirmedWorkspaceLanMaintenanceVerifiesPolicyAndUpdatesCache(t *testin
 	}
 	unhealthy := app.status
 	unhealthy.NetworkStatus = &networkStatus{Mode: "lan", AllowLAN: true, PolicyChecked: true, PolicyOK: false}
-	if !canRunLanMaintenance(unhealthy, nil, false, false, false) {
-		t.Fatal("unhealthy Private LAN must expose repair maintenance action")
-	}
-	if got := lanMaintenanceMenuLabel(unhealthy); got != "修复专用局域网防火墙…" {
+	if got := resolveLanMaintenanceAction(unhealthy, nil, false, false, false); got != lanMaintenanceRepair {
 		t.Fatalf("LAN unhealthy label = %q", got)
 	}
 
@@ -315,14 +309,51 @@ func TestConfirmedWorkspaceLanMaintenanceVerifiesPolicyAndUpdatesCache(t *testin
 	if controller.cachedNetwork == nil || !controller.cachedNetwork.AllowLAN || !controller.cachedNetwork.FirewallValid || !controller.cachedNetwork.PolicyOK {
 		t.Fatalf("controller network cache not updated from verified LAN readback: %+v", controller.cachedNetwork)
 	}
-	// Once LAN is enabled and policy is affirmatively healthy, hide the Modify
-	// entry so opening the unchecked wizard cannot default to disabling working LAN.
-	if canRunLanMaintenance(app.status, nil, false, false, false) {
-		t.Fatal("healthy Private LAN must not expose Modify entry that defaults to disabling LAN")
+	if resolveLanMaintenanceAction(app.status, nil, false, false, false) != lanMaintenanceNone {
+		t.Fatal("healthy Private LAN must not expose LAN maintenance")
 	}
 	postPresentation := makeControlPanelPresentation(app.status, nil, false, false)
 	if postPresentation.FirstSetupVisible || postPresentation.LanMaintenanceVisible || postPresentation.LanMaintenanceEnabled {
 		t.Fatalf("healthy LAN panel must hide LAN maintenance entry: %+v", postPresentation)
+	}
+}
+
+func TestStaleLanMaintenanceMenuDoesNotLaunchModify(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		network *networkStatus
+		err     error
+	}{
+		{"now healthy", &networkStatus{Mode: "lan", AllowLAN: true, PolicyChecked: true, PolicyOK: true, FirewallValid: true}, nil},
+		{"refresh failed", nil, errors.New("status read failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			confirmed := true
+			runner, _, launched, _ := makeValidMaintenanceFixture(t)
+			app := &trayApplication{
+				controller:          &agentController{agentPath: filepath.Join(runner.installDir, maintenanceBrokerRole)},
+				maintenanceOverride: &runner,
+				status: agentStatus{
+					Version:            "1.2.3",
+					WorkspaceConfirmed: &confirmed,
+					NetworkStatus:      &networkStatus{Mode: "lan", AllowLAN: true, PolicyChecked: true},
+				},
+			}
+			if resolveLanMaintenanceAction(app.status, nil, false, false, false) != lanMaintenanceRepair {
+				t.Fatal("initial menu must expose LAN repair")
+			}
+			updated := app.status
+			updated.NetworkStatus = tc.network
+			app.completeStatusRequest(app.beginStatusRequest(), updated, tc.err)
+
+			app.executeLanFirewallMaintenance(func(_ uintptr, _, _ string, _ uint32) int {
+				t.Fatal("stale menu click should not show a maintenance dialog")
+				return 0
+			}, nil)
+			if len(*launched) != 0 {
+				t.Fatalf("stale menu launched %v", *launched)
+			}
+		})
 	}
 }
 
@@ -344,7 +375,8 @@ func TestConfirmedWorkspaceLanMaintenanceFailsClosedWhenPolicyNotAffirmative(t *
 		return nil, nil, 0, nil
 	}
 	app := &trayApplication{
-		status:              agentStatus{Version: "1.2.3", ProcessOK: true, ServiceOK: true, WorkspaceConfirmed: &confirmed},
+		controller:          &agentController{agentPath: filepath.Join(runner.installDir, maintenanceBrokerRole)},
+		status:              agentStatus{Version: "1.2.3", ProcessOK: true, ServiceOK: true, WorkspaceConfirmed: &confirmed, NetworkStatus: &networkStatus{Mode: "loopback", PolicyChecked: true}},
 		maintenanceOverride: &runner,
 	}
 	var shownTitle, shownBody string
@@ -380,7 +412,7 @@ func TestMaintenanceIdentityRejectionBlocksSubsequentPeriodicRefresh(t *testing.
 	}
 	app := &trayApplication{
 		controller:          controller,
-		status:              agentStatus{Version: "1.2.3", ProcessOK: true, ServiceOK: true, WorkspaceConfirmed: &confirmed},
+		status:              agentStatus{Version: "1.2.3", ProcessOK: true, ServiceOK: true, WorkspaceConfirmed: &confirmed, NetworkStatus: &networkStatus{Mode: "loopback", PolicyChecked: true}},
 		maintenanceOverride: &runner,
 	}
 	var opened []string
@@ -403,7 +435,7 @@ func TestMaintenanceIdentityRejectionBlocksSubsequentPeriodicRefresh(t *testing.
 	if unverifiedCalls != 0 {
 		t.Fatalf("periodic/manual refresh ran unverified sibling after identity rejection: %d calls", unverifiedCalls)
 	}
-	if canRunLanMaintenance(app.status, nil, false, false, true) {
+	if resolveLanMaintenanceAction(app.status, nil, false, false, true) != lanMaintenanceNone {
 		t.Fatal("identity-rejected tray must not expose LAN maintenance button")
 	}
 }
@@ -441,8 +473,8 @@ func TestMaintenanceIdentityRejectionBlocksEveryExecutableActionHandler(t *testi
 			ProcessOK:          true,
 			ServiceOK:          true,
 			WorkspaceConfirmed: &confirmed,
+			NetworkStatus:      &networkStatus{Mode: "loopback", PolicyChecked: true},
 		},
-		statusErr:           errors.New("prior status timeout"),
 		tailcat:             tailcatTrayStatus{Enabled: true, Running: true},
 		hasTailcat:          true,
 		maintenanceOverride: &runner,
@@ -462,6 +494,7 @@ func TestMaintenanceIdentityRejectionBlocksEveryExecutableActionHandler(t *testi
 	if !app.isMaintenanceIdentityRejected() {
 		t.Fatal("UAC cancel followed by readback identity rejection must latch maintenanceIdentityRejected")
 	}
+	app.statusErr = errors.New("prior status timeout")
 	if panel.pairNetworkEnabled() {
 		t.Fatal("pairNetworkEnabled must be false after maintenance identity rejection")
 	}
@@ -525,7 +558,7 @@ func TestMaintenanceModifyRealDiagnosticIdentityRejectionIsTerminalAndLatches(t 
 	}
 	app := &trayApplication{
 		controller:          controller,
-		status:              agentStatus{Version: "1.2.3", ProcessOK: true, ServiceOK: true, WorkspaceConfirmed: &confirmed},
+		status:              agentStatus{Version: "1.2.3", ProcessOK: true, ServiceOK: true, WorkspaceConfirmed: &confirmed, NetworkStatus: &networkStatus{Mode: "loopback", PolicyChecked: true}},
 		maintenanceOverride: &runner,
 	}
 

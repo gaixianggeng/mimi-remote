@@ -227,10 +227,10 @@ public sealed partial class MainWindow : Window, IDisposable
             return;
         }
         var request = ++activationRequest;
-        var state = await context.RefreshGateAsync(gateRefreshCts.Token);
+        var route = await context.ResolveActivationRouteAsync(pairRequested, gateRefreshCts.Token);
         if (!disposed && request == activationRequest)
         {
-            ShowPage(OnboardingNavigationGate.ResolveActivationRoute(state, pairRequested), show: true);
+            ShowPage(route, show: true);
         }
     }
 

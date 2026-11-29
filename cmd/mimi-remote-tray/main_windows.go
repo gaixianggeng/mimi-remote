@@ -719,8 +719,8 @@ func (a *trayApplication) showMenu() {
 		appendMenu(menu, mfString, menuDownloadRecovery, "下载正式安装包…")
 	} else if firstSetupNeeded {
 		appendMenu(menu, menuFlags(busy), menuFirstSetup, "完成首次设置…")
-	} else if canRunLanMaintenance(status, statusErr, preflightPending, brokerMissing, identityRejected) {
-		appendMenu(menu, menuFlags(busy), menuLanMaintenance, lanMaintenanceMenuLabel(status))
+	} else if action := resolveLanMaintenanceAction(status, statusErr, preflightPending, brokerMissing, identityRejected); action != lanMaintenanceNone {
+		appendMenu(menu, menuFlags(busy), menuLanMaintenance, string(action))
 	}
 	appendMenu(menu, mfSeparator, 0, "")
 	appendMenu(menu, mfString|mfGray, menuStatus, header)

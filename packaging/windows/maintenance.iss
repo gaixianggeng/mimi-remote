@@ -23,7 +23,8 @@ SetupIconFile=mimi-remote.ico
 
 [Tasks]
 Name: "confirmworkspace"; Description: "Confirm a code folder for a new or pending workspace"; Flags: unchecked
-Name: "lanfirewall"; Description: "Allow private LAN access (Private networks / LocalSubnet only)"; Flags: unchecked
+Name: "lanfirewall"; Description: "Allow private LAN access (Private networks / LocalSubnet only)"; Check: ExistingLanChoiceEnabled
+Name: "lanfirewall"; Description: "Allow private LAN access (Private networks / LocalSubnet only)"; Flags: unchecked; Check: not ExistingLanChoiceEnabled
 
 [Files]
 Source: "register-service.ps1"; DestDir: "{tmp}"; Flags: dontcopy
@@ -40,6 +41,7 @@ const
 var
   SourceDirectory, SourceVolumeDirectory, PinnedAgentPath, MaintenanceMode: String;
   PinnedAgentImage: TFileStream;
+  LanChoiceInitialized, ExistingLanEnabled: Boolean;
 
 function InstallDirectory: String;
 begin
@@ -174,10 +176,19 @@ begin
 #endif
 end;
 
+function ExistingLanChoiceEnabled: Boolean;
+begin
+  Result := LanChoiceInitialized and ExistingLanEnabled;
+end;
+
 procedure InitializeWizard;
 begin
   RequireExistingConfig := True;
-  if MaintenanceMode = 'modify' then AddWorkspacePage;
+  if (MaintenanceMode = 'modify') and (not WizardSilent) then begin
+    // Inno 进入任务页时才创建复选框，按这里读取的初始值选择同名任务项。
+    LanChoiceInitialized := ReadExistingLanChoice(ExistingLanEnabled);
+    AddWorkspacePage;
+  end;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -186,6 +197,10 @@ var
 begin
   Result := '';
   if MaintenanceMode = 'modify' then begin
+    if not LanChoiceInitialized then begin
+      Result := 'Unable to read your existing LAN access setting. Check Mimi Remote diagnostics before running maintenance.';
+      Exit;
+    end;
     // Stop the managed task before changing ingress. The calling agentd CLI
     // remains mapped while the wizard runs; Modify never replaces its binary.
     if not ExecConsoleHidden(AgentExecutable, 'stop', Code) or (Code <> 0) then begin

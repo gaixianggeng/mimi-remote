@@ -1179,11 +1179,8 @@ func makeControlPanelPresentationWithMaintenance(status agentStatus, statusErr e
 	rejected := identityRejected || (errors.As(statusErr, &maintErr) && isMaintenanceIdentityRejection(maintErr.Kind) && maintErr.Kind != maintenanceFailureElevatedSession)
 	brokerBlocked := brokerMissing || rejected
 	firstSetupVisible := firstSetupNeeded || brokerBlocked
-	lanMaintenanceVisible := !firstSetupVisible && canRunLanMaintenance(status, statusErr, preflightPending, brokerMissing, rejected)
-	lanMaintenanceLabel := ""
-	if lanMaintenanceVisible {
-		lanMaintenanceLabel = lanMaintenanceMenuLabel(status)
-	}
+	lanAction := resolveLanMaintenanceAction(status, statusErr, preflightPending, brokerMissing, rejected)
+	lanMaintenanceVisible := lanAction != lanMaintenanceNone
 	presentation := controlPanelPresentation{
 		StateTitle:            "正在检查服务",
 		StateBadge:            "正在检查",
@@ -1206,7 +1203,7 @@ func makeControlPanelPresentationWithMaintenance(status agentStatus, statusErr e
 		FirstSetupEnabled:     firstSetupVisible && !busy,
 		LanMaintenanceVisible: lanMaintenanceVisible,
 		LanMaintenanceEnabled: lanMaintenanceVisible && !busy,
-		LanMaintenanceLabel:   lanMaintenanceLabel,
+		LanMaintenanceLabel:   string(lanAction),
 		RefreshEnabled:        !busy && !brokerBlocked,
 		StartEnabled:          !busy && !brokerBlocked && !status.ProcessOK,
 		RestartEnabled:        !busy && !brokerBlocked && status.ProcessOK,

@@ -23,6 +23,50 @@ begin
   Result := ExecAndCaptureOutput(Filename, Parameters, ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, ResultCode, Output);
 end;
 
+function ReadExistingLanChoice(var Enabled: Boolean): Boolean;
+var
+  Code, I: Integer;
+  Output: TExecOutput;
+  Line, Parameters: String;
+  InNetwork, Found: Boolean;
+begin
+  Result := False;
+  // 显式读取计划任务使用的配置，避免默认路径迁移在用户确认前写入配置。
+  Parameters := 'status --json --config ' + Quote(ExpandConstant('{userappdata}\mimi-remote\config.json'));
+  try
+    if not ExecAndCaptureOutput(AgentExecutable, Parameters, ExpandConstant('{sys}'), SW_HIDE,
+      ewWaitUntilTerminated, Code, Output) then Exit;
+  except
+    Exit;
+  end;
+  if (Code <> 0) or Output.Error then Exit;
+
+  // agentd status 输出缩进 JSON。只接收 network_status 对象内的布尔字段。
+  InNetwork := False;
+  Found := False;
+  for I := 0 to GetArrayLength(Output.StdOut) - 1 do begin
+    Line := Trim(Output.StdOut[I]);
+    if Line = '"network_status": {' then
+      InNetwork := True
+    else if InNetwork then begin
+      if (Line = '},') or (Line = '}') then begin
+        Result := Found;
+        Exit;
+      end;
+      if Pos('"allow_lan":', Line) = 1 then begin
+        if Found then Exit;
+        if (Line = '"allow_lan": true,') or (Line = '"allow_lan": true') then
+          Enabled := True
+        else if (Line = '"allow_lan": false,') or (Line = '"allow_lan": false') then
+          Enabled := False
+        else
+          Exit;
+        Found := True;
+      end;
+    end;
+  end;
+end;
+
 procedure RegisterScheduledTask;
 var
   ResultCode: Integer;

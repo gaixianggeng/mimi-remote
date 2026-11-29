@@ -9,6 +9,37 @@ import (
 	"time"
 )
 
+func TestLanMaintenancePresentationForNetworkStates(t *testing.T) {
+	confirmed := true
+	for _, tc := range []struct {
+		name    string
+		network *networkStatus
+		err     error
+		label   string
+	}{
+		{"disabled", &networkStatus{Mode: "loopback", PolicyChecked: true, PolicyOK: true}, nil, "开启专用局域网访问…"},
+		{"policy violation", &networkStatus{Mode: "lan", AllowLAN: true, PolicyChecked: true}, nil, "修复专用局域网防火墙…"},
+		{"healthy", &networkStatus{Mode: "lan", AllowLAN: true, PolicyChecked: true, PolicyOK: true, FirewallValid: true}, nil, ""},
+		{"unknown", nil, nil, ""},
+		{"not inspected", &networkStatus{Mode: "lan", AllowLAN: true}, nil, ""},
+		{"inspection failed", &networkStatus{Mode: "lan", AllowLAN: true, PolicyChecked: true, PolicyInspectionErr: true}, nil, ""},
+		{"status read failed", &networkStatus{Mode: "loopback", PolicyChecked: true, PolicyOK: true}, errors.New("status read failed"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := agentStatus{Version: "1.2.3", WorkspaceConfirmed: &confirmed, NetworkStatus: tc.network}
+			if action := resolveLanMaintenanceAction(status, tc.err, false, false, false); string(action) != tc.label {
+				t.Fatalf("menu action = %q, want %q", action, tc.label)
+			}
+			visible := tc.label != ""
+			panel := makeControlPanelPresentationWithMaintenance(status, tc.err, false, false, false, false)
+			if panel.LanMaintenanceLabel != tc.label || panel.LanMaintenanceVisible != visible || panel.LanMaintenanceEnabled != visible {
+				t.Fatalf("panel maintenance action = %q, visible=%v enabled=%v; want %q, visible=%v enabled=%v",
+					panel.LanMaintenanceLabel, panel.LanMaintenanceVisible, panel.LanMaintenanceEnabled, tc.label, visible, visible)
+			}
+		})
+	}
+}
+
 func TestControlPanelPresentationForReadyService(t *testing.T) {
 	status := agentStatus{
 		Version:   "1.2.3",

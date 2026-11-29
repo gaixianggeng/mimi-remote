@@ -1,3 +1,4 @@
+using MimiRemote.App.ViewModels;
 using MimiRemote.Core;
 
 // Only platform/context boundaries are replaced. The view models themselves are linked unchanged.
@@ -34,6 +35,7 @@ namespace MimiRemote.App
     {
         internal const string TestInstallDirectory = @"C:\Users\tester\AppData\Local\Programs\Mimi Remote";
         private readonly string? installDirectory;
+        private readonly ClientGateRefresh gateRefresh = new();
         private OnboardingGateState gateState;
 
         public ClientContext(string? installDirectory = TestInstallDirectory)
@@ -46,6 +48,8 @@ namespace MimiRemote.App
         public bool HasAgent { get; set; } = true;
         public MaintenanceRejectionLatch MaintenanceRejectionLatch { get; } = new();
         public bool IsMaintenanceIdentityRejected => MaintenanceRejectionLatch.IsRejected;
+        public bool IsMaintenanceRunning => gateRefresh.IsMaintenanceRunning;
+        internal bool CanRefreshAutomatically => gateRefresh.CanRefreshAutomatically(MaintenanceRejectionLatch);
         public PollingTestAgent Agent { get; }
         public HostStatus Status { get; set; } = new() { ServiceOk = false };
         public OnboardingPreflightReport? LastPreflight { get; private set; }
@@ -68,19 +72,26 @@ namespace MimiRemote.App
 
         public async Task<MaintenanceRunResult> RunMaintenanceAsync(MaintenancePurpose purpose, CancellationToken token = default)
         {
-            var startedAt = MaintenanceRejectionLatch.RejectionVersion;
-            if (RunInstallerMaintenance is not { } run)
+            gateRefresh.BeginMaintenance();
+            MaintenanceRunResult? accepted = null;
+            try
             {
-                var unavailable = MaintenanceRunResult.Failure(MaintenanceFailureKind.UnsignedBuild);
-                return RecordMaintenanceResult(unavailable, startedAt, purpose);
+                var startedAt = MaintenanceRejectionLatch.RejectionVersion;
+                var result = RunInstallerMaintenance is { } run
+                    ? await run(purpose, token)
+                    : MaintenanceRunResult.Failure(MaintenanceFailureKind.UnsignedBuild);
+                // 页面测试的可信夹具默认模拟当前安装目标，显式指定的目录仍参与校验。
+                if (result.BrokerVerified && result.VerifiedInstallDirectory is null)
+                {
+                    result = result with { VerifiedInstallDirectory = installDirectory };
+                }
+                accepted = RecordMaintenanceResult(result, startedAt, purpose);
+                return accepted;
             }
-            var result = await run(purpose, token);
-            // 页面测试的可信夹具默认模拟当前安装目标，显式指定的目录仍参与校验。
-            if (result.BrokerVerified && result.VerifiedInstallDirectory is null)
+            finally
             {
-                result = result with { VerifiedInstallDirectory = installDirectory };
+                gateRefresh.EndMaintenance(accepted?.PostRunPreflight is not null);
             }
-            return RecordMaintenanceResult(result, startedAt, purpose);
         }
 
         private MaintenanceRunResult RecordMaintenanceResult(MaintenanceRunResult result, long startedAt, MaintenancePurpose purpose)
@@ -117,27 +128,17 @@ namespace MimiRemote.App
             }
         }
 
-        public async Task<OnboardingPreflightReport> ReadPreflightAsync(OnboardingPreflightOptions options,
-            Action<OnboardingCheck>? onProgress, CancellationToken cancellationToken)
-        {
-            MaintenanceRejectionLatch.ThrowIfRejected();
-            try
+        public Task<OnboardingPreflightReport> ReadPreflightAsync(OnboardingPreflightOptions options,
+            Action<OnboardingCheck>? onProgress, CancellationToken cancellationToken) =>
+            gateRefresh.ReadAsync(() => Agent.PreflightAsync(options, onProgress, "windows", cancellationToken),
+                UpdateGateFromPreflight, MaintenanceRejectionLatch, cancellationToken);
+
+        internal Task<string> ResolveActivationRouteAsync(bool pairRequested) =>
+            gateRefresh.ResolveActivationRouteAsync(pairRequested, MaintenanceRejectionLatch, () => GateState, async () =>
             {
-                var report = await Agent.PreflightAsync(options, onProgress, "windows", cancellationToken);
-                MaintenanceRejectionLatch.ThrowIfRejected();
-                UpdateGateFromPreflight(report);
-                return report;
-            }
-            catch (MaintenanceFailureException)
-            {
-                throw;
-            }
-            catch (InvalidOperationException error)
-            {
-                UpdateGateFromPreflight(null, (error as OnboardingCliException)?.Diagnostic);
-                throw;
-            }
-        }
+                await ReadPreflightAsync(new OnboardingPreflightOptions { Stage = "setup" }, null, CancellationToken.None);
+                return GateState;
+            });
 
         public Task<HostStatus> ReadStatusAsync(bool runtime = false, bool force = false, CancellationToken token = default)
         {

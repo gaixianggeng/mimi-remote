@@ -1,4 +1,5 @@
 using System.Reflection;
+using MimiRemote.App.ViewModels;
 using MimiRemote.Core;
 
 namespace MimiRemote.App;
@@ -17,13 +18,13 @@ public sealed class ClientContext : IDisposable
     private readonly SemaphoreSlim changes = new(1, 1);
     private OnboardingGateState gateState;
     private bool gateInitialized;
-    private int activeMaintenanceRuns;
+    private readonly ClientGateRefresh gateRefresh = new();
 
     public bool Preview { get; }
-    public bool IsMaintenanceRunning => Volatile.Read(ref activeMaintenanceRuns) > 0;
+    public bool IsMaintenanceRunning => gateRefresh.IsMaintenanceRunning;
+    internal bool CanRefreshAutomatically => gateRefresh.CanRefreshAutomatically(MaintenanceRejectionLatch);
     public MaintenanceRejectionLatch MaintenanceRejectionLatch { get; } = new();
     public bool IsMaintenanceIdentityRejected => MaintenanceRejectionLatch.IsRejected;
-    private long gateRequest;
     internal DesktopPreferences Preferences { get; } = DesktopPreferences.Load();
     public Action Quit { get; set; } = () => { };
     public ClientBuild Build { get; } = ClientBuild.Parse(typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion);
@@ -70,21 +71,20 @@ public sealed class ClientContext : IDisposable
 
     public async Task<MaintenanceRunResult> RunMaintenanceAsync(MaintenancePurpose purpose, CancellationToken token = default)
     {
-        var startedAt = MaintenanceRejectionLatch.RejectionVersion;
-        if (RunInstallerMaintenance is not { } run)
-        {
-            var unavailable = MaintenanceRunResult.Failure(MaintenanceFailureKind.UnsignedBuild);
-            return RecordMaintenanceResult(unavailable, startedAt, purpose);
-        }
-        Interlocked.Increment(ref activeMaintenanceRuns);
+        gateRefresh.BeginMaintenance();
+        MaintenanceRunResult? accepted = null;
         try
         {
-            var result = await run(purpose, token);
-            return RecordMaintenanceResult(result, startedAt, purpose);
+            var startedAt = MaintenanceRejectionLatch.RejectionVersion;
+            var result = RunInstallerMaintenance is { } run
+                ? await run(purpose, token)
+                : MaintenanceRunResult.Failure(MaintenanceFailureKind.UnsignedBuild);
+            accepted = RecordMaintenanceResult(result, startedAt, purpose);
+            return accepted;
         }
         finally
         {
-            Interlocked.Decrement(ref activeMaintenanceRuns);
+            gateRefresh.EndMaintenance(accepted?.PostRunPreflight is not null);
         }
     }
 
@@ -149,49 +149,24 @@ public sealed class ClientContext : IDisposable
         VerifiedCapability = capability == OnboardingSchema.DoctorFixCapability ? capability : null;
     }
 
-    public async Task<OnboardingPreflightReport> ReadPreflightAsync(OnboardingPreflightOptions options,
-        Action<OnboardingCheck>? onProgress, CancellationToken cancellationToken)
-    {
-        MaintenanceRejectionLatch.ThrowIfRejected();
-        var request = ++gateRequest;
-        try
-        {
-            var report = await Agent.PreflightAsync(options, onProgress, "windows", cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            MaintenanceRejectionLatch.ThrowIfRejected();
-            if (request != gateRequest)
-            {
-                throw new OperationCanceledException("已有更新的预检结果。", cancellationToken);
-            }
-            UpdateGateFromPreflight(report);
-            return report;
-        }
-        catch (MaintenanceFailureException)
-        {
-            throw;
-        }
-        catch (Exception error) when (error is InvalidOperationException or InvalidDataException or IOException
-            or TimeoutException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (request != gateRequest)
-            {
-                throw new OperationCanceledException("已有更新的预检结果。", error, cancellationToken);
-            }
-            UpdateGateFromPreflight(null, (error as OnboardingCliException)?.Diagnostic);
-            throw;
-        }
-    }
+    public Task<OnboardingPreflightReport> ReadPreflightAsync(OnboardingPreflightOptions options,
+        Action<OnboardingCheck>? onProgress, CancellationToken cancellationToken) =>
+        gateRefresh.ReadAsync(() => Agent.PreflightAsync(options, onProgress, "windows", cancellationToken),
+            UpdateGateFromPreflight, MaintenanceRejectionLatch, cancellationToken);
+
+    internal Task<string> ResolveActivationRouteAsync(bool pairRequested, CancellationToken token) =>
+        gateRefresh.ResolveActivationRouteAsync(pairRequested, MaintenanceRejectionLatch,
+            () => GateState, () => RefreshGateAsync(token));
 
     public async Task<OnboardingGateState> RefreshGateAsync(CancellationToken token = default)
     {
+        if (IsMaintenanceRunning || IsMaintenanceIdentityRejected)
+        {
+            return gateState;
+        }
         if (Preview)
         {
             UpdateGateFromPreflight(null, null);
-            return gateState;
-        }
-        if (IsMaintenanceIdentityRejected)
-        {
             return gateState;
         }
         if (agent is null)

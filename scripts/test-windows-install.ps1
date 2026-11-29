@@ -271,8 +271,8 @@ try {
     Remove-Item -LiteralPath $receiptDir -Recurse -Force
 }
 
-# Compile both Inno entry points on the native Windows runner. The fixture
-# contains no runnable payload and no setup/uninstall program is executed.
+# Compile both Inno entry points on the native Windows runner, then exercise
+# Modify with simulated broker and registry calls in a separate fixture.
 if ($env:OS -eq 'Windows_NT') {
     $compiler = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
     if (-not $compiler) { $compiler = Join-Path "${env:ProgramFiles(x86)}" 'Inno Setup 6\ISCC.exe' }
@@ -291,7 +291,105 @@ if ($env:OS -eq 'Windows_NT') {
         Copy-Item -LiteralPath $icon -Destination (Join-Path $fixture 'mimi-remote.ico')
         & $compiler '/Q' '/DMyAppVersion=0.0.0' "/DSourceDir=$fixture" "/DOutputDir=$fixture" '/DMyOutputBaseFilename=fixture' $iss
         if ($LASTEXITCODE -ne 0) { throw 'Main Inno compilation failed.' }
+
+        # Keep the real wizard, preparation and apply handlers. The fixture runs
+        # the interactive code path with Inno driving the pages noninteractively.
+        $fixtureStubs = @'
+function LanCase: String;
+begin
+  Result := ExpandConstant('{param:LANCASE|}');
+end;
+
+function ReadFixtureMarker(var Marker: Cardinal): Boolean;
+begin
+  Marker := 1;
+  Result := LanCase = 'manual-off';
+end;
+
+function CaptureFixtureOutput(const Filename, Params, WorkingDir: String; const ShowCmd: Integer;
+  const Wait: TExecWait; var Code: Integer; var Output: TExecOutput): Boolean;
+begin
+  Result := True;
+  Code := 0;
+  Output.Error := False;
+  if (Filename = AgentExecutable) and
+     (Params = 'status --json --config "' + ExpandConstant('{userappdata}\mimi-remote\config.json') + '"') then begin
+    Log('LAN fixture: read');
+    Output.StdOut := ['{', '  "network_status": {', '    "allow_lan": true,', '    "policy_checked": false', '  }', '}'];
+    if LanCase = 'keep-off' then Output.StdOut[2] := '    "allow_lan": false,';
+    if LanCase = 'unknown' then Output.StdOut[2] := '    "mode": "unknown",';
+    if LanCase = 'read-failed' then Code := 1;
+  end else if Params = 'stop' then Log('LAN fixture: stop')
+  else if Pos(' -HostPath ', Params) > 0 then Log('LAN fixture: register')
+  else if Params = 'installer-maintenance workspace-confirmed' then Log('LAN fixture: workspace')
+  else if Params = 'installer-maintenance disable-lan' then Log('LAN fixture: disable-lan')
+  else if Pos(' -Mode ValidateNetwork', Params) > 0 then Log('LAN fixture: network')
+  else if Pos(' -Mode Validate', Params) > 0 then Log('LAN fixture: firewall')
+  else if Pos('up --installer-bootstrap --lan-enabled=true ', Params) = 1 then Log('LAN fixture: bootstrap true')
+  else if Pos('up --installer-bootstrap --lan-enabled=false ', Params) = 1 then Log('LAN fixture: bootstrap false')
+  else begin
+    Log('LAN fixture: unexpected command');
+    Code := 1;
+  end;
+end;
+'@
+        $fixtureCommon = $common.Replace('ExecAndCaptureOutput(', 'CaptureFixtureOutput(').Replace('not WizardSilent', 'True')
+        $fixtureCommon = $fixtureCommon -replace "(?m)^  ExtractTemporaryFile\('[^']+'\);\r?\n", ''
+        $fixtureCommon = $fixtureCommon.Replace('RegQueryDWordValue(HKCU, ProductRegistryKey, FirewallMarkerName, Marker)', 'ReadFixtureMarker(Marker)')
+        $fixtureCommon = $fixtureCommon.Replace('RegWriteDWordValue(HKCU, ProductRegistryKey, FirewallMarkerName, 1)', "Log('LAN fixture: write rule marker')")
+        $fixtureCommon = $fixtureCommon.Replace('RegDeleteValue(HKCU, ProductRegistryKey, FirewallMarkerName)', "Log('LAN fixture: delete rule marker')")
+        $fixtureCommon = $fixtureCommon.Replace('RegDeleteValue(HKCU, ProductRegistryKey, PendingBootstrapName)', "Log('LAN fixture: delete bootstrap marker')")
+        if ($fixtureCommon -match '\b(?:Exec|ShellExec|ExecAndCaptureOutput|Reg\w+)\s*\(') {
+            throw 'LAN fixture must replace all direct process and registry calls.'
+        }
+        $fixtureInitialize = @'
+function InitializeSetup: Boolean;
+begin
+  MaintenanceMode := 'modify';
+  SourceDirectory := ExpandConstant('{src}');
+  PinnedAgentPath := SourceDirectory + '\fixture-agent.exe';
+  Result := True;
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if CurPageID <> wpSelectTasks then Exit;
+  if WizardIsTaskSelected('lanfirewall') then Log('LAN fixture: selected')
+  else Log('LAN fixture: unselected');
+  if LanCase = 'manual-off' then WizardSelectTasks('!lanfirewall');
+end;
+
+'@
+        $fixtureCode = $maintenance.Substring($maintenance.IndexOf('[Code]'))
+        $fixtureCode = $fixtureCode.Substring(0, $fixtureCode.IndexOf('function InitializeSetup: Boolean;')) +
+            $fixtureInitialize + $fixtureCode.Substring($fixtureCode.IndexOf('function ExistingLanChoiceEnabled: Boolean;'))
+        $fixtureCode = $fixtureCode.Replace('#include "installer-common.iss"', "$fixtureStubs`n$fixtureCommon")
+        $fixtureCode = $fixtureCode.Replace('not WizardSilent', 'True').Replace('not IsAdmin', 'True')
+        $fixtureHeader = $maintenance.Substring(0, $maintenance.IndexOf('[Files]')).Replace('AppId=MimiRemoteMaintenance', 'AppId=MimiRemoteLanTest')
+        $fixtureHeader = $fixtureHeader.Replace('OutputBaseFilename=Mimi-Remote-Maintenance', 'OutputBaseFilename=lan-choices')
+        $lanScript = Join-Path $fixture 'lan-choices.iss'
+        ($fixtureHeader + $fixtureCode) | Set-Content -LiteralPath $lanScript -Encoding utf8BOM
+        & $compiler '/Q' '/DMyAppVersion=0.0.0' "/DOutputDir=$fixture" '/DSignedMaintenance=1' "/DCommandInclude=$commandInclude" $lanScript
+        if ($LASTEXITCODE -ne 0) { throw 'Modify LAN fixture compilation failed.' }
+
+        $expectedEvents = [ordered]@{
+            'keep-on' = 'read,selected,stop,register,workspace,network,firewall,bootstrap true,delete bootstrap marker'
+            'manual-off' = 'read,selected,stop,register,disable-lan,delete rule marker,bootstrap false,delete bootstrap marker'
+            'keep-off' = 'read,unselected,stop,register,bootstrap false,delete bootstrap marker'
+            'read-failed' = 'read,unselected'
+            'unknown' = 'read,unselected'
+        }
+        foreach ($case in $expectedEvents.Keys) {
+            $caseLog = Join-Path $fixture "$case.log"
+            $run = Start-Process -FilePath (Join-Path $fixture 'lan-choices.exe') -ArgumentList @(
+                '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LANCASE=$case", "/LOG=`"$caseLog`"") -PassThru -Wait
+            $log = Get-Content -LiteralPath $caseLog -Raw
+            $events = [regex]::Matches($log, 'LAN fixture: ([^\r\n]+)') | ForEach-Object { $_.Groups[1].Value }
+            $expectedExit = if ($case -in @('read-failed', 'unknown')) { 7 } else { 0 }
+            if ($run.ExitCode -ne $expectedExit -or ($events -join ',') -ne $expectedEvents[$case]) {
+                throw "Modify LAN case '$case' returned $($run.ExitCode) with events: $($events -join ',')"
+            }
+        }
     } finally { Remove-Item -LiteralPath $fixture -Recurse -Force }
 }
-# Static-only acceptance: do not invoke Setup.exe or schtasks.exe, so no real user task or firewall rule is created.
-Write-Host 'Windows installer static/dry-run acceptance passed; no scheduled task or firewall rule was created.'
+Write-Host 'Windows installer acceptance passed; no scheduled task or firewall rule was created.'

@@ -827,6 +827,67 @@ public sealed class WindowsMaintenanceTests
         Assert.DoesNotContain(ticket.PairUrl, qrPayloads);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WindowActivationUsesExistingGateDuringMaintenanceAndAfterNonterminalFailure(bool pairRequested)
+    {
+        var context = new ClientContext();
+        var pending = new TaskCompletionSource<MaintenanceRunResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        context.RunInstallerMaintenance = (_, _) => pending.Task;
+        context.Agent.PreflightHandler = (opts, _, _) => Task.FromResult(BuildSetupReport(opts.Stage, workspaceConfirmed: false));
+        using var model = new SetupViewModel(context);
+        await model.SetActiveAsync(true);
+        var previous = context.LastPreflight;
+        var calls = context.Agent.Calls.Count;
+        context.Agent.PreflightHandler = (opts, _, _) => Task.FromResult(BuildSetupReport(opts.Stage, workspaceConfirmed: true));
+
+        var maintenance = model.ConfirmWorkspaceViaMaintenanceCommand.ExecuteAsync(null);
+        Assert.Equal(OnboardingNavigationGate.RouteSetup, await context.ResolveActivationRouteAsync(pairRequested));
+        pending.SetResult(MaintenanceRunResult.Failure(MaintenanceFailureKind.UacCancelled));
+        await maintenance;
+        Assert.False(context.IsMaintenanceIdentityRejected);
+        Assert.Equal(OnboardingNavigationGate.RouteSetup, await context.ResolveActivationRouteAsync(pairRequested));
+        Assert.Same(previous, context.LastPreflight);
+        Assert.Equal(calls, context.Agent.Calls.Count);
+
+        await model.RefreshCommand.ExecuteAsync(null);
+        Assert.Equal(OnboardingGateState.Confirmed, context.GateState);
+        Assert.Equal(calls + 1, context.Agent.Calls.Count);
+        Assert.Equal(pairRequested ? OnboardingNavigationGate.RoutePair : OnboardingNavigationGate.RouteSessions,
+            await context.ResolveActivationRouteAsync(pairRequested));
+        Assert.Equal(calls + 2, context.Agent.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MaintenanceInvalidatesLatePreflightSuccessAndFailure(bool lateFailure)
+    {
+        var context = new ClientContext();
+        var pending = new TaskCompletionSource<OnboardingPreflightReport>(TaskCreationOptions.RunContinuationsAsynchronously);
+        context.Agent.PreflightHandler = (_, _, _) => pending.Task;
+        var verified = BuildSetupReport("setup", workspaceConfirmed: true);
+        context.RunInstallerMaintenance = (_, _) => Task.FromResult(MaintenanceRunResult.Success(
+            new HostStatus { Version = "1.2.3", WorkspaceConfirmed = true }, "配置已确认。", verified));
+
+        var ordinary = context.ReadPreflightAsync(new OnboardingPreflightOptions { Stage = "setup" }, null, CancellationToken.None);
+        await context.RunMaintenanceAsync(MaintenancePurpose.ConfirmWorkspace);
+        if (lateFailure)
+        {
+            pending.SetException(new IOException("旧预检读取失败。"));
+        }
+        else
+        {
+            pending.SetResult(BuildSetupReport("setup", workspaceConfirmed: false));
+        }
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => ordinary);
+        Assert.Same(verified, context.LastPreflight);
+        Assert.Null(context.LastPreflightError);
+        Assert.Equal(OnboardingGateState.Confirmed, context.GateState);
+    }
+
     [Fact]
     public async Task SetupViewModelSuppressesWizardReturnPreflightAcrossFocusRoundTripWhenRejectedOrMissingPreflight()
     {
@@ -849,6 +910,8 @@ public sealed class WindowsMaintenanceTests
         await rejectModel.WhenIdle;
 
         Assert.True(rejectContext.IsMaintenanceIdentityRejected);
+        Assert.Equal(OnboardingNavigationGate.RouteSetup, await rejectContext.ResolveActivationRouteAsync(pairRequested: false));
+        Assert.Equal(OnboardingNavigationGate.RouteSetup, await rejectContext.ResolveActivationRouteAsync(pairRequested: true));
         Assert.Equal(callsBeforeReject, rejectContext.Agent.Calls.Count);
         Assert.True(rejectModel.HasMaintenanceDownloadFallback);
         Assert.True(rejectModel.Failed);
