@@ -4,15 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
 	"strings"
 
 	"github.com/gaixianggeng/mimi-remote/internal/agybridge"
-	"github.com/gaixianggeng/mimi-remote/internal/claudebridge"
 	"github.com/gaixianggeng/mimi-remote/internal/config"
 )
 
@@ -73,16 +70,6 @@ func ConfigureAgy(
 	requested AgyActivationPreference,
 	restoreEnabled *bool,
 ) (AgyConfigurationResult, error) {
-	return configureAgyWithCandidates(ctx, configPath, requested, restoreEnabled, agyExecutableCandidates)
-}
-
-func configureAgyWithCandidates(
-	ctx context.Context,
-	configPath string,
-	requested AgyActivationPreference,
-	restoreEnabled *bool,
-	candidates func(string) []string,
-) (AgyConfigurationResult, error) {
 	requested, err := ParseAgyActivationPreference(string(requested))
 	if err != nil {
 		return AgyConfigurationResult{}, err
@@ -91,15 +78,7 @@ func configureAgyWithCandidates(
 	if err != nil {
 		return AgyConfigurationResult{}, err
 	}
-	info, err := os.Lstat(cfgPath)
-	if err != nil {
-		return AgyConfigurationResult{}, fmt.Errorf("读取配置文件状态失败：%w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return AgyConfigurationResult{}, fmt.Errorf("配置文件必须是 regular file，不能是目录或符号链接")
-	}
-
-	original, err := os.ReadFile(cfgPath)
+	original, err := readPrivateConfig(cfgPath)
 	if err != nil {
 		return AgyConfigurationResult{}, fmt.Errorf("读取配置文件失败：%w", err)
 	}
@@ -162,7 +141,7 @@ func configureAgyWithCandidates(
 				Message: "Antigravity 实验通道已关闭；后续启动不会自动重新启用。",
 			}
 		case AgyActivationAuto, AgyActivationEnabled:
-			preflight = preflightAgy(ctx, cfg, candidates(cfg.Agy.Env[agybridge.AgyBinaryEnvKey]))
+			preflight = preflightAgy(ctx, cfg)
 			result.AgyBin = preflight.AgyBin
 			result.AgyVersion = preflight.AgyVersion
 			result.LoggedIn = preflight.LoggedIn
@@ -183,11 +162,7 @@ func configureAgyWithCandidates(
 	if err != nil {
 		return AgyConfigurationResult{}, err
 	}
-	targetAgyBin := currentAgyBin
-	if targetEnabled && preflight.AgyBin != "" {
-		targetAgyBin = preflight.AgyBin
-	}
-	if err := encodeAgyDocument(agyDoc, targetEnabled, targetPreference, targetAgyBin); err != nil {
+	if err := encodeAgyDocument(agyDoc, targetEnabled, targetPreference, currentAgyBin); err != nil {
 		return AgyConfigurationResult{}, err
 	}
 	appliedState, err := agyModuleState(agyDoc)
@@ -216,7 +191,7 @@ func configureAgyWithCandidates(
 	result.Preference = targetPreference
 	result.Applied = appliedState
 	result.Changed = changed
-	result.RestartRequired = currentEnabled != targetEnabled || currentAgyBin != targetAgyBin
+	result.RestartRequired = currentEnabled != targetEnabled
 	result.AgyBin = preflight.AgyBin
 	result.AgyVersion = preflight.AgyVersion
 	result.LoggedIn = preflight.LoggedIn
@@ -234,14 +209,7 @@ func RestoreAgy(configPath string, previous AgyConfigurationResult) (AgyConfigur
 	if err != nil {
 		return AgyConfigurationResult{}, err
 	}
-	info, err := os.Lstat(cfgPath)
-	if err != nil {
-		return AgyConfigurationResult{}, fmt.Errorf("读取配置文件状态失败：%w", err)
-	}
-	if !info.Mode().IsRegular() {
-		return AgyConfigurationResult{}, fmt.Errorf("配置文件必须是 regular file，不能是目录或符号链接")
-	}
-	original, err := os.ReadFile(cfgPath)
+	original, err := readPrivateConfig(cfgPath)
 	if err != nil {
 		return AgyConfigurationResult{}, fmt.Errorf("读取配置文件失败：%w", err)
 	}
@@ -322,7 +290,7 @@ func RestoreAgy(configPath string, previous AgyConfigurationResult) (AgyConfigur
 	}, nil
 }
 
-func preflightAgy(ctx context.Context, cfg config.Config, candidates []string) agyPreflightResult {
+func preflightAgy(ctx context.Context, cfg config.Config) agyPreflightResult {
 	adapterBin, ok := agybridge.ResolveBinary(cfg.Agy.AdapterBin)
 	if !ok {
 		return agyPreflightResult{
@@ -339,50 +307,15 @@ func preflightAgy(ctx context.Context, cfg config.Config, candidates []string) a
 		}
 	}
 
-	bestBin := ""
-	bestVersion := ""
-	seen := map[string]bool{}
-	for _, candidate := range candidates {
-		trimmed := strings.TrimSpace(candidate)
-		if trimmed == "" {
-			continue
-		}
-		resolved := trimmed
-		if !filepath.IsAbs(resolved) {
-			found, lookErr := exec.LookPath(resolved)
-			if lookErr != nil {
-				continue
-			}
-			resolved = found
-		}
-		if seen[resolved] {
-			continue
-		}
-		seen[resolved] = true
-		version, verErr := agybridge.AgyVersion(ctx, resolved, env)
-		if verErr != nil {
-			continue
-		}
-		if bestVersion == "" || claudebridge.Compare(version, bestVersion) > 0 {
-			bestBin = resolved
-			bestVersion = version
-		}
+	candidate, err := ResolveRuntime(ctx, AgyRuntime(cfg.Agy, caps.Agy.MinimumVersion, env))
+	bestBin, bestVersion := candidate.Path, candidate.Version
+	if errors.Is(err, ErrRuntimeIncompatible) {
+		return agyPreflightResult{AgyBin: bestBin, AgyVersion: bestVersion, Reason: "agy_unsupported",
+			Message: agybridge.AgyUpgradeMessage(bestVersion, caps.Agy.MinimumVersion)}
 	}
-	if bestBin == "" {
-		return agyPreflightResult{
-			Reason:  "agy_missing",
-			Message: "未检测到 Antigravity CLI (agy)。请先在电脑安装 agy 并完成登录。",
-		}
+	if err != nil {
+		return agyPreflightResult{Reason: "agy_missing", Message: "未检测到可用的 Antigravity CLI (agy)。请检查配置的路径或安装 agy。"}
 	}
-	if !caps.AgySupported(bestVersion) {
-		return agyPreflightResult{
-			AgyBin:     bestBin,
-			AgyVersion: bestVersion,
-			Reason:     "agy_unsupported",
-			Message:    agybridge.AgyUpgradeMessage(bestVersion, caps.Agy.MinimumVersion),
-		}
-	}
-
 	authState, authMsg := agybridge.CheckAgyAuthStatus(ctx, bestBin, env)
 	switch authState {
 	case agybridge.AgyAuthSignedOut:
