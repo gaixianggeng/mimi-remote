@@ -18,39 +18,68 @@ def main():
     # additional dependencies that the production binary does not use.
     template = (
         '{{.ImportPath}}|{{join .Deps " "}}|'
-        '{{join .TestImports " "}} {{join .XTestImports " "}}|'
-        '{{join .GoFiles " "}} {{join .CgoFiles " "}} '
-        '{{join .TestGoFiles " "}} {{join .XTestGoFiles " "}}'
+        '{{join .TestImports " "}} {{join .XTestImports " "}}'
     )
     listing = subprocess.check_output(
         ["go", "list", "-f", template, "./cmd/...", "./internal/..."], text=True
     )
     dependencies = {}
     test_imports = {}
-    darwin_packages = set()
     for line in listing.splitlines():
-        package, imports, tests, files = line.split("|")
+        package, imports, tests = line.split("|")
         dependencies[package] = set(imports.split())
         test_imports[package] = tests.split()
-        if any("_darwin_" in name or name.endswith("_darwin.go") for name in files.split()):
-            darwin_packages.add(package)
 
     changed = set()
     targets = set()
     for path in paths:
-        if path.startswith(("cmd/", "internal/")) and path.endswith(".go"):
-            if path.endswith(("_windows.go", "_windows_test.go", "_linux.go", "_linux_test.go")):
-                continue
-            directory = path.split("/testdata/")[0] if "/testdata/" in path else str(PurePosixPath(path).parent)
+        if path == "internal/httpapi/testdata/codex-protocol/README.md":
+            continue
+        if path.startswith(("cmd/", "internal/")):
+            directory, testdata, _ = path.partition("/testdata/")
+            if not testdata:
+                if not path.endswith(".go") or path.endswith(
+                    ("_windows.go", "_windows_test.go", "_linux.go", "_linux_test.go")
+                ):
+                    continue
+                directory = str(PurePosixPath(path).parent)
             package = f"{module}/{directory}"
             if package in dependencies:
                 targets.add(package)
-                if not path.endswith("_test.go") and "/testdata/" not in path:
+                if not testdata and not path.endswith("_test.go"):
                     changed.add(package)
         elif path.startswith((".github/workflows/", ".github/actions/")) or path in {
             "scripts/check-pr-gate.sh", "scripts/ci-pr-scope.sh", "scripts/test-darwin-go.py"
         }:
-            targets.update(darwin_packages)
+            # 共享 Go 文件中的 runtime.GOOS 分支也需要在 macOS 验证。
+            targets.update(dependencies)
+        else:
+            # 包外输入只运行直接读取它的测试，不扩展到下游调用方。
+            if path in {
+                "contracts/file-references/detector-cases.json",
+                "contracts/mimi-protocol/fixtures/version-current.json",
+                "contracts/mimi-protocol/fixtures/client-matrix.json",
+                "contracts/mimi-protocol/fixtures/critical-journey.json",
+            } or (
+                path.startswith((
+                    "scripts/testdata/all-runtimes-phase0/accepted/",
+                    "scripts/testdata/all-runtimes-phase0/malformed/",
+                ))
+                and path.endswith(".json")
+            ):
+                test_packages = ("internal/httpapi",)
+            elif path == "contracts/harness-native/fixtures/stream/mux-carrier.json":
+                test_packages = ("internal/harnessclient", "internal/httpapi")
+            elif path.startswith("contracts/host-cli/") and path.endswith((".json", ".ndjson")):
+                test_packages = ("cmd/mimi-remote-tray", "internal/httpapi")
+            elif path == "scripts/history-sync-regression.sh":
+                test_packages = ("internal/tailscaleinfo",)
+            else:
+                continue
+            for package in test_packages:
+                package_path = f"{module}/{package}"
+                if package_path in dependencies:
+                    targets.add(package_path)
     if args.all or paths.intersection({"go.mod", "go.sum"}):
         targets.update(dependencies)
     for package, imports in dependencies.items():
