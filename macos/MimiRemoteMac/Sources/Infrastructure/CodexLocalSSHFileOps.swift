@@ -197,30 +197,56 @@ extension CodexLocalSSHConfigurator {
 
     func ensureMimiSSHDirectory() throws -> FileIdentity? {
         let label = "~/.ssh/mimi"
+        if try existingMimiSSHDirectoryIsSafe() { return nil }
         let parentFD = try openVerifiedParentDirectoryFD(for: mimiSSHDirectory, label: label)
         defer { Darwin.close(parentFD) }
         let name = Self.mimiDirectoryName
-        guard Darwin.mkdirat(parentFD, name, 0o700) == 0 else {
-            let err = errno
-            if err == EEXIST, let info = try validateDirectoryIfPresent(mimiSSHDirectory, label: label) {
-                try ensureNotGroupOrWorldWritable(info, label: label, reason: "请核对目录权限后重试。")
-                return nil
-            }
-            throw ConfigError.fileOperationFailed("无法创建 \(label)：\(Self.posixErrorMessage(err))")
+        // 先在独占的私有名称上核验并设置权限，再无覆盖发布到公共名称。
+        let stagingName = ".mimi-directory-\(UUID().uuidString)"
+        guard Darwin.mkdirat(parentFD, stagingName, 0o700) == 0 else {
+            throw ConfigError.fileOperationFailed("无法创建 \(label) 的暂存目录：\(Self.posixErrorMessage())")
         }
-        let fd = Darwin.openat(parentFD, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+        let fd = Darwin.openat(parentFD, stagingName, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
         guard fd >= 0 else { throw ConfigError.unsafeFileSystemTarget(label) }
         defer { Darwin.close(fd) }
         var opened = stat()
-        var named = stat()
         guard Darwin.fstat(fd, &opened) == 0, opened.st_uid == Darwin.geteuid(),
-              Darwin.fstatat(parentFD, name, &named, AT_SYMLINK_NOFOLLOW) == 0,
-              (named.st_mode & S_IFMT) == S_IFDIR,
-              opened.st_dev == named.st_dev, opened.st_ino == named.st_ino,
-              Darwin.fchmod(fd, 0o700) == 0 else {
+              (opened.st_mode & S_IFMT) == S_IFDIR else {
             throw ConfigError.unsafeFileSystemTarget(label)
         }
-        return FileIdentity(dev: opened.st_dev, ino: opened.st_ino)
+        let identity = FileIdentity(dev: opened.st_dev, ino: opened.st_ino)
+        func matchesDirectory(named name: String) -> Bool {
+            var named = stat()
+            return Darwin.fstatat(parentFD, name, &named, AT_SYMLINK_NOFOLLOW) == 0 && identity.matches(named)
+        }
+        defer {
+            if matchesDirectory(named: stagingName) {
+                _ = Darwin.unlinkat(parentFD, stagingName, AT_REMOVEDIR)
+            }
+        }
+        guard matchesDirectory(named: stagingName), Darwin.fchmod(fd, 0o700) == 0 else {
+            throw ConfigError.unsafeFileSystemTarget(label)
+        }
+        try afterVerifyBeforeCommit?(mimiSSHDirectory)
+        guard matchesDirectory(named: stagingName) else {
+            throw ConfigError.concurrentModification("\(label) 的暂存目录在发布前已被替换。")
+        }
+        guard Darwin.renameatx_np(parentFD, stagingName, parentFD, name, UInt32(RENAME_EXCL)) == 0 else {
+            let err = errno
+            if err == EEXIST, try existingMimiSSHDirectoryIsSafe() { return nil }
+            throw ConfigError.fileOperationFailed("无法发布 \(label)：\(Self.posixErrorMessage(err))")
+        }
+        guard matchesDirectory(named: name) else {
+            throw ConfigError.concurrentModification("\(label) 在发布后已被替换。")
+        }
+        return identity
+    }
+
+    private func existingMimiSSHDirectoryIsSafe() throws -> Bool {
+        let label = "~/.ssh/mimi"
+        guard let info = try validateDirectoryIfPresent(mimiSSHDirectory, label: label) else { return false }
+        try ensureNotGroupOrWorldWritable(info, label: label, reason: "请核对目录权限后重试。")
+        return true
     }
 
     func ensureStateDirectory() throws {
@@ -251,19 +277,46 @@ extension CodexLocalSSHConfigurator {
         }
     }
 
-    /// 归属以独占创建时的身份为准，rmdir 只会移除空目录。
-    func removeOwnedMimiSSHDirectoryIfEmpty(_ identity: FileIdentity?) -> Bool {
-        guard let identity else { return true }
-        guard let parentFD = try? openVerifiedParentDirectoryFD(for: mimiSSHDirectory, label: "~/.ssh/mimi") else {
-            return false
+    enum MimiDirectoryRemoval {
+        case removed, missing, notOwned, notEmpty
+    }
+
+    /// 缺失也要同步父目录，覆盖上次 rmdir 已成功但目录同步失败的重试。
+    func removeOwnedMimiSSHDirectoryIfEmpty(_ identity: FileIdentity) throws -> MimiDirectoryRemoval {
+        let label = "~/.ssh/mimi"
+        if try validateDirectoryIfPresent(sshDirectory, label: "~/.ssh") == nil {
+            let resolvedSSHPath = homeDirectory.resolvingSymlinksInPath().appendingPathComponent(".ssh")
+            let homeFD = try openVerifiedParentDirectoryFD(for: resolvedSSHPath, label: label)
+            defer { Darwin.close(homeFD) }
+            try syncCommittedDirectory(homeFD, label: label)
+            return .missing
         }
+        let parentFD = try openVerifiedParentDirectoryFD(for: mimiSSHDirectory, label: label)
         defer { Darwin.close(parentFD) }
         var st = stat()
         let name = Self.mimiDirectoryName
-        guard Darwin.fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT }
-        guard identity.matches(st) else { return true }
-        guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == Darwin.geteuid() else { return false }
-        return Darwin.unlinkat(parentFD, name, AT_REMOVEDIR) == 0 || errno == ENOENT
+        guard Darwin.fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            let err = errno
+            guard err == ENOENT else {
+                throw ConfigError.fileOperationFailed("无法检查 \(label)：\(Self.posixErrorMessage(err))")
+            }
+            try syncCommittedDirectory(parentFD, label: label)
+            return .missing
+        }
+        guard identity.matches(st), (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == Darwin.geteuid() else {
+            return .notOwned
+        }
+        let err = simulateUnlinkFailure?(label) == true ? EIO :
+            (Darwin.unlinkat(parentFD, name, AT_REMOVEDIR) == 0 ? 0 : errno)
+        switch err {
+        case 0, ENOENT:
+            try syncCommittedDirectory(parentFD, label: label)
+            return err == 0 ? .removed : .missing
+        case ENOTEMPTY, EEXIST:
+            return .notEmpty
+        default:
+            throw ConfigError.fileOperationFailed("无法删除 \(label)：\(Self.posixErrorMessage(err))")
+        }
     }
 
     /// 绝不放宽目录权限：仅当存在 group/other 权限位时收紧（与 0700 做按位与）。

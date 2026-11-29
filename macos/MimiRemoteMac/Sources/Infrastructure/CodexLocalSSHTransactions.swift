@@ -279,6 +279,23 @@ extension CodexLocalSSHConfigurator {
         }
     }
 
+    func cleanupMimiDirectoryAfterStagingFailure(_ identity: FileIdentity) throws {
+        do {
+            _ = try removeOwnedMimiSSHDirectoryIfEmpty(identity)
+        } catch let cleanupError {
+            do {
+                var state = try loadManagedState() ?? ManagedState()
+                if state.mimiDirectoryIdentity != identity {
+                    state.mimiDirectoryIdentity = identity
+                    try saveManagedState(state, invokeHook: false)
+                }
+            } catch {
+                throw ConfigError.fileOperationFailed("\(cleanupError.localizedDescription)；保留目录清理记录失败：\(error.localizedDescription)")
+            }
+            throw cleanupError
+        }
+    }
+
     static func isValidStagedKeyDirectoryName(_ name: String) -> Bool {
         name.hasPrefix(keyStagingDirectoryPrefix) &&
             name.count > keyStagingDirectoryPrefix.count &&
@@ -1004,7 +1021,7 @@ extension CodexLocalSSHConfigurator {
         var residualConfigManaged = false
         var residualMimiConfigVersion: FileVersionFingerprint?
         var residualMimiConfigConflict = false
-        var residualNewKeyManaged = false
+        var residualKeyIdentities: [String: FileIdentity] = [:]
         var residualKnownHostsVersion: FileVersionFingerprint?
         var residualKnownHostsConflict = false
         var residualQuarantinedFiles: [QuarantinedFileArtifact] = []
@@ -1318,8 +1335,8 @@ extension CodexLocalSSHConfigurator {
         }
 
         // 5. 按发布快照隔离回滚本次新建的密钥文件（绝不删外部替换的同名文件，隔离前先入账）。
-        //    遇到快照冲突（例如仅权限被改为 0400）或 I/O 失败时，均保留密钥归属记录，保证 Remove 仍可按密码学指纹核验并清理。
-        if rollback.createdPrivateKey, let snapshot = rollback.createdPrivateKeySnapshot {
+        //    只记录原发布 inode，重试时仍可清理仅改过权限的密钥，但不会认领相同字节的替换文件。
+        if rollback.createdPrivateKey, let snapshot = rollback.createdPrivateKeySnapshot, let info = snapshot.info {
             do {
                 try removeFileMatchingSnapshot(
                     privateKeyURL,
@@ -1330,14 +1347,14 @@ extension CodexLocalSSHConfigurator {
                     clearQuarantine: clearRollbackQuarantine
                 )
             } catch ConfigError.conflictingKeyFiles {
-                residualNewKeyManaged = true
+                residualKeyIdentities[Self.keyFileName] = FileIdentity(dev: info.dev, ino: info.ino)
                 failures.append("私钥 \(Self.keyFileName) 在回滚前权限或内容发生变化，已保留未删除与归属记录")
             } catch {
-                residualNewKeyManaged = true
+                residualKeyIdentities[Self.keyFileName] = FileIdentity(dev: info.dev, ino: info.ino)
                 failures.append("未能回滚新建私钥 \(Self.keyFileName)（\(error.localizedDescription)）")
             }
         }
-        if rollback.createdPublicKey, let snapshot = rollback.createdPublicKeySnapshot {
+        if rollback.createdPublicKey, let snapshot = rollback.createdPublicKeySnapshot, let info = snapshot.info {
             do {
                 try removeFileMatchingSnapshot(
                     publicKeyURL,
@@ -1348,15 +1365,13 @@ extension CodexLocalSSHConfigurator {
                     clearQuarantine: clearRollbackQuarantine
                 )
             } catch ConfigError.conflictingKeyFiles {
-                residualNewKeyManaged = true
+                residualKeyIdentities["\(Self.keyFileName).pub"] = FileIdentity(dev: info.dev, ino: info.ino)
                 failures.append("公钥 \(Self.keyFileName).pub 在回滚前权限或内容发生变化，已保留未删除与归属记录")
             } catch {
-                residualNewKeyManaged = true
+                residualKeyIdentities["\(Self.keyFileName).pub"] = FileIdentity(dev: info.dev, ino: info.ino)
                 failures.append("未能回滚新建公钥 \(Self.keyFileName).pub（\(error.localizedDescription)）")
             }
         }
-
-        let removedMimiDirectory = removeOwnedMimiSSHDirectoryIfEmpty(rollback.mimiDirectoryIdentity)
 
         // 6. 恢复或保留可撤销状态账本（明确区分已证实归属版本与待处理冲突）。
         if let residualAuthorizedEntry {
@@ -1377,7 +1392,8 @@ extension CodexLocalSSHConfigurator {
         if residualMimiConfigConflict {
             fallbackState.mimiConfigConflict = true
         }
-        if residualNewKeyManaged {
+        if !residualKeyIdentities.isEmpty {
+            fallbackState.pendingKeyIdentities = residualKeyIdentities
             if let fp = rollback.generatedKeyFingerprint { fallbackState.keyFingerprint = fp }
             if let body = rollback.generatedKeyBody { fallbackState.publicKeyBody = body }
         }
@@ -1398,8 +1414,17 @@ extension CodexLocalSSHConfigurator {
             failures.append("未能清理隔离文件 ~/.ssh/mimi/\(artifact.quarantineDirectoryName)")
         }
 
-        if !removedMimiDirectory, !fallbackState.isEmpty {
-            fallbackState.mimiDirectoryIdentity = rollback.mimiDirectoryIdentity
+        if let identity = rollback.mimiDirectoryIdentity {
+            do {
+                switch try removeOwnedMimiSSHDirectoryIfEmpty(identity) {
+                case .removed, .missing: break
+                case .notEmpty, .notOwned:
+                    if !fallbackState.isEmpty { fallbackState.mimiDirectoryIdentity = identity }
+                }
+            } catch {
+                fallbackState.mimiDirectoryIdentity = identity
+                failures.append("未能清理 ~/.ssh/mimi（\(error.localizedDescription)）")
+            }
         }
         if rollbackJournalReadError == nil {
             do {

@@ -312,7 +312,47 @@ extension CodexLocalSSHConfigurator {
         return true
     }
 
-    func recoverAuthorizedKeysSwap(_ artifact: AuthorizedKeysSwapArtifact, journal: AuthorizedKeysSwapJournal) throws -> Bool {
+    func recoverAuthorizedKeysSwapsForRemoval(
+        _ artifacts: [AuthorizedKeysSwapArtifact], journal: AuthorizedKeysSwapJournal
+    ) throws -> (canRevoke: Bool, errors: [ConfigError]) {
+        var errors: [ConfigError] = []
+        for artifact in artifacts.reversed() {
+            var cleanupConfirmed = artifact.confirmedCleanup != nil
+            var journalFailed = false
+            do {
+                let recovered = try recoverAuthorizedKeysSwap(artifact) { identity, update in
+                    do {
+                        try journal(identity, update)
+                        cleanupConfirmed = update?.confirmedCleanup != nil
+                    } catch {
+                        journalFailed = true
+                        throw error
+                    }
+                }
+                guard recovered else {
+                    errors.append(.swapRecoveryUnconfirmed(
+                        "无法解决 ~/.ssh/authorized_keys 的交换冲突，请核对隔离目录 ~/.ssh/\(artifact.directoryName) 与当前授权文件。"
+                    ))
+                    return (false, errors)
+                }
+            } catch let crash as SimulatedHardCrashError {
+                throw crash
+            } catch ConfigError.committedDirectorySyncFailed(let detail) where journalFailed {
+                throw ConfigError.committedDirectorySyncFailed(detail)
+            } catch let error as ConfigError {
+                errors.append(error)
+                // 只有账本已确认无需换回旧文件时，纯清理冲突才不阻断精确撤销。
+                if case .swapRecoveryUnconfirmed = error, cleanupConfirmed, !journalFailed { continue }
+                return (false, errors)
+            } catch {
+                errors.append(.fileOperationFailed(error.localizedDescription))
+                return (false, errors)
+            }
+        }
+        return (true, errors)
+    }
+
+    private func recoverAuthorizedKeysSwap(_ artifact: AuthorizedKeysSwapArtifact, journal: AuthorizedKeysSwapJournal) throws -> Bool {
         let prefix = ".mimi-cas-"
         let name = artifact.directoryName
         let label = "~/.ssh/authorized_keys"

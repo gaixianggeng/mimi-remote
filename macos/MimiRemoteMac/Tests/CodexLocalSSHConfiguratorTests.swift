@@ -1902,6 +1902,98 @@ final class CodexLocalSSHConfiguratorTests: XCTestCase {
         XCTAssertFalse(inspectedAfter.isManaged)
     }
 
+    func testRollbackAndRestartPreserveSameByteReplacementKeys() async throws {
+        let (baseline, _) = makeConfigurator()
+        let keys = [baseline.privateKeyURL, baseline.publicKeyURL]
+        let originals = keys.map { baseline.homeDirectory.appendingPathComponent($0.lastPathComponent) }
+        let (failing, _) = makeConfigurator(beforeAtomicCommit: { url in
+            guard url == baseline.mimiConfigURL else { return }
+            for (key, original) in zip(keys, originals) {
+                try FileManager.default.moveItem(at: key, to: original)
+                try Data(contentsOf: original).write(to: key)
+            }
+            throw CodexLocalSSHConfigurator.ConfigError.fileOperationFailed("模拟密钥发布后配置写入失败")
+        })
+        do {
+            try await failing.configure(verifyConnection: false)
+            XCTFail("配置写入失败时应尝试回滚")
+        } catch CodexLocalSSHConfigurator.ConfigError.fileOperationFailed { }
+
+        let state = try XCTUnwrap(baseline.loadManagedState())
+        for (key, original) in zip(keys, originals) {
+            let recorded = try XCTUnwrap(state.pendingKeyIdentities?[key.lastPathComponent])
+            XCTAssertTrue(recorded.matches(try XCTUnwrap(baseline.captureSnapshot(of: original).info)))
+            XCTAssertFalse(recorded.matches(try XCTUnwrap(baseline.captureSnapshot(of: key).info)))
+            XCTAssertEqual(try Data(contentsOf: key), try Data(contentsOf: original))
+        }
+
+        let (restarted, _) = makeConfigurator()
+        do {
+            try await restarted.remove()
+            XCTFail("重启撤销时应报告同字节替换密钥冲突")
+        } catch CodexLocalSSHConfigurator.ConfigError.conflictingKeyFiles { }
+        for (key, original) in zip(keys, originals) {
+            XCTAssertEqual(try Data(contentsOf: key), try Data(contentsOf: original))
+        }
+    }
+
+    func testConcurrentMimiDirectoryPublicationPreservesExternalPermissions() throws {
+        let (configurator, _) = makeConfigurator(afterVerifyBeforeCommit: { url in
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+            XCTAssertEqual(Darwin.chmod(url.path, 0o755), 0)
+        })
+        _ = try configurator.ensureSSHDirectory()
+        XCTAssertNil(try configurator.ensureMimiSSHDirectory(), "并发创建的目录沿用预建目录语义")
+        XCTAssertEqual(try posixPermissions(of: configurator.mimiSSHDirectory), 0o755)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: configurator.sshDirectory.path), ["mimi"])
+    }
+
+    func testRemovePreservesSameByteConfigInReplacementMimiDirectoryAndRevokesAuthorization() async throws {
+        let (configurator, _) = makeConfigurator()
+        try await configurator.configure(verifyConnection: false)
+        let state = try XCTUnwrap(configurator.loadManagedState())
+        XCTAssertNotNil(state.mimiDirectoryIdentity)
+        let original = tempHome.appendingPathComponent("original-mimi", isDirectory: true)
+        let contents = try Data(contentsOf: configurator.mimiConfigURL)
+        try FileManager.default.moveItem(at: configurator.mimiSSHDirectory, to: original)
+        try FileManager.default.createDirectory(at: configurator.mimiSSHDirectory, withIntermediateDirectories: false)
+        try contents.write(to: configurator.mimiConfigURL)
+
+        try await configurator.remove()
+        XCTAssertEqual(try Data(contentsOf: configurator.mimiConfigURL), contents)
+        XCTAssertEqual(try Data(contentsOf: configurator.authorizedKeysURL), Data())
+        XCTAssertNil(try configurator.loadManagedState())
+    }
+
+    func testRemoveRetriesWhenOnlyOwnedMimiDirectoryCleanupFails() async throws {
+        for syncFailure in [false, true] {
+            let (baseline, _) = makeConfigurator()
+            let label = "~/.ssh/mimi"
+            _ = try baseline.ensureSSHDirectory()
+            let identity = try XCTUnwrap(baseline.ensureMimiSSHDirectory())
+            try baseline.saveManagedState(.init(mimiDirectoryIdentity: identity))
+            let failing = CodexLocalSSHConfigurator(
+                homeDirectory: baseline.homeDirectory,
+                simulateUnlinkFailure: { $0 == label && !syncFailure },
+                simulateSyncFailure: { $0 == label && $1 == .directory && syncFailure }
+            )
+            do {
+                try await failing.remove()
+                XCTFail("仅剩目录时，删除或同步失败也必须报错")
+            } catch let error as CodexLocalSSHConfigurator.ConfigError {
+                switch (syncFailure, error) {
+                case (false, .fileOperationFailed), (true, .committedDirectorySyncFailed): break
+                default: XCTFail("意外的目录清理错误：\(error)")
+                }
+            }
+            XCTAssertEqual(try failing.loadManagedState()?.mimiDirectoryIdentity, identity)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: baseline.mimiSSHDirectory.path), !syncFailure)
+            try await baseline.remove()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: baseline.mimiSSHDirectory.path))
+            XCTAssertNil(try baseline.loadManagedState())
+        }
+    }
+
     // MARK: - Helpers
 
     private func generateRawEd25519Key(at url: URL, comment: String) async throws {

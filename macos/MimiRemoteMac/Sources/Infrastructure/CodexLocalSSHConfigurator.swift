@@ -1137,7 +1137,9 @@ struct CodexLocalSSHConfigurator: Sendable {
             stagedKeyBundle = staged.bundle
             intentState = staged.intentState
         } catch {
-            _ = removeOwnedMimiSSHDirectoryIfEmpty(mimiDirectoryIdentity)
+            if let mimiDirectoryIdentity {
+                try cleanupMimiDirectoryAfterStagingFailure(mimiDirectoryIdentity)
+            }
             throw error
         }
         let plannedAuthEntry = Self.formatManagedAuthorizedKeyEntry(publicKeyBody: stagedKeyBundle.publicKeyBody)
@@ -1620,33 +1622,20 @@ struct CodexLocalSSHConfigurator: Sendable {
 
         if sshDirectorySafe {
             // 必须先恢复实际换下的授权文件，否则仅删 Mimi 行可能让外部已撤销的旧授权继续生效。
-            var canRemoveTrackedAuthorization = true
+            var swapJournalCommitUncertain = false
             let journalSwap: AuthorizedKeysSwapJournal = { identity, artifact in
                 var next = state
                 next.updateAuthorizedKeysSwap(identity, artifact: artifact)
-                try saveManagedState(next, invokeHook: false)
+                do {
+                    try saveManagedState(next, invokeHook: false)
+                } catch ConfigError.committedDirectorySyncFailed(let detail) {
+                    swapJournalCommitUncertain = true
+                    throw ConfigError.committedDirectorySyncFailed(detail)
+                }
                 state = next
             }
-            for artifact in state.authorizedKeysSwaps.reversed() {
-                do {
-                    if try !recoverAuthorizedKeysSwap(artifact, journal: journalSwap) {
-                        errors.append(.swapRecoveryUnconfirmed(
-                            "无法解决 ~/.ssh/authorized_keys 的交换冲突，请核对隔离目录 ~/.ssh/\(artifact.directoryName) 与当前授权文件。"
-                        ))
-                        break
-                    }
-                } catch let crash as SimulatedHardCrashError {
-                    throw crash
-                } catch let error as ConfigError {
-                    canRemoveTrackedAuthorization = false
-                    errors.append(error)
-                    break
-                } catch {
-                    canRemoveTrackedAuthorization = false
-                    errors.append(.fileOperationFailed(error.localizedDescription))
-                    break
-                }
-            }
+            let swapRecovery = try recoverAuthorizedKeysSwapsForRemoval(state.authorizedKeysSwaps, journal: journalSwap)
+            errors.append(contentsOf: swapRecovery.errors)
 
             let persistQuarantinedFile: (QuarantinedFileArtifact) throws -> Void = { artifact in
                 if !state.quarantinedFileArtifacts.contains(artifact) {
@@ -1658,10 +1647,48 @@ struct CodexLocalSSHConfigurator: Sendable {
                 state.quarantinedFileArtifacts.removeAll { $0 == artifact }
             }
 
+            // 清理任何 Mimi 子项前先核对父目录归属。活动授权使用独立的 .ssh 安全检查。
+            var mimiDirSafe = true
+            var mimiDirPresent = false
+            do {
+                let info = try validateDirectoryIfPresent(mimiSSHDirectory, label: "~/.ssh/mimi")
+                if let info, state.mimiDirectoryIdentity?.matches(info) != false {
+                    try ensureNotGroupOrWorldWritable(
+                        info,
+                        label: "~/.ssh/mimi",
+                        reason: "请先手工核对目录内容并在终端执行 chmod 700 ~/.ssh/mimi 后再试。"
+                    )
+                    mimiDirPresent = true
+                } else {
+                    // 目录已被替换时，原目录及其子项已离开托管路径。
+                    if info != nil { state.mimiDirectoryIdentity = nil }
+                    state.pendingKeyIdentities = nil
+                    state.keyFingerprint = nil
+                    state.publicKeyBody = nil
+                    state.stagedKeyArtifacts = []
+                    state.quarantinedFileArtifacts.removeAll { $0.parentScope == "mimi" }
+                    state.mimiConfigVersion = nil
+                    state.mimiConfigConflict = false
+                    state.managedKnownHosts = false
+                    state.knownHostsVersion = nil
+                    state.knownHostsConflict = false
+                }
+            } catch let error as ConfigError {
+                errors.append(error)
+                mimiDirSafe = false
+            } catch {
+                errors.append(.fileOperationFailed(error.localizedDescription))
+                mimiDirSafe = false
+            }
+
             // 0. 崩溃/unlink 失败恢复：优先按已持久化账本核验并清理所有滞留隔离文件，未恢复完成绝不报告移除成功。
             if !state.quarantinedFileArtifacts.isEmpty {
                 var remainingQuarantined: [QuarantinedFileArtifact] = []
                 for artifact in state.quarantinedFileArtifacts {
+                    if artifact.parentScope == "mimi", !mimiDirSafe {
+                        remainingQuarantined.append(artifact)
+                        continue
+                    }
                     do {
                         let cleaned = try recoverQuarantinedFileArtifact(artifact)
                         if !cleaned {
@@ -1680,7 +1707,7 @@ struct CodexLocalSSHConfigurator: Sendable {
 
             // 1. 优先撤销 authorized_keys：读取失败时保留账本，等待下次核验后再改写授权。
             revokeAuthorization: do {
-                guard canRemoveTrackedAuthorization else { break revokeAuthorization }
+                guard swapRecovery.canRevoke else { break revokeAuthorization }
                 let trackedBodies = state.allTrackedAuthorizedKeyBodies
                 let hasTrackedAuthorization = state.authorizedKeyEntry != nil || !trackedBodies.isEmpty
                 switch try probePath(authorizedKeysURL, label: "authorized_keys") {
@@ -1717,46 +1744,13 @@ struct CodexLocalSSHConfigurator: Sendable {
                 }
             } catch let crash as SimulatedHardCrashError {
                 throw crash
+            } catch ConfigError.committedDirectorySyncFailed(let detail) where swapJournalCommitUncertain {
+                // 账本改名已可见，不能用本次撤销前的内存状态覆盖新登记。
+                throw ConfigError.committedDirectorySyncFailed(detail)
             } catch let error as ConfigError {
                 errors.append(error)
             } catch {
                 errors.append(.fileOperationFailed(error.localizedDescription))
-            }
-
-            // 2. 检查 ~/.ssh/mimi 目录，独立安全清理密钥、已登记 inode 暂存产物、mimi/config 与 mimi/known_hosts
-            var mimiDirSafe = true
-            var mimiDirPresent = false
-            do {
-                switch try probePath(mimiSSHDirectory, label: "~/.ssh/mimi") {
-                case .missing:
-                    mimiDirPresent = false
-                    state.mimiDirectoryIdentity = nil
-                    state.pendingKeyIdentities = nil
-                    state.keyFingerprint = nil
-                    state.publicKeyBody = nil
-                    state.stagedKeyArtifacts = []
-                    state.quarantinedFileArtifacts.removeAll { $0.parentScope == "mimi" }
-                    state.mimiConfigVersion = nil
-                    state.mimiConfigConflict = false
-                    state.managedKnownHosts = false
-                    state.knownHostsVersion = nil
-                    state.knownHostsConflict = false
-                case .present:
-                    if let mimiDirInfo = try validateDirectoryIfPresent(mimiSSHDirectory, label: "~/.ssh/mimi") {
-                        try ensureNotGroupOrWorldWritable(
-                            mimiDirInfo,
-                            label: "~/.ssh/mimi",
-                            reason: "请先手工核对目录内容并在终端执行 chmod 700 ~/.ssh/mimi 后再试。"
-                        )
-                    }
-                    mimiDirPresent = true
-                }
-            } catch let error as ConfigError {
-                errors.append(error)
-                mimiDirSafe = false
-            } catch {
-                errors.append(.fileOperationFailed(error.localizedDescription))
-                mimiDirSafe = false
             }
 
             if mimiDirSafe && mimiDirPresent {
@@ -1918,12 +1912,24 @@ struct CodexLocalSSHConfigurator: Sendable {
                     state.managedKnownHosts = true
                     errors.append(.fileOperationFailed(error.localizedDescription))
                 }
+            }
 
-                // 仅清理 Mimi 自己创建的空目录。其他托管项均清理后，可交还仍非空的目录。
-                let identity = state.mimiDirectoryIdentity
-                state.mimiDirectoryIdentity = nil
-                if !removeOwnedMimiSSHDirectoryIfEmpty(identity), !state.isEmpty {
-                    state.mimiDirectoryIdentity = identity
+            if mimiDirSafe, let identity = state.mimiDirectoryIdentity {
+                do {
+                    switch try removeOwnedMimiSSHDirectoryIfEmpty(identity) {
+                    case .removed, .missing:
+                        state.mimiDirectoryIdentity = nil
+                    case .notOwned:
+                        throw ConfigError.concurrentModification("~/.ssh/mimi 在撤销期间已被替换。")
+                    case .notEmpty:
+                        // 其余托管项清理后，可交还含用户文件的目录。
+                        state.mimiDirectoryIdentity = nil
+                        if !state.isEmpty { state.mimiDirectoryIdentity = identity }
+                    }
+                } catch let error as ConfigError {
+                    errors.append(error)
+                } catch {
+                    errors.append(.fileOperationFailed(error.localizedDescription))
                 }
             }
         }
