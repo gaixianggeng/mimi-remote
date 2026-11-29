@@ -29,6 +29,7 @@ type gatewayGlobalListCursor struct {
 type agyGlobalListSearch struct {
 	term          string
 	query         string
+	dirs          []string
 	params        map[string]any
 	matches       []agyGlobalListSearchMatch
 	startCursor   string
@@ -66,7 +67,11 @@ func (p *appServerGatewayPolicy) resolveGlobalListCursorForSearch(params map[str
 	p.mu.Lock()
 	cursor, found := p.globalListCursors[token]
 	p.mu.Unlock()
-	if !found || cursor.query != gatewayAgyGlobalListQuery(p.runtimeID, params) {
+	var query string
+	if search != nil {
+		query = search.query
+	}
+	if !found || cursor.query != query {
 		return fmt.Errorf("thread/list.cursor 已失效或不属于当前授权连接或查询")
 	}
 	if search != nil {
@@ -115,14 +120,11 @@ func (p *appServerGatewayPolicy) storeGlobalListCursorLocked(token string, curso
 	p.globalListCursors[token] = cursor
 }
 
-func gatewayAgyGlobalListQuery(runtimeID string, params map[string]any) string {
-	if agyGlobalThreadListSearchTerm(runtimeID, params) == "" {
-		return ""
-	}
-	return gatewayThreadListQueryFingerprint(gatewayThreadListHistoryParams(runtimeID, params))
+func gatewayAgyGlobalListQuery(runtimeID string, params map[string]any, dirs []string) string {
+	return gatewayThreadListQueryFingerprint(gatewayThreadListHistoryParams(runtimeID, params, dirs))
 }
 
-func (search *agyGlobalListSearch) cursorAfter(row threadListStageACandidate) (string, error) {
+func (search *agyGlobalListSearch) cursorAt(row threadListStageACandidate, inclusive bool) (string, error) {
 	// Agy 的 keyset 游标使用排序时间和 id。按最后返回的命中定位，
 	// 避免丢掉同一个上游页内用于确认续页的额外命中。
 	field := "updatedAt"
@@ -134,9 +136,10 @@ func (search *agyGlobalListSearch) cursorAfter(row threadListStageACandidate) (s
 		return "", fmt.Errorf("Antigravity thread/list 响应缺少有效的排序时间")
 	}
 	cursor, err := json.Marshal(struct {
-		Value float64 `json:"v"`
-		ID    string  `json:"id"`
-	}{Value: *timestamp, ID: row.threadID})
+		Value     float64 `json:"v"`
+		ID        string  `json:"id"`
+		Inclusive bool    `json:"incl,omitempty"`
+	}{Value: *timestamp, ID: row.threadID, Inclusive: inclusive})
 	if err != nil {
 		return "", err
 	}
@@ -187,7 +190,7 @@ func (p *appServerGatewayPolicy) rememberAgySearchClientRequest(id *json.RawMess
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := gatewayRequestIDKey(id)
-	if p.closed || p.agySearchStopped || p.pendingThreads[key].agySearch == nil {
+	if p.closed || p.historyRetired || p.agySearchStopped || p.pendingThreads[key].agySearch == nil {
 		return false
 	}
 	if p.pendingClientRequests == nil {
@@ -195,6 +198,12 @@ func (p *appServerGatewayPolicy) rememberAgySearchClientRequest(id *json.RawMess
 	}
 	p.pendingClientRequests[key] = appServerGatewayPendingClientRequest{method: "thread/list", createdAt: p.now()}
 	return true
+}
+
+func (p *appServerGatewayPolicy) canSendAgyGlobalListContinuation() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.closed && !p.historyRetired && !p.agySearchStopped
 }
 
 func (p *appServerGatewayPolicy) finishAgyGlobalListSearch(key string, seq uint64) {

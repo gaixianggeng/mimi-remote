@@ -22,7 +22,7 @@ import (
 // cursor 记账，两条路径都能命中。
 const appServerGatewayHistoryContinuationMax = 512
 
-func gatewayThreadListHistoryParams(runtimeID string, params map[string]any) map[string]any {
+func gatewayThreadListHistoryParams(runtimeID string, params map[string]any, authorizedDirs []string) map[string]any {
 	safe := sanitizedGatewayThreadListParams(runtimeID, params)
 	if term := agyGlobalThreadListSearchTerm(runtimeID, params); term != "" {
 		// 扫描页长只用于适配器，在途登记仍按客户端页长区分。
@@ -37,6 +37,16 @@ func gatewayThreadListHistoryParams(runtimeID string, params map[string]any) map
 	} else {
 		delete(safe, "searchTerm")
 	}
+	if len(authorizedDirs) > 0 {
+		safe["cwd"] = authorizedDirs
+		if safe["limit"] == nil {
+			safe["limit"] = int64(25)
+		}
+	} else if cwd := gatewayOptionalStringParam(safe, "cwd"); cwd != "" {
+		safe["cwd"] = cwd
+	} else {
+		delete(safe, "cwd")
+	}
 	return safe
 }
 
@@ -50,22 +60,26 @@ func gatewayHistoryRequestTracksContinuation(request appServerGatewayPendingHist
 }
 
 func gatewayHistoryContinuationKey(request appServerGatewayPendingHistoryRequest, cursor string) string {
+	subject := gatewayHistoryBudgetSubject(request)
+	if request.method == "thread/list" {
+		subject = "" // 列表摘要已包含授权范围，与目录参数的原始写法无关。
+	}
 	encoded, _ := json.Marshal([]string{
-		gatewayHistoryBudgetSubject(request), request.method, request.itemsView, request.continuationQuery, cursor,
+		subject, request.method, request.itemsView, request.continuationQuery, cursor,
 	})
 	return string(encoded)
 }
 
-// gatewayThreadListQueryFingerprint 将排序、归档、来源和搜索词等已放行的条件纳入去重和续页键。
+// gatewayThreadListQueryFingerprint 将授权目录、排序、归档、来源和搜索词纳入去重和续页键。
 // 摘要限制常驻键的大小，避免在其中保留搜索原文。
-// 排除的字段不改变查询本身：cursor 单独入键，cwd 已是预算 subject；limit 允许续页调整页长；
+// cursor 单独入键，limit 允许续页调整页长；
 // useStateDbOnly / refreshHistory 只选数据来源与是否重扫——Claude 首页走索引并要求重扫，
 // 续页改为扫描且不再重扫，同一条页链里本来就会变化。
 func gatewayThreadListQueryFingerprint(params map[string]any) string {
 	query := make(map[string]any, len(params))
 	for key, value := range params {
 		switch key {
-		case "cursor", "cwd", "limit", "useStateDbOnly", "refreshHistory":
+		case "cursor", "limit", "useStateDbOnly", "refreshHistory":
 			continue
 		}
 		query[key] = value

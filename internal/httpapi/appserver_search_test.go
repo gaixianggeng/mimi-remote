@@ -64,22 +64,23 @@ func TestThreadListSearchForwardingByRuntime(t *testing.T) {
 
 	for _, tc := range []struct {
 		name       string
-		cwd        func(string) any
+		cwd        func(string, string, string) any
 		wantSearch bool
 		wantError  bool
 	}{
-		{name: "null", cwd: func(string) any { return nil }, wantSearch: true},
-		{name: "directory", cwd: func(dir string) any { return dir }},
-		{name: "directory array", cwd: func(dir string) any { return []string{dir} }},
-		{name: "wrong type", cwd: func(string) any { return true }, wantError: true},
-		{name: "blank directory", cwd: func(string) any { return " " }, wantError: true},
-		{name: "empty array", cwd: func(string) any { return []string{} }, wantError: true},
-		{name: "invalid array", cwd: func(dir string) any { return []any{dir, 42} }, wantError: true},
+		{name: "null", cwd: func(string, string, string) any { return nil }, wantSearch: true},
+		{name: "directory", cwd: func(dir, _, _ string) any { return dir }},
+		{name: "directory array", cwd: func(dir, browse, _ string) any { return []string{dir, browse} }},
+		{name: "mixed authorization", cwd: func(dir, _, outside string) any { return []string{dir, outside} }, wantError: true},
+		{name: "wrong type", cwd: func(string, string, string) any { return true }, wantError: true},
+		{name: "blank directory", cwd: func(string, string, string) any { return " " }, wantError: true},
+		{name: "empty array", cwd: func(string, string, string) any { return []string{} }, wantError: true},
+		{name: "invalid array", cwd: func(dir, _, _ string) any { return []any{dir, 42} }, wantError: true},
 	} {
 		t.Run("agy/"+tc.name, func(t *testing.T) {
-			policy, projectDir, _ := newThreadSearchPolicy(t)
+			policy, projectDir, browseDir := newThreadSearchPolicy(t)
 			policy.runtimeID = appServerRuntimeAgyID
-			cwd := tc.cwd(projectDir)
+			cwd := tc.cwd(projectDir, browseDir, t.TempDir())
 			frame, policyErr := submitThreadListSearch(t, policy, 1, map[string]any{
 				"cwd": cwd, "limit": 10, "searchTerm": " Desktop ",
 			})
@@ -103,7 +104,7 @@ func TestThreadListSearchForwardingByRuntime(t *testing.T) {
 			}
 			wantCWD, _ := json.Marshal(cwd)
 			gotCWD, _ := json.Marshal(params["cwd"])
-			if pending.agySearch != nil || !bytes.Equal(gotCWD, wantCWD) ||
+			if pending.agySearch == nil || pending.globalDiscovery || !bytes.Equal(gotCWD, wantCWD) ||
 				params["searchTerm"] != " Desktop " || gatewayOptionalInt64Param(params, "limit") != 10 {
 				t.Fatalf("directory search changed scope or filters: %v", params)
 			}
@@ -112,6 +113,7 @@ func TestThreadListSearchForwardingByRuntime(t *testing.T) {
 }
 
 func TestAgyGlobalListSearchAuthorizedPagination(t *testing.T) {
+	t.Run("explicit directories", testAgyScopedListSearchAuthorizedPagination)
 	for _, extraHit := range []bool{false, true} {
 		for _, privateMatches := range []bool{false, true} {
 			t.Run(fmt.Sprintf("extra_hit_%t/private_text_matches_%t", extraHit, privateMatches), func(t *testing.T) {
@@ -323,6 +325,74 @@ func TestAgyGlobalListSearchAuthorizedPagination(t *testing.T) {
 	})
 }
 
+func testAgyScopedListSearchAuthorizedPagination(t *testing.T) {
+	policy, projectDir, browseDir := newThreadSearchPolicy(t)
+	policy.runtimeID = appServerRuntimeAgyID
+	runGitTestCommand(t, projectDir, "init")
+	matchedDir := filepath.Join(projectDir, "requested")
+	sameRepoDir := filepath.Join(projectDir, "sibling")
+	for _, dir := range []string{matchedDir, sameRepoDir} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	params := map[string]any{"cwd": []string{matchedDir, browseDir}, "searchTerm": "needle", "limit": 2, "sortKey": "updated_at"}
+	if _, err := submitThreadListSearch(t, policy, 1, params); err != nil {
+		t.Fatal(err.message)
+	}
+	first := agySearchTestRow("first", matchedDir, 29)
+	second := agySearchTestRow("second", browseDir, 28)
+	extra := agySearchTestRow("extra", matchedDir, 27)
+	outOfScope := agySearchTestRow("same-repo", sameRepoDir, 30)
+	internal := observeAgySearchPage(t, policy, 1, "internal-2", nil, outOfScope, first)
+	if len(internal.upstreamRequest) == 0 || internal.forward || internal.policyErr != nil {
+		t.Fatalf("expected scoped list to fill from next upstream page: %+v", internal)
+	}
+	forwarded := decodeGatewayParamsForTest(t, internal.upstreamRequest)
+	if forwarded["cursor"] != "internal-2" || forwarded["searchTerm"] != "needle" ||
+		!slices.Equal(forwarded["cwd"].([]any), []any{matchedDir, browseDir}) {
+		t.Fatalf("next page changed the authorized adapter filters: %v", forwarded)
+	}
+	page := assertAgySearchPage(t, observeAgySearchPage(t, policy, 1, nil, nil, second, extra), "first", "second")
+	assertCursor := func(token, wantID string, inclusive bool) {
+		t.Helper()
+		if !strings.HasPrefix(token, "mimi_") {
+			t.Fatalf("invalid gateway token: %q", token)
+		}
+		encoded, err := base64.RawURLEncoding.DecodeString(policy.globalListCursors[token].upstream)
+		var key struct {
+			ID   string
+			Incl bool
+		}
+		if err != nil || json.Unmarshal(encoded, &key) != nil || key.ID != wantID || key.Incl != inclusive {
+			t.Fatalf("cursor %q must refer to authorized row %s: %s", token, wantID, encoded)
+		}
+	}
+	assertCursor(page.NextCursor, "second", false)
+	assertCursor(page.BackwardsCursor, "first", true)
+	if _, ok := policy.allowedThread("extra"); ok {
+		t.Fatal("lookahead row was authorized before being returned")
+	}
+	params["cursor"] = page.NextCursor
+	if _, err := submitThreadListSearch(t, policy, 2, params); err != nil {
+		t.Fatal(err.message)
+	}
+	page = assertAgySearchPage(t, observeAgySearchPage(t, policy, 2, nil, nil, extra, outOfScope), "extra")
+	if page.NextCursor != "" {
+		t.Fatal("single terminal match produced a forward cursor")
+	}
+	assertCursor(page.BackwardsCursor, "extra", true)
+	delete(params, "cursor")
+	params["cwd"] = matchedDir
+	if _, err := submitThreadListSearch(t, policy, 3, params); err != nil {
+		t.Fatal(err.message)
+	}
+	page = assertAgySearchPage(t, observeAgySearchPage(t, policy, 3, nil, nil, outOfScope))
+	if page.NextCursor != "" || page.BackwardsCursor != "" {
+		t.Fatalf("zero authorized matches exposed cursors: %+v", page)
+	}
+}
+
 func testAgyGlobalListSearchSamePageRetry(t *testing.T) {
 	policy, projectDir, browseDir := newThreadSearchPolicy(t)
 	policy.runtimeID = appServerRuntimeAgyID
@@ -389,6 +459,40 @@ func testAgyGlobalListSearchSamePageRetry(t *testing.T) {
 }
 
 func TestAgyGlobalListSearchLifecycle(t *testing.T) {
+	t.Run("foreground takeover stops an already claimed page", func(t *testing.T) {
+		fixture, projectDir, _ := newThreadSearchPolicy(t)
+		router := fixture.router
+		old, ok := router.claimAgyForeground("search", nil)
+		if !ok {
+			t.Fatal("old foreground was rejected")
+		}
+		startAgySearchPage(t, old.policy, 1, "")
+		oldHistory := old.policy.pendingHistory["1"]
+		var next *claudeForegroundLease
+		old.policy.onAfterResponseClaim = func() {
+			next, ok = router.claimAgyForeground("search", nil)
+			if !ok {
+				t.Fatal("replacement foreground was rejected")
+			}
+			startAgySearchPage(t, next.policy, 1, "")
+		}
+		row := agySearchTestRow("visible", projectDir, 10)
+		oldPage := observeAgySearchPage(t, old.policy, 1, "internal-2", nil, row)
+		if oldPage.forward || oldPage.policyErr != nil || len(oldPage.upstreamRequest) != 0 {
+			t.Fatalf("retired search kept processing its page: %+v", oldPage)
+		}
+		old.policy.stopAgyGlobalListSearches()
+		old.policy.close()
+		old.policy.releaseHistoryInflight(oldHistory)
+		probe := newAppServerGatewayPolicy(router, appServerRuntimeAgyID)
+		if _, err := submitThreadListSearch(t, probe, 1, map[string]any{
+			"searchTerm": "needle", "limit": 2, "sortKey": "updated_at",
+		}); err == nil || err.data["reason"] != "history_request_in_flight" {
+			t.Fatalf("retired search cleanup released the new lease's reservation: %+v", err)
+		}
+		assertAgySearchPage(t, observeAgySearchPage(t, next.policy, 1, nil, nil, row), "visible")
+	})
+
 	for _, ending := range []string{"write failure", "disconnect before observer handoff"} {
 		t.Run(ending, func(t *testing.T) {
 			policy, projectDir, _ := newThreadSearchPolicy(t)
@@ -496,9 +600,10 @@ func observeAgySearchPage(t *testing.T, policy *appServerGatewayPolicy, id int, 
 }
 
 type agySearchTestPage struct {
-	Data       []struct{ ID string } `json:"data"`
-	NextCursor string                `json:"nextCursor"`
-	ListMeta   map[string]any        `json:"listMeta"`
+	Data            []struct{ ID string } `json:"data"`
+	NextCursor      string                `json:"nextCursor"`
+	BackwardsCursor string                `json:"backwardsCursor"`
+	ListMeta        map[string]any        `json:"listMeta"`
 }
 
 func assertAgySearchPage(t *testing.T, decision upstreamFrameDecision, wantIDs ...string) agySearchTestPage {
@@ -561,6 +666,47 @@ func TestThreadListSearchInflightByRuntime(t *testing.T) {
 			}
 		})
 	}
+	t.Run("agy authorized scopes", func(t *testing.T) {
+		policy, projectDir, browseDir := newThreadSearchPolicy(t)
+		policy.runtimeID = appServerRuntimeAgyID
+		alias := filepath.Join(browseDir, "project-alias")
+		if err := os.Symlink(projectDir, alias); err != nil {
+			t.Fatal(err)
+		}
+		submit := func(id int, cwd any, cursor string) ([]byte, *appServerGatewayPolicyError) {
+			t.Helper()
+			params := map[string]any{"cwd": cwd, "searchTerm": "needle", "limit": 1, "sortKey": "updated_at"}
+			if cursor != "" {
+				params["cursor"] = cursor
+			}
+			return submitThreadListSearch(t, policy, id, params)
+		}
+		for id, cwd := range []any{nil, projectDir, []string{browseDir}, []string{projectDir, browseDir}} {
+			if _, err := submit(id+1, cwd, ""); err != nil {
+				t.Fatalf("distinct scope %v could not run concurrently: %+v", cwd, err)
+			}
+		}
+		for id, equivalent := range [][]string{{alias}, {browseDir, alias, projectDir}} {
+			if _, err := submit(id+5, equivalent, ""); err == nil || err.data["reason"] != "history_request_in_flight" {
+				t.Fatalf("equivalent scope %v did not deduplicate: %+v", equivalent, err)
+			}
+		}
+		first := agySearchTestRow("first", projectDir, 10)
+		extra := agySearchTestRow("extra", projectDir, 9)
+		page := assertAgySearchPage(t, observeAgySearchPage(t, policy, 2, nil, nil, first, extra), "first")
+		if page.NextCursor == "" {
+			t.Fatal("missing scoped forward cursor")
+		}
+		for id, different := range []any{nil, browseDir, []string{browseDir, projectDir}} {
+			if _, err := submit(id+7, different, page.NextCursor); err == nil || !strings.Contains(err.message, "cursor") {
+				t.Fatalf("scope %v accepted another scope's cursor: %+v", different, err)
+			}
+		}
+		if _, err := submit(10, []string{alias, projectDir}, page.NextCursor); err != nil {
+			t.Fatalf("equivalent scope rejected the cursor: %+v", err)
+		}
+		assertAgySearchPage(t, observeAgySearchPage(t, policy, 10, nil, nil, extra), "extra")
+	})
 }
 
 func TestAppServerGatewayThreadSearchParamsAreStrictlyRebuilt(t *testing.T) {

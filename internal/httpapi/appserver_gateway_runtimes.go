@@ -174,3 +174,8 @@ func agyGlobalThreadListSearchTerm(runtimeID string, params map[string]any) stri
 	}
 	return strings.ToLower(gatewayOptionalStringParam(params, "searchTerm"))
 }
+
+func agyThreadListUsesSearchTransaction(runtimeID string, params map[string]any) bool {
+	return normalizeAppServerRuntimeID(runtimeID) == appServerRuntimeAgyID &&
+		(params["cwd"] != nil || gatewayOptionalStringParam(params, "searchTerm") != "")
+}

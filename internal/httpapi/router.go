@@ -216,6 +216,7 @@ type RouterOptions struct {
 	tailcatLocalToken string
 }
 
+// AppServerTransport 为 Codex gateway 和主动诊断提供上游连接。
 type AppServerTransport interface {
 	EnsureReady(context.Context) error
 	WebSocketURL() (string, error)

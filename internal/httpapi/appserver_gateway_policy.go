@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/gorilla/websocket"
@@ -95,7 +96,7 @@ func (p *appServerGatewayPolicy) validateClientFrameForSink(ctx context.Context,
 		return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server gateway 连接已关闭"}
 	}
 	if frame.ID != nil {
-		if method == "thread/list" && agyGlobalThreadListSearchTerm(p.runtimeID, params) != "" {
+		if method == "thread/list" && agyThreadListUsesSearchTransaction(p.runtimeID, params) {
 			if !p.rememberAgySearchClientRequest(frame.ID) {
 				return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server gateway 连接已关闭"}
 			}
@@ -159,30 +160,42 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			if err := validateGatewayThreadListParams(params); err != nil {
 				return err
 			}
-			if normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeAgyID && params["cwd"] != nil && !validated.hasCWD {
-				dirs, ok := params["cwd"].([]any)
-				if !ok || len(dirs) == 0 {
-					return fmt.Errorf("thread/list.cwd 必须是非空字符串或非空字符串数组")
-				}
-				for _, dir := range dirs {
-					if path, ok := dir.(string); !ok || strings.TrimSpace(path) == "" {
+			var search *agyGlobalListSearch
+			if agyThreadListUsesSearchTransaction(p.runtimeID, params) {
+				var authorizedDirs []string
+				if validated.hasCWD {
+					authorizedDirs = []string{scope.realPath}
+				} else if rawDirs := params["cwd"]; rawDirs != nil {
+					dirs, ok := rawDirs.([]any)
+					if !ok || len(dirs) == 0 {
 						return fmt.Errorf("thread/list.cwd 必须是非空字符串或非空字符串数组")
 					}
+					for _, dir := range dirs {
+						path, ok := dir.(string)
+						if !ok || strings.TrimSpace(path) == "" {
+							return fmt.Errorf("thread/list.cwd 必须是非空字符串或非空字符串数组")
+						}
+						allowed, ok := p.router.gatewayReadOnlyScopeForHistoryPath(path)
+						if !ok {
+							return fmt.Errorf("thread/list.cwd 必须来自 projects allowlist 或 browse_roots")
+						}
+						authorizedDirs = append(authorizedDirs, allowed.realPath)
+					}
+					slices.Sort(authorizedDirs)
+					authorizedDirs = slices.Compact(authorizedDirs)
+				}
+				search = &agyGlobalListSearch{
+					term:          agyGlobalThreadListSearchTerm(p.runtimeID, params),
+					query:         gatewayAgyGlobalListQuery(p.runtimeID, params, authorizedDirs),
+					dirs:          authorizedDirs,
+					worktreeEpoch: p.router.managedWorktreeLifecycleEpoch.Load(),
 				}
 			}
-			if !validated.hasCWD {
+			if search != nil || !validated.hasCWD {
 				// 受控全局发现只依赖 cwd → 项目 / browse-root / git common-dir 的映射
 				// （见 sanitizeThreadListResponse），与 runtime 无关：Claude 的 thread
 				// 载荷同样带 cwd 与 gitInfo，裁剪逻辑逐字适用。此前限定 codex 是保守
 				// 起见，代价是 Claude 会话在「会话」tab 完全不可见，只能逐目录去翻。
-				var search *agyGlobalListSearch
-				if term := agyGlobalThreadListSearchTerm(p.runtimeID, params); term != "" {
-					search = &agyGlobalListSearch{
-						term:          term,
-						query:         gatewayAgyGlobalListQuery(p.runtimeID, params),
-						worktreeEpoch: p.router.managedWorktreeLifecycleEpoch.Load(),
-					}
-				}
 				if err := p.resolveGlobalListCursorForSearch(params, search); err != nil {
 					return err
 				}
@@ -200,9 +213,11 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 				}
 				return p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
 					method:           method,
+					cwd:              cwd,
+					scopeID:          scope.id,
 					responseLimit:    limit,
 					responseLimitSet: true,
-					globalDiscovery:  true,
+					globalDiscovery:  search == nil || len(search.dirs) == 0,
 					upstreamCursor:   upstreamCursor,
 					agySearch:        search,
 					clientSinkGen:    clientSinkGen,

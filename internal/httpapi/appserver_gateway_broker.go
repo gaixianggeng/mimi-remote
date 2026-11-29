@@ -188,92 +188,112 @@ func (r *Router) registerCodexGatewayBroker(
 	policy *appServerGatewayPolicy,
 	sink *codexGatewaySink,
 ) *codexGatewayBroker {
+	return r.registerCodexGatewayBrokerWithEvictionHook(ctx, key, upstream, policy, sink, nil)
+}
+
+// onEvictionCandidate 仅用于测试，在持有注册表锁、尚未锁住候选 broker 时执行。
+func (r *Router) registerCodexGatewayBrokerWithEvictionHook(
+	ctx context.Context,
+	key string,
+	upstream *websocket.Conn,
+	policy *appServerGatewayPolicy,
+	sink *codexGatewaySink,
+	onEvictionCandidate func(*codexGatewayBroker),
+) *codexGatewayBroker {
 	if key == "" || upstream == nil {
 		return nil
 	}
-	r.codexBrokerMu.Lock()
-	if r.codexBrokers == nil {
-		r.codexBrokers = map[string]*codexGatewayBroker{}
-	}
-	if existing := r.codexBrokers[key]; existing != nil {
-		// 同名会话已经有 broker：让新连接接管它而不是并存两条上游。
-		r.codexBrokerMu.Unlock()
-		if existing.attach(sink) {
-			// 两个首连请求可能同时 miss 后各自拨号。既有 broker 获胜时，新拨的
-			// upstream 与 policy 从未被泵送，必须在这里明确释放。
-			_ = upstream.Close()
-			policy.close()
-			return existing
-		}
-		r.forgetCodexGatewayBroker(key, existing)
+	for {
 		r.codexBrokerMu.Lock()
-	}
-	if len(r.codexBrokers) >= codexGatewayBrokerMax {
-		evicted := oldestDetachedCodexBroker(r.codexBrokers)
-		if evicted == nil {
+		if r.codexBrokersClosing {
 			r.codexBrokerMu.Unlock()
 			return nil
 		}
-		delete(r.codexBrokers, evicted.key)
-		r.codexBrokerMu.Unlock()
-		evicted.close("broker_evicted")
-		r.codexBrokerMu.Lock()
-	}
-	if r.codexBrokersClosing {
-		r.codexBrokerMu.Unlock()
-		return nil
-	}
-	brokerCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-	broker := &codexGatewayBroker{
-		router:           r,
-		key:              key,
-		upstream:         upstream,
-		policy:           policy,
-		cancel:           cancel,
-		createdAt:        time.Now(),
-		sink:             sink,
-		activeTurns:      map[string]struct{}{},
-		startingTurns:    map[string]string{},
-		pending:          map[string][]byte{},
-		pendingDelivered: map[string]*codexGatewaySink{},
-	}
-	if sink != nil {
-		initialGen := broker.nextSinkGen.Add(1)
-		sink.gen = initialGen
-		broker.activeSinkGen.Store(initialGen)
-	}
-	if policy != nil {
-		policy.currentSinkGen = broker.activeSinkGen.Load
-	}
-	r.codexBrokers[key] = broker
-	r.codexBrokerMu.Unlock()
+		if existing := r.codexBrokers[key]; existing != nil {
+			r.codexBrokerMu.Unlock()
+			if existing.attach(sink) {
+				// 同名会话复用已登记的上游，竞争拨号没有启动读写循环。
+				_ = upstream.Close()
+				policy.close()
+				return existing
+			}
+			r.forgetCodexGatewayBroker(key, existing)
+			continue
+		}
 
-	go broker.pumpUpstream(brokerCtx)
-	go broker.pingUpstream(brokerCtx)
-	go broker.sweep(brokerCtx)
-	return broker
+		var evicted *codexGatewayBroker
+		if len(r.codexBrokers) >= codexGatewayBrokerMax {
+			evicted = oldestDetachedCodexBroker(r.codexBrokers)
+			if evicted == nil {
+				r.codexBrokerMu.Unlock()
+				return nil
+			}
+			if onEvictionCandidate != nil {
+				onEvictionCandidate(evicted)
+			}
+			evicted.mu.Lock()
+			if !evicted.evictableLocked() {
+				// 选中后可能发生接管或关闭，重新核对同名会话和容量。
+				evicted.mu.Unlock()
+				r.codexBrokerMu.Unlock()
+				continue
+			}
+			evicted.beginCloseLocked("broker_evicted")
+			evicted.mu.Unlock()
+			delete(r.codexBrokers, evicted.key)
+		}
+
+		brokerCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		broker := &codexGatewayBroker{
+			router:           r,
+			key:              key,
+			upstream:         upstream,
+			policy:           policy,
+			cancel:           cancel,
+			createdAt:        time.Now(),
+			sink:             sink,
+			activeTurns:      map[string]struct{}{},
+			startingTurns:    map[string]string{},
+			pending:          map[string][]byte{},
+			pendingDelivered: map[string]*codexGatewaySink{},
+		}
+		if sink != nil {
+			initialGen := broker.nextSinkGen.Add(1)
+			sink.gen = initialGen
+			broker.activeSinkGen.Store(initialGen)
+		}
+		if policy != nil {
+			policy.currentSinkGen = broker.activeSinkGen.Load
+		}
+		if r.codexBrokers == nil {
+			r.codexBrokers = map[string]*codexGatewayBroker{}
+		}
+		r.codexBrokers[key] = broker
+		r.codexBrokerMu.Unlock()
+
+		go broker.pumpUpstream(brokerCtx)
+		go broker.pingUpstream(brokerCtx)
+		go broker.sweep(brokerCtx)
+		if evicted != nil {
+			evicted.finishClose(nil, "broker_evicted")
+		}
+		return broker
+	}
+}
+
+func (b *codexGatewayBroker) evictableLocked() bool {
+	return !b.closed && b.sink == nil && b.attachSeq == b.sinkSeq
 }
 
 func oldestDetachedCodexBroker(brokers map[string]*codexGatewayBroker) *codexGatewayBroker {
 	var oldest *codexGatewayBroker
+	var oldestAt time.Time
 	for _, broker := range brokers {
 		broker.mu.Lock()
-		detached := broker.sink == nil && !broker.closed
-		detachedAt := broker.detachedAt
+		if broker.evictableLocked() && (oldest == nil || broker.detachedAt.Before(oldestAt)) {
+			oldest, oldestAt = broker, broker.detachedAt
+		}
 		broker.mu.Unlock()
-		if !detached {
-			continue
-		}
-		if oldest == nil {
-			oldest = broker
-			continue
-		}
-		oldest.mu.Lock()
-		oldestAt := oldest.detachedAt
-		oldest.mu.Unlock()
-		if detachedAt.Before(oldestAt) {
-			oldest = broker
-		}
 	}
 	return oldest
 }
@@ -584,6 +604,13 @@ func (b *codexGatewayBroker) close(reason string) {
 		b.mu.Unlock()
 		return
 	}
+	sink := b.beginCloseLocked(reason)
+	b.mu.Unlock()
+	b.finishClose(sink, reason)
+}
+
+// beginCloseLocked 在注册表发布替代项前禁止旧 broker 再接管连接。
+func (b *codexGatewayBroker) beginCloseLocked(reason string) *codexGatewaySink {
 	b.closed = true
 	for _, release := range b.subscriptionReleases {
 		close(release.done)
@@ -597,15 +624,17 @@ func (b *codexGatewayBroker) close(reason string) {
 	b.pendingOrder = nil
 	b.pendingBytes = 0
 	b.pendingDelivered = map[string]*codexGatewaySink{}
-	b.mu.Unlock()
+	// 先撤销会话句柄，再允许注册表释放这个会话名。这里只同步更新句柄状态，
+	// 发给设备的清理通知由推送服务异步投递。
+	b.router.resolveApprovalNotifications("codex", b.key, "")
+	return sink
+}
 
+func (b *codexGatewayBroker) finishClose(sink *codexGatewaySink, reason string) {
 	if b.cancel != nil {
 		b.cancel()
 	}
-	// 会话结束后没人能再代替用户回答，剩余句柄必须作废、通知必须撤下。
-	b.router.resolveApprovalNotifications("codex", b.key, "")
 	_ = b.upstream.Close()
-	b.policy.releaseAllHistoryInflight()
 	b.policy.close()
 	b.router.forgetCodexGatewayBroker(b.key, b)
 	sink.finish(reason)
@@ -827,6 +856,10 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 		// turn 结束后该 thread 的旧审批不可能再被应答，锁屏卡片必须撤掉。
 		// 只按 thread 作废：同一个 gateway 会话下还有别的 thread 在跑。
 		b.mu.Lock()
+		if b.closed {
+			b.mu.Unlock()
+			return
+		}
 		if threadID != "" {
 			delete(b.startingTurns, threadID)
 			delete(b.activeTurns, threadID)
@@ -837,18 +870,21 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 			b.activeTurns = map[string]struct{}{}
 		}
 		b.prunePendingLocked()
-		b.mu.Unlock()
-		// 先在 broker 锁内移除 pending，再同步撤销 Action。并发 detach 只能在
-		// “先签发后撤销”与“发现已移除而不签发”两种安全顺序中二选一。
+		// 移除 pending 与撤销句柄都在锁内完成，避免旧 broker 撤销同名新会话的句柄。
 		b.router.resolveApprovalNotificationsForThread("codex", b.key, threadID)
+		b.mu.Unlock()
 	case "serverRequest/resolved":
 		b.mu.Lock()
+		if b.closed {
+			b.mu.Unlock()
+			return
+		}
 		b.prunePendingLocked()
-		b.mu.Unlock()
 		// 审批已被处理：只作废这一条对应的句柄，撤下其它设备上的旧通知。
 		for _, requestID := range resolvedServerRequestIDs(frame.Params) {
 			b.router.resolveApprovalNotifications("codex", b.key, requestID)
 		}
+		b.mu.Unlock()
 	}
 }
 

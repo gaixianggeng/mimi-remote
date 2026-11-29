@@ -374,14 +374,7 @@ func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Reque
 	done := make(chan string, 3)
 	var clientWriteMu sync.Mutex
 	configureGatewayReadConn(client)
-	policy := &appServerGatewayPolicy{
-		router:                r,
-		runtimeID:             "claude",
-		pendingThreads:        map[string]appServerGatewayPendingThreadRequest{},
-		pendingServerRequests: map[string]appServerGatewayPendingServerRequest{},
-		activeServerTurns:     map[string]struct{}{},
-		allowedThreads:        map[string]appServerGatewayAllowedThread{},
-	}
+	policy := lease.policy
 	defer func() {
 		if !upstreamOwnedByObserver {
 			policy.close()
@@ -684,6 +677,10 @@ func forwardClaudeBridgeFrame(payload []byte, client *websocket.Conn, clientWrit
 	policyStart := time.Now()
 	decision := policy.observeUpstreamFrameDecision(websocket.TextMessage, payload)
 	if len(decision.upstreamRequest) > 0 {
+		if !policy.canSendAgyGlobalListContinuation() {
+			decision.abortUpstreamRequest()
+			return "", false
+		}
 		if writeInternalRequest == nil {
 			decision.abortUpstreamRequest()
 			return "bridge_internal_request_unavailable", true

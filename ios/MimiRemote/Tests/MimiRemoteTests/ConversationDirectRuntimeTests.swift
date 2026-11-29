@@ -2664,6 +2664,100 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(claudeMessages.isEmpty, "翻页阶段不应向 Claude 发任何请求")
     }
 
+    func testAgyGlobalSearchRetriesSamePage() async throws {
+        let retried = try await runAgyGlobalSearch(firstDisposition: "same_page_retry", retryDisposition: "advance")
+        XCTAssertEqual(retried.results.map(\.session.id), ["agy-retry-hit"])
+        XCTAssertEqual(retried.unavailableRuntimeProviders, [])
+        XCTAssertEqual(retried.nextCursor, "codex_more")
+
+        let advanced = try await runAgyGlobalSearch(firstDisposition: "advance", retryDisposition: nil)
+        XCTAssertEqual(advanced.results.map(\.session.id), ["agy-first-hit"])
+        XCTAssertEqual(advanced.unavailableRuntimeProviders, [])
+        XCTAssertEqual(advanced.nextCursor, "codex_more")
+    }
+
+    func testAgyGlobalSearchReportsIncompleteAfterRetry() async throws {
+        let page = try await runAgyGlobalSearch(firstDisposition: "same_page_retry", retryDisposition: "same_page_retry")
+        XCTAssertEqual(page.results.map(\.session.id), ["agy-retry-hit"])
+        XCTAssertEqual(page.unavailableRuntimeProviders, ["agy"])
+        XCTAssertEqual(page.nextCursor, "codex_more")
+        XCTAssertNil(page.backwardsCursor)
+    }
+
+    private func runAgyGlobalSearch(firstDisposition: String, retryDisposition: String?) async throws -> ThreadSearchPage {
+        let project = AgentProject(id: "proj_search", name: "Search", path: "/tmp/search")
+        let config = makeDirectAppServerConfig(
+            project: project,
+            allowedMethods: ["initialize", "initialized", "thread/list", "thread/search"],
+            channels: [
+                CodexAppServerChannelMetadata(
+                    id: "agy",
+                    runtimeID: "agy",
+                    title: "Antigravity",
+                    provider: "google",
+                    type: "agy_acp",
+                    protocolName: "app_server_jsonrpc_stdio_v1",
+                    gatewayWSURL: "ws://127.0.0.1:8787/api/app-server/ws?runtime=agy",
+                    gatewayAvailable: true,
+                    managed: false,
+                    experimental: true,
+                    lifecycle: "resident",
+                    bridge: nil,
+                    methods: ["initialize", "initialized", "thread/list"],
+                    capabilities: ["history": true]
+                )
+            ]
+        )
+        let codexTransport = FakeCodexAppServerTransport()
+        let agyTransport = FakeCodexAppServerTransport()
+        let codex = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:8787", token: "t",
+            transportFactory: { codexTransport }, configProvider: { config }
+        )
+        let claude = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:8787", token: "t", runtimeProvider: "claude",
+            configProvider: { config }
+        )
+        let agy = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1:8787", token: "t", runtimeProvider: "agy",
+            transportFactory: { agyTransport }, configProvider: { config }
+        )
+        let client = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: AppServerRuntimeBundle(
+            codexRuntime: codex, claudeRuntime: claude, additionalRuntimes: ["agy": agy]
+        ))
+        let searchTask = Task { try await client.searchSessions(query: "游标", cursor: nil, limit: 25) }
+        defer { searchTask.cancel() }
+        try await completeInitialize(codexTransport)
+        let codexRequest = try await waitForFakeAppServerRequest(codexTransport, method: "thread/search", after: 1)
+        transportResponse(codexTransport, id: codexRequest.id, result: #"{"data":[],"nextCursor":"codex_more"}"#)
+
+        try await completeInitialize(agyTransport)
+        let first = try await waitForFakeAppServerRequest(agyTransport, method: "thread/list", after: 1)
+        let firstParams = try XCTUnwrap(first.params?.objectValue)
+        XCTAssertEqual(firstParams["searchTerm"]?.stringValue, "游标")
+        XCTAssertNil(firstParams["cursor"])
+        transportResponse(
+            agyTransport,
+            id: first.id,
+            result: #"{"data":[{"id":"agy-first-hit","cwd":"/tmp/search","preview":"first"}],"nextCursor":"agy-token","listMeta":{"schemaVersion":1,"complete":true,"pageDisposition":"\#(firstDisposition)"}}"#
+        )
+        if let retryDisposition {
+            let retry = try await waitForFakeAppServerRequest(agyTransport, method: "thread/list", after: 3)
+            var expected = firstParams
+            expected["cursor"] = .string("agy-token")
+            XCTAssertEqual(retry.params?.objectValue, expected)
+            transportResponse(
+                agyTransport,
+                id: retry.id,
+                result: #"{"data":[{"id":"agy-retry-hit","cwd":"/tmp/search","preview":"latest"}],"nextCursor":"agy-next","backwardsCursor":"agy-back","listMeta":{"schemaVersion":1,"complete":true,"pageDisposition":"\#(retryDisposition)"}}"#
+            )
+        }
+        let page = try await searchTask.value
+        let sent = await agyTransport.sentMessages()
+        XCTAssertEqual(try sent.map { try decodeAppServerRequest($0) }.filter { $0.method == "thread/list" }.count, retryDisposition == nil ? 1 : 2)
+        return page
+    }
+
     /// Claude 搜索是增强项：bridge 不可用时不能连带让 Codex 搜索失败。
     func testGlobalSearchKeepsCodexResultsWhenClaudeFails() async throws {
         let (client, codexTransport, claudeTransport) = makeSearchRoutingClient()

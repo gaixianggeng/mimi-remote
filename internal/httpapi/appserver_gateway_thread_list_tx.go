@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -313,7 +314,8 @@ func (p *appServerGatewayPolicy) recheckOrCleanThreadListBindingLocked(
 		current.managedWorktreePath == binding.pendingThread.managedWorktreePath &&
 		current.clientSinkGen == binding.pendingThread.clientSinkGen
 	sinkInvalid := binding.pendingThread.clientSinkGen != 0 && p.activeSinkGen() != binding.pendingThread.clientSinkGen
-	if p.closed || !sameBinding || current.expired || sinkInvalid {
+	searchStopped := current.agySearch != nil && (p.historyRetired || p.agySearchStopped)
+	if p.closed || !sameBinding || current.expired || sinkInvalid || searchStopped {
 		if sameBinding && (current.expired || sinkInvalid) {
 			if current.managedWorktreePath == "" {
 				p.removeNonSearchThreadListBindingLocked(binding)
@@ -367,6 +369,7 @@ type threadListStageACandidates struct {
 	trimmedNextCursor      string
 	incomplete             bool
 	preGeneratedToken      string
+	searchBackwardsToken   string
 	searchItems            []json.RawMessage
 	limit                  int64
 	candidates             []threadListStageACandidate
@@ -621,6 +624,10 @@ func (p *appServerGatewayPolicy) prepareThreadListStageA(
 	if binding.pendingThread.globalDiscovery {
 		return p.prepareGlobalThreadListStageA(stageA, rawItems, frame, binding, attempt, disallowMissingFallback)
 	}
+	if binding.pendingThread.agySearch != nil && stageA.hasNextCursor &&
+		stageA.trimmedNextCursor == binding.pendingThread.upstreamCursor {
+		return stageA, stalledThreadListCursorPolicyError(frame.ID, "thread/list 上游返回与请求相同的未推进 nextCursor")
+	}
 	return p.prepareScopedThreadListStageA(stageA, rawItems, frame, binding, attempt, disallowMissingFallback)
 }
 
@@ -834,7 +841,8 @@ func (p *appServerGatewayPolicy) prepareScopedThreadListStageA(
 	probeCache := map[string]stageAScopeProbeResult{}
 
 	// 核验 Scoped 请求锚点 pending.cwd（独立采集其托管 checkout 依赖与对象身份）。
-	if strings.TrimSpace(binding.pendingThread.cwd) != "" {
+	search := binding.pendingThread.agySearch
+	if search == nil && strings.TrimSpace(binding.pendingThread.cwd) != "" {
 		anchorRes := p.router.gatewayReadOnlyScopeForThreadListStageAWithSnapshot(
 			binding.pendingThread.cwd,
 			stageA.managedRoot,
@@ -886,6 +894,13 @@ func (p *appServerGatewayPolicy) prepareScopedThreadListStageA(
 
 		// 1b-7 Scoped 基线兼容：沿用 firstNonEmpty(item.CWD, item.Path, pending.cwd)（trim + Abs + 作用域回退）。
 		cwd := firstNonEmpty(wire.CWD, wire.Path, binding.pendingThread.cwd)
+		if search != nil {
+			// 显式目录搜索需要上游行自带目录证据，不能用请求目录替缺失的 cwd。
+			cwd = firstNonEmpty(wire.CWD, wire.Path)
+			if !filepath.IsAbs(cwd) {
+				continue
+			}
+		}
 		res, cached := probeCache[cwd]
 		if !cached {
 			res = p.router.gatewayReadOnlyScopeForThreadListStageAWithSnapshot(cwd, stageA.managedRoot, disallowMissingFallback, refreshedProjects)
@@ -899,7 +914,12 @@ func (p *appServerGatewayPolicy) prepareScopedThreadListStageA(
 		}
 		scope, dep, ancestorObjIDs, underManagedRoot := res.scope, res.dep, res.ancestorObjIDs, res.underManagedRoot
 		readOnlyBrowseScope := false
-		if binding.pendingThread.scopeID != "" && scope.id != binding.pendingThread.scopeID {
+		if search != nil {
+			if !realPathWithinAny(search.dirs, scope.realPath) {
+				continue
+			}
+			readOnlyBrowseScope = scope.browse && !slices.Contains(search.dirs, scope.realPath)
+		} else if binding.pendingThread.scopeID != "" && scope.id != binding.pendingThread.scopeID {
 			if scope.missing {
 				if stageA.anchorRealPath == "" || !realPathWithin(stageA.anchorRealPath, scope.realPath) {
 					continue
@@ -1185,7 +1205,7 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 				stageA.canonicalBrowseRoots,
 				binding.pendingThread.globalDiscovery,
 			)
-			if !scopeStillOK {
+			if !scopeStillOK || (search != nil && len(search.dirs) > 0 && !realPathWithinAny(search.dirs, liveScope.realPath)) {
 				continue
 			}
 
@@ -1246,6 +1266,7 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 	p.mu.Unlock()
 
 	var searchCursor gatewayGlobalListCursor
+	var searchBackwardsCursor gatewayGlobalListCursor
 	var searchClaimVersions map[string]uint64
 	returnedCount := len(verifiedRows)
 	if search != nil {
@@ -1279,7 +1300,7 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 			// Git 未决可能出现在任意内部页，重试必须回到原客户端页起点。
 			searchCursor = gatewayGlobalListCursor{upstream: search.startCursor, query: search.query, samePageRetry: true}
 		} else if stageA.hasNextCursor {
-			resumeCursor, err := search.cursorAfter(verifiedRows[returnedCount-1].candidate)
+			resumeCursor, err := search.cursorAt(verifiedRows[returnedCount-1].candidate, false)
 			if err != nil {
 				return p.finalizeThreadListErrorStageB(binding, malformedThreadListPolicyError(binding.frameID, err.Error())), false
 			}
@@ -1290,6 +1311,18 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 			searchCursor = gatewayGlobalListCursor{upstream: resumeCursor, query: search.query}
 			stageA.trimmedNextCursor = resumeCursor
 			stageA.preGeneratedToken = token
+		}
+		if len(search.dirs) > 0 && returnedCount > 0 {
+			upstream, err := search.cursorAt(verifiedRows[0].candidate, true)
+			if err != nil {
+				return p.finalizeThreadListErrorStageB(binding, malformedThreadListPolicyError(binding.frameID, err.Error())), false
+			}
+			token, err := generateRandomGlobalListToken()
+			if err != nil {
+				return p.finalizeThreadListErrorStageB(binding, malformedThreadListPolicyError(binding.frameID, err.Error())), false
+			}
+			searchBackwardsCursor = gatewayGlobalListCursor{upstream: upstream, query: search.query}
+			stageA.searchBackwardsToken = token
 		}
 	}
 
@@ -1491,7 +1524,7 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 		mediaRelease := mediaRes.commit()
 		outputRelease := outputRes.commit()
 
-		if binding.pendingThread.globalDiscovery && stageA.preGeneratedToken != "" {
+		if stageA.preGeneratedToken != "" {
 			cursor := searchCursor
 			if search == nil {
 				if stageA.incomplete {
@@ -1501,6 +1534,9 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 				}
 			}
 			p.storeGlobalListCursorLocked(stageA.preGeneratedToken, cursor)
+		}
+		if stageA.searchBackwardsToken != "" {
+			p.storeGlobalListCursorLocked(stageA.searchBackwardsToken, searchBackwardsCursor)
 		}
 
 		p.removeNonSearchThreadListBindingLocked(binding)
@@ -1772,7 +1808,7 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 		return json.Marshal(safeResponse)
 	}
 
-	// Scoped 响应：直接遍历 committedRows（废除按 ID 回扫原页），保留原始 nextCursor 字节与 backwardsCursor。
+	// 普通 Scoped 响应保留上游游标。Agy 显式目录列表只使用最终授权行签发游标。
 	itemsOut := make([]map[string]any, 0, len(committed))
 	for _, row := range committed {
 		itemMap := make(map[string]any, len(row.candidate.itemFields)+2)
@@ -1796,8 +1832,15 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 		if k == "data" || k == "listMeta" {
 			continue
 		}
-		// 保留原始 nextCursor 字节、backwardsCursor 及其他分页字段。
 		resultOut[k] = v
+	}
+	if binding.pendingThread.agySearch != nil {
+		for key, token := range map[string]string{"nextCursor": stageA.preGeneratedToken, "backwardsCursor": stageA.searchBackwardsToken} {
+			resultOut[key] = json.RawMessage("null")
+			if token != "" {
+				resultOut[key], _ = json.Marshal(token)
+			}
+		}
 	}
 	dataBytes, err := json.Marshal(itemsOut)
 	if err != nil {

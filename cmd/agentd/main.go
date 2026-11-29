@@ -1083,7 +1083,7 @@ func serve(cfg config.Config, registry *projects.Registry, checker *doctor.Check
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	errCh := make(chan error, len(listeners)+1)
+	errCh := make(chan error, len(listeners))
 	for _, listener := range listeners {
 		listener := listener
 		go func() {

@@ -651,9 +651,11 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         if pages.isEmpty, let firstError { throw firstError }
         var merged: [ThreadSearchResult] = []
         var existingIDs: Set<SessionID> = []
+        var unavailableProviders = Set(unavailable)
         for page in pages {
             bundle.routes.remember(page.sessions)
             merged.append(contentsOf: page.results.filter { existingIDs.insert($0.session.id).inserted })
+            unavailable.append(contentsOf: page.unavailableRuntimeProviders.filter { unavailableProviders.insert($0).inserted })
         }
         return ThreadSearchPage(
             results: merged,

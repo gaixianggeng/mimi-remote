@@ -1508,6 +1508,7 @@ func (p *appServerGatewayPolicy) isClosed() bool {
 }
 
 func (p *appServerGatewayPolicy) close() {
+	p.retireHistory()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()

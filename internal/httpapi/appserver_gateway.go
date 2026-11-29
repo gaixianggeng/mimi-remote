@@ -326,6 +326,9 @@ type appServerGatewayPolicyError struct {
 }
 
 type appServerGatewayPolicy struct {
+	retireHistoryOnce sync.Once
+	historyRetired    bool // 由 mu 保护。
+
 	router           *Router
 	runtimeID        string
 	mu               sync.Mutex

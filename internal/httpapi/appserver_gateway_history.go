@@ -8,28 +8,45 @@ import (
 )
 
 func (p *appServerGatewayPolicy) reserveHistoryRequest(id *json.RawMessage, method string, params map[string]any, requestBytes int) *appServerGatewayPolicyError {
-	agySearch := method == "thread/list" && agyGlobalThreadListSearchTerm(p.runtimeID, params) != ""
+	key := gatewayRequestIDKey(id)
+	var search *agyGlobalListSearch
+	agySearch := method == "thread/list" && agyThreadListUsesSearchTransaction(p.runtimeID, params)
+	if agySearch {
+		p.mu.Lock()
+		search = p.pendingThreads[key].agySearch
+		p.mu.Unlock()
+	}
+	var cwd string
 	if method == "thread/list" {
-		params = gatewayThreadListHistoryParams(p.runtimeID, params)
+		cwd = gatewayOptionalStringParam(params, "cwd")
+		var dirs []string
+		if search != nil {
+			dirs = search.dirs
+		}
+		params = gatewayThreadListHistoryParams(p.runtimeID, params, dirs)
 	}
 	pending, ok := gatewayHistoryRequestFromParams(method, params)
 	if !ok {
 		return nil
 	}
-	key := gatewayRequestIDKey(id)
 	if key == "" {
 		return &appServerGatewayPolicyError{id: id, message: fmt.Sprintf("%s 请求缺少 id", method)}
 	}
+	// 保留原有列表预算桶，规范目录只影响查询身份。
+	pending.cwd = cwd
 	pending.fingerprint = gatewayHistoryRequestFingerprint(p.runtimeID, pending)
-	pending.inflightOwner = fmt.Sprintf("%p\x00%s", p, key)
+	pending.inflightOwner = p.historyInflightOwnerPrefix() + key
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed || p.historyRetired {
+		return &appServerGatewayPolicyError{id: id, message: "app-server gateway 连接已关闭"}
+	}
 	now := time.Now()
 	p.pruneHistoryLocked(now)
 	samePageRetry := false
 	if agySearch {
 		thread := p.pendingThreads[key]
-		if p.closed || p.agySearchStopped || thread.agySearch == nil {
+		if p.agySearchStopped || search == nil || thread.agySearch != search {
 			return &appServerGatewayPolicyError{id: id, message: "app-server gateway 连接已关闭"}
 		}
 		// RPC id 可复用，旧请求解锁后释放指纹时必须校验登记代次。
@@ -303,6 +320,11 @@ func gatewayHistoryRequestFromParams(method string, params map[string]any) (appS
 }
 
 func gatewayHistoryRequestFingerprint(runtimeID string, request appServerGatewayPendingHistoryRequest) string {
+	cwd := request.cwd
+	if request.method == "thread/list" {
+		// 列表作用域已纳入查询摘要，避免原始目录写法破坏去重。
+		cwd = ""
+	}
 	// 指纹只由会改变上游结果的协议字段组成；JSON 编码避免 cwd/cursor 中的分隔符造成碰撞。
 	encoded, _ := json.Marshal(struct {
 		Runtime        string `json:"runtime"`
@@ -319,7 +341,7 @@ func gatewayHistoryRequestFingerprint(runtimeID string, request appServerGateway
 		Filter         string `json:"filter,omitempty"`
 	}{
 		Runtime: normalizeAppServerRuntimeID(runtimeID), Method: request.method, ThreadID: request.threadID,
-		CWD: request.cwd, Cursor: request.cursor, Limit: request.limit, SortKey: request.sortKey, SortDirection: request.sortDirection,
+		CWD: cwd, Cursor: request.cursor, Limit: request.limit, SortKey: request.sortKey, SortDirection: request.sortDirection,
 		ItemsView: request.itemsView, UseStateDBOnly: request.useStateDBOnly,
 		RefreshHistory: request.refreshHistory, Filter: request.filterFingerprint,
 	})
@@ -363,6 +385,23 @@ func (p *appServerGatewayPolicy) releaseHistoryInflight(request appServerGateway
 		return
 	}
 	p.router.monitor.releaseHistoryInflight(request.fingerprint, request.inflightOwner)
+}
+
+func (p *appServerGatewayPolicy) historyInflightOwnerPrefix() string {
+	return fmt.Sprintf("%p\x00", p)
+}
+
+func (p *appServerGatewayPolicy) retireHistory() {
+	p.retireHistoryOnce.Do(func() {
+		p.mu.Lock()
+		p.historyRetired = true
+		p.mu.Unlock()
+
+		// 回包可能已经从 pendingHistory 摘走请求，按 owner 清理才能释放这些登记。
+		if p.router != nil {
+			p.router.monitor.releaseHistoryInflightByOwnerPrefix(p.historyInflightOwnerPrefix())
+		}
+	})
 }
 
 func (p *appServerGatewayPolicy) recordHistoryRateLimited(method string) {
@@ -490,32 +529,14 @@ func (p *appServerGatewayPolicy) consumePendingHistoryRequest(id *json.RawMessag
 	request, ok := p.pendingHistory[key]
 	if ok {
 		delete(p.pendingHistory, key)
-	}
-	p.mu.Unlock()
-	if ok {
 		p.releaseHistoryInflight(request)
 	}
+	p.mu.Unlock()
 	return request, ok
 }
 
 func (p *appServerGatewayPolicy) cancelPendingHistoryRequest(id *json.RawMessage) {
 	_, _ = p.consumePendingHistoryRequest(id)
-}
-
-func (p *appServerGatewayPolicy) releaseAllHistoryInflight() {
-	if p == nil {
-		return
-	}
-	p.mu.Lock()
-	requests := make([]appServerGatewayPendingHistoryRequest, 0, len(p.pendingHistory))
-	for key, request := range p.pendingHistory {
-		requests = append(requests, request)
-		delete(p.pendingHistory, key)
-	}
-	p.mu.Unlock()
-	for _, request := range requests {
-		p.releaseHistoryInflight(request)
-	}
 }
 
 func (p *appServerGatewayPolicy) recordHistoryResponseBudget(request appServerGatewayPendingHistoryRequest, responseBytes int) {
