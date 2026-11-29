@@ -34,6 +34,7 @@ public sealed class WindowsMaintenanceTests
 
         Assert.True(result.Succeeded);
         Assert.True(result.BrokerVerified);
+        Assert.Equal(fixture.InstallDirectory, result.VerifiedInstallDirectory);
         Assert.Equal(MaintenanceFailureKind.None, result.FailureKind);
         Assert.True(result.WorkspaceConfirmed);
         Assert.True(result.LanEnabled);
@@ -421,13 +422,17 @@ public sealed class WindowsMaintenanceTests
             "mimi-never-launch-" + Guid.NewGuid().ToString("N") + ".exe");
         var agent = new AgentClient(sentinelExecutable, latch);
 
-        latch.ApplyResult(result);
+        const string installDirectory = ClientContext.TestInstallDirectory;
+        const MaintenancePurpose purpose = MaintenancePurpose.ConfirmWorkspace;
+        var startedAt = latch.RejectionVersion;
+        latch.ApplyResult(result, startedAt, installDirectory, purpose);
         Assert.True(latch.IsRejected);
         Assert.Equal(MaintenanceFailureKind.IdentityMismatch, latch.FailureKind);
 
         // Unverified failures and ElevatedSession must not clear a latched rejection.
-        latch.ApplyResult(MaintenanceRunResult.Failure(MaintenanceFailureKind.ElevatedSession));
-        latch.ApplyResult(MaintenanceRunResult.Failure(MaintenanceFailureKind.LaunchFailed));
+        var fresh = latch.RejectionVersion;
+        latch.ApplyResult(MaintenanceRunResult.Failure(MaintenanceFailureKind.ElevatedSession), fresh, installDirectory, purpose);
+        latch.ApplyResult(MaintenanceRunResult.Failure(MaintenanceFailureKind.LaunchFailed), fresh, installDirectory, purpose);
         Assert.True(latch.IsRejected);
 
         var runEx = await Assert.ThrowsAsync<MaintenanceFailureException>(() => agent.RunAsync(["status", "--json"]));
@@ -449,7 +454,7 @@ public sealed class WindowsMaintenanceTests
             calls++;
             if (calls == 1)
             {
-                context.RecordMaintenanceResult(result);
+                context.MaintenanceRejectionLatch.ApplyResult(result, startedAt, installDirectory, purpose);
                 return Task.FromResult("{}");
             }
             throw new InvalidOperationException($"Unexpected command after rejection: {string.Join(' ', args)}");
@@ -463,11 +468,105 @@ public sealed class WindowsMaintenanceTests
         Assert.Single(context.Agent.Calls);
 
         // Only a fresh verified maintenance run clears the latch.
-        latch.ApplyResult(MaintenanceRunResult.Success(
+        var success = MaintenanceRunResult.Success(
             fixture.PostRunStatus,
             "ok",
-            BuildSetupReport("setup", workspaceConfirmed: true)));
+            BuildSetupReport("setup", workspaceConfirmed: true)) with
+        { VerifiedInstallDirectory = installDirectory };
+        Assert.False(latch.ApplyResult(success, startedAt, installDirectory, purpose));
+        Assert.True(latch.IsRejected);
+        Assert.True(latch.ApplyResult(success, fresh, installDirectory, purpose));
         Assert.False(latch.IsRejected);
+    }
+
+    [Fact]
+    public async Task RejectionWinsBeforeAgentProcessStart()
+    {
+        var latch = new MaintenanceRejectionLatch();
+        var reachedStart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseStart = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var starts = 0;
+        var agent = new AgentClient("agentd.exe", latch)
+        {
+            BeforeProcessStart = () =>
+            {
+                reachedStart.SetResult();
+                releaseStart.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            },
+            StartProcess = _ =>
+            {
+                starts++;
+                throw new InvalidOperationException("unexpected process start");
+            },
+        };
+
+        var command = Task.Run(() => agent.RunAsync(["status", "--json"]));
+        try
+        {
+            await reachedStart.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            latch.ApplyResult(MaintenanceRunResult.Failure(MaintenanceFailureKind.DigestMismatch),
+                latch.RejectionVersion, ClientContext.TestInstallDirectory, MaintenancePurpose.ConfirmWorkspace);
+        }
+        finally
+        {
+            releaseStart.TrySetResult();
+        }
+        var failure = await Assert.ThrowsAsync<MaintenanceFailureException>(() => command);
+        Assert.Equal(MaintenanceFailureKind.DigestMismatch, failure.FailureKind);
+        Assert.Equal(0, starts);
+    }
+
+    [Fact]
+    public async Task MaintenanceRecoveryRequiresFreshSameTargetSuccessWithPinnedReadbacks()
+    {
+        const MaintenancePurpose purpose = MaintenancePurpose.ConfirmWorkspace;
+        var fixture = new FakeMaintenancePlatform();
+        var client = fixture.CreateClient();
+        var context = new ClientContext();
+        var pending = new TaskCompletionSource<MaintenanceRunResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        context.RunInstallerMaintenance = (_, _) => pending.Task;
+        var lateRun = context.RunMaintenanceAsync(purpose);
+
+        fixture.PinnedDir.ReceiptException = new MaintenanceFailureException(MaintenanceFailureKind.ReceiptMissing);
+        context.RunInstallerMaintenance = (requested, token) => client.RunModifyAsync(requested, "setup", null, token);
+        Assert.Equal(MaintenanceFailureKind.ReceiptMissing, (await context.RunMaintenanceAsync(purpose)).FailureKind);
+        fixture.PinnedDir.ReceiptException = null;
+        pending.SetResult(await client.RunModifyAsync(purpose, "setup", null));
+        Assert.True((await lateRun).Succeeded);
+        Assert.True(context.IsMaintenanceIdentityRejected);
+        Assert.Null(context.LastPreflight);
+
+        fixture.StatusResult = new("", "", 1);
+        Assert.Equal(MaintenanceFailureKind.StatusReadFailed, (await context.RunMaintenanceAsync(purpose)).FailureKind);
+        Assert.True(context.IsMaintenanceIdentityRejected);
+        fixture.StatusResult = null;
+
+        fixture.PreflightResult = new("", "", 1);
+        var withoutPreflight = await context.RunMaintenanceAsync(purpose);
+        Assert.True(withoutPreflight.Succeeded);
+        Assert.Null(withoutPreflight.PostRunPreflight);
+        Assert.True(context.IsMaintenanceIdentityRejected);
+        fixture.PreflightResult = null;
+
+        fixture.InstallDirectory = @"D:\Other\Mimi Remote";
+        Assert.True((await context.RunMaintenanceAsync(purpose)).Succeeded);
+        Assert.True(context.IsMaintenanceIdentityRejected);
+        Assert.Null(context.LastPreflight);
+        fixture.InstallDirectory = ClientContext.TestInstallDirectory;
+
+        fixture.BrokerResult = new("", "", 1223);
+        var cancelled = await context.RunMaintenanceAsync(purpose);
+        Assert.Equal(MaintenanceFailureKind.UacCancelled, cancelled.FailureKind);
+        Assert.True(context.IsMaintenanceIdentityRejected);
+        Assert.Same(cancelled.PostRunPreflight, context.LastPreflight);
+        Assert.NotNull(context.LastPreflight);
+        Assert.Same(cancelled.PostRunStatus, context.Status);
+
+        fixture.BrokerResult = new("", "", 0);
+        var recovered = await context.RunMaintenanceAsync(purpose);
+        Assert.True(recovered.Succeeded);
+        Assert.False(context.IsMaintenanceIdentityRejected);
+        Assert.Same(recovered.PostRunPreflight, context.LastPreflight);
     }
 
     [Fact]
@@ -577,7 +676,8 @@ public sealed class WindowsMaintenanceTests
             return Task.FromResult(MaintenanceRunResult.Success(
                 new HostStatus { Version = "1.2.3", ServiceOk = true, WorkspaceConfirmed = true },
                 "代码目录已确认，服务状态已刷新。",
-                verifiedReport));
+                verifiedReport) with
+            { VerifiedInstallDirectory = ClientContext.TestInstallDirectory });
         };
         context.Agent.PreflightHandler = (opts, _, _) =>
         {
@@ -632,7 +732,8 @@ public sealed class WindowsMaintenanceTests
             return Task.FromResult(MaintenanceRunResult.Success(
                 new HostStatus { Version = "1.2.3", ServiceOk = true, WorkspaceConfirmed = true },
                 "代码目录已确认，服务状态已刷新。",
-                preflight: null));
+                preflight: null) with
+            { VerifiedInstallDirectory = ClientContext.TestInstallDirectory });
         };
 
         using var model = new SetupViewModel(context);
@@ -694,7 +795,8 @@ public sealed class WindowsMaintenanceTests
         pendingNoPreflight.SetResult(MaintenanceRunResult.Success(
             new HostStatus { Version = "1.2.3", ServiceOk = true, WorkspaceConfirmed = true },
             "代码目录已确认，服务状态已刷新。",
-            preflight: null));
+            preflight: null) with
+        { VerifiedInstallDirectory = ClientContext.TestInstallDirectory });
         await noPreflightRun;
         await noPreflightModel.SetActiveAsync(true);
         await noPreflightModel.WhenIdle;
@@ -1362,7 +1464,7 @@ public sealed class WindowsMaintenanceTests
 
     private sealed class FakeMaintenancePlatform : IWindowsMaintenancePlatform
     {
-        public string? InstallDirectory { get; set; } = @"C:\Users\tester\AppData\Local\Programs\Mimi Remote";
+        public string? InstallDirectory { get; set; } = ClientContext.TestInstallDirectory;
         public string? ExpectedVersion { get; set; } = "1.2.3";
         public string? ExpectedPublisher { get; set; } = PublisherHex;
         public bool Elevated { get; set; }
@@ -1380,6 +1482,7 @@ public sealed class WindowsMaintenanceTests
         public bool PairReadWhilePinned { get; private set; }
         public MaintenanceBrokerProcessResult BrokerResult { get; set; } = new("", "", 0);
         public MaintenanceBrokerProcessResult? StatusResult { get; set; }
+        public MaintenanceBrokerProcessResult? PreflightResult { get; set; }
         public HostStatus PostRunStatus { get; set; } = new()
         {
             Version = "1.2.3",
@@ -1462,7 +1565,7 @@ public sealed class WindowsMaintenanceTests
             {
                 PreflightReadWhilePinned = PinnedDir.Pinned;
                 var stage = arguments.Length >= 4 ? arguments[3] : "setup";
-                return Task.FromResult(new MaintenanceBrokerProcessResult(BuildValidPreflightJson(stage), "", 0));
+                return Task.FromResult(PreflightResult ?? new MaintenanceBrokerProcessResult(BuildValidPreflightJson(stage), "", 0));
             }
             if (arguments.Length > 0 && string.Equals(arguments[0], "pair", StringComparison.Ordinal))
             {

@@ -32,10 +32,13 @@ namespace MimiRemote.App
 
     public sealed class ClientContext
     {
+        internal const string TestInstallDirectory = @"C:\Users\tester\AppData\Local\Programs\Mimi Remote";
+        private readonly string? installDirectory;
         private OnboardingGateState gateState;
 
-        public ClientContext()
+        public ClientContext(string? installDirectory = TestInstallDirectory)
         {
+            this.installDirectory = installDirectory;
             Agent = new PollingTestAgent(MaintenanceRejectionLatch);
         }
 
@@ -65,23 +68,21 @@ namespace MimiRemote.App
 
         public async Task<MaintenanceRunResult> RunMaintenanceAsync(MaintenancePurpose purpose, CancellationToken token = default)
         {
+            var startedAt = MaintenanceRejectionLatch.RejectionVersion;
             if (RunInstallerMaintenance is not { } run)
             {
                 var unavailable = MaintenanceRunResult.Failure(MaintenanceFailureKind.UnsignedBuild);
-                RecordMaintenanceResult(unavailable);
+                RecordMaintenanceResult(unavailable, startedAt, purpose);
                 return unavailable;
             }
             var result = await run(purpose, token);
-            RecordMaintenanceResult(result);
+            RecordMaintenanceResult(result, startedAt, purpose);
             return result;
         }
 
-        public void RecordMaintenanceResult(MaintenanceRunResult result)
+        private void RecordMaintenanceResult(MaintenanceRunResult result, long startedAt, MaintenancePurpose purpose)
         {
-            ArgumentNullException.ThrowIfNull(result);
-            var rejected = MaintenanceRunResult.IsTerminalImageRejection(result.FailureKind);
-            MaintenanceRejectionLatch.ApplyResult(result);
-            if (rejected || !result.BrokerVerified)
+            if (!MaintenanceRejectionLatch.ApplyResult(result, startedAt, installDirectory, purpose))
             {
                 return;
             }

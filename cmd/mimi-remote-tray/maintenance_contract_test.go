@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -526,19 +527,22 @@ func TestMaintenanceRunnerLANRequiresFreshAffirmativePolicyCheck(t *testing.T) {
 
 func TestMaintenanceRejectionLatchPrecedenceAndLifetime(t *testing.T) {
 	var latch maintenanceRejectionLatch
+	installDir := filepath.Join("install", "Mimi Remote")
+	outcome := maintenanceRunOutcome{installDir: installDir, BrokerVerified: true, Status: agentStatus{Version: "1.2.3"}}
+	startedAt := latch.rejectionVersion()
 	if latch.IsRejected() || latch.Error() != nil {
 		t.Fatal("fresh latch must start unlatched")
 	}
 
 	// Elevated session is not a persistent tampered-image rejection.
-	if latch.ApplyOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureElevatedSession)) || latch.IsRejected() {
+	if latch.ApplyOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureElevatedSession), startedAt, installDir) || latch.IsRejected() {
 		t.Fatal("elevated session must not latch persistent image rejection")
 	}
 
 	// Terminal identity rejection must win even if BrokerVerified is somehow true.
-	if !latch.ApplyOutcome(
-		maintenanceRunOutcome{BrokerVerified: true, Status: agentStatus{Version: "1.2.3"}},
-		newMaintenanceError(maintenanceFailureDigestMismatch),
+	if latch.ApplyOutcome(
+		outcome,
+		newMaintenanceError(maintenanceFailureDigestMismatch), startedAt, installDir,
 	) {
 		t.Fatal("terminal identity rejection did not latch")
 	}
@@ -547,15 +551,19 @@ func TestMaintenanceRejectionLatchPrecedenceAndLifetime(t *testing.T) {
 	}
 
 	// Unverified outcomes must not clear a latched rejection.
-	if !latch.ApplyOutcome(maintenanceRunOutcome{BrokerVerified: false}, newMaintenanceError(maintenanceFailureLaunchFailed)) || !latch.IsRejected() {
+	fresh := latch.rejectionVersion()
+	if latch.ApplyOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureLaunchFailed), fresh, installDir) || !latch.IsRejected() {
 		t.Fatal("unverified failure cleared latched rejection")
 	}
-	if !latch.ApplyOutcome(maintenanceRunOutcome{BrokerVerified: false}, newMaintenanceError(maintenanceFailureElevatedSession)) || !latch.IsRejected() {
+	if latch.ApplyOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureElevatedSession), fresh, installDir) || !latch.IsRejected() {
 		t.Fatal("elevated session cleared latched rejection")
 	}
 
 	// Only a fresh verified maintenance run without a terminal identity rejection clears the latch.
-	if latch.ApplyOutcome(maintenanceRunOutcome{BrokerVerified: true, Status: agentStatus{Version: "1.2.3"}}, nil) || latch.IsRejected() {
+	if latch.ApplyOutcome(outcome, nil, startedAt, installDir) || !latch.IsRejected() {
+		t.Fatal("maintenance started before the rejection cleared the latch")
+	}
+	if !latch.ApplyOutcome(outcome, nil, fresh, installDir) || latch.IsRejected() {
 		t.Fatal("fresh verified maintenance run did not clear latched rejection")
 	}
 }

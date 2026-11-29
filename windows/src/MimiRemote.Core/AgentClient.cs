@@ -9,6 +9,9 @@ namespace MimiRemote.Core;
 /// <summary>All commands go directly to agentd; no shell or terminal is involved.</summary>
 public sealed class AgentClient(string executable, MaintenanceRejectionLatch? rejectionLatch = null) : IAgentCommand
 {
+    internal Action? BeforeProcessStart { get; init; }
+    internal Func<Process, bool> StartProcess { get; init; } = process => process.Start();
+
     public static JsonSerializerOptions JsonOptions { get; } = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
@@ -367,7 +370,15 @@ public sealed class AgentClient(string executable, MaintenanceRejectionLatch? re
         using var process = new Process { StartInfo = start };
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(OnboardingTimeouts.ForArguments(arguments));
-        process.Start();
+        BeforeProcessStart?.Invoke();
+        if (rejectionLatch is null)
+        {
+            StartProcess(process);
+        }
+        else
+        {
+            rejectionLatch.StartIfAllowed(() => StartProcess(process));
+        }
         // Drain both pipes concurrently, retaining at most 1 MiB per stream.
         var stdout = ReadBoundedAsync(process.StandardOutput, null, timeout.Token);
         var stderr = ReadBoundedAsync(process.StandardError, onStderrLine, timeout.Token);

@@ -13,18 +13,22 @@ func (a *trayApplication) newMaintenanceRunner() maintenanceRunner {
 	if a.maintenanceOverride != nil {
 		return *a.maintenanceOverride
 	}
-	installDir := ""
-	if a.controller != nil && a.controller.agentPath != "" {
-		installDir = filepath.Dir(a.controller.agentPath)
-	} else if executable, err := os.Executable(); err == nil {
-		installDir = filepath.Dir(executable)
-	}
 	return maintenanceRunner{
-		installDir:      installDir,
+		installDir:      a.maintenanceInstallDirectory(),
 		expectedVersion: releaseVersion,
 		publisherSHA256: releasePublisherSHA256,
 		ops:             defaultWindowsMaintenanceOps(),
 	}
+}
+
+func (a *trayApplication) maintenanceInstallDirectory() string {
+	if a.controller != nil && a.controller.agentPath != "" {
+		return filepath.Dir(a.controller.agentPath)
+	}
+	if executable, err := os.Executable(); err == nil {
+		return filepath.Dir(executable)
+	}
+	return ""
 }
 
 func (a *trayApplication) rejectionLatch() *maintenanceRejectionLatch {
@@ -39,14 +43,6 @@ func (a *trayApplication) rejectionLatch() *maintenanceRejectionLatch {
 
 func (a *trayApplication) isMaintenanceIdentityRejected() bool {
 	return a.rejectionLatch().IsRejected()
-}
-
-func (a *trayApplication) setMaintenanceIdentityRejected(value bool) {
-	if value {
-		a.rejectionLatch().Latch(maintenanceFailureIdentityMismatch)
-		return
-	}
-	a.rejectionLatch().Clear()
 }
 
 func (a *trayApplication) dialogFunc() func(uintptr, string, string, uint32) int {
@@ -195,32 +191,30 @@ func (a *trayApplication) promptMissingBrokerRecovery(
 	}
 }
 
-func (a *trayApplication) applyMaintenanceOutcome(outcome maintenanceRunOutcome, err error) {
-	// Classify terminal identity rejection BEFORE checking BrokerVerified so a
-	// Modify or readback identity rejection always latches even if status was
-	// populated, and once latched stays terminal until a fresh verified run.
-	var maintErr *maintenanceError
-	if err != nil && errors.As(err, &maintErr) && isTerminalMaintenanceImageRejection(maintErr.Kind) {
-		a.rejectionLatch().Latch(maintErr.Kind)
-		if a.window != 0 {
-			procPostMessageW.Call(a.window, wmTrayRefresh, 0, 0)
-		}
-		return
+func (a *trayApplication) runMaintenance(purpose maintenancePurpose) error {
+	startedAt := a.rejectionLatch().rejectionVersion()
+	runner := a.newMaintenanceRunner()
+	outcome, err := runner.RunModifyForPurpose(context.Background(), purpose)
+	a.applyMaintenanceOutcome(outcome, err, startedAt)
+	return err
+}
+
+func (a *trayApplication) applyMaintenanceOutcome(outcome maintenanceRunOutcome, err error, startedAt uint64) {
+	latch := a.rejectionLatch()
+	a.mu.Lock()
+	readbackAccepted := latch.ApplyOutcome(outcome, err, startedAt, a.maintenanceInstallDirectory())
+	if readbackAccepted {
+		a.controller.applyVerifiedMaintenanceStatus(outcome.Status)
+		// 固定回读可在保持拒绝时更新状态，普通状态刷新仍受拒绝限制。
+		a.statusRequest++
+		a.statusApplied = a.statusRequest
+		a.status = outcome.Status
+		a.statusErr = nil
+		a.preflightSetupPending = false
 	}
-	// Never execute an unverified refresh after identity rejection. Only accept
-	// post-run state returned by the verified pinned broker.
-	if outcome.BrokerVerified {
-		a.rejectionLatch().Clear()
-		if a.controller != nil {
-			a.controller.applyVerifiedMaintenanceStatus(outcome.Status)
-		}
-		if outcome.Status.Version != "" {
-			request := a.beginStatusRequest()
-			a.completeStatusRequestWithSetup(request, outcome.Status, nil, !outcome.WorkspaceConfirmed)
-			if a.window != 0 {
-				procPostMessageW.Call(a.window, wmTrayRefresh, 0, 0)
-			}
-		}
+	a.mu.Unlock()
+	if a.window != 0 && (readbackAccepted || latch.IsRejected()) {
+		procPostMessageW.Call(a.window, wmTrayRefresh, 0, 0)
 	}
 }
 
@@ -236,11 +230,7 @@ func (a *trayApplication) executeFirstSetupMaintenance(
 		return
 	}
 
-	runner := a.newMaintenanceRunner()
-	outcome, err := runner.RunModifyForPurpose(context.Background(), maintenancePurposeConfirmWorkspace)
-	a.applyMaintenanceOutcome(outcome, err)
-
-	if err != nil {
+	if err := a.runMaintenance(maintenancePurposeConfirmWorkspace); err != nil {
 		var maintErr *maintenanceError
 		if errors.As(err, &maintErr) && maintErr.FallbackToDownload {
 			body := maintErr.Message + "\r\n\r\n是否立即打开官方下载页面？"
@@ -274,11 +264,7 @@ func (a *trayApplication) executeLanFirewallMaintenance(
 		return
 	}
 
-	runner := a.newMaintenanceRunner()
-	outcome, err := runner.RunModifyForPurpose(context.Background(), maintenancePurposeLANFirewall)
-	a.applyMaintenanceOutcome(outcome, err)
-
-	if err != nil {
+	if err := a.runMaintenance(maintenancePurposeLANFirewall); err != nil {
 		var maintErr *maintenanceError
 		if errors.As(err, &maintErr) && maintErr.FallbackToDownload {
 			body := maintErr.Message + "\r\n\r\n是否立即打开官方下载页面？"

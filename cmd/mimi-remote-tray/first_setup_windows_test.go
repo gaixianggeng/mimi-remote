@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +18,7 @@ func TestFirstSetupInvokesTrustedMaintenanceAndUpdatesState(t *testing.T) {
 	runner, _, launchedArgs, _ := makeValidMaintenanceFixture(t)
 	unverifiedRefreshes := 0
 	controller := &agentController{
+		agentPath:  filepath.Join(runner.installDir, maintenanceBrokerRole),
 		statusGate: make(chan struct{}, 1),
 		cachedNetwork: &networkStatus{
 			Mode:          "loopback",
@@ -238,6 +241,7 @@ func TestConfirmedWorkspaceLanMaintenanceVerifiesPolicyAndUpdatesCache(t *testin
 	runner, _, launchedArgs, _ := makeValidMaintenanceFixture(t)
 	unverifiedRefreshes := 0
 	controller := &agentController{
+		agentPath:  filepath.Join(runner.installDir, maintenanceBrokerRole),
 		statusGate: make(chan struct{}, 1),
 		cachedNetwork: &networkStatus{
 			Mode:          "loopback",
@@ -547,7 +551,7 @@ func TestMaintenanceModifyRealDiagnosticIdentityRejectionIsTerminalAndLatches(t 
 	// a terminal identity rejection error, the latch must remain set and status ignored.
 	app.applyMaintenanceOutcome(
 		maintenanceRunOutcome{BrokerVerified: true, Status: agentStatus{Version: "9.9.9"}},
-		newMaintenanceError(maintenanceFailureIdentityMismatch),
+		newMaintenanceError(maintenanceFailureIdentityMismatch), app.rejectionLatch().rejectionVersion(),
 	)
 	if !app.isMaintenanceIdentityRejected() || app.status.Version != "1.2.3" {
 		t.Fatalf("terminal identity rejection did not take precedence: rejected=%v version=%q", app.isMaintenanceIdentityRejected(), app.status.Version)
@@ -574,11 +578,12 @@ func TestMaintenanceModifyRealDiagnosticIdentityRejectionIsTerminalAndLatches(t 
 	// Fresh verified maintenance run clears the latch.
 	app.applyMaintenanceOutcome(
 		maintenanceRunOutcome{
+			installDir:         filepath.Dir(controller.agentPath),
 			BrokerVerified:     true,
 			WorkspaceConfirmed: true,
 			Status:             agentStatus{Version: "1.2.4", ProcessOK: true, ServiceOK: true, WorkspaceConfirmed: &confirmed},
 		},
-		nil,
+		nil, app.rejectionLatch().rejectionVersion(),
 	)
 	if app.isMaintenanceIdentityRejected() || app.status.Version != "1.2.4" {
 		t.Fatalf("fresh verified maintenance run did not clear latch or apply status: rejected=%v version=%q", app.isMaintenanceIdentityRejected(), app.status.Version)
@@ -629,7 +634,7 @@ func TestMaintenanceRejectionEnforcedAtProcessLaunchForQueuedRefreshAndCommands(
 		time.Sleep(40 * time.Millisecond)
 
 		// Maintenance identity rejection latches while the second refresh is queued.
-		app.applyMaintenanceOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureIdentityMismatch))
+		app.applyMaintenanceOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureIdentityMismatch), 0)
 		close(releaseFirst)
 
 		<-firstDone
@@ -655,7 +660,7 @@ func TestMaintenanceRejectionEnforcedAtProcessLaunchForQueuedRefreshAndCommands(
 			statusGate: make(chan struct{}, 1),
 			statusRunner: func(_ context.Context, _ ...string) ([]byte, error) {
 				// Rejection latches while status is finishing, before refresh reaches preflight.
-				app.applyMaintenanceOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureDigestMismatch))
+				app.applyMaintenanceOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureDigestMismatch), 0)
 				return pendingJSON, nil
 			},
 			commandRunner: func(_ context.Context, _ ...string) ([]byte, error) {
@@ -686,7 +691,7 @@ func TestMaintenanceRejectionEnforcedAtProcessLaunchForQueuedRefreshAndCommands(
 			commandCalls++
 			if commandCalls == 1 {
 				// Latch rejection immediately before the second chained command (tailcat status).
-				controller.rejectionLatch.Latch(maintenanceFailureIdentityMismatch)
+				controller.rejectionLatch.ApplyOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureIdentityMismatch), 0, "")
 				return []byte(`{"ok":true}`), nil
 			}
 			t.Fatalf("second command %v ran after rejection latched", args)
@@ -705,4 +710,100 @@ func TestMaintenanceRejectionEnforcedAtProcessLaunchForQueuedRefreshAndCommands(
 			t.Fatalf("commandCalls = %d, want 1", commandCalls)
 		}
 	})
+}
+
+func TestMaintenanceRejectionWinsBeforeTrayProcessStart(t *testing.T) {
+	reachedStart := make(chan struct{})
+	releaseStart := make(chan struct{})
+	starts := 0
+	controller := &agentController{
+		agentPath: filepath.Join(t.TempDir(), maintenanceBrokerRole),
+		beforeProcessStart: func() {
+			close(reachedStart)
+			<-releaseStart
+		},
+		startProcess: func(*exec.Cmd) error {
+			starts++
+			return errors.New("unexpected process start")
+		},
+	}
+	app := &trayApplication{controller: controller}
+	done := make(chan error, 1)
+	go func() {
+		_, err := controller.runHiddenWithProgress(context.Background(), nil, 0, nil, "status", "--json")
+		done <- err
+	}()
+	select {
+	case <-reachedStart:
+	case <-time.After(5 * time.Second):
+		close(releaseStart)
+		t.Fatal("command did not reach process start")
+	}
+	app.applyMaintenanceOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureDigestMismatch), 0)
+	close(releaseStart)
+	select {
+	case err := <-done:
+		var maintErr *maintenanceError
+		if !errors.As(err, &maintErr) || maintErr.Kind != maintenanceFailureDigestMismatch || starts != 0 {
+			t.Fatalf("expected digest mismatch and zero starts, got err=%v starts=%d", err, starts)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("command did not return after rejection")
+	}
+}
+
+func TestTrayMaintenanceRecoveryRequiresFreshSameTargetSuccessWithReadback(t *testing.T) {
+	cases := []struct {
+		name         string
+		wantFailure  maintenanceFailureKind
+		wantReadback bool
+		wantRejected bool
+	}{
+		{"UAC cancellation", maintenanceFailureUACCancelled, true, true},
+		{"failed status read", maintenanceFailureStatusReadFailed, false, true},
+		{"late success", maintenanceFailureNone, false, true},
+		{"changed install directory", maintenanceFailureNone, false, true},
+		{"valid recovery", maintenanceFailureNone, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner, _, _, _ := makeValidMaintenanceFixture(t)
+			app := &trayApplication{
+				controller:          &agentController{agentPath: filepath.Join(runner.installDir, maintenanceBrokerRole)},
+				status:              agentStatus{Version: "before"},
+				maintenanceOverride: &runner,
+			}
+			app.applyMaintenanceOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureIdentityMismatch), 0)
+			if tc.name == "changed install directory" {
+				runner.installDir = filepath.Join(runner.installDir, "other")
+			}
+			runBroker := runner.ops.runBroker
+			runner.ops.runBroker = func(ctx context.Context, image pinnedBrokerImage, args []string) ([]byte, []byte, int, error) {
+				if args[0] == "installer-maintenance" {
+					if tc.wantFailure == maintenanceFailureUACCancelled {
+						return nil, nil, 1223, nil
+					}
+					if tc.name == "late success" {
+						app.applyMaintenanceOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureDigestMismatch), 0)
+					}
+				} else if tc.wantFailure == maintenanceFailureStatusReadFailed {
+					return nil, nil, 1, nil
+				}
+				return runBroker(ctx, image, args)
+			}
+
+			err := app.runMaintenance(maintenancePurposeConfirmWorkspace)
+			var maintErr *maintenanceError
+			if tc.wantFailure == maintenanceFailureNone && err != nil ||
+				tc.wantFailure != maintenanceFailureNone && (!errors.As(err, &maintErr) || maintErr.Kind != tc.wantFailure) {
+				t.Fatalf("maintenance error = %v, want %q", err, tc.wantFailure)
+			}
+			if app.isMaintenanceIdentityRejected() != tc.wantRejected {
+				t.Fatalf("rejected = %v, want %v", app.isMaintenanceIdentityRejected(), tc.wantRejected)
+			}
+			if (app.status.Version == "1.2.3") != tc.wantReadback {
+				t.Fatalf("status = %q, want readback=%v", app.status.Version, tc.wantReadback)
+			}
+		})
+	}
 }

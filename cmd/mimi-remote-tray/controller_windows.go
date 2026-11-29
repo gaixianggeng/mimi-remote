@@ -82,6 +82,8 @@ type agentController struct {
 	statusGate         chan struct{}
 	statusRunner       func(context.Context, ...string) ([]byte, error)
 	commandRunner      func(context.Context, ...string) ([]byte, error)
+	beforeProcessStart func()
+	startProcess       func(*exec.Cmd) error
 	cachedNetwork      *networkStatus
 	networkLastChecked time.Time
 	stateMu            sync.RWMutex
@@ -395,7 +397,19 @@ func (c *agentController) runHiddenWithProgress(
 		HideWindow:    true,
 		CreationFlags: createNoWindow,
 	}
-	stdout, stderr, stdoutTruncated, err := runTrayCommand(cmd, progress, generation, onProgress, 1024*1024, 64*1024)
+	if c.beforeProcessStart != nil {
+		c.beforeProcessStart()
+	}
+	start := cmd.Start
+	if c.startProcess != nil {
+		start = func() error { return c.startProcess(cmd) }
+	}
+	stdout, stderr, stdoutTruncated, err := runTrayCommandWithStart(cmd, func() error {
+		return c.rejectionLatch.startIfAllowed(start)
+	}, progress, generation, onProgress, 1024*1024, 64*1024)
+	if maintErr, ok := err.(*maintenanceError); ok {
+		return nil, maintErr
+	}
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return nil, context.Canceled
 	}

@@ -34,6 +34,7 @@ public sealed record MaintenanceRunResult
 {
     public bool Succeeded { get; init; }
     public bool BrokerVerified { get; init; }
+    internal string? VerifiedInstallDirectory { get; init; }
     public MaintenanceFailureKind FailureKind { get; init; }
     public bool FallbackToDownload { get; init; }
     public string? DownloadUrl { get; init; }
@@ -200,40 +201,63 @@ public sealed class MaintenanceFailureException : InvalidOperationException
 /// </summary>
 public sealed class MaintenanceRejectionLatch
 {
-    private int rejectedKind;
+    private readonly object sync = new();
+    private MaintenanceFailureKind rejectedKind;
+    private long rejectionVersion;
 
-    public bool IsRejected => Volatile.Read(ref rejectedKind) != (int)MaintenanceFailureKind.None;
+    public bool IsRejected => FailureKind != MaintenanceFailureKind.None;
 
-    public MaintenanceFailureKind FailureKind => (MaintenanceFailureKind)Volatile.Read(ref rejectedKind);
+    public MaintenanceFailureKind FailureKind
+    {
+        get { lock (sync) { return rejectedKind; } }
+    }
 
-    public void ApplyResult(MaintenanceRunResult result)
+    public long RejectionVersion
+    {
+        get { lock (sync) { return rejectionVersion; } }
+    }
+
+    public bool ApplyResult(MaintenanceRunResult result, long startedAt, string? installDirectory, MaintenancePurpose purpose)
     {
         ArgumentNullException.ThrowIfNull(result);
-        if (MaintenanceRunResult.IsTerminalImageRejection(result.FailureKind))
+        lock (sync)
         {
-            Latch(result.FailureKind);
-            return;
-        }
-        if (result.BrokerVerified)
-        {
-            Clear();
+            if (MaintenanceRunResult.IsTerminalImageRejection(result.FailureKind))
+            {
+                rejectedKind = result.FailureKind;
+                rejectionVersion++;
+                return false;
+            }
+            if (startedAt != rejectionVersion || !result.BrokerVerified || string.IsNullOrEmpty(installDirectory)
+                || !string.Equals(installDirectory, result.VerifiedInstallDirectory, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+            // 同一目标的可信部分回读仍可更新状态，解除拒绝需要成功并取得状态和预检。
+            var requiredStage = purpose == MaintenancePurpose.ConfirmWorkspace ? "setup" : "pair";
+            if (result.Succeeded && result.FailureKind == MaintenanceFailureKind.None
+                && !string.IsNullOrWhiteSpace(result.PostRunStatus?.Version) && result.PostRunPreflight?.Stage == requiredStage)
+            {
+                rejectedKind = MaintenanceFailureKind.None;
+            }
+            return true;
         }
     }
 
-    public void Latch(MaintenanceFailureKind kind)
+    internal void StartIfAllowed(Action start)
     {
-        if (!MaintenanceRunResult.IsTerminalImageRejection(kind))
+        // 拒绝状态和进程启动共享同一把锁，等待进程和读取输出在锁外进行。
+        lock (sync)
         {
-            kind = MaintenanceFailureKind.IdentityMismatch;
+            ThrowIfRejected(rejectedKind);
+            start();
         }
-        Volatile.Write(ref rejectedKind, (int)kind);
     }
 
-    public void Clear() => Volatile.Write(ref rejectedKind, (int)MaintenanceFailureKind.None);
+    public void ThrowIfRejected() => ThrowIfRejected(FailureKind);
 
-    public void ThrowIfRejected()
+    private static void ThrowIfRejected(MaintenanceFailureKind kind)
     {
-        var kind = FailureKind;
         if (kind != MaintenanceFailureKind.None)
         {
             throw new MaintenanceFailureException(kind);
@@ -446,6 +470,9 @@ public sealed class WindowsMaintenanceClient(
             return MaintenanceRunResult.Failure(MaintenanceFailureKind.ReparsePointRejected);
         }
 
+        MaintenanceRunResult WithVerifiedTarget(MaintenanceRunResult result) =>
+            result.BrokerVerified ? result with { VerifiedInstallDirectory = installDir } : result;
+
         var brokerVerified = false;
         var modifyFailure = MaintenanceFailureKind.None;
         HostStatus? postRunStatus = null;
@@ -515,48 +542,49 @@ public sealed class WindowsMaintenanceClient(
         catch (MaintenanceFailureException error)
         {
             var verified = brokerVerified && !MaintenanceRunResult.IsIdentityRejection(error.FailureKind);
-            return MaintenanceRunResult.Failure(
+            return WithVerifiedTarget(MaintenanceRunResult.Failure(
                 error.FailureKind,
                 verified ? postRunStatus : null,
                 verified ? postRunPreflight : null,
-                verified);
+                verified));
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException
             or InvalidOperationException or System.ComponentModel.Win32Exception or CryptographicException or JsonException or TimeoutException)
         {
-            return MaintenanceRunResult.Failure(
+            return WithVerifiedTarget(MaintenanceRunResult.Failure(
                 brokerVerified ? MaintenanceFailureKind.StatusReadFailed : MaintenanceFailureKind.LaunchFailed,
                 brokerVerified ? postRunStatus : null,
                 brokerVerified ? postRunPreflight : null,
-                brokerVerified);
+                brokerVerified));
         }
 
         if (modifyFailure != MaintenanceFailureKind.None)
         {
             var verified = !MaintenanceRunResult.IsIdentityRejection(modifyFailure);
-            return MaintenanceRunResult.Failure(
+            return WithVerifiedTarget(MaintenanceRunResult.Failure(
                 modifyFailure,
                 verified ? postRunStatus : null,
                 verified ? postRunPreflight : null,
-                brokerVerified: verified);
+                brokerVerified: verified));
         }
 
         if (postRunStatus is null)
         {
-            return MaintenanceRunResult.Failure(MaintenanceFailureKind.StatusReadFailed, preflight: postRunPreflight, brokerVerified: true);
+            return WithVerifiedTarget(MaintenanceRunResult.Failure(
+                MaintenanceFailureKind.StatusReadFailed, preflight: postRunPreflight, brokerVerified: true));
         }
 
         if (purpose == MaintenancePurpose.ConfirmWorkspace)
         {
-            return postRunStatus.WorkspaceConfirmed == true
+            return WithVerifiedTarget(postRunStatus.WorkspaceConfirmed == true
                 ? MaintenanceRunResult.Success(postRunStatus, "代码目录已确认，服务状态已刷新。", postRunPreflight)
-                : MaintenanceRunResult.Failure(MaintenanceFailureKind.StatusStillUnconfirmed, postRunStatus, postRunPreflight, brokerVerified: true);
+                : MaintenanceRunResult.Failure(MaintenanceFailureKind.StatusStillUnconfirmed, postRunStatus, postRunPreflight, brokerVerified: true));
         }
 
         var lanReady = MaintenanceRunResult.IsLanEnabled(postRunStatus) && MaintenanceRunResult.IsLanPolicyOk(postRunStatus);
-        return lanReady
+        return WithVerifiedTarget(lanReady
             ? MaintenanceRunResult.Success(postRunStatus, "专用网络防火墙与局域网访问已生效。", postRunPreflight, postRunPairingTicket)
-            : MaintenanceRunResult.Failure(MaintenanceFailureKind.LanStillDisabled, postRunStatus, postRunPreflight, brokerVerified: true);
+            : MaintenanceRunResult.Failure(MaintenanceFailureKind.LanStillDisabled, postRunStatus, postRunPreflight, brokerVerified: true));
     }
 
     private async Task<HostStatus?> ReadVerifiedStatusAsync(

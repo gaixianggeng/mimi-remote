@@ -7,6 +7,7 @@ namespace MimiRemote.App;
 public sealed class ClientContext : IDisposable
 {
     private readonly AgentClient? agent;
+    private readonly string? installDirectory;
     private Task<HostStatus>? statusRequest;
     private int requestRevision;
     private HostStatus? cached;
@@ -54,29 +55,33 @@ public sealed class ClientContext : IDisposable
         if (!preview)
         {
             RunInstallerMaintenance = RunTrustedInstallerMaintenanceAsync;
-            try
+            // 普通命令和可信维护共用启动时选定的安装目标，避免后续安装位置变化切换代理。
+            installDirectory = WindowsMaintenanceNative.ResolveCandidateInstallDirectory();
+            if (installDirectory is not null)
             {
-                agent = new AgentClient(AgentClient.FindExecutable(), MaintenanceRejectionLatch);
-            }
-            catch (FileNotFoundException)
-            {
+                var executable = Path.Combine(installDirectory, WindowsMaintenanceClient.BrokerRole);
+                if (File.Exists(executable))
+                {
+                    agent = new AgentClient(executable, MaintenanceRejectionLatch);
+                }
             }
         }
     }
 
     public async Task<MaintenanceRunResult> RunMaintenanceAsync(MaintenancePurpose purpose, CancellationToken token = default)
     {
+        var startedAt = MaintenanceRejectionLatch.RejectionVersion;
         if (RunInstallerMaintenance is not { } run)
         {
             var unavailable = MaintenanceRunResult.Failure(MaintenanceFailureKind.UnsignedBuild);
-            RecordMaintenanceResult(unavailable);
+            RecordMaintenanceResult(unavailable, startedAt, purpose);
             return unavailable;
         }
         Interlocked.Increment(ref activeMaintenanceRuns);
         try
         {
             var result = await run(purpose, token);
-            RecordMaintenanceResult(result);
+            RecordMaintenanceResult(result, startedAt, purpose);
             return result;
         }
         finally
@@ -85,15 +90,14 @@ public sealed class ClientContext : IDisposable
         }
     }
 
-    public void RecordMaintenanceResult(MaintenanceRunResult result)
+    private void RecordMaintenanceResult(MaintenanceRunResult result, long startedAt, MaintenancePurpose purpose)
     {
-        ArgumentNullException.ThrowIfNull(result);
-        var rejected = MaintenanceRunResult.IsTerminalImageRejection(result.FailureKind);
-        MaintenanceRejectionLatch.ApplyResult(result);
-        if (rejected || !result.BrokerVerified)
+        if (!MaintenanceRejectionLatch.ApplyResult(result, startedAt, installDirectory, purpose))
         {
-            // Skip all executable refreshes after identity rejection or unverified
-            // failure so an unverified or registry-selected AgentClient can never run.
+            return;
+        }
+        if (result.PostRunStatus is null && result.PostRunPreflight is null)
+        {
             return;
         }
         Invalidate();
@@ -113,7 +117,7 @@ public sealed class ClientContext : IDisposable
     {
         var native = new WindowsMaintenanceNative();
         var client = new WindowsMaintenanceClient(
-            WindowsMaintenanceNative.ResolveCandidateInstallDirectory,
+            () => installDirectory,
             () => WindowsMaintenanceNative.ResolveExpectedVersion(Build),
             () => WindowsMaintenanceNative.ResolvePreTrustedPublisherSha256(Build, typeof(App).Assembly),
             native);

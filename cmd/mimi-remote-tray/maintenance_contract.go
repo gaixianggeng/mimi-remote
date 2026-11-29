@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -233,6 +234,7 @@ type maintenanceRunner struct {
 }
 
 type maintenanceRunOutcome struct {
+	installDir         string
 	BrokerVerified     bool
 	Status             agentStatus
 	WorkspaceConfirmed bool
@@ -265,19 +267,13 @@ func isTerminalMaintenanceImageRejection(kind maintenanceFailureKind) bool {
 // rejection stays terminal across ordinary refreshes and queued commands until
 // a fresh verified maintenance run succeeds or the app restarts.
 type maintenanceRejectionLatch struct {
-	mu       sync.RWMutex
-	rejected bool
-	kind     maintenanceFailureKind
+	mu      sync.RWMutex
+	kind    maintenanceFailureKind
+	version uint64
 }
 
 func (l *maintenanceRejectionLatch) IsRejected() bool {
-	if l == nil {
-		return false
-	}
-	l.mu.RLock()
-	rejected := l.rejected
-	l.mu.RUnlock()
-	return rejected
+	return l.FailureKind() != maintenanceFailureNone
 }
 
 func (l *maintenanceRejectionLatch) FailureKind() maintenanceFailureKind {
@@ -285,39 +281,24 @@ func (l *maintenanceRejectionLatch) FailureKind() maintenanceFailureKind {
 		return maintenanceFailureNone
 	}
 	l.mu.RLock()
-	rejected := l.rejected
-	kind := l.kind
-	l.mu.RUnlock()
-	if !rejected {
-		return maintenanceFailureNone
-	}
-	if !isTerminalMaintenanceImageRejection(kind) {
-		return maintenanceFailureIdentityMismatch
-	}
-	return kind
+	defer l.mu.RUnlock()
+	return l.kind
 }
 
-func (l *maintenanceRejectionLatch) Latch(kind maintenanceFailureKind) {
-	if l == nil {
-		return
-	}
-	if !isTerminalMaintenanceImageRejection(kind) {
-		kind = maintenanceFailureIdentityMismatch
-	}
-	l.mu.Lock()
-	l.rejected = true
-	l.kind = kind
-	l.mu.Unlock()
+func (l *maintenanceRejectionLatch) rejectionVersion() uint64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.version
 }
 
-func (l *maintenanceRejectionLatch) Clear() {
-	if l == nil {
-		return
-	}
+func (l *maintenanceRejectionLatch) startIfAllowed(start func() error) error {
+	// 拒绝状态和进程启动共享同一把锁，等待进程和读取输出在锁外进行。
 	l.mu.Lock()
-	l.rejected = false
-	l.kind = maintenanceFailureNone
-	l.mu.Unlock()
+	defer l.mu.Unlock()
+	if l.kind != maintenanceFailureNone {
+		return newMaintenanceError(l.kind)
+	}
+	return start()
 }
 
 func (l *maintenanceRejectionLatch) Error() *maintenanceError {
@@ -328,17 +309,24 @@ func (l *maintenanceRejectionLatch) Error() *maintenanceError {
 	return newMaintenanceError(kind)
 }
 
-func (l *maintenanceRejectionLatch) ApplyOutcome(outcome maintenanceRunOutcome, err error) bool {
+func (l *maintenanceRejectionLatch) ApplyOutcome(outcome maintenanceRunOutcome, err error, startedAt uint64, installDir string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	var maintErr *maintenanceError
 	if err != nil && errors.As(err, &maintErr) && isTerminalMaintenanceImageRejection(maintErr.Kind) {
-		l.Latch(maintErr.Kind)
-		return true
-	}
-	if outcome.BrokerVerified {
-		l.Clear()
+		l.kind = maintErr.Kind
+		l.version++
 		return false
 	}
-	return l.IsRejected()
+	if startedAt != l.version || !outcome.BrokerVerified || strings.TrimSpace(outcome.Status.Version) == "" ||
+		installDir == "" || outcome.installDir == "" || !strings.EqualFold(filepath.Clean(outcome.installDir), filepath.Clean(installDir)) {
+		return false
+	}
+	// 同一目标的可信部分回读仍可更新状态，只有成功的维护才能解除拒绝。
+	if err == nil {
+		l.kind = maintenanceFailureNone
+	}
+	return true
 }
 
 func isAffirmativeLANPolicyOK(status agentStatus) bool {
@@ -439,6 +427,7 @@ func (r maintenanceRunner) RunModifyForPurpose(ctx context.Context, purpose main
 			if statusRunErr == nil && statusExit == 0 {
 				if parsed, parseErr := parseAgentStatus(statusOut); parseErr == nil {
 					outcome = buildMaintenanceOutcome(parsed, true)
+					outcome.installDir = installDir
 				} else if modifyErr == nil {
 					return newMaintenanceError(maintenanceFailureStatusReadFailed)
 				}
