@@ -635,7 +635,6 @@ func (b *codexGatewayBroker) finishClose(sink *codexGatewaySink, reason string) 
 		b.cancel()
 	}
 	_ = b.upstream.Close()
-	b.policy.releaseAllHistoryInflight()
 	b.policy.close()
 	b.router.forgetCodexGatewayBroker(b.key, b)
 	sink.finish(reason)

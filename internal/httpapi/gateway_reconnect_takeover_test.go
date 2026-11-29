@@ -273,6 +273,78 @@ func TestClaudeForegroundLeaseTransfersSlotOnTakeover(t *testing.T) {
 	}
 }
 
+func TestForegroundTakeoverHistoryRetry(t *testing.T) {
+	oldCap := appServerGatewayHistoryResponseCapBytes
+	appServerGatewayHistoryResponseCapBytes = 1 << 10
+	t.Cleanup(func() { appServerGatewayHistoryResponseCapBytes = oldCap })
+
+	for _, tc := range []struct {
+		name  string
+		claim func(*Router, string, *websocket.Conn) (*claudeForegroundLease, bool)
+	}{
+		{name: "claude", claim: (*Router).claimClaudeForeground},
+		{name: "agy", claim: (*Router).claimAgyForeground},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := &Router{
+				monitor:        newRelayMonitor(),
+				gatewayThreads: map[string]appServerGatewayAllowedThread{},
+			}
+			old, ok := tc.claim(router, "history-session", nil)
+			if !ok {
+				t.Fatal("首个连接应取得租约")
+			}
+
+			// 旧 handler 要等待读循环退出，期间新租约已经可以接管。
+			allowOldClose := make(chan struct{})
+			oldClosed := make(chan struct{})
+			go func() {
+				defer close(oldClosed)
+				<-allowOldClose
+				old.policy.close()
+			}()
+			defer func() {
+				close(allowOldClose)
+				<-oldClosed
+			}()
+
+			thread := appServerGatewayAllowedThread{id: "history-thread", scopeID: "history-scope"}
+			const request = `{"id":%d,"method":"thread/turns/list","params":{"threadId":"history-thread","cursor":%q}}`
+			page := []byte(fmt.Sprintf(request, 301, "page-1"))
+			old.policy.allowThread(thread)
+			if _, err := old.policy.validateClientFrame(websocket.TextMessage, page); err != nil {
+				t.Fatalf("旧租约应能登记历史页：%+v", err)
+			}
+			next, ok := tc.claim(router, "history-session", nil)
+			if !ok {
+				t.Fatal("同名连接应接过旧租约")
+			}
+			defer next.policy.close()
+			next.policy.allowThread(thread)
+			if _, err := next.policy.validateClientFrame(websocket.TextMessage, page); err != nil {
+				t.Fatalf("旧 handler 关闭前，新租约应能立即重试同页：%+v", err)
+			}
+
+			oversized := `{"id":301,"result":{"data":["` + strings.Repeat("x", 2<<10) + `"]}}`
+			_, forward, policyErr := old.policy.observeUpstreamFrame(websocket.TextMessage, []byte(oversized))
+			if forward || policyErr == nil || policyErr.data["reason"] != "history_response_too_large" {
+				t.Fatalf("旧连接的迟到历史回包应受大小上限约束：forward=%v err=%+v", forward, policyErr)
+			}
+
+			// 使用不同请求 ID，确认迟到回包没有释放新租约登记的同页指纹。
+			duplicate := []byte(fmt.Sprintf(request, 302, "page-1"))
+			if _, err := next.policy.validateClientFrame(websocket.TextMessage, duplicate); err == nil || err.data["reason"] != "history_request_in_flight" {
+				t.Fatalf("新租约仍应拒绝重复的同页请求：%+v", err)
+			}
+
+			otherPage := []byte(fmt.Sprintf(request, 303, "page-2"))
+			if _, err := old.policy.validateClientFrame(websocket.TextMessage, otherPage); err == nil {
+				t.Fatal("已被接管的旧 policy 不应再登记历史页")
+			}
+		})
+	}
+}
+
 // brokerUpstreamWriter 串行化用例对上游连接的写：大帧 goroutine 与应答可能同时写。
 type brokerUpstreamWriter struct {
 	mu   sync.Mutex

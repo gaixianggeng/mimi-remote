@@ -409,7 +409,11 @@ func (r *Router) claimAgyForeground(sessionKey string, client *websocket.Conn) (
 	if limit <= 0 {
 		limit = config.DefaultAgyMaxConcurrentSessions
 	}
-	lease := &claudeForegroundLease{sessionKey: sessionKey, client: client}
+	lease := &claudeForegroundLease{
+		sessionKey: sessionKey,
+		client:     client,
+		policy:     newAppServerGatewayPolicy(r, appServerRuntimeAgyID),
+	}
 	r.agyMu.Lock()
 	var previous *claudeForegroundLease
 	if sessionKey != "" {
@@ -418,6 +422,8 @@ func (r *Router) claimAgyForeground(sessionKey string, client *websocket.Conn) (
 	var previousClient *websocket.Conn
 	var previousUpstream io.Closer
 	if previous != nil {
+		// 发布新租约前释放旧登记，让每一代重连都能立即重试同页。
+		previous.policy.retireHistory()
 		previous.superseded = true
 		lease.holdsSlot = previous.holdsSlot
 		previous.holdsSlot = false
@@ -651,14 +657,7 @@ func (r *Router) appServerAgyGatewayWS(w http.ResponseWriter, req *http.Request)
 	done := make(chan string, 3)
 	var clientWriteMu sync.Mutex
 	configureGatewayReadConn(client)
-	policy := &appServerGatewayPolicy{
-		router:                r,
-		runtimeID:             appServerRuntimeAgyID,
-		pendingThreads:        map[string]appServerGatewayPendingThreadRequest{},
-		pendingServerRequests: map[string]appServerGatewayPendingServerRequest{},
-		activeServerTurns:     map[string]struct{}{},
-		allowedThreads:        map[string]appServerGatewayAllowedThread{},
-	}
+	policy := lease.policy
 	defer func() {
 		if !upstreamOwnedByObserver {
 			policy.close()
