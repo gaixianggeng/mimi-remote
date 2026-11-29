@@ -49,6 +49,8 @@ struct UnifiedWorkbenchShell: View {
     private var preferredWorkspaceRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledWorkspaceRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
+    @AppStorage(WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey)
+    private var defaultShowAllWorkspaceRuntimes = false
     @State private var workspaceRuntimeSelection = WorkspaceRuntimeSelectionState()
     @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionState()
     @State var sessionHistory = WorkbenchSessionHistory()
@@ -131,7 +133,7 @@ struct UnifiedWorkbenchShell: View {
                 restoreFloatingSidebarVisibilityIfNeeded()
                 synchronizeNavigation(for: layout, restoresCompactTab: true)
                 applyDebugLaunchRouteIfNeeded(layout: layout)
-                if !appStore.canEnterWorkbench && !didApplyDebugLaunchRoute {
+                if !appStore.canEnterWorkbench && !appStore.hasNoConfiguredHost && !didApplyDebugLaunchRoute {
                     openConnectionSettings(layout: layout)
                 }
                 synchronizeSidebarLifecycle()
@@ -155,10 +157,15 @@ struct UnifiedWorkbenchShell: View {
             .onChange(of: preferredWorkspaceRuntimeRawValue) { _, _ in
                 workspaceRuntimeSelection.reset()
             }
+            .onChange(of: defaultShowAllWorkspaceRuntimes) { _, _ in
+                workspaceRuntimeSelection.reset()
+            }
             .onChange(of: enabledWorkspaceRuntimesRawValue) { _, newValue in
                 let enabledSet = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: newValue)
                 if let manual = workspaceRuntimeSelection.manualRuntime,
                    !enabledSet.contains(manual) {
+                    workspaceRuntimeSelection.reset()
+                } else if enabledSet.count <= 1, workspaceRuntimeSelection.manualBrowseScope == .all {
                     workspaceRuntimeSelection.reset()
                 }
             }
@@ -685,7 +692,8 @@ struct UnifiedWorkbenchShell: View {
         } toolbarHeader: {
             sidebarBrandHeader(tokens: tokens, layout: layout)
         }
-        .task {
+        .task(id: "\(appStore.activeHostScope.profileID)|\(appStore.activeHostScope.generation)|\(appStore.hasNoConfiguredHost)") {
+            guard !appStore.hasNoConfiguredHost else { return }
             await sessionStore.refreshSessionLibraryIndex()
         }
     }
@@ -755,7 +763,19 @@ struct UnifiedWorkbenchShell: View {
                 )
             }
 
-            if WorkbenchSidebarDutyBoardLayout.showsQuietState(sectionKinds: renderedKinds) {
+            if appStore.hasNoConfiguredHost {
+                Section {
+                    UnpairedHostEmptyStateView(
+                        context: .sidebar,
+                        onConnectComputer: {
+                            openConnectionSettings(layout: layout)
+                        }
+                    )
+                    .listRowInsets(.init(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
+                }
+            } else if WorkbenchSidebarDutyBoardLayout.showsQuietState(sectionKinds: renderedKinds) {
                 Section {
                     WorkbenchSidebarQuietRow()
                 }
@@ -835,6 +855,7 @@ struct UnifiedWorkbenchShell: View {
                 includesAgy: sessionStore.hasAgyRuntimeChannel,
                 usesCondensedVisual: usesFloatingChrome,
                 onRefresh: {
+                    guard !appStore.hasNoConfiguredHost else { return }
                     async let codexQuota: Void = sessionStore.isCodexRuntimeChannelAvailable
                         ? sessionStore.refreshCodexUsage()
                         : ()
@@ -935,6 +956,7 @@ struct UnifiedWorkbenchShell: View {
     }
 
     func sidebarMonitorSections(now: Date) -> [SessionSidebarSection] {
+        guard !appStore.hasNoConfiguredHost else { return [] }
         let chronologicallySortedSessions = SessionStore.sortedSessions(
             sessionStore.openedWorkspaceSessionLibrarySessions
         )
@@ -1113,6 +1135,9 @@ struct UnifiedWorkbenchShell: View {
                 open(.workspaces, layout: layout)
             },
             manageConnections: manageConnections,
+            onConnectComputer: {
+                openConnectionSettings(layout: layout)
+            },
             prefersTableDensity: layout.prefersSessionTableDensity,
             usesCompactNavigation: layout.usesCompactNavigation,
             visibleSessionID: navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation),
@@ -1124,10 +1149,21 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    func workspaces(layout: WorkbenchLayout) -> some View {
-        WorkspaceWorkbenchRootView(
+    func workspaces(
+        layout: WorkbenchLayout,
+        bottomContentMargin: CGFloat? = nil
+    ) -> some View {
+        let preferredRuntime = WorkspaceSessionRuntimeChoice.resolvedPreferred(
+            preferredRawValue: preferredWorkspaceRuntimeRawValue,
+            enabledRawValue: enabledWorkspaceRuntimesRawValue
+        )
+        let enabledSet = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(
+            from: enabledWorkspaceRuntimesRawValue
+        )
+        return WorkspaceWorkbenchRootView(
             usesCompactNavigation: layout.usesCompactNavigation,
             isPhone: layout.isPhone,
+            bottomContentMargin: bottomContentMargin,
             onManageConnections: {
                 openConnectionSettings(layout: layout)
             },
@@ -1135,21 +1171,18 @@ struct UnifiedWorkbenchShell: View {
                 // 选择会话和切换路由由同一个入口发起，避免 selectedSessionID 的回调再次 open。
                 openSession(session, source: .workspaces, layout: layout)
             },
-            selectedRuntime: Binding(
+            browseScope: Binding(
                 get: {
-                    workspaceRuntimeSelection.resolvedRuntime(
-                        preferredRuntime: WorkspaceSessionRuntimeChoice.resolvedPreferred(
-                            preferredRawValue: preferredWorkspaceRuntimeRawValue,
-                            enabledRawValue: enabledWorkspaceRuntimesRawValue
-                        ),
+                    workspaceRuntimeSelection.resolvedBrowseScope(
+                        preferredRuntime: preferredRuntime,
+                        defaultShowAllRuntimes: defaultShowAllWorkspaceRuntimes,
                         availableRuntimeProviders: sessionStore.availableRuntimeProviders,
-                        enabledRuntimes: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(
-                            from: enabledWorkspaceRuntimesRawValue
-                        )
+                        enabledRuntimes: enabledSet
                     )
                 },
-                set: { workspaceRuntimeSelection.manualRuntime = $0 }
+                set: { workspaceRuntimeSelection.setBrowseScope($0) }
             ),
+            preferredRuntime: preferredRuntime,
             browseSelection: $workspaceBrowseSelection
         )
     }

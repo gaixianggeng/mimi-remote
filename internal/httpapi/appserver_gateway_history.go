@@ -8,6 +8,10 @@ import (
 )
 
 func (p *appServerGatewayPolicy) reserveHistoryRequest(id *json.RawMessage, method string, params map[string]any, requestBytes int) *appServerGatewayPolicyError {
+	if method == "thread/list" {
+		// 与转发给相应 runtime 的字段保持一致，忽略被网关丢弃的筛选条件。
+		params = sanitizedGatewayThreadListParams(p.runtimeID, params)
+	}
 	pending, ok := gatewayHistoryRequestFromParams(method, params)
 	if !ok {
 		return nil
@@ -210,6 +214,7 @@ func gatewayHistoryRequestFromParams(method string, params map[string]any) (appS
 	switch method {
 	case "thread/list":
 		cwd, _ := gatewayStringParam(params, "cwd")
+		query := gatewayThreadListQueryFingerprint(params)
 		return appServerGatewayPendingHistoryRequest{
 			method: method, cwd: cwd, cursor: gatewayOptionalStringParam(params, "cursor"),
 			limit: gatewayOptionalInt64Param(params, "limit"), sortKey: gatewayOptionalStringParam(params, "sortKey"),
@@ -217,7 +222,7 @@ func gatewayHistoryRequestFromParams(method string, params map[string]any) (appS
 			itemsView:         "list",
 			useStateDBOnly:    gatewayOptionalBoolFingerprintParam(params, "useStateDbOnly"),
 			refreshHistory:    gatewayOptionalBoolFingerprintParam(params, "refreshHistory"),
-			continuationQuery: gatewayThreadListContinuationQuery(params),
+			continuationQuery: query, filterFingerprint: query,
 		}, true
 	case "thread/search":
 		// 搜索没有 cwd/threadId，请求指纹必须包含完整的安全参数；预算 subject 则使用固定
@@ -391,6 +396,9 @@ func gatewayHistoryBudgetSubject(request appServerGatewayPendingHistoryRequest) 
 	if request.method == "thread/search" {
 		return "thread-search"
 	}
+	if request.method == "thread/list" && strings.TrimSpace(request.cwd) == "" {
+		return "thread-list-global"
+	}
 	return strings.TrimSpace(request.cwd)
 }
 
@@ -504,9 +512,21 @@ func (p *appServerGatewayPolicy) recordHistoryResponseBudget(request appServerGa
 	if subject == "" || strings.TrimSpace(request.method) == "" {
 		return
 	}
-	now := time.Now()
-	key := gatewayHistoryBudgetKey(subject, request.method, request.itemsView)
+	now := p.now()
 	p.mu.Lock()
+	p.recordHistoryResponseBudgetLocked(request, responseBytes, now)
+	p.mu.Unlock()
+
+	p.router.recordHistoryGlobalResponseBudget(request, responseBytes)
+}
+
+// recordHistoryResponseBudgetLocked 要求调用方已持有 p.mu，只更新连接级下行预算。
+func (p *appServerGatewayPolicy) recordHistoryResponseBudgetLocked(request appServerGatewayPendingHistoryRequest, responseBytes int, now time.Time) {
+	subject := gatewayHistoryBudgetSubject(request)
+	if subject == "" || strings.TrimSpace(request.method) == "" {
+		return
+	}
+	key := gatewayHistoryBudgetKey(subject, request.method, request.itemsView)
 	if p.historyBudgets == nil {
 		p.historyBudgets = map[string]appServerGatewayHistoryBudget{}
 	}
@@ -519,9 +539,6 @@ func (p *appServerGatewayPolicy) recordHistoryResponseBudget(request appServerGa
 		budget.blockedUntil = now.Add(appServerGatewayHistoryBudgetWindow)
 	}
 	p.historyBudgets[key] = budget
-	p.mu.Unlock()
-
-	p.router.recordHistoryGlobalResponseBudget(request, responseBytes)
 }
 
 func (r *Router) reserveHistoryGlobalBudget(id *json.RawMessage, request appServerGatewayPendingHistoryRequest) *appServerGatewayPolicyError {

@@ -170,7 +170,9 @@ func (t *SSHTransport) CheckRemoteCodex(ctx context.Context) (string, error) {
 	checkCtx, cancel := context.WithTimeout(ctx, t.bootstrapTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(checkCtx, t.sshBin, sshCommandArgs(t.target, sshCodexVersionRemoteCommand)...)
-	cmd.Env = buildManagedEnv(nil)
+	// A surviving ProxyCommand can keep the output pipe open after ssh exits.
+	cmd.WaitDelay = time.Second
+	cmd.Env = ManagedEnvironment(nil)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return "", fmt.Errorf("SSH host/auth 或远端 Codex 不可用；请执行：%s：%w", t.SSHCheckCommand(), err)
@@ -301,7 +303,9 @@ func (t *SSHTransport) defaultSocketMissing(ctx context.Context) (bool, error) {
 	checkCtx, cancel := context.WithTimeout(ctx, t.bootstrapTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(checkCtx, t.sshBin, sshCommandArgs(t.target, sshSocketStateCommand)...)
-	cmd.Env = buildManagedEnv(nil)
+	cmd.Env = ManagedEnvironment(nil)
+	// SSH 子进程退出后，限制等待辅助进程关闭继承管道的时间。
+	cmd.WaitDelay = time.Second
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return false, fmt.Errorf("SSH Socket 探测失败：%w", err)
@@ -320,13 +324,10 @@ func (t *SSHTransport) bootstrap(ctx context.Context) error {
 	bootstrapCtx, cancel := context.WithTimeout(ctx, t.bootstrapTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(bootstrapCtx, t.sshBin, sshCommandArgs(t.target, sshBootstrapRemoteCommand)...)
-	cmd.Env = buildManagedEnv(nil)
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		if detail := strings.TrimSpace(string(output)); detail != "" {
-			return fmt.Errorf("SSH bootstrap 失败：%s：%w", detail, err)
-		}
-		return err
+	cmd.Env = ManagedEnvironment(nil)
+	// SSH 辅助进程的 stdout 和 stderr 可能包含敏感信息，只保留退出错误。
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("SSH bootstrap 失败：%w", err)
 	}
 	return nil
 }
@@ -446,6 +447,10 @@ func initializeWebSocketResult(ctx context.Context, conn *websocket.Conn) (Initi
 	if conn == nil {
 		return InitializeResult{}, errors.New("WebSocket connection 为空")
 	}
+	// An agentd shutdown can precede the readiness deadline while initialize is
+	// waiting for a reply. Cancel only this probe connection.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = conn.SetReadDeadline(deadline)
 		_ = conn.SetWriteDeadline(deadline)
@@ -731,7 +736,7 @@ func (t *SSHTransport) openProxy(_ context.Context) (net.Conn, error) {
 	}
 	cmd := exec.Command(t.sshBin, sshCommandArgs(t.target, sshProxyRemoteCommand)...)
 	configureManagedCommand(cmd)
-	cmd.Env = buildManagedEnv(nil)
+	cmd.Env = ManagedEnvironment(nil)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, &SSHProxyError{StartError: err, ExitCode: -1}

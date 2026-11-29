@@ -127,7 +127,7 @@ type ApprovalRequest struct {
 	Method     string
 }
 
-// PreparedDelivery 只包含 Provider 网络投递。ActionStore 的签发或撤销已经在
+// PreparedDelivery 包含 Provider 投递及其准备工作。ActionStore 的签发或撤销已经在
 // Prepare* 返回前同步完成，调用方因此可以先建立确定的状态顺序，再异步执行网络。
 type PreparedDelivery func(context.Context)
 
@@ -210,7 +210,7 @@ func (m *Manager) Resolve(ctx context.Context, runtime string, sessionKey string
 	}
 }
 
-// PrepareResolve 同步撤销句柄，只把静默清理通知留给返回的闭包。
+// PrepareResolve 同步撤销句柄。设备表清理可能写盘，留给返回的投递闭包。
 func (m *Manager) PrepareResolve(runtime string, sessionKey string, requestID string) PreparedDelivery {
 	if !m.Enabled() {
 		return nil
@@ -219,8 +219,8 @@ func (m *Manager) PrepareResolve(runtime string, sessionKey string, requestID st
 	if len(revoked) == 0 {
 		return nil
 	}
-	devices := m.devices.Active()
 	return func(ctx context.Context) {
+		devices := m.devices.Active()
 		for _, action := range revoked {
 			m.fanout(ctx, action, EventApprovalResolved, devices)
 		}
@@ -250,8 +250,8 @@ func (m *Manager) PrepareResolveThread(runtime string, sessionKey string, thread
 	if len(revoked) == 0 {
 		return nil
 	}
-	devices := m.devices.Active()
 	return func(ctx context.Context) {
+		devices := m.devices.Active()
 		for _, action := range revoked {
 			m.fanout(ctx, action, EventApprovalResolved, devices)
 		}

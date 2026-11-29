@@ -30,6 +30,7 @@ export interface CapabilityDeclaration {
   version: string;
   methods: string[];
   fullAccess: boolean;
+  preserveThreadPermissions: boolean;
   agy: { minimumVersion: string };
 }
 
@@ -42,6 +43,7 @@ export function capabilityDeclaration(router: Router): CapabilityDeclaration {
     version: ADAPTER_VERSION,
     methods,
     fullAccess: true,
+    preserveThreadPermissions: true,
     agy: { minimumVersion: MINIMUM_AGY_VERSION },
   };
 }
@@ -134,7 +136,8 @@ export function createApp(options: AppOptions): App {
     onUpdated: (snapshot) => managerRef?.broadcast("account/rateLimits/updated", { rateLimits: snapshot }),
   });
 
-  const sharedAcpFor = (appDataDirName?: string) => appDataDirName === otherAppDataDir ? otherSharedAcp : cliSharedAcp;
+  const originFor = (appDataDirName?: string) => appDataDirName === otherAppDataDir ? "other" : "cli";
+  const sharedAcpFor = (appDataDirName?: string) => originFor(appDataDirName) === "other" ? otherSharedAcp : cliSharedAcp;
   const manager = new ThreadManager({
     acquireClient: (appDataDirName) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true }),
     releaseClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).release(client),
@@ -146,6 +149,7 @@ export function createApp(options: AppOptions): App {
       rateLimits.observePlanType(tierNameFromSessionMeta(open._meta));
     },
     onAvailableCommands: (cwd, cmds) => commands.observeLiveCommands(cwd, cmds),
+    onOwnTurnWatermark: (threadId, watermark) => overlay.setEphemeralOwnTurnWatermark(threadId, watermark),
     onTurnPersisted: (threadId, patch) => {
       catalogRef?.invalidate();
       historyRef?.invalidate(threadId);
@@ -155,9 +159,11 @@ export function createApp(options: AppOptions): App {
       void overlay.recordSession(threadId, patch);
     },
     reserveTurnAttempt: (threadId, info) => overlay.reserveTurnAttempt(threadId, info),
-    existingTurnCount: (threadId) => historyRef?.persistedTurnCount(threadId) ?? Promise.resolve(0),
-    existingTurnInfo: (threadId) =>
-      historyRef?.persistedTurnInfo(threadId) ?? Promise.resolve({ nativeTurnCount: 0, maxTurnOrdinal: 0 }),
+    existingTurnCount: (threadId, cwd, appDataDirName) =>
+      historyRef?.persistedTurnCount(threadId, cwd, originFor(appDataDirName)) ?? Promise.resolve(0),
+    existingTurnInfo: (threadId, cwd, appDataDirName) =>
+      historyRef?.persistedTurnInfo(threadId, cwd, originFor(appDataDirName))
+      ?? Promise.resolve({ nativeTurnCount: 0, maxTurnOrdinal: 0 }),
     hasCustomTitle: (threadId) => Boolean(overlay.get(threadId)?.customTitle?.trim()),
     inspectTranscriptState: (threadId) => catalogRef?.transcriptStateDetailed(threadId) ?? Promise.resolve({ kind: "missing" as const }),
     externalActivity: (threadId, opts) => catalogRef?.externalActivity(threadId, opts) ?? Promise.resolve(undefined),

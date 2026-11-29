@@ -9,6 +9,23 @@ function gate() {
   return { open, wait };
 }
 
+function delayExit(close: () => Promise<void>) {
+  const closing = gate();
+  const exited = gate();
+  let calls = 0;
+  return {
+    closing: closing.wait,
+    release: exited.open,
+    get calls() { return calls; },
+    async close() {
+      calls++;
+      closing.open();
+      await exited.wait;
+      await close();
+    },
+  };
+}
+
 test("a list deadline releases its cold-start waiter while a turn still needs the same startup", async () => {
   const world = new FakeAgyWorld();
   const initialized = gate();
@@ -34,10 +51,45 @@ test("a list deadline releases its cold-start waiter while a turn still needs th
   }
 });
 
+test("cold-start list deadlines return while cancelled initialization is still exiting", async () => {
+  const world = new FakeAgyWorld();
+  let firstExit: ReturnType<typeof delayExit> | undefined;
+  const shared = new SharedReadonlyAcp(() => "fake-agy", (opts) => {
+    const inner = world.spawnTransport(opts);
+    if (world.spawns.length > 1) return inner;
+    const stdin = new PassThrough();
+    firstExit = delayExit(() => {
+      stdin.end();
+      return inner.close();
+    });
+    return { ...inner, stdin, close: firstExit.close };
+  });
+  const controller = new AbortController();
+  try {
+    const list = shared.use((client) => client.sessionList(100, controller.signal), { signal: controller.signal });
+    controller.abort();
+    await expect(list).rejects.toThrow("aborted");
+    await firstExit!.closing;
+
+    const retry = new AbortController();
+    const retryList = shared.use((client) => client.sessionList(100, retry.signal), { signal: retry.signal });
+    retry.abort();
+    await expect(retryList).rejects.toThrow("aborted");
+    const next = shared.acquire();
+    expect(world.spawns).toHaveLength(1);
+    firstExit!.release();
+    expect(await (await next).sessionList()).toEqual([]);
+    expect(world.spawns).toHaveLength(2);
+    expect(firstExit!.calls).toBe(1);
+  } finally {
+    firstExit?.release();
+    await shared.close();
+  }
+});
+
 test("an idle stalled list releases the process before another writer can open the directory", async () => {
   const listStarted = gate();
-  const closing = gate();
-  const exited = gate();
+  let firstExit: ReturnType<typeof delayExit> | undefined;
   const world = new FakeAgyWorld({
     beforeListReply: async () => {
       if (world.spawns.length === 1) {
@@ -49,14 +101,8 @@ test("an idle stalled list releases the process before another writer can open t
   const shared = new SharedReadonlyAcp(() => "fake-agy", (opts) => {
     const inner = world.spawnTransport(opts);
     if (world.spawns.length > 1) return inner;
-    return {
-      ...inner,
-      async close() {
-        closing.open();
-        await exited.wait;
-        await inner.close();
-      },
-    };
+    firstExit = delayExit(inner.close);
+    return { ...inner, close: firstExit.close };
   });
   const controller = new AbortController();
   try {
@@ -64,17 +110,56 @@ test("an idle stalled list releases the process before another writer can open t
     const list = shared.use((client) => client.sessionList(15_000, controller.signal), { signal: controller.signal });
     await listStarted.wait;
     controller.abort();
-    await closing.wait;
-    const next = shared.acquire();
-    expect(world.spawns).toHaveLength(1);
-    exited.open();
     await expect(list).rejects.toThrow("aborted");
+    await firstExit!.closing;
+    const next = shared.acquire();
+    const retry = new AbortController();
+    const waitingForExit = shared.acquire({ signal: retry.signal });
+    retry.abort();
+    await expect(waitingForExit).rejects.toThrow("aborted");
+    expect(world.spawns).toHaveLength(1);
+    firstExit!.release();
     const second = await next;
     expect(first.isClosed).toBe(true);
     expect(await second.sessionList()).toEqual([]);
     expect(world.spawns).toHaveLength(2);
   } finally {
-    exited.open();
+    firstExit?.release();
+    await shared.close();
+  }
+});
+
+test("stdout EOF retires the current ACP once and waits for its process to exit", async () => {
+  const world = new FakeAgyWorld();
+  let firstExit: ReturnType<typeof delayExit> | undefined;
+  let endStdout!: () => void;
+  const shared = new SharedReadonlyAcp(() => "fake-agy", (opts) => {
+    const inner = world.spawnTransport(opts);
+    if (world.spawns.length > 1) return inner;
+    const stdout = new PassThrough();
+    inner.stdout.pipe(stdout);
+    endStdout = () => {
+      inner.stdout.unpipe(stdout);
+      stdout.end();
+    };
+    firstExit = delayExit(inner.close);
+    return { ...inner, stdout, close: firstExit.close };
+  });
+  try {
+    const first = await shared.acquire();
+    endStdout();
+    await firstExit!.closing;
+    expect(first.isClosed).toBe(true);
+    expect(firstExit!.calls).toBe(1);
+
+    const next = shared.acquire();
+    expect(world.spawns).toHaveLength(1);
+    firstExit!.release();
+    expect(await (await next).sessionList()).toEqual([]);
+    expect(world.spawns).toHaveLength(2);
+    expect(firstExit!.calls).toBe(1);
+  } finally {
+    firstExit?.release();
     await shared.close();
   }
 });

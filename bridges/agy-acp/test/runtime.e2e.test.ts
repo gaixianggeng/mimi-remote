@@ -563,6 +563,113 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
     }
   }, 8_000);
 
+  test("explicit interrupt lets a starting CLI session prompt once before the shared process exits", async () => {
+    const stalledId = "cli-stalled";
+    const startingId = "cli-starting";
+    const cliDir = path.join(fakeHome, ".gemini", "antigravity-cli", "conversations");
+    await Promise.all([stalledId, startingId].map((id) => writeFile(path.join(cliDir, `${id}.db`), "fixture")));
+
+    let markLoadRequested!: () => void;
+    const loadRequested = new Promise<void>((resolve) => { markLoadRequested = resolve; });
+    let releaseLoad!: () => void;
+    const loadReleased = new Promise<void>((resolve) => { releaseLoad = resolve; });
+    let releaseExit!: () => void;
+    const exitReleased = new Promise<void>((resolve) => { releaseExit = resolve; });
+    let closing = false;
+    const prompts: Array<{ process: number; threadId: string }> = [];
+    const world = new FakeAgyWorld({
+      sessions: [stalledId, startingId].map((sessionId) => ({
+        sessionId, appDataDirName: "antigravity-cli", cwd: workspaceDir, title: sessionId,
+        updatedAt: "2026-01-01T00:00:00Z", model: "gemini-4-carbon", modeId: "default", thoughtLevel: "medium",
+        replayUpdates: [],
+      })),
+      onPrompt: async ({ prompt }) => {
+        if (prompt[0]?.type === "text" && prompt[0].text === "Stall this prompt") {
+          return await new Promise<never>(() => {});
+        }
+        return { stopReason: "end_turn" };
+      },
+    });
+    const cliSpawns = () => world.spawns.filter((spawn) => spawn.appDataDirName === "antigravity-cli");
+    const harness = await createTestHarness(world, {
+      spawnTransport: (options) => {
+        const transport = world.spawnTransport(options);
+        if (options.appDataDirName !== "antigravity-cli") return transport;
+        const process = cliSpawns().length;
+        const stdin = new PassThrough();
+        stdin.on("data", (chunk: Buffer) => {
+          const frame = JSON.parse(chunk.toString()) as { method: string; params?: { sessionId?: string } };
+          const threadId = frame.params?.sessionId;
+          if (frame.method === "session/prompt" && threadId) prompts.push({ process, threadId });
+          if (process === 1 && frame.method === "session/load" && threadId === startingId) {
+            // B 已经取得旧客户端。暂缓 load，直到 A 的回收登记并清空目录缓存。
+            markLoadRequested();
+            void loadReleased.then(() => {
+              if (!transport.stdin.writableEnded) transport.stdin.write(chunk);
+            });
+          } else {
+            transport.stdin.write(chunk);
+          }
+        });
+        return {
+          ...transport,
+          stdin,
+          async close() {
+            if (process === 1) {
+              closing = true;
+              await exitReleased;
+            }
+            stdin.end();
+            await transport.close();
+          },
+        };
+      },
+    });
+    const startTurn = (threadId: string, text: string) => harness.rpc<{ turn: { id: string } }>("turn/start", {
+      threadId, cwd: workspaceDir, input: [{ type: "text", text, text_elements: [] }],
+    });
+    const completed = (threadId: string) => harness.notifications.filter((n) =>
+      n.method === "turn/completed" && (n.params as { threadId: string }).threadId === threadId);
+    try {
+      const { turn: stalled } = await startTurn(stalledId, "Stall this prompt");
+      const starting = startTurn(startingId, "Finish on the old process");
+      await loadRequested;
+      await harness.rpc("turn/interrupt", { threadId: stalledId, turnId: stalled.id });
+      for (let i = 0; i < 450 && !completed(stalledId).length; i++) await Bun.sleep(10);
+      expect(completed(stalledId)).toMatchObject([{ params: { turn: { id: stalled.id, status: "interrupted" } } }]);
+      expect(closing).toBe(false);
+      expect(prompts).toEqual([{ process: 1, threadId: stalledId }]);
+
+      releaseLoad();
+      for (let i = 0; i < 100 && (!completed(startingId).length || !closing); i++) await Bun.sleep(10);
+      expect(completed(startingId)).toHaveLength(1);
+      const { turn: started } = await starting;
+      expect(completed(startingId)).toMatchObject([{ params: { turn: { id: started.id, status: "completed" } } }]);
+      expect(prompts).toEqual([{ process: 1, threadId: stalledId }, { process: 1, threadId: startingId }]);
+      expect(closing).toBe(true);
+
+      const next = startTurn(stalledId, "Finish on the replacement process");
+      await Bun.sleep(25);
+      expect(cliSpawns()).toHaveLength(1);
+      releaseExit();
+      const { turn: restarted } = await next;
+      for (let i = 0; i < 50 && completed(stalledId).length < 2; i++) await Bun.sleep(10);
+      expect(completed(stalledId)).toMatchObject([
+        { params: { turn: { id: stalled.id, status: "interrupted" } } },
+        { params: { turn: { id: restarted.id, status: "completed" } } },
+      ]);
+      expect(cliSpawns()).toHaveLength(2);
+      expect(prompts).toEqual([
+        { process: 1, threadId: stalledId }, { process: 1, threadId: startingId }, { process: 2, threadId: stalledId },
+      ]);
+    } finally {
+      releaseLoad();
+      releaseExit();
+      if (harness.app.manager.get(startingId)?.isBusy()) await harness.app.close();
+      await harness.close();
+    }
+  }, 8_000);
+
   test("forwards ACP session/request_permission to client approval card and returns selected option", async () => {
     let observedOutcome: unknown;
     const world = new FakeAgyWorld({

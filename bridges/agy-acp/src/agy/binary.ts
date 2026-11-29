@@ -252,21 +252,7 @@ export class SharedReadonlyAcp {
       throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp acquire aborted");
     }
     if (this.retiring) {
-      const { exited } = this.retiring;
-      if (signal) {
-        let onAbort: (() => void) | undefined;
-        try {
-          await new Promise<void>((resolve, reject) => {
-            onAbort = () => reject(new RpcError(ErrorCode.internalError, "SharedReadonlyAcp acquire aborted"));
-            signal.addEventListener("abort", onAbort, { once: true });
-            void exited.then(resolve);
-          });
-        } finally {
-          if (onAbort) signal.removeEventListener("abort", onAbort);
-        }
-      } else {
-        await exited;
-      }
+      await this.waitForAcquire(this.retiring.exited, signal);
       return this.acquire(options);
     }
     if (this.client && !this.client.isClosed) {
@@ -286,33 +272,42 @@ export class SharedReadonlyAcp {
     }
     const flight = this.connecting;
     if (flight.controller.signal.aborted) {
-      await flight.ready.catch(() => {});
+      await this.waitForAcquire(flight.ready.catch(() => {}), signal);
       return this.acquire(options);
     }
     const waiter = Symbol();
     flight.waiters.add(waiter);
-    let onAbort: (() => void) | undefined;
     try {
-      if (!signal) await flight.ready;
-      else await new Promise<AcpClient>((resolve, reject) => {
-        onAbort = () => {
-          flight.waiters.delete(waiter);
-          if (flight.waiters.size === 0 && !this.hasActiveTurn()) {
-            // A stalled cold start with no remaining owner is reclaimed before the next list retry.
-            flight.controller.abort();
-          } else {
-            reject(new RpcError(ErrorCode.internalError, "SharedReadonlyAcp acquire aborted"));
-          }
-        };
-        signal.addEventListener("abort", onAbort, { once: true });
-        flight.ready.then(resolve, reject);
+      await this.waitForAcquire(flight.ready, signal, () => {
+        flight.waiters.delete(waiter);
+        if (flight.waiters.size === 0 && !this.hasActiveTurn()) {
+          // 列表立即返回，初始化在后台完成回收，退出前继续占用 connecting。
+          flight.controller.abort();
+        }
       });
     } finally {
       flight.waiters.delete(waiter);
-      if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
     // 初始化完成后重新检查回收状态，并在交给回合前登记该客户端。
     return this.acquire(options);
+  }
+
+  private async waitForAcquire<T>(pending: Promise<T>, signal?: AbortSignal, onCancel?: () => void): Promise<T> {
+    if (!signal) return pending;
+    let onAbort!: () => void;
+    try {
+      return await new Promise<T>((resolve, reject) => {
+        onAbort = () => {
+          reject(new RpcError(ErrorCode.internalError, "SharedReadonlyAcp acquire aborted"));
+          onCancel?.();
+        };
+        void pending.then(resolve, reject);
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      });
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
   }
 
   release(client: AcpClient): void {
@@ -340,14 +335,14 @@ export class SharedReadonlyAcp {
           }
         },
         onClose: () => {
-          if (this.client === createdClient) {
-            this.client = undefined;
+          if (createdClient && this.client === createdClient) {
+            void this.retire(createdClient);
           }
         },
       },
       { signal, timeoutMs: Math.max(timeoutMs ?? 0, DEFAULT_ACP_INITIALIZE_TIMEOUT_MS) },
     );
-    if (this.disposed || signal.aborted) {
+    if (this.disposed || signal.aborted || createdClient.isClosed) {
       await createdClient.close().catch(() => {});
       throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp closed while connecting");
     }
@@ -369,19 +364,17 @@ export class SharedReadonlyAcp {
   }
 
   async use<T>(fn: (client: AcpClient) => Promise<T>, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
-    const client = await this.acquire(options);
-    try {
-      return await fn(client);
-    } catch (error) {
-      if (options?.signal?.aborted) {
-        if (!this.hasActiveTurn() && !this.turnUsers.has(client) && !client.hasPendingWork) await this.retire(client);
-        throw error;
+    for (let attempt = 0; ; attempt++) {
+      const client = await this.acquire(options);
+      try {
+        return await fn(client);
+      } catch (error) {
+        if (options?.signal?.aborted) {
+          if (!this.hasActiveTurn() && !this.turnUsers.has(client) && !client.hasPendingWork) void this.retire(client);
+          throw error;
+        }
+        if (attempt > 0 || !client.isClosed || this.disposed) throw error;
       }
-      if (client.isClosed && !this.disposed) {
-        const retryClient = await this.acquire(options);
-        return await fn(retryClient);
-      }
-      throw error;
     }
   }
 

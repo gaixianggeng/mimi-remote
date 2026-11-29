@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/gaixianggeng/mimi-remote/internal/agybridge"
+
+	"github.com/gaixianggeng/mimi-remote/internal/config/configtest"
 )
 
 func TestB11Round3ConfigureAgyDistinguishesSignedInSignedOutAndUnknown(t *testing.T) {
@@ -54,6 +56,18 @@ exit 2
 		t.Fatal(err)
 	}
 
+	// 即使 PATH 中有较新的 CLI，也不应绕过配置探测它的版本。
+	newerAgyDir := t.TempDir()
+	newerAgyScript := `#!/bin/sh
+: > "${0%/*}/invoked" || exit 1
+if [ "$1" = "--version" ]; then echo "1.5.17"; exit 0; fi
+exit 2
+`
+	if err := os.WriteFile(filepath.Join(newerAgyDir, "agy"), []byte(newerAgyScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", newerAgyDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
 	writeCfg := func(t *testing.T, authState string) string {
 		t.Helper()
 		cfgPath := filepath.Join(t.TempDir(), "agentd.json")
@@ -74,9 +88,7 @@ exit 2
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		configtest.WritePrivateFile(t, cfgPath, raw)
 		return cfgPath
 	}
 
@@ -105,5 +117,11 @@ exit 2
 	}
 	if !resSignedIn.Available || !resSignedIn.Enabled || resSignedIn.Reason != "ready" || resSignedIn.LoggedIn == nil || !*resSignedIn.LoggedIn {
 		t.Fatalf("expected ready & enabled, got %+v", resSignedIn)
+	}
+
+	if _, err := os.Lstat(filepath.Join(newerAgyDir, "invoked")); err == nil {
+		t.Fatal("unexpected invocation of newer agy on PATH")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("check newer agy invocation marker: %v", err)
 	}
 }
