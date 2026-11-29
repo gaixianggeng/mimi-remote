@@ -195,11 +195,15 @@ func (a *trayApplication) runMaintenance(purpose maintenancePurpose) error {
 	startedAt := a.rejectionLatch().rejectionVersion()
 	runner := a.newMaintenanceRunner()
 	outcome, err := runner.RunModifyForPurpose(context.Background(), purpose)
-	a.applyMaintenanceOutcome(outcome, err, startedAt)
+	accepted := a.applyMaintenanceOutcome(outcome, err, startedAt)
+	// 回读被拒收时返回错误，避免调用方显示成功气泡。
+	if err == nil && !accepted {
+		return newMaintenanceError(maintenanceFailureStatusReadFailed)
+	}
 	return err
 }
 
-func (a *trayApplication) applyMaintenanceOutcome(outcome maintenanceRunOutcome, err error, startedAt uint64) {
+func (a *trayApplication) applyMaintenanceOutcome(outcome maintenanceRunOutcome, err error, startedAt uint64) bool {
 	latch := a.rejectionLatch()
 	a.mu.Lock()
 	readbackAccepted := latch.ApplyOutcome(outcome, err, startedAt, a.maintenanceInstallDirectory())
@@ -216,6 +220,7 @@ func (a *trayApplication) applyMaintenanceOutcome(outcome maintenanceRunOutcome,
 	if a.window != 0 && (readbackAccepted || latch.IsRejected()) {
 		procPostMessageW.Call(a.window, wmTrayRefresh, 0, 0)
 	}
+	return readbackAccepted
 }
 
 func (a *trayApplication) executeFirstSetupMaintenance(

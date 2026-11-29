@@ -72,19 +72,22 @@ namespace MimiRemote.App
             if (RunInstallerMaintenance is not { } run)
             {
                 var unavailable = MaintenanceRunResult.Failure(MaintenanceFailureKind.UnsignedBuild);
-                RecordMaintenanceResult(unavailable, startedAt, purpose);
-                return unavailable;
+                return RecordMaintenanceResult(unavailable, startedAt, purpose);
             }
             var result = await run(purpose, token);
-            RecordMaintenanceResult(result, startedAt, purpose);
-            return result;
+            // 页面测试的可信夹具默认模拟当前安装目标，显式指定的目录仍参与校验。
+            if (result.BrokerVerified && result.VerifiedInstallDirectory is null)
+            {
+                result = result with { VerifiedInstallDirectory = installDirectory };
+            }
+            return RecordMaintenanceResult(result, startedAt, purpose);
         }
 
-        private void RecordMaintenanceResult(MaintenanceRunResult result, long startedAt, MaintenancePurpose purpose)
+        private MaintenanceRunResult RecordMaintenanceResult(MaintenanceRunResult result, long startedAt, MaintenancePurpose purpose)
         {
             if (!MaintenanceRejectionLatch.ApplyResult(result, startedAt, installDirectory, purpose))
             {
-                return;
+                return result.DiscardReadback();
             }
             if (result.PostRunStatus is { } refreshed)
             {
@@ -94,6 +97,7 @@ namespace MimiRemote.App
             {
                 UpdateGateFromPreflight(verifiedPreflight);
             }
+            return result;
         }
 
         public void SetVerifiedCapability(string? capability)

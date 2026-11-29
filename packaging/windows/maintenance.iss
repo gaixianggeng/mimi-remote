@@ -34,8 +34,8 @@ const
   VOLUME_NAME_DOS = 0;
   VOLUME_NAME_GUID = 1;
   AgentShareDenyWrite = $0020;
-  FILE_ATTRIBUTE_DEVICE = $00000040;
-  FILE_ATTRIBUTE_REPARSE_POINT = $00000400;
+  AgentFileAttributeDevice = $40;
+  AgentFileAttributeReparsePoint = $400;
 
 var
   SourceDirectory, SourceVolumeDirectory, PinnedAgentPath, MaintenanceMode: String;
@@ -130,7 +130,7 @@ begin
   Candidate := VolumeDir + '\agentd.exe';
   Attrs := GetFileAttributesW(Candidate);
   if (Attrs = Cardinal($FFFFFFFF)) or
-     ((Attrs and (FILE_ATTRIBUTE_REPARSE_POINT or FILE_ATTRIBUTE_DIRECTORY or FILE_ATTRIBUTE_DEVICE)) <> 0) then Exit;
+     ((Attrs and (AgentFileAttributeReparsePoint or FILE_ATTRIBUTE_DIRECTORY or AgentFileAttributeDevice)) <> 0) then Exit;
   try
     PinnedAgentImage := TFileStream.Create(Candidate, fmOpenRead or AgentShareDenyWrite);
   except

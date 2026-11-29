@@ -531,8 +531,10 @@ public sealed class WindowsMaintenanceTests
         context.RunInstallerMaintenance = (requested, token) => client.RunModifyAsync(requested, "setup", null, token);
         Assert.Equal(MaintenanceFailureKind.ReceiptMissing, (await context.RunMaintenanceAsync(purpose)).FailureKind);
         fixture.PinnedDir.ReceiptException = null;
-        pending.SetResult(await client.RunModifyAsync(purpose, "setup", null));
-        Assert.True((await lateRun).Succeeded);
+        var lateSuccess = await client.RunModifyAsync(purpose, "setup", null);
+        Assert.True(lateSuccess.Succeeded);
+        pending.SetResult(lateSuccess);
+        AssertDiscardedMaintenanceSuccess(await lateRun);
         Assert.True(context.IsMaintenanceIdentityRejected);
         Assert.Null(context.LastPreflight);
 
@@ -549,7 +551,7 @@ public sealed class WindowsMaintenanceTests
         fixture.PreflightResult = null;
 
         fixture.InstallDirectory = @"D:\Other\Mimi Remote";
-        Assert.True((await context.RunMaintenanceAsync(purpose)).Succeeded);
+        AssertDiscardedMaintenanceSuccess(await context.RunMaintenanceAsync(purpose));
         Assert.True(context.IsMaintenanceIdentityRejected);
         Assert.Null(context.LastPreflight);
         fixture.InstallDirectory = ClientContext.TestInstallDirectory;
@@ -567,6 +569,17 @@ public sealed class WindowsMaintenanceTests
         Assert.True(recovered.Succeeded);
         Assert.False(context.IsMaintenanceIdentityRejected);
         Assert.Same(recovered.PostRunPreflight, context.LastPreflight);
+    }
+
+    private static void AssertDiscardedMaintenanceSuccess(MaintenanceRunResult result)
+    {
+        Assert.False(result.Succeeded);
+        Assert.Equal(MaintenanceFailureKind.StatusReadFailed, result.FailureKind);
+        Assert.False(result.BrokerVerified);
+        Assert.Null(result.PostRunStatus);
+        Assert.Null(result.PostRunPreflight);
+        Assert.Null(result.PostRunPairingTicket);
+        Assert.Equal(MaintenanceRunResult.DescribeFailure(MaintenanceFailureKind.StatusReadFailed).Message, result.Message);
     }
 
     [Fact]
@@ -745,6 +758,73 @@ public sealed class WindowsMaintenanceTests
         Assert.True(model.Failed);
         Assert.True(model.HasMaintenanceDownloadFallback);
         Assert.Contains(OnboardingCopyCatalog.UrlDesktop, model.Notice, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SetupViewModelDoesNotDisplayOrHoldLateMaintenanceTicket(bool returnsWhileInactive)
+    {
+        var context = new ClientContext();
+        context.Agent.PreflightHandler = (opts, _, _) => Task.FromResult(BuildSetupReport(opts.Stage, workspaceConfirmed: true));
+        var pending = new TaskCompletionSource<MaintenanceRunResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        context.RunInstallerMaintenance = (_, _) => pending.Task;
+
+        using var model = new SetupViewModel(context);
+        var qrPayloads = new List<string?>();
+        model.QrPayloadChanged += (_, url) => qrPayloads.Add(url);
+        await model.SetActiveAsync(true);
+        await model.Wizard.ProceedToConnectStepAsync();
+        model.SelectTransportCommand.Execute("lan");
+        var initialReport = Assert.IsType<OnboardingPreflightReport>(model.Wizard.Report);
+        var initialPreflight = context.LastPreflight;
+
+        var run = model.EnableTransportCommand.ExecuteAsync(null);
+        Assert.True(model.Wizard.IsEnablingTransport);
+        if (returnsWhileInactive)
+        {
+            await model.SetActiveAsync(false);
+        }
+        context.MaintenanceRejectionLatch.ApplyResult(MaintenanceRunResult.Failure(MaintenanceFailureKind.DigestMismatch),
+            context.MaintenanceRejectionLatch.RejectionVersion, ClientContext.TestInstallDirectory, MaintenancePurpose.LanFirewall);
+
+        var readyReport = initialReport with
+        {
+            Checks =
+            [
+                .. initialReport.Checks.Select(check => check.Id == "network_lan"
+                    ? check with { State = "ok", Enabled = true, Code = null, Fix = null }
+                    : check),
+            ],
+        };
+        var ticket = new PairingTicketReceipt
+        {
+            Ok = true,
+            Endpoint = "http://192.168.1.20:8787",
+            PairUrl = "mimiremote://pair?pair_sig=late-lan-ticket",
+            PairExpiresAt = DateTime.UtcNow.AddMinutes(5).ToString("O", CultureInfo.InvariantCulture),
+            Network = "lan",
+        };
+        pending.SetResult(MaintenanceRunResult.Success(
+            new HostStatus { Version = "1.2.3", ServiceOk = true, WorkspaceConfirmed = true },
+            "专用网络防火墙与局域网访问已生效。", readyReport, ticket) with
+        { VerifiedInstallDirectory = ClientContext.TestInstallDirectory });
+        await run;
+
+        var result = Assert.IsType<MaintenanceRunResult>(model.Wizard.LastLanMaintenanceResult);
+        AssertDiscardedMaintenanceSuccess(result);
+        Assert.Equal(result.Message, model.Notice);
+        Assert.True(model.Failed);
+        Assert.Same(initialPreflight, context.LastPreflight);
+        Assert.Same(initialReport, model.Wizard.Report);
+        Assert.False(model.Wizard.HasIssuedTicket);
+
+        if (returnsWhileInactive)
+        {
+            await model.SetActiveAsync(true);
+        }
+        Assert.False(model.Wizard.HasIssuedTicket);
+        Assert.DoesNotContain(ticket.PairUrl, qrPayloads);
     }
 
     [Fact]

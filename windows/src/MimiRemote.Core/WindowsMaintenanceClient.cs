@@ -90,6 +90,22 @@ public sealed record MaintenanceRunResult
         };
     }
 
+    public MaintenanceRunResult DiscardReadback()
+    {
+        // 拒收时清除回读数据，并把成功改为状态读取失败，防止页面使用旧票据。
+        return Succeeded ? Failure(MaintenanceFailureKind.StatusReadFailed) : this with
+        {
+            BrokerVerified = false,
+            VerifiedInstallDirectory = null,
+            PostRunStatus = null,
+            PostRunPreflight = null,
+            PostRunPairingTicket = null,
+            WorkspaceConfirmed = false,
+            LanEnabled = false,
+            LanPolicyOk = false,
+        };
+    }
+
     public static bool IsIdentityRejection(MaintenanceFailureKind kind) => kind is
         MaintenanceFailureKind.UnsignedBuild
         or MaintenanceFailureKind.ElevatedSession

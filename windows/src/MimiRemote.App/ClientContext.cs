@@ -74,15 +74,13 @@ public sealed class ClientContext : IDisposable
         if (RunInstallerMaintenance is not { } run)
         {
             var unavailable = MaintenanceRunResult.Failure(MaintenanceFailureKind.UnsignedBuild);
-            RecordMaintenanceResult(unavailable, startedAt, purpose);
-            return unavailable;
+            return RecordMaintenanceResult(unavailable, startedAt, purpose);
         }
         Interlocked.Increment(ref activeMaintenanceRuns);
         try
         {
             var result = await run(purpose, token);
-            RecordMaintenanceResult(result, startedAt, purpose);
-            return result;
+            return RecordMaintenanceResult(result, startedAt, purpose);
         }
         finally
         {
@@ -90,15 +88,15 @@ public sealed class ClientContext : IDisposable
         }
     }
 
-    private void RecordMaintenanceResult(MaintenanceRunResult result, long startedAt, MaintenancePurpose purpose)
+    private MaintenanceRunResult RecordMaintenanceResult(MaintenanceRunResult result, long startedAt, MaintenancePurpose purpose)
     {
         if (!MaintenanceRejectionLatch.ApplyResult(result, startedAt, installDirectory, purpose))
         {
-            return;
+            return result.DiscardReadback();
         }
         if (result.PostRunStatus is null && result.PostRunPreflight is null)
         {
-            return;
+            return result;
         }
         Invalidate();
         if (result.PostRunStatus is { } refreshed)
@@ -111,6 +109,7 @@ public sealed class ClientContext : IDisposable
         {
             UpdateGateFromPreflight(verifiedPreflight);
         }
+        return result;
     }
 
     private Task<MaintenanceRunResult> RunTrustedInstallerMaintenanceAsync(MaintenancePurpose purpose, CancellationToken token)

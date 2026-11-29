@@ -761,8 +761,8 @@ func TestTrayMaintenanceRecoveryRequiresFreshSameTargetSuccessWithReadback(t *te
 	}{
 		{"UAC cancellation", maintenanceFailureUACCancelled, true, true},
 		{"failed status read", maintenanceFailureStatusReadFailed, false, true},
-		{"late success", maintenanceFailureNone, false, true},
-		{"changed install directory", maintenanceFailureNone, false, true},
+		{"late success", maintenanceFailureStatusReadFailed, false, true},
+		{"changed install directory", maintenanceFailureStatusReadFailed, false, true},
 		{"valid recovery", maintenanceFailureNone, true, false},
 	}
 	for _, tc := range cases {
@@ -786,7 +786,7 @@ func TestTrayMaintenanceRecoveryRequiresFreshSameTargetSuccessWithReadback(t *te
 					if tc.name == "late success" {
 						app.applyMaintenanceOutcome(maintenanceRunOutcome{}, newMaintenanceError(maintenanceFailureDigestMismatch), 0)
 					}
-				} else if tc.wantFailure == maintenanceFailureStatusReadFailed {
+				} else if tc.name == "failed status read" {
 					return nil, nil, 1, nil
 				}
 				return runBroker(ctx, image, args)
