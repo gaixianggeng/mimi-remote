@@ -681,6 +681,9 @@ func (r *Router) appServerAgyGatewayWS(w http.ResponseWriter, req *http.Request)
 			sessionKey,
 			cursorEpoch,
 			func(payload []byte) error {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				return writeStdioBridgeCompactedFrame(upstream, &upstreamWriteMu, payload)
 			},
 		)
@@ -695,6 +698,7 @@ func (r *Router) appServerAgyGatewayWS(w http.ResponseWriter, req *http.Request)
 	reason := <-done
 	cancel()
 	_ = client.Close()
+	policy.stopAgyGlobalListSearches()
 	_ = upstream.SetReadDeadline(time.Now())
 	readerReleased := false
 	select {

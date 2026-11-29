@@ -17,12 +17,13 @@ import (
 // appServerGatewayGlobalListGitWait 是全局发现响应等待 Git 归属判定的上限（#789）。
 // 响应策略在每条连接唯一的读循环里同步执行，等待越久，同连接后面的作用域列表、
 // 历史读取就排得越久。缓存命中时不需要等待；冷缓存或 Git 变慢时最多等这么久，
-// 还没结论时，普通列表返回重取游标，搜索返回重试错误。判定在后台继续并写入缓存。
+// 还没结论时返回重取游标，判定在后台继续并写入缓存。
 var appServerGatewayGlobalListGitWait = 300 * time.Millisecond
 
 type gatewayGlobalListCursor struct {
-	upstream string
-	query    string
+	upstream      string
+	query         string
+	samePageRetry bool
 }
 
 type agyGlobalListSearch struct {
@@ -30,6 +31,9 @@ type agyGlobalListSearch struct {
 	query         string
 	params        map[string]any
 	matches       []agyGlobalListSearchMatch
+	startCursor   string
+	samePageRetry bool
+	degradedMeta  map[string]any
 	worktreeEpoch uint64
 }
 
@@ -46,6 +50,10 @@ func (search *agyGlobalListSearch) claimVersionAt(index int, current uint64) uin
 }
 
 func (p *appServerGatewayPolicy) resolveGlobalListCursor(params map[string]any) error {
+	return p.resolveGlobalListCursorForSearch(params, nil)
+}
+
+func (p *appServerGatewayPolicy) resolveGlobalListCursorForSearch(params map[string]any, search *agyGlobalListSearch) error {
 	raw, exists := params["cursor"]
 	if !exists || raw == nil {
 		return nil
@@ -60,6 +68,9 @@ func (p *appServerGatewayPolicy) resolveGlobalListCursor(params map[string]any) 
 	p.mu.Unlock()
 	if !found || cursor.query != gatewayAgyGlobalListQuery(p.runtimeID, params) {
 		return fmt.Errorf("thread/list.cursor 已失效或不属于当前授权连接或查询")
+	}
+	if search != nil {
+		search.samePageRetry = cursor.samePageRetry
 	}
 	if strings.TrimSpace(cursor.upstream) == "" {
 		// 重试首页的 cursor（见 storeGlobalListRetryCursor）：上游首页本来就不带 cursor。
@@ -105,13 +116,10 @@ func (p *appServerGatewayPolicy) storeGlobalListCursorLocked(token string, curso
 }
 
 func gatewayAgyGlobalListQuery(runtimeID string, params map[string]any) string {
-	term := agyGlobalThreadListSearchTerm(runtimeID, params)
-	if term == "" {
+	if agyGlobalThreadListSearchTerm(runtimeID, params) == "" {
 		return ""
 	}
-	query := sanitizedGatewayThreadListParams(runtimeID, params)
-	query["searchTerm"] = term
-	return gatewayThreadListContinuationQuery(query)
+	return gatewayThreadListQueryFingerprint(gatewayThreadListHistoryParams(runtimeID, params))
 }
 
 func (search *agyGlobalListSearch) cursorAfter(row threadListStageACandidate) (string, error) {
@@ -135,15 +143,6 @@ func (search *agyGlobalListSearch) cursorAfter(row threadListStageACandidate) (s
 	return base64.RawURLEncoding.EncodeToString(cursor), nil
 }
 
-func agyGlobalListSearchIncomplete(id *json.RawMessage, reason string) *appServerGatewayPolicyError {
-	return &appServerGatewayPolicyError{
-		id:      id,
-		message: "Antigravity 全局搜索尚未完成，请重试当前页",
-		data:    gatewayPolicyErrorData(reason, appServerGatewayGlobalListGitWait, nil),
-		target:  "client",
-	}
-}
-
 func (search *agyGlobalListSearch) matchesThread(fields map[string]json.RawMessage) bool {
 	var name, preview string
 	_ = json.Unmarshal(fields["name"], &name)
@@ -151,12 +150,15 @@ func (search *agyGlobalListSearch) matchesThread(fields map[string]json.RawMessa
 	return strings.Contains(strings.ToLower(name+"\n"+preview), search.term)
 }
 
-func (p *appServerGatewayPolicy) continueAgyGlobalListSearch(binding threadListRequestBinding, cursor string, matches []agyGlobalListSearchMatch) upstreamFrameDecision {
+func (p *appServerGatewayPolicy) continueAgyGlobalListSearch(binding threadListRequestBinding, stageA threadListStageACandidates, matches []agyGlobalListSearchMatch) upstreamFrameDecision {
 	pending := binding.pendingThread
 	search := *pending.agySearch
 	search.matches = matches
+	if stageA.upstreamListMeta["complete"] == false {
+		search.degradedMeta = stageA.upstreamListMeta
+	}
 	params := maps.Clone(search.params)
-	params["cursor"] = cursor
+	params["cursor"] = stageA.trimmedNextCursor
 	request, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": binding.frameID, "method": "thread/list", "params": params,
 	})
@@ -170,10 +172,65 @@ func (p *appServerGatewayPolicy) continueAgyGlobalListSearch(binding threadListR
 		return upstreamFrameDecision{}
 	}
 	// 同一 RPC 的上游请求串行发送，复用原 id、预算和等待截止时间。
-	pending.upstreamCursor = cursor
+	pending.upstreamCursor = stageA.trimmedNextCursor
 	pending.agySearch = &search
 	p.pendingThreads[binding.key] = pending
-	return upstreamFrameDecision{upstreamRequest: request}
+	return upstreamFrameDecision{
+		upstreamRequest: request,
+		abortUpstreamRequest: func() {
+			p.finishAgyGlobalListSearch(binding.key, pending.pendingSeq)
+		},
+	}
+}
+
+func (p *appServerGatewayPolicy) rememberAgySearchClientRequest(id *json.RawMessage) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := gatewayRequestIDKey(id)
+	if p.closed || p.agySearchStopped || p.pendingThreads[key].agySearch == nil {
+		return false
+	}
+	if p.pendingClientRequests == nil {
+		p.pendingClientRequests = map[string]appServerGatewayPendingClientRequest{}
+	}
+	p.pendingClientRequests[key] = appServerGatewayPendingClientRequest{method: "thread/list", createdAt: p.now()}
+	return true
+}
+
+func (p *appServerGatewayPolicy) finishAgyGlobalListSearch(key string, seq uint64) {
+	p.mu.Lock()
+	history := p.removeAgyGlobalListSearchLocked(key, seq)
+	p.mu.Unlock()
+	p.releaseHistoryInflight(history)
+}
+
+// observer 只接管审批与运行态。客户端离开后禁止新增搜索登记，并释放所有原搜索的指纹。
+func (p *appServerGatewayPolicy) stopAgyGlobalListSearches() {
+	p.mu.Lock()
+	p.agySearchStopped = true
+	var histories []appServerGatewayPendingHistoryRequest
+	for key, pending := range p.pendingThreads {
+		if pending.agySearch != nil {
+			histories = append(histories, p.removeAgyGlobalListSearchLocked(key, pending.pendingSeq))
+		}
+	}
+	p.mu.Unlock()
+	for _, history := range histories {
+		p.releaseHistoryInflight(history)
+	}
+}
+
+func (p *appServerGatewayPolicy) removeAgyGlobalListSearchLocked(key string, seq uint64) appServerGatewayPendingHistoryRequest {
+	pending := p.pendingThreads[key]
+	if pending.agySearch == nil || pending.pendingSeq != seq {
+		return appServerGatewayPendingHistoryRequest{}
+	}
+	// 三张表共享原 thread 登记的生命周期，不能按可复用的 RPC id 单独删除。
+	delete(p.pendingThreads, key)
+	delete(p.pendingClientRequests, key)
+	history := p.pendingHistory[key]
+	delete(p.pendingHistory, key)
+	return history
 }
 
 // resolveGlobalListBrowseProjects 判定 browse-root 目录各自归属哪个已登记项目（归属不到

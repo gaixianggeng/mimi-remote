@@ -679,15 +679,17 @@ func copyClaudeBridgeFrames(ctx context.Context, reader *bufio.Reader, client *w
 
 // forwardClaudeBridgeFrame runs one upstream frame through the policy layer and
 // forwards it to the client. It returns a non-empty close reason + true only
-// when the caller must tear the connection down (client write failed).
+// when the caller must tear the connection down (client or internal write failed).
 func forwardClaudeBridgeFrame(payload []byte, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, writeInternalRequest func([]byte) error) (string, bool) {
 	policyStart := time.Now()
 	decision := policy.observeUpstreamFrameDecision(websocket.TextMessage, payload)
 	if len(decision.upstreamRequest) > 0 {
 		if writeInternalRequest == nil {
+			decision.abortUpstreamRequest()
 			return "bridge_internal_request_unavailable", true
 		}
 		if err := writeInternalRequest(decision.upstreamRequest); err != nil {
+			decision.abortUpstreamRequest()
 			return gatewayCloseReason("bridge_stdin_write", err), true
 		}
 		return "", false

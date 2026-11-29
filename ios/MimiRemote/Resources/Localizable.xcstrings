@@ -7295,6 +7295,23 @@
         }
       }
     },
+    "ui.command_line_installation_windows_advanced": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PowerShell launch (Advanced)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "命令行启动（PowerShell，高级）"
+          }
+        }
+      }
+    },
     "ui.command_summary": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -12935,23 +12952,6 @@
         }
       }
     },
-    "ui.enable_tailcat_experiment": {
-      "comment": "Toggle label for the Tailcat transport experiment.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Use Tailcat experimental mode"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "使用 Tailcat 实验模式"
-          }
-        }
-      }
-    },
     "ui.enabled_runtimes_footer": {
       "extractionState": "manual",
       "localizations": {
@@ -13818,24 +13818,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "预计 %@ 重置"
-          }
-        }
-      }
-    },
-    "ui.experimental_features": {
-      "comment": "Title for the settings destination that explains opt-in experimental capabilities.",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Experimental Features"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "实验功能"
           }
         }
       }
@@ -15037,19 +15019,104 @@
         }
       }
     },
+    "ui.first_connection_assistant_agy_guide": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity setup guide"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 安装与登录说明"
+          }
+        }
+      }
+    },
+    "ui.first_connection_assistant_claude_guide": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code setup guide"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code 安装与登录说明"
+          }
+        }
+      }
+    },
+    "ui.first_connection_assistant_codex_guide": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex setup guide"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 安装与登录说明"
+          }
+        }
+      }
+    },
+    "ui.first_connection_assistant_deepseek_guide": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DeepSeek Harness setup guide"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DeepSeek Harness 启动说明"
+          }
+        }
+      }
+    },
+    "ui.first_connection_assistant_guide_summary": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Install and sign in to any 1 of the following coding agents on your computer:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只需在电脑上安装并登录以下任意 1 个助手即可使用："
+          }
+        }
+      }
+    },
     "ui.first_connection_codex_note": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mimi Remote works through Codex on your computer. Install the Codex CLI and sign in once; on a Mac, the ChatGPT desktop app also works."
+            "value": "Set up any one of Codex, Claude Code, Antigravity, or DeepSeek Harness on your computer to get started; on a Mac, Codex also works with the ChatGPT desktop app."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mimi Remote 通过电脑上的 Codex 工作。装好 Codex 命令行版并登录一次；Mac 上用 ChatGPT 桌面版也可以。"
+            "value": "只需在电脑上准备好 Codex、Claude Code、Antigravity 或 DeepSeek Harness 中的任意一个即可开始；Mac 上也可以通过 ChatGPT 桌面版使用 Codex。"
           }
         }
       }
@@ -15118,6 +15185,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "扫不了码？在电脑的配对窗口点「复制配对链接」，再回到这里点「粘贴配对链接」。"
+          }
+        }
+      }
+    },
+    "ui.first_connection_prepare_assistant": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Set up any coding agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "准备任意一个 AI 助手"
           }
         }
       }
@@ -16713,13 +16797,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "After installing, open Mimi Remote and finish setup; the pairing QR code appears next."
+            "value": "After installing, open the Mimi Remote icon in the taskbar notification area, finish setup, and choose “Pair Device…” to show the pairing QR code."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "装好后打开 Mimi Remote，按提示完成设置，就会显示配对二维码。"
+            "value": "装好后可在任务栏右下角通知区域打开 Mimi Remote 图标，按提示完成设置并选择「配对设备…」显示配对二维码。"
           }
         }
       }
@@ -23864,6 +23948,23 @@
         }
       }
     },
+    "ui.new_session_runtime_signed_out_hint": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ is not signed in on this computer. Sign in on your computer, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑上的 %@ 尚未登录。请在电脑上完成登录后再回来重试。"
+          }
+        }
+      }
+    },
     "ui.new_sessions_created_from_a_workspace_appear_here": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -24185,6 +24286,91 @@
           "stringUnit": {
             "state": "translated",
             "value": "暂无历史"
+          }
+        }
+      }
+    },
+    "ui.no_host_connect_hint": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pair from the Devices tab anytime using a QR code or pairing link."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "随时可在「设备」中扫码或粘贴配对链接完成连接。"
+          }
+        }
+      }
+    },
+    "ui.no_host_connected_title": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No computer connected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "尚未连接电脑"
+          }
+        }
+      }
+    },
+    "ui.no_host_sessions_description": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect a computer to view sessions and start new tasks here."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接电脑后，可在这里查看会话并发起新任务。"
+          }
+        }
+      }
+    },
+    "ui.no_host_sidebar_description": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect a computer to browse workspaces and active sessions."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接电脑后，可在这里浏览工作区与进行中的会话。"
+          }
+        }
+      }
+    },
+    "ui.no_host_workspaces_description": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect a computer to open authorized directories and browse workspaces."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接电脑后，可打开电脑上的授权目录并浏览工作区。"
           }
         }
       }
@@ -25023,6 +25209,330 @@
           "stringUnit": {
             "state": "translated",
             "value": "离线"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_assistant_agy": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Antigravity 助手"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_assistant_any": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Available Agents"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "可用助手"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_assistant_claude": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code 助手"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_assistant_codex": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 助手"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_assistant_deepseek": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DeepSeek Agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DeepSeek 助手"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_config_store": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Configuration File"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配置文件"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_network_any": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Phone Connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "手机连接方式"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_network_lan": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Network"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同一局域网"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_network_tailcat": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Built-in Connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内置连接"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_network_tailscale": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tailscale Connection"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tailscale 连接"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_permission_folder_access": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Files & Folders"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件与文件夹"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_permission_full_disk": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Full Disk Access"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完全磁盘访问"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_permission_local_network": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Local Network"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地网络"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_permission_login_item": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Login Items"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "登录项"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_permission_photos": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Photos"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "照片"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_service_daemon": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Background Service"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台服务"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_service_owner_conflict": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Background Service Ownership"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "后台服务归属"
+          }
+        }
+      }
+    },
+    "ui.onboarding_step_workspace_root": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Code Directory"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代码目录"
           }
         }
       }
@@ -25914,6 +26424,401 @@
           "stringUnit": {
             "state": "translated",
             "value": "已读取配对链接"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_command_timeout": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@: Command timed out. Re-check the current step."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@：命令等待超时。请重新检查当前步骤。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_date_time_instructions": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Go to Settings → General → Date & Time, turn on Set Automatically, confirm your computer and phone have the same time, and pair again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请前往系统“设置 → 通用 → 日期与时间”开启自动设置，确认电脑与手机时间一致后重新配对。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_desktop_service_guidance": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm the background service status and reload the configuration on your computer, then scan the QR code again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在电脑端确认后台服务状态并重新加载配置，然后重新扫码。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_desktop_workspace_guidance": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm the code directory to share on your computer first, then scan the QR code again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先在电脑端确认要共享的代码目录，然后重新扫码。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_embedded_binary_missing": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The built-in service binary is missing. Reinstall the desktop app."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "缺少内置服务程序。请重新安装桌面端。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_fallback": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pairing could not be completed. Check your computer’s status, then scan the QR code again or retry. Existing pairings are unaffected."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对未能完成。请确认电脑端状态后重新扫码或重试，已有配对不受影响。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_internal_error": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@: Could not complete this operation. Please try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@：未能完成此项操作。请重试。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_invalid_request": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@: Invalid request parameters. Check your input and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@：请求参数无效。请检查输入后重试。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_no_enabled_assistant": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable at least one available agent, then pair again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请启用至少一个可用助手，然后重新配对。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_open_guide": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Guide"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开说明"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_pair_clock_skew": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device clocks do not match. Check Date & Time in system settings and pair again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "设备时间不一致。请检查系统日期与时间后重新配对。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_pair_host_unreachable": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to connect to the computer’s background service. Check your connection and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法连接电脑后台服务。请检查连接后重试。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_pair_local_forbidden": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This request cannot be claimed on the same device. Use your phone to scan the QR code on your computer."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此请求无法在本机认领。请使用手机扫描电脑上的二维码。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_pair_managed_entitlement_required": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This managed connection requires an active entitlement. Check your managed connection settings."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此托管连接需要有效的订阅权益。请查看托管连接设置。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_pair_managed_grant_conflict": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The managed connection grant is inactive or expired. Request a new pairing link."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "托管连接授权未生效或已过期。请重新获取配对链接。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_pair_ticket_expired": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The QR code has expired. Click Refresh QR Code in the pairing window on your computer and scan again. Existing pairings are unaffected."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "二维码已过期。请在电脑配对窗口点击“刷新二维码”后重扫，已有配对不受影响。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_pair_ticket_invalid": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The pairing link is invalid. Refresh the QR code on your computer and scan again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "配对链接无效。请在电脑上刷新二维码后重扫。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_pair_token_mismatch": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The computer’s background service identity is out of sync. Confirm service ownership and reload the configuration on your computer, then retry. You do not need to remove the saved computer from your phone."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑后台服务身份未同步。请在电脑端确认服务归属并重新加载配置后重试，无需删除手机上的已保存电脑。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_probe_timeout": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@: Check timed out. Re-check this item."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@：检查超时。请重新检查此项。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_tailcat_busy": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The built-in connection is busy with another operation. Please try again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "内置连接正在处理其他操作。请稍后重试。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_tailcat_relay_unreachable": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to reach the relay right now. Please try again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂时无法连接中继。请稍后重试。"
+          }
+        }
+      }
+    },
+    "ui.pairing_onboarding_workspace_confirmation_required": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm the code directory to share with your phone on your computer first."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先在电脑上确认要与手机共享的代码目录。"
           }
         }
       }
@@ -33759,6 +34664,24 @@
         }
       }
     },
+    "ui.runtime_subtitle_all": {
+      "comment": "Subtitle for the All runtimes option in the workspace runtime picker popover.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Combined sessions from all enabled runtimes in this workspace."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "汇总当前工作区所有已开启运行时的会话。"
+          }
+        }
+      }
+    },
     "ui.runtime_subtitle_antigravity": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -33833,13 +34756,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Codex isn't available on this computer yet. Install and sign in to Codex on the computer (on a Mac, the ChatGPT desktop app also works), then try again."
+            "value": "No coding agent is currently available on this computer. Make sure at least one working agent is enabled in Mimi Remote on your computer, then try again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这台电脑上还没有可用的 Codex。请在电脑上安装并登录 Codex（Mac 上也可以用 ChatGPT 桌面版），再回来重试。"
+            "value": "这台电脑上当前没有可用的 AI 助手。请在电脑上的 Mimi Remote 中确认至少已启用一个可用助手，再回来重试。"
           }
         }
       }
@@ -36520,6 +37443,24 @@
         }
       }
     },
+    "ui.show_all_runtime_sessions_hint": {
+      "comment": "Accessibility hint for choosing the combined All runtimes workspace session list.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows recent sessions from all enabled runtimes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示所有已开启运行时的最近会话。"
+          }
+        }
+      }
+    },
     "ui.show_details": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -38642,40 +39583,6 @@
         }
       }
     },
-    "ui.tailcat_experiment_enabled": {
-      "comment": "Settings summary when the Tailcat experiment is enabled.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tailcat mode on"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tailcat 模式已开启"
-          }
-        }
-      }
-    },
-    "ui.tailcat_experiment_summary": {
-      "comment": "Explains what the Tailcat experiment changes.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "When on, all requests use Tailcat only. Your saved Tailscale connection remains unchanged and resumes when this switch is off."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "开启后，所有请求只走 Tailcat。已保存的 Tailscale 连接不会被修改；关闭开关后恢复使用。"
-          }
-        }
-      }
-    },
     "ui.tailcat_failure_network_cellular": {
       "comment": "Device network type when the connection failed.",
       "localizations": {
@@ -39131,23 +40038,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "HTTP 请求：%@ ms"
-          }
-        }
-      }
-    },
-    "ui.tailcat_safety_note": {
-      "comment": "Safety warning for the experimental Tailcat transport.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Experimental transport. Keep the existing Tailscale profile until real-device HTTP, WebSocket, file transfer, reconnect, and background recovery tests pass."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "这是实验传输。在真机完成 HTTP、WebSocket、文件传输、重连和后台恢复验证前，请保留现有 Tailscale 连接档案。"
           }
         }
       }
@@ -40815,6 +41705,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "当前运行通道不支持手动压缩"
+          }
+        }
+      }
+    },
+    "ui.the_current_running_channel_does_not_support_steer": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The current running channel does not support steering the current reply"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前运行通道不支持引导当前回复"
           }
         }
       }
@@ -47255,6 +48162,40 @@
         }
       }
     },
+    "ui.windows_cli_custom_install_dir_note": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "If you chose a custom install folder, replace the path above with your install location. When the QR code expires, replace up with pair to generate a new one."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如果安装时选择了自定义目录，请将上述路径替换为实际安装位置。二维码过期时可将末尾的 up 改为 pair 重新生成。"
+          }
+        }
+      }
+    },
+    "ui.windows_cli_tray_first_note": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "After installing, using the Mimi Remote icon in the taskbar notification area (“Pair Device…”) is recommended. To start manually in PowerShell, run:"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "安装后推荐直接点任务栏右下角的 Mimi Remote 图标并选择「配对设备…」。如需在 PowerShell 中手动启动，可运行："
+          }
+        }
+      }
+    },
     "ui.windows_installer_requirements_and_instructions": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -50280,6 +51221,42 @@
         }
       }
     },
+    "ui.workspace_default_show_all_runtimes": {
+      "comment": "Settings toggle title for opening workspaces in the combined All runtimes view by default.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show all runtimes by default"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工作区默认展示全部运行时"
+          }
+        }
+      }
+    },
+    "ui.workspace_default_show_all_runtimes_description": {
+      "comment": "Settings toggle subtitle explaining the default All runtimes workspace view.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Workspaces in the combined All view instead of a single runtime."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "进入工作区时默认汇总展示所有已开启运行时的会话。"
+          }
+        }
+      }
+    },
     "ui.workspace_definition_open_one": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -50867,6 +51844,150 @@
           "stringUnit": {
             "state": "translated",
             "value": "工作区列表"
+          }
+        }
+      }
+    },
+    "ui.workspace_merged_all_unavailable_message": {
+      "comment": "Empty state description when all enabled runtimes are unavailable.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All enabled runtimes are currently unavailable on this computer. Check your computer and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑上已开启的运行时当前均不可用，请检查电脑端状态后重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_merged_all_unavailable_title": {
+      "comment": "Empty state title when all enabled runtimes are unavailable in the combined workspace view.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No runtimes available"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂无可用运行时"
+          }
+        }
+      }
+    },
+    "ui.workspace_merged_partial_degraded_message": {
+      "comment": "Banner message listing runtimes that returned partial results.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ returned partial results. Reload to try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 返回了部分结果，可点击重新加载重试。"
+          }
+        }
+      }
+    },
+    "ui.workspace_merged_partial_degraded_title": {
+      "comment": "Banner title when one or more runtimes returned partial or degraded session list results.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Session list may be incomplete"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会话列表可能不完整"
+          }
+        }
+      }
+    },
+    "ui.workspace_merged_partial_empty_title": {
+      "comment": "Empty state title when no sessions are visible yet and one or more runtimes are unavailable or degraded.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unable to load all runtimes"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能加载全部运行时"
+          }
+        }
+      }
+    },
+    "ui.workspace_merged_partial_unavailable_message": {
+      "comment": "Banner message listing unavailable runtimes while showing sessions from remaining runtimes.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ is currently unavailable. Showing sessions from remaining runtimes."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 当前不可用，已先展示其余运行时的会话。"
+          }
+        }
+      }
+    },
+    "ui.workspace_merged_partial_unavailable_title": {
+      "comment": "Banner title when one or more runtimes are unavailable in the combined workspace session list.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some runtimes are unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "部分运行时暂不可用"
+          }
+        }
+      }
+    },
+    "ui.workspace_runtime_all": {
+      "comment": "Workspace runtime filter option showing combined sessions from all enabled runtimes.",
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全部"
           }
         }
       }
@@ -51586,6 +52707,23 @@
         }
       }
     },
+    "ui.writer_conflict_fork_checking_explanation": {
+      "comment": "Explains that Mimi is still checking the latest completed turn boundary before promising a branch point.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking the last completed turn available to copy. Please wait."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查可复制的回合边界，请稍候。"
+          }
+        }
+      }
+    },
     "ui.writer_conflict_fork_continue": {
       "comment": "Primary action that branches a writer-conflicted Thread and opens it as a new chat.",
       "localizations": {
@@ -51616,6 +52754,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在创建分支…"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_fork_failed_explanation": {
+      "comment": "Explains that Mimi could not verify a safe fork turn boundary yet and prompts the user to check again or retry after closing the holding Codex instance.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t confirm a safe turn to copy yet. Tap “Check again” before branching, or close the Codex instance holding this chat and tap “Retry”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "暂未能确认可复制的回合边界，请先点「重新检查」后再分支，或结束持有该会话的 Codex 实例后点「重试」。"
           }
         }
       }
@@ -51701,6 +52856,346 @@
           "stringUnit": {
             "state": "translated",
             "value": "未能加载最新消息，请重试。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_link": {
+      "comment": "Compact link button inside WriterConflictCard header that opens the guide on sharing live Codex chats between Mac and phone.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "How to share"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如何共享"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_mac_body": {
+      "comment": "Explains the one-time Mac setup using verbatim Chinese UI labels that currently exist on main in Mimi Remote Mac (MenuBarContentView, SessionsWindowView, CodexSharedSetupView), scoping 127.0.0.1 loopback steps to a local agentd backend, directing explicit remote SSH backends to use the same SSH target and account, noting Remote Login and non-interactive SSH authentication prerequisites for Homebrew-only or missing-menu installs, and noting quitting any lock-holding local Codex process before reopening over SSH.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac only (note: Mimi Remote Mac’s UI is currently in Chinese): the 127.0.0.1 loopback steps below apply only when agentd uses this Mac’s local backend; if agentd is configured with an explicit remote SSH backend, do not connect to 127.0.0.1—connect Codex Desktop to that same SSH target and account instead. For a local backend, open Mimi Remote Mac from the menu bar and choose “会话…” (Sessions). In the “会话” window, right-click any Codex session (or open its “打开” menu) and choose “让 Codex 桌面版和手机同时使用…”, then follow the on-screen 3-step setup: turn on Remote Login (“远程登录” via “打开共享设置”), complete local passwordless SSH (“允许本机免密登录”), and click “打开 Codex 桌面版” to go to Settings → Connections (“设置 → 连接”), add an SSH connection to this Mac (“来自这台 Mac 的 SSH 连接” → “添加”) with hostname 127.0.0.1 (display name e.g. “本机”), save, and wait for it to connect. If you installed Homebrew only or that menu item isn’t shown, first turn on Remote Login and set up non-interactive SSH authentication for the same Mac account, then verify or add the 127.0.0.1 local SSH host directly in Codex Desktop. Once connected, if a local Codex process is still holding this chat’s write lock, let the current task finish and quit the lock-holding Codex process first, then reopen the project and chat in Codex Desktop through that matching shared SSH connection to share it live with your phone."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅支持 Mac：以下 127.0.0.1 回环步骤仅适用于 agentd 使用本机后端；若 agentd 配置了显式远端 SSH，请勿连接 127.0.0.1，改在 Codex 桌面版连接同一 SSH 目标和账号。使用本机后端时，在 Mac 菜单栏打开 Mimi Remote Mac，点「会话…」，在「会话」窗口右键任意一条 Codex 会话（或展开行尾「打开」菜单），选「让 Codex 桌面版和手机同时使用…」，按页面 3 步指引完成一次配置：点「打开共享设置」开启「远程登录」、完成「允许本机免密登录」，再点「打开 Codex 桌面版」，进入「设置 → 连接」，在「来自这台 Mac 的 SSH 连接」旁点「添加」，主机名填 127.0.0.1（显示名称填「本机」），保存后等待连上。若仅安装 Homebrew 版或菜单未显示该项，请先在这台 Mac 开启「远程登录」并配置同一账号的非交互 SSH 认证，再直接在 Codex 桌面版核对或添加 127.0.0.1 本机 SSH 连接。配置完成后，若当前会话仍被本地 Codex 占用，请先等当前任务完成并退出占锁的 Codex 进程（例如完全退出默认本地模式的 Codex 桌面版或结束对应终端 / 后台进程），再在 Codex 桌面版通过对应的共享 SSH 连接重新打开项目与同一条会话，即可与手机实时共享。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_mac_title": {
+      "comment": "Section heading for Mac live chat sharing setup inside the writer conflict guide sheet.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share live chats with your Mac"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "如何与电脑实时共享（Mac）"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_non_mac_body": {
+      "comment": "Explains that guided live Codex Desktop sharing via Mimi Remote Mac is unavailable on Windows/Linux and directs users to the live status section below for current actions.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your connected computer isn’t a Mac, so guided live Codex Desktop sharing via Mimi Remote Mac isn’t available here yet. Follow the live status section below for the actions currently available for this chat."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前连接的电脑不是 Mac，暂不支持通过 Mimi Remote Mac 引导接入 Codex 桌面版双端共享。当前可执行的恢复或继续操作，请以下方「现在想立刻继续怎么办？」中的实时状态为准。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_non_mac_title": {
+      "comment": "Section heading for live chat sharing status when connected to a non-Mac computer.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "About live desktop sharing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关于双端实时共享"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_now_body": {
+      "comment": "Explains immediate options when branching is available for an idle locked chat.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap “Branch to new chat” to copy the saved progress into a new chat and continue right away. To continue the original chat, make sure no task is running there, close the Codex instance holding this chat on your computer (for example, quit Codex Desktop completely or stop the other Codex process), and tap “Retry”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点「分支到新聊天」可基于已保存的进度复制出新会话马上继续；如果要继续原会话，请先确认没有运行中的任务，结束电脑上实际持有该会话的 Codex 实例（例如完全退出 Codex 桌面版或结束对应 Codex 进程），再回来点「重试」。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_now_credentials_invalid_body": {
+      "comment": "Explains that connection credentials expired while the shared guide sheet was open and points directly to the Re-pair button in the top banner.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your connection credentials have expired and automatic retries have stopped. Tap “Done” to return, tap “Re-pair” in the top banner to rescan the pairing QR code on your computer, and then resume this chat."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前连接凭据已失效，已停止自动重试。点「完成」返回后，点击顶部横幅中的「重新配对」即可重新扫描电脑上的配对二维码，恢复连接后再继续当前会话。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_now_duplicating_body": {
+      "comment": "Explains that a branched copy of the locked chat is currently being created.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Creating a new branched chat right now—please wait. Tap “Done” to return and check progress."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在为你创建新的分支会话，请稍候。点「完成」返回即可查看创建进度。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_now_no_fork_body": {
+      "comment": "Explains immediate options when branching is not available for the locked chat.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Branching isn’t available for this chat. To continue the original chat, make sure any active task has finished, close the Codex instance holding this chat on your computer (for example, quit Codex Desktop completely or stop the other Codex process), and tap “Retry”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前会话暂不支持分支复制。要继续原会话，请先确认任务已结束，结束电脑上实际持有该会话的 Codex 实例（例如完全退出 Codex 桌面版或结束对应 Codex 进程），再回来点「重试」。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_now_no_terminal_turn_body": {
+      "comment": "Explains immediate options when a running locked chat has no completed turn to branch from yet.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“Branch to new chat” isn’t available yet because this running chat has no completed turn to copy. Wait for the current reply to finish before branching, or after confirming the task has finished, close the Codex instance holding this chat on your computer (for example, quit Codex Desktop completely or stop the other Codex process) and tap “Retry” to continue the original chat."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前会话正在运行且尚无已完成回合，暂时无法使用「分支到新聊天」。请等待当前回复完成后再分支；若要继续原会话，请确认任务已结束，结束电脑上实际持有该会话的 Codex 实例（例如完全退出 Codex 桌面版或结束对应 Codex 进程）后回来点「重试」。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_now_offline_body": {
+      "comment": "Explains that branching and retrying require a network connection when the device is currently offline.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your network is currently unavailable, so “Branch to new chat” and “Retry” can’t run right now. Reconnect to the network, tap “Done” to return, and then retry or branch."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前网络不可用，暂时无法发起「分支到新聊天」或「重试」。请先恢复网络连接，点「完成」返回后再重试或创建分支。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_now_pending_body": {
+      "comment": "Explains immediate options while branch availability is still checking or needs rechecking.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Once branching is ready, tap “Branch to new chat” to continue in a copy (while running, only up to the last completed turn is copied; if the check failed, tap “Check again”). To continue the original chat, make sure tasks have finished, close the Codex instance holding this chat on your computer (for example, quit Codex Desktop completely or stop the other Codex process), and tap “Retry”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "分支可用后可点「分支到新聊天」复制到新会话继续（运行中时仅会复制到最近已完成的回合，不含进行中的回复）；若检查失败，可先点「重新检查」。要继续原会话，请先确认任务已结束，结束电脑上实际持有该会话的 Codex 实例（例如完全退出 Codex 桌面版或结束对应 Codex 进程）后再回来点「重试」。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_now_retrying_body": {
+      "comment": "Explains that Mimi is refreshing messages and retrying write access, so branching is temporarily disabled until the retry finishes.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refreshing the latest messages and retrying write access—branching is paused until this finishes. Wait for the retry to complete; if the chat is still locked, tap “Done” to branch or close the Codex instance holding this chat on your computer and tap “Retry” again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在刷新最新消息并重试写入权限，期间暂时无法使用「分支到新聊天」。请等待本次重试完成；若仍处于锁定状态，点「完成」返回后可选择分支，或在结束电脑上实际持有该会话的 Codex 实例后再次点「重试」。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_now_running_body": {
+      "comment": "Explains immediate options when branching is available for a running locked chat, noting the copy stops at the last completed turn.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap “Branch to new chat” to continue in a copy up to the last completed turn—the in-progress reply won’t be included. To continue the original chat, make sure tasks have finished, close the Codex instance holding this chat on your computer (for example, quit Codex Desktop completely or stop the other Codex process), and tap “Retry”."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点「分支到新聊天」可复制出新会话继续，但运行中时仅会复制到最近已完成的回合，不会包含当前进行中的回复。要继续原会话，请先确认任务已结束，结束电脑上实际持有该会话的 Codex 实例（例如完全退出 Codex 桌面版或结束对应 Codex 进程）后再回来点「重试」。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_now_title": {
+      "comment": "Section heading for immediate continuation options inside the writer conflict guide sheet.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Need to continue right now?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "现在想立刻继续怎么办？"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_now_unavailable_body": {
+      "comment": "Explains that the chat status changed while the shared guide sheet was open and write access cannot be confirmed yet.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This chat’s status has changed and write access can’t be confirmed right now. Tap “Done” to return to the chat and check the latest connection and lock status."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前会话状态已变化，暂无法确认是否已恢复可写。点「完成」返回会话页查看最新连接与锁定状态。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_title": {
+      "comment": "Navigation title of the sheet explaining how to share Codex sessions between desktop and mobile.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Share chats with your computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "与电脑共享同一会话"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_unknown_platform_body": {
+      "comment": "Platform-neutral guidance shown when the connection profile has no host platform metadata yet, avoiding Mac-only instructions for legacy Windows or Linux profiles.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This connection hasn’t reported your computer’s operating system yet, so Mac-only setup steps aren’t shown here. Guided live Codex Desktop sharing via Mimi Remote Mac and local SSH is currently available only on Mac; if this computer is a Mac, update and reconnect to refresh host details. Follow the live status section below for the actions currently available for this chat."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前连接尚未上报电脑系统类型，无法确认主机是否为 Mac，因此不在此展示 Mac 专用配置步骤。通过 Mimi Remote Mac 与本机 SSH 接入 Codex 桌面版的双端实时共享目前仅支持 Mac；若这台电脑是 Mac，请更新并重新连接以同步主机信息。当前可执行的恢复或继续操作，请以下方「现在想立刻继续怎么办？」中的实时状态为准。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_why_body": {
+      "comment": "General plain-language explanation that Codex allows only one active writer per chat at a time, remaining accurate both during a conflict and after recovery.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex allows only one active writer per chat at a time. When another Codex instance on your computer—such as Codex Desktop in its default local mode or another terminal/background Codex process—holds the exclusive write lock, mobile can read the chat but cannot write to it directly."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 同一条会话同一时间只允许一个活跃写入方。当电脑上的另一个 Codex 实例（例如处于默认本地模式的 Codex 桌面版，或其他终端 / 后台 Codex 进程）持有该会话的独占写入锁时，手机端只能查看，无法直接继续写入。"
+          }
+        }
+      }
+    },
+    "ui.writer_conflict_shared_guide_why_title": {
+      "comment": "General section heading explaining why a Codex chat can be locked.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Why can a chat be locked?"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为什么会被锁定？"
           }
         }
       }

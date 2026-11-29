@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -57,6 +58,54 @@ func TestThreadListSearchForwardingByRuntime(t *testing.T) {
 			if params["sortKey"] != "updated_at" || params["sortDirection"] != "desc" || params["archived"] != false ||
 				gatewayOptionalInt64Param(params, "limit") != wantLimit {
 				t.Fatalf("unexpected thread/list filters or upstream limit: %v", params)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		cwd        func(string) any
+		wantSearch bool
+		wantError  bool
+	}{
+		{name: "null", cwd: func(string) any { return nil }, wantSearch: true},
+		{name: "directory", cwd: func(dir string) any { return dir }},
+		{name: "directory array", cwd: func(dir string) any { return []string{dir} }},
+		{name: "wrong type", cwd: func(string) any { return true }, wantError: true},
+		{name: "blank directory", cwd: func(string) any { return " " }, wantError: true},
+		{name: "empty array", cwd: func(string) any { return []string{} }, wantError: true},
+		{name: "invalid array", cwd: func(dir string) any { return []any{dir, 42} }, wantError: true},
+	} {
+		t.Run("agy/"+tc.name, func(t *testing.T) {
+			policy, projectDir, _ := newThreadSearchPolicy(t)
+			policy.runtimeID = appServerRuntimeAgyID
+			cwd := tc.cwd(projectDir)
+			frame, policyErr := submitThreadListSearch(t, policy, 1, map[string]any{
+				"cwd": cwd, "limit": 10, "searchTerm": " Desktop ",
+			})
+			if tc.wantError {
+				if policyErr == nil || len(policy.pendingThreads) != 0 {
+					t.Fatalf("invalid cwd was admitted: %s, %+v", frame, policyErr)
+				}
+				return
+			}
+			if policyErr != nil {
+				t.Fatal(policyErr.message)
+			}
+			params := decodeGatewayParamsForTest(t, frame)
+			pending := policy.pendingThreads["1"]
+			if tc.wantSearch {
+				if pending.agySearch == nil || params["cwd"] != nil || params["searchTerm"] != nil ||
+					gatewayOptionalInt64Param(params, "limit") != appServerGatewayThreadListMaxLimit {
+					t.Fatalf("expected gateway search with the internal page size: %v", params)
+				}
+				return
+			}
+			wantCWD, _ := json.Marshal(cwd)
+			gotCWD, _ := json.Marshal(params["cwd"])
+			if pending.agySearch != nil || !bytes.Equal(gotCWD, wantCWD) ||
+				params["searchTerm"] != " Desktop " || gatewayOptionalInt64Param(params, "limit") != 10 {
+				t.Fatalf("directory search changed scope or filters: %v", params)
 			}
 		})
 	}
@@ -248,6 +297,227 @@ func TestAgyGlobalListSearchAuthorizedPagination(t *testing.T) {
 			})
 		}
 	}
+	t.Run("retry restarts the client page", testAgyGlobalListSearchSamePageRetry)
+	t.Run("desktop degradation preserves CLI matches", func(t *testing.T) {
+		policy, projectDir, _ := newThreadSearchPolicy(t)
+		policy.runtimeID = appServerRuntimeAgyID
+		startAgySearchPage(t, policy, 1, "")
+		degraded := map[string]any{"schemaVersion": 1, "complete": false,
+			"degradedReason": "other_probe_permission_denied", "degradedSources": []string{"other"}}
+		first := observeAgySearchPage(t, policy, 1, "internal-2", degraded,
+			agySearchTestRow("cli-first", projectDir, 10))
+		if len(first.upstreamRequest) == 0 || first.forward || first.policyErr != nil {
+			t.Fatalf("expected an internal page for more CLI matches: %+v", first)
+		}
+		complete := map[string]any{"schemaVersion": 1, "complete": true, "sources": []string{"cli", "other"}}
+		last := observeAgySearchPage(t, policy, 1, nil, complete,
+			agySearchTestRow("cli-second", projectDir, 9))
+		result := assertAgySearchPage(t, last, "cli-first", "cli-second")
+		sources, _ := result.ListMeta["degradedSources"].([]any)
+		if result.NextCursor != "" || result.ListMeta["complete"] != false ||
+			result.ListMeta["degradedReason"] != "other_probe_permission_denied" ||
+			!slices.Equal(sources, []any{"other"}) ||
+			result.ListMeta["pageDisposition"] != "advance" {
+			t.Fatalf("earlier degradation did not survive internal pagination: %+v", result)
+		}
+	})
+}
+
+func testAgyGlobalListSearchSamePageRetry(t *testing.T) {
+	policy, projectDir, browseDir := newThreadSearchPolicy(t)
+	policy.runtimeID = appServerRuntimeAgyID
+	projectDir, browseDir = canonicalPathBestEffort(projectDir), canonicalPathBestEffort(browseDir)
+	for _, dir := range []string{projectDir, browseDir} {
+		if err := os.Mkdir(filepath.Join(dir, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commonDir := filepath.Join(projectDir, ".git")
+	cache := &policy.router.gatewayGitOwnership
+	cache.entries = map[string]gatewayGitOwnershipEntry{
+		projectDir: {marker: gitOwnershipMarker(projectDir), commonDir: commonDir, ok: true, checkedAt: time.Now()},
+	}
+	browseMarker := gitOwnershipMarker(browseDir)
+	flightKey := browseDir + "\x00" + browseMarker
+	cache.inflight = map[string]*gatewayGitOwnershipFlight{flightKey: {done: make(chan struct{})}}
+
+	startAgySearchPage(t, policy, 1, "")
+	head := agySearchTestRow("first-of-retry-page", projectDir, 18)
+	pending := agySearchTestRow("git-unsettled", browseDir, 17)
+	first := assertAgySearchPage(t, observeAgySearchPage(t, policy, 1, nil, nil,
+		agySearchTestRow("previous-1", projectDir, 20), agySearchTestRow("previous-2", projectDir, 19), head),
+		"previous-1", "previous-2")
+	if first.NextCursor == "" {
+		t.Fatal("previous page did not issue an advance cursor")
+	}
+	clientPageStart := startAgySearchPage(t, policy, 2, first.NextCursor)
+
+	intermediate := observeAgySearchPage(t, policy, 2, "internal-2", nil, head)
+	if len(intermediate.upstreamRequest) == 0 || intermediate.forward || intermediate.policyErr != nil {
+		t.Fatalf("expected internal next page before Git ownership check: %+v", intermediate)
+	}
+	retry := assertAgySearchPage(t, observeAgySearchPage(t, policy, 2, nil, nil, pending), "first-of-retry-page")
+	if retry.NextCursor == "" || retry.ListMeta["pageDisposition"] != "same_page_retry" ||
+		retry.ListMeta["retryReason"] != "git_ownership_pending" {
+		t.Fatalf("missing same-page retry for unresolved Git ownership: %+v", retry)
+	}
+	if _, err := submitThreadListSearch(t, policy, 3, map[string]any{
+		"searchTerm": "needle", "sortKey": "updated_at", "cursor": retry.NextCursor, "sourceKinds": []string{"vscode"},
+	}); err == nil {
+		t.Fatal("retry cursor was accepted for a different query")
+	}
+	budgetKey := gatewayHistoryBudgetKey("thread-list-global", "thread/list", "list")
+	if got := policy.historyBudgets[budgetKey].requests; got != 1 {
+		t.Fatalf("advance or internal page consumed a request credit: %d", got)
+	}
+
+	delete(cache.inflight, flightKey)
+	cache.entries[browseDir] = gatewayGitOwnershipEntry{
+		marker: browseMarker, commonDir: commonDir, ok: true, checkedAt: time.Now(),
+	}
+	if start := startAgySearchPage(t, policy, 4, retry.NextCursor); start == "" || start != clientPageStart {
+		t.Fatalf("retry jumped from the client page start: got %q, want %q", start, clientPageStart)
+	}
+	if got := policy.historyBudgets[budgetKey].requests; got != 2 {
+		t.Fatalf("same-page retry did not consume a request credit: %d", got)
+	}
+	last := assertAgySearchPage(t, observeAgySearchPage(t, policy, 4, nil, nil, head, pending),
+		"first-of-retry-page", "git-unsettled")
+	if last.NextCursor != "" || last.ListMeta["pageDisposition"] != "advance" {
+		t.Fatalf("retry should have completed the page: %+v", last)
+	}
+}
+
+func TestAgyGlobalListSearchLifecycle(t *testing.T) {
+	for _, ending := range []string{"write failure", "disconnect before observer handoff"} {
+		t.Run(ending, func(t *testing.T) {
+			policy, projectDir, _ := newThreadSearchPolicy(t)
+			policy.runtimeID = appServerRuntimeAgyID
+			startAgySearchPage(t, policy, 1, "")
+			row := agySearchTestRow("visible", projectDir, 10)
+			payload := agySearchPagePayload(t, 1, "internal-2", nil, row)
+			reason, closeConn := forwardClaudeBridgeFrame(payload, nil, nil, policy, nil, func([]byte) error {
+				if ending == "write failure" {
+					return io.ErrClosedPipe
+				}
+				return nil
+			})
+			if ending == "write failure" {
+				if !closeConn || !strings.HasPrefix(reason, "bridge_stdin_write") {
+					t.Fatalf("internal write did not terminate forwarding: %q", reason)
+				}
+			} else {
+				if closeConn || len(policy.pendingHistory) != 1 {
+					t.Fatal("successful internal write did not keep the original request in flight")
+				}
+				policy.stopAgyGlobalListSearches()
+				if policy.isClosed() {
+					t.Fatal("observer cannot inherit a closed policy")
+				}
+			}
+			if len(policy.pendingThreads) != 0 || len(policy.pendingClientRequests) != 0 || len(policy.pendingHistory) != 0 {
+				t.Fatal("old connection retained a search registration")
+			}
+			newPolicy := newAppServerGatewayPolicy(policy.router, appServerRuntimeAgyID)
+			startAgySearchPage(t, newPolicy, 1, "")
+			assertAgySearchPage(t, observeAgySearchPage(t, newPolicy, 1, nil, nil, row), "visible")
+		})
+	}
+
+	t.Run("old completion preserves a reused RPC id", func(t *testing.T) {
+		policy, projectDir, _ := newThreadSearchPolicy(t)
+		policy.runtimeID = appServerRuntimeAgyID
+		startAgySearchPage(t, policy, 1, "")
+		oldSeq, oldHistory := policy.pendingThreads["1"].pendingSeq, policy.pendingHistory["1"]
+		policy.onAfterResponseClaim = func() {
+			policy.finishAgyGlobalListSearch("1", oldSeq)
+			startAgySearchPage(t, policy, 1, "")
+		}
+		row := agySearchTestRow("visible", projectDir, 10)
+		old := observeAgySearchPage(t, policy, 1, nil, nil, row)
+		policy.onAfterResponseClaim = nil
+		policy.releaseHistoryInflight(oldHistory)
+		if old.forward || old.policyErr != nil ||
+			policy.pendingThreads["1"].pendingSeq <= oldSeq ||
+			policy.pendingClientRequests["1"].method != "thread/list" ||
+			policy.pendingHistory["1"].fingerprint != oldHistory.fingerprint {
+			t.Fatal("original response completion altered a replacement registration")
+		}
+		probe := newAppServerGatewayPolicy(policy.router, appServerRuntimeAgyID)
+		if _, err := submitThreadListSearch(t, probe, 1, map[string]any{
+			"searchTerm": "needle", "limit": 2, "sortKey": "updated_at",
+		}); err == nil || err.data["reason"] != "history_request_in_flight" {
+			t.Fatalf("original response completion released the replacement fingerprint: %+v", err)
+		}
+		assertAgySearchPage(t, observeAgySearchPage(t, policy, 1, nil, nil, row), "visible")
+	})
+}
+
+func submitThreadListSearch(t *testing.T, policy *appServerGatewayPolicy, id int, params map[string]any) ([]byte, *appServerGatewayPolicyError) {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{"id": id, "method": "thread/list", "params": params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return policy.validateClientFrame(websocket.TextMessage, payload)
+}
+
+func startAgySearchPage(t *testing.T, policy *appServerGatewayPolicy, id int, cursor string) string {
+	t.Helper()
+	params := map[string]any{"searchTerm": "needle", "limit": 2, "sortKey": "updated_at"}
+	if cursor != "" {
+		params["cursor"] = cursor
+	}
+	payload, err := submitThreadListSearch(t, policy, id, params)
+	if err != nil {
+		t.Fatal(err.message)
+	}
+	return gatewayOptionalStringParam(decodeGatewayParamsForTest(t, payload), "cursor")
+}
+
+func agySearchTestRow(id, cwd string, updatedAt int) map[string]any {
+	return map[string]any{"id": id, "cwd": cwd, "name": "Needle", "updatedAt": updatedAt}
+}
+
+func agySearchPagePayload(t *testing.T, id int, next any, meta map[string]any, rows ...map[string]any) []byte {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{"id": id, "result": map[string]any{
+		"data": rows, "nextCursor": next, "listMeta": meta,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return payload
+}
+
+func observeAgySearchPage(t *testing.T, policy *appServerGatewayPolicy, id int, next any, meta map[string]any, rows ...map[string]any) upstreamFrameDecision {
+	t.Helper()
+	return policy.observeUpstreamFrameDecision(websocket.TextMessage, agySearchPagePayload(t, id, next, meta, rows...))
+}
+
+type agySearchTestPage struct {
+	Data       []struct{ ID string } `json:"data"`
+	NextCursor string                `json:"nextCursor"`
+	ListMeta   map[string]any        `json:"listMeta"`
+}
+
+func assertAgySearchPage(t *testing.T, decision upstreamFrameDecision, wantIDs ...string) agySearchTestPage {
+	t.Helper()
+	if !decision.forward || decision.policyErr != nil || len(decision.upstreamRequest) != 0 {
+		t.Fatalf("expected a client page: %+v", decision)
+	}
+	var response struct{ Result agySearchTestPage }
+	if err := json.Unmarshal(decision.forwardPayload, &response); err != nil {
+		t.Fatal(err)
+	}
+	gotIDs := make([]string, 0, len(response.Result.Data))
+	for _, row := range response.Result.Data {
+		gotIDs = append(gotIDs, row.ID)
+	}
+	if !slices.Equal(gotIDs, wantIDs) {
+		t.Fatalf("page rows = %v, want %v", gotIDs, wantIDs)
+	}
+	return response.Result
 }
 
 func TestThreadListSearchInflightByRuntime(t *testing.T) {
@@ -255,12 +525,6 @@ func TestThreadListSearchInflightByRuntime(t *testing.T) {
 		t.Run(runtimeID, func(t *testing.T) {
 			policy, _, _ := newThreadSearchPolicy(t)
 			policy.runtimeID = runtimeID
-			validate := func(id int, term string) *appServerGatewayPolicyError {
-				t.Helper()
-				req := fmt.Sprintf(`{"id":%d,"method":"thread/list","params":{"searchTerm":%q,"limit":10}}`, id, term)
-				_, err := policy.validateClientFrame(websocket.TextMessage, []byte(req))
-				return err
-			}
 			assertInFlight := func(err *appServerGatewayPolicyError) {
 				t.Helper()
 				if err == nil || err.data["reason"] != "history_request_in_flight" {
@@ -268,15 +532,33 @@ func TestThreadListSearchInflightByRuntime(t *testing.T) {
 				}
 			}
 
-			if err := validate(1, "Desktop"); err != nil {
+			if _, err := submitThreadListSearch(t, policy, 1, map[string]any{
+				"searchTerm": "Desktop", "sourceKinds": []string{"cli"}, "limit": 10,
+			}); err != nil {
 				t.Fatal(err.message)
 			}
-			if err := validate(2, "Mobile"); runtimeID == "codex" {
+			_, err := submitThreadListSearch(t, policy, 2, map[string]any{
+				"searchTerm": "Mobile", "sourceKinds": []string{"cli"}, "limit": 10,
+			})
+			if runtimeID == "codex" {
 				assertInFlight(err)
 			} else if err != nil {
 				t.Fatalf("different search term was rejected: %+v", err)
 			}
-			assertInFlight(validate(3, " DESKTOP "))
+			_, err = submitThreadListSearch(t, policy, 3, map[string]any{
+				"searchTerm": " DESKTOP ", "sourceKinds": []string{"cli"}, "limit": 10, "ignored": true,
+			})
+			assertInFlight(err)
+			if _, err := submitThreadListSearch(t, policy, 4, map[string]any{
+				"searchTerm": "Desktop", "sourceKinds": []string{"vscode"}, "limit": 10,
+			}); err != nil {
+				t.Fatalf("different sourceKinds were rejected: %+v", err)
+			}
+			if _, err := submitThreadListSearch(t, policy, 5, map[string]any{
+				"searchTerm": "Desktop", "sourceKinds": []string{"cli"}, "limit": 11,
+			}); err != nil {
+				t.Fatalf("different client limit was rejected: %+v", err)
+			}
 		})
 	}
 }

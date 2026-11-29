@@ -169,10 +169,7 @@ func normalizeAppServerRuntimeID(raw string) string {
 }
 
 func agyGlobalThreadListSearchTerm(runtimeID string, params map[string]any) string {
-	if normalizeAppServerRuntimeID(runtimeID) != appServerRuntimeAgyID {
-		return ""
-	}
-	if _, hasCWD := gatewayStringParam(params, "cwd"); hasCWD {
+	if normalizeAppServerRuntimeID(runtimeID) != appServerRuntimeAgyID || params["cwd"] != nil {
 		return ""
 	}
 	return strings.ToLower(gatewayOptionalStringParam(params, "searchTerm"))

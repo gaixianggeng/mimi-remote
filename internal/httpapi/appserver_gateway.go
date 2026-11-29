@@ -326,10 +326,11 @@ type appServerGatewayPolicyError struct {
 }
 
 type appServerGatewayPolicy struct {
-	router    *Router
-	runtimeID string
-	mu        sync.Mutex
-	closed    bool
+	router           *Router
+	runtimeID        string
+	mu               sync.Mutex
+	closed           bool
+	agySearchStopped bool
 
 	nextPendingSeq           uint64
 	restrictionEvictionEpoch uint64

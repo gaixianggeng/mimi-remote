@@ -95,7 +95,13 @@ func (p *appServerGatewayPolicy) validateClientFrameForSink(ctx context.Context,
 		return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server gateway 连接已关闭"}
 	}
 	if frame.ID != nil {
-		p.rememberPendingClientRequest(frame.ID, method)
+		if method == "thread/list" && agyGlobalThreadListSearchTerm(p.runtimeID, params) != "" {
+			if !p.rememberAgySearchClientRequest(frame.ID) {
+				return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server gateway 连接已关闭"}
+			}
+		} else {
+			p.rememberPendingClientRequest(frame.ID, method)
+		}
 	}
 	if method == "initialize" {
 		// 只有完整通过策略校验并即将转发的 initialize 才能更新连接能力。
@@ -153,6 +159,17 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			if err := validateGatewayThreadListParams(params); err != nil {
 				return err
 			}
+			if normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeAgyID && params["cwd"] != nil && !validated.hasCWD {
+				dirs, ok := params["cwd"].([]any)
+				if !ok || len(dirs) == 0 {
+					return fmt.Errorf("thread/list.cwd 必须是非空字符串或非空字符串数组")
+				}
+				for _, dir := range dirs {
+					if path, ok := dir.(string); !ok || strings.TrimSpace(path) == "" {
+						return fmt.Errorf("thread/list.cwd 必须是非空字符串或非空字符串数组")
+					}
+				}
+			}
 			if !validated.hasCWD {
 				// 受控全局发现只依赖 cwd → 项目 / browse-root / git common-dir 的映射
 				// （见 sanitizeThreadListResponse），与 runtime 无关：Claude 的 thread
@@ -160,14 +177,13 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 				// 起见，代价是 Claude 会话在「会话」tab 完全不可见，只能逐目录去翻。
 				var search *agyGlobalListSearch
 				if term := agyGlobalThreadListSearchTerm(p.runtimeID, params); term != "" {
-					params["searchTerm"] = term
 					search = &agyGlobalListSearch{
 						term:          term,
 						query:         gatewayAgyGlobalListQuery(p.runtimeID, params),
 						worktreeEpoch: p.router.managedWorktreeLifecycleEpoch.Load(),
 					}
 				}
-				if err := p.resolveGlobalListCursor(params); err != nil {
+				if err := p.resolveGlobalListCursorForSearch(params, search); err != nil {
 					return err
 				}
 				limit := int64(appServerGatewayThreadListMaxLimit)
@@ -179,6 +195,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 				}
 				upstreamCursor, _ := params["cursor"].(string)
 				if search != nil {
+					search.startCursor = upstreamCursor
 					search.params = sanitizedGatewayThreadListParams(p.runtimeID, params)
 				}
 				return p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{

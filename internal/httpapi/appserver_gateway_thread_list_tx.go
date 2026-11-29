@@ -17,12 +17,13 @@ import (
 )
 
 type upstreamFrameDecision struct {
-	forwardPayload  []byte
-	upstreamRequest []byte
-	forward         bool
-	policyErr       *appServerGatewayPolicyError
-	targetSinkGen   uint64
-	releasePins     func(grace time.Duration)
+	forwardPayload       []byte
+	upstreamRequest      []byte
+	abortUpstreamRequest func()
+	forward              bool
+	policyErr            *appServerGatewayPolicyError
+	targetSinkGen        uint64
+	releasePins          func(grace time.Duration)
 }
 
 type threadListRequestBinding struct {
@@ -315,7 +316,7 @@ func (p *appServerGatewayPolicy) recheckOrCleanThreadListBindingLocked(
 	if p.closed || !sameBinding || current.expired || sinkInvalid {
 		if sameBinding && (current.expired || sinkInvalid) {
 			if current.managedWorktreePath == "" {
-				delete(p.pendingThreads, binding.key)
+				p.removeNonSearchThreadListBindingLocked(binding)
 			} else if cleanupMuHeld && p.router != nil {
 				delete(p.pendingThreads, binding.key)
 				p.router.releaseManagedWorktreePendingUseLocked(current.managedWorktreePath)
@@ -324,6 +325,13 @@ func (p *appServerGatewayPolicy) recheckOrCleanThreadListBindingLocked(
 		return false
 	}
 	return true
+}
+
+// 搜索补页共享三个在途登记，由原请求收尾时一起删除。
+func (p *appServerGatewayPolicy) removeNonSearchThreadListBindingLocked(binding threadListRequestBinding) {
+	if binding.pendingThread.agySearch == nil {
+		delete(p.pendingThreads, binding.key)
+	}
 }
 
 type threadListStageACandidate struct {
@@ -782,15 +790,6 @@ func (p *appServerGatewayPolicy) prepareGlobalThreadListStageA(
 	}
 
 	stageA.incomplete = incomplete
-	if search != nil {
-		// Git 判定沿用原等待和后台缓存。未判定的行不能跳过，重试也不能伪装成搜索续页。
-		if incomplete {
-			return stageA, agyGlobalListSearchIncomplete(frame.ID, "git_ownership_pending")
-		}
-		if stageA.upstreamListMeta["complete"] == false {
-			return stageA, agyGlobalListSearchIncomplete(frame.ID, "upstream_thread_list_incomplete")
-		}
-	}
 	// 1b-6：Global incomplete==false 且上游返回与本次请求相同的非空游标（未推进）→ 换发 token 前直接拒收。
 	if !incomplete && stageA.hasNextCursor &&
 		strings.TrimSpace(binding.pendingThread.upstreamCursor) != "" &&
@@ -799,7 +798,7 @@ func (p *appServerGatewayPolicy) prepareGlobalThreadListStageA(
 	}
 
 	// 锁外预生成随机不透明游标 token。
-	if search == nil && (incomplete || stageA.hasNextCursor) {
+	if incomplete || (search == nil && stageA.hasNextCursor) {
 		token, err := generateRandomGlobalListToken()
 		if err != nil {
 			return stageA, malformedThreadListPolicyError(frame.ID, err.Error())
@@ -1001,15 +1000,7 @@ func (p *appServerGatewayPolicy) processPendingThreadListResponse(
 	if search != nil {
 		defer func() {
 			if len(decision.upstreamRequest) == 0 {
-				// 中间页保留原 RPC 和在途指纹，直到最终提交、错误或过期才释放。
-				p.mu.Lock()
-				delete(p.pendingClientRequests, binding.key)
-				history, ok := p.pendingHistory[binding.key]
-				delete(p.pendingHistory, binding.key)
-				p.mu.Unlock()
-				if ok {
-					p.releaseHistoryInflight(history)
-				}
+				p.finishAgyGlobalListSearch(binding.key, binding.pendingThread.pendingSeq)
 			}
 		}()
 	}
@@ -1074,7 +1065,7 @@ func (p *appServerGatewayPolicy) abortThreadListSilently(binding threadListReque
 	p.mu.Lock()
 	now := p.now()
 	if p.recheckOrCleanThreadListBindingLocked(binding, now, cleanupHeld) {
-		delete(p.pendingThreads, binding.key)
+		p.removeNonSearchThreadListBindingLocked(binding)
 		if binding.pendingThread.managedWorktreePath != "" && p.router != nil {
 			p.router.releaseManagedWorktreePendingUseLocked(binding.pendingThread.managedWorktreePath)
 		}
@@ -1099,7 +1090,7 @@ func (p *appServerGatewayPolicy) finalizeThreadListErrorStageB(
 		p.mu.Unlock()
 		return upstreamFrameDecision{}
 	}
-	delete(p.pendingThreads, binding.key)
+	p.removeNonSearchThreadListBindingLocked(binding)
 	if binding.pendingThread.managedWorktreePath != "" && p.router != nil {
 		p.router.releaseManagedWorktreePendingUseLocked(binding.pendingThread.managedWorktreePath)
 	}
@@ -1258,7 +1249,7 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 	var searchClaimVersions map[string]uint64
 	returnedCount := len(verifiedRows)
 	if search != nil {
-		if len(verifiedRows) <= int(stageA.limit) && stageA.hasNextCursor {
+		if !stageA.incomplete && len(verifiedRows) <= int(stageA.limit) && stageA.hasNextCursor {
 			matches := make([]agyGlobalListSearchMatch, 0, len(verifiedRows))
 			for _, row := range verifiedRows {
 				index := row.candidate.sourceIndex
@@ -1267,7 +1258,11 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 					claimVersion: search.claimVersionAt(index, binding.claimDirectInputVersion),
 				})
 			}
-			return p.continueAgyGlobalListSearch(binding, stageA.trimmedNextCursor, matches), false
+			return p.continueAgyGlobalListSearch(binding, stageA, matches), false
+		}
+		if stageA.upstreamListMeta["complete"] != false && search.degradedMeta != nil {
+			stageA.upstreamListMeta = search.degradedMeta
+			stageA.hasUpstreamListMeta = true
 		}
 		returnedCount = min(returnedCount, int(stageA.limit))
 		searchClaimVersions = make(map[string]uint64, returnedCount)
@@ -1279,9 +1274,12 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 				searchClaimVersions[id] = version
 			}
 		}
-		stageA.hasNextCursor = len(verifiedRows) > returnedCount
-		if stageA.hasNextCursor {
-			resumeCursor, err := search.cursorAfter(verifiedRows[stageA.limit-1].candidate)
+		stageA.hasNextCursor = !stageA.incomplete && len(verifiedRows) > returnedCount
+		if stageA.incomplete {
+			// Git 未决可能出现在任意内部页，重试必须回到原客户端页起点。
+			searchCursor = gatewayGlobalListCursor{upstream: search.startCursor, query: search.query, samePageRetry: true}
+		} else if stageA.hasNextCursor {
+			resumeCursor, err := search.cursorAfter(verifiedRows[returnedCount-1].candidate)
 			if err != nil {
 				return p.finalizeThreadListErrorStageB(binding, malformedThreadListPolicyError(binding.frameID, err.Error())), false
 			}
@@ -1416,7 +1414,7 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 			if bindingDead || baselineDrifted {
 				p.router.gatewayThreadsMu.Unlock()
 				if !bindingDead && permAttempt >= 3 {
-					delete(p.pendingThreads, binding.key)
+					p.removeNonSearchThreadListBindingLocked(binding)
 				}
 				p.mu.Unlock()
 				p.router.managedWorktreeCommitMu.Unlock()
@@ -1505,7 +1503,7 @@ func (p *appServerGatewayPolicy) finalizeThreadListSuccessStageB(
 			p.storeGlobalListCursorLocked(stageA.preGeneratedToken, cursor)
 		}
 
-		delete(p.pendingThreads, binding.key)
+		p.removeNonSearchThreadListBindingLocked(binding)
 
 		var histForGlobal *appServerGatewayPendingHistoryRequest
 		if binding.pendingHistory != nil && !binding.pendingHistory.redactOnly {
@@ -1569,7 +1567,7 @@ func (p *appServerGatewayPolicy) abortLockedWithPolicyError(
 	if !p.recheckOrCleanThreadListBindingLocked(binding, p.now(), cleanupHeld) {
 		return upstreamFrameDecision{}
 	}
-	delete(p.pendingThreads, binding.key)
+	p.removeNonSearchThreadListBindingLocked(binding)
 	if binding.pendingThread.managedWorktreePath != "" && p.router != nil {
 		p.router.releaseManagedWorktreePendingUseLocked(binding.pendingThread.managedWorktreePath)
 	}

@@ -69,6 +69,21 @@ chmod +x "$TEST_DIR/bin/uname" "$TEST_DIR/bin/systemctl" "$TEST_DIR/bin/journalc
 PATH="$TEST_DIR/bin:$PATH"
 export PATH
 
+# Darwin does not ship util-linux flock. Preserve real lock contention in
+# the fake Linux host using the inherited file descriptor.
+if ! command -v flock >/dev/null; then
+  cat >"$TEST_DIR/bin/flock" <<'PY'
+#!/usr/bin/env python3
+import fcntl
+import sys
+try:
+    fcntl.flock(int(sys.argv[2]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(1)
+PY
+  chmod +x "$TEST_DIR/bin/flock"
+fi
+
 make_release() {
   local destination="$1"
   local version="$2"
@@ -77,62 +92,85 @@ make_release() {
   cp "$ROOT_DIR/scripts/install-linux.sh" "$destination/scripts/install-linux.sh"
   cp "$ROOT_DIR/packaging/systemd/mimi-remote.service" \
     "$destination/packaging/systemd/mimi-remote.service"
-  cat >"$destination/agentd" <<SH
-#!/usr/bin/env bash
-printf '%s %s\n' "$version" "\$*" >>"\$FAKE_AGENTD_LOG"
-case "\${1:-}" in
-  version)
-    echo "$version"
-    ;;
+  printf '#!/usr/bin/env bash\nset -eu\nversion=%q\nhealthy=%q\n' "$version" "$healthy" >"$destination/agentd"
+  cat >>"$destination/agentd" <<'SH'
+if [[ "$1" == preflight ]]; then
+  [[ "${0##*/}" != agentd.previous && -z "${FAKE_AGENTD_LOG:-}" ]]
+  [[ "$*" == "preflight --stage setup --json --installer-smoke --config $HOME/config.json --scan-root $HOME --browse-root $HOME" ]]
+  [[ "$HOME" == "$TMPDIR" && "$HOME" == "$XDG_CONFIG_HOME" && ! -e "$HOME/config.json" ]]
+  if [[ -f "${0%/*}/fail-preflight" ]]; then
+    cat "${0%/*}/fail-preflight" >&2
+    exit 17
+  fi
+  echo '{"schema":"mimi.onboarding.preflight/v1","stage":"setup","ok":true,"configured":false}'
+  exit 0
+fi
+printf '%s %s\n' "$version" "$*" >>"$FAKE_AGENTD_LOG"
+case "$1" in
+  version) echo "$version" ;;
   setup)
-    config_path="\$HOME/.config/mimi-remote/config.json"
-    shift
-    while [[ \$# -gt 0 ]]; do
-      case "\${1:-}" in
-        --config)
-          config_path="\${2:-}"
-          shift 2
-          ;;
-        *)
-          shift
-          ;;
-      esac
-    done
-    if [[ "\${FAKE_SSH_PREFLIGHT_FAIL:-0}" == "1" && "\$config_path" == *'/app-server-preflight/'* ]]; then
-      printf 'SSH host/auth 或远端 Codex 不可用：authorization=Bearer %s\n' "\$TEST_SECRET" >&2
-      exit 17
-    fi
-    mkdir -p "\$(dirname "\$config_path")"
-    printf '%s\n' '{"test":true}' >"\$config_path"
-    printf 'Token：%s\n' "\$TEST_SECRET"
-    printf '连接链接：mimiremote://connect?token=%s\n' "\$TEST_SECRET"
+    [[ "$*" == *'--no-pair --json'* ]]
+    path="$HOME/.config/mimi-remote/config.json"
+    [[ ! -e "$path" ]]
+    mkdir -p "${path%/*}"
+    printf '{"auth":{"token":"%s"},"unknown":"preserve"}\n' "$TEST_SECRET" >"$path"
+    chmod 600 "$path"
+    printf 'Token：%s\n' "$TEST_SECRET"
     ;;
-  doctor)
-    exit 0
+  check-config)
+    [[ "$2" == --config && "$3" != "$HOME/.config/mimi-remote/config.json" && -s "$3" ]]
+    [[ "${FAKE_INCOMPATIBLE_VERSION:-}" != "$version" ]]
+    ;;
+  start|restart)
+    [[ "$*" == "$1 --no-pair --wait 60s" ]]
+    systemctl --user "$1" mimi-remote.service
+    [[ "${FAKE_FAIL_RESTORED_VERSION:-}" != "$version" ]] || exit 19
+    [[ "$healthy" == true ]] || exit 18
+    echo '{"service_ok":true,"ok":true}'
     ;;
   status)
-    if [[ "$healthy" == "true" ]]; then
-      printf '%s\n' '{"service_ok":true,"doctor_ok":true}'
+    if [[ "${2:-}" == "--pairing" ]]; then
+      case "${FAKE_STATUS_PAIRING_MODE:-unavailable}" in
+        fail)
+          echo "flag provided but not defined: -pairing" >&2
+          exit 2
+          ;;
+        ready)
+          echo "配对：可用，运行 agentd pair --qr-only"
+          ;;
+        tailcat_ready)
+          echo "配对：可用，运行 agentd tailcat pair --qr-only"
+          ;;
+        *)
+          cat <<'EOF'
+配对：暂不可用
+  - 没有可用助手（至少需要一个已安装并登录的助手，例如 Codex 或 Claude Code）
+    修复：安装并登录 Codex（codex login）或 Claude Code 后，运行 agentd runtime --codex=enabled && agentd restart --no-pair
+  - 没有可达的手机连接方式
+    修复：同一局域网：agentd network --lan-enabled=true && agentd restart --no-pair；Tailscale：agentd network --tailscale-enabled=true && agentd restart --no-pair；联网时也可用 Tailcat：agentd tailcat enable 后运行 agentd tailcat pair
+EOF
+          ;;
+      esac
+      exit 0
+    fi
+    if [[ "$healthy" == true ]]; then
+      echo '{"service_ok":true,"doctor_ok":false}'
     else
-      printf '{"service_ok":false,"doctor_ok":false,"service_error":"token=%s codex upstream unavailable"}\n' "\$TEST_SECRET"
-      printf 'status authorization=Bearer %s\n' "\$TEST_SECRET" >&2
+      printf '{"service_ok":false,"doctor_ok":false,"service_error":"token=%s core unavailable"}\n' "$TEST_SECRET"
+      printf 'status authorization=Bearer %s\n' "$TEST_SECRET" >&2
     fi
     ;;
   pair)
-    if [[ "\${FAKE_PAIR_FAIL:-0}" == "1" ]]; then
-      echo "fake pair 暂时失败" >&2
-      exit 9
-    fi
-    if [[ "\${2:-}" != "--qr-only" ]]; then
-      printf 'Token：%s\n' "\$TEST_SECRET"
-      printf '连接链接：mimiremote://connect?token=%s\n' "\$TEST_SECRET"
-    fi
+    [[ "$*" == 'pair --qr-only' ]]
+    if [[ "${FAKE_PAIR_FAIL:-0}" == 1 ]]; then exit 9; fi
     echo "短期配对二维码已就绪（${version}）"
     ;;
-  *)
-    echo "fake agentd 不支持：\${1:-}" >&2
-    exit 2
+  tailcat)
+    [[ "$*" == 'tailcat pair --qr-only' ]]
+    if [[ "${FAKE_TAILCAT_PAIR_FAIL:-0}" == 1 ]]; then exit 11; fi
+    echo "Tailcat 短期配对二维码已就绪（${version}）"
     ;;
+  *) echo "fake agentd 不支持：$1" >&2; exit 2 ;;
 esac
 SH
   cat >"$destination/mimi-tailcat-experiment" <<SH
@@ -161,10 +199,11 @@ make_release "$release_123" "1.2.3" "true"
 make_release "$release_124" "1.2.4" "true"
 make_release "$release_125_bad" "1.2.5" "false"
 
-# SSH 预检必须在创建安装目录、替换二进制或调用 systemd 前失败。
+# 只读预检必须在创建安装目录、替换二进制或调用 systemd 前失败。
 preflight_failure_home="$TEST_DIR/preflight-failure-home"
 preflight_failure_state="$TEST_DIR/preflight-failure-state"
 mkdir -p "$preflight_failure_home" "$preflight_failure_state"
+printf 'authorization=Bearer %s\n' "$TEST_SECRET" >"$release_123/fail-preflight"
 set +e
 preflight_failure_output="$(
   HOME="$preflight_failure_home" \
@@ -172,20 +211,18 @@ preflight_failure_output="$(
     FAKE_SYSTEMCTL_ACTIVE="$preflight_failure_state/active" \
     FAKE_SYSTEMCTL_LOG="$preflight_failure_state/systemctl.log" \
     FAKE_AGENTD_LOG="$preflight_failure_state/agentd.log" \
-    FAKE_SSH_PREFLIGHT_FAIL=1 \
-    AGENTD_APP_SERVER_SSH_TARGET=linux-share-host \
     bash "$release_123/scripts/install-linux.sh" install 2>&1
 )"
 preflight_failure_status=$?
 set -e
 [[ "$preflight_failure_status" -ne 0 ]] || {
-  echo "SSH 预检失败没有阻止安装。" >&2
+  echo "隔离预检失败没有阻止安装。" >&2
   exit 1
 }
-grep -Fq 'ssh linux-share-host true' <<<"$preflight_failure_output"
-grep -Fq '远端 Codex 已安装' <<<"$preflight_failure_output"
+grep -Fq '安装包隔离预检失败' <<<"$preflight_failure_output"
+rm "$release_123/fail-preflight"
 if grep -Fq "$TEST_SECRET" <<<"$preflight_failure_output"; then
-  echo "SSH 预检失败诊断泄漏了测试 Token。" >&2
+  echo "隔离预检失败诊断泄漏了测试 Token。" >&2
   exit 1
 fi
 [[ ! -e "$preflight_failure_home/.local/bin/agentd" ]]
@@ -206,15 +243,23 @@ fi
 [[ ! -e "$HOME/.config/systemd/user/mimi-remote.service" ]]
 [[ ! -e "$FAKE_SYSTEMCTL_ACTIVE" ]]
 [[ ! -e "$FAKE_SYSTEMCTL_ENABLED" ]]
-# 此测试的 setup 生成的是一次性假配置，移除它以继续覆盖首次成功的配对交接。
-rm "$HOME/.config/mimi-remote/config.json"
+# 首次启动失败保留身份，再次安装必须复用同一配置。
+cp "$HOME/.config/mimi-remote/config.json" "$TEST_DIR/committed-config"
+grep -Fq "$TEST_SECRET" "$TEST_DIR/committed-config"
 : > "$FAKE_AGENTD_LOG"
 
 install_output="$(bash "$release_123/scripts/install-linux.sh" install 2>&1)"
-grep -Fq '短期配对二维码已就绪（1.2.3）' <<<"$install_output"
+[[ "$install_output" != *'短期配对二维码已就绪'* ]]
+cmp "$TEST_DIR/committed-config" "$HOME/.config/mimi-remote/config.json"
 grep -Fq 'export PATH="$HOME/.local/bin:$PATH"' <<<"$install_output"
 grep -Fq "状态：\"$HOME/.local/bin/agentd\" status" <<<"$install_output"
-grep -Fq "配对：\"$HOME/.local/bin/agentd\" pair --qr-only" <<<"$install_output"
+grep -Fq '配对：暂不可用' <<<"$install_output"
+grep -Fq '没有可用助手' <<<"$install_output"
+grep -Fq '没有可达的手机连接方式' <<<"$install_output"
+if grep -Fq "配对：\"$HOME/.local/bin/agentd\" pair --qr-only" <<<"$install_output"; then
+  echo "全新离线安装不应无条件输出旧的直接配对提示。" >&2
+  exit 1
+fi
 if grep -Fq "$TEST_SECRET" <<<"$install_output"; then
   echo "首次 setup 或安全配对输出泄漏了长期 Token。" >&2
   exit 1
@@ -224,10 +269,8 @@ agentd_commands="$(<"$FAKE_AGENTD_LOG")"
   echo "Linux 本机安装不应向 setup 传递 SSH target：$agentd_commands" >&2
   exit 1
 }
-[[ "$agentd_commands" == *$'1.2.3 status --json\n1.2.3 pair --qr-only'* ]] || {
-  echo "首次配对必须在 readiness 成功后使用 --qr-only：$agentd_commands" >&2
-  exit 1
-}
+[[ "$agentd_commands" == *'1.2.3 start --no-pair --wait 60s'* ]]
+[[ "$agentd_commands" != *'1.2.3 pair '* && "$agentd_commands" != *'1.2.3 setup '* && "$agentd_commands" != *' doctor '* ]]
 assert_version "$HOME/.local/bin/agentd" "1.2.3"
 assert_version "$HOME/.local/bin/mimi-tailcat-experiment" "1.2.3"
 [[ -f "$HOME/.config/systemd/user/mimi-remote.service" ]]
@@ -244,8 +287,10 @@ pair_failure_output="$(
     FAKE_SYSTEMCTL_ENABLED="$pair_failure_state/enabled" \
     FAKE_SYSTEMCTL_ACTIVE="$pair_failure_state/active" \
     FAKE_SYSTEMCTL_LOG="$pair_failure_state/systemctl.log" \
+    FAKE_AGENTD_LOG="$pair_failure_state/agentd.log" \
+    AGENTD_APP_SERVER_SSH_TARGET=linux-share-host \
     FAKE_PAIR_FAIL=1 \
-    bash "$release_123/scripts/install-linux.sh" install 2>&1
+    bash "$release_123/scripts/install-linux.sh" install --pair 2>&1
 )"
 pair_failure_status=$?
 set -e
@@ -256,6 +301,79 @@ set -e
 grep -Fq "服务已安装并就绪，但暂时无法生成配对信息" <<<"$pair_failure_output"
 assert_version "$pair_failure_home/.local/bin/agentd" "1.2.3"
 [[ -f "$pair_failure_state/active" ]]
+grep -Fq 'setup --no-pair --json --app-server-ssh-target linux-share-host' "$pair_failure_state/agentd.log"
+[[ "$(grep -c '1.2.3 setup ' "$pair_failure_state/agentd.log")" == 1 ]]
+[[ "$(grep -c 'start mimi-remote.service' "$pair_failure_state/systemctl.log")" == 1 ]]
+[[ "$(cat "$pair_failure_state/agentd.log")" == *$'start --no-pair --wait 60s\n1.2.3 status --pairing\n1.2.3 pair --qr-only'* ]]
+[[ "$pair_failure_output" != *"$TEST_SECRET"* ]]
+
+# status --pairing 返回可用状态时，安装器原样输出。
+ready_hint_output="$(
+  HOME="$pair_failure_home" \
+    FAKE_AGENTD_LOG="$pair_failure_state/agentd.log" \
+    FAKE_SYSTEMCTL_ACTIVE="$pair_failure_state/active" \
+    FAKE_SYSTEMCTL_ENABLED="$pair_failure_state/enabled" \
+    FAKE_STATUS_PAIRING_MODE=ready \
+    bash "$release_123/scripts/install-linux.sh" upgrade 2>&1
+)"
+grep -Fqx '配对：可用，运行 agentd pair --qr-only' <<<"$ready_hint_output"
+
+# 旧版本不支持 status --pairing 时，安装器必须回退到静态提示且不能回滚或失败。
+fallback_hint_output="$(
+  HOME="$pair_failure_home" \
+    FAKE_AGENTD_LOG="$pair_failure_state/agentd.log" \
+    FAKE_SYSTEMCTL_ACTIVE="$pair_failure_state/active" \
+    FAKE_SYSTEMCTL_ENABLED="$pair_failure_state/enabled" \
+    FAKE_STATUS_PAIRING_MODE=fail \
+    bash "$release_123/scripts/install-linux.sh" upgrade 2>&1
+)"
+grep -Fqx '配对需要：至少一个可用助手（Codex 已安装并登录）+ 同一局域网或 Tailscale（联网时也可用 Tailcat）。检查：agentd status' <<<"$fallback_hint_output"
+if grep -Fq 'flag provided but not defined' <<<"$fallback_hint_output"; then
+  echo "status --pairing 失败回退不应把旧版参数错误泄露到输出。" >&2
+  exit 1
+fi
+assert_version "$pair_failure_home/.local/bin/agentd" "1.2.3"
+[[ -f "$pair_failure_state/active" ]]
+
+success_pair="$(HOME="$pair_failure_home" FAKE_AGENTD_LOG="$pair_failure_state/agentd.log" \
+  FAKE_SYSTEMCTL_ACTIVE="$pair_failure_state/active" FAKE_SYSTEMCTL_ENABLED="$pair_failure_state/enabled" \
+  bash "$release_123/scripts/install-linux.sh" install --pair 2>&1)"
+grep -Fq '短期配对二维码已就绪（1.2.3）' <<<"$success_pair"
+[[ "$success_pair" != *"$TEST_SECRET"* ]]
+
+# 仅 Tailcat 可用时，--pair 必须调用 tailcat pair --qr-only，且失败重试提示也指向 tailcat pair。
+: >"$pair_failure_state/agentd.log"
+tailcat_pair_ok="$(
+  HOME="$pair_failure_home" \
+    FAKE_AGENTD_LOG="$pair_failure_state/agentd.log" \
+    FAKE_SYSTEMCTL_ACTIVE="$pair_failure_state/active" \
+    FAKE_SYSTEMCTL_ENABLED="$pair_failure_state/enabled" \
+    FAKE_STATUS_PAIRING_MODE=tailcat_ready \
+    bash "$release_123/scripts/install-linux.sh" upgrade --pair 2>&1
+)"
+grep -Fq '配对：可用，运行 agentd tailcat pair --qr-only' <<<"$tailcat_pair_ok"
+grep -Fq 'Tailcat 短期配对二维码已就绪（1.2.3）' <<<"$tailcat_pair_ok"
+grep -Fq '1.2.3 tailcat pair --qr-only' "$pair_failure_state/agentd.log"
+if grep -Fq '1.2.3 pair --qr-only' "$pair_failure_state/agentd.log"; then
+  echo "仅 Tailcat 可用时 --pair 不应调用直连 pair --qr-only。" >&2
+  exit 1
+fi
+
+: >"$pair_failure_state/agentd.log"
+tailcat_pair_fail="$(
+  HOME="$pair_failure_home" \
+    FAKE_AGENTD_LOG="$pair_failure_state/agentd.log" \
+    FAKE_SYSTEMCTL_ACTIVE="$pair_failure_state/active" \
+    FAKE_SYSTEMCTL_ENABLED="$pair_failure_state/enabled" \
+    FAKE_STATUS_PAIRING_MODE=tailcat_ready \
+    FAKE_TAILCAT_PAIR_FAIL=1 \
+    bash "$release_123/scripts/install-linux.sh" upgrade --pair 2>&1
+)"
+grep -Fq "请重试：\"$pair_failure_home/.local/bin/agentd\" tailcat pair --qr-only" <<<"$tailcat_pair_fail"
+if grep -Fq "请重试：\"$pair_failure_home/.local/bin/agentd\" pair --qr-only" <<<"$tailcat_pair_fail"; then
+  echo "Tailcat --pair 失败时重试提示不应指向直连 pair --qr-only。" >&2
+  exit 1
+fi
 
 bash "$release_124/scripts/install-linux.sh" upgrade >/dev/null
 assert_version "$HOME/.local/bin/agentd" "1.2.4"
@@ -295,11 +413,38 @@ assert_version "$HOME/.local/bin/agentd" "1.2.3"
 assert_version "$HOME/.local/bin/mimi-tailcat-experiment" "1.2.3"
 [[ -f "$FAKE_SYSTEMCTL_ACTIVE" ]]
 
+cmp "$TEST_DIR/committed-config" "$HOME/.config/mimi-remote/config.json"
+if grep -q ' setup ' "$FAKE_AGENTD_LOG"; then exit 1; fi
+
 # 失败升级也不能覆盖之前的回滚目标。
 assert_version "$HOME/.local/bin/agentd.previous" "1.2.4"
 assert_version "$HOME/.local/bin/mimi-tailcat-experiment.previous" "1.2.4"
 
 grep -Fq 'restart mimi-remote.service' "$FAKE_SYSTEMCTL_LOG"
+
+# 恢复的二进制读不到当前配置时停止服务并保留身份与回滚备份。
+if FAKE_INCOMPATIBLE_VERSION=1.2.3 bash "$release_125_bad/scripts/install-linux.sh" upgrade >"$TEST_DIR/recovery.log" 2>&1; then exit 1; fi
+grep -Fq '配置恢复需要人工处理' "$TEST_DIR/recovery.log"
+[[ ! -e "$FAKE_SYSTEMCTL_ACTIVE" && ! -e "$FAKE_SYSTEMCTL_ENABLED" ]]
+cmp "$TEST_DIR/committed-config" "$HOME/.config/mimi-remote/config.json"
+assert_version "$HOME/.local/bin/agentd" 1.2.3
+assert_version "$HOME/.local/bin/agentd.previous" 1.2.4
+systemctl --user enable mimi-remote.service
+systemctl --user start mimi-remote.service
+
+if FAKE_FAIL_RESTORED_VERSION=1.2.3 bash "$release_125_bad/scripts/install-linux.sh" upgrade >"$TEST_DIR/failed-restart.log" 2>&1; then exit 1; fi
+grep -Fq '恢复的后台服务未就绪' "$TEST_DIR/failed-restart.log"
+[[ ! -e "$FAKE_SYSTEMCTL_ACTIVE" && ! -e "$FAKE_SYSTEMCTL_ENABLED" ]]
+cmp "$TEST_DIR/committed-config" "$HOME/.config/mimi-remote/config.json"
+
+(
+  exec 9>>"$HOME/.local/share/mimi-remote/installer.lock"
+  flock -n 9
+  if bash "$release_124/scripts/install-linux.sh" upgrade >"$TEST_DIR/locked.log" 2>&1; then exit 1; fi
+)
+grep -Fq '另一个安装或恢复操作' "$TEST_DIR/locked.log"
+systemctl --user enable mimi-remote.service
+systemctl --user start mimi-remote.service
 
 # 不完整、不可执行、版本错配的 Release 必须在改安装或调用 systemd 前被拒绝。
 for broken in missing permission mismatch exec; do
@@ -331,6 +476,9 @@ cat >"$TEST_DIR/bin/mv" <<'SH'
 if [[ "${FAKE_FAIL_TAILCAT_RENAME:-0}" == 1 && "${2:-}" == *'/mimi-tailcat-experiment.new.'* ]]; then
   exit 43
 fi
+if [[ "${FAKE_FAIL_RESTORE_RENAME:-0}" == 1 && "${2:-}" == *'/agentd.restore.'* ]]; then
+  exit 44
+fi
 exec "$REAL_MV" "$@"
 SH
 chmod +x "$TEST_DIR/bin/mv"
@@ -342,6 +490,24 @@ assert_version "$HOME/.local/bin/agentd" "1.2.3"
 assert_version "$HOME/.local/bin/mimi-tailcat-experiment" "1.2.3"
 assert_version "$HOME/.local/bin/agentd.previous" "1.2.4"
 assert_version "$HOME/.local/bin/mimi-tailcat-experiment.previous" "1.2.4"
+
+# A failed restore leaves the original payloads for recovery and must not
+# restart the mixed installation.
+: >"$FAKE_AGENTD_LOG"
+if FAKE_FAIL_RESTORE_RENAME=1 bash "$release_125_bad/scripts/install-linux.sh" upgrade >"$TEST_DIR/restore.log" 2>&1; then
+  exit 1
+fi
+grep -Fq '自动恢复未完成' "$TEST_DIR/restore.log"
+recovery_dir="$(sed -n 's/^自动恢复未完成.*：//p' "$TEST_DIR/restore.log")"
+cmp "$release_123/agentd" "$recovery_dir/before-0"
+cmp "$release_123/mimi-tailcat-experiment" "$recovery_dir/before-1"
+[[ ! -e "$FAKE_SYSTEMCTL_ACTIVE" && ! -e "$FAKE_SYSTEMCTL_ENABLED" ]]
+[[ "$(grep -c ' restart ' "$FAKE_AGENTD_LOG")" == 1 ]]
+cmp "$TEST_DIR/committed-config" "$HOME/.config/mimi-remote/config.json"
+bash "$release_123/scripts/install-linux.sh" upgrade >/dev/null
+# Restore the earlier rollback target for the subsequent scenarios.
+cp "$recovery_dir/before-3" "$HOME/.local/bin/agentd.previous"
+cp "$recovery_dir/before-4" "$HOME/.local/bin/mimi-tailcat-experiment.previous"
 
 # 从旧的无 sidecar 安装升级，失败时仍无 sidecar，成功后可回到确切的旧状态。
 rm "$HOME/.local/bin/mimi-tailcat-experiment"
@@ -465,5 +631,135 @@ grep -Fq '已处于未安装状态' <<<"$second_uninstall_output"
 grep -Fq "已保留配置和 Token：$HOME/.config/mimi-remote" <<<"$second_uninstall_output"
 [[ -f "$HOME/.config/mimi-remote/config.json" ]]
 [[ "$(<"$HOME/.config/mimi-remote/app-server-ws-token")" == "$TEST_SECRET" ]]
+
+# 验证 packaging/systemd/mimi-remote.service 中 ExecStartPre 的 POSIX 语法与非阻断暂存绑定校验（#1163）。
+service_template="$ROOT_DIR/packaging/systemd/mimi-remote.service"
+grep -Fqx 'BindPaths=-%t/mimi-remote/codex-daemon:/tmp/codex-daemon-%U' "$service_template" || {
+  echo "systemd unit 缺少通过已校验暂存链接绑定的 BindPaths=-%t/mimi-remote/codex-daemon:/tmp/codex-daemon-%U。" >&2
+  exit 1
+}
+exec_pre_raw="$(awk '/^ExecStartPre=/{ sub(/^ExecStartPre=/, ""); print; exit }' "$service_template")"
+[[ "$exec_pre_raw" == "-+/bin/sh -c '"*"'" ]] || {
+  echo "systemd ExecStartPre 未使用不阻断启动的 -+/bin/sh -c 单引号形式：$exec_pre_raw" >&2
+  exit 1
+}
+exec_pre_script="${exec_pre_raw#"-+/bin/sh -c '"}"
+exec_pre_script="${exec_pre_script%"'"}"
+# 还原 systemd 的 specifier 与环境变量转义（%U -> UID，%t -> XDG_RUNTIME_DIR，%% -> %，$$ -> $）。
+exec_pre_expanded="$(python3 - "$exec_pre_script" <<'PY'
+import sys
+s = sys.argv[1]
+s = s.replace("%%", "\x00PERCENT\x00").replace("%U", "1000").replace("%t", "/run/user/1000").replace("\x00PERCENT\x00", "%")
+s = s.replace("$$", "$")
+sys.stdout.write(s)
+PY
+)"
+/bin/sh -n -c "$exec_pre_expanded"
+
+python3_bin="$(command -v python3)"
+printf '#!%s\n' "$python3_bin" >"$TEST_DIR/fake-stat"
+cat >>"$TEST_DIR/fake-stat" <<'PY'
+import os, stat, sys
+# 仅实现 ExecStartPre 使用的 GNU/BusyBox stat -c %F:%u -- <path> 子集（基于 lstat）。
+fmt = sys.argv[2]
+path = sys.argv[4]
+st = os.lstat(path)
+mode = st.st_mode
+if stat.S_ISLNK(mode):
+    ftype = "symbolic link"
+elif stat.S_ISDIR(mode):
+    ftype = "directory"
+elif stat.S_ISREG(mode):
+    ftype = "regular file"
+else:
+    ftype = "other"
+uid = os.environ.get("FAKE_STAT_UID", "1000")
+print(fmt.replace("%F", ftype).replace("%u", uid))
+PY
+chmod +x "$TEST_DIR/fake-stat"
+
+exec_pre_root="$TEST_DIR/codex-daemon-test"
+runtime_root="$exec_pre_root/runtime"
+mkdir -p "$exec_pre_root" "$runtime_root/mimi-remote"
+chmod 0700 "$runtime_root/mimi-remote"
+target_codex_dir="$exec_pre_root/codex-daemon-1000"
+stage_link="$runtime_root/mimi-remote/codex-daemon"
+unsafe_marker="$runtime_root/mimi-remote/codex-daemon.unsafe"
+exec_pre_testable="$(python3 - "$exec_pre_expanded" "$target_codex_dir" "$runtime_root" "$TEST_DIR/fake-stat" <<'PY'
+import sys
+script, target, runtime_root, fake_stat = sys.argv[1:5]
+script = script.replace("/tmp/codex-daemon-1000", target)
+script = script.replace("/run/user/1000", runtime_root)
+script = script.replace("/usr/bin/stat", fake_stat).replace("/bin/stat", fake_stat)
+sys.stdout.write(script)
+PY
+)"
+
+# 1. 目录不存在时，在空 PATH 下也能创建 0700 目录与暂存链接，且不写不安全标记。
+PATH="" /bin/sh -c "$exec_pre_testable"
+[[ -d "$target_codex_dir" && ! -L "$target_codex_dir" ]]
+[[ "$(python3 -c 'import os,sys; print(oct(os.lstat(sys.argv[1]).st_mode & 0o777))' "$target_codex_dir")" == "0o700" ]]
+[[ -L "$stage_link" && "$(readlink "$stage_link")" == "$target_codex_dir" ]]
+[[ ! -e "$unsafe_marker" ]]
+
+# 2. 已存在且属主匹配但权限偏宽的目录，校验通过并收紧到 0700，保留暂存链接。
+chmod 0755 "$target_codex_dir"
+PATH="" /bin/sh -c "$exec_pre_testable"
+[[ "$(python3 -c 'import os,sys; print(oct(os.lstat(sys.argv[1]).st_mode & 0o777))' "$target_codex_dir")" == "0o700" ]]
+[[ -L "$stage_link" && "$(readlink "$stage_link")" == "$target_codex_dir" ]]
+[[ ! -e "$unsafe_marker" ]]
+
+# 3. 属主不是当前用户时必须失败、移除旧暂存链接（跳过 BindPaths）并写入不安全标记。
+if wrong_owner_out="$(PATH="" FAKE_STAT_UID=2000 /bin/sh -c "$exec_pre_testable" 2>&1)"; then
+  echo "ExecStartPre 未拒绝他人属主目录。" >&2
+  exit 1
+fi
+grep -Fq 'expected directory:1000' <<<"$wrong_owner_out"
+[[ ! -e "$stage_link" && ! -L "$stage_link" ]]
+[[ -f "$unsafe_marker" ]]
+
+# 4. 符号链接（即使指向合法目录或悬空链接）必须被拒绝，暂存链接保持缺失并写入不安全标记。
+rmdir "$target_codex_dir"
+mkdir -p "$exec_pre_root/real-target"
+ln -s "$exec_pre_root/real-target" "$target_codex_dir"
+if symlink_out="$(PATH="" /bin/sh -c "$exec_pre_testable" 2>&1)"; then
+  echo "ExecStartPre 未拒绝符号链接。" >&2
+  exit 1
+fi
+grep -Fq 'ignoring unsafe symlink' <<<"$symlink_out"
+[[ ! -e "$stage_link" && ! -L "$stage_link" ]]
+[[ -f "$unsafe_marker" ]]
+rm "$target_codex_dir"
+
+# 5. 非目录（普通文件）必须被拒绝，暂存链接保持缺失并写入不安全标记。
+: >"$target_codex_dir"
+if file_out="$(PATH="" /bin/sh -c "$exec_pre_testable" 2>&1)"; then
+  echo "ExecStartPre 未拒绝普通文件。" >&2
+  exit 1
+fi
+grep -Fq 'not a directory' <<<"$file_out"
+[[ ! -e "$stage_link" && ! -L "$stage_link" ]]
+[[ -f "$unsafe_marker" ]]
+
+# 6. 暂存路径若被非空只读子目录占位且目标不安全，必须先恢复写权限并彻底移除暂存目录，杜绝 BindPaths 挂载未校验目录。
+rm -rf "$stage_link" "$target_codex_dir"
+mkdir -p "$stage_link/nested"
+: >"$stage_link/nested/keep"
+chmod 0444 "$stage_link/nested/keep"
+chmod 0555 "$stage_link/nested" "$stage_link"
+: >"$target_codex_dir"
+if dir_stage_out="$(PATH="" /bin/sh -c "$exec_pre_testable" 2>&1)"; then
+  echo "ExecStartPre 在暂存路径被只读目录占位且目标非法时未失败。" >&2
+  exit 1
+fi
+grep -Fq 'not a directory' <<<"$dir_stage_out"
+[[ ! -e "$stage_link" && ! -L "$stage_link" ]]
+[[ -f "$unsafe_marker" ]]
+
+# 7. 清理占位并重新运行后，应自动清除不安全标记并恢复暂存链接。
+rm -f "$target_codex_dir"
+PATH="" /bin/sh -c "$exec_pre_testable"
+[[ -L "$stage_link" && "$(readlink "$stage_link")" == "$target_codex_dir" ]]
+[[ ! -e "$unsafe_marker" ]]
 
 echo "Linux Release 安全配对、PATH 提示、去敏诊断、升级、回滚和安全卸载测试通过。"
