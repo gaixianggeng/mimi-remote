@@ -360,7 +360,6 @@ func (p *appServerGatewayPolicy) retireHistory() {
 	p.retireHistoryOnce.Do(func() {
 		p.mu.Lock()
 		p.historyRetired = true
-		p.pendingHistory = nil
 		p.mu.Unlock()
 
 		// 回包可能已经从 pendingHistory 摘走请求，按 owner 清理才能释放这些登记。
