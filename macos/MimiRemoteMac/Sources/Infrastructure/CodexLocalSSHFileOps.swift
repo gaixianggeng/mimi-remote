@@ -300,23 +300,6 @@ extension CodexLocalSSHConfigurator {
         return try captureSnapshot(fromFD: fd, label: label)
     }
 
-    func authorizedKeysSwapEntry(in directoryFD: Int32, name: String) throws -> LStatInfo? {
-        var st = stat()
-        if Darwin.fstatat(directoryFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 { return LStatInfo(stat: st) }
-        let err = errno
-        if err == ENOENT { return nil }
-        throw ConfigError.fileOperationFailed("无法检查授权交换目录项 \(name)：\(Self.posixErrorMessage(err))")
-    }
-
-    func matchesAuthorizedKeysSwapVersion(
-        _ version: AuthorizedKeysSwapArtifact.Version, entry: LStatInfo?, in directoryFD: Int32, name: String
-    ) throws -> Bool {
-        guard entry == version.info else { return false }
-        let snapshot = try captureSnapshot(inDirectoryFD: directoryFD, fileName: name, label: name)
-        guard snapshot.info == version.info, version.data.matches(data: snapshot.data) else { return false }
-        return try version.access == Self.authorizedKeysAccessVersion(snapshot)
-    }
-
     private func captureSnapshot(fromFD fd: Int32, label: String) throws -> FileSnapshot {
         var st = stat()
         guard Darwin.fstat(fd, &st) == 0 else {
@@ -1404,19 +1387,18 @@ extension CodexLocalSSHConfigurator {
             throw SimulatedHardCrashError(point: .afterAuthorizedKeysRevocationSwap)
         }
 
-        // 在独占暂存目录内核验实际被换下的文件是否与预期快照完全一致。
-        var displacedMatches = false
-        var dispSt = stat()
-        if Darwin.fstatat(stageDirFD, "item", &dispSt, AT_SYMLINK_NOFOLLOW) == 0 {
-            let dispInfo = LStatInfo(stat: dispSt)
-            if !dispInfo.isSymlink, dispInfo.isRegularFile, dispInfo.uid == Darwin.geteuid(),
-               let displacedSnapshot = try? captureSnapshot(inDirectoryFD: stageDirFD, fileName: "item", label: label),
-               Self.snapshotsMatch(expectedSnapshot, displacedSnapshot) {
-                displacedMatches = true
-            }
+        let displacedMatch = Result {
+            try matchesDisplacedSwapFile(expectedSnapshot, stageFD: stageDirFD, label: label, revokingAuthorization: revokingAuthorization)
+        }
+        if revokingAuthorization, case .failure(let error) = displacedMatch {
+            // 无法确认换下的是外部版本时，保留已生效的撤销版和账本，避免恢复托管授权。
+            keepStageDir = true
+            _ = try? syncCommittedDirectory(stageDirFD, label: stageDirName)
+            _ = try? syncCommittedDirectory(parentFD, label: label)
+            throw error
         }
 
-        if displacedMatches {
+        if case .success(true) = displacedMatch {
             if swapArtifact != nil {
                 keepStageDir = true
                 try syncCommittedDirectory(stageDirFD, label: stageDirName)
@@ -1477,6 +1459,22 @@ extension CodexLocalSSHConfigurator {
         }
 
         throw ConfigError.swapRecoveryUnconfirmed("无法确认已换回 \(label)，已将外部版本完整保留于 \(preservedPath)。")
+    }
+
+    private func matchesDisplacedSwapFile(
+        _ expected: FileSnapshot, stageFD: Int32, label: String, revokingAuthorization: Bool
+    ) throws -> Bool {
+        guard let info = try authorizedKeysSwapEntry(in: stageFD, name: "item"),
+              info.isRegularFile, info.uid == Darwin.geteuid() else { return false }
+        if revokingAuthorization {
+            guard info == expected.info else { return false }
+            // 复用交换后的读取故障钩子，覆盖撤销时首次读取换下文件的路径。
+            if simulateRecoveredPublicationReadFailure?() == true {
+                throw ConfigError.fileOperationFailed("读取换下的授权文件失败（\(Self.posixErrorMessage(EIO))）。")
+            }
+        }
+        let snapshot = try captureSnapshot(inDirectoryFD: stageFD, fileName: "item", label: label)
+        return Self.snapshotsMatch(expected, snapshot)
     }
 
     func loadManagedState() throws -> ManagedState? {

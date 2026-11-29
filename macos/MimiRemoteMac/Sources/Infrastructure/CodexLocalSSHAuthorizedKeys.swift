@@ -2,6 +2,23 @@ import Darwin
 import Foundation
 
 extension CodexLocalSSHConfigurator {
+    func authorizedKeysSwapEntry(in directoryFD: Int32, name: String) throws -> LStatInfo? {
+        var st = stat()
+        if Darwin.fstatat(directoryFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 { return LStatInfo(stat: st) }
+        let err = errno
+        if err == ENOENT { return nil }
+        throw ConfigError.fileOperationFailed("无法检查授权交换目录项 \(name)：\(Self.posixErrorMessage(err))")
+    }
+
+    func matchesAuthorizedKeysSwapVersion(
+        _ version: AuthorizedKeysSwapArtifact.Version, entry: LStatInfo?, in directoryFD: Int32, name: String
+    ) throws -> Bool {
+        guard entry == version.info else { return false }
+        let snapshot = try captureSnapshot(inDirectoryFD: directoryFD, fileName: name, label: name)
+        guard snapshot.info == version.info, version.data.matches(data: snapshot.data) else { return false }
+        return try version.access == Self.authorizedKeysAccessVersion(snapshot)
+    }
+
     func recoverAuthorizedKeysSwap(
         _ artifact: AuthorizedKeysSwapArtifact,
         parentFD: Int32,
@@ -19,7 +36,7 @@ extension CodexLocalSSHConfigurator {
             guard let staged, try !matchesAuthorizedKeysSwapVersion(publication, entry: staged, in: stageFD, name: "item") else {
                 throw ConfigError.swapRecoveryUnconfirmed("在 ~/.ssh/\(artifact.directoryName)/item 找不到此前的授权文件。")
             }
-            if clearConfirmedRevocation != nil, let expected = artifact.expectedDisplaced,
+            if let expected = artifact.expectedDisplaced,
                try matchesAuthorizedKeysSwapVersion(expected, entry: staged, in: stageFD, name: "item") {
                 // 撤销已换下预期文件。重试只清理旧文件，避免重新启用托管授权。
                 versionToClean = expected
@@ -53,7 +70,10 @@ extension CodexLocalSSHConfigurator {
             let current = try authorizedKeysSwapEntry(in: stageFD, name: "item")
             guard try matchesAuthorizedKeysSwapVersion(versionToClean, entry: current, in: stageFD, name: "item") else { return false }
             // 保留旧文件直到撤销已持久化清账，否则重启将无法区分已清理和外部隔离版本丢失。
-            if versionToClean != publication { try clearConfirmedRevocation?() }
+            if versionToClean != publication {
+                guard let clearConfirmedRevocation else { return false }
+                try clearConfirmedRevocation()
+            }
             guard Darwin.unlinkat(stageFD, "item", 0) == 0 else { return false }
             try syncCommittedDirectory(stageFD, label: artifact.directoryName)
         }

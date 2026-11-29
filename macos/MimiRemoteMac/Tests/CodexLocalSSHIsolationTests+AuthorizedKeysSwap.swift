@@ -4,6 +4,8 @@ import XCTest
 @testable import MimiRemoteMac
 
 extension CodexLocalSSHIsolationTests {
+    private static let externalSwapTestKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH old@host\n"
+
     func testAuthorizedKeysSwapRecoveryPreservesExternalVersions() async throws {
         for scenario in [SwapScenario.install, .directorySync, .laterEdit, .laterDeletion] {
             try await assertAuthorizedKeysSwapRecovery(scenario)
@@ -24,6 +26,71 @@ extension CodexLocalSSHIsolationTests {
         try await assertAuthorizedKeysSwapRecovery(.recoveryRead)
     }
 
+    func testAuthorizedKeysRemovalDisplacedReadFailureKeepsMimiKeyRevoked() async throws {
+        try await assertRevocationSwapReadFailure(rollback: false)
+    }
+
+    func testAuthorizedKeysRollbackDisplacedReadFailureKeepsMimiKeyRevoked() async throws {
+        try await assertRevocationSwapReadFailure(rollback: true)
+    }
+
+    private func assertRevocationSwapReadFailure(rollback: Bool) async throws {
+        let initial = makeConfigurator(sshExitStatus: 255)
+        let authURL = initial.authorizedKeysURL
+        let original = "# external authorization file\n" + Self.externalSwapTestKey
+        try FileManager.default.createDirectory(at: initial.sshDirectory, withIntermediateDirectories: true)
+        try original.write(to: authURL, atomically: true, encoding: .utf8)
+        if !rollback { try await initial.configure(verifyConnection: false) }
+
+        let injectedReadFailure = OSAllocatedUnfairLock(initialState: false)
+        let syncedDirectories = OSAllocatedUnfairLock(initialState: Set<String>())
+        let failing = CodexLocalSSHConfigurator(
+            homeDirectory: initial.homeDirectory,
+            username: initial.username,
+            runCommand: initial.runCommand,
+            simulateRecoveredPublicationReadFailure: {
+                injectedReadFailure.withLock { injected in
+                    guard !injected else { return false }
+                    injected = true
+                    return true
+                }
+            },
+            simulateSyncFailure: { label, target in
+                if target == .directory, injectedReadFailure.withLock({ $0 }) {
+                    syncedDirectories.withLock { _ = $0.insert(label) }
+                }
+                return false
+            }
+        )
+        do {
+            if rollback { try await failing.configure(verifyConnection: true) }
+            else { try await failing.remove() }
+            XCTFail("首次读取换下的授权文件失败时应报告错误")
+        } catch CodexLocalSSHConfigurator.ConfigError.fileOperationFailed(let detail) {
+            XCTAssertTrue(detail.contains("读取换下的授权文件失败"), detail)
+        }
+
+        XCTAssertTrue(injectedReadFailure.withLock { $0 })
+        XCTAssertEqual(try Data(contentsOf: authURL), Data(original.utf8))
+        let state = try XCTUnwrap(failing.loadManagedState())
+        XCTAssertEqual(state.pendingTransaction != nil, rollback)
+        XCTAssertEqual(state.authorizedKeysSwaps.count, 1)
+        let swap = try XCTUnwrap(state.authorizedKeysSwaps.first)
+        XCTAssertNotNil(swap.expectedDisplaced)
+        let entry = try XCTUnwrap(state.effectiveAuthorizedKeyEntry)
+        let preserved = initial.sshDirectory.appendingPathComponent(swap.directoryName).appendingPathComponent("item")
+        XCTAssertEqual(try Data(contentsOf: preserved), Data((original + entry + "\n").utf8))
+        XCTAssertTrue(syncedDirectories.withLock { $0.isSuperset(of: ["~/.ssh/authorized_keys", swap.directoryName]) })
+
+        let restarted = makeConfigurator(home: initial.homeDirectory)
+        for _ in 0..<2 {
+            try await restarted.remove()
+            XCTAssertEqual(try Data(contentsOf: authURL), Data(original.utf8))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: preserved.path))
+            XCTAssertNil(try restarted.loadManagedState())
+        }
+    }
+
     private enum SwapScenario: String, Sendable {
         case install, directorySync, laterEdit, laterDeletion, remove, rollback, symlink, recoveryRead
 
@@ -38,8 +105,7 @@ extension CodexLocalSSHIsolationTests {
         let linkTarget = home.appendingPathComponent("external-authorization")
         let authLabel = "~/.ssh/authorized_keys"
         let external = "# external authorization file\n"
-        let revoked = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH old@host\n"
-        let original = external + revoked
+        let original = external + Self.externalSwapTestKey
         try FileManager.default.createDirectory(at: restarted.sshDirectory, withIntermediateDirectories: true)
         try original.write(to: authURL, atomically: true, encoding: .utf8)
         if scenario.isRemoval { try await restarted.configure(verifyConnection: false) }
