@@ -5,6 +5,7 @@ import { errorText, logger } from "../util/logging.ts";
 import type { AcpClient } from "../acp/client.ts";
 import type {
   AcpAvailableCommand,
+  AcpPromptResult,
   AcpRequestPermissionParams,
   AcpRequestPermissionResult,
   AcpSessionOpenResult,
@@ -53,11 +54,14 @@ function normalizeTranscriptInspection(
 }
 
 const DEFAULT_EXTERNAL_WRITE_POLL_MS = 500;
+const INTERRUPT_GRACE_MS = 3_000;
 
 export interface RuntimeHost {
   publish(threadId: string, method: string, params: Record<string, unknown>): void;
   request(threadId: string, method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
   acquireClient(appDataDirName?: string): Promise<AcpClient>;
+  releaseClient?(client: AcpClient, appDataDirName?: string): void;
+  retireClient?(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs: number;
   externalWritePollMs?: number;
   onSessionOpen?(openResult: AcpSessionOpenResult): void;
@@ -121,6 +125,7 @@ export class ThreadRuntime {
   private appliedModel: string | undefined;
   private appliedEffort: string | undefined;
   private currentTurn: LiveTurn | undefined;
+  private cancelPendingPrompt: (() => void) | undefined;
   private currentAttempt:
     | {
         attemptId: string;
@@ -209,14 +214,18 @@ export class ThreadRuntime {
    */
   async initializeNewSession(): Promise<string> {
     const client = await this.host.acquireClient(this.appDataDirName);
-    const open = await client.sessionNew(this.cwd);
-    this.threadId = open.sessionId;
-    this.attachClient(client, this.threadId);
-    this.historyTurns = [];
-    this.recordSessionMeta(open, true);
-    await this.applySessionControls(client, this.settings);
-    this.scheduleIdleClose();
-    return this.threadId;
+    try {
+      const open = await client.sessionNew(this.cwd);
+      this.threadId = open.sessionId;
+      this.attachClient(client, this.threadId);
+      this.historyTurns = [];
+      this.recordSessionMeta(open, true);
+      await this.applySessionControls(client, this.settings);
+      this.scheduleIdleClose();
+      return this.threadId;
+    } finally {
+      this.host.releaseClient?.(client, this.appDataDirName);
+    }
   }
 
   async startTurn(req: TurnStartRequest): Promise<Turn> {
@@ -226,7 +235,7 @@ export class ThreadRuntime {
     this.startingTurn = true;
     this.cancelIdleClose();
 
-    let turn: LiveTurn | undefined;
+    let client: AcpClient | undefined;
     try {
       this.settings = {
         model: req.settings.model ?? this.settings.model,
@@ -236,16 +245,16 @@ export class ThreadRuntime {
       };
       const { blocks, preview, promptHash, promptTruncated } = await toAcpPromptBlocks(req.input);
 
-      if (!this.client || this.client.isClosed) {
+      // 缓存客户端也要重新登记，避免回合加入正在回收的进程。
+      client = await this.host.acquireClient(this.appDataDirName);
+      if (client !== this.client) {
         this.detachSessionHandlers();
-        const client = await this.host.acquireClient(this.appDataDirName);
         const { result, updates } = await client.sessionLoadWithReplay(this.threadId, this.cwd);
         this.attachClient(client, this.threadId);
         this.historyTurns = updatesToTurns(this.threadId, this.cwd, updates, false);
         this.recordSessionMeta(result, false);
       }
 
-      const client = this.client!;
       await this.applySessionControls(client, this.settings);
 
       // 预留不可复用回合序号与发布回合之前，绕过 300ms 进程缓存重新确认当前持有者（C11 round5），
@@ -294,7 +303,7 @@ export class ThreadRuntime {
       if (clientId) {
         this.host.recordTurnClientId?.(turnId, clientId);
       }
-      turn = new LiveTurn(turnId, this.threadId, this.cwd, (method, params) => {
+      const turn = new LiveTurn(turnId, this.threadId, this.cwd, (method, params) => {
         this.host.publish(this.threadId, method, params);
       });
       const turnGeneration = ++this.turnGeneration;
@@ -326,8 +335,10 @@ export class ThreadRuntime {
       this.startExternalWriteMonitor(turn);
 
       void this.runPrompt(client, turn, turnGeneration, blocks, attemptMeta, initialSnapshot);
+      client = undefined;
       return turn.snapshot(false);
     } catch (error) {
+      if (client) this.host.releaseClient?.(client, this.appDataDirName);
       this.stopExternalWriteMonitor();
       this.externalWriteBaseline = undefined;
       this.externalWriteConflict = undefined;
@@ -341,23 +352,24 @@ export class ThreadRuntime {
 
   interrupt(turnId?: string): Record<string, never> {
     const active = this.currentTurn;
-    if (!active) return {};
+    if (!active || active.finished) return {};
     if (turnId && active.id !== turnId) {
       throw RpcError.invalidParams(`回合 ${turnId} 已不在运行`);
     }
     active.markInterrupted();
+    this.cancelPendingPrompt?.();
     // 收到本地中断时立即撤销该回合全部挂起审批，避免等待上游结束期间继续响应旧卡片（C12 round4）。
     for (const entry of [...this.pendingApprovals.values()]) {
       if (entry.turn === active) {
         entry.abortController.abort();
       }
     }
-    this.client?.sessionCancel(this.threadId);
     return {};
   }
 
   async close(): Promise<void> {
     this.turnGeneration += 1;
+    this.cancelPendingPrompt = undefined;
     this.cancelIdleClose();
     this.stopExternalWriteMonitor();
     for (const entry of this.pendingApprovals.values()) {
@@ -414,21 +426,43 @@ export class ThreadRuntime {
     initialSnapshot: TranscriptTurnSnapshot | undefined,
   ): Promise<void> {
     let finishedTurn: Turn | undefined;
+    let interruptTimer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const res = await client.sessionPrompt(this.threadId, blocks);
-      this.persisted = true;
+      let res: AcpPromptResult | undefined;
+      // 中断可能发生在读取初始转写时，此时无需再发送 prompt。
+      if (!turn.explicitlyInterrupted) {
+        const promptAbort = new AbortController();
+        this.cancelPendingPrompt = () => {
+          if (interruptTimer !== undefined) return;
+          client.sessionCancel(this.threadId);
+          interruptTimer = setTimeout(() => {
+            if (this.currentTurn !== turn || turn.finished || this.client !== client || client.isClosed) return;
+            // 先阻止新回合使用旧进程，再停止本回合的等待和监听。其他会话仍可继续。
+            void this.host.retireClient?.(client, this.appDataDirName).catch(() => {});
+            this.detachSessionHandlers();
+            promptAbort.abort();
+          }, INTERRUPT_GRACE_MS);
+          interruptTimer.unref?.();
+        };
+        res = await client.sessionPrompt(this.threadId, blocks, promptAbort.signal);
+        this.persisted = true;
+      }
+      if (turn.finished) return;
       const conflict = this.externalWriteConflict;
       const finished = turn.finish(res, conflict, this.totalUsage);
       finishedTurn = finished.turn;
       if (finished.usage) this.totalUsage = finished.usage;
       this.historyTurns = [...(this.historyTurns ?? []), finished.turn];
     } catch (error) {
+      if (turn.finished) return;
       const conflict = this.externalWriteConflict;
       if (conflict) this.persisted = true;
       const finished = turn.finish(undefined, conflict ?? errorText(error), this.totalUsage);
       finishedTurn = finished.turn;
       this.historyTurns = [...(this.historyTurns ?? []), finished.turn];
     } finally {
+      clearTimeout(interruptTimer);
+      this.host.releaseClient?.(client, this.appDataDirName);
       const isCurrentTurn = this.currentTurn === turn;
       const hadConflict = isCurrentTurn && Boolean(this.externalWriteConflict);
       if (isCurrentTurn) {
@@ -436,9 +470,11 @@ export class ThreadRuntime {
         this.externalWriteBaseline = undefined;
         this.externalWriteCheckInFlight = undefined;
         this.externalWriteConflict = undefined;
+        this.cancelPendingPrompt = undefined;
         this.currentTurn = undefined;
         this.currentAttempt = undefined;
       }
+      if (!finishedTurn) return;
       const completedAtMs = Date.now();
       this.updatedAt = Math.max(this.updatedAt, Math.floor(completedAtMs / 1000));
       const afterInspection = await this.inspectTranscript();
@@ -600,6 +636,10 @@ export class ThreadRuntime {
     params: AcpRequestPermissionParams,
     signal: AbortSignal,
   ): Promise<AcpRequestPermissionResult> {
+    const boundTurn = this.currentTurn;
+    if (signal.aborted || (boundTurn && (boundTurn.finished || boundTurn.explicitlyInterrupted))) {
+      return { outcome: { outcome: "cancelled" } };
+    }
     if (this.settings.executionPolicy.type === "dangerFullAccess") {
       return selectPermissionOption(params.options, "allow_any");
     }
@@ -609,12 +649,8 @@ export class ThreadRuntime {
         return selectPermissionOption(params.options, "reject_once");
       }
     }
-    const boundTurn = this.currentTurn;
     const boundTurnId = boundTurn?.id ?? `${this.threadId}:approval`;
     const approvalId = params.toolCall.toolCallId;
-    if (signal.aborted || (boundTurn && (boundTurn.finished || boundTurn.explicitlyInterrupted))) {
-      return { outcome: { outcome: "cancelled" } };
-    }
     const itemId = boundTurn?.itemIdForToolCall(approvalId);
     const spec = serverApprovalFor(params, {
       threadId: this.threadId,

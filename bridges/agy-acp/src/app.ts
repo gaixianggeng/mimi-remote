@@ -134,8 +134,11 @@ export function createApp(options: AppOptions): App {
     onUpdated: (snapshot) => managerRef?.broadcast("account/rateLimits/updated", { rateLimits: snapshot }),
   });
 
+  const sharedAcpFor = (appDataDirName?: string) => appDataDirName === otherAppDataDir ? otherSharedAcp : cliSharedAcp;
   const manager = new ThreadManager({
-    acquireClient: (appDataDirName) => (appDataDirName === otherAppDataDir ? otherSharedAcp.acquire() : cliSharedAcp.acquire()),
+    acquireClient: (appDataDirName) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true }),
+    releaseClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).release(client),
+    retireClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).retire(client),
     ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
     ...(options.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
     onSessionOpen: (open) => {

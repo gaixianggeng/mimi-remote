@@ -219,7 +219,8 @@ export async function startAgyAcpClient(
 export class SharedReadonlyAcp {
   private client: AcpClient | undefined;
   private connecting: { ready: Promise<AcpClient>; controller: AbortController; waiters: Set<symbol> } | undefined;
-  private retiring: Promise<void> | undefined;
+  private retiring: { client: AcpClient; exited: Promise<void> } | undefined;
+  private readonly turnUsers = new Map<AcpClient, { count: number; onIdle?: () => void }>();
   private disposed = false;
   private readonly updateListeners = new Set<(sessionId: string, update: AcpSessionUpdate) => void>();
 
@@ -239,11 +240,10 @@ export class SharedReadonlyAcp {
   }
 
   get pid(): number | undefined {
-    return this.client && !this.client.isClosed ? this.client.pid : undefined;
+    return this.retiring?.client.pid ?? (this.client && !this.client.isClosed ? this.client.pid : undefined);
   }
 
-  async acquire(options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<AcpClient> {
-    if (this.retiring) await this.retiring;
+  async acquire(options?: { timeoutMs?: number; signal?: AbortSignal; trackTurn?: boolean }): Promise<AcpClient> {
     if (this.disposed) {
       throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp has been closed");
     }
@@ -251,7 +251,32 @@ export class SharedReadonlyAcp {
     if (signal?.aborted) {
       throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp acquire aborted");
     }
-    if (this.client && !this.client.isClosed) return this.client;
+    if (this.retiring) {
+      const { exited } = this.retiring;
+      if (signal) {
+        let onAbort: (() => void) | undefined;
+        try {
+          await new Promise<void>((resolve, reject) => {
+            onAbort = () => reject(new RpcError(ErrorCode.internalError, "SharedReadonlyAcp acquire aborted"));
+            signal.addEventListener("abort", onAbort, { once: true });
+            void exited.then(resolve);
+          });
+        } finally {
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
+      } else {
+        await exited;
+      }
+      return this.acquire(options);
+    }
+    if (this.client && !this.client.isClosed) {
+      if (options?.trackTurn) {
+        const users = this.turnUsers.get(this.client);
+        if (users) users.count++;
+        else this.turnUsers.set(this.client, { count: 1 });
+      }
+      return this.client;
+    }
     if (!this.connecting) {
       const controller = new AbortController();
       const ready = this.connect(controller.signal, options?.timeoutMs).finally(() => {
@@ -268,8 +293,8 @@ export class SharedReadonlyAcp {
     flight.waiters.add(waiter);
     let onAbort: (() => void) | undefined;
     try {
-      if (!signal) return await flight.ready;
-      return await new Promise<AcpClient>((resolve, reject) => {
+      if (!signal) await flight.ready;
+      else await new Promise<AcpClient>((resolve, reject) => {
         onAbort = () => {
           flight.waiters.delete(waiter);
           if (flight.waiters.size === 0 && !this.hasActiveTurn()) {
@@ -286,6 +311,15 @@ export class SharedReadonlyAcp {
       flight.waiters.delete(waiter);
       if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
+    // 初始化完成后重新检查回收状态，并在交给回合前登记该客户端。
+    return this.acquire(options);
+  }
+
+  release(client: AcpClient): void {
+    const users = this.turnUsers.get(client);
+    if (!users || --users.count > 0) return;
+    this.turnUsers.delete(client);
+    users.onIdle?.();
   }
 
   private async connect(signal: AbortSignal, timeoutMs?: number): Promise<AcpClient> {
@@ -321,16 +355,17 @@ export class SharedReadonlyAcp {
     return createdClient;
   }
 
-  private async retireIfIdle(client: AcpClient): Promise<void> {
-    if (this.client !== client || this.hasActiveTurn() || client.hasPendingWork) return;
+  async retire(client: AcpClient): Promise<void> {
+    if (this.client !== client) return;
+    // 立即停止分配旧客户端，等它的最后一个使用者结束后再关闭进程。
     this.client = undefined;
-    // Keep a single writer per data directory until the retiring process has actually exited.
-    this.retiring = client.close().catch(() => {});
-    try {
-      await this.retiring;
-    } finally {
+    const users = this.turnUsers.get(client);
+    const idle = users ? new Promise<void>((resolve) => { users.onIdle = resolve; }) : Promise.resolve();
+    const exited = idle.then(() => client.close()).catch(() => {}).finally(() => {
       this.retiring = undefined;
-    }
+    });
+    this.retiring = { client, exited };
+    await exited;
   }
 
   async use<T>(fn: (client: AcpClient) => Promise<T>, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
@@ -339,7 +374,7 @@ export class SharedReadonlyAcp {
       return await fn(client);
     } catch (error) {
       if (options?.signal?.aborted) {
-        await this.retireIfIdle(client);
+        if (!this.hasActiveTurn() && !this.turnUsers.has(client) && !client.hasPendingWork) await this.retire(client);
         throw error;
       }
       if (client.isClosed && !this.disposed) {
@@ -354,7 +389,11 @@ export class SharedReadonlyAcp {
     this.disposed = true;
     this.connecting?.controller.abort();
     await this.connecting?.ready.catch(() => {});
-    await this.retiring;
+    const retiring = this.retiring;
+    if (retiring) {
+      this.turnUsers.get(retiring.client)?.onIdle?.();
+      await retiring.exited;
+    }
     const current = this.client;
     this.client = undefined;
     if (current) {

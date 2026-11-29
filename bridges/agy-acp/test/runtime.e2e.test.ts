@@ -377,6 +377,192 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
     }
   });
 
+  test("explicit interrupt retires a stalled desktop ACP so the same session can start another turn", async () => {
+    const threadId = "desktop-stalled";
+    const otherDir = path.join(fakeHome, ".gemini", "antigravity", "conversations");
+    await mkdir(otherDir, { recursive: true });
+    await writeFile(path.join(otherDir, `${threadId}.db`), "fixture");
+
+    let cancelReceived = false;
+    let closing = false;
+    let releaseExit!: () => void;
+    const exited = new Promise<void>((resolve) => { releaseExit = resolve; });
+    const world = new FakeAgyWorld({
+      sessions: [{
+        sessionId: threadId, appDataDirName: "antigravity", cwd: workspaceDir, title: "Stalled session",
+        updatedAt: "2026-01-01T00:00:00Z", model: "gemini-4-carbon", modeId: "default", thoughtLevel: "medium",
+        replayUpdates: [],
+      }],
+      onPrompt: async ({ prompt, signal }) => {
+        if (prompt[0]?.type === "text" && prompt[0].text === "Stall this prompt") {
+          signal.addEventListener("abort", () => { cancelReceived = true; }, { once: true });
+          return await new Promise<never>(() => {});
+        }
+        return { stopReason: "end_turn" };
+      },
+    });
+    const desktopSpawns = () => world.spawns.filter((spawn) => spawn.appDataDirName === "antigravity");
+    const harness = await createTestHarness(world, {
+      spawnTransport: (options) => {
+        const transport = world.spawnTransport(options);
+        if (options.appDataDirName !== "antigravity" || desktopSpawns().length !== 1) return transport;
+        return {
+          ...transport,
+          async close() {
+            closing = true;
+            await exited;
+            await transport.close();
+          },
+        };
+      },
+    });
+    const startTurn = (text: string) => harness.rpc<{ turn: { id: string } }>("turn/start", {
+      threadId, cwd: workspaceDir, input: [{ type: "text", text, text_elements: [] }],
+    });
+    const completed = () => harness.notifications.filter((notification) => notification.method === "turn/completed");
+    try {
+      const { turn } = await startTurn("Stall this prompt");
+      await harness.rpc("turn/interrupt", { threadId, turnId: turn.id });
+      expect(cancelReceived).toBe(true);
+      expect(closing).toBe(false);
+
+      for (let i = 0; i < 450 && !completed().length; i++) await Bun.sleep(10);
+      expect(closing).toBe(true);
+      expect(completed()).toMatchObject([{ params: { turn: { id: turn.id, status: "interrupted", error: null } } }]);
+
+      const next = startTurn("Complete this prompt");
+      await Bun.sleep(25);
+      expect(desktopSpawns()).toHaveLength(1);
+      releaseExit();
+      const { turn: nextTurn } = await next;
+      for (let i = 0; i < 50 && completed().length < 2; i++) await Bun.sleep(10);
+      expect(completed()).toMatchObject([
+        { params: { turn: { id: turn.id, status: "interrupted" } } },
+        { params: { turn: { id: nextTurn.id, status: "completed" } } },
+      ]);
+      expect(nextTurn.id).not.toBe(turn.id);
+      expect(desktopSpawns()).toHaveLength(2);
+    } finally {
+      releaseExit();
+      await harness.close();
+    }
+  }, 8_000);
+
+  test("explicit interrupt settles only the stalled session and lets the shared desktop approval finish", async () => {
+    const stalledId = "desktop-stalled";
+    const approvalId = "desktop-approval";
+    const otherDir = path.join(fakeHome, ".gemini", "antigravity", "conversations");
+    await mkdir(otherDir, { recursive: true });
+    await Promise.all([stalledId, approvalId].map((id) => writeFile(path.join(otherDir, `${id}.db`), "fixture")));
+
+    let cancelReceived = false;
+    let closing = false;
+    let releaseLateReply!: () => void;
+    const lateReply = new Promise<void>((resolve) => { releaseLateReply = resolve; });
+    let releaseExit!: () => void;
+    const exited = new Promise<void>((resolve) => { releaseExit = resolve; });
+    let lateApproval: unknown;
+    let approval: unknown;
+    const prompts: string[] = [];
+    const diagnostics: OtherListDiagnostic[] = [];
+    const world = new FakeAgyWorld({
+      sessions: [stalledId, approvalId].map((sessionId) => ({
+        sessionId, appDataDirName: "antigravity", cwd: workspaceDir, title: sessionId,
+        updatedAt: "2026-01-01T00:00:00Z", model: "gemini-4-carbon", modeId: "default", thoughtLevel: "medium",
+        replayUpdates: [],
+      })),
+      onPrompt: async ({ prompt, signal, emitUpdate, requestPermission }) => {
+        const text = prompt[0]?.type === "text" ? prompt[0].text : "";
+        prompts.push(text);
+        const options = [{ optionId: "allow", name: "Allow once", kind: "allow_once" as const }];
+        if (text === "Stall this prompt") {
+          signal.addEventListener("abort", () => { cancelReceived = true; }, { once: true });
+          await lateReply;
+          emitUpdate({ sessionUpdate: "session_info_update", title: "Late title" });
+          lateApproval = await requestPermission({ toolCallId: "late-tool", kind: "execute" }, options);
+        } else if (text === "Approve this prompt") {
+          approval = await requestPermission({ toolCallId: "approval-tool", kind: "execute" }, options);
+        }
+        return { stopReason: "end_turn" };
+      },
+    });
+    const desktopSpawns = () => world.spawns.filter((spawn) => spawn.appDataDirName === "antigravity");
+    const harness = await createTestHarness(world, {
+      env: () => ({ HOME: fakeHome, AGY_ADAPTER_OTHER_LIST_TIMEOUT_MS: "100" }),
+      onOtherListDiagnostic: (diag) => diagnostics.push(diag),
+      spawnTransport: (options) => {
+        const transport = world.spawnTransport(options);
+        if (options.appDataDirName !== "antigravity" || desktopSpawns().length !== 1) return transport;
+        return {
+          ...transport,
+          async close() {
+            closing = true;
+            await exited;
+            await transport.close();
+          },
+        };
+      },
+    });
+    const startTurn = (threadId: string, text: string) => harness.rpc<{ turn: { id: string } }>("turn/start", {
+      threadId, cwd: workspaceDir, approvalPolicy: "on-request",
+      sandboxPolicy: { type: "workspaceWrite", writableRoots: [workspaceDir], networkAccess: false },
+      input: [{ type: "text", text, text_elements: [] }],
+    });
+    const completed = (threadId: string) => harness.notifications.filter((n) =>
+      n.method === "turn/completed" && (n.params as { threadId: string }).threadId === threadId);
+    const approvalRequest = () => harness.serverRequests.find((r) =>
+      r.method === "item/commandExecution/requestApproval" && (r.params as { threadId: string }).threadId === approvalId);
+    const respondToApproval = () => harness.respondServerRequest(approvalRequest()?.id, { decision: "accept" });
+    try {
+      const { turn: stalled } = await startTurn(stalledId, "Stall this prompt");
+      const { turn: waiting } = await startTurn(approvalId, "Approve this prompt");
+      for (let i = 0; i < 50 && !approvalRequest(); i++) await Bun.sleep(10);
+      expect(approvalRequest()).toBeDefined();
+      await harness.rpc("turn/interrupt", { threadId: stalledId, turnId: stalled.id });
+      expect(cancelReceived).toBe(true);
+
+      for (let i = 0; i < 450 && !completed(stalledId).length; i++) await Bun.sleep(10);
+      expect(completed(stalledId)).toMatchObject([{ params: { turn: { id: stalled.id, status: "interrupted", error: null } } }]);
+      expect(completed(approvalId)).toHaveLength(0);
+      expect(closing).toBe(false);
+
+      releaseLateReply();
+      for (let i = 0; i < 50 && lateApproval === undefined; i++) await Bun.sleep(10);
+      expect(lateApproval).toEqual({ outcome: { outcome: "cancelled" } });
+      expect(harness.app.manager.get(stalledId)?.title).toBe(stalledId);
+      expect(harness.serverRequests).toHaveLength(1);
+
+      const next = startTurn(stalledId, "Complete this prompt");
+      await harness.rpc("thread/list");
+      expect(diagnostics.at(-1)?.status).toBe("timeout");
+      expect(desktopSpawns()).toHaveLength(1);
+      expect(prompts).toEqual(["Stall this prompt", "Approve this prompt"]);
+
+      respondToApproval();
+      for (let i = 0; i < 50 && (!completed(approvalId).length || !closing); i++) await Bun.sleep(10);
+      expect(completed(approvalId)).toMatchObject([{ params: { turn: { id: waiting.id, status: "completed" } } }]);
+      expect(approval).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+      expect(closing).toBe(true);
+      expect(desktopSpawns()).toHaveLength(1);
+
+      releaseExit();
+      const { turn: resumed } = await next;
+      for (let i = 0; i < 50 && completed(stalledId).length < 2; i++) await Bun.sleep(10);
+      expect(completed(stalledId)).toMatchObject([
+        { params: { turn: { id: stalled.id, status: "interrupted" } } },
+        { params: { turn: { id: resumed.id, status: "completed" } } },
+      ]);
+      expect(resumed.id).not.toBe(stalled.id);
+      expect(prompts).toEqual(["Stall this prompt", "Approve this prompt", "Complete this prompt"]);
+      expect(desktopSpawns()).toHaveLength(2);
+    } finally {
+      releaseLateReply();
+      if (approvalRequest()) respondToApproval();
+      releaseExit();
+      await harness.close();
+    }
+  }, 8_000);
+
   test("forwards ACP session/request_permission to client approval card and returns selected option", async () => {
     let observedOutcome: unknown;
     const world = new FakeAgyWorld({

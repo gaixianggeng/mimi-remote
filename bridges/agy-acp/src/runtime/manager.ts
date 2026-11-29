@@ -22,6 +22,8 @@ interface PendingRequest {
 
 export interface ManagerOptions {
   acquireClient(appDataDirName?: string): Promise<AcpClient>;
+  releaseClient(client: AcpClient, appDataDirName?: string): void;
+  retireClient(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs?: number;
   externalWritePollMs?: number;
   onSessionOpen?: (openResult: AcpSessionOpenResult) => void;
@@ -84,6 +86,8 @@ export class ThreadManager {
       publish: (threadId, method, params) => this.publish(threadId, method, params),
       request: (threadId, method, params, signal) => this.request(threadId, method, params, signal),
       acquireClient: options.acquireClient,
+      releaseClient: options.releaseClient,
+      retireClient: options.retireClient,
       idleCloseMs: options.idleCloseMs ?? 10 * 60_000,
       ...(options.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
       onSessionOpen: options.onSessionOpen,

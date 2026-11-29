@@ -62,6 +62,7 @@ export class AcpClient {
     (params: AcpRequestPermissionParams, signal: AbortSignal) => Promise<AcpRequestPermissionResult>
   >();
   private readonly readerDone: Promise<void>;
+  private closePromise: Promise<void> | undefined;
 
   constructor(
     private readonly transport: AcpTransport,
@@ -208,8 +209,8 @@ export class AcpClient {
     };
   }
 
-  async sessionPrompt(sessionId: string, prompt: AcpContentBlock[]): Promise<AcpPromptResult> {
-    return (await this.call("session/prompt", { sessionId, prompt })) as AcpPromptResult;
+  async sessionPrompt(sessionId: string, prompt: AcpContentBlock[], signal?: AbortSignal): Promise<AcpPromptResult> {
+    return (await this.call("session/prompt", { sessionId, prompt }, undefined, signal)) as AcpPromptResult;
   }
 
   sessionCancel(sessionId: string): void {
@@ -218,13 +219,13 @@ export class AcpClient {
   }
 
   async close(): Promise<void> {
-    if (this.closed) {
-      await this.readerDone;
-      return;
-    }
     this.failAll(new Error("ACP client closed"));
-    await this.transport.close();
-    await this.readerDone;
+    // stdout 可能先于进程退出关闭。回收仍需等待 transport 确认进程退出。
+    this.closePromise ??= (async () => {
+      await this.transport.close();
+      await this.readerDone;
+    })();
+    await this.closePromise;
   }
 
   private call(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<unknown> {
