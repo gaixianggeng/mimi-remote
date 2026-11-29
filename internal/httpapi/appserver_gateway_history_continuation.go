@@ -24,6 +24,7 @@ const appServerGatewayHistoryContinuationMax = 512
 
 func gatewayThreadListHistoryParams(runtimeID string, params map[string]any, authorizedDirs []string) map[string]any {
 	safe := sanitizedGatewayThreadListParams(runtimeID, params)
+	isAgy := normalizeAppServerRuntimeID(runtimeID) == appServerRuntimeAgyID
 	if term := agyGlobalThreadListSearchTerm(runtimeID, params); term != "" {
 		// 扫描页长只用于适配器，在途登记仍按客户端页长区分。
 		limit := params["limit"]
@@ -33,7 +34,11 @@ func gatewayThreadListHistoryParams(runtimeID string, params map[string]any, aut
 		safe["limit"] = limit
 		safe["searchTerm"] = term
 	} else if term := gatewayOptionalStringParam(safe, "searchTerm"); term != "" {
-		safe["searchTerm"] = strings.ToLower(term)
+		if isAgy {
+			safe["searchTerm"] = agyThreadListSearchLower(term)
+		} else {
+			safe["searchTerm"] = strings.ToLower(term)
+		}
 	} else {
 		delete(safe, "searchTerm")
 	}
@@ -41,6 +46,10 @@ func gatewayThreadListHistoryParams(runtimeID string, params map[string]any, aut
 		safe["cwd"] = authorizedDirs
 		if safe["limit"] == nil {
 			safe["limit"] = int64(25)
+		}
+		if isAgy && safe["sortDirection"] == nil {
+			// Agy 显式目录查询默认降序。游标、在途去重和续页计数共用这一方向。
+			safe["sortDirection"] = "desc"
 		}
 	} else if cwd := gatewayOptionalStringParam(safe, "cwd"); cwd != "" {
 		safe["cwd"] = cwd

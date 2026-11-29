@@ -3,6 +3,9 @@ package httpapi
 import (
 	"sort"
 	"strings"
+
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 )
 
 // 本文件是 agentd 对 app-server runtime 的显式能力登记表，是方法白名单与权限声明的唯一来源。
@@ -172,7 +175,12 @@ func agyGlobalThreadListSearchTerm(runtimeID string, params map[string]any) stri
 	if normalizeAppServerRuntimeID(runtimeID) != appServerRuntimeAgyID || params["cwd"] != nil {
 		return ""
 	}
-	return strings.ToLower(gatewayOptionalStringParam(params, "searchTerm"))
+	return agyThreadListSearchLower(gatewayOptionalStringParam(params, "searchTerm"))
+}
+
+func agyThreadListSearchLower(text string) string {
+	// 与适配器 toLowerCase 一致，保留上下文相关及可能扩展为多个码点的小写转换。
+	return cases.Lower(language.Und).String(text)
 }
 
 func agyThreadListUsesSearchTransaction(runtimeID string, params map[string]any) bool {

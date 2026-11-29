@@ -166,6 +166,66 @@ func TestThreadListSearchForwardingByRuntime(t *testing.T) {
 
 func TestAgyGlobalListSearchAuthorizedPagination(t *testing.T) {
 	t.Run("explicit directories", testAgyScopedListSearchAuthorizedPagination)
+	t.Run("Unicode matching", func(t *testing.T) {
+		policy, projectDir, _ := newThreadSearchPolicy(t)
+		policy.runtimeID = appServerRuntimeAgyID
+		unicodeTitle := agySearchTestRow("unicode-title", projectDir, 10)
+		unicodeTitle["name"] = "ΟΣ İzin"
+		asciiTitle := agySearchTestRow("ascii-title", projectDir, 9)
+		asciiTitle["name"] = "izin"
+		for index, tc := range []struct {
+			term    string
+			wantIDs []string
+		}{
+			{term: "ος", wantIDs: []string{"unicode-title"}},
+			{term: "ΟΣ", wantIDs: []string{"unicode-title"}},
+			{term: "οσ"},
+			{term: "İzin", wantIDs: []string{"unicode-title"}},
+			{term: "izin", wantIDs: []string{"ascii-title"}},
+		} {
+			t.Run(tc.term, func(t *testing.T) {
+				id := index + 1
+				if _, err := submitThreadListSearch(t, policy, id, map[string]any{"searchTerm": tc.term}); err != nil {
+					t.Fatal(err.message)
+				}
+				page := assertAgySearchPage(t, observeAgySearchPage(t, policy, id, nil, nil, unicodeTitle, asciiTitle), tc.wantIDs...)
+				if page.NextCursor != "" {
+					t.Fatal("terminal Unicode search returned a forward cursor")
+				}
+			})
+		}
+	})
+	t.Run("explicit directory Unicode cursor", func(t *testing.T) {
+		for _, tc := range []struct{ term, equivalent, different string }{
+			{term: "ΟΣ", equivalent: "ος", different: "οσ"},
+			{term: "İzin", equivalent: "i\u0307zin", different: "izin"},
+		} {
+			t.Run(tc.term, func(t *testing.T) {
+				policy, projectDir, _ := newThreadSearchPolicy(t)
+				policy.runtimeID = appServerRuntimeAgyID
+				params := map[string]any{"cwd": projectDir, "searchTerm": tc.term, "limit": 1, "sortKey": "updated_at"}
+				if _, err := submitThreadListSearch(t, policy, 1, params); err != nil {
+					t.Fatal(err.message)
+				}
+				first := agySearchTestRow("first", projectDir, 10)
+				extra := agySearchTestRow("extra", projectDir, 9)
+				first["name"], extra["name"] = tc.term, tc.term
+				page := assertAgySearchPage(t, observeAgySearchPage(t, policy, 1, nil, nil, first, extra), "first")
+				if page.NextCursor == "" {
+					t.Fatal("missing forward cursor")
+				}
+				params["cursor"], params["searchTerm"] = page.NextCursor, tc.different
+				if _, err := submitThreadListSearch(t, policy, 2, params); err == nil || !strings.Contains(err.message, "cursor") {
+					t.Fatalf("different search term %q reused the cursor: %+v", tc.different, err)
+				}
+				params["searchTerm"] = tc.equivalent
+				if _, err := submitThreadListSearch(t, policy, 3, params); err != nil {
+					t.Fatalf("equivalent search term %q rejected the cursor: %s", tc.equivalent, err.message)
+				}
+				assertAgySearchPage(t, observeAgySearchPage(t, policy, 3, nil, nil, extra), "extra")
+			})
+		}
+	})
 	for _, extraHit := range []bool{false, true} {
 		for _, privateMatches := range []bool{false, true} {
 			t.Run(fmt.Sprintf("extra_hit_%t/private_text_matches_%t", extraHit, privateMatches), func(t *testing.T) {
@@ -474,8 +534,23 @@ func testAgyScopedListSearchAuthorizedPagination(t *testing.T) {
 		t.Fatal("lookahead row was authorized before being returned")
 	}
 	params["cursor"] = page.NextCursor
-	if _, err := submitThreadListSearch(t, policy, 2, params); err != nil {
+	params["sortDirection"] = "asc"
+	if _, err := submitThreadListSearch(t, policy, 99, params); err == nil || !strings.Contains(err.message, "cursor") {
+		t.Fatalf("ascending list accepted the descending forward cursor: %+v", err)
+	}
+	params["sortDirection"] = "desc"
+	budgetKey := gatewayHistoryBudgetKey("thread-list-global", "thread/list", "list")
+	requests := policy.historyBudgets[budgetKey].requests
+	forwardedPage, err := submitThreadListSearch(t, policy, 2, params)
+	if err != nil {
 		t.Fatal(err.message)
+	}
+	if forwarded := decodeGatewayParamsForTest(t, forwardedPage); forwarded["sortDirection"] != "desc" ||
+		forwarded["cursor"] != policy.globalListCursors[page.NextCursor].upstream {
+		t.Fatalf("explicit desc continuation lost its forward anchor: %v", forwarded)
+	}
+	if got := policy.historyBudgets[budgetKey].requests; requests == 0 || got != requests {
+		t.Fatalf("explicit desc continuation changed request count from %d to %d", requests, got)
 	}
 	page = assertAgySearchPage(t, observeAgySearchPage(t, policy, 2, nil, nil, extra, outOfScope), "extra")
 	if page.NextCursor != "" {
@@ -773,23 +848,29 @@ func TestThreadListSearchInflightByRuntime(t *testing.T) {
 		if err := os.Symlink(projectDir, alias); err != nil {
 			t.Fatal(err)
 		}
-		submit := func(id int, cwd any, cursor string) ([]byte, *appServerGatewayPolicyError) {
+		submit := func(id int, cwd any, cursor, direction string) ([]byte, *appServerGatewayPolicyError) {
 			t.Helper()
 			params := map[string]any{"cwd": cwd, "searchTerm": "needle", "limit": 1, "sortKey": "updated_at"}
 			if cursor != "" {
 				params["cursor"] = cursor
 			}
+			if direction != "" {
+				params["sortDirection"] = direction
+			}
 			return submitThreadListSearch(t, policy, id, params)
 		}
 		for id, cwd := range []any{nil, projectDir, []string{browseDir}, []string{projectDir, browseDir}} {
-			if _, err := submit(id+1, cwd, ""); err != nil {
+			if _, err := submit(id+1, cwd, "", ""); err != nil {
 				t.Fatalf("distinct scope %v could not run concurrently: %+v", cwd, err)
 			}
 		}
 		for id, equivalent := range [][]string{{alias}, {browseDir, alias, projectDir}} {
-			if _, err := submit(id+5, equivalent, ""); err == nil || err.data["reason"] != "history_request_in_flight" {
-				t.Fatalf("equivalent scope %v did not deduplicate: %+v", equivalent, err)
+			if _, err := submit(id+5, equivalent, "", "desc"); err == nil || err.data["reason"] != "history_request_in_flight" {
+				t.Fatalf("equivalent scope %v with explicit desc did not deduplicate: %+v", equivalent, err)
 			}
+		}
+		if _, err := submit(11, projectDir, "", "asc"); err != nil {
+			t.Fatalf("ascending search could not run concurrently with default descending search: %+v", err)
 		}
 		first := agySearchTestRow("first", projectDir, 10)
 		extra := agySearchTestRow("extra", projectDir, 9)
@@ -798,11 +879,11 @@ func TestThreadListSearchInflightByRuntime(t *testing.T) {
 			t.Fatal("missing scoped forward cursor")
 		}
 		for id, different := range []any{nil, browseDir, []string{browseDir, projectDir}} {
-			if _, err := submit(id+7, different, page.NextCursor); err == nil || !strings.Contains(err.message, "cursor") {
+			if _, err := submit(id+7, different, page.NextCursor, ""); err == nil || !strings.Contains(err.message, "cursor") {
 				t.Fatalf("scope %v accepted another scope's cursor: %+v", different, err)
 			}
 		}
-		if _, err := submit(10, []string{alias, projectDir}, page.NextCursor); err != nil {
+		if _, err := submit(10, []string{alias, projectDir}, page.NextCursor, ""); err != nil {
 			t.Fatalf("equivalent scope rejected the cursor: %+v", err)
 		}
 		assertAgySearchPage(t, observeAgySearchPage(t, policy, 10, nil, nil, extra), "extra")

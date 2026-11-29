@@ -123,11 +123,7 @@ func (p *appServerGatewayPolicy) storeGlobalListCursorsLocked(cursors map[string
 }
 
 func gatewayAgyGlobalListQuery(runtimeID string, params map[string]any, dirs []string) string {
-	query := gatewayThreadListHistoryParams(runtimeID, params, dirs)
-	if len(dirs) > 0 && query["sortDirection"] == nil {
-		query["sortDirection"] = "desc" // Agy 默认降序，省略和显式 desc 是同一个查询。
-	}
-	return gatewayThreadListQueryFingerprint(query)
+	return gatewayThreadListQueryFingerprint(gatewayThreadListHistoryParams(runtimeID, params, dirs))
 }
 
 func (search *agyGlobalListSearch) backwardsQuery() string {
@@ -165,7 +161,7 @@ func (search *agyGlobalListSearch) matchesThread(fields map[string]json.RawMessa
 	var name, preview string
 	_ = json.Unmarshal(fields["name"], &name)
 	_ = json.Unmarshal(fields["preview"], &preview)
-	return strings.Contains(strings.ToLower(name+"\n"+preview), search.term)
+	return strings.Contains(agyThreadListSearchLower(name+"\n"+preview), search.term)
 }
 
 func (p *appServerGatewayPolicy) continueAgyGlobalListSearch(binding threadListRequestBinding, stageA threadListStageACandidates, matches []agyGlobalListSearchMatch) upstreamFrameDecision {
