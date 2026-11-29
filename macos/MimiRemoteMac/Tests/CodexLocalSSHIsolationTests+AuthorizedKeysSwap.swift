@@ -39,6 +39,51 @@ extension CodexLocalSSHIsolationTests {
         XCTAssertNil(try baseline.loadManagedState())
     }
 
+    func testAuthorizedKeysRollbackRetainsRevocationAfterSSHDirectoryReplacement() async throws {
+        let restarted = makeConfigurator()
+        let sshDirectory = restarted.sshDirectory
+        let authURL = restarted.authorizedKeysURL
+        let movedDirectory = restarted.homeDirectory.appendingPathComponent("moved-ssh", isDirectory: true)
+        let original = Data(Self.externalSwapTestKey.utf8.dropLast()) + Data([0x0D])
+        let externalPrefix = Data("# external replacement\r\n".utf8)
+        try FileManager.default.createDirectory(at: sshDirectory, withIntermediateDirectories: true)
+        try original.write(to: authURL)
+
+        let verifying = OSAllocatedUnfairLock(initialState: false)
+        let failing = makeConfigurator(
+            sshExitStatus: 255,
+            afterVerifyBeforeCommit: { url in
+                guard url == authURL, verifying.withLock({ $0 }) else { return }
+                let replacement = externalPrefix + (try Data(contentsOf: authURL))
+                try FileManager.default.moveItem(at: sshDirectory, to: movedDirectory)
+                try FileManager.default.createDirectory(at: sshDirectory, withIntermediateDirectories: false)
+                try replacement.write(to: authURL)
+            },
+            beforeVerifySSH: { verifying.withLock { $0 = true } }
+        )
+        do {
+            try await failing.configure(verifyConnection: true)
+            XCTFail("活动 .ssh 被替换后必须报告授权回滚失败")
+        } catch CodexLocalSSHConfigurator.ConfigError.fileOperationFailed(let detail) {
+            XCTAssertTrue(detail.contains("未能自动回滚 ~/.ssh/authorized_keys"), detail)
+        }
+
+        XCTAssertEqual(try Data(contentsOf: movedDirectory.appendingPathComponent("authorized_keys")), original)
+        let state = try XCTUnwrap(restarted.loadManagedState())
+        let entry = try XCTUnwrap(state.authorizedKeyEntry)
+        let body = try XCTUnwrap(CodexLocalSSHConfigurator.parseAuthorizedKeyLine(entry)?.keyBody)
+        XCTAssertEqual(state.authorizedKeyBody, body)
+        XCTAssertEqual(state.residualAuthorizedKeyBodies, [body])
+        XCTAssertTrue(state.authorizedKeyAddedLeadingNewline)
+        XCTAssertEqual(state.authorizedKeysOriginalTailFingerprint?.matches(data: original), true)
+        let external = externalPrefix + original
+        XCTAssertEqual(try Data(contentsOf: authURL), external + Data(("\n" + entry + "\n").utf8))
+
+        try await restarted.remove()
+        XCTAssertEqual(try Data(contentsOf: authURL), external)
+        XCTAssertNil(try restarted.loadManagedState())
+    }
+
     func testRemovalPreservesSameBytesConfigInReplacementOfPreexistingMimiDirectory() async throws {
         let config = makeConfigurator(systemSSHConfigPath: nil)
         try FileManager.default.createDirectory(at: config.mimiSSHDirectory, withIntermediateDirectories: true)
@@ -64,6 +109,47 @@ extension CodexLocalSSHIsolationTests {
         XCTAssertNil(try config.loadManagedState())
     }
 
+    func testRemovalRetrySkipsReplacementMimiDirectoryAfterAuthorizationFailure() async throws {
+        let baseline = makeConfigurator(systemSSHConfigPath: nil)
+        try FileManager.default.createDirectory(at: baseline.sshDirectory, withIntermediateDirectories: true)
+        let original = Data(Self.externalSwapTestKey.utf8)
+        try original.write(to: baseline.authorizedKeysURL)
+        try await baseline.configure(verifyConnection: false)
+        let installed = try XCTUnwrap(baseline.loadManagedState())
+        let identity = try XCTUnwrap(installed.ownedMimiDirectoryIdentity)
+        let entry = try XCTUnwrap(installed.authorizedKeyEntry)
+
+        let movedDirectory = baseline.homeDirectory.appendingPathComponent("moved-mimi", isDirectory: true)
+        try FileManager.default.moveItem(at: baseline.mimiSSHDirectory, to: movedDirectory)
+        try FileManager.default.createDirectory(at: baseline.mimiSSHDirectory, withIntermediateDirectories: false)
+        let externalConfig = Data("Host other\n    HostName other.example.invalid\n".utf8)
+        try externalConfig.write(to: baseline.mimiConfigURL)
+        var replacement = stat()
+        XCTAssertEqual(Darwin.lstat(baseline.mimiConfigURL.path, &replacement), 0)
+
+        let failing = makeConfigurator(simulateSyncFailure: { $0 == "~/.ssh/authorized_keys" && $1 == .file })
+        do {
+            try await failing.remove()
+            XCTFail("首次授权撤销失败时必须保留撤销账本")
+        } catch CodexLocalSSHConfigurator.ConfigError.fileOperationFailed(let detail) {
+            XCTAssertTrue(detail.contains("同步 ~/.ssh/authorized_keys 的文件失败"), detail)
+        }
+        let residual = try XCTUnwrap(baseline.loadManagedState())
+        XCTAssertEqual(residual.authorizedKeyEntry, entry)
+        XCTAssertEqual(residual.mimiDirectoryIdentity, identity)
+        XCTAssertNil(residual.ownedMimiDirectoryIdentity)
+        XCTAssertEqual(try Data(contentsOf: baseline.authorizedKeysURL), original + Data((entry + "\n").utf8))
+
+        try await baseline.remove()
+        var remaining = stat()
+        XCTAssertEqual(Darwin.lstat(baseline.mimiConfigURL.path, &remaining), 0)
+        XCTAssertEqual(remaining.st_dev, replacement.st_dev)
+        XCTAssertEqual(remaining.st_ino, replacement.st_ino)
+        XCTAssertEqual(try Data(contentsOf: baseline.mimiConfigURL), externalConfig)
+        XCTAssertEqual(try Data(contentsOf: baseline.authorizedKeysURL), original)
+        XCTAssertNil(try baseline.loadManagedState())
+    }
+
     func testAuthorizedKeysRemovalRestoresOriginalTrailingCR() async throws {
         let config = makeConfigurator()
         let original = Data(Self.externalSwapTestKey.utf8.dropLast()) + Data([0x0D])
@@ -75,6 +161,21 @@ extension CodexLocalSSHIsolationTests {
         try await config.remove()
 
         XCTAssertEqual(try Data(contentsOf: config.authorizedKeysURL), original)
+    }
+
+    func testAuthorizedKeysRemovalPreservesInsertedCRLFAfterOriginalTrailingCR() async throws {
+        let config = makeConfigurator()
+        let original = Data(Self.externalSwapTestKey.utf8.dropLast()) + Data([0x0D])
+        try FileManager.default.createDirectory(at: config.sshDirectory, withIntermediateDirectories: true)
+        try original.write(to: config.authorizedKeysURL)
+        try await config.configure(verifyConnection: false)
+        let entry = try XCTUnwrap(config.loadManagedState()?.authorizedKeyEntry)
+        let expected = original + Data("\n# external inserted line\r\n".utf8)
+        try (expected + Data((entry + "\n").utf8)).write(to: config.authorizedKeysURL)
+
+        try await config.remove()
+
+        XCTAssertEqual(try Data(contentsOf: config.authorizedKeysURL), expected)
     }
 
     func testAuthorizedKeysSwapRecoveryPreservesExternalVersions() async throws {

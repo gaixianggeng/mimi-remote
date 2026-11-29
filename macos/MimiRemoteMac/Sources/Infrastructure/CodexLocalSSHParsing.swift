@@ -386,17 +386,24 @@ extension CodexLocalSSHConfigurator {
         return residuals
     }
 
+    static func authorizedKeysOriginalTailFingerprint(_ data: Data) -> FileVersionFingerprint? {
+        guard let lastByte = data.last, lastByte != 0x0A else { return nil }
+        // 指纹包含原末行的裸 CR，区分 Mimi 补的 LF 与外部编辑器补的 CRLF。
+        let tailStart = data.lastIndex(of: 0x0A).map { data.index(after: $0) } ?? data.startIndex
+        return .from(data: Data(data[tailStart...]))
+    }
+
     /// 仅移除与记录完全匹配且带有 Mimi 标记与 `restrict,from="127.0.0.1,::1"` 的托管授权行，绝不动其他任何行（含用户同公钥行、UTF-8 BOM、CRLF、空行）。
     static func removeExactAuthorizedKeyEntry(
         _ recordedEntry: String,
         expectedKeyBody: String,
         addedLeadingNewline: Bool,
-        originalEndedWithCR: Bool = false,
+        originalTailFingerprint: FileVersionFingerprint?,
         from content: String
     ) -> (text: String, removed: Bool) {
         let slices = rawLineSlices(in: content)
+        let utf8 = content.utf8
         var targetRanges: [Range<String.Index>] = []
-        var removedTrailingLineAtEOF = false
 
         for (idx, slice) in slices.enumerated() {
             let lineText = utf8Substring(content, range: slice.contentRange)
@@ -405,10 +412,16 @@ extension CodexLocalSSHConfigurator {
                   parsed.isValidMimiManagedEntry(expectedKeyBody: expectedKeyBody) else {
                 continue
             }
-            targetRanges.append(slice.fullRange)
-            if idx == slices.count - 1 {
-                removedTrailingLineAtEOF = true
+            var start = slice.fullRange.lowerBound
+            if addedLeadingNewline, let originalTailFingerprint, idx > 0, idx == slices.count - 1,
+               targetRanges.last?.upperBound != start {
+                let previous = utf8[slices[idx - 1].fullRange]
+                // 只有紧邻的原末行字节和 LF 均可核对时才删除分隔符，旧账本缺少指纹时保留换行。
+                if previous.last == 0x0A, originalTailFingerprint.matches(data: Data(previous.dropLast())) {
+                    start = previous.index(before: previous.endIndex)
+                }
             }
+            targetRanges.append(start..<slice.fullRange.upperBound)
         }
 
         guard !targetRanges.isEmpty else {
@@ -416,17 +429,10 @@ extension CodexLocalSSHConfigurator {
         }
 
         var bytes = Array(content.utf8)
-        let utf8 = content.utf8
         for range in targetRanges.reversed() {
             let startOffset = utf8.distance(from: utf8.startIndex, to: range.lowerBound)
             let endOffset = utf8.distance(from: utf8.startIndex, to: range.upperBound)
             bytes.removeSubrange(startOffset..<endOffset)
-        }
-        if addedLeadingNewline && removedTrailingLineAtEOF {
-            // 仅在末尾确认为 Mimi 追加时插入的 LF（原始文件本就以裸 CR 结尾，或非外部 CRLF 转换）时才移除，避免外部 CRLF 转换场景残留裸 CR。
-            if bytes.last == 0x0A && (originalEndedWithCR || bytes.count < 2 || bytes[bytes.count - 2] != 0x0D) {
-                bytes.removeLast()
-            }
         }
         return (String(decoding: bytes, as: UTF8.self), true)
     }

@@ -134,22 +134,6 @@ struct CodexLocalSSHConfigurator: Sendable {
         }
     }
 
-    /// 首次配置写入前落盘的预写事务意图（WAL）：保证首次配置在任意写盘点被强杀后，重启仍能识别归属并安全撤销。
-    struct PendingTransaction: Codable, Equatable, Sendable {
-        var transactionID: String
-        var keyFingerprint: String
-        var publicKeyBody: String
-        var plannedAuthorizedKeyEntry: String
-        var plannedAuthorizedKeyBody: String
-        var authorizedKeyAddedLeadingNewline: Bool = false
-        var authorizedKeysOriginalEndedWithCR: Bool? = nil
-        var plannedHostAlias: String
-        var plannedUsername: String
-        var plannedMimiConfigVersion: FileVersionFingerprint?
-        var plannedKnownHostsVersion: FileVersionFingerprint?
-        var stagedKeyArtifact: StagedKeyArtifact? = nil
-    }
-
     struct ManagedState: Codable, Equatable, Sendable {
         private struct SwapJournal: Codable, Equatable, Sendable {
             let artifacts: [AuthorizedKeysSwapArtifact]
@@ -185,6 +169,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         var authorizedKeyBody: String?
         var authorizedKeyAddedLeadingNewline: Bool = false
         var authorizedKeysOriginalEndedWithCR: Bool? = nil
+        var authorizedKeysOriginalTailFingerprint: FileVersionFingerprint? = nil
         /// 回滚或撤销未能清除的同公钥残留主体，确保不丢弃有效授权记录。
         var residualAuthorizedKeyBodies: [String] = []
         var managedHostAlias: String?
@@ -268,6 +253,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             case authorizedKeyBody
             case authorizedKeyAddedLeadingNewline
             case authorizedKeysOriginalEndedWithCR
+            case authorizedKeysOriginalTailFingerprint
             case residualAuthorizedKeyBodies
             case managedHostAlias
             case managedUsername
@@ -295,6 +281,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             authorizedKeyBody = try container.decodeIfPresent(String.self, forKey: .authorizedKeyBody)
             authorizedKeyAddedLeadingNewline = try container.decodeIfPresent(Bool.self, forKey: .authorizedKeyAddedLeadingNewline) ?? false
             authorizedKeysOriginalEndedWithCR = try container.decodeIfPresent(Bool.self, forKey: .authorizedKeysOriginalEndedWithCR)
+            authorizedKeysOriginalTailFingerprint = try container.decodeIfPresent(FileVersionFingerprint.self, forKey: .authorizedKeysOriginalTailFingerprint)
             residualAuthorizedKeyBodies = try container.decodeIfPresent([String].self, forKey: .residualAuthorizedKeyBodies) ?? []
             managedHostAlias = try container.decodeIfPresent(String.self, forKey: .managedHostAlias)
             managedUsername = try container.decodeIfPresent(String.self, forKey: .managedUsername)
@@ -1141,6 +1128,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         let plannedMimiConfigData = Data(candidateMimiConfigText.utf8)
         let plannedMimiConfigVersion = FileVersionFingerprint.from(data: plannedMimiConfigData)
         let plannedAuthAddedLeadingNewline = !existingAuthText.isEmpty && existingAuthText.utf8.last != 0x0A
+        let originalAuthTailFingerprint = Self.authorizedKeysOriginalTailFingerprint(authSnapshot.data)
 
         let stagedKeyBundle: StagedKeyPairBundle
         var intentState: ManagedState
@@ -1148,6 +1136,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             let staged = try await stageFreshKeyPairAndPersistWAL(
                 plannedAuthorizedKeyAddedLeadingNewline: plannedAuthAddedLeadingNewline,
                 plannedAuthorizedKeysOriginalEndedWithCR: authSnapshot.data.last == 0x0D,
+                plannedAuthorizedKeysOriginalTailFingerprint: originalAuthTailFingerprint,
                 plannedUsername: trimmedUser,
                 plannedMimiConfigVersion: plannedMimiConfigVersion,
                 mimiDirectory: mimiDirectory
@@ -1257,6 +1246,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             let composed = Self.appendAuthorizedKeyEntry(plannedAuthEntry, to: latestAuthText)
             nextState.authorizedKeyAddedLeadingNewline = composed.addedLeadingNewline
             nextState.authorizedKeysOriginalEndedWithCR = latestAuthSnapshot.data.last == 0x0D
+            nextState.authorizedKeysOriginalTailFingerprint = originalAuthTailFingerprint
 
             let authTargetMode = Self.preservedSafeFileMode(existing: latestAuthSnapshot.mode, defaultMode: 0o600)
             let writtenAuthSnapshot = try writeFileAtomically(
@@ -1602,6 +1592,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                 state.authorizedKeyBody = pending.plannedAuthorizedKeyBody
                 state.authorizedKeyAddedLeadingNewline = pending.authorizedKeyAddedLeadingNewline
                 state.authorizedKeysOriginalEndedWithCR = pending.authorizedKeysOriginalEndedWithCR
+                state.authorizedKeysOriginalTailFingerprint = pending.authorizedKeysOriginalTailFingerprint
             }
             if state.managedHostAlias == nil {
                 state.managedHostAlias = pending.plannedHostAlias
@@ -1680,8 +1671,8 @@ struct CodexLocalSSHConfigurator: Sendable {
                 switch parent {
                 case .opened(let fd): mimiFD = fd
                 case .missing, .replaced:
-                    // 目录已被替换时，原目录及其子项已离开托管路径。
-                    if case .replaced = parent { state.mimiDirectoryIdentity = nil }
+                    // 已被替换时交还整目录删除权，保留原身份供账本重试时跳过替换目录。
+                    if case .replaced = parent { state.mimiDirectoryCreatedByMimi = false }
                     state.pendingKeyIdentities = nil
                     state.keyFingerprint = nil
                     state.publicKeyBody = nil
@@ -1737,7 +1728,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                     entry: state.authorizedKeyEntry,
                     expectedKeyBody: state.effectiveAuthorizedKeyBody,
                     addedLeadingNewline: state.authorizedKeyAddedLeadingNewline,
-                    originalEndedWithCR: state.authorizedKeysOriginalEndedWithCR ?? false,
+                    originalTailFingerprint: state.authorizedKeysOriginalTailFingerprint,
                     trackedBodies: trackedBodies,
                     parentIdentity: sshDirectoryIdentity,
                     journalAuthorizedKeysSwap: journalSwap
@@ -1746,6 +1737,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                     state.authorizedKeyEntry = nil
                     state.authorizedKeyAddedLeadingNewline = false
                     state.authorizedKeyBody = residualBodies.first
+                    state.authorizedKeysOriginalTailFingerprint = nil
                     if residualBodies.isEmpty { state.authorizedKeysOriginalEndedWithCR = nil }
                 }
                 state.residualAuthorizedKeyBodies = residualBodies

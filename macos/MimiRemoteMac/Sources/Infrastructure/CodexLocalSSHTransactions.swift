@@ -29,12 +29,30 @@ extension CodexLocalSSHConfigurator {
 
     typealias MimiDirectoryRegistration = (identity: FileIdentity, createdByMimi: Bool)
 
+    /// 首次配置写入前落盘的预写事务意图（WAL）：保证首次配置在任意写盘点被强杀后，重启仍能识别归属并安全撤销。
+    struct PendingTransaction: Codable, Equatable, Sendable {
+        var transactionID: String
+        var keyFingerprint: String
+        var publicKeyBody: String
+        var plannedAuthorizedKeyEntry: String
+        var plannedAuthorizedKeyBody: String
+        var authorizedKeyAddedLeadingNewline: Bool = false
+        var authorizedKeysOriginalEndedWithCR: Bool? = nil
+        var authorizedKeysOriginalTailFingerprint: FileVersionFingerprint? = nil
+        var plannedHostAlias: String
+        var plannedUsername: String
+        var plannedMimiConfigVersion: FileVersionFingerprint?
+        var plannedKnownHostsVersion: FileVersionFingerprint?
+        var stagedKeyArtifact: StagedKeyArtifact? = nil
+    }
+
     /// 在 `~/.ssh/mimi/` 内独占创建 `0700` 暂存目录并先持久化其 `(dev, ino)`，再调用系统 `/usr/bin/ssh-keygen`
     /// 直接在 Mimi 私有暂存目录内生成 Ed25519 密钥对（零额外私钥副本），记录确切文件 `(dev, ino)` 并在内存核验
     /// 抓取到的私钥字节与 `.pub` 一致后持久化完整 WAL；任何无法用已记录 `(dev, ino)` 证明归属的文件一律不删。
     func stageFreshKeyPairAndPersistWAL(
         plannedAuthorizedKeyAddedLeadingNewline: Bool,
         plannedAuthorizedKeysOriginalEndedWithCR: Bool,
+        plannedAuthorizedKeysOriginalTailFingerprint: FileVersionFingerprint?,
         plannedUsername: String,
         plannedMimiConfigVersion: FileVersionFingerprint,
         mimiDirectory: MimiDirectoryRegistration
@@ -226,6 +244,7 @@ extension CodexLocalSSHConfigurator {
                     plannedAuthorizedKeyBody: publicKeyBody,
                     authorizedKeyAddedLeadingNewline: plannedAuthorizedKeyAddedLeadingNewline,
                     authorizedKeysOriginalEndedWithCR: plannedAuthorizedKeysOriginalEndedWithCR,
+                    authorizedKeysOriginalTailFingerprint: plannedAuthorizedKeysOriginalTailFingerprint,
                     plannedHostAlias: Self.hostAlias,
                     plannedUsername: plannedUsername,
                     plannedMimiConfigVersion: plannedMimiConfigVersion,
@@ -1070,139 +1089,70 @@ extension CodexLocalSSHConfigurator {
             hasPendingAuthorizedKeysSwap = !persisted.authorizedKeysSwaps.isEmpty
         }
 
-        // 1. 回滚本次对 authorized_keys 的写入：
-        //    - 外部已删除时保留删除，绝不重建；
-        //    - 若 ~/.ssh 或 authorized_keys 权限/属主变为不安全（组/全局可写等），直接拒绝修改且绝不收紧权限或保留其条目！
+        let originalAuthTailFingerprint = Self.authorizedKeysOriginalTailFingerprint(rollback.originalAuthSnapshot.data)
         if rollback.wroteAuthorizedKeys {
-            var authReverted = false
+            let label = "~/.ssh/authorized_keys"
+            let targetKeyBody = rollback.addedAuthorizedKeyBody ?? rollback.generatedKeyBody
             do {
-                if let sshDirInfo = try validateDirectoryIfPresent(sshDirectory, label: "~/.ssh") {
-                    try ensureNotGroupOrWorldWritable(
-                        sshDirInfo,
-                        label: "~/.ssh",
-                        reason: "回滚期间检测到 ~/.ssh 权限不安全，已拒绝自动修改权限，请先手工修复权限（chmod 700 ~/.ssh）后再点击「移除本机 SSH 配置」。"
-                    )
-                }
-                let snapshot = try captureSnapshot(of: authorizedKeysURL, label: "~/.ssh/authorized_keys")
-                if !snapshot.exists {
-                    // 外部进程已在 Mimi 写入后删除了 authorized_keys（例如吊销全部授权），必须保留该删除，绝不重建原文件！
-                    authReverted = true
-                } else {
-                    if let info = snapshot.info {
-                        try ensureNotGroupOrWorldWritable(
-                            info,
-                            label: "~/.ssh/authorized_keys",
-                            reason: "回滚期间检测到 ~/.ssh/authorized_keys 权限变为组或其他用户可写，已拒绝修改权限或保留其中条目；请先手工核对文件内容并执行 chmod 600 ~/.ssh/authorized_keys。"
+                let parentIdentity = try authorizedKeysParentIdentityForRemoval()
+                let snapshot = try captureActiveAuthorizedKeys(parentIdentity: parentIdentity)
+                if snapshot.exists {
+                    var replacement: Data?
+                    if let written = rollback.writtenAuthSnapshot, snapshot.data == written.data {
+                        if !rollback.originalAuthSnapshot.exists && Self.snapshotsMatch(written, snapshot) {
+                            try removeFileMatchingSnapshot(
+                                authorizedKeysURL,
+                                expectedSnapshot: written,
+                                label: label,
+                                invokeHook: false,
+                                journalQuarantine: journalRollbackQuarantine,
+                                clearQuarantine: clearRollbackQuarantine
+                            )
+                        } else {
+                            // 内容未变时逐字节还原原文件，保留外部更新的访问属性。
+                            replacement = rollback.originalAuthSnapshot.data
+                        }
+                    } else if let entry = rollback.addedAuthorizedKeyEntry, let targetKeyBody {
+                        // 内容已变时只移除托管行，保留外部字节。
+                        let current = try decodeUTF8(snapshot.data, label: label)
+                        let reverted = Self.removeExactAuthorizedKeyEntry(
+                            entry,
+                            expectedKeyBody: targetKeyBody,
+                            addedLeadingNewline: rollback.addedAuthorizedKeyLeadingNewline,
+                            originalTailFingerprint: originalAuthTailFingerprint,
+                            from: current
+                        )
+                        if reverted.removed { replacement = Data(reverted.text.utf8) }
+                    }
+                    if let replacement {
+                        let mode = Self.preservedSafeFileMode(existing: snapshot.mode, defaultMode: 0o600)
+                        _ = try writeFileAtomically(
+                            replacement,
+                            to: authorizedKeysURL,
+                            mode: mode,
+                            expectedSnapshot: snapshot,
+                            label: label,
+                            invokeHook: false,
+                            revokingAuthorization: true,
+                            journalAuthorizedKeysSwap: journalRollbackSwap
                         )
                     }
-                    if let writtenSnap = rollback.writtenAuthSnapshot, snapshot.data == writtenSnap.data {
-                        // 内容字节与本次写入完全一致（将字节比对与元数据比对解耦）：
-                        // - 若新建且元数据也未变，直接移除文件；
-                        // - 若新建但外部仅改了元数据（如 chmod 0640），保留文件与当前元数据并清空托管行；
-                        // - 若原本存在，逐字节恢复 originalAuthSnapshot.data（保真 UTF-8 BOM / 尾裸 CR），同时保留当前元数据（含外部 chmod 0640）。
-                        if !rollback.originalAuthSnapshot.exists {
-                            if Self.snapshotsMatch(writtenSnap, snapshot) {
-                                try removeFileMatchingSnapshot(
-                                    authorizedKeysURL,
-                                    expectedSnapshot: writtenSnap,
-                                    label: "~/.ssh/authorized_keys",
-                                    invokeHook: false,
-                                    journalQuarantine: journalRollbackQuarantine,
-                                    clearQuarantine: clearRollbackQuarantine
-                                )
-                            } else {
-                                let mode = Self.preservedSafeFileMode(existing: snapshot.mode, defaultMode: 0o600)
-                                _ = try writeFileAtomically(
-                                    Data(),
-                                    to: authorizedKeysURL,
-                                    mode: mode,
-                                    expectedSnapshot: snapshot,
-                                    label: "~/.ssh/authorized_keys",
-                                    invokeHook: false,
-                                    revokingAuthorization: true,
-                                    journalAuthorizedKeysSwap: journalRollbackSwap
-                                )
-                            }
-                        } else {
-                            let mode = Self.preservedSafeFileMode(existing: snapshot.mode, defaultMode: 0o600)
-                            _ = try writeFileAtomically(
-                                rollback.originalAuthSnapshot.data,
-                                to: authorizedKeysURL,
-                                mode: mode,
-                                expectedSnapshot: snapshot,
-                                label: "~/.ssh/authorized_keys",
-                                invokeHook: false,
-                                revokingAuthorization: true,
-                                journalAuthorizedKeysSwap: journalRollbackSwap
-                            )
-                        }
-                        authReverted = true
-                    } else {
-                        // 外部已并发修改内容字节：绝不删除文件也绝不覆盖外部内容/元数据，仅按原始 UTF-8 字节剥离 Mimi 标记行。
-                        let text = try decodeUTF8(snapshot.data, label: "~/.ssh/authorized_keys")
-                        var working = text
-                        var changed = false
-
-                        let targetKeyBody = rollback.addedAuthorizedKeyBody ?? rollback.generatedKeyBody
-                        if let entry = rollback.addedAuthorizedKeyEntry, let keyBody = targetKeyBody {
-                            let reverted = Self.removeExactAuthorizedKeyEntry(
-                                entry,
-                                expectedKeyBody: keyBody,
-                                addedLeadingNewline: rollback.addedAuthorizedKeyLeadingNewline,
-                                originalEndedWithCR: rollback.originalAuthSnapshot.data.last == 0x0D,
-                                from: working
-                            )
-                            if reverted.removed {
-                                working = reverted.text
-                                changed = true
-                            }
-                        }
-
-                        if changed {
-                            let mode = Self.preservedSafeFileMode(existing: snapshot.mode, defaultMode: 0o600)
-                            _ = try writeFileAtomically(
-                                Data(working.utf8),
-                                to: authorizedKeysURL,
-                                mode: mode,
-                                expectedSnapshot: snapshot,
-                                label: "~/.ssh/authorized_keys",
-                                invokeHook: false,
-                                revokingAuthorization: true,
-                                journalAuthorizedKeysSwap: journalRollbackSwap
-                            )
-                        }
-
-                        if let keyBody = targetKeyBody {
-                            let residuals = Self.findResidualAuthorizedKeyBodies([keyBody], in: working)
-                            if !residuals.isEmpty {
-                                authReverted = false
-                                residualAuthBodies.append(contentsOf: residuals)
-                                failures.append("~/.ssh/authorized_keys 中本次新增公钥的授权行已被外部修改，未能自动撤销，已保留外部改动与撤销记录")
-                            } else {
-                                authReverted = true
-                            }
-                        } else {
-                            authReverted = true
-                        }
-                    }
                 }
-                if authReverted {
-                    try syncAuthorizedKeysDirectory()
+                // 交换可能在已换走的目录上成功，必须同步并回读活动路径后才能清账。
+                try syncAuthorizedKeysDirectory()
+                let active = try captureActiveAuthorizedKeys(parentIdentity: parentIdentity)
+                let activeContent = try decodeUTF8(active.data, label: label)
+                if let targetKeyBody, Self.containsAuthorizedKeyBody(targetKeyBody, in: activeContent) {
+                    throw ConfigError.conflictingAuthorizedKey("\(label) 仍存在本次新增公钥的授权，已保留撤销记录。")
                 }
             } catch let crash as SimulatedHardCrashError {
                 throw crash
             } catch {
                 // 未决交换须与首次配置的完整账本一起保留，供重启后的撤销恢复。
                 if hasPendingAuthorizedKeysSwap { throw error }
-                authReverted = false
-                if let body = rollback.addedAuthorizedKeyBody ?? rollback.generatedKeyBody {
-                    residualAuthBodies.append(body)
-                }
-                failures.append("未能自动回滚 ~/.ssh/authorized_keys（\(error.localizedDescription)）")
-            }
-
-            if !authReverted {
                 residualAuthorizedEntry = rollback.addedAuthorizedKeyEntry
+                if let targetKeyBody { residualAuthBodies.append(targetKeyBody) }
+                failures.append("未能自动回滚 \(label)（\(error.localizedDescription)）")
             }
         }
 
@@ -1384,6 +1334,7 @@ extension CodexLocalSSHConfigurator {
         }
         if residualAuthorizedEntry != nil || !residualAuthBodies.isEmpty {
             fallbackState.authorizedKeysOriginalEndedWithCR = rollback.originalAuthSnapshot.data.last == 0x0D
+            fallbackState.authorizedKeysOriginalTailFingerprint = originalAuthTailFingerprint
         }
         for body in residualAuthBodies where !fallbackState.residualAuthorizedKeyBodies.contains(body) {
             fallbackState.residualAuthorizedKeyBodies.append(body)

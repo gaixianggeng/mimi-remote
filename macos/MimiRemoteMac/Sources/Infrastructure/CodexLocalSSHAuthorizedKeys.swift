@@ -531,7 +531,7 @@ extension CodexLocalSSHConfigurator {
         return FileIdentity(dev: info.dev, ino: info.ino)
     }
 
-    private func captureActiveAuthorizedKeys(parentIdentity: FileIdentity?) throws -> FileSnapshot {
+    func captureActiveAuthorizedKeys(parentIdentity: FileIdentity?) throws -> FileSnapshot {
         let label = "~/.ssh/authorized_keys"
         let parentChanged = ConfigError.concurrentModification("~/.ssh 在撤销授权期间已被替换，已保留撤销记录。")
         guard try authorizedKeysParentIdentityForRemoval() == parentIdentity else { throw parentChanged }
@@ -562,7 +562,7 @@ extension CodexLocalSSHConfigurator {
         entry: String?,
         expectedKeyBody: String?,
         addedLeadingNewline: Bool,
-        originalEndedWithCR: Bool,
+        originalTailFingerprint: FileVersionFingerprint?,
         trackedBodies: [String],
         parentIdentity: FileIdentity?,
         journalAuthorizedKeysSwap: @escaping AuthorizedKeysSwapJournal
@@ -579,7 +579,7 @@ extension CodexLocalSSHConfigurator {
                 entry,
                 expectedKeyBody: keyBody,
                 addedLeadingNewline: addedLeadingNewline,
-                originalEndedWithCR: originalEndedWithCR,
+                originalTailFingerprint: originalTailFingerprint,
                 from: text
             )
         }
