@@ -27,14 +27,17 @@ extension CodexLocalSSHConfigurator {
 
     // MARK: - Exclusive Inode-Tracked Key Staging & Publication
 
+    typealias MimiDirectoryRegistration = (identity: FileIdentity, createdByMimi: Bool)
+
     /// 在 `~/.ssh/mimi/` 内独占创建 `0700` 暂存目录并先持久化其 `(dev, ino)`，再调用系统 `/usr/bin/ssh-keygen`
     /// 直接在 Mimi 私有暂存目录内生成 Ed25519 密钥对（零额外私钥副本），记录确切文件 `(dev, ino)` 并在内存核验
     /// 抓取到的私钥字节与 `.pub` 一致后持久化完整 WAL；任何无法用已记录 `(dev, ino)` 证明归属的文件一律不删。
     func stageFreshKeyPairAndPersistWAL(
         plannedAuthorizedKeyAddedLeadingNewline: Bool,
+        plannedAuthorizedKeysOriginalEndedWithCR: Bool,
         plannedUsername: String,
         plannedMimiConfigVersion: FileVersionFingerprint,
-        mimiDirectoryIdentity: FileIdentity?
+        mimiDirectory: MimiDirectoryRegistration
     ) async throws -> (bundle: StagedKeyPairBundle, intentState: ManagedState) {
         let dirName = "\(Self.keyStagingDirectoryPrefix)\(UUID().uuidString)"
         guard Self.isValidStagedKeyDirectoryName(dirName) else {
@@ -43,11 +46,9 @@ extension CodexLocalSSHConfigurator {
 
         let mimiDirFD = try openVerifiedParentDirectoryFD(for: privateKeyURL, label: "~/.ssh/mimi")
         defer { Darwin.close(mimiDirFD) }
-        if let mimiDirectoryIdentity {
-            var st = stat()
-            guard Darwin.fstat(mimiDirFD, &st) == 0, mimiDirectoryIdentity.matches(st) else {
-                throw ConfigError.concurrentModification("~/.ssh/mimi 在暂存密钥前已被替换。")
-            }
+        var st = stat()
+        guard Darwin.fstat(mimiDirFD, &st) == 0, mimiDirectory.identity.matches(st) else {
+            throw ConfigError.concurrentModification("~/.ssh/mimi 在暂存密钥前已被替换。")
         }
 
         // 1. 独占创建 staging 目录（遇 EEXIST 立即失败，不登记、不删除任何已有目录）。
@@ -82,7 +83,7 @@ extension CodexLocalSSHConfigurator {
 
         // 2. 调用 ssh-keygen 写盘前，先把独占创建的 staging 目录 inode 落盘登记。
         do {
-            try saveManagedState(ManagedState(stagedKeyArtifacts: [preKeygenArtifact], mimiDirectoryIdentity: mimiDirectoryIdentity), invokeHook: false)
+            try saveManagedState(ManagedState(stagedKeyArtifacts: [preKeygenArtifact], mimiDirectory: mimiDirectory), invokeHook: false)
         } catch ConfigError.committedDirectorySyncFailed(let detail) {
             throw ConfigError.committedDirectorySyncFailed(detail)
         } catch {
@@ -163,7 +164,7 @@ extension CodexLocalSSHConfigurator {
 
             let pubFD = Darwin.openat(stageFD, pubFileName, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
             guard pubFD >= 0 else {
-                try? saveManagedState(ManagedState(stagedKeyArtifacts: [cleanupArtifact], mimiDirectoryIdentity: mimiDirectoryIdentity), invokeHook: false)
+                try? saveManagedState(ManagedState(stagedKeyArtifacts: [cleanupArtifact], mimiDirectory: mimiDirectory), invokeHook: false)
                 throw ConfigError.keyGenerationFailed("未能在暂存目录打开新建公钥：\(Self.posixErrorMessage())")
             }
             let publicSnapshot: FileSnapshot
@@ -196,7 +197,7 @@ extension CodexLocalSSHConfigurator {
             )
             cleanupArtifact = artifact
             // 立即将双文件确切 inode 持久化落盘，保证后续校验或写入失败时能精准证明归属。
-            try saveManagedState(ManagedState(stagedKeyArtifacts: [artifact], mimiDirectoryIdentity: mimiDirectoryIdentity), invokeHook: false)
+            try saveManagedState(ManagedState(stagedKeyArtifacts: [artifact], mimiDirectory: mimiDirectory), invokeHook: false)
 
             Darwin.close(stageFD)
             stageClosed = true
@@ -224,6 +225,7 @@ extension CodexLocalSSHConfigurator {
                     plannedAuthorizedKeyEntry: plannedAuthorizedKeyEntry,
                     plannedAuthorizedKeyBody: publicKeyBody,
                     authorizedKeyAddedLeadingNewline: plannedAuthorizedKeyAddedLeadingNewline,
+                    authorizedKeysOriginalEndedWithCR: plannedAuthorizedKeysOriginalEndedWithCR,
                     plannedHostAlias: Self.hostAlias,
                     plannedUsername: plannedUsername,
                     plannedMimiConfigVersion: plannedMimiConfigVersion,
@@ -231,7 +233,7 @@ extension CodexLocalSSHConfigurator {
                     stagedKeyArtifact: artifact
                 ),
                 pendingKeyIdentities: [Self.keyFileName: privIdentity, pubFileName: pubIdentity],
-                mimiDirectoryIdentity: mimiDirectoryIdentity
+                mimiDirectory: mimiDirectory
             )
             try saveManagedState(intentState, invokeHook: false)
 
@@ -257,7 +259,7 @@ extension CodexLocalSSHConfigurator {
                 cleanupArtifact,
                 persistQuarantine: { updated in
                     cleanupArtifact = updated
-                    try saveManagedState(ManagedState(stagedKeyArtifacts: [updated], mimiDirectoryIdentity: mimiDirectoryIdentity), invokeHook: false)
+                    try saveManagedState(ManagedState(stagedKeyArtifacts: [updated], mimiDirectory: mimiDirectory), invokeHook: false)
                 }
             )) ?? StagedCleanupResult(cleaned: false, artifact: cleanupArtifact)
             if cleanupResult.cleaned {
@@ -265,7 +267,7 @@ extension CodexLocalSSHConfigurator {
                 throw error
             }
             // 保守保留无法以已记录 inode 证明归属的文件，不删不覆盖，并明确提示用户手工核对。
-            try? saveManagedState(ManagedState(stagedKeyArtifacts: [cleanupResult.artifact], mimiDirectoryIdentity: mimiDirectoryIdentity), invokeHook: false)
+            try? saveManagedState(ManagedState(stagedKeyArtifacts: [cleanupResult.artifact], mimiDirectory: mimiDirectory), invokeHook: false)
             let stagingPath = mimiSSHDirectory.appendingPathComponent(dirName, isDirectory: true).path
             if case ConfigError.conflictingKeyFiles(let detail) = error {
                 throw ConfigError.conflictingKeyFiles(
@@ -280,7 +282,7 @@ extension CodexLocalSSHConfigurator {
     }
 
     func cleanupMimiDirectoryAfterStagingFailure(_ identity: FileIdentity) throws {
-        var state = try loadManagedState() ?? ManagedState()
+        var state = try loadManagedState() ?? ManagedState(mimiDirectory: (identity, true))
         let previousIdentity = state.mimiDirectoryIdentity
         do {
             let result = try removeOwnedMimiSSHDirectoryIfEmpty(identity, quarantine: nil) { quarantine in
@@ -984,7 +986,7 @@ extension CodexLocalSSHConfigurator {
 
     struct RollbackRecord {
         var createdSSHDirectory: Bool = false
-        var mimiDirectoryIdentity: FileIdentity?
+        var mimiDirectory: MimiDirectoryRegistration
         var createdPrivateKey: Bool = false
         var createdPrivateKeySnapshot: FileSnapshot?
         var createdPublicKey: Bool = false
@@ -1015,7 +1017,7 @@ extension CodexLocalSSHConfigurator {
 
     func performRollback(_ rollback: RollbackRecord) async throws -> RollbackOutcome {
         var failures: [String] = []
-        var fallbackState = ManagedState()
+        var fallbackState = ManagedState(mimiDirectory: rollback.mimiDirectory)
 
         var residualAuthorizedEntry: String?
         var residualAuthBodies: [String] = []
@@ -1380,6 +1382,9 @@ extension CodexLocalSSHConfigurator {
             fallbackState.authorizedKeyBody = rollback.addedAuthorizedKeyBody ?? rollback.generatedKeyBody
             fallbackState.authorizedKeyAddedLeadingNewline = rollback.addedAuthorizedKeyLeadingNewline
         }
+        if residualAuthorizedEntry != nil || !residualAuthBodies.isEmpty {
+            fallbackState.authorizedKeysOriginalEndedWithCR = rollback.originalAuthSnapshot.data.last == 0x0D
+        }
         for body in residualAuthBodies where !fallbackState.residualAuthorizedKeyBodies.contains(body) {
             fallbackState.residualAuthorizedKeyBodies.append(body)
         }
@@ -1415,7 +1420,8 @@ extension CodexLocalSSHConfigurator {
             failures.append("未能清理隔离文件 ~/.ssh/mimi/\(artifact.quarantineDirectoryName)")
         }
 
-        if let identity = rollback.mimiDirectoryIdentity {
+        if rollback.mimiDirectory.createdByMimi {
+            let identity = rollback.mimiDirectory.identity
             do {
                 let result = try removeOwnedMimiSSHDirectoryIfEmpty(identity, quarantine: nil) { quarantine in
                     var persisted = try loadRollbackJournal()
@@ -1425,13 +1431,13 @@ extension CodexLocalSSHConfigurator {
                     try saveManagedState(persisted, invokeHook: false)
                 }
                 fallbackState.mimiDirectoryQuarantine = nil
+                fallbackState.mimiDirectoryIdentity = nil
                 switch result {
                 case .removed, .missing: break
                 case .notEmpty, .notOwned:
                     if !fallbackState.isEmpty { fallbackState.mimiDirectoryIdentity = identity }
                 }
             } catch {
-                fallbackState.mimiDirectoryIdentity = identity
                 failures.append("未能清理 ~/.ssh/mimi（\(error.localizedDescription)）")
             }
         }

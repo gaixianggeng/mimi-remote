@@ -6,6 +6,77 @@ import XCTest
 extension CodexLocalSSHIsolationTests {
     private static let externalSwapTestKey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH old@host\n"
 
+    func testAuthorizedKeysRemovalRetainsRevocationAfterSSHDirectoryReplacement() async throws {
+        let baseline = makeConfigurator()
+        let sshDirectory = baseline.sshDirectory
+        let authURL = baseline.authorizedKeysURL
+        let movedDirectory = baseline.homeDirectory.appendingPathComponent("moved-ssh", isDirectory: true)
+        let original = Data(Self.externalSwapTestKey.utf8)
+        try FileManager.default.createDirectory(at: sshDirectory, withIntermediateDirectories: true)
+        try original.write(to: authURL)
+        try await baseline.configure(verifyConnection: false)
+        let entry = try XCTUnwrap(baseline.loadManagedState()?.authorizedKeyEntry)
+        let external = Data("# external replacement\r\n".utf8) + original
+        let replacement = external + Data((entry + "\n").utf8)
+
+        let failing = makeConfigurator(afterVerifyBeforeCommit: { url in
+            guard url == authURL else { return }
+            try FileManager.default.moveItem(at: sshDirectory, to: movedDirectory)
+            try FileManager.default.createDirectory(at: sshDirectory, withIntermediateDirectories: false)
+            try replacement.write(to: authURL)
+        })
+        do {
+            try await failing.remove()
+            XCTFail("活动 .ssh 被替换后必须保留撤销记录")
+        } catch CodexLocalSSHConfigurator.ConfigError.concurrentModification {}
+
+        XCTAssertEqual(try Data(contentsOf: movedDirectory.appendingPathComponent("authorized_keys")), original)
+        XCTAssertEqual(try Data(contentsOf: authURL), replacement)
+        XCTAssertEqual(try baseline.loadManagedState()?.authorizedKeyEntry, entry)
+
+        try await baseline.remove()
+        XCTAssertEqual(try Data(contentsOf: authURL), external)
+        XCTAssertNil(try baseline.loadManagedState())
+    }
+
+    func testRemovalPreservesSameBytesConfigInReplacementOfPreexistingMimiDirectory() async throws {
+        let config = makeConfigurator(systemSSHConfigPath: nil)
+        try FileManager.default.createDirectory(at: config.mimiSSHDirectory, withIntermediateDirectories: true)
+        let original = Data(Self.externalSwapTestKey.utf8)
+        try original.write(to: config.authorizedKeysURL)
+        try await config.configure(verifyConnection: false)
+        let managedConfig = try Data(contentsOf: config.mimiConfigURL)
+        let movedDirectory = config.homeDirectory.appendingPathComponent("moved-mimi", isDirectory: true)
+        try FileManager.default.moveItem(at: config.mimiSSHDirectory, to: movedDirectory)
+        try FileManager.default.createDirectory(at: config.mimiSSHDirectory, withIntermediateDirectories: false)
+        try managedConfig.write(to: config.mimiConfigURL)
+        var replacement = stat()
+        XCTAssertEqual(Darwin.lstat(config.mimiConfigURL.path, &replacement), 0)
+
+        try await config.remove()
+
+        var remaining = stat()
+        XCTAssertEqual(Darwin.lstat(config.mimiConfigURL.path, &remaining), 0)
+        XCTAssertEqual(remaining.st_dev, replacement.st_dev)
+        XCTAssertEqual(remaining.st_ino, replacement.st_ino)
+        XCTAssertEqual(try Data(contentsOf: config.mimiConfigURL), managedConfig)
+        XCTAssertEqual(try Data(contentsOf: config.authorizedKeysURL), original)
+        XCTAssertNil(try config.loadManagedState())
+    }
+
+    func testAuthorizedKeysRemovalRestoresOriginalTrailingCR() async throws {
+        let config = makeConfigurator()
+        let original = Data(Self.externalSwapTestKey.utf8.dropLast()) + Data([0x0D])
+        try FileManager.default.createDirectory(at: config.sshDirectory, withIntermediateDirectories: true)
+        try original.write(to: config.authorizedKeysURL)
+
+        try await config.configure(verifyConnection: false)
+        XCTAssertEqual(try config.loadManagedState()?.authorizedKeysOriginalEndedWithCR, true)
+        try await config.remove()
+
+        XCTAssertEqual(try Data(contentsOf: config.authorizedKeysURL), original)
+    }
+
     func testAuthorizedKeysSwapRecoveryPreservesExternalVersions() async throws {
         for scenario in [SwapScenario.install, .directorySync, .laterEdit, .laterDeletion] {
             try await assertAuthorizedKeysSwapRecovery(scenario)

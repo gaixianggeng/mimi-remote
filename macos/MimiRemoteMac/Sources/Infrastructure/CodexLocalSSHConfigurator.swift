@@ -142,6 +142,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         var plannedAuthorizedKeyEntry: String
         var plannedAuthorizedKeyBody: String
         var authorizedKeyAddedLeadingNewline: Bool = false
+        var authorizedKeysOriginalEndedWithCR: Bool? = nil
         var plannedHostAlias: String
         var plannedUsername: String
         var plannedMimiConfigVersion: FileVersionFingerprint?
@@ -183,6 +184,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         /// 独立保存托管授权行对应的公钥主体，确保即使密钥已被删除、授权写回失败后重试仍能核验并撤销残留授权。
         var authorizedKeyBody: String?
         var authorizedKeyAddedLeadingNewline: Bool = false
+        var authorizedKeysOriginalEndedWithCR: Bool? = nil
         /// 回滚或撤销未能清除的同公钥残留主体，确保不丢弃有效授权记录。
         var residualAuthorizedKeyBodies: [String] = []
         var managedHostAlias: String?
@@ -198,6 +200,11 @@ struct CodexLocalSSHConfigurator: Sendable {
         // 首次发布未完成时，恢复按暂存 inode 和公钥指纹辨认已发布的文件。
         var pendingKeyIdentities: [String: FileIdentity]? = nil
         var mimiDirectoryIdentity: FileIdentity? = nil
+        var mimiDirectoryCreatedByMimi: Bool? = nil
+        var ownedMimiDirectoryIdentity: FileIdentity? {
+            // 旧账本仅为 Mimi 创建的目录记录身份。
+            mimiDirectoryCreatedByMimi == false ? nil : mimiDirectoryIdentity
+        }
         var mimiDirectoryQuarantine: MimiDirectoryQuarantine? = nil
         /// 隔离删除前已入账的单文件隔离记录，确保崩溃或 `unlink` 失败后重试能回收滞留隔离文件。
         var quarantinedFileArtifacts: [QuarantinedFileArtifact] = []
@@ -228,7 +235,8 @@ struct CodexLocalSSHConfigurator: Sendable {
             quarantinedFileArtifacts: [QuarantinedFileArtifact] = [],
             pendingTransaction: PendingTransaction? = nil,
             pendingKeyIdentities: [String: FileIdentity]? = nil,
-            mimiDirectoryIdentity: FileIdentity? = nil
+            mimiDirectoryIdentity: FileIdentity? = nil,
+            mimiDirectory: MimiDirectoryRegistration? = nil
         ) {
             self.version = version
             self.keyFingerprint = keyFingerprint
@@ -248,7 +256,8 @@ struct CodexLocalSSHConfigurator: Sendable {
             self.quarantinedFileArtifacts = quarantinedFileArtifacts
             self.pendingTransaction = pendingTransaction
             self.pendingKeyIdentities = pendingKeyIdentities
-            self.mimiDirectoryIdentity = mimiDirectoryIdentity
+            self.mimiDirectoryIdentity = mimiDirectory?.identity ?? mimiDirectoryIdentity
+            mimiDirectoryCreatedByMimi = mimiDirectory?.createdByMimi
         }
 
         enum CodingKeys: String, CodingKey {
@@ -258,6 +267,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             case authorizedKeyEntry
             case authorizedKeyBody
             case authorizedKeyAddedLeadingNewline
+            case authorizedKeysOriginalEndedWithCR
             case residualAuthorizedKeyBodies
             case managedHostAlias
             case managedUsername
@@ -272,6 +282,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             case pendingTransaction
             case pendingKeyIdentities
             case mimiDirectoryIdentity
+            case mimiDirectoryCreatedByMimi
             case mimiDirectoryQuarantine
         }
 
@@ -283,6 +294,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             authorizedKeyEntry = try container.decodeIfPresent(String.self, forKey: .authorizedKeyEntry)
             authorizedKeyBody = try container.decodeIfPresent(String.self, forKey: .authorizedKeyBody)
             authorizedKeyAddedLeadingNewline = try container.decodeIfPresent(Bool.self, forKey: .authorizedKeyAddedLeadingNewline) ?? false
+            authorizedKeysOriginalEndedWithCR = try container.decodeIfPresent(Bool.self, forKey: .authorizedKeysOriginalEndedWithCR)
             residualAuthorizedKeyBodies = try container.decodeIfPresent([String].self, forKey: .residualAuthorizedKeyBodies) ?? []
             managedHostAlias = try container.decodeIfPresent(String.self, forKey: .managedHostAlias)
             managedUsername = try container.decodeIfPresent(String.self, forKey: .managedUsername)
@@ -297,6 +309,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             pendingTransaction = try container.decodeIfPresent(PendingTransaction.self, forKey: .pendingTransaction)
             pendingKeyIdentities = try container.decodeIfPresent([String: FileIdentity].self, forKey: .pendingKeyIdentities)
             mimiDirectoryIdentity = try container.decodeIfPresent(FileIdentity.self, forKey: .mimiDirectoryIdentity)
+            mimiDirectoryCreatedByMimi = try container.decodeIfPresent(Bool.self, forKey: .mimiDirectoryCreatedByMimi)
             mimiDirectoryQuarantine = try container.decodeIfPresent(MimiDirectoryQuarantine.self, forKey: .mimiDirectoryQuarantine)
         }
 
@@ -395,7 +408,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                 pendingTransaction == nil &&
                 pendingKeyIdentities == nil &&
                 mimiDirectoryQuarantine == nil &&
-                mimiDirectoryIdentity == nil
+                ownedMimiDirectoryIdentity == nil
         }
     }
 
@@ -1123,7 +1136,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         // 生成 Ed25519 密钥对，校验后把文件 inode 与完整 WAL 落盘，绝不产生任何额外私钥副本。
         // =========================================================================
         let createdSSHDirectory = try ensureSSHDirectory()
-        let mimiDirectoryIdentity = try ensureMimiSSHDirectory()
+        let mimiDirectory = try ensureMimiSSHDirectoryRegistration()
 
         let plannedMimiConfigData = Data(candidateMimiConfigText.utf8)
         let plannedMimiConfigVersion = FileVersionFingerprint.from(data: plannedMimiConfigData)
@@ -1134,15 +1147,16 @@ struct CodexLocalSSHConfigurator: Sendable {
         do {
             let staged = try await stageFreshKeyPairAndPersistWAL(
                 plannedAuthorizedKeyAddedLeadingNewline: plannedAuthAddedLeadingNewline,
+                plannedAuthorizedKeysOriginalEndedWithCR: authSnapshot.data.last == 0x0D,
                 plannedUsername: trimmedUser,
                 plannedMimiConfigVersion: plannedMimiConfigVersion,
-                mimiDirectoryIdentity: mimiDirectoryIdentity
+                mimiDirectory: mimiDirectory
             )
             stagedKeyBundle = staged.bundle
             intentState = staged.intentState
         } catch {
-            if let mimiDirectoryIdentity {
-                try cleanupMimiDirectoryAfterStagingFailure(mimiDirectoryIdentity)
+            if mimiDirectory.createdByMimi {
+                try cleanupMimiDirectoryAfterStagingFailure(mimiDirectory.identity)
             }
             throw error
         }
@@ -1153,7 +1167,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         // =========================================================================
         var rollback = RollbackRecord(
             createdSSHDirectory: createdSSHDirectory,
-            mimiDirectoryIdentity: mimiDirectoryIdentity
+            mimiDirectory: mimiDirectory
         )
         var trackedStagedArtifact = stagedKeyBundle.artifact
         let persistStagedQuarantine: (StagedKeyArtifact) throws -> Void = { updated in
@@ -1182,7 +1196,8 @@ struct CodexLocalSSHConfigurator: Sendable {
                 mode: 0o600,
                 label: "~/.ssh/mimi/config",
                 invokeHook: true,
-                reportExistAsConcurrentModification: true
+                reportExistAsConcurrentModification: true,
+                expectedParent: mimiDirectory.identity
             )
             rollback.wroteMimiConfig = true
             rollback.writtenMimiConfigSnapshot = writtenMimiSnapshot
@@ -1236,11 +1251,12 @@ struct CodexLocalSSHConfigurator: Sendable {
                 mimiConfigVersion: plannedMimiConfigVersion,
                 managedKnownHosts: false,
                 knownHostsVersion: nil,
-                mimiDirectoryIdentity: mimiDirectoryIdentity
+                mimiDirectory: mimiDirectory
             )
 
             let composed = Self.appendAuthorizedKeyEntry(plannedAuthEntry, to: latestAuthText)
             nextState.authorizedKeyAddedLeadingNewline = composed.addedLeadingNewline
+            nextState.authorizedKeysOriginalEndedWithCR = latestAuthSnapshot.data.last == 0x0D
 
             let authTargetMode = Self.preservedSafeFileMode(existing: latestAuthSnapshot.mode, defaultMode: 0o600)
             let writtenAuthSnapshot = try writeFileAtomically(
@@ -1550,7 +1566,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         }
         let label = "~/.ssh/mimi/\(Self.knownHostsFileName)"
         guard let directory = try validateDirectoryIfPresent(mimiSSHDirectory, label: "~/.ssh/mimi"),
-              rollback.mimiDirectoryIdentity?.matches(directory) != false else {
+              rollback.mimiDirectory.identity.matches(directory) else {
             throw ConfigError.concurrentModification("~/.ssh/mimi 在提交主机信任文件前已消失或被替换。")
         }
         try ensureNotGroupOrWorldWritable(directory, label: "~/.ssh/mimi", reason: "请核对目录权限后重试。")
@@ -1585,6 +1601,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                 state.authorizedKeyEntry = pending.plannedAuthorizedKeyEntry
                 state.authorizedKeyBody = pending.plannedAuthorizedKeyBody
                 state.authorizedKeyAddedLeadingNewline = pending.authorizedKeyAddedLeadingNewline
+                state.authorizedKeysOriginalEndedWithCR = pending.authorizedKeysOriginalEndedWithCR
             }
             if state.managedHostAlias == nil {
                 state.managedHostAlias = pending.plannedHostAlias
@@ -1608,24 +1625,14 @@ struct CodexLocalSSHConfigurator: Sendable {
 
         var errors: [ConfigError] = []
 
-        var sshDirectorySafe = true
-        do {
-            if let sshDirInfo = try validateDirectoryIfPresent(sshDirectory, label: "~/.ssh") {
-                try ensureNotGroupOrWorldWritable(
-                    sshDirInfo,
-                    label: "~/.ssh",
-                    reason: "请先手工核对目录内容并在终端执行 chmod 700 ~/.ssh 后再试。"
-                )
-            }
-        } catch let error as ConfigError {
+        switch Result(catching: { try authorizedKeysParentIdentityForRemoval() }) {
+        case .failure(let error as ConfigError):
             errors.append(error)
-            sshDirectorySafe = false
-        } catch {
+        case .failure(let error):
             errors.append(.fileOperationFailed(error.localizedDescription))
-            sshDirectorySafe = false
-        }
-
-        if sshDirectorySafe {
+        case .success(let sshDirectoryIdentity):
+            // 密钥子项的清理可能独立成功，授权核验失败时仍需保留用于重试的公钥主体。
+            state.authorizedKeyBody = state.effectiveAuthorizedKeyBody
             // 必须先恢复实际换下的授权文件，否则仅删 Mimi 行可能让外部已撤销的旧授权继续生效。
             var swapJournalCommitUncertain = false
             let journalSwap: AuthorizedKeysSwapJournal = { identity, artifact in
@@ -1663,8 +1670,8 @@ struct CodexLocalSSHConfigurator: Sendable {
             do {
                 // 隔离中的原目录可能仍需还原，先恢复账本再判断公开路径是否缺失。
                 if let quarantine = state.mimiDirectoryQuarantine {
-                    guard let identity = state.mimiDirectoryIdentity else {
-                        throw ConfigError.fileOperationFailed("Mimi 目录隔离记录缺少原目录身份。")
+                    guard let identity = state.ownedMimiDirectoryIdentity else {
+                        throw ConfigError.fileOperationFailed("Mimi 目录隔离记录缺少可清理的原目录身份。")
                     }
                     _ = try removeOwnedMimiSSHDirectoryIfEmpty(identity, quarantine: quarantine, journal: journalMimiDirectory)
                     state.mimiDirectoryQuarantine = nil
@@ -1722,38 +1729,30 @@ struct CodexLocalSSHConfigurator: Sendable {
             revokeAuthorization: do {
                 guard swapRecovery.canRevoke else { break revokeAuthorization }
                 let trackedBodies = state.allTrackedAuthorizedKeyBodies
-                let hasTrackedAuthorization = state.authorizedKeyEntry != nil || !trackedBodies.isEmpty
-                switch try probePath(authorizedKeysURL, label: "authorized_keys") {
-                case .missing:
-                    if hasTrackedAuthorization { try syncAuthorizedKeysDirectory() }
-                    if state.authorizedKeysSwaps.isEmpty {
-                        state.authorizedKeyEntry = nil
-                        state.authorizedKeyBody = nil
-                        state.authorizedKeyAddedLeadingNewline = false
-                        state.residualAuthorizedKeyBodies = []
-                    }
-                case .present:
+                guard state.authorizedKeyEntry != nil || !trackedBodies.isEmpty else {
                     try validateRegularFileIfPresent(authorizedKeysURL, label: "authorized_keys")
-                    if hasTrackedAuthorization {
-                        let outcome = try removeTrackedAuthorizedEntry(
-                            entry: state.authorizedKeyEntry,
-                            expectedKeyBody: state.effectiveAuthorizedKeyBody,
-                            addedLeadingNewline: state.authorizedKeyAddedLeadingNewline,
-                            trackedBodies: trackedBodies,
-                            journalAuthorizedKeysSwap: journalSwap
-                        )
-                        if state.authorizedKeysSwaps.isEmpty {
-                            state.authorizedKeyEntry = nil
-                            state.authorizedKeyAddedLeadingNewline = false
-                            state.authorizedKeyBody = outcome.residualBodies.first
-                        }
-                        state.residualAuthorizedKeyBodies = outcome.residualBodies
-                        if !outcome.residualBodies.isEmpty {
-                            throw ConfigError.conflictingAuthorizedKey(
-                                "~/.ssh/authorized_keys 中仍存在同公钥的其他授权行（Mimi 标记行已清理或已被修改），已保留其他行与撤销记录，请手工核对。"
-                            )
-                        }
-                    }
+                    break revokeAuthorization
+                }
+                let residualBodies = try removeTrackedAuthorizedEntry(
+                    entry: state.authorizedKeyEntry,
+                    expectedKeyBody: state.effectiveAuthorizedKeyBody,
+                    addedLeadingNewline: state.authorizedKeyAddedLeadingNewline,
+                    originalEndedWithCR: state.authorizedKeysOriginalEndedWithCR ?? false,
+                    trackedBodies: trackedBodies,
+                    parentIdentity: sshDirectoryIdentity,
+                    journalAuthorizedKeysSwap: journalSwap
+                )
+                if state.authorizedKeysSwaps.isEmpty {
+                    state.authorizedKeyEntry = nil
+                    state.authorizedKeyAddedLeadingNewline = false
+                    state.authorizedKeyBody = residualBodies.first
+                    if residualBodies.isEmpty { state.authorizedKeysOriginalEndedWithCR = nil }
+                }
+                state.residualAuthorizedKeyBodies = residualBodies
+                if !residualBodies.isEmpty {
+                    throw ConfigError.conflictingAuthorizedKey(
+                        "~/.ssh/authorized_keys 中仍存在同公钥的其他授权行（Mimi 标记行已清理或已被修改），已保留其他行与撤销记录，请手工核对。"
+                    )
                 }
             } catch let crash as SimulatedHardCrashError {
                 throw crash
@@ -1931,7 +1930,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                 }
             }
 
-            if mimiDirSafe, let identity = state.mimiDirectoryIdentity {
+            if mimiDirSafe, let identity = state.ownedMimiDirectoryIdentity {
                 do {
                     let result = try removeOwnedMimiSSHDirectoryIfEmpty(identity, quarantine: nil, journal: journalMimiDirectory)
                     state.mimiDirectoryQuarantine = nil

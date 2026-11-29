@@ -521,23 +521,33 @@ extension CodexLocalSSHConfigurator {
         return false
     }
 
-    struct AuthorizedKeysRemovalOutcome {
-        let removedAny: Bool
-        let residualBodies: [String]
+    func authorizedKeysParentIdentityForRemoval() throws -> FileIdentity? {
+        guard let info = try validateDirectoryIfPresent(sshDirectory, label: "~/.ssh") else { return nil }
+        try ensureNotGroupOrWorldWritable(
+            info,
+            label: "~/.ssh",
+            reason: "请先手工核对目录内容并在终端执行 chmod 700 ~/.ssh 后再试。"
+        )
+        return FileIdentity(dev: info.dev, ino: info.ino)
     }
 
-    func removeTrackedAuthorizedEntry(
-        entry: String?,
-        expectedKeyBody: String?,
-        addedLeadingNewline: Bool,
-        trackedBodies: [String],
-        journalAuthorizedKeysSwap: @escaping AuthorizedKeysSwapJournal
-    ) throws -> AuthorizedKeysRemovalOutcome {
-        let snapshot = try captureSnapshot(of: authorizedKeysURL, label: "~/.ssh/authorized_keys")
-        guard snapshot.exists else {
-            try syncAuthorizedKeysDirectory()
-            return AuthorizedKeysRemovalOutcome(removedAny: false, residualBodies: [])
+    private func captureActiveAuthorizedKeys(parentIdentity: FileIdentity?) throws -> FileSnapshot {
+        let label = "~/.ssh/authorized_keys"
+        let parentChanged = ConfigError.concurrentModification("~/.ssh 在撤销授权期间已被替换，已保留撤销记录。")
+        guard try authorizedKeysParentIdentityForRemoval() == parentIdentity else { throw parentChanged }
+        guard let parentIdentity else { return .missing }
+        let parentFD = try openVerifiedParentDirectoryFD(for: authorizedKeysURL, label: label)
+        defer { Darwin.close(parentFD) }
+        var parent = stat()
+        guard Darwin.fstat(parentFD, &parent) == 0, parentIdentity.matches(parent) else {
+            throw parentChanged
         }
+        let name = authorizedKeysURL.lastPathComponent
+        let snapshot = try captureSnapshot(inDirectoryFD: parentFD, fileName: name, label: label)
+        guard try authorizedKeysSwapEntry(in: parentFD, name: name) == snapshot.info else {
+            throw ConfigError.concurrentModification("\(label) 在读取期间已被修改，已保留撤销记录。")
+        }
+        guard try authorizedKeysParentIdentityForRemoval() == parentIdentity else { throw parentChanged }
         if let info = snapshot.info {
             try ensureNotGroupOrWorldWritable(
                 info,
@@ -545,31 +555,44 @@ extension CodexLocalSSHConfigurator {
                 reason: "请先手工核对授权条目并在终端执行 chmod 600 ~/.ssh/authorized_keys 后再试。"
             )
         }
-        let content = try decodeUTF8(snapshot.data, label: "~/.ssh/authorized_keys")
-        var working = content
-        var removedAny = false
+        return snapshot
+    }
 
-        if let entry, let keyBody = expectedKeyBody ?? Self.parseAuthorizedKeyLine(entry)?.keyBody {
-            let result = Self.removeExactAuthorizedKeyEntry(
+    func removeTrackedAuthorizedEntry(
+        entry: String?,
+        expectedKeyBody: String?,
+        addedLeadingNewline: Bool,
+        originalEndedWithCR: Bool,
+        trackedBodies: [String],
+        parentIdentity: FileIdentity?,
+        journalAuthorizedKeysSwap: @escaping AuthorizedKeysSwapJournal
+    ) throws -> [String] {
+        let label = "~/.ssh/authorized_keys"
+        let snapshot = try captureActiveAuthorizedKeys(parentIdentity: parentIdentity)
+        let content = try decodeUTF8(snapshot.data, label: label)
+
+        func removingTrackedEntry(from text: String) -> (text: String, removed: Bool) {
+            guard let entry, let keyBody = expectedKeyBody ?? Self.parseAuthorizedKeyLine(entry)?.keyBody else {
+                return (text, false)
+            }
+            return Self.removeExactAuthorizedKeyEntry(
                 entry,
                 expectedKeyBody: keyBody,
                 addedLeadingNewline: addedLeadingNewline,
-                from: working
+                originalEndedWithCR: originalEndedWithCR,
+                from: text
             )
-            if result.removed {
-                working = result.text
-                removedAny = true
-            }
         }
 
-        if removedAny {
+        let removal = removingTrackedEntry(from: content)
+        if removal.removed {
             let targetMode = Self.preservedSafeFileMode(existing: snapshot.mode, defaultMode: 0o600)
             _ = try writeFileAtomically(
-                Data(working.utf8),
+                Data(removal.text.utf8),
                 to: authorizedKeysURL,
                 mode: targetMode,
                 expectedSnapshot: snapshot,
-                label: "~/.ssh/authorized_keys",
+                label: label,
                 revokingAuthorization: true,
                 journalAuthorizedKeysSwap: journalAuthorizedKeysSwap
             )
@@ -578,8 +601,12 @@ extension CodexLocalSSHConfigurator {
         // 重试可能看到上次已改名但尚未同步的结果，文件无需改写时也要等待目录持久化。
         try syncAuthorizedKeysDirectory()
 
-        // 共用按公钥残留检查：即便精确 Mimi 标记行已删，只要同公钥还有其他授权行就必须保留记录并报告冲突！
-        let residuals = Self.findResidualAuthorizedKeyBodies(trackedBodies, in: working)
-        return AuthorizedKeysRemovalOutcome(removedAny: removedAny, residualBodies: residuals)
+        // 交换可能在已换走的 .ssh 上成功，必须从当前路径确认撤销才可清账。
+        let active = try captureActiveAuthorizedKeys(parentIdentity: parentIdentity)
+        let activeContent = try decodeUTF8(active.data, label: label)
+        guard !removingTrackedEntry(from: activeContent).removed else {
+            throw ConfigError.concurrentModification("\(label) 仍含托管授权行，已保留撤销记录。")
+        }
+        return Self.findResidualAuthorizedKeyBodies(trackedBodies, in: activeContent)
     }
 }

@@ -196,8 +196,13 @@ extension CodexLocalSSHConfigurator {
     }
 
     func ensureMimiSSHDirectory() throws -> FileIdentity? {
+        let directory = try ensureMimiSSHDirectoryRegistration()
+        return directory.createdByMimi ? directory.identity : nil
+    }
+
+    func ensureMimiSSHDirectoryRegistration() throws -> MimiDirectoryRegistration {
         let label = "~/.ssh/mimi"
-        if try existingMimiSSHDirectoryIsSafe() { return nil }
+        if let identity = try existingMimiSSHDirectoryIdentity() { return (identity, false) }
         let parentFD = try openVerifiedParentDirectoryFD(for: mimiSSHDirectory, label: label)
         defer { Darwin.close(parentFD) }
         let name = Self.mimiDirectoryName
@@ -233,20 +238,22 @@ extension CodexLocalSSHConfigurator {
         }
         guard Darwin.renameatx_np(parentFD, stagingName, parentFD, name, UInt32(RENAME_EXCL)) == 0 else {
             let err = errno
-            if err == EEXIST, try existingMimiSSHDirectoryIsSafe() { return nil }
+            if err == EEXIST, let existing = try existingMimiSSHDirectoryIdentity() {
+                return (existing, false)
+            }
             throw ConfigError.fileOperationFailed("无法发布 \(label)：\(Self.posixErrorMessage(err))")
         }
         guard matchesDirectory(named: name) else {
             throw ConfigError.concurrentModification("\(label) 在发布后已被替换。")
         }
-        return identity
+        return (identity, true)
     }
 
-    private func existingMimiSSHDirectoryIsSafe() throws -> Bool {
+    private func existingMimiSSHDirectoryIdentity() throws -> FileIdentity? {
         let label = "~/.ssh/mimi"
-        guard let info = try validateDirectoryIfPresent(mimiSSHDirectory, label: label) else { return false }
+        guard let info = try validateDirectoryIfPresent(mimiSSHDirectory, label: label) else { return nil }
         try ensureNotGroupOrWorldWritable(info, label: label, reason: "请核对目录权限后重试。")
-        return true
+        return FileIdentity(dev: info.dev, ino: info.ino)
     }
 
     func ensureStateDirectory() throws {
@@ -293,7 +300,7 @@ extension CodexLocalSSHConfigurator {
     /// 撤销时固定实际核验的父目录，后续操作通过同一描述符访问子项。
     func openMimiDirectoryForRemoval(_ identity: FileIdentity?) throws -> MimiRemovalParent {
         let label = "~/.ssh/mimi"
-        guard try validateDirectoryIfPresent(mimiSSHDirectory, label: label) != nil else { return .missing }
+        guard let named = try validateDirectoryIfPresent(mimiSSHDirectory, label: label) else { return .missing }
         let fd = Darwin.open(mimiSSHDirectory.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
         guard fd >= 0 else {
             let err = errno
@@ -307,7 +314,8 @@ extension CodexLocalSSHConfigurator {
             throw ConfigError.fileOperationFailed("无法检查 \(label)：\(Self.posixErrorMessage())")
         }
         guard st.st_uid == Darwin.geteuid() else { throw ConfigError.unsafeFileSystemTarget(label) }
-        guard identity?.matches(st) != false else { return .replaced }
+        let expectedIdentity = identity ?? FileIdentity(dev: named.dev, ino: named.ino)
+        guard expectedIdentity.matches(st) else { return .replaced }
         try ensureNotGroupOrWorldWritable(
             LStatInfo(stat: st), label: label,
             reason: "请先手工核对目录内容并在终端执行 chmod 700 ~/.ssh/mimi 后再试。"

@@ -156,7 +156,7 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
     }
 
     func testRemovePreservesPreexistingAndReplacementMimiDirectoriesAndLegacyState() async throws {
-        for scenario in ["preexisting", "replacement", "legacy"] {
+        for scenario in ["preexisting", "replacement", "legacy", "legacy-owned"] {
             let home = tempHome.appendingPathComponent(scenario, isDirectory: true)
             let config = makeConfigurator(home: home, systemSSHConfigPath: nil)
             try FileManager.default.createDirectory(
@@ -171,21 +171,27 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
             var state = try XCTUnwrap(config.loadManagedState())
             switch scenario {
             case "preexisting":
-                XCTAssertNil(state.mimiDirectoryIdentity)
+                XCTAssertNotNil(state.mimiDirectoryIdentity)
+                XCTAssertEqual(state.mimiDirectoryCreatedByMimi, false)
             case "replacement":
                 let moved = home.appendingPathComponent("moved-mimi")
                 try FileManager.default.moveItem(at: config.mimiSSHDirectory, to: moved)
                 try FileManager.default.createDirectory(at: config.mimiSSHDirectory, withIntermediateDirectories: false)
             default:
                 XCTAssertNotNil(state.mimiDirectoryIdentity)
-                state.mimiDirectoryIdentity = nil
+                if scenario == "legacy" { state.mimiDirectoryIdentity = nil }
+                state.mimiDirectoryCreatedByMimi = nil
                 try config.saveManagedState(state)
                 let encoded = try String(contentsOf: config.stateFileURL, encoding: .utf8)
-                XCTAssertFalse(encoded.contains("mimiDirectoryIdentity"))
-                XCTAssertNil(try config.loadManagedState()?.mimiDirectoryIdentity)
+                XCTAssertFalse(encoded.contains("mimiDirectoryCreatedByMimi"))
+                XCTAssertEqual(try config.loadManagedState()?.ownedMimiDirectoryIdentity, state.mimiDirectoryIdentity)
             }
             try await config.remove()
-            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: config.mimiSSHDirectory.path), [], scenario)
+            if scenario == "legacy-owned" {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: config.mimiSSHDirectory.path))
+            } else {
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: config.mimiSSHDirectory.path), [], scenario)
+            }
             XCTAssertNil(try config.loadManagedState())
         }
     }
