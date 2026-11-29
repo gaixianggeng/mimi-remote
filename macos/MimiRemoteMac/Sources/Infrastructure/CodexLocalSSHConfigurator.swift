@@ -561,6 +561,7 @@ struct CodexLocalSSHConfigurator: Sendable {
     let afterStageQuarantineMove: CommitHook?
     let afterFileQuarantineMove: CommitHook?
     let simulateUnlinkFailure: (@Sendable (_ label: String) -> Bool)?
+    let simulateRecoveredPublicationReadFailure: (@Sendable () -> Bool)?
     let simulateSwapBackFailure: (@Sendable (_ label: String) -> Bool)?
     let simulateSyncFailure: (@Sendable (_ label: String, _ target: SyncTarget) -> Bool)?
     let injectMetadataPreservationError: (@Sendable (_ label: String) -> String?)?
@@ -578,6 +579,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         afterStageQuarantineMove: CommitHook? = nil,
         afterFileQuarantineMove: CommitHook? = nil,
         simulateUnlinkFailure: (@Sendable (_ label: String) -> Bool)? = nil,
+        simulateRecoveredPublicationReadFailure: (@Sendable () -> Bool)? = nil,
         simulateSwapBackFailure: (@Sendable (_ label: String) -> Bool)? = nil,
         simulateSyncFailure: (@Sendable (_ label: String, _ target: SyncTarget) -> Bool)? = nil,
         injectMetadataPreservationError: (@Sendable (_ label: String) -> String?)? = nil,
@@ -598,6 +600,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         self.afterStageQuarantineMove = afterStageQuarantineMove
         self.afterFileQuarantineMove = afterFileQuarantineMove
         self.simulateUnlinkFailure = simulateUnlinkFailure
+        self.simulateRecoveredPublicationReadFailure = simulateRecoveredPublicationReadFailure
         self.simulateSwapBackFailure = simulateSwapBackFailure
         self.simulateSyncFailure = simulateSyncFailure
         self.injectMetadataPreservationError = injectMetadataPreservationError
@@ -1679,10 +1682,11 @@ struct CodexLocalSSHConfigurator: Sendable {
                 state.quarantinedFileArtifacts = remainingQuarantined
             }
 
-            // 1. 优先撤销 authorized_keys：仅删带 Mimi 标记的精确行，并检查同公钥残留。
-            do {
+            // 1. 优先撤销 authorized_keys：读取失败时保留账本，等待下次核验后再改写授权。
+            revokeAuthorization: do {
+                guard canRemoveTrackedAuthorization else { break revokeAuthorization }
                 let trackedBodies = state.allTrackedAuthorizedKeyBodies
-                let hasTrackedAuthorization = canRemoveTrackedAuthorization && (state.authorizedKeyEntry != nil || !trackedBodies.isEmpty)
+                let hasTrackedAuthorization = state.authorizedKeyEntry != nil || !trackedBodies.isEmpty
                 switch try probePath(authorizedKeysURL, label: "authorized_keys") {
                 case .missing:
                     if hasTrackedAuthorization { try syncAuthorizedKeysDirectory() }
