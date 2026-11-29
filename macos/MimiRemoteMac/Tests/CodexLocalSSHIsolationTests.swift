@@ -436,11 +436,28 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         try await assertAuthorizedKeysSwapRecovery(failSwapBack: false)
     }
 
-    private func assertAuthorizedKeysSwapRecovery(failSwapBack: Bool) async throws {
+    func testAuthorizedKeysSwapRecoveryPreservesLaterEdit() async throws {
+        try await assertAuthorizedKeysSwapRecovery(failSwapBack: true, laterChange: .edit)
+    }
+
+    func testAuthorizedKeysSwapRecoveryPreservesLaterDeletion() async throws {
+        try await assertAuthorizedKeysSwapRecovery(failSwapBack: true, laterChange: .delete)
+    }
+
+    private enum LaterAuthorizedKeysChange {
+        case edit
+        case delete
+    }
+
+    private func assertAuthorizedKeysSwapRecovery(
+        failSwapBack: Bool,
+        laterChange: LaterAuthorizedKeysChange? = nil
+    ) async throws {
         let restarted = makeConfigurator()
         let authLabel = "~/.ssh/authorized_keys"
-        let original = "# original authorization file\n"
-        let external = original + "# external update\n"
+        let external = "# external authorization file\n"
+        let revoked = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH old@host\n"
+        let original = external + revoked
         try FileManager.default.createDirectory(at: restarted.sshDirectory, withIntermediateDirectories: true)
         try original.write(to: restarted.authorizedKeysURL, atomically: true, encoding: .utf8)
         let failing = makeConfigurator(
@@ -463,7 +480,9 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
             }
         }
 
-        let pending = try XCTUnwrap(restarted.loadManagedState()?.pendingTransaction)
+        let state = try XCTUnwrap(restarted.loadManagedState())
+        let pending = try XCTUnwrap(state.pendingTransaction)
+        let swap = try XCTUnwrap(state.authorizedKeysSwap)
         XCTAssertEqual(pending.publicKeyBody, try XCTUnwrap(restarted.readPublicKeyBody()))
         XCTAssertEqual(pending.plannedAuthorizedKeyBody, pending.publicKeyBody)
         let published = original + pending.plannedAuthorizedKeyEntry + "\n"
@@ -472,12 +491,44 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         ).filter { $0.lastPathComponent.hasPrefix(".mimi-cas-") }
         XCTAssertEqual(stages.count, 1)
         let preserved = try XCTUnwrap(stages.first).appendingPathComponent("item")
+        XCTAssertEqual(swap.directoryName, preserved.deletingLastPathComponent().lastPathComponent)
         XCTAssertEqual(try String(contentsOf: restarted.authorizedKeysURL, encoding: .utf8), failSwapBack ? published : external)
         XCTAssertEqual(try String(contentsOf: preserved, encoding: .utf8), failSwapBack ? external : published)
 
+        if let laterChange {
+            let later = external + "# later external edit\n"
+            switch laterChange {
+            case .edit:
+                try (later + pending.plannedAuthorizedKeyEntry + "\n").write(
+                    to: restarted.authorizedKeysURL, atomically: false, encoding: .utf8
+                )
+            case .delete:
+                try FileManager.default.removeItem(at: restarted.authorizedKeysURL)
+            }
+            do {
+                try await restarted.remove()
+                XCTFail("无法确认先前隔离版本已合并时，撤销必须报告冲突")
+            } catch let error as CodexLocalSSHConfigurator.ConfigError {
+                guard case .swapRecoveryUnconfirmed = error else { return XCTFail("未报告授权交换冲突：\(error)") }
+            }
+            switch laterChange {
+            case .edit:
+                XCTAssertEqual(try String(contentsOf: restarted.authorizedKeysURL, encoding: .utf8), later)
+            case .delete:
+                XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.authorizedKeysURL.path))
+            }
+            XCTAssertEqual(try String(contentsOf: preserved, encoding: .utf8), external)
+            XCTAssertEqual(try restarted.loadManagedState()?.authorizedKeysSwap, swap)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.publicKeyURL.path))
+            return
+        }
+
+        let externalURL = failSwapBack ? preserved : restarted.authorizedKeysURL
+        let externalInfo = try XCTUnwrap(restarted.captureSnapshot(of: externalURL).info)
         try await restarted.remove()
-        XCTAssertEqual(try String(contentsOf: restarted.authorizedKeysURL, encoding: .utf8), failSwapBack ? original : external)
-        XCTAssertEqual(try String(contentsOf: preserved, encoding: .utf8), failSwapBack ? external : published)
+        XCTAssertEqual(try String(contentsOf: restarted.authorizedKeysURL, encoding: .utf8), external)
+        XCTAssertEqual(try restarted.captureSnapshot(of: restarted.authorizedKeysURL).info?.ino, externalInfo.ino)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: preserved.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.publicKeyURL.path))
         XCTAssertNil(try restarted.loadManagedState())
     }

@@ -101,6 +101,20 @@ struct CodexLocalSSHConfigurator: Sendable {
         var fileVersion: FileVersionFingerprint
     }
 
+    /// `~/.ssh/<directoryName>/item` 记录实际换下的目录项。发布指纹同时辨认内容、inode 和访问元数据。
+    struct AuthorizedKeysSwapArtifact: Codable, Equatable, Sendable {
+        let directoryName: String
+        let directoryIdentity: FileIdentity
+        let publishedInfo: LStatInfo
+        let publishedVersion: FileVersionFingerprint
+        let publishedAccessVersion: FileVersionFingerprint
+
+        func matchesPublication(_ snapshot: FileSnapshot) throws -> Bool {
+            guard snapshot.info == publishedInfo, publishedVersion.matches(data: snapshot.data) else { return false }
+            return try publishedAccessVersion == CodexLocalSSHConfigurator.authorizedKeysAccessVersion(snapshot)
+        }
+    }
+
     /// 首次配置写入前落盘的预写事务意图（WAL）：保证首次配置在任意写盘点被强杀后，重启仍能识别归属并安全撤销。
     struct PendingTransaction: Codable, Equatable, Sendable {
         var transactionID: String
@@ -138,6 +152,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         var stagedKeyArtifacts: [StagedKeyArtifact] = []
         /// 隔离删除前已入账的单文件隔离记录，确保崩溃或 `unlink` 失败后重试能回收滞留隔离文件。
         var quarantinedFileArtifacts: [QuarantinedFileArtifact] = []
+        var authorizedKeysSwap: AuthorizedKeysSwapArtifact?
         var pendingTransaction: PendingTransaction?
 
         init(
@@ -195,6 +210,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             case knownHostsConflict
             case stagedKeyArtifacts
             case quarantinedFileArtifacts
+            case authorizedKeysSwap
             case pendingTransaction
         }
 
@@ -216,6 +232,7 @@ struct CodexLocalSSHConfigurator: Sendable {
             knownHostsConflict = try container.decodeIfPresent(Bool.self, forKey: .knownHostsConflict) ?? false
             stagedKeyArtifacts = try container.decodeIfPresent([StagedKeyArtifact].self, forKey: .stagedKeyArtifacts) ?? []
             quarantinedFileArtifacts = try container.decodeIfPresent([QuarantinedFileArtifact].self, forKey: .quarantinedFileArtifacts) ?? []
+            authorizedKeysSwap = try container.decodeIfPresent(AuthorizedKeysSwapArtifact.self, forKey: .authorizedKeysSwap)
             pendingTransaction = try container.decodeIfPresent(PendingTransaction.self, forKey: .pendingTransaction)
         }
 
@@ -310,6 +327,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                 !knownHostsConflict &&
                 stagedKeyArtifacts.isEmpty &&
                 quarantinedFileArtifacts.isEmpty &&
+                authorizedKeysSwap == nil &&
                 pendingTransaction == nil
         }
     }
@@ -601,7 +619,8 @@ struct CodexLocalSSHConfigurator: Sendable {
             if !state.isEmpty {
                 result.hasPersistedManagedState = true
             }
-            if state.pendingTransaction != nil || !state.stagedKeyArtifacts.isEmpty || !state.quarantinedFileArtifacts.isEmpty {
+            if state.pendingTransaction != nil || state.authorizedKeysSwap != nil ||
+                !state.stagedKeyArtifacts.isEmpty || !state.quarantinedFileArtifacts.isEmpty {
                 result.hasPendingTransaction = true
             }
             if state.knownHostsConflict || state.mimiConfigConflict {
@@ -1146,7 +1165,11 @@ struct CodexLocalSSHConfigurator: Sendable {
                 to: authorizedKeysURL,
                 mode: authTargetMode,
                 expectedSnapshot: latestAuthSnapshot,
-                label: "~/.ssh/authorized_keys"
+                label: "~/.ssh/authorized_keys",
+                journalAuthorizedKeysSwap: { artifact in
+                    intentState.authorizedKeysSwap = artifact
+                    try saveManagedState(intentState, invokeHook: false)
+                }
             )
             rollback.wroteAuthorizedKeys = true
             rollback.originalAuthSnapshot = latestAuthSnapshot
@@ -1288,7 +1311,8 @@ struct CodexLocalSSHConfigurator: Sendable {
         knownHostsSnapshot: FileSnapshot,
         verifyConnection: Bool
     ) async throws {
-        if previousState.pendingTransaction != nil || !previousState.stagedKeyArtifacts.isEmpty || !previousState.quarantinedFileArtifacts.isEmpty {
+        if previousState.pendingTransaction != nil || previousState.authorizedKeysSwap != nil ||
+            !previousState.stagedKeyArtifacts.isEmpty || !previousState.quarantinedFileArtifacts.isEmpty {
             throw ConfigError.conflictingKeyFiles(
                 "检测到上次本机 SSH 配置未完成或存在残留暂存/隔离记录，请先点击「移除本机 SSH 配置」清理后再重新配置。"
             )
@@ -1449,6 +1473,97 @@ struct CodexLocalSSHConfigurator: Sendable {
         rollback.knownHostsMutation = .created(writtenSnapshot: writtenSnapshot)
     }
 
+    static func authorizedKeysAccessVersion(_ snapshot: FileSnapshot) throws -> FileVersionFingerprint {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return .from(data: try encoder.encode(snapshot.metadata))
+    }
+
+    // 原子换回后复核实际退入隔离目录的条目。若再次竞争，尽量无损换回较新的用户版本。
+    // 返回 false 时，调用方应保留冲突和账本。原路径缺失时绝不重新创建。
+    func recoverAuthorizedKeysSwap(_ artifact: AuthorizedKeysSwapArtifact, parentFD: Int32, stageFD: Int32) throws -> Bool {
+        let label = "~/.ssh/authorized_keys"
+        let name = authorizedKeysURL.lastPathComponent
+        let active = try captureSnapshot(inDirectoryFD: parentFD, fileName: name, label: label)
+        var staged = try captureSnapshot(inDirectoryFD: stageFD, fileName: "item", label: artifact.directoryName)
+        let activeIsPublication = try artifact.matchesPublication(active)
+        if activeIsPublication {
+            guard staged.exists, try !artifact.matchesPublication(staged) else {
+                throw ConfigError.swapRecoveryUnconfirmed("在 ~/.ssh/\(artifact.directoryName)/item 找不到此前的授权文件。")
+            }
+            guard Darwin.renameatx_np(stageFD, "item", parentFD, name, UInt32(RENAME_SWAP)) == 0 else {
+                let err = errno
+                if err == ENOENT {
+                    let current = try captureSnapshot(inDirectoryFD: parentFD, fileName: name, label: label)
+                    if try !artifact.matchesPublication(current) { return false }
+                }
+                throw ConfigError.swapRecoveryUnconfirmed("换回隔离的授权文件失败：\(Self.posixErrorMessage(err))")
+            }
+            let displaced = staged
+            let moved = try? captureSnapshot(inDirectoryFD: stageFD, fileName: "item", label: artifact.directoryName)
+            guard let moved, try artifact.matchesPublication(moved) else {
+                let current = try captureSnapshot(inDirectoryFD: parentFD, fileName: name, label: label)
+                if Self.snapshotsMatch(displaced, current) {
+                    _ = Darwin.renameatx_np(stageFD, "item", parentFD, name, UInt32(RENAME_SWAP))
+                }
+                try syncCommittedDirectory(stageFD, label: artifact.directoryName)
+                try syncCommittedDirectory(parentFD, label: label)
+                return false
+            }
+            staged = moved
+        } else if staged.exists, try !artifact.matchesPublication(staged) {
+            return false
+        }
+        try syncCommittedDirectory(stageFD, label: artifact.directoryName)
+        try syncCommittedDirectory(parentFD, label: label)
+        if staged.exists {
+            let currentStaged = try captureSnapshot(inDirectoryFD: stageFD, fileName: "item", label: artifact.directoryName)
+            guard try artifact.matchesPublication(currentStaged),
+                  Darwin.unlinkat(stageFD, "item", 0) == 0 else { return false }
+            try syncCommittedDirectory(stageFD, label: artifact.directoryName)
+        }
+        return true
+    }
+
+    private func recoverAuthorizedKeysSwap(_ artifact: AuthorizedKeysSwapArtifact) throws -> Bool {
+        let prefix = ".mimi-cas-"
+        let name = artifact.directoryName
+        let label = "~/.ssh/authorized_keys"
+        guard name.hasPrefix(prefix), UUID(uuidString: String(name.dropFirst(prefix.count))) != nil else {
+            throw ConfigError.swapRecoveryUnconfirmed("授权交换账本中的隔离目录名无效，请手工核对。")
+        }
+        if case .missing = try probePath(sshDirectory, label: "~/.ssh") {
+            try syncAuthorizedKeysDirectory()
+            return true
+        }
+        let parentFD = try openVerifiedParentDirectoryFD(for: authorizedKeysURL, label: label)
+        defer { Darwin.close(parentFD) }
+        let stageFD = Darwin.openat(parentFD, name, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+        if stageFD < 0, errno == ENOENT {
+            let active = try captureSnapshot(inDirectoryFD: parentFD, fileName: authorizedKeysURL.lastPathComponent, label: label)
+            guard try !artifact.matchesPublication(active) else {
+                throw ConfigError.swapRecoveryUnconfirmed("缺少授权交换隔离目录 ~/.ssh/\(name)，无法恢复此前的授权文件。")
+            }
+            try syncCommittedDirectory(parentFD, label: label)
+            return true
+        }
+        guard stageFD >= 0 else {
+            throw ConfigError.swapRecoveryUnconfirmed("无法打开授权交换隔离目录 ~/.ssh/\(name)，请手工核对。")
+        }
+        defer { Darwin.close(stageFD) }
+        var st = stat()
+        guard Darwin.fstat(stageFD, &st) == 0, st.st_uid == Darwin.geteuid(),
+              (st.st_mode & 0o7777) == 0o700, artifact.directoryIdentity.matches(st) else {
+            throw ConfigError.swapRecoveryUnconfirmed("授权交换隔离目录 ~/.ssh/\(name) 与账本不符，请手工核对。")
+        }
+        guard try recoverAuthorizedKeysSwap(artifact, parentFD: parentFD, stageFD: stageFD) else { return false }
+        guard Darwin.fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              artifact.directoryIdentity.matches(st) else { return false }
+        guard Darwin.unlinkat(parentFD, name, AT_REMOVEDIR) == 0 else { return false }
+        try syncCommittedDirectory(parentFD, label: label)
+        return true
+    }
+
     private func removeLocked() async throws {
         // 先独立校验并读取状态文件，不被 ~/.ssh/mimi 异常阻断授权撤销。
         try validateStateDirectoryAndStateFile()
@@ -1507,6 +1622,26 @@ struct CodexLocalSSHConfigurator: Sendable {
         }
 
         if sshDirectorySafe {
+            // 必须先恢复实际换下的授权文件，否则仅删 Mimi 行可能让外部已撤销的旧授权继续生效。
+            var canRemoveTrackedAuthorization = true
+            if let artifact = state.authorizedKeysSwap {
+                do {
+                    if try recoverAuthorizedKeysSwap(artifact) {
+                        state.authorizedKeysSwap = nil
+                    } else {
+                        errors.append(.swapRecoveryUnconfirmed(
+                            "无法解决 ~/.ssh/authorized_keys 的交换冲突，请核对隔离目录 ~/.ssh/\(artifact.directoryName) 与当前授权文件。"
+                        ))
+                    }
+                } catch let error as ConfigError {
+                    canRemoveTrackedAuthorization = false
+                    errors.append(error)
+                } catch {
+                    canRemoveTrackedAuthorization = false
+                    errors.append(.fileOperationFailed(error.localizedDescription))
+                }
+            }
+
             let persistQuarantinedFile: (QuarantinedFileArtifact) throws -> Void = { artifact in
                 if !state.quarantinedFileArtifacts.contains(artifact) {
                     state.quarantinedFileArtifacts.append(artifact)
@@ -1540,14 +1675,16 @@ struct CodexLocalSSHConfigurator: Sendable {
             // 1. 优先撤销 authorized_keys：仅删带 Mimi 标记的精确行，并检查同公钥残留。
             do {
                 let trackedBodies = state.allTrackedAuthorizedKeyBodies
-                let hasTrackedAuthorization = state.authorizedKeyEntry != nil || !trackedBodies.isEmpty
+                let hasTrackedAuthorization = canRemoveTrackedAuthorization && (state.authorizedKeyEntry != nil || !trackedBodies.isEmpty)
                 switch try probePath(authorizedKeysURL, label: "authorized_keys") {
                 case .missing:
                     if hasTrackedAuthorization { try syncAuthorizedKeysDirectory() }
-                    state.authorizedKeyEntry = nil
-                    state.authorizedKeyBody = nil
-                    state.authorizedKeyAddedLeadingNewline = false
-                    state.residualAuthorizedKeyBodies = []
+                    if state.authorizedKeysSwap == nil {
+                        state.authorizedKeyEntry = nil
+                        state.authorizedKeyBody = nil
+                        state.authorizedKeyAddedLeadingNewline = false
+                        state.residualAuthorizedKeyBodies = []
+                    }
                 case .present:
                     try validateRegularFileIfPresent(authorizedKeysURL, label: "authorized_keys")
                     if hasTrackedAuthorization {
@@ -1558,10 +1695,12 @@ struct CodexLocalSSHConfigurator: Sendable {
                             trackedBodies: trackedBodies
                         )
                         if outcome.residualBodies.isEmpty {
-                            state.authorizedKeyEntry = nil
-                            state.authorizedKeyBody = nil
-                            state.authorizedKeyAddedLeadingNewline = false
-                            state.residualAuthorizedKeyBodies = []
+                            if state.authorizedKeysSwap == nil {
+                                state.authorizedKeyEntry = nil
+                                state.authorizedKeyBody = nil
+                                state.authorizedKeyAddedLeadingNewline = false
+                                state.residualAuthorizedKeyBodies = []
+                            }
                         } else {
                             // 绝不丢失残留同公钥授权记录！
                             state.authorizedKeyEntry = nil

@@ -4,7 +4,7 @@ import Foundation
 extension CodexLocalSSHConfigurator {
     // MARK: - Safe POSIX File Operations, Tri-State Probing & Locking
 
-    struct LStatInfo: Equatable {
+    struct LStatInfo: Codable, Equatable, Sendable {
         let mode: mode_t
         let uid: uid_t
         let gid: gid_t
@@ -53,7 +53,7 @@ extension CodexLocalSSHConfigurator {
     }
 
     /// 单条扩展属性（按原始字节保存属性名，避免 Swift `String` Unicode 规范等价把 NFC/NFD 等不同字节属性名合并）。
-    struct RawExtendedAttribute: Equatable, Hashable {
+    struct RawExtendedAttribute: Codable, Equatable, Hashable {
         let rawName: Data
         let value: Data
 
@@ -75,7 +75,7 @@ extension CodexLocalSSHConfigurator {
     }
 
     /// 文件的扩展访问元数据（ACL 与按原始字节排序的扩展属性列表），用于替换已有 SSH 文件时完整保留访问控制或拒绝降级替换。
-    struct FileAccessMetadata: Equatable {
+    struct FileAccessMetadata: Codable, Equatable {
         let aclExternalData: Data?
         let xattrs: [RawExtendedAttribute]
 
@@ -1213,7 +1213,8 @@ extension CodexLocalSSHConfigurator {
         mode: mode_t,
         expectedSnapshot: FileSnapshot?,
         label: String,
-        invokeHook: Bool = true
+        invokeHook: Bool = true,
+        journalAuthorizedKeysSwap: ((AuthorizedKeysSwapArtifact?) throws -> Void)? = nil
     ) throws -> FileSnapshot {
         if let expectedSnapshot {
             if !expectedSnapshot.exists {
@@ -1232,7 +1233,8 @@ extension CodexLocalSSHConfigurator {
                 mode: mode,
                 expectedSnapshot: expectedSnapshot,
                 label: label,
-                invokeHook: invokeHook
+                invokeHook: invokeHook,
+                journalAuthorizedKeysSwap: journalAuthorizedKeysSwap
             )
         }
 
@@ -1271,7 +1273,8 @@ extension CodexLocalSSHConfigurator {
         mode: mode_t,
         expectedSnapshot: FileSnapshot,
         label: String,
-        invokeHook: Bool
+        invokeHook: Bool,
+        journalAuthorizedKeysSwap: ((AuthorizedKeysSwapArtifact?) throws -> Void)?
     ) throws -> FileSnapshot {
         let parentFD = try openVerifiedParentDirectoryFD(for: targetURL, label: label)
         defer { Darwin.close(parentFD) }
@@ -1324,9 +1327,46 @@ extension CodexLocalSSHConfigurator {
             try afterVerifyBeforeCommit(targetURL)
         }
 
+        var swapArtifact: AuthorizedKeysSwapArtifact?
+        if let journalAuthorizedKeysSwap {
+            var stageSt = stat()
+            guard Darwin.fstat(stageDirFD, &stageSt) == 0,
+                  stageSt.st_uid == Darwin.geteuid(), (stageSt.st_mode & 0o7777) == 0o700,
+                  let publishedInfo = writtenSnapshot.info else {
+                throw ConfigError.unsafeFileSystemTarget(stageDirName)
+            }
+            let artifact = try AuthorizedKeysSwapArtifact(
+                directoryName: stageDirName,
+                directoryIdentity: FileIdentity(dev: stageSt.st_dev, ino: stageSt.st_ino),
+                publishedInfo: publishedInfo,
+                publishedVersion: .from(data: writtenSnapshot.data),
+                publishedAccessVersion: Self.authorizedKeysAccessVersion(writtenSnapshot)
+            )
+            // 先同步隔离位置，再持久化账本。交换中断后必须能按记录找到实际换下的文件。
+            try syncDescriptor(stageDirFD, target: .directory, label: stageDirName)
+            try syncDescriptor(parentFD, target: .directory, label: stageDirName)
+            do {
+                try journalAuthorizedKeysSwap(artifact)
+            } catch ConfigError.committedDirectorySyncFailed(let detail) {
+                keepStageDir = true
+                throw ConfigError.committedDirectorySyncFailed(detail)
+            }
+            swapArtifact = artifact
+        }
+
+        func clearSwapJournal() throws {
+            do {
+                try journalAuthorizedKeysSwap?(nil)
+            } catch {
+                keepStageDir = true
+                throw ConfigError.swapRecoveryUnconfirmed("无法确认已清理 \(label) 的交换记录：\(error.localizedDescription)")
+            }
+        }
+
         // 原子交换：一次系统调用将目标换为新版本，同时把实际被换下的真实目录项保全在独占 0700 stageDirFD/item 中。
         if Darwin.renameatx_np(stageDirFD, "item", parentFD, targetName, UInt32(RENAME_SWAP)) != 0 {
             let err = errno
+            if swapArtifact != nil { try clearSwapJournal() }
             if err == ENOENT {
                 throw ConfigError.concurrentModification("\(label) 在原子替换瞬间已被外部删除。")
             }
@@ -1346,6 +1386,13 @@ extension CodexLocalSSHConfigurator {
         }
 
         if displacedMatches {
+            if swapArtifact != nil {
+                keepStageDir = true
+                try syncCommittedDirectory(stageDirFD, label: stageDirName)
+                try syncCommittedDirectory(parentFD, label: label)
+                try clearSwapJournal()
+                keepStageDir = false
+            }
             // 实际被换下的文件与预期快照完全一致，可以安全销毁旧版本。
             _ = Darwin.unlinkat(stageDirFD, "item", 0)
             itemPresentInStage = false
@@ -1355,6 +1402,23 @@ extension CodexLocalSSHConfigurator {
         // 交换已发布新版本。只有确认外部版本已换回且父目录已同步，才允许清理暂存项。
         keepStageDir = true
         let preservedPath = parentDir.appendingPathComponent(stageDirName).appendingPathComponent("item").path
+        if let swapArtifact {
+            if !(invokeHook && simulateSwapBackFailure?(label) == true) {
+                do {
+                    if try recoverAuthorizedKeysSwap(swapArtifact, parentFD: parentFD, stageFD: stageDirFD) {
+                        try clearSwapJournal()
+                        keepStageDir = false
+                    }
+                } catch let error as ConfigError {
+                    if case .committedDirectorySyncFailed = error { throw error }
+                    throw ConfigError.swapRecoveryUnconfirmed("无法确认已换回 \(label)，请核对 \(preservedPath)：\(error.localizedDescription)")
+                }
+                if !keepStageDir {
+                    throw ConfigError.concurrentModification("\(label) 在最终校验后被外部修改，已无损恢复外部版本。")
+                }
+            }
+            throw ConfigError.swapRecoveryUnconfirmed("无法确认已换回 \(label)，请核对已保全的 \(preservedPath)。")
+        }
         var curTargetSt = stat()
         if Darwin.fstatat(parentFD, targetName, &curTargetSt, AT_SYMLINK_NOFOLLOW) != 0 {
             if errno == ENOENT,
@@ -1451,7 +1515,7 @@ extension CodexLocalSSHConfigurator {
         }
     }
 
-    private func syncCommittedDirectory(_ fd: Int32, label: String) throws {
+    func syncCommittedDirectory(_ fd: Int32, label: String) throws {
         do {
             try syncDescriptor(fd, target: .directory, label: label)
         } catch ConfigError.fileOperationFailed(let detail) {
