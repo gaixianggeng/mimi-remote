@@ -59,23 +59,27 @@ func prepareAgentAppServerRuntimeWithFrontDoor(ctx context.Context, cfg config.C
 		if !config.SupportsManagedAppServer() {
 			return nil, fmt.Errorf("受管 app-server WebSocket 只支持 Windows 本机宿主")
 		}
-		process, err := appserver.StartManagedWebSocket(prepareCtx, appserver.ManagedWebSocketOptions{
+		return prepareManagedCodex(prepareCtx, appserver.ManagedWebSocketOptions{
 			CodexBin:    cfg.Codex.Bin,
 			Env:         cfg.Codex.Env,
 			Listen:      cfg.AppServer.Listen,
 			WSTokenFile: cfg.AppServer.WSTokenFile,
 		})
-		if err != nil {
-			return nil, err
-		}
-		if err := process.WaitReady(prepareCtx); err != nil {
-			_ = process.Shutdown(context.Background())
-			return nil, fmt.Errorf("本机 Codex app-server initialize 失败：%w", err)
-		}
-		result.transport = process
-		result.managedWS = process
 	default:
 		return nil, fmt.Errorf("当前 iPad 链路只支持 app_server.transport=ssh；macOS 与 Linux 另支持共享 local，Windows 另支持受管 ws")
+	}
+	return result, nil
+}
+
+func prepareManagedCodex(ctx context.Context, options appserver.ManagedWebSocketOptions) (*agentAppServerRuntime, error) {
+	process, err := appserver.StartManagedWebSocket(ctx, options)
+	if err != nil {
+		return nil, err
+	}
+	result := &agentAppServerRuntime{transport: process, managedWS: process}
+	if err := process.WaitReady(ctx); err != nil {
+		_ = result.shutdown()
+		return nil, fmt.Errorf("本机 Codex app-server initialize 失败：%w", err)
 	}
 	return result, nil
 }

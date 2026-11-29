@@ -31,6 +31,9 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if os.Getenv("MIMI_TEST_MANAGED_CODEX") == "1" {
+		os.Exit(runTestManagedCodex(os.Args[1:]))
+	}
 	for _, e := range os.Environ() {
 		key, _, _ := strings.Cut(e, "=")
 		if strings.HasPrefix(strings.ToUpper(key), "AGENTD_") || key == "CLAUDE_BRIDGE_CLAUDE_BIN" || key == "AGY_ADAPTER_AGY_BIN" {

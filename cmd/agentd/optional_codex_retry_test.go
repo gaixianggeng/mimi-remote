@@ -16,7 +16,7 @@ func TestOptionalCodexRetriesSSHPreparationOnDemand(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var attempts atomic.Int32
 		reachable := make(chan struct{})
-		s := newOptionalCodex(t.Context(), true, func(ctx context.Context) (*agentAppServerRuntime, error) {
+		s := newOptionalCodex(t.Context(), "ssh", func(ctx context.Context) (*agentAppServerRuntime, error) {
 			if attempts.Add(1) == 1 {
 				return nil, errors.New("SSH offline")
 			}
@@ -77,7 +77,7 @@ func TestOptionalCodexShutdownCancelsSSHRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var attempts atomic.Int32
 		stopped := make(chan struct{})
-		s := newOptionalCodex(t.Context(), true, func(ctx context.Context) (*agentAppServerRuntime, error) {
+		s := newOptionalCodex(t.Context(), "ssh", func(ctx context.Context) (*agentAppServerRuntime, error) {
 			if attempts.Add(1) == 1 {
 				return nil, errors.New("SSH offline")
 			}
@@ -114,7 +114,7 @@ func TestOptionalCodexShutdownCleansUpLatePreparation(t *testing.T) {
 			t.Fatal(err)
 		}
 		release := make(chan struct{})
-		s := newOptionalCodex(t.Context(), true, func(context.Context) (*agentAppServerRuntime, error) {
+		s := newOptionalCodex(t.Context(), "ssh", func(context.Context) (*agentAppServerRuntime, error) {
 			<-release // simulate a preparation step that ignores cancellation
 			return &agentAppServerRuntime{transport: transport}, nil
 		})
