@@ -29,6 +29,8 @@ def main():
         package, imports, tests = line.split("|")
         dependencies[package] = set(imports.split())
         test_imports[package] = tests.split()
+    # httpapi 的契约测试会构建并运行 agentd，go list 看不到这个子进程依赖。
+    test_imports.setdefault(f"{module}/internal/httpapi", []).append(f"{module}/cmd/agentd")
 
     changed = set()
     targets = set()

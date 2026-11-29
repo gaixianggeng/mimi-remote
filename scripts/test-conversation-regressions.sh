@@ -89,6 +89,7 @@ echo "==> iOS conversation regressions"
 # - ConversationQuestionReplyTests：Desktop 异步提问答复的结构化投影，以及实时、重进和分页历史的一致顺序。
 # - MarkdownRenderingTests：proposed_plan 流式和完整渲染。
 # - PairingLinkTests：Endpoint allowlist、ATS 传输策略、Host capability 隔离和 stale lease。
+# - PairingErrorMapperTests：首次引导 v1 配对错误契约、媒体类型主版本校验与公开字段边界。
 # - HostSwitchSlowHandshakeTests：一台电脑握手挂起时可改选或取消，连续切换可用，提交后的请求不继承预热剩余时间（#801）。
 # - DoctorDiagnosticsTests：结构化 Doctor 响应、HTTP 错误和向后兼容。
 # - ProtocolContractTests：iOS/agentd 当前、上一版和明确不兼容的版本窗口。
@@ -129,10 +130,13 @@ else
   mkdir -p -- "$result_dir"
 fi
 test_result_bundle="$result_dir/core.xcresult"
-[[ ! -e "$test_result_bundle" && ! -L "$test_result_bundle" ]] || {
-  echo "结果目录里已有 ${test_result_bundle}，请换一个空目录。" >&2
-  exit 2
-}
+ui_result_bundle="$result_dir/writer-conflict-shared-guide-ui.xcresult"
+for existing_bundle in "$test_result_bundle" "$ui_result_bundle"; do
+  [[ ! -e "$existing_bundle" && ! -L "$existing_bundle" ]] || {
+    echo "结果目录里已有 ${existing_bundle}，请换一个空目录。" >&2
+    exit 2
+  }
+done
 
 finish_results() {
   local exit_status=$?
@@ -331,6 +335,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testArchivedSessionMustUnarchiveRemotelyBeforePinning \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testMarkHistorySessionUnreadKeepsCompletionObservationPersisted \
   -only-testing:MimiRemoteTests/WorkspacePullRefreshTests \
+  -only-testing:MimiRemoteTests/WorkspaceMergedSessionEngineTests \
   -only-testing:MimiRemoteTests/ConversationTimelineProviderPresentationTests \
   -only-testing:MimiRemoteTests/ConversationActivityDetailProjectionTests \
   -only-testing:MimiRemoteTests/ConversationScrollStabilityTests \
@@ -357,6 +362,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testLongHistoryFirstPresentationAndCachedReopenForBothProviders \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testLongProseHistoryFirstPresentationAndCachedReopenForBothProviders \
   -only-testing:MimiRemoteTests/PairingLinkTests \
+  -only-testing:MimiRemoteTests/PairingErrorMapperTests \
+  -only-testing:MimiRemoteTests/HostInstallationSetupTests \
   -only-testing:MimiRemoteTests/HostSwitchSlowHandshakeTests \
   -only-testing:MimiRemoteTests/TailcatExperimentRoutingTests \
   -only-testing:MimiRemoteTests/TailcatLocalEndpointProbeTests \
@@ -374,5 +381,20 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
 if [[ "$test_status" -ne 0 && -d "$test_result_bundle" ]]; then
   # quiet 日志可能只列测试名；失败时保留具体断言，诊断失败也不能覆盖原退出码。
   xcrun xcresulttool get test-results summary --path "$test_result_bundle" || true
+fi
+
+if [[ "$test_status" -eq 0 ]]; then
+  echo "==> iOS writer conflict shared guide UI regressions"
+  SCHEME=MimiRemotePhysicalUITests bash "$ROOT_DIR/scripts/ios-dev.sh" test \
+    -quiet \
+    -resultBundlePath "$ui_result_bundle" \
+    -collect-test-diagnostics never \
+    -testLanguage zh-Hans \
+    -testRegion CN \
+    -only-testing:MimiRemoteUITests/WriterConflictSharedGuideUITests || test_status=$?
+
+  if [[ "$test_status" -ne 0 && -d "$ui_result_bundle" ]]; then
+    xcrun xcresulttool get test-results summary --path "$ui_result_bundle" || true
+  fi
 fi
 exit "$test_status"
