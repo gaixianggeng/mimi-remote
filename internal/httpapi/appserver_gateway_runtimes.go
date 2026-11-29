@@ -3,6 +3,7 @@ package httpapi
 import (
 	"sort"
 	"strings"
+	"unicode"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
@@ -171,14 +172,22 @@ func normalizeAppServerRuntimeID(raw string) string {
 	return value
 }
 
+func adapterThreadListSearchTerm(params map[string]any) string {
+	text, _ := params["searchTerm"].(string)
+	// JavaScript trim 包含 BOM，但保留 U+0085；先按原始字符串取词。
+	return strings.TrimFunc(text, func(char rune) bool {
+		return char == '\uFEFF' || (char != '\u0085' && unicode.IsSpace(char))
+	})
+}
+
 func agyGlobalThreadListSearchTerm(runtimeID string, params map[string]any) string {
 	if normalizeAppServerRuntimeID(runtimeID) != appServerRuntimeAgyID || params["cwd"] != nil {
 		return ""
 	}
-	return agyThreadListSearchLower(gatewayOptionalStringParam(params, "searchTerm"))
+	return adapterThreadListSearchTerm(params)
 }
 
-func agyThreadListSearchLower(text string) string {
+func adapterThreadListSearchLower(text string) string {
 	// 与适配器 toLowerCase 一致，保留上下文相关及可能扩展为多个码点的小写转换。
 	return cases.Lower(language.Und).String(text)
 }
@@ -187,5 +196,5 @@ func agyThreadListUsesSearchTransaction(runtimeID string, params map[string]any)
 	_, scoped := gatewayStringParam(params, "cwd")
 	// 普通单目录列表保留同仓 worktree 授权。数组和格式非法的 cwd 仍走逐项校验。
 	return normalizeAppServerRuntimeID(runtimeID) == appServerRuntimeAgyID &&
-		(gatewayOptionalStringParam(params, "searchTerm") != "" || (params["cwd"] != nil && !scoped))
+		(adapterThreadListSearchTerm(params) != "" || (params["cwd"] != nil && !scoped))
 }

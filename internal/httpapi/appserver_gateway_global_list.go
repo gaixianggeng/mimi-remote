@@ -161,7 +161,7 @@ func (search *agyGlobalListSearch) matchesThread(fields map[string]json.RawMessa
 	var name, preview string
 	_ = json.Unmarshal(fields["name"], &name)
 	_ = json.Unmarshal(fields["preview"], &preview)
-	return strings.Contains(agyThreadListSearchLower(name+"\n"+preview), search.term)
+	return strings.Contains(adapterThreadListSearchLower(name+"\n"+preview), search.term)
 }
 
 func (p *appServerGatewayPolicy) continueAgyGlobalListSearch(binding threadListRequestBinding, stageA threadListStageACandidates, matches []agyGlobalListSearchMatch) upstreamFrameDecision {

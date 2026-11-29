@@ -162,6 +162,9 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			if err := validateGatewayThreadListParams(params); err != nil {
 				return err
 			}
+			if err := validateGatewayThreadListSearchTerm(p.runtimeID, params); err != nil {
+				return err
+			}
 			if direction, ok := gatewayStringParam(params, "sortDirection"); ok {
 				if direction == "asc" && !explicitAgySearch {
 					return fmt.Errorf("thread/list.sortDirection 不支持：%s", params["sortDirection"])
@@ -195,7 +198,7 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 					authorizedDirs = slices.Compact(authorizedDirs)
 				}
 				search = &agyGlobalListSearch{
-					term:          agyGlobalThreadListSearchTerm(p.runtimeID, params),
+					term:          adapterThreadListSearchLower(agyGlobalThreadListSearchTerm(p.runtimeID, params)),
 					query:         gatewayAgyGlobalListQuery(p.runtimeID, params, authorizedDirs),
 					dirs:          authorizedDirs,
 					worktreeEpoch: p.router.managedWorktreeLifecycleEpoch.Load(),
@@ -1321,16 +1324,6 @@ func validateGatewayThreadListParams(params map[string]any) error {
 			return fmt.Errorf("thread/list.useStateDbOnly 必须是布尔值")
 		}
 	}
-	if value, ok := params["searchTerm"]; ok && value != nil {
-		// 与 thread/search 共用同一套上限，避免两条搜索入口的边界不一致。
-		text, ok := value.(string)
-		if !ok || strings.TrimSpace(text) == "" {
-			return fmt.Errorf("thread/list.searchTerm 必须是非空字符串")
-		}
-		if len(strings.TrimSpace(text)) > appServerGatewayThreadSearchTermMaxBytes {
-			return fmt.Errorf("thread/list.searchTerm 不能超过 %d bytes", appServerGatewayThreadSearchTermMaxBytes)
-		}
-	}
 	refreshHistory := false
 	if value, ok := params["refreshHistory"]; ok && value != nil {
 		var valid bool
@@ -1347,6 +1340,27 @@ func validateGatewayThreadListParams(params map[string]any) error {
 		if useStateDBOnly, ok := params["useStateDbOnly"].(bool); ok && useStateDBOnly {
 			return fmt.Errorf("thread/list.refreshHistory 不能与 useStateDbOnly=true 同时使用")
 		}
+	}
+	return nil
+}
+
+func validateGatewayThreadListSearchTerm(runtimeID string, params map[string]any) error {
+	if params["searchTerm"] == nil {
+		return nil
+	}
+	spec, _ := appServerRuntimeSpecFor(runtimeID)
+	var term string
+	if spec.ThreadListSearch {
+		term = adapterThreadListSearchTerm(params)
+	} else {
+		term = gatewayOptionalStringParam(params, "searchTerm")
+	}
+	if term == "" {
+		return fmt.Errorf("thread/list.searchTerm 必须是非空字符串")
+	}
+	// 与 thread/search 共用上限，在小写转换前按取词后的字节数校验。
+	if len(term) > appServerGatewayThreadSearchTermMaxBytes {
+		return fmt.Errorf("thread/list.searchTerm 不能超过 %d bytes", appServerGatewayThreadSearchTermMaxBytes)
 	}
 	return nil
 }

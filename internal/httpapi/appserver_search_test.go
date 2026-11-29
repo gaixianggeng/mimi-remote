@@ -62,6 +62,33 @@ func TestThreadListSearchForwardingByRuntime(t *testing.T) {
 			}
 		})
 	}
+	for _, runtimeID := range []string{appServerRuntimeAgyID, appServerRuntimeClaudeID} {
+		t.Run(runtimeID+"/adapter trim validation", func(t *testing.T) {
+			policy, projectDir, _ := newThreadSearchPolicy(t)
+			policy.runtimeID = runtimeID
+			maxTerm := strings.Repeat("a", appServerGatewayThreadSearchTermMaxBytes)
+			for index, tc := range []struct{ term, wantError string }{
+				{term: "\ufeff", wantError: "非空字符串"},
+				{term: "\u0085"},
+				{term: "\ufeff" + maxTerm + "\ufeff"},
+				{term: "\u0085" + maxTerm, wantError: "不能超过"},
+			} {
+				frame, err := submitThreadListSearch(t, policy, index+1, map[string]any{"cwd": projectDir, "searchTerm": tc.term})
+				if tc.wantError != "" {
+					if err == nil || !strings.Contains(err.message, tc.wantError) {
+						t.Fatalf("search term %q should be rejected with %q: %+v", tc.term, tc.wantError, err)
+					}
+					continue
+				}
+				if err != nil || decodeGatewayParamsForTest(t, frame)["searchTerm"] != tc.term {
+					t.Fatalf("search term %q should be forwarded unchanged: %s, %+v", tc.term, frame, err)
+				}
+				if runtimeID == appServerRuntimeAgyID && policy.pendingThreads[fmt.Sprint(index+1)].agySearch == nil {
+					t.Fatalf("search term %q bypassed the Agy search transaction", tc.term)
+				}
+			}
+		})
+	}
 
 	for _, tc := range []struct {
 		name       string
@@ -167,13 +194,7 @@ func TestThreadListSearchForwardingByRuntime(t *testing.T) {
 func TestAgyGlobalListSearchAuthorizedPagination(t *testing.T) {
 	t.Run("explicit directories", testAgyScopedListSearchAuthorizedPagination)
 	t.Run("Unicode matching", func(t *testing.T) {
-		policy, projectDir, _ := newThreadSearchPolicy(t)
-		policy.runtimeID = appServerRuntimeAgyID
-		unicodeTitle := agySearchTestRow("unicode-title", projectDir, 10)
-		unicodeTitle["name"] = "ΟΣ İzin"
-		asciiTitle := agySearchTestRow("ascii-title", projectDir, 9)
-		asciiTitle["name"] = "izin"
-		for index, tc := range []struct {
+		for _, tc := range []struct {
 			term    string
 			wantIDs []string
 		}{
@@ -182,13 +203,22 @@ func TestAgyGlobalListSearchAuthorizedPagination(t *testing.T) {
 			{term: "οσ"},
 			{term: "İzin", wantIDs: []string{"unicode-title"}},
 			{term: "izin", wantIDs: []string{"ascii-title"}},
+			{term: "\ufeffNeedle\ufeff", wantIDs: []string{"ascii-title", "nel-title"}},
+			{term: "\u0085Needle\u0085", wantIDs: []string{"nel-title"}},
 		} {
 			t.Run(tc.term, func(t *testing.T) {
-				id := index + 1
-				if _, err := submitThreadListSearch(t, policy, id, map[string]any{"searchTerm": tc.term}); err != nil {
+				policy, projectDir, _ := newThreadSearchPolicy(t)
+				policy.runtimeID = appServerRuntimeAgyID
+				unicodeTitle := agySearchTestRow("unicode-title", projectDir, 10)
+				unicodeTitle["name"] = "ΟΣ İzin"
+				asciiTitle := agySearchTestRow("ascii-title", projectDir, 9)
+				asciiTitle["name"] = "izin Needle"
+				nelTitle := agySearchTestRow("nel-title", projectDir, 8)
+				nelTitle["name"] = "\u0085Needle\u0085"
+				if _, err := submitThreadListSearch(t, policy, 1, map[string]any{"searchTerm": tc.term}); err != nil {
 					t.Fatal(err.message)
 				}
-				page := assertAgySearchPage(t, observeAgySearchPage(t, policy, id, nil, nil, unicodeTitle, asciiTitle), tc.wantIDs...)
+				page := assertAgySearchPage(t, observeAgySearchPage(t, policy, 1, nil, nil, unicodeTitle, asciiTitle, nelTitle), tc.wantIDs...)
 				if page.NextCursor != "" {
 					t.Fatal("terminal Unicode search returned a forward cursor")
 				}
@@ -196,20 +226,27 @@ func TestAgyGlobalListSearchAuthorizedPagination(t *testing.T) {
 		}
 	})
 	t.Run("explicit directory Unicode cursor", func(t *testing.T) {
-		for _, tc := range []struct{ term, equivalent, different string }{
-			{term: "ΟΣ", equivalent: "ος", different: "οσ"},
-			{term: "İzin", equivalent: "i\u0307zin", different: "izin"},
+		for _, tc := range []struct{ term, equivalent, different, title string }{
+			{term: "ΟΣ", equivalent: "ος", different: "οσ", title: "ΟΣ"},
+			{term: "İzin", equivalent: "i\u0307zin", different: "izin", title: "İzin"},
+			{term: "\ufeffNeedle\ufeff", equivalent: "needle", different: "\u0085needle", title: "Needle"},
+			{term: "\u0085Needle\u0085", equivalent: "\ufeff\u0085needle\u0085\ufeff", different: "needle", title: "\u0085Needle\u0085"},
 		} {
 			t.Run(tc.term, func(t *testing.T) {
 				policy, projectDir, _ := newThreadSearchPolicy(t)
 				policy.runtimeID = appServerRuntimeAgyID
 				params := map[string]any{"cwd": projectDir, "searchTerm": tc.term, "limit": 1, "sortKey": "updated_at"}
-				if _, err := submitThreadListSearch(t, policy, 1, params); err != nil {
+				frame, err := submitThreadListSearch(t, policy, 1, params)
+				if err != nil {
 					t.Fatal(err.message)
+				}
+				forwarded := decodeGatewayParamsForTest(t, frame)
+				if forwarded["searchTerm"] != tc.term || forwarded["cwd"] == nil {
+					t.Fatalf("directory search did not delegate matching to the adapter: %v", forwarded)
 				}
 				first := agySearchTestRow("first", projectDir, 10)
 				extra := agySearchTestRow("extra", projectDir, 9)
-				first["name"], extra["name"] = tc.term, tc.term
+				first["name"], extra["name"] = tc.title, tc.title
 				page := assertAgySearchPage(t, observeAgySearchPage(t, policy, 1, nil, nil, first, extra), "first")
 				if page.NextCursor == "" {
 					t.Fatal("missing forward cursor")
@@ -841,6 +878,18 @@ func TestThreadListSearchInflightByRuntime(t *testing.T) {
 			}
 		})
 	}
+	t.Run("claude Unicode search identity", func(t *testing.T) {
+		policy, _, _ := newThreadSearchPolicy(t)
+		policy.runtimeID = appServerRuntimeClaudeID
+		for index, term := range []string{"İzin", "izin", "ΟΣ"} {
+			if _, err := submitThreadListSearch(t, policy, index+1, map[string]any{"searchTerm": term}); err != nil {
+				t.Fatalf("distinct search term %q could not run concurrently: %+v", term, err)
+			}
+		}
+		if _, err := submitThreadListSearch(t, policy, 4, map[string]any{"searchTerm": "ος"}); err == nil || err.data["reason"] != "history_request_in_flight" {
+			t.Fatalf("equivalent Greek search term did not deduplicate: %+v", err)
+		}
+	})
 	t.Run("agy authorized scopes", func(t *testing.T) {
 		policy, projectDir, browseDir := newThreadSearchPolicy(t)
 		policy.runtimeID = appServerRuntimeAgyID

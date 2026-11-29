@@ -24,20 +24,17 @@ const appServerGatewayHistoryContinuationMax = 512
 
 func gatewayThreadListHistoryParams(runtimeID string, params map[string]any, authorizedDirs []string) map[string]any {
 	safe := sanitizedGatewayThreadListParams(runtimeID, params)
-	isAgy := normalizeAppServerRuntimeID(runtimeID) == appServerRuntimeAgyID
-	if term := agyGlobalThreadListSearchTerm(runtimeID, params); term != "" {
-		// 扫描页长只用于适配器，在途登记仍按客户端页长区分。
-		limit := params["limit"]
-		if limit == nil {
-			limit = int64(25)
-		}
-		safe["limit"] = limit
-		safe["searchTerm"] = term
-	} else if term := gatewayOptionalStringParam(safe, "searchTerm"); term != "" {
-		if isAgy {
-			safe["searchTerm"] = agyThreadListSearchLower(term)
-		} else {
-			safe["searchTerm"] = strings.ToLower(term)
+	spec, _ := appServerRuntimeSpecFor(runtimeID)
+	isAgy := spec.ID == appServerRuntimeAgyID
+	if term := adapterThreadListSearchTerm(params); spec.ThreadListSearch && term != "" {
+		safe["searchTerm"] = adapterThreadListSearchLower(term)
+		if isAgy && params["cwd"] == nil {
+			// 扫描页长只用于适配器，在途登记仍按客户端页长区分。
+			limit := params["limit"]
+			if limit == nil {
+				limit = int64(25)
+			}
+			safe["limit"] = limit
 		}
 	} else {
 		delete(safe, "searchTerm")
