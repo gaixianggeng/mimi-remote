@@ -164,6 +164,56 @@ func TestGatewayHistoryReservationFollowsPolicyLifetime(t *testing.T) {
 	}
 }
 
+func TestPolicyCloseDuringHistoryResponseRelease(t *testing.T) {
+	router := &Router{monitor: newRelayMonitor()}
+	old := newAppServerGatewayPolicy(router, "codex")
+	defer old.close()
+	next := newAppServerGatewayPolicy(router, "codex")
+	defer next.close()
+
+	const method = "thread/turns/list"
+	id := json.RawMessage(`1`)
+	page := map[string]any{"threadId": "history-thread", "cursor": "page-1"}
+	if err := old.reserveHistoryRequest(&id, method, page, 128); err != nil {
+		t.Fatalf("旧 policy 应能登记历史页：%+v", err)
+	}
+
+	// 固定 main 回包路径的中间状态：已在锁内摘表，尚未释放 monitor 指纹。
+	key := gatewayRequestIDKey(&id)
+	old.mu.Lock()
+	pending, ok := old.pendingHistory[key]
+	delete(old.pendingHistory, key)
+	old.mu.Unlock()
+	if !ok {
+		t.Fatal("旧请求应已登记在 pendingHistory")
+	}
+	resumeRelease := make(chan struct{}, 1)
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		<-resumeRelease
+		old.releaseHistoryInflight(pending)
+	}()
+	defer func() {
+		close(resumeRelease)
+		<-released
+	}()
+
+	old.close()
+	if inflight := router.monitor.snapshot().AppServerGateway.Methods[method].Inflight; inflight != 0 {
+		t.Fatalf("旧 policy 关闭后仍有 %d 条历史登记", inflight)
+	}
+	if err := next.reserveHistoryRequest(&id, method, page, 128); err != nil {
+		t.Fatalf("旧回包释放前，新 policy 应能立即登记同页：%+v", err)
+	}
+
+	resumeRelease <- struct{}{}
+	<-released
+	if err := next.reserveHistoryRequest(&id, method, page, 128); err == nil || err.data["reason"] != "history_request_in_flight" {
+		t.Fatalf("旧回包的迟到释放不应移除新登记：%+v", err)
+	}
+}
+
 func TestAppServerGatewayRejectsDuplicateInflightHistoryAndReleases(t *testing.T) {
 	monitor := newRelayMonitor()
 	router := &Router{monitor: monitor}

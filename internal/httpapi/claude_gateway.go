@@ -360,14 +360,7 @@ func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Reque
 	done := make(chan string, 3)
 	var clientWriteMu sync.Mutex
 	configureGatewayReadConn(client)
-	policy := &appServerGatewayPolicy{
-		router:                r,
-		runtimeID:             "claude",
-		pendingThreads:        map[string]appServerGatewayPendingThreadRequest{},
-		pendingServerRequests: map[string]appServerGatewayPendingServerRequest{},
-		activeServerTurns:     map[string]struct{}{},
-		allowedThreads:        map[string]appServerGatewayAllowedThread{},
-	}
+	policy := lease.policy
 	defer func() {
 		if !upstreamOwnedByObserver {
 			policy.close()

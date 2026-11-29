@@ -273,6 +273,57 @@ func TestClaudeForegroundLeaseTransfersSlotOnTakeover(t *testing.T) {
 	}
 }
 
+func TestForegroundTakeoverHistoryRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		claim func(*Router, string, *websocket.Conn) (*claudeForegroundLease, bool)
+	}{
+		{name: "claude", claim: (*Router).claimClaudeForeground},
+		{name: "agy", claim: (*Router).claimAgyForeground},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := &Router{monitor: newRelayMonitor()}
+			old, ok := tc.claim(router, "history-session", nil)
+			if !ok {
+				t.Fatal("首个连接应取得租约")
+			}
+
+			// 旧 handler 要等待读循环退出，期间新租约已经可以接管。
+			allowOldClose := make(chan struct{})
+			oldClosed := make(chan struct{})
+			go func() {
+				defer close(oldClosed)
+				<-allowOldClose
+				old.policy.close()
+			}()
+			defer func() {
+				close(allowOldClose)
+				<-oldClosed
+			}()
+
+			const method = "thread/turns/list"
+			id := json.RawMessage(`1`)
+			page := map[string]any{"threadId": "history-thread", "cursor": "page-1"}
+			if err := old.policy.reserveHistoryRequest(&id, method, page, 128); err != nil {
+				t.Fatalf("旧租约应能登记历史页：%+v", err)
+			}
+			next, ok := tc.claim(router, "history-session", nil)
+			if !ok {
+				t.Fatal("同名连接应接过旧租约")
+			}
+			defer next.policy.close()
+			if err := next.policy.reserveHistoryRequest(&id, method, page, 128); err != nil {
+				t.Fatalf("旧 handler 关闭前，新租约应能立即重试同页：%+v", err)
+			}
+
+			otherPage := map[string]any{"threadId": "history-thread", "cursor": "page-2"}
+			if err := old.policy.reserveHistoryRequest(&id, method, otherPage, 128); err == nil {
+				t.Fatal("已被接管的旧 policy 不应再登记历史页")
+			}
+		})
+	}
+}
+
 // brokerUpstreamWriter 串行化用例对上游连接的写：大帧 goroutine 与应答可能同时写。
 type brokerUpstreamWriter struct {
 	mu   sync.Mutex

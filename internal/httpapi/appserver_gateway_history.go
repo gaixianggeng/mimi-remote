@@ -17,10 +17,10 @@ func (p *appServerGatewayPolicy) reserveHistoryRequest(id *json.RawMessage, meth
 		return &appServerGatewayPolicyError{id: id, message: fmt.Sprintf("%s 请求缺少 id", method)}
 	}
 	pending.fingerprint = gatewayHistoryRequestFingerprint(p.runtimeID, pending)
-	pending.inflightOwner = fmt.Sprintf("%p\x00%s", p, key)
+	pending.inflightOwner = p.historyInflightOwnerPrefix() + key
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed {
+	if p.closed || p.historyRetired {
 		return &appServerGatewayPolicyError{id: id, message: "app-server gateway 连接已关闭"}
 	}
 	now := time.Now()
@@ -350,6 +350,24 @@ func (p *appServerGatewayPolicy) releaseHistoryInflight(request appServerGateway
 		return
 	}
 	p.router.monitor.releaseHistoryInflight(request.fingerprint, request.inflightOwner)
+}
+
+func (p *appServerGatewayPolicy) historyInflightOwnerPrefix() string {
+	return fmt.Sprintf("%p\x00", p)
+}
+
+func (p *appServerGatewayPolicy) retireHistory() {
+	p.retireHistoryOnce.Do(func() {
+		p.mu.Lock()
+		p.historyRetired = true
+		p.pendingHistory = nil
+		p.mu.Unlock()
+
+		// 回包可能已经从 pendingHistory 摘走请求，按 owner 清理才能释放这些登记。
+		if p.router != nil {
+			p.router.monitor.releaseHistoryInflightByOwnerPrefix(p.historyInflightOwnerPrefix())
+		}
+	})
 }
 
 func (p *appServerGatewayPolicy) recordHistoryRateLimited(method string) {
