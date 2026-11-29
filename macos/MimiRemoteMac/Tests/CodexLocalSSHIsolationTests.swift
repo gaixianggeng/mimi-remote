@@ -43,6 +43,7 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         afterStageQuarantineMove: CodexLocalSSHConfigurator.CommitHook? = nil,
         afterFileQuarantineMove: CodexLocalSSHConfigurator.CommitHook? = nil,
         simulateUnlinkFailure: (@Sendable (_ label: String) -> Bool)? = nil,
+        simulateSyncFailure: (@Sendable (_ label: String, _ target: CodexLocalSSHConfigurator.SyncTarget) -> Bool)? = nil,
         injectMetadataPreservationError: (@Sendable (_ label: String) -> String?)? = nil,
         simulateHardCrashPoint: CodexLocalSSHConfigurator.HardCrashSimulationPoint? = nil,
         beforeVerifySSH: (@Sendable () throws -> Void)? = nil
@@ -82,6 +83,7 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
             afterStageQuarantineMove: afterStageQuarantineMove,
             afterFileQuarantineMove: afterFileQuarantineMove,
             simulateUnlinkFailure: simulateUnlinkFailure,
+            simulateSyncFailure: simulateSyncFailure,
             injectMetadataPreservationError: injectMetadataPreservationError,
             simulateHardCrashPoint: simulateHardCrashPoint
         )
@@ -686,6 +688,160 @@ final class CodexLocalSSHIsolationTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: restarted2.knownHostsURL.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: restarted2.mimiSSHDirectory.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: restarted2.stateFileURL.path))
+    }
+
+    func testLedgerSyncFailureStopsFirstConfigurationBeforePublishingAuthorization() async throws {
+        for target in [CodexLocalSSHConfigurator.SyncTarget.file, .directory] {
+            let home = tempHome.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+            let restarted = makeConfigurator(home: home)
+            let stateLabel = restarted.stateFileURL.lastPathComponent
+            let failing = makeConfigurator(home: home, simulateSyncFailure: { label, syncTarget in
+                label == stateLabel && syncTarget == target
+            })
+
+            do {
+                try await failing.configure(verifyConnection: false)
+                XCTFail("账本同步失败后必须停止首次配置")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("同步 \(stateLabel)"))
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: failing.authorizedKeysURL.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: failing.privateKeyURL.path))
+            XCTAssertEqual(FileManager.default.fileExists(atPath: failing.stateFileURL.path), target == .directory)
+
+            try await restarted.remove()
+            XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.stateFileURL.path))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.authorizedKeysURL.path))
+        }
+    }
+
+    func testStagedAuthorizedKeysSyncFailureStopsBeforeReplacingUserFile() async throws {
+        let authLabel = "~/.ssh/authorized_keys"
+        let failing = makeConfigurator(simulateSyncFailure: { $0 == authLabel && $1 == .file })
+        try FileManager.default.createDirectory(at: failing.sshDirectory, withIntermediateDirectories: true)
+        let originalAuth = Data("# existing user authorization file".utf8)
+        try originalAuth.write(to: failing.authorizedKeysURL)
+
+        do {
+            try await failing.configure(verifyConnection: false)
+            XCTFail("暂存授权文件同步失败后必须停止配置")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("同步 \(authLabel) 的文件失败"))
+        }
+        XCTAssertEqual(try Data(contentsOf: failing.authorizedKeysURL), originalAuth)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failing.privateKeyURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failing.stateFileURL.path))
+    }
+
+    func testStagingJournalSyncFailureStopsBeforePublishingAuthorization() async throws {
+        let restarted = makeConfigurator()
+        let stateURL = restarted.stateFileURL
+        let failing = makeConfigurator(simulateSyncFailure: { label, target in
+            guard label == stateURL.lastPathComponent, target == .directory,
+                  let data = try? Data(contentsOf: stateURL),
+                  let state = try? JSONDecoder().decode(CodexLocalSSHConfigurator.ManagedState.self, from: data) else {
+                return false
+            }
+            return state.pendingTransaction?.stagedKeyArtifact?.quarantineDirectoryName != nil
+        })
+
+        do {
+            try await failing.configure(verifyConnection: false)
+            XCTFail("暂存目录入账同步失败后必须停止发布授权")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("同步 \(stateURL.lastPathComponent) 的目录失败"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: failing.authorizedKeysURL.path))
+        XCTAssertNotNil(try failing.loadManagedState()?.pendingTransaction)
+
+        try await restarted.remove()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.privateKeyURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stateURL.path))
+    }
+
+    func testAuthorizedKeysDirectorySyncFailurePreservesRecoveryUntilRetried() async throws {
+        let authLabel = "~/.ssh/authorized_keys"
+        let failing = makeConfigurator(simulateSyncFailure: { $0 == authLabel && $1 == .directory })
+
+        do {
+            try await failing.configure(verifyConnection: false)
+            XCTFail("授权父目录同步失败后必须停止配置")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("同步 \(authLabel) 的目录失败"))
+        }
+        XCTAssertTrue(try String(contentsOf: failing.authorizedKeysURL, encoding: .utf8).contains(
+            CodexLocalSSHConfigurator.keyComment
+        ))
+        let interrupted = try XCTUnwrap(failing.loadManagedState())
+        XCTAssertNotNil(interrupted.pendingTransaction)
+
+        // 第一次撤销已去掉授权。第二次撤销看到条目缺失，仍须确认目录同步成功才可清账。
+        let stillFailing = makeConfigurator(simulateSyncFailure: { $0 == authLabel && $1 == .directory })
+        for _ in 0..<2 {
+            do {
+                try await stillFailing.remove()
+                XCTFail("授权父目录同步失败后必须保留撤销记录")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("同步 \(authLabel) 的目录失败"))
+            }
+            XCTAssertEqual(try Data(contentsOf: stillFailing.authorizedKeysURL), Data())
+            XCTAssertNotNil(try stillFailing.loadManagedState()?.authorizedKeyEntry)
+        }
+
+        let restarted = makeConfigurator()
+        try await restarted.remove()
+        XCTAssertEqual(try Data(contentsOf: restarted.authorizedKeysURL), Data())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.stateFileURL.path))
+    }
+
+    func testFinalLedgerDirectorySyncFailureKeepsPublishedAuthorizationRevocable() async throws {
+        let restarted = makeConfigurator()
+        let stateURL = restarted.stateFileURL
+        let failing = makeConfigurator(simulateSyncFailure: { label, target in
+            guard label == stateURL.lastPathComponent, target == .directory,
+                  let data = try? Data(contentsOf: stateURL),
+                  let state = try? JSONDecoder().decode(CodexLocalSSHConfigurator.ManagedState.self, from: data) else {
+                return false
+            }
+            return state.pendingTransaction == nil && state.authorizedKeyEntry != nil
+        })
+
+        do {
+            try await failing.configure(verifyConnection: false)
+            XCTFail("最终账本改名后同步失败必须报错")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("同步 \(stateURL.lastPathComponent) 的目录失败"))
+        }
+        let finalState = try XCTUnwrap(failing.loadManagedState())
+        XCTAssertNil(finalState.pendingTransaction)
+        XCTAssertNotNil(finalState.authorizedKeyEntry)
+
+        try await restarted.remove()
+        XCTAssertEqual(try Data(contentsOf: restarted.authorizedKeysURL), Data())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stateURL.path))
+    }
+
+    func testRollbackDirectorySyncFailurePreservesAuthorizationRecordWhenFileIsAbsent() async throws {
+        let restarted = makeConfigurator()
+        let authURL = restarted.authorizedKeysURL
+        let failing = makeConfigurator(sshExitStatus: 255, simulateSyncFailure: { label, target in
+            label == "~/.ssh/authorized_keys" && target == .directory &&
+                !FileManager.default.fileExists(atPath: authURL.path)
+        })
+
+        do {
+            try await failing.configure(verifyConnection: true)
+            XCTFail("验连失败且回滚后的授权父目录同步失败必须报错")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("同步 ~/.ssh/authorized_keys 的目录失败"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: authURL.path))
+        XCTAssertNotNil(try failing.loadManagedState()?.authorizedKeyEntry)
+
+        try await restarted.remove()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: authURL.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: restarted.stateFileURL.path))
     }
 
     // MARK: - Final Round P0-1: Validate Source Owner/Permissions & Block Match exec Before ssh -G

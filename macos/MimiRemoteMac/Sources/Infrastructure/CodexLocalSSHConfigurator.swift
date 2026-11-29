@@ -32,6 +32,11 @@ struct CodexLocalSSHConfigurator: Sendable {
     typealias CommandRunner = @Sendable (_ executable: URL, _ arguments: [String], _ timeout: Duration, _ standardInput: Data?) async throws -> CommandResult
     typealias CommitHook = @Sendable (_ targetURL: URL) throws -> Void
 
+    enum SyncTarget: Sendable {
+        case file
+        case directory
+    }
+
     enum HardCrashSimulationPoint: Sendable {
         case afterAuthorizedKeysCommit
         case afterKnownHostsCommit
@@ -358,6 +363,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         case keyGenerationFailed(String)
         case verificationFailed(String)
         case fileOperationFailed(String)
+        case committedDirectorySyncFailed(String)
 
         var errorDescription: String? {
             switch self {
@@ -383,7 +389,7 @@ struct CodexLocalSSHConfigurator: Sendable {
                 detail.isEmpty
                     ? "本机免密验证未通过。请确认第 1 步「远程登录」已开启。"
                     : "本机免密验证未通过：\(detail)"
-            case .fileOperationFailed(let detail):
+            case .fileOperationFailed(let detail), .committedDirectorySyncFailed(let detail):
                 "读写 SSH 配置文件失败：\(detail)"
             }
         }
@@ -497,6 +503,7 @@ struct CodexLocalSSHConfigurator: Sendable {
     let afterStageQuarantineMove: CommitHook?
     let afterFileQuarantineMove: CommitHook?
     let simulateUnlinkFailure: (@Sendable (_ label: String) -> Bool)?
+    let simulateSyncFailure: (@Sendable (_ label: String, _ target: SyncTarget) -> Bool)?
     let injectMetadataPreservationError: (@Sendable (_ label: String) -> String?)?
     let simulateHardCrashPoint: HardCrashSimulationPoint?
 
@@ -512,6 +519,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         afterStageQuarantineMove: CommitHook? = nil,
         afterFileQuarantineMove: CommitHook? = nil,
         simulateUnlinkFailure: (@Sendable (_ label: String) -> Bool)? = nil,
+        simulateSyncFailure: (@Sendable (_ label: String, _ target: SyncTarget) -> Bool)? = nil,
         injectMetadataPreservationError: (@Sendable (_ label: String) -> String?)? = nil,
         simulateHardCrashPoint: HardCrashSimulationPoint? = nil
     ) {
@@ -530,6 +538,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         self.afterStageQuarantineMove = afterStageQuarantineMove
         self.afterFileQuarantineMove = afterFileQuarantineMove
         self.simulateUnlinkFailure = simulateUnlinkFailure
+        self.simulateSyncFailure = simulateSyncFailure
         self.injectMetadataPreservationError = injectMetadataPreservationError
         self.simulateHardCrashPoint = simulateHardCrashPoint
     }
@@ -1141,6 +1150,8 @@ struct CodexLocalSSHConfigurator: Sendable {
             rollback.addedAuthorizedKeyBody = keyMaterial.publicKeyBody
             rollback.addedAuthorizedKeyLeadingNewline = composed.addedLeadingNewline
 
+            try syncAuthorizedKeysDirectory()
+
             if simulateHardCrashPoint == .afterAuthorizedKeysCommit {
                 throw SimulatedHardCrashError(point: .afterAuthorizedKeysCommit)
             }
@@ -1228,6 +1239,9 @@ struct CodexLocalSSHConfigurator: Sendable {
         } catch let crash as SimulatedHardCrashError {
             // 仅测试崩溃模拟：跳过内存回滚与暂存清理，直接模拟进程被 SIGKILL 终止后的落盘现场。
             throw crash
+        } catch ConfigError.committedDirectorySyncFailed(let detail) {
+            // 名称已提交，磁盘重启后可能看到任一版本。保留可撤销账本供下次恢复。
+            throw ConfigError.committedDirectorySyncFailed(detail)
         } catch {
             let fallbackStageCleanup = (try? cleanupStagedKeyArtifactWithLedger(
                 trackedStagedArtifact,
@@ -1517,16 +1531,18 @@ struct CodexLocalSSHConfigurator: Sendable {
 
             // 1. 优先撤销 authorized_keys：仅删带 Mimi 标记的精确行，并检查同公钥残留。
             do {
+                let trackedBodies = state.allTrackedAuthorizedKeyBodies
+                let hasTrackedAuthorization = state.authorizedKeyEntry != nil || !trackedBodies.isEmpty
                 switch try probePath(authorizedKeysURL, label: "authorized_keys") {
                 case .missing:
+                    if hasTrackedAuthorization { try syncAuthorizedKeysDirectory() }
                     state.authorizedKeyEntry = nil
                     state.authorizedKeyBody = nil
                     state.authorizedKeyAddedLeadingNewline = false
                     state.residualAuthorizedKeyBodies = []
                 case .present:
                     try validateRegularFileIfPresent(authorizedKeysURL, label: "authorized_keys")
-                    let trackedBodies = state.allTrackedAuthorizedKeyBodies
-                    if state.authorizedKeyEntry != nil || !trackedBodies.isEmpty {
+                    if hasTrackedAuthorization {
                         let outcome = try removeTrackedAuthorizedEntry(
                             entry: state.authorizedKeyEntry,
                             expectedKeyBody: state.effectiveAuthorizedKeyBody,
@@ -1757,7 +1773,7 @@ struct CodexLocalSSHConfigurator: Sendable {
         // 7. 按实际清理结果更新或移除状态文件，不静默忽略持久化错误。
         do {
             if state.isEmpty {
-                try removeRegularFileIfPresent(stateFileURL, label: stateFileURL.lastPathComponent)
+                try removeManagedState()
             } else {
                 try saveManagedState(state, invokeHook: false)
             }

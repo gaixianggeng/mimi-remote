@@ -769,7 +769,7 @@ extension CodexLocalSSHConfigurator {
                 existingMetadata: existingSnapshot.metadata,
                 label: label
             )
-            _ = Darwin.fsync(fd)
+            try syncDescriptor(fd, target: .file, label: label)
             var st = stat()
             guard Darwin.fstat(fd, &st) == 0 else {
                 throw ConfigError.fileOperationFailed("无法记录 \(label) 发布快照：\(Self.posixErrorMessage())")
@@ -782,7 +782,7 @@ extension CodexLocalSSHConfigurator {
                     throw ConfigError.fileOperationFailed("设置 \(label) 最终权限失败：\(Self.posixErrorMessage())")
                 }
             }
-            _ = Darwin.fsync(fd)
+            try syncDescriptor(fd, target: .file, label: label)
             var st = stat()
             guard Darwin.fstat(fd, &st) == 0 else {
                 throw ConfigError.fileOperationFailed("无法记录 \(label) 发布快照：\(Self.posixErrorMessage())")
@@ -1018,17 +1018,23 @@ extension CodexLocalSSHConfigurator {
     }
 
     /// 通过「隔离-核验-删除」清理内部受锁状态文件，绝不直接按名称 `unlink`。
-    func removeRegularFileIfPresent(_ url: URL, label: String? = nil) throws {
-        let effectiveLabel = label ?? url.lastPathComponent
-        guard try validateRegularFileIfPresent(url, label: effectiveLabel) != nil else { return }
-
+    func removeManagedState() throws {
+        let url = stateFileURL
+        let effectiveLabel = url.lastPathComponent
+        let parentDir = url.deletingLastPathComponent()
+        guard try validateDirectoryIfPresent(parentDir, label: parentDir.lastPathComponent) != nil else { return }
         let dirFD = try openVerifiedParentDirectoryFD(for: url, label: effectiveLabel)
         defer { Darwin.close(dirFD) }
+        guard try validateRegularFileIfPresent(url, label: effectiveLabel) != nil else {
+            // 重试可能已看不到文件，仍需确认上次删除的目录项已持久化。
+            try syncCommittedDirectory(dirFD, label: effectiveLabel)
+            return
+        }
 
         let fileName = url.lastPathComponent
         try quarantineVerifyAndUnlink(
             inParentFD: dirFD,
-            parentDir: url.deletingLastPathComponent(),
+            parentDir: parentDir,
             fileName: fileName,
             label: effectiveLabel,
             invokeHook: false,
@@ -1051,6 +1057,7 @@ extension CodexLocalSSHConfigurator {
                 }
             }
         )
+        try syncCommittedDirectory(dirFD, label: effectiveLabel)
     }
 
     /// 原子移入独占 `0700` 隔离目录 -> 移动前先通过 `beforeMoveJournal` 落盘登记隔离目录名与 `(dev, ino)` ->
@@ -1155,7 +1162,7 @@ extension CodexLocalSSHConfigurator {
     }
 
     @discardableResult
-    func writeExclusiveTempFile(_ data: Data, to url: URL, mode: mode_t) throws -> FileSnapshot {
+    func writeExclusiveTempFile(_ data: Data, to url: URL, mode: mode_t, label: String? = nil) throws -> FileSnapshot {
         let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
             throw ConfigError.fileOperationFailed("无法独占创建文件 \(url.lastPathComponent)：\(Self.posixErrorMessage())")
@@ -1174,7 +1181,7 @@ extension CodexLocalSSHConfigurator {
                     throw ConfigError.fileOperationFailed("设置目标文件权限失败：\(Self.posixErrorMessage())")
                 }
             }
-            _ = Darwin.fsync(fd)
+            try syncDescriptor(fd, target: .file, label: label ?? url.lastPathComponent)
             var st = stat()
             guard Darwin.fstat(fd, &st) == 0 else {
                 throw ConfigError.fileOperationFailed("读取临时文件快照失败：\(Self.posixErrorMessage())")
@@ -1231,7 +1238,7 @@ extension CodexLocalSSHConfigurator {
 
         let tempURL = targetURL.deletingLastPathComponent()
             .appendingPathComponent(".\(targetURL.lastPathComponent).mimi-\(UUID().uuidString).tmp")
-        let writtenSnapshot = try writeExclusiveTempFile(data, to: tempURL, mode: mode)
+        let writtenSnapshot = try writeExclusiveTempFile(data, to: tempURL, mode: mode, label: label)
         var committed = false
         defer {
             if !committed {
@@ -1247,10 +1254,14 @@ extension CodexLocalSSHConfigurator {
             try afterVerifyBeforeCommit(targetURL)
         }
 
-        guard Darwin.rename(tempURL.path, targetURL.path) == 0 else {
+        let parentFD = try openVerifiedParentDirectoryFD(for: targetURL, label: label)
+        defer { Darwin.close(parentFD) }
+        guard Darwin.renameat(parentFD, tempURL.lastPathComponent, parentFD, targetURL.lastPathComponent) == 0 else {
             throw ConfigError.fileOperationFailed("原子替换 \(label) 失败：\(Self.posixErrorMessage())")
         }
+        // 改名后即使同步失败，也要保留目标账本供下次撤销。
         committed = true
+        try syncCommittedDirectory(parentFD, label: label)
         return writtenSnapshot
     }
 
@@ -1404,6 +1415,63 @@ extension CodexLocalSSHConfigurator {
             label: stateFileURL.lastPathComponent,
             invokeHook: invokeHook
         )
+        // 首次配置可能创建多层状态目录。逐级同步使账本在重启后仍可按路径找到，
+        // 也覆盖上次创建成功但同步失败、这次已经能看到目录的情况。
+        let homeComponents = homeDirectory.resolvingSymlinksInPath().standardizedFileURL.pathComponents
+        var child = stateFileURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        while !homeComponents.starts(with: child.pathComponents) {
+            let parent = child.deletingLastPathComponent()
+            let fd = Darwin.open(parent.path, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+            guard fd >= 0 else {
+                throw ConfigError.committedDirectorySyncFailed(
+                    "无法打开账本上级目录：\(Self.posixErrorMessage())"
+                )
+            }
+            defer { Darwin.close(fd) }
+            try syncCommittedDirectory(fd, label: child.lastPathComponent)
+            child = parent
+        }
+    }
+
+    func syncAuthorizedKeysDirectory() throws {
+        let label = "~/.ssh/authorized_keys"
+        do {
+            if try validateDirectoryIfPresent(sshDirectory, label: "~/.ssh") != nil {
+                let fd = try openVerifiedParentDirectoryFD(for: authorizedKeysURL, label: label)
+                defer { Darwin.close(fd) }
+                try syncDescriptor(fd, target: .directory, label: label)
+            }
+            // 若 .ssh 整体已缺失，仍需确认它在主目录中的目录项已持久化。
+            let resolvedSSHPath = homeDirectory.resolvingSymlinksInPath().appendingPathComponent(".ssh")
+            let homeFD = try openVerifiedParentDirectoryFD(for: resolvedSSHPath, label: "~/.ssh")
+            defer { Darwin.close(homeFD) }
+            try syncDescriptor(homeFD, target: .directory, label: "~/.ssh")
+        } catch ConfigError.fileOperationFailed(let detail) {
+            throw ConfigError.committedDirectorySyncFailed(detail)
+        } catch {
+            throw ConfigError.committedDirectorySyncFailed(error.localizedDescription)
+        }
+    }
+
+    private func syncCommittedDirectory(_ fd: Int32, label: String) throws {
+        do {
+            try syncDescriptor(fd, target: .directory, label: label)
+        } catch ConfigError.fileOperationFailed(let detail) {
+            throw ConfigError.committedDirectorySyncFailed(detail)
+        }
+    }
+
+    private func syncDescriptor(_ fd: Int32, target: SyncTarget, label: String) throws {
+        let kind = target == .file ? "文件" : "目录"
+        if simulateSyncFailure?(label, target) == true {
+            throw ConfigError.fileOperationFailed("同步 \(label) 的\(kind)失败：\(Self.posixErrorMessage(EIO))")
+        }
+        while Darwin.fsync(fd) != 0 {
+            let err = errno
+            if err != EINTR {
+                throw ConfigError.fileOperationFailed("同步 \(label) 的\(kind)失败：\(Self.posixErrorMessage(err))")
+            }
+        }
     }
 
     func readPublicKeyBody() -> String? {

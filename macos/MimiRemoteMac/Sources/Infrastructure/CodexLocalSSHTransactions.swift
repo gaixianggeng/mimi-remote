@@ -76,6 +76,8 @@ extension CodexLocalSSHConfigurator {
         // 2. 调用 ssh-keygen 写盘前，先把独占创建的 staging 目录 inode 落盘登记。
         do {
             try saveManagedState(ManagedState(stagedKeyArtifacts: [preKeygenArtifact]), invokeHook: false)
+        } catch ConfigError.committedDirectorySyncFailed(let detail) {
+            throw ConfigError.committedDirectorySyncFailed(detail)
         } catch {
             // 状态尚未落盘且暂存目录刚创建为空：仅在确证目录仍为空且 inode 匹配时移除空目录，不创建未登记的隔离目录。
             var checkSt = stat()
@@ -234,6 +236,9 @@ extension CodexLocalSSHConfigurator {
                 fingerprint: fingerprint
             )
             return (bundle, intentState)
+        } catch ConfigError.committedDirectorySyncFailed(let detail) {
+            // 保留已经改名的账本和对应的暂存文件，交给下次撤销核验。
+            throw ConfigError.committedDirectorySyncFailed(detail)
         } catch {
             if !stageClosed {
                 Darwin.close(stageFD)
@@ -247,7 +252,7 @@ extension CodexLocalSSHConfigurator {
                 }
             )) ?? StagedCleanupResult(cleaned: false, artifact: cleanupArtifact)
             if cleanupResult.cleaned {
-                try? removeRegularFileIfPresent(stateFileURL, label: stateFileURL.lastPathComponent)
+                try? removeManagedState()
                 throw error
             }
             // 保守保留无法以已记录 inode 证明归属的文件，不删不覆盖，并明确提示用户手工核对。
@@ -503,11 +508,8 @@ extension CodexLocalSSHConfigurator {
         }
 
         if let persistQuarantine {
-            do {
-                try persistQuarantine(quarantinedArtifact)
-            } catch {
-                return StagedCleanupResult(cleaned: false, artifact: workingArtifact)
-            }
+            // 入账失败必须中止配置，调用方保留原事务供下次撤销。
+            try persistQuarantine(quarantinedArtifact)
         }
 
         if Darwin.renameatx_np(parentFD, dirName, qDirFD, "dir", UInt32(RENAME_EXCL)) != 0 {
@@ -1042,6 +1044,9 @@ extension CodexLocalSSHConfigurator {
                         }
                     }
                 }
+                if authReverted {
+                    try syncAuthorizedKeysDirectory()
+                }
             } catch {
                 authReverted = false
                 if let body = rollback.addedAuthorizedKeyBody ?? rollback.generatedKeyBody {
@@ -1273,7 +1278,7 @@ extension CodexLocalSSHConfigurator {
             if !failures.isEmpty && !fallbackState.isEmpty {
                 try saveManagedState(fallbackState, invokeHook: false)
             } else {
-                try removeRegularFileIfPresent(stateFileURL, label: stateFileURL.lastPathComponent)
+                try removeManagedState()
             }
         } catch {
             failures.append("未能恢复 Mimi SSH 状态文件（\(error.localizedDescription)）")
@@ -1544,6 +1549,7 @@ extension CodexLocalSSHConfigurator {
     ) throws -> AuthorizedKeysRemovalOutcome {
         let snapshot = try captureSnapshot(of: authorizedKeysURL, label: "~/.ssh/authorized_keys")
         guard snapshot.exists else {
+            try syncAuthorizedKeysDirectory()
             return AuthorizedKeysRemovalOutcome(removedAny: false, residualBodies: [])
         }
         if let info = snapshot.info {
@@ -1580,6 +1586,9 @@ extension CodexLocalSSHConfigurator {
                 label: "~/.ssh/authorized_keys"
             )
         }
+
+        // 重试可能看到上次已改名但尚未同步的结果，文件无需改写时也要等待目录持久化。
+        try syncAuthorizedKeysDirectory()
 
         // 共用按公钥残留检查：即便精确 Mimi 标记行已删，只要同公钥还有其他授权行就必须保留记录并报告冲突！
         let residuals = Self.findResidualAuthorizedKeyBodies(trackedBodies, in: working)
