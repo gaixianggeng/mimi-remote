@@ -667,8 +667,8 @@ actor CodexAppServerSessionRuntime {
         return page
     }
 
-    /// 面向没有 thread/search 的 runtime（Claude）的搜索：走 thread/list + searchTerm。
-    /// 结果按单页返回且不给 nextCursor —— 翻页由 Codex 的 thread/search 驱动。
+    /// 面向没有 thread/search 的 runtime（Claude、Agy）的搜索，走 thread/list + searchTerm。
+    /// Agy 可重取同一页一次，对外翻页由 Codex 的 thread/search 驱动。
     /// bridge 的 thread/list 不返回命中片段，因此用会话 preview 兜底当 snippet；
     /// 为空时上层会自动不渲染片段行，不会留下空白。
     func globalThreadListSearchPage(query: String, limit: Int?) async throws -> ThreadSearchPage {
@@ -681,12 +681,41 @@ actor CodexAppServerSessionRuntime {
             throw CodexAppServerSessionRuntimeError.threadSearchUnavailable
         }
         let projects = config.projects
+        let builder = CodexAppServerRequestBuilder(allowlistedProjects: projects)
+        var searchConnection: CodexAppServerConnection?
         let result = try await sendRecoveringFromStaleInitialization(
-            CodexAppServerRequestBuilder(allowlistedProjects: projects)
-                .searchThreadListGlobally(query: searchTerm, limit: limit),
-            timeout: longRunningRequestTimeout
+            builder.searchThreadListGlobally(query: searchTerm, limit: limit),
+            timeout: longRunningRequestTimeout,
+            beforeSend: { searchConnection = $0 }
         )
-        let page = threadListPage(from: result, projects: projects, fallbackProject: nil)
+
+        var page = threadListPage(from: result, projects: projects, fallbackProject: nil)
+        var disposition = SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: true)
+        if runtimeProvider == "agy",
+           case .samePageRetry = disposition,
+           let retryToken = page.nextCursor, !retryToken.isEmpty,
+           let searchConnection, connection === searchConnection {
+            try Task.checkCancellation()
+            do {
+                // 同页 token 绑定签发连接。直接发一次，避免断线重连时再次发送旧 token。
+                let retried = try await searchConnection.send(
+                    builder.searchThreadListGlobally(query: searchTerm, limit: limit, cursor: retryToken),
+                    timeout: longRunningRequestTimeout
+                )
+                try Task.checkCancellation()
+                page = threadListPage(from: retried, projects: projects, fallbackProject: nil)
+                disposition = SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: true)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // 仍可展示此前已收到的部分结果。
+                try Task.checkCancellation()
+            }
+        }
+        var incomplete = page.listMeta?.complete == false
+        if runtimeProvider == "agy", case .samePageRetry = disposition {
+            incomplete = true
+        }
         for session in page.sessions {
             contextsBySessionID[session.id] = CodexAppServerSessionContext(
                 session: session,
@@ -697,7 +726,8 @@ actor CodexAppServerSessionRuntime {
         return ThreadSearchPage(
             results: page.sessions.map {
                 ThreadSearchResult(session: $0, snippet: $0.preview ?? "")
-            }
+            },
+            unavailableRuntimeProviders: incomplete ? [runtimeProvider] : []
         )
     }
 

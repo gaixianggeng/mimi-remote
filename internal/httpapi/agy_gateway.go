@@ -679,6 +679,18 @@ func (r *Router) appServerAgyGatewayWS(w http.ResponseWriter, req *http.Request)
 			r.agyAdapter,
 			sessionKey,
 			cursorEpoch,
+			func(payload []byte) error {
+				upstreamWriteMu.Lock()
+				defer upstreamWriteMu.Unlock()
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				// 等待上游写锁期间，当前租约也可能已被新连接退休。
+				if !policy.canSendAgyGlobalListContinuation() {
+					return context.Canceled
+				}
+				return writeStdioBridgeCompactedFrame(upstream, nil, payload)
+			},
 		)
 		upstreamReaderDone <- readerReason
 		done <- readerReason
@@ -691,6 +703,7 @@ func (r *Router) appServerAgyGatewayWS(w http.ResponseWriter, req *http.Request)
 	reason := <-done
 	cancel()
 	_ = client.Close()
+	policy.stopAgyGlobalListSearches()
 	_ = upstream.SetReadDeadline(time.Now())
 	readerReleased := false
 	select {

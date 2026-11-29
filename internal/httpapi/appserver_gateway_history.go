@@ -8,18 +8,32 @@ import (
 )
 
 func (p *appServerGatewayPolicy) reserveHistoryRequest(id *json.RawMessage, method string, params map[string]any, requestBytes int) *appServerGatewayPolicyError {
+	key := gatewayRequestIDKey(id)
+	var search *agyGlobalListSearch
+	agySearch := method == "thread/list" && agyThreadListUsesSearchTransaction(p.runtimeID, params)
+	if agySearch {
+		p.mu.Lock()
+		search = p.pendingThreads[key].agySearch
+		p.mu.Unlock()
+	}
+	var cwd string
 	if method == "thread/list" {
-		// 与转发给相应 runtime 的字段保持一致，忽略被网关丢弃的筛选条件。
-		params = sanitizedGatewayThreadListParams(p.runtimeID, params)
+		cwd = gatewayOptionalStringParam(params, "cwd")
+		var dirs []string
+		if search != nil {
+			dirs = search.dirs
+		}
+		params = gatewayThreadListHistoryParams(p.runtimeID, params, dirs)
 	}
 	pending, ok := gatewayHistoryRequestFromParams(method, params)
 	if !ok {
 		return nil
 	}
-	key := gatewayRequestIDKey(id)
 	if key == "" {
 		return &appServerGatewayPolicyError{id: id, message: fmt.Sprintf("%s 请求缺少 id", method)}
 	}
+	// 保留原有列表预算桶，规范目录只影响查询身份。
+	pending.cwd = cwd
 	pending.fingerprint = gatewayHistoryRequestFingerprint(p.runtimeID, pending)
 	pending.inflightOwner = p.historyInflightOwnerPrefix() + key
 	p.mu.Lock()
@@ -29,6 +43,16 @@ func (p *appServerGatewayPolicy) reserveHistoryRequest(id *json.RawMessage, meth
 	}
 	now := time.Now()
 	p.pruneHistoryLocked(now)
+	samePageRetry := false
+	if agySearch {
+		thread := p.pendingThreads[key]
+		if p.agySearchStopped || search == nil || thread.agySearch != search {
+			return &appServerGatewayPolicyError{id: id, message: "app-server gateway 连接已关闭"}
+		}
+		// RPC id 可复用，旧请求解锁后释放指纹时必须校验登记代次。
+		pending.inflightOwner = fmt.Sprintf("%s\x00%d", pending.inflightOwner, thread.pendingSeq)
+		samePageRetry = thread.agySearch.samePageRetry
+	}
 	if !p.reserveHistoryInflight(pending) {
 		return &appServerGatewayPolicyError{
 			id:      id,
@@ -66,6 +90,7 @@ func (p *appServerGatewayPolicy) reserveHistoryRequest(id *json.RawMessage, meth
 		p.historyBudgets = map[string]appServerGatewayHistoryBudget{}
 	}
 	continuationKey, continuation := p.historyContinuationLocked(pending, now)
+	continuation = continuation && !samePageRetry
 	aggregateKey, aggregateBudget, aggregateErr := p.checkHistoryItemsAggregateBudgetLocked(
 		id,
 		pending,
@@ -295,6 +320,11 @@ func gatewayHistoryRequestFromParams(method string, params map[string]any) (appS
 }
 
 func gatewayHistoryRequestFingerprint(runtimeID string, request appServerGatewayPendingHistoryRequest) string {
+	cwd := request.cwd
+	if request.method == "thread/list" {
+		// 列表作用域已纳入查询摘要，避免原始目录写法破坏去重。
+		cwd = ""
+	}
 	// 指纹只由会改变上游结果的协议字段组成；JSON 编码避免 cwd/cursor 中的分隔符造成碰撞。
 	encoded, _ := json.Marshal(struct {
 		Runtime        string `json:"runtime"`
@@ -311,7 +341,7 @@ func gatewayHistoryRequestFingerprint(runtimeID string, request appServerGateway
 		Filter         string `json:"filter,omitempty"`
 	}{
 		Runtime: normalizeAppServerRuntimeID(runtimeID), Method: request.method, ThreadID: request.threadID,
-		CWD: request.cwd, Cursor: request.cursor, Limit: request.limit, SortKey: request.sortKey, SortDirection: request.sortDirection,
+		CWD: cwd, Cursor: request.cursor, Limit: request.limit, SortKey: request.sortKey, SortDirection: request.sortDirection,
 		ItemsView: request.itemsView, UseStateDBOnly: request.useStateDBOnly,
 		RefreshHistory: request.refreshHistory, Filter: request.filterFingerprint,
 	})

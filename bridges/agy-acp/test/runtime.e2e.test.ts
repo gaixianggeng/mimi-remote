@@ -245,7 +245,7 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
         {
           sessionId: cliSessionId,
           cwd: workspaceDir,
-          title: "CLI Session",
+          title: "CLI Session izin",
           updatedAt: "2026-11-18T10:00:00Z",
           modeId: "default",
           model: "gemini-4-carbon",
@@ -258,7 +258,7 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
         {
           sessionId: otherSessionId,
           cwd: workspaceDir,
-          title: "Desktop Other Session",
+          title: "Desktop Other Session ΟΣ İzin",
           updatedAt: "2026-11-18T11:00:00Z",
           modeId: "default",
           model: "gemini-4-carbon",
@@ -290,6 +290,28 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
         { id: otherSessionId, source: { custom: "other" } },
         { id: cliSessionId, source: "cli" },
       ]);
+
+      const search = (searchTerm: string, cwd?: string) =>
+        harness.rpc<{ data: Array<{ id: string }> }>("thread/list", {
+          cwd,
+          searchTerm,
+          sortKey: "updated_at",
+          sortDirection: "desc",
+          archived: false,
+          limit: 50,
+        });
+      expect((await search("Desktop Other")).data.map((thread) => thread.id)).toEqual([otherSessionId]);
+      expect((await search("no matching session")).data).toEqual([]);
+      const unicodeSearchCases: Array<[string, string[]]> = [
+        ["ος", [otherSessionId]],
+        ["ΟΣ", [otherSessionId]],
+        ["οσ", []],
+        ["İzin", [otherSessionId]],
+        ["izin", [cliSessionId]],
+      ];
+      for (const [term, ids] of unicodeSearchCases) {
+        expect((await search(term, workspaceDir)).data.map((thread) => thread.id)).toEqual(ids);
+      }
 
       const readCli = await harness.rpc<{ thread: { source: unknown; turns: Array<{ items: Array<{ type: string }> }> } }>("thread/read", {
         threadId: cliSessionId,

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/gorilla/websocket"
@@ -95,7 +96,13 @@ func (p *appServerGatewayPolicy) validateClientFrameForSink(ctx context.Context,
 		return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server gateway 连接已关闭"}
 	}
 	if frame.ID != nil {
-		p.rememberPendingClientRequest(frame.ID, method)
+		if method == "thread/list" && agyThreadListUsesSearchTransaction(p.runtimeID, params) {
+			if !p.rememberAgySearchClientRequest(frame.ID) {
+				return nil, &appServerGatewayPolicyError{id: frame.ID, message: "app-server gateway 连接已关闭"}
+			}
+		} else {
+			p.rememberPendingClientRequest(frame.ID, method)
+		}
 	}
 	if method == "initialize" {
 		// 只有完整通过策略校验并即将转发的 initialize 才能更新连接能力。
@@ -150,30 +157,89 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 			}
 		}
 		if method == "thread/list" {
+			agySearch := agyThreadListUsesSearchTransaction(p.runtimeID, params)
+			explicitAgySearch := agySearch && params["cwd"] != nil
 			if err := validateGatewayThreadListParams(params); err != nil {
 				return err
 			}
-			if !validated.hasCWD {
+			if err := validateGatewayThreadListSearchTerm(p.runtimeID, params); err != nil {
+				return err
+			}
+			if direction, ok := gatewayStringParam(params, "sortDirection"); ok {
+				if direction == "asc" && !explicitAgySearch {
+					return fmt.Errorf("thread/list.sortDirection 不支持：%s", params["sortDirection"])
+				}
+				if explicitAgySearch {
+					params["sortDirection"] = direction
+				}
+			}
+			var search *agyGlobalListSearch
+			if agySearch {
+				var authorizedDirs []string
+				if validated.hasCWD {
+					authorizedDirs = []string{scope.realPath}
+				} else if rawDirs := params["cwd"]; rawDirs != nil {
+					dirs, ok := rawDirs.([]any)
+					if !ok || len(dirs) == 0 {
+						return fmt.Errorf("thread/list.cwd 必须是非空字符串或非空字符串数组")
+					}
+					for _, dir := range dirs {
+						path, ok := dir.(string)
+						if !ok || strings.TrimSpace(path) == "" {
+							return fmt.Errorf("thread/list.cwd 必须是非空字符串或非空字符串数组")
+						}
+						allowed, ok := p.router.gatewayReadOnlyScopeForHistoryPath(path)
+						if !ok {
+							return fmt.Errorf("thread/list.cwd 必须来自 projects allowlist 或 browse_roots")
+						}
+						authorizedDirs = append(authorizedDirs, allowed.realPath)
+					}
+					slices.Sort(authorizedDirs)
+					authorizedDirs = slices.Compact(authorizedDirs)
+				}
+				search = &agyGlobalListSearch{
+					term:          adapterThreadListSearchLower(agyGlobalThreadListSearchTerm(p.runtimeID, params)),
+					query:         gatewayAgyGlobalListQuery(p.runtimeID, params, authorizedDirs),
+					dirs:          authorizedDirs,
+					worktreeEpoch: p.router.managedWorktreeLifecycleEpoch.Load(),
+				}
+			}
+			if search != nil || !validated.hasCWD {
 				// 受控全局发现只依赖 cwd → 项目 / browse-root / git common-dir 的映射
 				// （见 sanitizeThreadListResponse），与 runtime 无关：Claude 的 thread
 				// 载荷同样带 cwd 与 gitInfo，裁剪逻辑逐字适用。此前限定 codex 是保守
 				// 起见，代价是 Claude 会话在「会话」tab 完全不可见，只能逐目录去翻。
-				if err := p.resolveGlobalListCursor(params); err != nil {
+				if err := p.resolveGlobalListCursorForSearch(params, search); err != nil {
 					return err
 				}
 				limit := int64(appServerGatewayThreadListMaxLimit)
 				if value, ok := params["limit"]; ok && value != nil {
 					limit, _ = gatewayJSONNumberInt64(value)
+				} else if search != nil {
+					// 省略 limit 时沿用 Antigravity 适配器的客户端页长。
+					limit = 25
 				}
 				upstreamCursor, _ := params["cursor"].(string)
+				if search != nil {
+					search.startCursor = upstreamCursor
+					search.params = sanitizedGatewayThreadListParams(p.runtimeID, params)
+				}
 				return p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
 					method:           method,
+					cwd:              cwd,
+					scopeID:          scope.id,
 					responseLimit:    limit,
 					responseLimitSet: true,
-					globalDiscovery:  true,
+					globalDiscovery:  search == nil || len(search.dirs) == 0,
 					upstreamCursor:   upstreamCursor,
+					agySearch:        search,
 					clientSinkGen:    clientSinkGen,
 				})
+			}
+			// 普通单目录列表仍透传适配器游标，网关签发的游标只能通过上面的授权查询解析。
+			if normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeAgyID &&
+				strings.HasPrefix(gatewayOptionalStringParam(params, "cursor"), gatewayGlobalListTokenPrefix) {
+				return fmt.Errorf("thread/list.cursor 已失效或不属于当前授权连接或查询")
 			}
 		}
 		if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
@@ -1050,12 +1116,21 @@ func sanitizedGatewayThreadTurnsListParams(runtimeID string, params map[string]a
 
 func sanitizedGatewayThreadListParams(runtimeID string, params map[string]any) map[string]any {
 	keys := []string{"cwd", "limit", "cursor", "sortKey", "sortDirection", "sourceKinds", "archived", "useStateDbOnly"}
-	if normalizeAppServerRuntimeID(runtimeID) == "claude" {
-		// Claude bridge 没有独立的 thread/search，搜索走 thread/list 的 searchTerm。
-		// Codex 有 thread/search，这里不放行以免同一能力出现两条语义不同的入口。
-		keys = append(keys, "refreshHistory", "searchTerm")
+	spec, _ := appServerRuntimeSpecFor(runtimeID)
+	search := agyGlobalThreadListSearchTerm(runtimeID, params) != ""
+	if spec.ThreadListSearch && !search {
+		keys = append(keys, "searchTerm")
 	}
-	return copyGatewayParams(params, keys...)
+	if spec.ID == appServerRuntimeClaudeID {
+		keys = append(keys, "refreshHistory")
+	}
+	safe := copyGatewayParams(params, keys...)
+	if search {
+		// 内部扫描使用固定页长，客户端 limit 只限制最终授权命中。
+		delete(safe, "cwd")
+		safe["limit"] = appServerGatewayThreadListMaxLimit
+	}
+	return safe
 }
 
 func sanitizedGatewayThreadSearchParams(params map[string]any) map[string]any {
@@ -1210,9 +1285,8 @@ func validateGatewayThreadListParams(params map[string]any) error {
 		if !ok {
 			return fmt.Errorf("thread/list.sortDirection 必须是字符串")
 		}
-		switch strings.TrimSpace(text) {
-		case "desc":
-		default:
+		direction := strings.TrimSpace(text)
+		if direction != "desc" && direction != "asc" {
 			return fmt.Errorf("thread/list.sortDirection 不支持：%s", text)
 		}
 	}
@@ -1250,16 +1324,6 @@ func validateGatewayThreadListParams(params map[string]any) error {
 			return fmt.Errorf("thread/list.useStateDbOnly 必须是布尔值")
 		}
 	}
-	if value, ok := params["searchTerm"]; ok && value != nil {
-		// 与 thread/search 共用同一套上限，避免两条搜索入口的边界不一致。
-		text, ok := value.(string)
-		if !ok || strings.TrimSpace(text) == "" {
-			return fmt.Errorf("thread/list.searchTerm 必须是非空字符串")
-		}
-		if len(strings.TrimSpace(text)) > appServerGatewayThreadSearchTermMaxBytes {
-			return fmt.Errorf("thread/list.searchTerm 不能超过 %d bytes", appServerGatewayThreadSearchTermMaxBytes)
-		}
-	}
 	refreshHistory := false
 	if value, ok := params["refreshHistory"]; ok && value != nil {
 		var valid bool
@@ -1276,6 +1340,27 @@ func validateGatewayThreadListParams(params map[string]any) error {
 		if useStateDBOnly, ok := params["useStateDbOnly"].(bool); ok && useStateDBOnly {
 			return fmt.Errorf("thread/list.refreshHistory 不能与 useStateDbOnly=true 同时使用")
 		}
+	}
+	return nil
+}
+
+func validateGatewayThreadListSearchTerm(runtimeID string, params map[string]any) error {
+	if params["searchTerm"] == nil {
+		return nil
+	}
+	spec, _ := appServerRuntimeSpecFor(runtimeID)
+	var term string
+	if spec.ThreadListSearch {
+		term = adapterThreadListSearchTerm(params)
+	} else {
+		term = gatewayOptionalStringParam(params, "searchTerm")
+	}
+	if term == "" {
+		return fmt.Errorf("thread/list.searchTerm 必须是非空字符串")
+	}
+	// 与 thread/search 共用上限，在小写转换前按取词后的字节数校验。
+	if len(term) > appServerGatewayThreadSearchTermMaxBytes {
+		return fmt.Errorf("thread/list.searchTerm 不能超过 %d bytes", appServerGatewayThreadSearchTermMaxBytes)
 	}
 	return nil
 }

@@ -329,10 +329,11 @@ type appServerGatewayPolicy struct {
 	retireHistoryOnce sync.Once
 	historyRetired    bool // 由 mu 保护。
 
-	router    *Router
-	runtimeID string
-	mu        sync.Mutex
-	closed    bool
+	router           *Router
+	runtimeID        string
+	mu               sync.Mutex
+	closed           bool
+	agySearchStopped bool
 
 	nextPendingSeq           uint64
 	restrictionEvictionEpoch uint64
@@ -349,7 +350,7 @@ type appServerGatewayPolicy struct {
 	historyBudgets                    map[string]appServerGatewayHistoryBudget
 	historyContinuations              map[string]time.Time
 	allowedThreads                    map[string]appServerGatewayAllowedThread
-	globalListCursors                 map[string]string
+	globalListCursors                 map[string]gatewayGlobalListCursor
 	beforePendingRemember             func()
 	beforeManagedComplete             func()
 	onAfterResponseClaim              func()
@@ -369,6 +370,7 @@ type appServerGatewayPendingThreadRequest struct {
 	responseLimitSet       bool
 	globalDiscovery        bool
 	upstreamCursor         string
+	agySearch              *agyGlobalListSearch
 	threadID               string
 	requireReadValidation  bool
 	expectedReadScopeID    string

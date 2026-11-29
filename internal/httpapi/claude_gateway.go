@@ -396,6 +396,7 @@ func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Reque
 			r.claudeBridge,
 			sessionKey,
 			bridgeCursorEpoch,
+			nil,
 		)
 		upstreamReaderDone <- readerReason
 		done <- readerReason
@@ -627,7 +628,7 @@ func copyClientFramesToClaudeBridge(client *websocket.Conn, stdin io.Writer, cli
 	}
 }
 
-func copyClaudeBridgeFrames(ctx context.Context, reader *bufio.Reader, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, supervisor *claudeBridgeSupervisor, sessionKey string, bridgeCursorEpoch uint64) string {
+func copyClaudeBridgeFrames(ctx context.Context, reader *bufio.Reader, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, supervisor *claudeBridgeSupervisor, sessionKey string, bridgeCursorEpoch uint64, writeInternalRequest func([]byte) error) string {
 	// bufio.Scanner 在单行超过 buffer 上限时会以 ErrTooLong 终止扫描，等于让一条超大
 	// 帧（例如一次超大文件 Read 的 base64 输出）撕掉整条 WS 连接、触发客户端重连循环。
 	// 改用有界逐行读取：超过上限的单帧只丢弃并记诊断，连接继续存活。上限沿用客户端
@@ -646,7 +647,7 @@ func copyClaudeBridgeFrames(ctx context.Context, reader *bufio.Reader, client *w
 				monitor.recordDropped("upstream_to_client", maxLine, 0)
 			}
 		} else if payload := bytes.TrimSpace(line); len(payload) > 0 {
-			if reason, ok := forwardClaudeBridgeFrame(payload, client, clientWriteMu, policy, monitor); ok {
+			if reason, ok := forwardClaudeBridgeFrame(payload, client, clientWriteMu, policy, monitor, writeInternalRequest); ok {
 				return reason
 			}
 			// Only frames we finished handling advance the cursor, so whatever
@@ -671,10 +672,25 @@ func copyClaudeBridgeFrames(ctx context.Context, reader *bufio.Reader, client *w
 
 // forwardClaudeBridgeFrame runs one upstream frame through the policy layer and
 // forwards it to the client. It returns a non-empty close reason + true only
-// when the caller must tear the connection down (client write failed).
-func forwardClaudeBridgeFrame(payload []byte, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor) (string, bool) {
+// when the caller must tear the connection down (client or internal write failed).
+func forwardClaudeBridgeFrame(payload []byte, client *websocket.Conn, clientWriteMu *sync.Mutex, policy *appServerGatewayPolicy, monitor *relayGatewayConnMonitor, writeInternalRequest func([]byte) error) (string, bool) {
 	policyStart := time.Now()
 	decision := policy.observeUpstreamFrameDecision(websocket.TextMessage, payload)
+	if len(decision.upstreamRequest) > 0 {
+		if !policy.canSendAgyGlobalListContinuation() {
+			decision.abortUpstreamRequest()
+			return "", false
+		}
+		if writeInternalRequest == nil {
+			decision.abortUpstreamRequest()
+			return "bridge_internal_request_unavailable", true
+		}
+		if err := writeInternalRequest(decision.upstreamRequest); err != nil {
+			decision.abortUpstreamRequest()
+			return gatewayCloseReason("bridge_stdin_write", err), true
+		}
+		return "", false
+	}
 	policyDuration := time.Since(policyStart)
 	pinGrace := time.Duration(0)
 	defer func() {
