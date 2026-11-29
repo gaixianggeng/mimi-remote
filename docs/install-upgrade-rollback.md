@@ -453,15 +453,14 @@ gh api --method POST \
 
 ### GitHub Release 成功、tap 更新失败
 
-GoReleaser 先生成带正式版本的签名归档和 Formula。AMD64、ARM64 的 Linux runner 分别核对归档摘要，从中解压 Tailcat，执行启动与配对测试。发布任务随后按同一 Actions artifact ID 下载被测归档，核对 GitHub 附件摘要，再更新 Homebrew tap。
+GoReleaser 先生成带正式版本的签名归档和 Formula。AMD64、ARM64 的 Linux runner 分别核对归档摘要，从中解压 Tailcat，执行启动与配对测试。`release` job 按同一 Actions artifact ID 下载被测归档，核对 GitHub 附件摘要并公开 Release。随后，独立的 `publish-homebrew` job 按 artifact ID 下载原 Formula。它在使用 Tap Deploy Key 前核对 Formula 与当前公开 Release 中四个归档的下载地址、文件名和 SHA-256。
 
 若 workflow 已创建 Release，但在 tap 阶段因 Deploy Key、仓库权限或临时网络错误失败：
 
 1. 不要移动或重建同名 tag，也不要先手工删除已经公开的 Release；
 2. 修复 `TAP_DEPLOY_KEY`、Tap 的 Deploy Key 写权限或仓库状态；
-3. 在原 workflow 上执行 **Re-run failed jobs**；
-4. 发布任务保留原发布说明，使用本次通过检查的归档替换同名附件并继续推送 Formula。这沿用 `.goreleaser.yml` 的 `mode: keep-existing` 和 `replace_existing_artifacts: true` 语义；
-5. 重跑成功后确认 Release 包含四个平台归档和 `checksums.txt`，tap 的 Formula URL、版本和 SHA-256 与该 Release 一致。
+3. 在原 workflow 中单独重跑 `publish-homebrew`。如果只有该 job 失败，也可以执行 **Re-run failed jobs**。重跑会复用原构建生成的 Formula，已公开的附件保持可下载。若旧运行的 Formula 摘要与公开附件不一致，找到生成当前公开附件的那次 workflow 运行，并从那次运行单独重跑 `publish-homebrew`；
+4. 重跑成功后确认 Release 包含四个平台归档、`checksums.txt`、Mac DMG 和 Skill ZIP，并核对 Tap 的 Formula URL、版本和 SHA-256 与该 Release 一致。
 
 该恢复能力只服务于“同一个 tag、同一个提交”的部分失败。若 tag 指向发生变化，必须停止重跑并先调查；不能用附件替换掩盖 retag。
 

@@ -254,6 +254,7 @@ jobs:
     outputs:
       linux_artifacts: ${{ steps.linux-assets.outputs.artifact-id }}
       other_artifacts: ${{ steps.other-assets.outputs.artifact-id }}
+      formula_artifact: ${{ steps.formula-asset.outputs.artifact-id }}
     steps:
       - name: Checkout
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -329,7 +330,7 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-      - name: Stage remaining release artifacts and metadata
+      - name: Stage remaining release artifacts
         id: other-assets
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -337,11 +338,18 @@ jobs:
           path: |
             dist/*_darwin_*.tar.gz
             dist/CHANGELOG.md
-            dist/homebrew/Formula/mimi-remote.rb
             dist-macos/Mimi-Remote-Mac.dmg*
             dist-skill/install-mimi-remote.zip*
           if-no-files-found: error
           compression-level: 0
+
+      - name: Stage Homebrew Formula
+        id: formula-asset
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: homebrew-formula-${{ github.run_attempt }}
+          path: dist/homebrew/Formula/mimi-remote.rb
+          if-no-files-found: error
 
   linux-smoke:
     needs: [source-trust, prepare-release]
@@ -447,6 +455,65 @@ jobs:
           if [[ "$draft" == true ]]; then
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
           fi
+
+  # Tap 推送失败可单独重跑，避免再次替换已公开的 Release 附件。
+  publish-homebrew:
+    needs:
+      - source-trust
+      - verify-safety
+      - prepare-release
+      - release
+    if: github.repository == 'gaixianggeng/mimi-remote'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production-release
+    steps:
+      - name: Require the prepared Formula artifact ID
+        env:
+          FORMULA_ARTIFACT_ID: ${{ needs.prepare-release.outputs.formula_artifact }}
+        run: '[[ "$FORMULA_ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+      - name: Download verified Homebrew Formula
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.prepare-release.outputs.formula_artifact }}
+          path: homebrew-formula
+          merge-multiple: true
+      - name: Verify public Release archives against Homebrew Formula
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 同 tag 的后续构建可能已替换公开归档，旧 Formula 必须在使用 Tap 密钥前通过核对。
+          gh api --method GET "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" |
+            ruby -rjson -e '
+              repo, tag = ARGV
+              release = JSON.parse(STDIN.read)
+              abort "Expected a public Release for #{tag}" unless release.fetch("tag_name") == tag && release.fetch("draft") == false
+
+              base_url = "https://github.com/#{repo}/releases/download/#{tag}"
+              archives = %w[darwin_amd64 darwin_arm64 linux_amd64 linux_arm64].to_h do |platform|
+                name = "mimi-remote_#{tag.delete_prefix("v")}_#{platform}.tar.gz"
+                ["#{base_url}/#{name}", name]
+              end
+              entries = File.readlines("homebrew-formula/mimi-remote.rb").map(&:strip).grep(/\A(?:url|sha256)\b/)
+              abort "Expected four URL and SHA-256 pairs in the Homebrew Formula" unless entries.size == archives.size * 2
+
+              assets = release.fetch("assets")
+              entries.each_slice(2) do |url_line, sha_line|
+                url = url_line[/\Aurl "([^"]+)"\z/, 1]
+                sha = sha_line[/\Asha256 "([0-9a-f]{64})"\z/, 1]
+                name = archives.delete(url)
+                abort "Unexpected archive URL or invalid SHA-256 in the Homebrew Formula: #{url_line}" unless name && sha
+
+                matches = assets.select { |asset| asset["name"] == name }
+                asset = matches.first
+                unless matches.size == 1 && asset["state"] == "uploaded" &&
+                       asset["browser_download_url"] == url && asset["digest"] == "sha256:#{sha}"
+                  abort "Public Release archive URL or SHA-256 does not match the Homebrew Formula, or the archive is missing: #{name}"
+                end
+              end
+            ' "$GITHUB_REPOSITORY" "$RELEASE_TAG"
       - name: Checkout Homebrew Tap
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -457,7 +524,7 @@ jobs:
       - name: Publish verified Homebrew Formula
         shell: bash
         run: |
-          cp dist/homebrew/Formula/mimi-remote.rb tap/Formula/mimi-remote.rb
+          cp homebrew-formula/mimi-remote.rb tap/Formula/mimi-remote.rb
           git -C tap add -- Formula/mimi-remote.rb
           if ! git -C tap diff --cached --quiet; then
             git -C tap -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "Update mimi-remote to $RELEASE_TAG"

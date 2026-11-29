@@ -476,7 +476,7 @@ fail_check("Release RELEASE_TAG 必须只来自 dispatch input") unless
   release.fetch("env").keys == ["RELEASE_TAG"]
 fail_check("release.yml 不得依赖 release-validation/readiness/attestation") if release.to_s.match?(/release-validation|readiness|attestation/i)
 release_jobs = release.fetch("jobs")
-expected_release_jobs = %w[source-trust verify-safety verify verify-windows prepare-release linux-smoke release publish-windows]
+expected_release_jobs = %w[source-trust verify-safety verify verify-windows prepare-release linux-smoke release publish-homebrew publish-windows]
 fail_check("Release jobs 集合存在未受 source-trust 约束的旁路") unless
   release_jobs.keys.sort == expected_release_jobs.sort
 release_trust = release_jobs.fetch("source-trust")
@@ -538,7 +538,7 @@ fail_check("Release 全历史安全扫描不得降级、跳过或忽略失败") 
   safety_scan.keys.sort == %w[name run] &&
   safety_scan["run"] == "bash ./scripts/check-public-repo-safety.sh --full-history"
 
-%w[verify verify-windows prepare-release release publish-windows].each do |job_name|
+%w[verify verify-windows prepare-release release publish-homebrew publish-windows].each do |job_name|
   job = release_jobs.fetch(job_name)
   fail_check("Release #{job_name} 仓库条件不可放宽") unless
     job["if"] == "github.repository == 'gaixianggeng/mimi-remote'"
@@ -582,6 +582,33 @@ fail_check("Linux 配对检查不得跳过、吞掉失败或只编译测试") un
     smoke_step["run"].include?('length == 1')
 fail_check("Release macOS 验证不得重复在低内存 runner 扫描完整历史") if
   steps(release_jobs.fetch("verify")).any? { |item| item["name"] == "Check public repository safety" }
+homebrew = release_jobs.fetch("publish-homebrew")
+fail_check("Homebrew Tap 必须等待正式 Release 成功并独立于附件上传") unless
+  Array(homebrew["needs"]).sort == %w[prepare-release release source-trust verify-safety] &&
+  !homebrew.key?("permissions") && !homebrew.key?("continue-on-error") &&
+  !publish.to_s.include?("secrets.TAP_DEPLOY_KEY") && !homebrew.to_s.include?("gh release ")
+formula_upload = step(prepare, "Stage Homebrew Formula")
+formula_download = step(homebrew, "Download verified Homebrew Formula")
+fail_check("Homebrew Tap 必须按 artifact ID 下载正式构建生成的 Formula") unless
+  prepare.dig("outputs", "formula_artifact") == "${{ steps.formula-asset.outputs.artifact-id }}" &&
+  formula_upload["id"] == "formula-asset" &&
+  formula_upload["uses"].to_s.start_with?("actions/upload-artifact@") &&
+  formula_upload.dig("with", "path") == "dist/homebrew/Formula/mimi-remote.rb" &&
+  formula_download["uses"].to_s.start_with?("actions/download-artifact@") &&
+  formula_download.dig("with", "artifact-ids") == "${{ needs.prepare-release.outputs.formula_artifact }}"
+formula_check = step(homebrew, "Verify public Release archives against Homebrew Formula")
+tap_checkout = step(homebrew, "Checkout Homebrew Tap")
+tap_publish = step(homebrew, "Publish verified Homebrew Formula")
+fail_check("Homebrew Tap 必须在 checkout 前核对公开 Release 的归档") unless
+  [formula_download, formula_check, tap_checkout, tap_publish].each_cons(2).all? do |before, after|
+    step_index(homebrew, before.fetch("name")) < step_index(homebrew, after.fetch("name"))
+  end
+fail_check("Homebrew Tap 归档核对必须使用只读 Token，失败后不得使用 Tap 凭据或推送") unless
+  formula_check.keys.sort == %w[env name run shell] && formula_check["shell"] == "bash" &&
+  formula_check["env"] == { "GH_TOKEN" => "${{ github.token }}" } &&
+  tap_checkout.keys.sort == %w[name uses with] && tap_publish.keys.sort == %w[name run shell] &&
+  tap_checkout.dig("with", "ssh-key") == "${{ secrets.TAP_DEPLOY_KEY }}" &&
+  steps(homebrew).select { |item| item.to_s.include?("secrets.TAP_DEPLOY_KEY") } == [tap_checkout]
 windows_publish = release_jobs.fetch("publish-windows")
 fail_check("Windows 发布 job 必须依赖已验证 artifact 和已创建的正式 Release") unless
   Array(windows_publish["needs"]).sort == %w[release source-trust verify-safety verify-windows].sort
@@ -1035,6 +1062,75 @@ YAML
   }
   mutate_release 'repository_dispatch:' 'push:'
   mutate_release '      - linux-smoke' '      - verify'
+  mutate_release '      - prepare-release
+      - release' '      - prepare-release' 'Homebrew Tap 必须等待正式 Release 成功并独立于附件上传'
+  mutate_release 'git -C tap push origin HEAD:main' \
+    'gh release upload "$RELEASE_TAG" --clobber dist-macos/Mimi-Remote-Mac.dmg' \
+    'Homebrew Tap 必须等待正式 Release 成功并独立于附件上传'
+
+  # 执行 workflow 里的归档核对脚本，用本地 Release 附件夹具和 Tap 推送标记验证两条路径。
+  ruby - "$test_root" <<'RUBY'
+require "fileutils"
+require "json"
+require "open3"
+require "yaml"
+
+root = ARGV.fetch(0)
+workflow_path = File.join(root, ".github/workflows/release.yml")
+workflow = YAML.safe_load(File.read(workflow_path), aliases: true)
+steps = workflow.fetch("jobs").fetch("publish-homebrew").fetch("steps")
+check = steps.find { |item| item["name"] == "Verify public Release archives against Homebrew Formula" }
+check_path = File.join(root, "verify-homebrew.sh")
+File.write(check_path, check.fetch("run"))
+
+repo = "gaixianggeng/mimi-remote"
+tag = "v1.2.3"
+assets = %w[darwin_amd64 darwin_arm64 linux_amd64 linux_arm64].each_with_index.map do |platform, index|
+  name = "mimi-remote_1.2.3_#{platform}.tar.gz"
+  { "name" => name, "state" => "uploaded", "digest" => "sha256:#{(index + 1).to_s * 64}",
+    "browser_download_url" => "https://github.com/#{repo}/releases/download/#{tag}/#{name}" }
+end
+formula_dir = File.join(root, "homebrew-formula")
+FileUtils.mkdir_p(formula_dir)
+File.write(File.join(formula_dir, "mimi-remote.rb"), assets.map do |asset|
+  "  url \"#{asset.fetch('browser_download_url')}\"\n  sha256 \"#{asset.fetch('digest').delete_prefix('sha256:')}\"\n"
+end.join)
+
+bin_dir = File.join(root, "bin")
+FileUtils.mkdir_p(bin_dir)
+gh_path = File.join(bin_dir, "gh")
+File.write(gh_path, <<'MOCK')
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 4 && $1 == api && $2 == --method && $3 == GET && $4 == "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" ]]
+cat "$RELEASE_FIXTURE"
+MOCK
+FileUtils.chmod(0755, gh_path)
+fixture_path = File.join(root, "homebrew-release.json")
+marker = File.join(root, "tap-push-entered")
+env = { "PATH" => "#{bin_dir}:#{ENV.fetch('PATH')}", "GH_TOKEN" => nil,
+        "GITHUB_REPOSITORY" => repo, "RELEASE_TAG" => tag, "RELEASE_FIXTURE" => fixture_path }
+[true, false].each do |allowed|
+  FileUtils.rm_f(marker)
+  assets.first["digest"] = "sha256:#{'f' * 64}" unless allowed
+  File.write(fixture_path, JSON.generate("tag_name" => tag, "draft" => false, "assets" => assets))
+  _, stderr, status = Open3.capture3(env, "bash", "-c", 'bash "$1" && touch "$2"',
+                                     "homebrew-fixture", check_path, marker, chdir: root)
+  unless status.success? == allowed && File.exist?(marker) == allowed
+    abort "Homebrew Release fixture expected Tap allowed=#{allowed}: #{stderr}"
+  end
+  unless allowed || stderr.include?("does not match the Homebrew Formula") && stderr.include?(assets.first.fetch("name"))
+    abort "Homebrew Release fixture expected the Darwin archive mismatch: #{stderr}"
+  end
+end
+
+steps.delete(check)
+checkout_index = steps.index { |item| item["name"] == "Checkout Homebrew Tap" }
+steps.insert(checkout_index + 1, check)
+File.write(workflow_path, YAML.dump(workflow))
+RUBY
+  expect_failure 'Homebrew Tap 必须在 checkout 前核对公开 Release 的归档'
+  cp "$ROOT_DIR/.github/workflows/release.yml" "$test_root/.github/workflows/release.yml"
   mutate_release 'args: release --clean --skip=publish' 'args: release --clean'
   mutate_release 'GOFLAGS=-json bash ./scripts/test-linux-tailcat-package.sh "$binary"' 'true'
   mutate_release 'run: bash ./scripts/check-release-source.sh --check' 'run: echo bypassed'
