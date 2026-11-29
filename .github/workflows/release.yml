@@ -524,7 +524,26 @@ jobs:
       - name: Publish verified Homebrew Formula
         shell: bash
         run: |
-          cp homebrew-formula/mimi-remote.rb tap/Formula/mimi-remote.rb
+          set -euo pipefail
+          tap_formula=tap/Formula/mimi-remote.rb
+          if [[ -e "$tap_formula" || -L "$tap_formula" ]]; then
+            # 旧版本重跑不能覆盖新版，同版本仍可修复 Formula。
+            newer_version="$(ruby -e '
+              formula, tag = ARGV
+              entries = File.readlines(formula).map(&:strip).grep(/\Aversion\b/)
+              version = entries.first.to_s[/\Aversion[ \t]+(["\x27])([0-9]+\.[0-9]+\.[0-9]+)\1(?:[ \t]*#.*)?\z/, 2]
+              abort "Cannot parse the current Homebrew Formula version in #{formula}" unless entries.size == 1 && version
+
+              current = version.split(".").map(&:to_i)
+              incoming = tag.delete_prefix("v").split(".").map(&:to_i)
+              puts version if (current <=> incoming).positive?
+            ' "$tap_formula" "$RELEASE_TAG")"
+            if [[ -n "$newer_version" ]]; then
+              echo "Skipping Homebrew Formula update for $RELEASE_TAG because the Tap already has newer version $newer_version."
+              exit 0
+            fi
+          fi
+          cp homebrew-formula/mimi-remote.rb "$tap_formula"
           git -C tap add -- Formula/mimi-remote.rb
           if ! git -C tap diff --cached --quiet; then
             git -C tap -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -m "Update mimi-remote to $RELEASE_TAG"

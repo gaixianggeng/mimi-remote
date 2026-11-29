@@ -1068,7 +1068,7 @@ YAML
     'gh release upload "$RELEASE_TAG" --clobber dist-macos/Mimi-Remote-Mac.dmg' \
     'Homebrew Tap 必须等待正式 Release 成功并独立于附件上传'
 
-  # 执行 workflow 里的归档核对脚本，用本地 Release 附件夹具和 Tap 推送标记验证两条路径。
+  # 执行 workflow 里的归档核对和发布脚本，用本地夹具验证 Tap 更新行为。
   ruby - "$test_root" <<'RUBY'
 require "fileutils"
 require "json"
@@ -1082,6 +1082,9 @@ steps = workflow.fetch("jobs").fetch("publish-homebrew").fetch("steps")
 check = steps.find { |item| item["name"] == "Verify public Release archives against Homebrew Formula" }
 check_path = File.join(root, "verify-homebrew.sh")
 File.write(check_path, check.fetch("run"))
+publish = steps.find { |item| item["name"] == "Publish verified Homebrew Formula" }
+publish_path = File.join(root, "publish-homebrew.sh")
+File.write(publish_path, publish.fetch("run"))
 
 repo = "gaixianggeng/mimi-remote"
 tag = "v1.2.3"
@@ -1092,9 +1095,12 @@ assets = %w[darwin_amd64 darwin_arm64 linux_amd64 linux_arm64].each_with_index.m
 end
 formula_dir = File.join(root, "homebrew-formula")
 FileUtils.mkdir_p(formula_dir)
-File.write(File.join(formula_dir, "mimi-remote.rb"), assets.map do |asset|
+archive_entries = assets.map do |asset|
   "  url \"#{asset.fetch('browser_download_url')}\"\n  sha256 \"#{asset.fetch('digest').delete_prefix('sha256:')}\"\n"
-end.join)
+end.join
+version = tag.delete_prefix("v")
+formula = "  version \"#{version}\"\n#{archive_entries}"
+File.write(File.join(formula_dir, "mimi-remote.rb"), formula)
 
 bin_dir = File.join(root, "bin")
 FileUtils.mkdir_p(bin_dir)
@@ -1121,6 +1127,45 @@ env = { "PATH" => "#{bin_dir}:#{ENV.fetch('PATH')}", "GH_TOKEN" => nil,
   end
   unless allowed || stderr.include?("does not match the Homebrew Formula") && stderr.include?(assets.first.fetch("name"))
     abort "Homebrew Release fixture expected the Darwin archive mismatch: #{stderr}"
+  end
+end
+
+# 替换 Git 命令，记录发布步骤尝试的操作，任何用例都不会连接真实 Tap。
+git_path = File.join(bin_dir, "git")
+File.write(git_path, <<'MOCK')
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $1 == -C && $2 == tap ]]
+shift 2
+while [[ $1 == -c ]]; do
+  shift 2
+done
+printf '%s\n' "$1" >> "$TAP_GIT_LOG"
+case "$1" in
+  diff) exit 1 ;;
+  add|commit|push) ;;
+  *) exit 2 ;;
+esac
+MOCK
+FileUtils.chmod(0755, git_path)
+tap_dir = File.join(root, "tap", "Formula")
+FileUtils.mkdir_p(tap_dir)
+tap_formula_path = File.join(tap_dir, "mimi-remote.rb")
+git_log = File.join(root, "tap-git.log")
+{ "old rerun" => "1.10.0", "same version repair" => version, "upgrade" => "1.2.2" }.each do |name, current_version|
+  current_formula = formula.gsub(version, current_version).sub("1" * 64, "f" * 64)
+  File.write(tap_formula_path, current_formula)
+  File.write(git_log, "")
+  stdout, stderr, status = Open3.capture3(env.merge("TAP_GIT_LOG" => git_log), "bash", publish_path, chdir: root)
+  abort "Homebrew Tap #{name} failed: #{stderr}" unless status.success?
+
+  git_calls = File.readlines(git_log, chomp: true)
+  if name == "old rerun"
+    unless File.binread(tap_formula_path) == current_formula && git_calls.empty? && stdout.include?(current_version)
+      abort "Homebrew Tap old rerun must preserve #{current_version} and skip all Git operations: #{git_calls.inspect}"
+    end
+  elsif File.binread(tap_formula_path) != formula || git_calls != %w[add diff commit push]
+    abort "Homebrew Tap #{name} must update the Formula and push once: #{git_calls.inspect}"
   end
 end
 

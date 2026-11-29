@@ -460,7 +460,7 @@ GoReleaser 先生成带正式版本的签名归档和 Formula。AMD64、ARM64 �
 1. 不要移动或重建同名 tag，也不要先手工删除已经公开的 Release；
 2. 修复 `TAP_DEPLOY_KEY`、Tap 的 Deploy Key 写权限或仓库状态；
 3. 在原 workflow 中单独重跑 `publish-homebrew`。如果只有该 job 失败，也可以执行 **Re-run failed jobs**。重跑会复用原构建生成的 Formula，已公开的附件保持可下载。若旧运行的 Formula 摘要与公开附件不一致，找到生成当前公开附件的那次 workflow 运行，并从那次运行单独重跑 `publish-homebrew`；
-4. 重跑成功后确认 Release 包含四个平台归档、`checksums.txt`、Mac DMG 和 Skill ZIP，并核对 Tap 的 Formula URL、版本和 SHA-256 与该 Release 一致。
+4. 重跑成功后确认 Release 包含四个平台归档、`checksums.txt`、Mac DMG 和 Skill ZIP。若 Tap 已有更高版本，重跑会跳过 Formula 更新并保留新版。其他情况下，核对 Tap 的 Formula URL、版本和 SHA-256 与该 Release 一致。
 
 该恢复能力只服务于“同一个 tag、同一个提交”的部分失败。若 tag 指向发生变化，必须停止重跑并先调查；不能用附件替换掩盖 retag。
 
