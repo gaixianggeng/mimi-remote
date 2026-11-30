@@ -112,6 +112,21 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         XCTAssertEqual(notice.previous, expectedPrevious)
     }
 
+    func testSwitchAwayFromSavedIPv6LoopbackShowsPreviousMethodAsLocal() async throws {
+        let loopbackEndpoint = "http://[::1]:8787"
+        let fixture = try await makeHostSwitchFixture(testName: "SavedIPv6Loopback", initialEndpoint: loopbackEndpoint)
+        defer { fixture.tearDown() }
+        XCTAssertEqual(fixture.appStore.activeConnectionProfile?.endpoint, loopbackEndpoint)
+        XCTAssertEqual(fixture.appStore.connectionEndpoint, loopbackEndpoint)
+        XCTAssertFalse(fixture.appStore.isUsingLocalConnection)
+
+        let committed = try await fixture.store.switchConnectionProfile(id: FakeHost.c.profileID) { _ in }
+        XCTAssertTrue(committed)
+        let previous = try XCTUnwrap(fixture.store.hostSwitchNotice?.previous)
+        XCTAssertEqual(previous.profileID, FakeHost.a.profileID)
+        XCTAssertEqual(previous.method, .local)
+    }
+
     func testHostSwitchToastHasOneHostAcrossSettingsSheetDismissal() async throws {
         let fixture = try await makeHostSwitchFixture(testName: "ToastHostHandoff")
         defer { fixture.tearDown() }
@@ -449,6 +464,28 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
             ManagedConnectionDevicesView.connectionMethodTitle(route: nil),
             L10n.text("ui.not_connected")
         )
+    }
+
+    func testHostSwitchMethodsDistinguishDirectLoopbackFromTailcatProxy() {
+        let proxyEndpoint = "http://127.0.0.1:8787"
+        let cases: [(route: PreparedConnectionRoute, endpoint: String, method: HostSwitchConnectionMethod)] = [
+            (.lan, "http://LOCALHOST:8787", .local),
+            (.lan, "http://127.0.0.2:8787", .local),
+            (.lan, "http://[::1]:8787", .local),
+            (.managedTailcat(address: "tailcat:managed-address"), proxyEndpoint, .mimiRelay),
+            (.customTailcat(address: "tailcat:custom-address"), proxyEndpoint, .builtIn),
+        ]
+        for (route, endpoint, method) in cases {
+            let profile = ConnectionProfile(
+                id: FakeHost.a.profileID,
+                displayName: FakeHost.a.displayName,
+                endpoint: endpoint,
+                lastSuccessfulAt: nil,
+                connectionRoute: route.profileRoute
+            )
+            XCTAssertEqual(HostSwitchConnectionMethod(preparedRoute: route, activeEndpoint: endpoint), method, endpoint)
+            XCTAssertEqual(HostSwitchConnectionMethod.forHostSwitch(profile: profile), method, endpoint)
+        }
     }
 
     func testHostSwitchFailureModelsReachabilityNonReachabilityAndUnknownMethod() {

@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import os
 
 enum PairingLinkError: LocalizedError, Equatable {
@@ -1026,7 +1027,7 @@ enum HostSwitchConnectionMethod: Equatable, Hashable {
     init(preparedRoute: PreparedConnectionRoute, activeEndpoint: String? = nil) {
         if !preparedRoute.usesTailcat,
            let activeEndpoint,
-           HostConnectionEndpointPolicy.isLoopbackEndpoint(activeEndpoint) {
+           Self.isDirectLoopbackEndpoint(activeEndpoint) {
             self = .local
             return
         }
@@ -1036,10 +1037,19 @@ enum HostSwitchConnectionMethod: Equatable, Hashable {
     static func forHostSwitch(profile: ConnectionProfile?) -> HostSwitchConnectionMethod {
         guard let profile else { return .unknown }
         if !profile.connectionRoute.usesTailcat,
-           HostConnectionEndpointPolicy.isLoopbackEndpoint(profile.preferredEndpoint) {
+           isDirectLoopbackEndpoint(profile.preferredEndpoint) {
             return .local
         }
         return HostSwitchConnectionMethod(route: profile.routeForHostSwitch)
+    }
+
+    /// 仅用于切换提示的直连分类。调用方先根据路由排除 Tailcat 的本机代理。
+    static func isDirectLoopbackEndpoint(_ endpoint: String) -> Bool {
+        let assessment = EndpointTransportPolicy.assess(endpoint)
+        guard assessment.isAllowed, let host = assessment.host else { return false }
+        return host == "localhost"
+            || IPv4Address(host)?.rawValue.first == 127
+            || IPv6Address(host)?.isLoopback == true
     }
 }
 

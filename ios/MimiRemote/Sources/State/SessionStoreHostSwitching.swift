@@ -294,7 +294,7 @@ extension SessionStore {
         } else {
             let endpoint = appStore.connectionEndpoint
             // 已保存的直连档案仍可能以 .configured 路由访问本机回环地址。
-            if HostConnectionEndpointPolicy.isLoopbackEndpoint(endpoint) {
+            if HostSwitchConnectionMethod.isDirectLoopbackEndpoint(endpoint) {
                 method = .local
             } else {
                 method = HostSwitchConnectionMethod(route: ConnectionProfileRoute.fromEndpoint(endpoint))
