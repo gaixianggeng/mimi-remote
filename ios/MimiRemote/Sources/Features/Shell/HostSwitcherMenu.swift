@@ -404,7 +404,6 @@ struct HostSwitcherMenu: View {
                 if await sessionStore.refreshAfterConnectionCommit(maxWait: 10) {
                     HostSwitchSignpost.event("session_index_visible")
                 }
-                switchFailure = nil
             } catch is CancellationError {
                 // 退后台、用户取消或被新的选择取代时保留原 Mac，不弹失败。
             } catch {

@@ -70,8 +70,11 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
     }
 
     func testCompletedSwitchPublishesOnlySingleSuccessNotice() async throws {
-        let fixture = try await makeHostSwitchFixture(testName: "SingleSuccessNotice")
+        let loopbackEndpoint = "http://127.0.0.1:8787"
+        let fixture = try await makeHostSwitchFixture(testName: "SingleSuccessNotice", initialEndpoint: loopbackEndpoint)
         defer { fixture.tearDown() }
+        XCTAssertEqual(fixture.appStore.connectionEndpoint, loopbackEndpoint)
+        XCTAssertFalse(fixture.appStore.isUsingLocalConnection)
         fixture.gateway.setBehavior(.c, FakeHostBehavior(initializeDelay: 0.15))
 
         var publishedNotices: [HostSwitchNotice] = []
@@ -96,7 +99,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         let expectedPrevious = HostSwitchPreviousHost(
             profileID: FakeHost.a.profileID,
             displayName: FakeHost.a.displayName,
-            method: .tailscale
+            method: .local
         )
         XCTAssertEqual(capturedPrevious, expectedPrevious)
         XCTAssertFalse(publishedNotices.contains { !$0.didSwitch }, "切换过程不应发布 didSwitch == false 的通知")
@@ -867,6 +870,7 @@ private struct HostSwitchFixture {
 @MainActor
 private func makeHostSwitchFixture(
     testName: String,
+    initialEndpoint: String = FakeHost.a.endpoint,
     preparationTimeout: TimeInterval = 8
 ) async throws -> HostSwitchFixture {
     let suiteName = "HostSwitchSlowHandshakeTests.\(testName).\(UUID().uuidString)"
@@ -876,14 +880,14 @@ private func makeHostSwitchFixture(
         ConnectionProfile(
             id: host.profileID,
             displayName: host.displayName,
-            endpoint: host.endpoint,
+            endpoint: host == .a ? initialEndpoint : host.endpoint,
             lastSuccessfulAt: nil,
             installationID: host.installationID
         )
     }
     defaults.set(try JSONEncoder().encode(profiles), forKey: "agentd.connectionProfiles.v2")
     defaults.set(FakeHost.a.profileID, forKey: "agentd.activeConnectionProfileID.v1")
-    defaults.set(FakeHost.a.endpoint, forKey: "agentd.endpoint")
+    defaults.set(initialEndpoint, forKey: "agentd.endpoint")
     let storedKeychain = TestKeychainOperations()
     for host in FakeHost.allCases {
         storedKeychain.setData(Data("token-\(host.rawValue)".utf8), account: "agentd-profile.\(host.profileID)")
