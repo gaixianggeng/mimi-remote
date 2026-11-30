@@ -109,6 +109,51 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         XCTAssertEqual(notice.previous, expectedPrevious)
     }
 
+    func testHostSwitchToastHasOneHostAcrossSettingsSheetDismissal() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "ToastHostHandoff")
+        defer { fixture.tearDown() }
+        let store = fixture.store
+        var settingsSheetIsPresented = true
+
+        func visibleToast(inSettingsSheet: Bool) -> InAppToast? {
+            OperationFeedbackToastHost.visibleToast(
+                in: store,
+                showsHostSwitchNotice: settingsSheetIsPresented == inSettingsSheet,
+                inSettingsSheet: inSettingsSheet
+            )
+        }
+
+        let firstSwitchCommitted = try await store.switchConnectionProfile(id: FakeHost.c.profileID) { _ in }
+        XCTAssertTrue(firstSwitchCommitted)
+        let oldNotice = try XCTUnwrap(store.hostSwitchNotice)
+        let oldToast = try XCTUnwrap(visibleToast(inSettingsSheet: true))
+        XCTAssertEqual(oldToast.id, AnyHashable(oldNotice.id))
+        XCTAssertNil(visibleToast(inSettingsSheet: false))
+
+        store.setStatusMessage("操作已完成")
+        let feedback = try XCTUnwrap(store.operationFeedback)
+        XCTAssertEqual(visibleToast(inSettingsSheet: false)?.id, AnyHashable(feedback.id))
+        store.dismissOperationFeedback(id: feedback.id)
+
+        // 第一次关闭设置前结束已显示的提示，工作台接手后不能重播。
+        let presentedID = try XCTUnwrap(oldToast.id.base as? UUID)
+        XCTAssertTrue(OperationFeedbackToastHost.dismissHostSwitchNotice(id: presentedID, in: store))
+        settingsSheetIsPresented = false
+        XCTAssertNil(visibleToast(inSettingsSheet: false))
+
+        settingsSheetIsPresented = true
+        let nextSwitchCommitted = try await store.switchConnectionProfile(id: FakeHost.b.profileID) { _ in
+            XCTAssertNil(visibleToast(inSettingsSheet: true))
+            settingsSheetIsPresented = false
+        }
+        XCTAssertTrue(nextSwitchCommitted)
+        let newNotice = try XCTUnwrap(store.hostSwitchNotice)
+        XCTAssertNotEqual(newNotice.id, presentedID)
+        XCTAssertFalse(OperationFeedbackToastHost.dismissHostSwitchNotice(id: presentedID, in: store))
+        XCTAssertEqual(visibleToast(inSettingsSheet: false)?.id, AnyHashable(newNotice.id))
+        XCTAssertNil(visibleToast(inSettingsSheet: true))
+    }
+
     func testCancellingSlowSwitchKeepsCurrentHost() async throws {
         let fixture = try await makeHostSwitchFixture(testName: "CancelSlowHost")
         defer { fixture.tearDown() }

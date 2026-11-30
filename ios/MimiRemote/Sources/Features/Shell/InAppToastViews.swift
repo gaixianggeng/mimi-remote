@@ -764,34 +764,68 @@ private struct TechnicalDetailPanel: View {
 
 extension View {
     /// 把 `SessionStore.operationFeedback`（即所有 `setStatusMessage` 写入口）挂到顶部轻提示上。
-    func operationFeedbackToasts() -> some View {
-        modifier(OperationFeedbackToastHost())
+    func operationFeedbackToasts(
+        showsHostSwitchNotice: Binding<Bool>,
+        presentedHostSwitchNoticeID: Binding<UUID?>
+    ) -> some View {
+        modifier(OperationFeedbackToastHost(
+            showsHostSwitchNotice: showsHostSwitchNotice,
+            presentedHostSwitchNoticeID: presentedHostSwitchNoticeID,
+            inSettingsSheet: false
+        ))
     }
 
-    func hostSwitchToastsInSettingsSheet() -> some View {
-        modifier(OperationFeedbackToastHost(inSettingsSheet: true))
+    func hostSwitchToastsInSettingsSheet(
+        showsHostSwitchNotice: Binding<Bool>,
+        presentedHostSwitchNoticeID: Binding<UUID?>
+    ) -> some View {
+        modifier(OperationFeedbackToastHost(
+            showsHostSwitchNotice: showsHostSwitchNotice,
+            presentedHostSwitchNoticeID: presentedHostSwitchNoticeID,
+            inSettingsSheet: true
+        ))
     }
 }
 
-private struct OperationFeedbackToastHost: ViewModifier {
+struct OperationFeedbackToastHost: ViewModifier {
     @EnvironmentObject private var sessionStore: SessionStore
-    @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
-    var inSettingsSheet = false
+    @Binding var showsHostSwitchNotice: Bool
+    @Binding var presentedHostSwitchNoticeID: UUID?
+    let inSettingsSheet: Bool
 
     func body(content: Content) -> some View {
-        content.inAppToast(visibleToast) { id in
+        let toast = Self.visibleToast(
+            in: sessionStore,
+            showsHostSwitchNotice: showsHostSwitchNotice,
+            inSettingsSheet: inSettingsSheet
+        )
+        content.inAppToast(toast) { id in
             guard let id = id.base as? UUID else { return }
-            if sessionStore.hostSwitchNotice?.id == id {
-                sessionStore.hostSwitchNotice = nil
-            } else {
+            if !Self.dismissHostSwitchNotice(id: id, in: sessionStore), !inSettingsSheet {
                 sessionStore.dismissOperationFeedback(id: id)
             }
         }
+        .onChange(of: toast?.id, initial: true) { _, id in
+            guard showsHostSwitchNotice,
+                  let id = id?.base as? UUID,
+                  sessionStore.hostSwitchNotice?.id == id else { return }
+            presentedHostSwitchNoticeID = id
+        }
     }
 
-    private var visibleToast: InAppToast? {
-        if inSettingsSheet && settingsSheetDismiss == nil { return nil }
-        if let notice = sessionStore.hostSwitchNotice, notice.didSwitch {
+    @discardableResult
+    static func dismissHostSwitchNotice(id: UUID, in sessionStore: SessionStore) -> Bool {
+        guard sessionStore.hostSwitchNotice?.id == id else { return false }
+        sessionStore.hostSwitchNotice = nil
+        return true
+    }
+
+    static func visibleToast(
+        in sessionStore: SessionStore,
+        showsHostSwitchNotice: Bool,
+        inSettingsSheet: Bool
+    ) -> InAppToast? {
+        if showsHostSwitchNotice, let notice = sessionStore.hostSwitchNotice, notice.didSwitch {
             let title = L10n.format("ui.host_switch_completed", notice.targetName)
             let summary = HostSwitchConnectionSummary(
                 thisTimeMethod: notice.thisTimeMethod,
