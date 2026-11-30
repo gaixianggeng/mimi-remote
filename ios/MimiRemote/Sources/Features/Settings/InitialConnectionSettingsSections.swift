@@ -308,16 +308,7 @@ struct InitialConnectionSettingsSections: View {
         onboardingError: MappedPairingError? = nil,
         forAddComputer: Bool
     ) {
-        if forAddComputer {
-            draft.addComputerError = error
-            draft.addComputerErrorRoute = error == nil ? nil : route
-            draft.addComputerOnboardingError = error == nil ? nil : onboardingError
-        } else {
-            draft.localError = error
-            draft.hostSwitchFailure = nil
-            draft.localErrorRoute = error == nil ? nil : route
-            draft.localOnboardingError = error == nil ? nil : onboardingError
-        }
+        draft.setConnectionAttemptError(error, route: route, onboardingError: onboardingError, forAddComputer: forAddComputer)
     }
     private var copyingConnectionProfileID: String? {
         get { draft.copyingConnectionProfileID }
@@ -1689,6 +1680,8 @@ struct InitialConnectionSettingsSections: View {
     }
 
     private func switchConnectionProfile(id: String) async {
+        let requestID = UUID()
+        draft.hostSwitchRequestID = requestID
         let targetProfile = appStore.connectionProfiles.first(where: { $0.id == id })
         let targetRoute = targetProfile?.routeForHostSwitch
         let targetMethod = HostSwitchConnectionMethod.forHostSwitch(profile: targetProfile)
@@ -1696,7 +1689,12 @@ struct InitialConnectionSettingsSections: View {
         setConnectionAttemptError(nil, route: nil, forAddComputer: false)
         profileOperationID = id
         // 被改选取代的旧切换会晚一步结束，不能清掉新选择的进度。
-        defer { if profileOperationID == id { profileOperationID = nil } }
+        defer {
+            if draft.hostSwitchRequestID == requestID {
+                draft.hostSwitchRequestID = nil
+                profileOperationID = nil
+            }
+        }
         var previousHost: HostSwitchPreviousHost?
         do {
             _ = try await sessionStore.switchConnectionProfile(id: id) { previousHost = $0 }
@@ -1706,12 +1704,13 @@ struct InitialConnectionSettingsSections: View {
             _ = await refreshCommittedConnection(
                 maxWait: 10,
                 route: currentConnectionRoute ?? targetRoute,
-                forAddComputer: false
+                forAddComputer: false,
+                switchRequestID: requestID
             )
         } catch is CancellationError {
             // App 退后台或任务被系统取消时不把仍可用的旧连接标成失败。
         } catch {
-            guard profileOperationID == id else { return }
+            guard draft.hostSwitchRequestID == requestID else { return }
             let stillConnected = sessionStore.isPreviousHostStillConnected(
                 previous: previousHost,
                 attemptedTargetRoute: targetRoute
@@ -1966,20 +1965,17 @@ struct InitialConnectionSettingsSections: View {
     private func refreshCommittedConnection(
         maxWait: TimeInterval,
         route: ConnectionProfileRoute?,
-        forAddComputer: Bool
+        forAddComputer: Bool,
+        switchRequestID: UUID? = nil
     ) async -> Bool {
         let didLoad = await sessionStore.refreshAfterConnectionCommit(maxWait: maxWait)
-        if didLoad {
-            setConnectionAttemptError(nil, route: nil, forAddComputer: forAddComputer)
-        } else if Task.isCancelled {
-            setConnectionAttemptError(nil, route: nil, forAddComputer: forAddComputer)
-        } else {
-            setConnectionAttemptError(
-                appStore.lastError ?? sessionStore.errorMessage,
-                route: route,
-                forAddComputer: forAddComputer
-            )
-        }
+        draft.applyCommittedConnectionRefresh(
+            didLoad: didLoad,
+            route: route,
+            forAddComputer: forAddComputer,
+            switchRequestID: switchRequestID,
+            error: appStore.lastError ?? sessionStore.errorMessage
+        )
         return didLoad
     }
 

@@ -112,6 +112,53 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         XCTAssertEqual(notice.previous, expectedPrevious)
     }
 
+    func testLateSettingsRefreshKeepsNewerHostSwitchFailure() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "LateSettingsRefresh")
+        defer { fixture.tearDown() }
+        let draft = ConnectionSettingsDraft()
+        let bRequestID = UUID()
+        draft.hostSwitchRequestID = bRequestID
+        let committed = try await fixture.store.switchConnectionProfile(id: FakeHost.b.profileID)
+        XCTAssertTrue(committed)
+
+        let target = try XCTUnwrap(fixture.appStore.connectionProfiles.first { $0.id == FakeHost.c.profileID })
+        try await fixture.appStore.credentialVault.delete(profileID: target.id)
+        draft.hostSwitchRequestID = UUID()
+        var previousHost: HostSwitchPreviousHost?
+        let failure: HostSwitchFailure
+        do {
+            try await fixture.store.switchConnectionProfile(id: target.id) { previousHost = $0 }
+            return XCTFail("C 缺少访问码，不能提交切换")
+        } catch {
+            XCTAssertEqual(error as? ConnectionProfileError, .missingToken)
+            failure = HostSwitchFailure.make(
+                targetProfileID: target.id,
+                targetName: target.displayName,
+                targetRoute: target.routeForHostSwitch,
+                targetMethod: HostSwitchConnectionMethod.forHostSwitch(profile: target),
+                error: error,
+                previous: previousHost,
+                previousStillConnected: fixture.store.isPreviousHostStillConnected(
+                    previous: previousHost,
+                    attemptedTargetRoute: target.routeForHostSwitch
+                ),
+                hasActiveMimiEntitlement: false
+            )
+            draft.hostSwitchFailure = failure
+            draft.hostSwitchRequestID = nil
+        }
+
+        // C 的失败已经展示，再交付 B 的首屏成功结果，走设置页实际使用的错误回写。
+        draft.applyCommittedConnectionRefresh(
+            didLoad: true,
+            route: .tailscale,
+            forAddComputer: false,
+            switchRequestID: bRequestID,
+            error: nil
+        )
+        XCTAssertEqual(draft.hostSwitchFailure, failure)
+    }
+
     func testSwitchAwayFromSavedIPv6LoopbackShowsPreviousMethodAsLocal() async throws {
         let loopbackEndpoint = "http://[::1]:8787"
         let fixture = try await makeHostSwitchFixture(testName: "SavedIPv6Loopback", initialEndpoint: loopbackEndpoint)

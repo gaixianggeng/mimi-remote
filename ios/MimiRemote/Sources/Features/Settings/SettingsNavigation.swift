@@ -127,6 +127,7 @@ final class ConnectionSettingsDraft: ObservableObject {
     @Published var isAddingConnectionProfile = false
     @Published var profileDisplayName = ""
     @Published var profileOperationID: String?
+    var hostSwitchRequestID: UUID?
     @Published var pendingRemovalConfirmation: ConnectionCredentialRemovalConfirmation?
     @Published var isShowingAdvancedManualConnection = false
     @Published var localError: String?
@@ -149,6 +150,37 @@ final class ConnectionSettingsDraft: ObservableObject {
     private var loadedProfileID: String?
     private var loadedEndpoint = ""
     private var loadedToken = ""
+
+    func setConnectionAttemptError(
+        _ error: String?,
+        route: ConnectionProfileRoute?,
+        onboardingError: MappedPairingError? = nil,
+        forAddComputer: Bool
+    ) {
+        if forAddComputer {
+            addComputerError = error
+            addComputerErrorRoute = error == nil ? nil : route
+            addComputerOnboardingError = error == nil ? nil : onboardingError
+        } else {
+            localError = error
+            hostSwitchFailure = nil
+            localErrorRoute = error == nil ? nil : route
+            localOnboardingError = error == nil ? nil : onboardingError
+        }
+    }
+
+    func applyCommittedConnectionRefresh(
+        didLoad: Bool,
+        route: ConnectionProfileRoute?,
+        forAddComputer: Bool,
+        switchRequestID: UUID?,
+        error: @autoclosure () -> String?
+    ) {
+        // 旧切换的首屏刷新可能晚于下一次切换失败，不能清除新失败行。
+        guard switchRequestID == nil || hostSwitchRequestID == switchRequestID else { return }
+        let message = didLoad || Task.isCancelled ? nil : error()
+        setConnectionAttemptError(message, route: route, forAddComputer: forAddComputer)
+    }
 
     func beginAddingComputer() {
         addComputerError = nil
