@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -11,23 +12,44 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         defer { fixture.tearDown() }
         fixture.gateway.setBehavior(.b, FakeHostBehavior(hangsHandshake: true))
 
+        var capturedPreviousForSlowSwitch: HostSwitchPreviousHost?
         let slowSwitch = Task { @MainActor in
-            try await fixture.store.switchConnectionProfile(id: FakeHost.b.profileID)
+            try await fixture.store.switchConnectionProfile(id: FakeHost.b.profileID) {
+                capturedPreviousForSlowSwitch = $0
+            }
         }
         defer { slowSwitch.cancel() }
         try await waitUntil { fixture.gateway.connectCount(.b) == 1 }
         XCTAssertEqual(fixture.store.connectionSwitchTargetProfileID, FakeHost.b.profileID)
+        let expectedPrevious = HostSwitchPreviousHost(
+            profileID: FakeHost.a.profileID,
+            displayName: FakeHost.a.displayName,
+            method: .tailscale
+        )
+        XCTAssertEqual(capturedPreviousForSlowSwitch, expectedPrevious)
+        XCTAssertNil(fixture.store.hostSwitchNotice, "切换进行中不发布连接中通知")
+        XCTAssertTrue(
+            fixture.store.isPreviousHostStillConnected(
+                previous: capturedPreviousForSlowSwitch,
+                attemptedTargetRoute: .tailscale
+            )
+        )
 
         let startedAt = Date()
         let committed: Bool
         do {
-            committed = try await fixture.store.switchConnectionProfile(id: FakeHost.c.profileID)
+            committed = try await fixture.store.switchConnectionProfile(id: FakeHost.c.profileID) { _ in }
         } catch {
             return XCTFail("另一台电脑握手挂起时，改选其他电脑不应被拒绝：\(error)")
         }
         XCTAssertTrue(committed)
         XCTAssertLessThan(Date().timeIntervalSince(startedAt), 3, "改选不能等满挂起主机的握手时限")
         XCTAssertEqual(fixture.appStore.activeConnectionProfileID, FakeHost.c.profileID)
+        XCTAssertEqual(fixture.store.hostSwitchNotice?.previous, expectedPrevious)
+        XCTAssertEqual(fixture.store.hostSwitchNotice?.targetRoute, .tailscale)
+        XCTAssertEqual(fixture.store.hostSwitchNotice?.thisTimeMethod, .tailscale)
+        XCTAssertEqual(fixture.store.hostSwitchNotice?.targetName, FakeHost.c.displayName)
+        XCTAssertEqual(fixture.store.hostSwitchNotice?.didSwitch, true)
 
         do {
             _ = try await slowSwitch.value
@@ -47,17 +69,179 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         XCTAssertFalse(fixture.store.sessions.contains { $0.id == FakeHost.a.sessionID })
     }
 
+    func testCompletedSwitchPublishesOnlySingleSuccessNotice() async throws {
+        let loopbackEndpoint = "http://127.0.0.1:8787"
+        let fixture = try await makeHostSwitchFixture(testName: "SingleSuccessNotice", initialEndpoint: loopbackEndpoint)
+        defer { fixture.tearDown() }
+        XCTAssertEqual(fixture.appStore.connectionEndpoint, loopbackEndpoint)
+        XCTAssertFalse(fixture.appStore.isUsingLocalConnection)
+        fixture.gateway.setBehavior(.c, FakeHostBehavior(initializeDelay: 0.15))
+
+        var publishedNotices: [HostSwitchNotice] = []
+        let cancellable = fixture.store.$hostSwitchNotice
+            .dropFirst()
+            .compactMap { $0 }
+            .sink { publishedNotices.append($0) }
+        defer { cancellable.cancel() }
+
+        var capturedPrevious: HostSwitchPreviousHost?
+        let switchTask = Task { @MainActor in
+            try await fixture.store.switchConnectionProfile(id: FakeHost.c.profileID) {
+                capturedPrevious = $0
+            }
+        }
+        try await waitUntil { fixture.gateway.connectCount(.c) == 1 }
+        XCTAssertNil(fixture.store.hostSwitchNotice, "切换进行中不应发布连接中通知")
+
+        let committed = try await switchTask.value
+        XCTAssertTrue(committed)
+
+        let expectedPrevious = HostSwitchPreviousHost(
+            profileID: FakeHost.a.profileID,
+            displayName: FakeHost.a.displayName,
+            method: .local
+        )
+        XCTAssertEqual(capturedPrevious, expectedPrevious)
+        XCTAssertFalse(publishedNotices.contains { !$0.didSwitch }, "切换过程不应发布 didSwitch == false 的通知")
+        XCTAssertEqual(publishedNotices.count, 1, "一次完成的切换只应发布一条成功通知")
+        let notice = try XCTUnwrap(publishedNotices.first)
+        XCTAssertTrue(notice.didSwitch)
+        XCTAssertEqual(notice.targetName, FakeHost.c.displayName)
+        XCTAssertEqual(notice.targetRoute, .tailscale)
+        XCTAssertEqual(notice.thisTimeMethod, .tailscale)
+        XCTAssertEqual(notice.previous, expectedPrevious)
+    }
+
+    func testLateSettingsRefreshKeepsNewerHostSwitchFailure() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "LateSettingsRefresh")
+        defer { fixture.tearDown() }
+        let draft = ConnectionSettingsDraft()
+        let bRequestID = UUID()
+        draft.hostSwitchRequestID = bRequestID
+        let committed = try await fixture.store.switchConnectionProfile(id: FakeHost.b.profileID)
+        XCTAssertTrue(committed)
+
+        let target = try XCTUnwrap(fixture.appStore.connectionProfiles.first { $0.id == FakeHost.c.profileID })
+        try await fixture.appStore.credentialVault.delete(profileID: target.id)
+        draft.hostSwitchRequestID = UUID()
+        var previousHost: HostSwitchPreviousHost?
+        let failure: HostSwitchFailure
+        do {
+            try await fixture.store.switchConnectionProfile(id: target.id) { previousHost = $0 }
+            return XCTFail("C 缺少访问码，不能提交切换")
+        } catch {
+            XCTAssertEqual(error as? ConnectionProfileError, .missingToken)
+            failure = HostSwitchFailure.make(
+                targetProfileID: target.id,
+                targetName: target.displayName,
+                targetRoute: target.routeForHostSwitch,
+                targetMethod: HostSwitchConnectionMethod.forHostSwitch(profile: target),
+                error: error,
+                previous: previousHost,
+                previousStillConnected: fixture.store.isPreviousHostStillConnected(
+                    previous: previousHost,
+                    attemptedTargetRoute: target.routeForHostSwitch
+                ),
+                hasActiveMimiEntitlement: false
+            )
+            draft.hostSwitchFailure = failure
+            draft.hostSwitchRequestID = nil
+        }
+
+        // C 的失败已经展示，再交付 B 的首屏成功结果，走设置页实际使用的错误回写。
+        draft.applyCommittedConnectionRefresh(
+            didLoad: true,
+            route: .tailscale,
+            forAddComputer: false,
+            switchRequestID: bRequestID,
+            error: nil
+        )
+        XCTAssertEqual(draft.hostSwitchFailure, failure)
+    }
+
+    func testSwitchAwayFromSavedIPv6LoopbackShowsPreviousMethodAsLocal() async throws {
+        let loopbackEndpoint = "http://[::1]:8787"
+        let fixture = try await makeHostSwitchFixture(testName: "SavedIPv6Loopback", initialEndpoint: loopbackEndpoint)
+        defer { fixture.tearDown() }
+        XCTAssertEqual(fixture.appStore.activeConnectionProfile?.endpoint, loopbackEndpoint)
+        XCTAssertEqual(fixture.appStore.connectionEndpoint, loopbackEndpoint)
+        XCTAssertFalse(fixture.appStore.isUsingLocalConnection)
+
+        let committed = try await fixture.store.switchConnectionProfile(id: FakeHost.c.profileID) { _ in }
+        XCTAssertTrue(committed)
+        let previous = try XCTUnwrap(fixture.store.hostSwitchNotice?.previous)
+        XCTAssertEqual(previous.profileID, FakeHost.a.profileID)
+        XCTAssertEqual(previous.method, .local)
+    }
+
+    func testHostSwitchToastHasOneHostAcrossSettingsSheetDismissal() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "ToastHostHandoff")
+        defer { fixture.tearDown() }
+        let store = fixture.store
+        var settingsSheetIsPresented = true
+
+        func visibleToast(inSettingsSheet: Bool) -> InAppToast? {
+            OperationFeedbackToastHost.visibleToast(
+                in: store,
+                showsHostSwitchNotice: settingsSheetIsPresented == inSettingsSheet,
+                inSettingsSheet: inSettingsSheet
+            )
+        }
+
+        let firstSwitchCommitted = try await store.switchConnectionProfile(id: FakeHost.c.profileID) { _ in }
+        XCTAssertTrue(firstSwitchCommitted)
+        let oldNotice = try XCTUnwrap(store.hostSwitchNotice)
+        let oldToast = try XCTUnwrap(visibleToast(inSettingsSheet: true))
+        XCTAssertEqual(oldToast.id, AnyHashable(oldNotice.id))
+        XCTAssertNil(visibleToast(inSettingsSheet: false))
+
+        store.setStatusMessage("操作已完成")
+        let feedback = try XCTUnwrap(store.operationFeedback)
+        XCTAssertEqual(visibleToast(inSettingsSheet: false)?.id, AnyHashable(feedback.id))
+        store.dismissOperationFeedback(id: feedback.id)
+
+        // 第一次关闭设置前结束已显示的提示，工作台接手后不能重播。
+        let presentedID = try XCTUnwrap(oldToast.id.base as? UUID)
+        XCTAssertTrue(OperationFeedbackToastHost.dismissHostSwitchNotice(id: presentedID, in: store))
+        settingsSheetIsPresented = false
+        XCTAssertNil(visibleToast(inSettingsSheet: false))
+
+        settingsSheetIsPresented = true
+        let nextSwitchCommitted = try await store.switchConnectionProfile(id: FakeHost.b.profileID) { _ in
+            XCTAssertNil(visibleToast(inSettingsSheet: true))
+            settingsSheetIsPresented = false
+        }
+        XCTAssertTrue(nextSwitchCommitted)
+        let newNotice = try XCTUnwrap(store.hostSwitchNotice)
+        XCTAssertNotEqual(newNotice.id, presentedID)
+        XCTAssertFalse(OperationFeedbackToastHost.dismissHostSwitchNotice(id: presentedID, in: store))
+        XCTAssertEqual(visibleToast(inSettingsSheet: false)?.id, AnyHashable(newNotice.id))
+        XCTAssertNil(visibleToast(inSettingsSheet: true))
+    }
+
     func testCancellingSlowSwitchKeepsCurrentHost() async throws {
         let fixture = try await makeHostSwitchFixture(testName: "CancelSlowHost")
         defer { fixture.tearDown() }
         fixture.gateway.setBehavior(.b, FakeHostBehavior(hangsHandshake: true))
 
+        var capturedPrevious: HostSwitchPreviousHost?
         let slowSwitch = Task { @MainActor in
-            try await fixture.store.switchConnectionProfile(id: FakeHost.b.profileID)
+            try await fixture.store.switchConnectionProfile(id: FakeHost.b.profileID) {
+                capturedPrevious = $0
+            }
         }
         defer { slowSwitch.cancel() }
         try await waitUntil { fixture.gateway.connectCount(.b) == 1 }
         XCTAssertTrue(fixture.store.isConnectionSwitchInProgress)
+        XCTAssertEqual(
+            capturedPrevious,
+            HostSwitchPreviousHost(
+                profileID: FakeHost.a.profileID,
+                displayName: FakeHost.a.displayName,
+                method: .tailscale
+            )
+        )
+        XCTAssertNil(fixture.store.hostSwitchNotice, "切换进行中不应显示连接中通知")
 
         let startedAt = Date()
         fixture.store.cancelConnectionSwitch()
@@ -72,6 +256,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(startedAt), 1, "取消不能等满握手时限")
         XCTAssertFalse(fixture.store.isConnectionSwitchInProgress)
         XCTAssertNil(fixture.store.connectionSwitchTargetProfileID)
+        XCTAssertNil(fixture.store.hostSwitchNotice)
         XCTAssertEqual(fixture.appStore.activeConnectionProfileID, FakeHost.a.profileID)
         XCTAssertEqual(fixture.appStore.connectionStatus, .connected(FakeHost.a.displayName))
         XCTAssertEqual(fixture.initialSocket.disconnectCallCount, 0, "取消的候选不能拆掉当前电脑的链路")
@@ -257,8 +442,9 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         fixture.gateway.setBehavior(.b, FakeHostBehavior(hangsHandshake: true))
 
         let startedAt = Date()
+        var previousHost: HostSwitchPreviousHost?
         do {
-            _ = try await fixture.store.switchConnectionProfile(id: FakeHost.b.profileID)
+            _ = try await fixture.store.switchConnectionProfile(id: FakeHost.b.profileID) { previousHost = $0 }
             XCTFail("握手挂起的电脑不能提交")
         } catch is CancellationError {
             XCTFail("握手超时应作为失败报告，不能当成取消吞掉")
@@ -267,10 +453,228 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         }
         XCTAssertLessThan(Date().timeIntervalSince(startedAt), 3, "握手必须受预热总时限约束")
         XCTAssertEqual(fixture.appStore.activeConnectionProfileID, FakeHost.a.profileID)
+        XCTAssertEqual(
+            previousHost,
+            HostSwitchPreviousHost(
+                profileID: FakeHost.a.profileID,
+                displayName: FakeHost.a.displayName,
+                method: .tailscale
+            )
+        )
+        XCTAssertTrue(
+            fixture.store.isPreviousHostStillConnected(previous: previousHost, attemptedTargetRoute: .tailscale)
+        )
+        XCTAssertNil(fixture.store.hostSwitchNotice)
         XCTAssertEqual(fixture.initialSocket.disconnectCallCount, 0, "失败的候选不能拆掉当前电脑的链路")
         XCTAssertEqual(fixture.store.webSocketStatus, .connected)
         XCTAssertFalse(fixture.store.isConnectionSwitchInProgress)
         try await waitUntil { fixture.gateway.openConnectionCount(.b) == 0 }
+    }
+
+    func testConnectionMethodNamingTableAndDevicePageConsistency() {
+        XCTAssertEqual(HostSwitchConnectionMethod.lan.displayTitle, L10n.text("ui.local_network"))
+        XCTAssertEqual(HostSwitchConnectionMethod.tailscale.displayTitle, "Tailscale")
+        XCTAssertEqual(HostSwitchConnectionMethod.mimiRelay.displayTitle, L10n.text("ui.managed_subscription_title"))
+        XCTAssertEqual(HostSwitchConnectionMethod.builtIn.displayTitle, L10n.text("ui.relay_builtin"))
+        XCTAssertEqual(HostSwitchConnectionMethod.https.displayTitle, "HTTPS")
+        XCTAssertEqual(
+            HostSwitchConnectionMethod.local.displayTitle,
+            L10n.text("ui.direct_connection_to_this_machine")
+        )
+        XCTAssertEqual(
+            HostSwitchConnectionMethod.unknown.displayTitle,
+            L10n.text("ui.host_switch_method_not_recorded")
+        )
+
+        // 设备页区分 Mimi 中转与内置连接，与切换场景共用同一张命名表。
+        XCTAssertEqual(
+            ManagedConnectionDevicesView.connectionMethodTitle(route: .managedTailcat),
+            HostSwitchConnectionMethod.mimiRelay.displayTitle
+        )
+        XCTAssertEqual(
+            ManagedConnectionDevicesView.connectionMethodTitle(route: .customTailcat),
+            HostSwitchConnectionMethod.builtIn.displayTitle
+        )
+        XCTAssertEqual(
+            ManagedConnectionDevicesView.connectionMethodTitle(route: .lan),
+            HostSwitchConnectionMethod.lan.displayTitle
+        )
+        XCTAssertEqual(
+            ManagedConnectionDevicesView.connectionMethodTitle(route: .tailscale),
+            HostSwitchConnectionMethod.tailscale.displayTitle
+        )
+        XCTAssertEqual(
+            ManagedConnectionDevicesView.connectionMethodTitle(route: .https),
+            HostSwitchConnectionMethod.https.displayTitle
+        )
+        XCTAssertEqual(
+            ManagedConnectionDevicesView.connectionMethodTitle(route: nil),
+            L10n.text("ui.not_connected")
+        )
+    }
+
+    func testHostSwitchMethodsDistinguishDirectLoopbackFromTailcatProxy() {
+        let proxyEndpoint = "http://127.0.0.1:8787"
+        let cases: [(route: PreparedConnectionRoute, endpoint: String, method: HostSwitchConnectionMethod)] = [
+            (.lan, "http://LOCALHOST:8787", .local),
+            (.lan, "http://127.0.0.2:8787", .local),
+            (.lan, "http://[::1]:8787", .local),
+            (.managedTailcat(address: "tailcat:managed-address"), proxyEndpoint, .mimiRelay),
+            (.customTailcat(address: "tailcat:custom-address"), proxyEndpoint, .builtIn),
+        ]
+        for (route, endpoint, method) in cases {
+            let profile = ConnectionProfile(
+                id: FakeHost.a.profileID,
+                displayName: FakeHost.a.displayName,
+                endpoint: endpoint,
+                lastSuccessfulAt: nil,
+                connectionRoute: route.profileRoute
+            )
+            XCTAssertEqual(HostSwitchConnectionMethod(preparedRoute: route, activeEndpoint: endpoint), method, endpoint)
+            XCTAssertEqual(HostSwitchConnectionMethod.forHostSwitch(profile: profile), method, endpoint)
+        }
+    }
+
+    func testHostSwitchFailureModelsReachabilityNonReachabilityAndUnknownMethod() {
+        let previous = HostSwitchPreviousHost(
+            profileID: "mimi",
+            displayName: "Mimi",
+            method: .mimiRelay
+        )
+
+        let reachability = HostSwitchFailure.make(
+            targetProfileID: "gaga",
+            targetName: "Gaga",
+            targetRoute: .tailscale,
+            targetMethod: .tailscale,
+            error: URLError(.timedOut),
+            previous: previous,
+            previousStillConnected: true,
+            hasActiveMimiEntitlement: false
+        )
+        XCTAssertEqual(reachability.summary.thisTimeMethod, .tailscale)
+        XCTAssertTrue(reachability.summary.thisTimeFailedToConnect)
+        XCTAssertEqual(reachability.summary.previous, previous)
+        XCTAssertTrue(reachability.summary.previousStillConnected)
+        XCTAssertEqual(reachability.guidance, L10n.text("ui.the_current_device_cannot_find_this_mac_at"))
+        XCTAssertFalse(reachability.summary.accessibilityText.contains("·"))
+
+        // 非可达性错误不能标记为「没连上」。
+        let credentialFailure = HostSwitchFailure.make(
+            targetProfileID: "gaga",
+            targetName: "Gaga",
+            targetRoute: .lan,
+            targetMethod: .lan,
+            error: ConnectionProfileError.missingToken,
+            previous: previous,
+            previousStillConnected: false,
+            hasActiveMimiEntitlement: false
+        )
+        XCTAssertEqual(credentialFailure.summary.thisTimeMethod, .lan)
+        XCTAssertFalse(credentialFailure.summary.thisTimeFailedToConnect)
+        XCTAssertFalse(credentialFailure.summary.previousStillConnected)
+        XCTAssertEqual(credentialFailure.guidance, ConnectionProfileError.missingToken.localizedDescription)
+
+        // 切换失败且方式未记录时给通用指引，不回落到局域网 + Tailscale 条件指引。
+        let unknownMethodFailure = HostSwitchFailure.make(
+            targetProfileID: "gaga",
+            targetName: "Gaga",
+            targetRoute: nil,
+            targetMethod: .unknown,
+            error: URLError(.cannotConnectToHost),
+            previous: previous,
+            previousStillConnected: false,
+            hasActiveMimiEntitlement: false
+        )
+        XCTAssertEqual(unknownMethodFailure.summary.thisTimeMethod, .unknown)
+        XCTAssertEqual(
+            unknownMethodFailure.summary.thisTimeLine,
+            L10n.format("ui.host_switch_this_time", L10n.text("ui.host_switch_method_not_recorded"))
+        )
+        XCTAssertEqual(
+            unknownMethodFailure.guidance,
+            L10n.text("ui.please_check_mac_assistant_and_network_connections")
+        )
+
+        // 非可达性错误且方式未记录时不能把 Tailcat 当成已开启；Tailcat 路由则应走 Tailcat 对应指引。
+        let savedCredentialsError = NSError(
+            domain: "HostSwitchSlowHandshakeTests",
+            code: 1,
+            userInfo: [
+                NSLocalizedDescriptionKey: L10n.text("ui.the_connection_credentials_have_been_saved_safely_but")
+            ]
+        )
+        let unknownRouteNonReachability = HostSwitchFailure.make(
+            targetProfileID: "gaga",
+            targetName: "Gaga",
+            targetRoute: nil,
+            targetMethod: .unknown,
+            error: savedCredentialsError,
+            previous: previous,
+            previousStillConnected: false,
+            hasActiveMimiEntitlement: false
+        )
+        XCTAssertEqual(
+            unknownRouteNonReachability.guidance,
+            ConnectionFailureGuidance.message(
+                for: savedCredentialsError,
+                route: nil,
+                tailcatExperimentEnabled: false,
+                hasActiveMimiEntitlement: false
+            )
+        )
+        XCTAssertNotEqual(
+            unknownRouteNonReachability.guidance,
+            L10n.text("ui.connection_credentials_saved_load_failed_tailcat")
+        )
+
+        let tailcatRouteNonReachability = HostSwitchFailure.make(
+            targetProfileID: "gaga",
+            targetName: "Gaga",
+            targetRoute: .managedTailcat,
+            targetMethod: .mimiRelay,
+            error: savedCredentialsError,
+            previous: previous,
+            previousStillConnected: false,
+            hasActiveMimiEntitlement: false
+        )
+        XCTAssertEqual(
+            tailcatRouteNonReachability.guidance,
+            ConnectionFailureGuidance.message(
+                for: savedCredentialsError,
+                route: .managedTailcat,
+                tailcatExperimentEnabled: true,
+                hasActiveMimiEntitlement: false
+            )
+        )
+    }
+
+    func testPreviousHostStillConnectedRequiresVerifiedWebSocketAndRejectsTailcatToTailcat() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "PreviousStillConnected")
+        defer { fixture.tearDown() }
+        let directPrevious = HostSwitchPreviousHost(
+            profileID: FakeHost.a.profileID,
+            displayName: FakeHost.a.displayName,
+            method: .tailscale
+        )
+        XCTAssertTrue(
+            fixture.store.isPreviousHostStillConnected(previous: directPrevious, attemptedTargetRoute: .lan)
+        )
+
+        let tailcatPrevious = HostSwitchPreviousHost(
+            profileID: FakeHost.a.profileID,
+            displayName: FakeHost.a.displayName,
+            method: .mimiRelay
+        )
+        XCTAssertFalse(
+            fixture.store.isPreviousHostStillConnected(previous: tailcatPrevious, attemptedTargetRoute: .customTailcat),
+            "Tailcat 候选准备会先关旧代理，不能对上一台 Tailcat 连接打包票"
+        )
+
+        fixture.store.webSocketStatus = .disconnected
+        XCTAssertFalse(
+            fixture.store.isPreviousHostStillConnected(previous: directPrevious, attemptedTargetRoute: .lan)
+        )
     }
 
     private func waitUntil(
@@ -550,6 +954,7 @@ private struct HostSwitchFixture {
 @MainActor
 private func makeHostSwitchFixture(
     testName: String,
+    initialEndpoint: String = FakeHost.a.endpoint,
     preparationTimeout: TimeInterval = 8
 ) async throws -> HostSwitchFixture {
     let suiteName = "HostSwitchSlowHandshakeTests.\(testName).\(UUID().uuidString)"
@@ -559,14 +964,14 @@ private func makeHostSwitchFixture(
         ConnectionProfile(
             id: host.profileID,
             displayName: host.displayName,
-            endpoint: host.endpoint,
+            endpoint: host == .a ? initialEndpoint : host.endpoint,
             lastSuccessfulAt: nil,
             installationID: host.installationID
         )
     }
     defaults.set(try JSONEncoder().encode(profiles), forKey: "agentd.connectionProfiles.v2")
     defaults.set(FakeHost.a.profileID, forKey: "agentd.activeConnectionProfileID.v1")
-    defaults.set(FakeHost.a.endpoint, forKey: "agentd.endpoint")
+    defaults.set(initialEndpoint, forKey: "agentd.endpoint")
     let storedKeychain = TestKeychainOperations()
     for host in FakeHost.allCases {
         storedKeychain.setData(Data("token-\(host.rawValue)".utf8), account: "agentd-profile.\(host.profileID)")

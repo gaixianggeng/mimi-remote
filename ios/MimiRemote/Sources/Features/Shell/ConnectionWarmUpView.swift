@@ -14,6 +14,7 @@ import SwiftUI
 /// 会话页与工作区页的落点才会一致，切换 Tab 时圆环不跳。
 struct ConnectionWarmUpView: View {
     @EnvironmentObject private var appStore: AppStore
+    @EnvironmentObject private var sessionStore: SessionStore
 
     /// 标题。默认写成"正在连接 <电脑名>"，调用方可替换成本页面更贴切的说法。
     var headline: String?
@@ -30,7 +31,10 @@ struct ConnectionWarmUpView: View {
         if let headline, !headline.isEmpty {
             return headline
         }
-        guard let displayName = appStore.activeConnectionProfile?.displayName,
+        let targetName = appStore.connectionProfiles.first {
+            $0.id == sessionStore.connectionSwitchTargetProfileID
+        }?.displayName
+        guard let displayName = targetName ?? appStore.activeConnectionProfile?.displayName,
               !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return L10n.text("ui.connecting_to_your_mac")
         }

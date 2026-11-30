@@ -31,6 +31,7 @@ struct UnifiedWorkbenchShell: View {
     )
     @State private var didRestoreFloatingSidebarVisibility = false
     @State private var sheetPresentationState = WorkbenchSheetPresentationState()
+    @State private var presentedHostSwitchNoticeID: UUID?
     /// 横幅的「重新配对」打开设置 sheet 时，要直接落到设备页并弹出扫码页（#554）。
     /// 只对那一次呈现出 true，sheet 关闭时复位，普通打开设置不受影响。
     @State private var settingsSheetOpensRepair = false
@@ -116,6 +117,10 @@ struct UnifiedWorkbenchShell: View {
                     SettingsView(
                         isInitialSetup: false,
                         opensConnectionForRepair: settingsSheetOpensRepair
+                    )
+                    .hostSwitchToastsInSettingsSheet(
+                        showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: true),
+                        presentedHostSwitchNoticeID: $presentedHostSwitchNoticeID
                     )
                 }
             }
@@ -220,13 +225,23 @@ struct UnifiedWorkbenchShell: View {
             }
         }
         // 所有 setStatusMessage 写入口的统一可见呈现（#508）。
-        .operationFeedbackToasts()
+        .operationFeedbackToasts(
+            showsHostSwitchNotice: hostSwitchNoticeVisibility(inSettingsSheet: false),
+            presentedHostSwitchNoticeID: $presentedHostSwitchNoticeID
+        )
+    }
+
+    private func hostSwitchNoticeVisibility(inSettingsSheet: Bool) -> Binding<Bool> {
+        Binding(
+            get: { (sheetPresentationState.presentation?.destination == .settings) == inSettingsSheet },
+            set: { _ in }
+        )
     }
 
     private var sheetPresentationBinding: Binding<WorkbenchSheetPresentation?> {
         Binding(
             get: { sheetPresentationState.presentation },
-            set: { sheetPresentationState.replace(with: $0) }
+            set: { presentation in updateSheetPresentation { $0.replace(with: presentation) } }
         )
     }
 
@@ -234,17 +249,30 @@ struct UnifiedWorkbenchShell: View {
         _ destination: WorkbenchSheetDestination,
         source: NewSessionPresentationSource? = nil
     ) {
-        sheetPresentationState.present(
-            destination,
-            source: source,
-            reduceMotion: reduceMotion
-        )
+        updateSheetPresentation {
+            $0.present(destination, source: source, reduceMotion: reduceMotion)
+        }
     }
 
     private func dismissSheet() {
         // 关闭后必须清空来源，下一次键盘、恢复或程序化展示才能安全走 fallback。
         settingsSheetOpensRepair = false
-        sheetPresentationState.dismiss()
+        updateSheetPresentation { $0.dismiss() }
+    }
+
+    private func updateSheetPresentation(_ update: (inout WorkbenchSheetPresentationState) -> Void) {
+        let previous = sheetPresentationState
+        var next = previous
+        update(&next)
+        guard next != previous else { return }
+        if (previous.presentation?.destination == .settings) != (next.presentation?.destination == .settings) {
+            // 只结束旧宿主已显示的提示。关闭后的 onDismiss 和迟到的旧计时器都不能清掉新通知。
+            if let id = presentedHostSwitchNoticeID {
+                OperationFeedbackToastHost.dismissHostSwitchNotice(id: id, in: sessionStore)
+            }
+            presentedHostSwitchNoticeID = nil
+        }
+        sheetPresentationState = next
     }
 
     @ViewBuilder

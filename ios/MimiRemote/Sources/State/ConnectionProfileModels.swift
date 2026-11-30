@@ -371,6 +371,11 @@ struct ConnectionProfile: Codable, Identifiable, Equatable {
         connectionCandidates.first ?? endpoint
     }
 
+    /// Tailcat 档案使用各自保存的代理地址。直连档案按实际候选分类，兼容旧版误标的档案。
+    var routeForHostSwitch: ConnectionProfileRoute {
+        connectionRoute.usesTailcat ? connectionRoute : .configuredValue(endpoint: preferredEndpoint)
+    }
+
     static func endpoint(_ fallbackEndpoint: String, replacingHostWith dnsName: String?) -> String? {
         guard let dnsName = normalizedTailscaleDNSName(dnsName),
               var components = URLComponents(string: fallbackEndpoint) else {
@@ -805,10 +810,8 @@ struct PreparedConnectionSettings: Equatable {
     ) {
         self.endpoint = endpoint
         self.activeEndpoint = activeEndpoint ?? endpoint
-        self.route = route ?? .configured(
-            endpoint: endpoint,
-            tailscaleDNSName: tailscaleDNSName
-        )
+        // agentd 的 version 可通过任意线路返回 Tailscale 信息；它不能改变此次连接方式。
+        self.route = route ?? .configured(endpoint: endpoint)
         self.token = token
         self.profileTarget = profileTarget
         self.validatedAt = validatedAt
