@@ -67,6 +67,7 @@ enum QRCodeScannerFailure: Equatable {
 }
 
 enum QRCodeScannerSubmissionResult: Equatable {
+    case cancelled
     case accepted(String)
     /// 扫到的是邀请码并已开通：不论从哪个入口扫，标题都说「开通成功」而不是「连接成功」（#989）。
     case activated(String)
@@ -464,49 +465,61 @@ struct QRCodeScannerSheet: View {
             return
         }
 
-        // 先停扫并在当前页面给出明确反馈；只有验证通过后才关闭，避免“相机刚弹出就退回”的错觉。
+        // 验证期间停扫。成功时先展示完成态，显式取消时直接回到发起页。
         isSubmittingCode = true
         scannerFailure = nil
         submissionTask?.cancel()
         submissionTask = Task { @MainActor in
             let result = await onCode(value)
-            guard !Task.isCancelled else {
-                return
-            }
+            guard !Task.isCancelled else { return }
 
-            switch result {
-            case .accepted(let message), .activated(let message):
-                // 二维码可能在相机首帧就被识别；先展示明确完成态，避免直接关闭被误认为相机没有打开。
-                isSubmittingCode = false
-                if case .activated = result {
-                    completionTitle = L10n.text("ui.managed_transfer_success_title")
-                }
-                completionMessage = message
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-                do {
-                    try await Task.sleep(nanoseconds: 1_000_000_000)
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled else {
-                    return
-                }
-                dismissScanner(cancelSubmission: false)
-            case .rejected(let message):
-                isSubmittingCode = false
-                scannerFailure = .rejectedCode(message)
-            case .requiresManagedConnection(let message):
-                isSubmittingCode = false
-                scannerFailure = .managedConnectionRequired(message)
-            case .onboardingFailure(let mapped):
-                isSubmittingCode = false
-                if mapped.action == .openManagedConnection {
-                    scannerFailure = .managedConnectionRequired(mapped.userFacingMessage)
-                } else {
-                    scannerFailure = .onboardingError(mapped)
-                }
-            }
+            isSubmittingCode = false
+            await Self.presentSubmissionResult(
+                result,
+                showFailure: { scannerFailure = $0 },
+                showCompletion: { message, title in
+                    completionTitle = title
+                    completionMessage = message
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    do {
+                        try await Task.sleep(nanoseconds: 1_000_000_000)
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                    dismissScanner(cancelSubmission: false)
+                },
+                dismiss: { dismissScanner(cancelSubmission: false) }
+            )
+            guard !Task.isCancelled else { return }
             submissionTask = nil
+        }
+    }
+
+    @MainActor
+    static func presentSubmissionResult(
+        _ result: QRCodeScannerSubmissionResult,
+        showFailure: (QRCodeScannerFailure) -> Void,
+        showCompletion: (String, String?) async -> Void,
+        dismiss: () -> Void
+    ) async {
+        switch result {
+        case .cancelled:
+            dismiss()
+        case .accepted(let message):
+            await showCompletion(message, nil)
+        case .activated(let message):
+            await showCompletion(message, L10n.text("ui.managed_transfer_success_title"))
+        case .rejected(let message):
+            showFailure(.rejectedCode(message))
+        case .requiresManagedConnection(let message):
+            showFailure(.managedConnectionRequired(message))
+        case .onboardingFailure(let mapped):
+            if mapped.action == .openManagedConnection {
+                showFailure(.managedConnectionRequired(mapped.userFacingMessage))
+            } else {
+                showFailure(.onboardingError(mapped))
+            }
         }
     }
 }

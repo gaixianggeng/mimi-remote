@@ -36,7 +36,7 @@ final class HarnessSubmissionController {
         case submitting
         /// 上游明确接受。注意这不表示生成完成。
         case accepted
-        /// 上游明确拒绝（业务失败）。可以重试。
+        /// 本地发送前拦截或上游明确拒绝。可以重试。
         case rejected(String)
         /// 结果未知。**不得自动重发**，等对账。
         case responseUnknown(String)
@@ -51,6 +51,11 @@ final class HarnessSubmissionController {
     enum SubmissionBlockReason: Equatable {
         /// 同一会话上一次提交结果未确认，必须先对账。
         case previousSubmissionUnconfirmed
+    }
+
+    /// 门控在传输前拒绝 prompt，保留原始错误用于诊断。
+    struct PromptNotSent: Error {
+        let underlyingError: Error
     }
 
     /// 一次提交的身份。上层持有它，用于对账与关联乐观记录。
@@ -161,10 +166,16 @@ final class HarnessSubmissionController {
     }
     /// 把一次失败翻译成状态。
     ///
-    /// 这是本类型最关键的一处判断：**只有携带上游业务结论的失败才算 `rejected`**，
-    /// 其余一律 `responseUnknown`。宁可让用户多按一次"对账"，也不能把一次可能已经
-    /// 执行的写操作当成没发生。
+    /// 发送前的拦截和明确的拒绝都可以重试。传输结果不明时保留 `responseUnknown`，
+    /// 等待对账确认写操作是否已执行。
     static func stateForFailure(_ error: Error) -> SubmissionState {
+        if let failure = error as? PromptNotSent {
+            return .rejected(failure.underlyingError.localizedDescription)
+        }
+        if error is CodexAppServerSessionRuntimeError || error is HarnessNativeUnavailableError {
+            // 本地通道门控在发送 HTTP 前即拒绝，请求从未离开客户端，按明确拒绝返回而不锁定会话。
+            return .rejected(error.localizedDescription)
+        }
         guard let transport = error as? HarnessTransportError else {
             // 认不出的错误同样按未知处理：猜错方向的代价不对称——
             // 把"可能已执行"当成"没执行"会重复副作用，反之只是多一次对账。

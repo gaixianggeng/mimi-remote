@@ -1099,9 +1099,21 @@ final class HarnessEventClientTests: XCTestCase {
         let appStore = makeIsolatedAppStore()
         appStore.token = "fixture"
         let conversation = ConversationStore()
+        let session = makeSession(
+            id: sessionID,
+            projectID: "harness-project",
+            title: "Harness history",
+            status: "history",
+            source: "deepseek",
+            runtimeProvider: SessionStore.nativeHarnessRuntimeProvider,
+            resumeID: sessionID
+        )
+        let project = AgentProject(id: session.projectID, name: session.project, path: session.dir)
+        let config = makeDirectAppServerConfig(project: project, channels: [makeNativeHarnessChannelMetadata()])
         let bundle = AppServerRuntimeBundle(
             endpoint: "http://127.0.0.1:8787",
             token: "fixture",
+            preparedConfig: config,
             harnessFactory: { _, _ in api }
         )
         let routingClient = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: bundle)
@@ -1115,15 +1127,6 @@ final class HarnessEventClientTests: XCTestCase {
             logStore: LogStore(),
             clientFactory: { routingClient },
             sessionWebSocketFactory: { api.makeEventClient(sessionID: $0.id) }
-        )
-        let session = makeSession(
-            id: sessionID,
-            projectID: "harness-project",
-            title: "Harness history",
-            status: "history",
-            source: "deepseek",
-            runtimeProvider: SessionStore.nativeHarnessRuntimeProvider,
-            resumeID: sessionID
         )
 
         let selection = Task { await store.selectSession(session) }

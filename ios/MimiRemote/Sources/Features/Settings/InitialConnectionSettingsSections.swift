@@ -1863,10 +1863,10 @@ struct InitialConnectionSettingsSections: View {
                     ? L10n.text("ui.added_and_switched_to_this_mac")
                     : L10n.text("ui.this_mac_is_connected")
             )
-        } catch is CancellationError {
+        } catch where isCancellationError(error) {
             isSavingConnection = false
             setConnectionAttemptError(nil, route: nil, forAddComputer: errorBelongsToAddComputer)
-            return .rejected(L10n.text("ui.the_code_scan_has_been_cancelled_please_scan"))
+            return .cancelled
         } catch let pairingError as PairingOnboardingAPIError {
             isSavingConnection = false
             let message = connectionAttemptMessage(
