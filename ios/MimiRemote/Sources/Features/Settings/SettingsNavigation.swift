@@ -130,6 +130,7 @@ final class ConnectionSettingsDraft: ObservableObject {
     @Published var pendingRemovalConfirmation: ConnectionCredentialRemovalConfirmation?
     @Published var isShowingAdvancedManualConnection = false
     @Published var localError: String?
+    @Published var hostSwitchFailure: HostSwitchFailure?
     @Published var localErrorRoute: ConnectionProfileRoute?
     @Published var localOnboardingError: MappedPairingError?
     @Published var addComputerError: String?
@@ -179,6 +180,7 @@ final class ConnectionSettingsDraft: ObservableObject {
         pendingRemovalConfirmation = nil
         isShowingAdvancedManualConnection = false
         localError = nil
+        hostSwitchFailure = nil
         localErrorRoute = nil
         localOnboardingError = nil
         addComputerError = nil

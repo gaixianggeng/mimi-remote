@@ -754,6 +754,21 @@ enum ConnectionFailureGuidance {
         }
     }
 
+    /// 切换电脑失败时的可达性指引：方式未记录时给通用提示，不回落到同时列局域网和 Tailscale 的条件指引。
+    static func hostSwitchReachabilityGuidance(
+        for route: ConnectionProfileRoute?,
+        hasActiveMimiEntitlement: Bool = false
+    ) -> String {
+        guard let route else {
+            return L10n.text("ui.please_check_mac_assistant_and_network_connections")
+        }
+        return reachabilityGuidance(
+            for: route,
+            tailcatExperimentEnabled: false,
+            hasActiveMimiEntitlement: hasActiveMimiEntitlement
+        )
+    }
+
     static func savedCredentialsLoadFailureGuidance(
         for route: ConnectionProfileRoute?,
         tailcatExperimentEnabled: Bool = false
@@ -958,5 +973,183 @@ enum ConnectionFailureGuidance {
             "ui.this_device_has_not_been_verified_by_mac",
         ]
         return localizedKeys.contains(where: { raw == L10n.text($0) }) || raw.contains("Endpoint")
+    }
+}
+
+/// 切换电脑及设备连接方式展示的统一方式分类与唯一命名入口。
+/// Tailcat 只有在使用 Mimi 自己的中转服务时才叫 Mimi 中转，其余 Tailcat 一律叫内置连接。
+enum HostSwitchConnectionMethod: Equatable, Hashable {
+    case lan
+    case tailscale
+    case mimiRelay
+    case builtIn
+    case https
+    case local
+    case unknown
+
+    var displayTitle: String {
+        switch self {
+        case .lan:
+            return L10n.text("ui.local_network")
+        case .tailscale:
+            return "Tailscale"
+        case .mimiRelay:
+            return L10n.text("ui.managed_subscription_title")
+        case .builtIn:
+            return L10n.text("ui.relay_builtin")
+        case .https:
+            return "HTTPS"
+        case .local:
+            return L10n.text("ui.direct_connection_to_this_machine")
+        case .unknown:
+            return L10n.text("ui.host_switch_method_not_recorded")
+        }
+    }
+
+    init(route: ConnectionProfileRoute?) {
+        switch route {
+        case .lan:
+            self = .lan
+        case .tailscale:
+            self = .tailscale
+        case .managedTailcat:
+            self = .mimiRelay
+        case .customTailcat:
+            self = .builtIn
+        case .https:
+            self = .https
+        case nil:
+            self = .unknown
+        }
+    }
+
+    init(preparedRoute: PreparedConnectionRoute, activeEndpoint: String? = nil) {
+        if !preparedRoute.usesTailcat,
+           let activeEndpoint,
+           HostConnectionEndpointPolicy.isLoopbackEndpoint(activeEndpoint) {
+            self = .local
+            return
+        }
+        self.init(route: preparedRoute.profileRoute)
+    }
+
+    static func forHostSwitch(profile: ConnectionProfile?) -> HostSwitchConnectionMethod {
+        guard let profile else { return .unknown }
+        if !profile.connectionRoute.usesTailcat,
+           HostConnectionEndpointPolicy.isLoopbackEndpoint(profile.preferredEndpoint) {
+            return .local
+        }
+        return HostSwitchConnectionMethod(route: profile.routeForHostSwitch)
+    }
+}
+
+/// 切换前正在使用的上一台电脑及其生效连接方式。
+struct HostSwitchPreviousHost: Equatable {
+    let profileID: String
+    let displayName: String
+    let method: HostSwitchConnectionMethod
+}
+
+/// 切换电脑「这次 / 之前」两行摘要，toast、Alert 与设置页内联错误共用。
+struct HostSwitchConnectionSummary: Equatable {
+    let thisTimeMethod: HostSwitchConnectionMethod
+    let thisTimeFailedToConnect: Bool
+    let previous: HostSwitchPreviousHost?
+    let previousStillConnected: Bool
+
+    var thisTimeLine: String {
+        let methodTitle = thisTimeMethod.displayTitle
+        if thisTimeFailedToConnect && thisTimeMethod != .unknown {
+            return L10n.format("ui.host_switch_attempt_failed", methodTitle)
+        }
+        return L10n.format("ui.host_switch_this_time", methodTitle)
+    }
+
+    var previousLine: String? {
+        guard let previous else { return nil }
+        if previousStillConnected {
+            return L10n.format("ui.host_switch_before_still_connected", previous.displayName, previous.method.displayTitle)
+        } else {
+            return L10n.format("ui.host_switch_before", previous.displayName, previous.method.displayTitle)
+        }
+    }
+
+    var lines: [String] {
+        [thisTimeLine, previousLine].compactMap { $0 }
+    }
+
+    var twoLineText: String {
+        lines.joined(separator: "\n")
+    }
+
+    /// 合并的 VoiceOver 朗读文案，避免把视觉分隔符「·」念出来。
+    var accessibilityText: String {
+        let methodTitle = thisTimeMethod.displayTitle
+        let thisTimeSpoken: String
+        if thisTimeFailedToConnect && thisTimeMethod != .unknown {
+            thisTimeSpoken = L10n.format("ui.host_switch_a11y_this_time_failed", methodTitle)
+        } else {
+            thisTimeSpoken = L10n.format("ui.host_switch_a11y_this_time", methodTitle)
+        }
+        guard let previous else { return thisTimeSpoken }
+        let beforeSpoken: String
+        if previousStillConnected {
+            beforeSpoken = L10n.format("ui.host_switch_a11y_before_still_connected", previous.displayName, previous.method.displayTitle)
+        } else {
+            beforeSpoken = L10n.format("ui.host_switch_a11y_before", previous.displayName, previous.method.displayTitle)
+        }
+        return L10n.format("ui.host_switch_a11y_pair", thisTimeSpoken, beforeSpoken)
+    }
+}
+
+/// 切换电脑失败的结构化展示模型，菜单 Alert 与设备设置页内联错误共用同一套内容。
+struct HostSwitchFailure: Equatable {
+    let targetProfileID: String
+    let targetName: String
+    let summary: HostSwitchConnectionSummary
+    let guidance: String
+
+    var title: String {
+        L10n.format("ui.host_switch_failed_title", targetName)
+    }
+
+    var alertMessage: String {
+        [summary.twoLineText, guidance].filter { !$0.isEmpty }.joined(separator: "\n\n")
+    }
+
+    @MainActor
+    static func make(
+        targetProfileID: String,
+        targetName: String,
+        targetRoute: ConnectionProfileRoute?,
+        targetMethod: HostSwitchConnectionMethod,
+        error: Error,
+        previous: HostSwitchPreviousHost?,
+        previousStillConnected: Bool,
+        hasActiveMimiEntitlement: Bool
+    ) -> HostSwitchFailure {
+        let isReachability = ConnectionFailureGuidance.isReachabilityFailure(error)
+        let guidance = isReachability
+            ? ConnectionFailureGuidance.hostSwitchReachabilityGuidance(
+                for: targetRoute,
+                hasActiveMimiEntitlement: hasActiveMimiEntitlement
+            )
+            : ConnectionFailureGuidance.message(
+                for: error,
+                route: targetRoute,
+                tailcatExperimentEnabled: targetRoute?.usesTailcat == true,
+                hasActiveMimiEntitlement: hasActiveMimiEntitlement
+            )
+        return HostSwitchFailure(
+            targetProfileID: targetProfileID,
+            targetName: targetName,
+            summary: HostSwitchConnectionSummary(
+                thisTimeMethod: targetMethod,
+                thisTimeFailedToConnect: isReachability,
+                previous: previous,
+                previousStillConnected: previousStillConnected
+            ),
+            guidance: guidance
+        )
     }
 }

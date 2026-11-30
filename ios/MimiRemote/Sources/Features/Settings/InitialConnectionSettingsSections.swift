@@ -284,6 +284,7 @@ struct InitialConnectionSettingsSections: View {
         get { draft.localError }
         nonmutating set {
             draft.localError = newValue
+            draft.hostSwitchFailure = nil
             if newValue == nil {
                 draft.localErrorRoute = nil
                 draft.localOnboardingError = nil
@@ -313,6 +314,7 @@ struct InitialConnectionSettingsSections: View {
             draft.addComputerOnboardingError = error == nil ? nil : onboardingError
         } else {
             draft.localError = error
+            draft.hostSwitchFailure = nil
             draft.localErrorRoute = error == nil ? nil : route
             draft.localOnboardingError = error == nil ? nil : onboardingError
         }
@@ -397,6 +399,7 @@ struct InitialConnectionSettingsSections: View {
         .onDisappear {
             copyConnectionTask?.cancel()
             copyFeedbackTask?.cancel()
+            if mode == .deviceHome { draft.hostSwitchFailure = nil }
         }
         .task {
             // 根启动任务负责自动配对和提交；这里与它复用同一个探测 Task，只更新设置页提示，
@@ -623,7 +626,12 @@ struct InitialConnectionSettingsSections: View {
 
         if ownsPresentation {
             connectionPresentationSection {
-                ForEach(items) { otherComputerRow($0) }
+                ForEach(items) { item in
+                    otherComputerRow(item)
+                    if let failure = draft.hostSwitchFailure, failure.targetProfileID == item.id {
+                        HostSwitchFailureInlineRow(failure: failure)
+                    }
+                }
                 addComputerEntryRow
             } header: {
                 header
@@ -632,7 +640,12 @@ struct InitialConnectionSettingsSections: View {
             }
         } else {
             Section {
-                ForEach(items) { otherComputerRow($0) }
+                ForEach(items) { item in
+                    otherComputerRow(item)
+                    if let failure = draft.hostSwitchFailure, failure.targetProfileID == item.id {
+                        HostSwitchFailureInlineRow(failure: failure)
+                    }
+                }
                 addComputerEntryRow
             } header: {
                 header
@@ -1676,34 +1689,43 @@ struct InitialConnectionSettingsSections: View {
     }
 
     private func switchConnectionProfile(id: String) async {
-        let targetRoute = appStore.connectionProfiles.first(where: { $0.id == id })?.connectionRoute
+        let targetProfile = appStore.connectionProfiles.first(where: { $0.id == id })
+        let targetRoute = targetProfile?.routeForHostSwitch
+        let targetMethod = HostSwitchConnectionMethod.forHostSwitch(profile: targetProfile)
+        let targetName = targetProfile?.displayName ?? L10n.text("ui.this_mac")
         setConnectionAttemptError(nil, route: nil, forAddComputer: false)
         profileOperationID = id
         // 被改选取代的旧切换会晚一步结束，不能清掉新选择的进度。
         defer { if profileOperationID == id { profileOperationID = nil } }
+        var previousHost: HostSwitchPreviousHost?
         do {
-            _ = try await sessionStore.switchConnectionProfile(id: id)
+            _ = try await sessionStore.switchConnectionProfile(id: id) { previousHost = $0 }
             endpoint = appStore.endpoint
             token = appStore.token
             isAddingConnectionProfile = false
-            guard await refreshCommittedConnection(
+            _ = await refreshCommittedConnection(
                 maxWait: 10,
                 route: currentConnectionRoute ?? targetRoute,
                 forAddComputer: false
-            ) else {
-                return
-            }
+            )
         } catch is CancellationError {
             // App 退后台或任务被系统取消时不把仍可用的旧连接标成失败。
-            setConnectionAttemptError(nil, route: nil, forAddComputer: false)
         } catch {
-            // prepare/commit 失败时 SessionStore 尚未退役旧连接，这里只展示目标电脑的错误。
-            let message = ConnectionFailureGuidance.message(
-                for: error,
-                route: targetRoute,
+            guard profileOperationID == id else { return }
+            let stillConnected = sessionStore.isPreviousHostStillConnected(
+                previous: previousHost,
+                attemptedTargetRoute: targetRoute
+            )
+            draft.hostSwitchFailure = HostSwitchFailure.make(
+                targetProfileID: id,
+                targetName: targetName,
+                targetRoute: targetRoute,
+                targetMethod: targetMethod,
+                error: error,
+                previous: previousHost,
+                previousStillConnected: stillConnected,
                 hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement
             )
-            setConnectionAttemptError(message, route: targetRoute, forAddComputer: false)
         }
     }
 

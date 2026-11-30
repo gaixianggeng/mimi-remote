@@ -339,7 +339,7 @@ struct ManagedConnectionDevicesView: View {
 
     static func connectionMethodTitle(route: ConnectionProfileRoute?) -> String {
         guard let route else { return L10n.text("ui.not_connected") }
-        return route.usesTailcat ? L10n.text("ui.relay_builtin_tailcat") : route.title
+        return HostSwitchConnectionMethod(route: route).displayTitle
     }
 
     /// 选择 Mimi 不等于开通成功：启用完成前实际还在走免费线路，所以显示那一条。

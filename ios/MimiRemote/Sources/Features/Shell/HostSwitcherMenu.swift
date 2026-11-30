@@ -47,6 +47,7 @@ struct HostSwitcherMenu: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var hostStatusStore: HostStatusStore
     @EnvironmentObject private var themeStore: ThemeStore
+    @EnvironmentObject private var managedConnectionEntitlementStore: ManagedConnectionEntitlementStore
     @Environment(\.colorScheme) private var colorScheme
 
     let presentation: HostSwitcherPresentation
@@ -67,8 +68,7 @@ struct HostSwitcherMenu: View {
         self.manageConnections = manageConnections
     }
 
-    @State private var failedProfileID: String?
-    @State private var switchErrorMessage: String?
+    @State private var switchFailure: HostSwitchFailure?
 
     var body: some View {
         styledMenu
@@ -83,18 +83,20 @@ struct HostSwitcherMenu: View {
                 hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
             }
             .accessibilityIdentifier(accessibilityIdentifier)
-            .alert(L10n.text("ui.switch_failed"), isPresented: errorPresentation) {
-                if let failedProfileID {
-                    Button(L10n.text("ui.retry")) {
-                        switchToProfile(failedProfileID)
-                    }
+            .alert(
+                switchFailure?.title ?? L10n.text("ui.switch_failed"),
+                isPresented: errorPresentation,
+                presenting: switchFailure
+            ) { failure in
+                Button(L10n.text("ui.retry")) {
+                    switchToProfile(failure.targetProfileID)
                 }
                 Button(L10n.text("ui.manage_connections")) {
                     manageConnections()
                 }
                 Button(L10n.text("ui.got_it"), role: .cancel) {}
-            } message: {
-                Text(switchErrorMessage ?? L10n.text("ui.please_try_again_later"))
+            } message: { failure in
+                Text(failure.alertMessage)
             }
     }
 
@@ -114,10 +116,9 @@ struct HostSwitcherMenu: View {
                 Button {
                     switchToProfile(profile.id)
                 } label: {
-                    Label(
-                        profile.displayName,
-                        systemImage: menuSystemImage(for: profile)
-                    )
+                    Text(profile.displayName)
+                    Text(HostSwitchConnectionMethod.forHostSwitch(profile: profile).displayTitle)
+                    Image(systemName: menuSystemImage(for: profile))
                 }
                 // 一台电脑握手慢时仍可改选其他电脑（#801）；只禁用当前电脑和正在切过去的那台。
                 .disabled(
@@ -319,10 +320,10 @@ struct HostSwitcherMenu: View {
 
     private var errorPresentation: Binding<Bool> {
         Binding(
-            get: { switchErrorMessage != nil },
+            get: { switchFailure != nil },
             set: { isPresented in
                 if !isPresented {
-                    switchErrorMessage = nil
+                    switchFailure = nil
                 }
             }
         )
@@ -391,18 +392,36 @@ struct HostSwitcherMenu: View {
             return
         }
         hostStatusStore.cancel()
-        switchErrorMessage = nil
+        switchFailure = nil
+        let targetProfile = appStore.connectionProfiles.first { $0.id == profileID }
+        let targetRoute = targetProfile?.routeForHostSwitch
+        let targetMethod = HostSwitchConnectionMethod.forHostSwitch(profile: targetProfile)
+        let targetName = targetProfile?.displayName ?? L10n.text("ui.this_mac")
         Task {
+            var previousHost: HostSwitchPreviousHost?
             do {
-                _ = try await sessionStore.switchConnectionProfile(id: profileID)
-                _ = await sessionStore.refreshAfterConnectionCommit(maxWait: 10)
-                HostSwitchSignpost.event("session_index_visible")
-                failedProfileID = nil
+                _ = try await sessionStore.switchConnectionProfile(id: profileID) { previousHost = $0 }
+                if await sessionStore.refreshAfterConnectionCommit(maxWait: 10) {
+                    HostSwitchSignpost.event("session_index_visible")
+                }
+                switchFailure = nil
             } catch is CancellationError {
                 // 退后台、用户取消或被新的选择取代时保留原 Mac，不弹失败。
             } catch {
-                failedProfileID = profileID
-                switchErrorMessage = UserFacingError(error).message
+                let stillConnected = sessionStore.isPreviousHostStillConnected(
+                    previous: previousHost,
+                    attemptedTargetRoute: targetRoute
+                )
+                switchFailure = HostSwitchFailure.make(
+                    targetProfileID: profileID,
+                    targetName: targetName,
+                    targetRoute: targetRoute,
+                    targetMethod: targetMethod,
+                    error: error,
+                    previous: previousHost,
+                    previousStillConnected: stillConnected,
+                    hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement
+                )
             }
         }
     }

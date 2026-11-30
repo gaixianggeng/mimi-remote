@@ -95,6 +95,7 @@ struct ConnectionSettingsView: View {
             AddComputerView(qrScannerPresentation: qrScannerPresentation, navigation: navigation)
         }
         .themedSettingsForm(tokens: tokens)
+        .hostSwitchToastsInSettingsSheet()
         // 普通操作和展开箭头保持中性；扫码按钮单独使用主操作色。
         .tint(tokens.secondaryText)
         .frame(maxWidth: isDevicesTab ? 920 : 720)

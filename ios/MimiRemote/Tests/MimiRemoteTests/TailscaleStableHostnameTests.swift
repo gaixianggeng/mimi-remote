@@ -61,6 +61,18 @@ final class TailscaleStableHostnameTests: XCTestCase {
         XCTAssertNil(profile.tailscaleDeviceName)
         XCTAssertEqual(profile.displayName, "192.168.1.20")
         XCTAssertEqual(profile.connectionCandidates, ["http://192.168.1.20:8787"])
+
+        for (endpoint, route) in [(profile.endpoint, ConnectionProfileRoute.lan), ("https://mac.example.com", .https)] {
+            let prepared = PreparedConnectionSettings(
+                endpoint: endpoint, token: "test", tailscaleDNSName: "studio-mac.tailnet.ts.net"
+            )
+            XCTAssertEqual(prepared.route.profileRoute, route)
+
+            var legacy = profile
+            legacy.endpoint = endpoint
+            legacy.connectionRoute = .tailscale
+            XCTAssertEqual(legacy.routeForHostSwitch, route)
+        }
     }
 
     func testPreparationTriesMagicDNSBeforeIPAndCommitsSuccessfulFallbackRoute() async throws {

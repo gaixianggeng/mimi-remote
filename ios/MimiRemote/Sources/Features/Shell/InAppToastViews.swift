@@ -32,6 +32,8 @@ struct InAppToast: Identifiable, Equatable {
     let style: Style
     let title: String
     let subtitle: String?
+    /// 覆盖默认朗读文案（例如把视觉分隔符「·」换成自然停顿）。
+    let accessibilityLabel: String?
     /// 原始技术描述，只在用户展开「显示详情」后出现，并可复制给支持人员。
     let technicalDetail: String?
     let systemImage: String?
@@ -40,27 +42,32 @@ struct InAppToast: Identifiable, Equatable {
     let tapAction: (@MainActor () -> Void)?
     /// 自动收起时长；nil 使用按样式给出的默认值。
     let duration: TimeInterval?
+    let automaticallyDismisses: Bool
 
     init(
         id: AnyHashable,
         style: Style,
         title: String,
         subtitle: String? = nil,
+        accessibilityLabel: String? = nil,
         technicalDetail: String? = nil,
         systemImage: String? = nil,
         action: Action? = nil,
         tapAction: (@MainActor () -> Void)? = nil,
-        duration: TimeInterval? = nil
+        duration: TimeInterval? = nil,
+        automaticallyDismisses: Bool = true
     ) {
         self.id = id
         self.style = style
         self.title = title
         self.subtitle = subtitle
+        self.accessibilityLabel = accessibilityLabel
         self.technicalDetail = technicalDetail
         self.systemImage = systemImage
         self.action = action
         self.tapAction = tapAction
         self.duration = duration
+        self.automaticallyDismisses = automaticallyDismisses
     }
 
     /// 失败需要更长的阅读时间，带按钮的再多留一些；VoiceOver 打开时整体加倍，
@@ -83,7 +90,10 @@ struct InAppToast: Identifiable, Equatable {
     }
 
     var accessibilityAnnouncement: String {
-        [title, subtitle].compactMap { $0 }.joined(separator: "\n")
+        if let accessibilityLabel, !accessibilityLabel.isEmpty {
+            return accessibilityLabel
+        }
+        return [title, subtitle].compactMap { $0 }.joined(separator: "\n")
     }
 
     static func == (lhs: InAppToast, rhs: InAppToast) -> Bool {
@@ -91,7 +101,9 @@ struct InAppToast: Identifiable, Equatable {
             && lhs.style == rhs.style
             && lhs.title == rhs.title
             && lhs.subtitle == rhs.subtitle
+            && lhs.accessibilityLabel == rhs.accessibilityLabel
             && lhs.technicalDetail == rhs.technicalDetail
+            && lhs.automaticallyDismisses == rhs.automaticallyDismisses
             && lhs.action?.title == rhs.action?.title
             && (lhs.tapAction == nil) == (rhs.tapAction == nil)
     }
@@ -244,6 +256,7 @@ private struct InAppToastHost: ViewModifier {
     }
 
     private func autoDismiss(_ toast: InAppToast) async {
+        guard toast.automaticallyDismisses else { return }
         let duration = toast.displayDuration(voiceOverRunning: voiceOverEnabled)
         try? await Task.sleep(nanoseconds: UInt64(duration * 1_000_000_000))
         // 用户展开详情说明正在阅读，不在阅读中途收走；收起详情后由下一次交互或关闭按钮结束。
@@ -397,8 +410,9 @@ struct InAppToastCard: View {
         .accessibilityIdentifier("inAppToast")
     }
 
+    @ViewBuilder
     private func messageStack(tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        let stack = VStack(alignment: .leading, spacing: 2) {
             Text(toast.title)
                 .font(themeStore.uiFont(.subheadline, weight: .semibold))
                 .foregroundStyle(tokens.primaryText)
@@ -408,11 +422,16 @@ struct InAppToastCard: View {
                 Text(subtitle)
                     .font(themeStore.uiFont(.caption))
                     .foregroundStyle(tokens.secondaryText)
-                    .lineLimit(2)
+                    .lineLimit(4)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
         .accessibilityElement(children: .combine)
+        if let accessibilityLabel = toast.accessibilityLabel, !accessibilityLabel.isEmpty {
+            stack.accessibilityLabel(accessibilityLabel)
+        } else {
+            stack
+        }
     }
 
     private func closeButton(tokens: ThemeTokens) -> some View {
@@ -748,18 +767,49 @@ extension View {
     func operationFeedbackToasts() -> some View {
         modifier(OperationFeedbackToastHost())
     }
+
+    func hostSwitchToastsInSettingsSheet() -> some View {
+        modifier(OperationFeedbackToastHost(inSettingsSheet: true))
+    }
 }
 
 private struct OperationFeedbackToastHost: ViewModifier {
     @EnvironmentObject private var sessionStore: SessionStore
+    @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
+    var inSettingsSheet = false
 
     func body(content: Content) -> some View {
         content.inAppToast(visibleToast) { id in
-            sessionStore.dismissOperationFeedback(id: id.base as? UUID)
+            guard let id = id.base as? UUID else { return }
+            if sessionStore.hostSwitchNotice?.id == id {
+                sessionStore.hostSwitchNotice = nil
+            } else {
+                sessionStore.dismissOperationFeedback(id: id)
+            }
         }
     }
 
     private var visibleToast: InAppToast? {
+        if inSettingsSheet && settingsSheetDismiss == nil { return nil }
+        if let notice = sessionStore.hostSwitchNotice, notice.didSwitch {
+            let title = L10n.format("ui.host_switch_completed", notice.targetName)
+            let summary = HostSwitchConnectionSummary(
+                thisTimeMethod: notice.thisTimeMethod,
+                thisTimeFailedToConnect: false,
+                previous: notice.previous,
+                previousStillConnected: false
+            )
+            return InAppToast(
+                id: notice.id,
+                style: .success,
+                title: title,
+                subtitle: summary.twoLineText,
+                accessibilityLabel: "\(title)\n\(summary.accessibilityText)",
+                duration: 6,
+                automaticallyDismisses: true
+            )
+        }
+        if inSettingsSheet { return nil }
         guard let feedback = sessionStore.operationFeedback else {
             return nil
         }
@@ -795,5 +845,45 @@ struct OperationFailureFootnote: View {
             }
         }
         .padding(.top, 4)
+    }
+}
+
+/// 设备设置页切换电脑失败的内联错误区：标题用 warning 色，「这次 / 之前」用次要正文色，指引用正文色。
+struct HostSwitchFailureInlineRow: View {
+    let failure: HostSwitchFailure
+
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(failure.title)
+                .font(themeStore.uiFont(.footnote, weight: .semibold))
+                .foregroundStyle(tokens.warning)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(failure.summary.thisTimeLine)
+                if let previousLine = failure.summary.previousLine {
+                    Text(previousLine)
+                }
+            }
+            .font(themeStore.uiFont(.footnote))
+            .foregroundStyle(tokens.secondaryText)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(failure.summary.accessibilityText)
+
+            if !failure.guidance.isEmpty {
+                Text(failure.guidance)
+                    .font(themeStore.uiFont(.footnote))
+                    .foregroundStyle(tokens.primaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .settingsRow(.descriptive)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings.connection.error")
     }
 }

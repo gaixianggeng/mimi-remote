@@ -18,6 +18,15 @@ struct ConnectionSwitchSupersession {
     var idleWaiters: [CheckedContinuation<Void, Never>] = []
 }
 
+struct HostSwitchNotice: Equatable {
+    let id = UUID()
+    let targetName: String
+    let targetRoute: ConnectionProfileRoute?
+    let thisTimeMethod: HostSwitchConnectionMethod
+    let previous: HostSwitchPreviousHost?
+    let didSwitch: Bool
+}
+
 /// 一键接入的请求与二次确认共用同一份主机快照。切走再切回也会改变 scope 代次，
 /// 旧确认不能重新获得授权；client 固定为最初的电脑，不能在确认时重新取当前电脑。
 @MainActor
@@ -90,6 +99,7 @@ extension SessionStore {
 
     func resetConnectionForSettingsChange(clearData: Bool = false) {
         invalidatePreparedConnectionChange()
+        hostSwitchNotice = nil
         lastPairingLinkRoute = nil
         lastPairingOnboardingError = nil
         connectionTermination = nil
@@ -182,7 +192,11 @@ extension SessionStore {
     }
 
     @discardableResult
-    func switchConnectionProfile(id: String, notificationIntent: UUID? = nil) async throws -> Bool {
+    func switchConnectionProfile(
+        id: String,
+        notificationIntent: UUID? = nil,
+        onAttempt: ((HostSwitchPreviousHost?) -> Void)? = nil
+    ) async throws -> Bool {
         if let notificationIntent {
             guard notificationNavigation.isCurrent(notificationIntent) else { throw CancellationError() }
         } else {
@@ -190,20 +204,103 @@ extension SessionStore {
         }
         HostSwitchSignpost.event("host_switch_tap")
         try await supersedeInFlightConnectionSwitch()
-        // 快速入口只执行 version + config 和一次可复用 initialize。验证或提交失败时，
-        // commitPreparedConnection 不会运行，当前 Mac 的页面和 WebSocket 保持不变。
-        return try await performPreparedConnectionChange(
+        var pendingTargetName: String?
+        var pendingTargetRoute: ConnectionProfileRoute?
+        var pendingPreviousHost: HostSwitchPreviousHost?
+        if let onAttempt {
+            let previousHost = previousHostConnection()
+            onAttempt(previousHost)
+            if id != appStore.activeConnectionProfileID,
+               let target = appStore.connectionProfiles.first(where: { $0.id == id }) {
+                pendingTargetName = target.displayName
+                pendingTargetRoute = target.routeForHostSwitch
+                pendingPreviousHost = previousHost
+            }
+        }
+        // 快速入口只执行 version + config 和一次可复用 initialize。候选在提交前失败时，
+        // 当前 Mac 的档案和页面仍有效。Tailcat 候选的旧代理由 controller 尝试恢复。
+        var committedRoute: PreparedConnectionRoute?
+        var committedActiveEndpoint: String?
+        let didSwitch = try await performPreparedConnectionChange(
             switchTargetProfileID: id,
             isNavigationCurrent: { notificationIntent.map(self.notificationNavigation.isCurrent) ?? true }
         ) {
+            let prepared: PreparedConnectionSettings
             if let controller = self.tailcatExperimentController {
-                return try await controller.prepareConnectionProfileSwitch(
+                prepared = try await controller.prepareConnectionProfileSwitch(
                     id: id,
                     appStore: self.appStore
                 )
+            } else {
+                prepared = try await self.appStore.prepareConnectionProfileSwitch(id: id)
             }
-            return try await self.appStore.prepareConnectionProfileSwitch(id: id)
+            committedRoute = prepared.route
+            committedActiveEndpoint = prepared.activeEndpoint
+            return prepared
         }
+        if didSwitch, let pendingTargetName {
+            let committedMethod: HostSwitchConnectionMethod
+            if appStore.isUsingLocalConnection {
+                committedMethod = .local
+            } else if let committedRoute {
+                committedMethod = HostSwitchConnectionMethod(
+                    preparedRoute: committedRoute,
+                    activeEndpoint: committedActiveEndpoint
+                )
+            } else {
+                committedMethod = .unknown
+            }
+            hostSwitchNotice = HostSwitchNotice(
+                targetName: appStore.activeConnectionProfile?.displayName ?? pendingTargetName,
+                targetRoute: pendingTargetRoute,
+                thisTimeMethod: committedMethod,
+                previous: pendingPreviousHost,
+                didSwitch: true
+            )
+        }
+        return didSwitch
+    }
+
+    /// 只有核实上一台电脑仍是当前档案且 WebSocket 处于 connected 时，才允许界面写「仍在使用」。
+    /// Tailcat 候选准备会先关旧代理；如果上一台也走 Tailcat，旧连接可能已中断，不打包票。
+    func isPreviousHostStillConnected(
+        previous: HostSwitchPreviousHost?,
+        attemptedTargetRoute: ConnectionProfileRoute?
+    ) -> Bool {
+        guard let previous,
+              appStore.activeConnectionProfileID == previous.profileID,
+              webSocketStatus == .connected else {
+            return false
+        }
+        if let connectedScope = connectedHostScope, connectedScope.profileID != previous.profileID {
+            return false
+        }
+        if attemptedTargetRoute?.usesTailcat == true,
+           previous.method == .mimiRelay || previous.method == .builtIn {
+            return false
+        }
+        return true
+    }
+
+    private func previousHostConnection() -> HostSwitchPreviousHost? {
+        guard let profile = appStore.activeConnectionProfile else { return nil }
+        let method: HostSwitchConnectionMethod
+        if appStore.isUsingLocalConnection {
+            method = .local
+        } else if case .usingTemporaryRoute(let temporary) = tailcatExperimentController?.state {
+            method = HostSwitchConnectionMethod(route: temporary)
+        } else if appStore.isTailcatExperimentModeEnabled {
+            method = profile.connectionRoute.isManaged ? .mimiRelay : .builtIn
+        } else {
+            method = HostSwitchConnectionMethod(
+                route: ConnectionProfileRoute.fromEndpoint(appStore.connectionEndpoint)
+            )
+        }
+        return HostSwitchPreviousHost(
+            profileID: profile.id,
+            displayName: profile.displayName,
+            method: method
+        )
     }
 
     /// 新的换电脑选择取代在途的换电脑：旧候选在提交门前失效，等它回收后再开始，
@@ -533,6 +630,7 @@ extension SessionStore {
         guard inFlightConnectionChangeGeneration == nil else {
             throw ConnectionProfileError.operationInProgress
         }
+        if !isSwitch, hostSwitchNotice != nil { hostSwitchNotice = nil }
         connectionChangeGeneration += 1
         inFlightConnectionChangeGeneration = connectionChangeGeneration
         connectionSwitchSupersession.inFlightIsSwitch = isSwitch

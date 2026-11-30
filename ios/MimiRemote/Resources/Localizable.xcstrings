@@ -16843,6 +16843,90 @@
         }
       }
     },
+    "ui.host_switch_a11y_before": {
+      "comment": "VoiceOver segment describing the previous computer and its connection method without visual middle dots.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Before, %1$@, %2$@." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "之前，%1$@，%2$@。" } }
+      }
+    },
+    "ui.host_switch_a11y_before_still_connected": {
+      "comment": "VoiceOver segment describing the previous computer, its connection method, and that it is still connected.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Before, %1$@, %2$@, still connected." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "之前，%1$@，%2$@，仍在使用。" } }
+      }
+    },
+    "ui.host_switch_a11y_pair": {
+      "comment": "Joins the this-time and before VoiceOver segments in language-appropriate spacing.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "%1$@ %2$@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%1$@%2$@" } }
+      }
+    },
+    "ui.host_switch_a11y_this_time": {
+      "comment": "VoiceOver segment describing the connection method used this time.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This time, %@." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "这次，%@。" } }
+      }
+    },
+    "ui.host_switch_a11y_this_time_failed": {
+      "comment": "VoiceOver segment describing a failed reachability connection attempt this time.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This time, %@, didn't connect." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "这次，%@，没连上。" } }
+      }
+    },
+    "ui.host_switch_attempt_failed": {
+      "comment": "Line showing the connection method tried this time when a reachability failure occurred.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This time: %@, didn't connect" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "这次：%@，没连上" } }
+      }
+    },
+    "ui.host_switch_before": {
+      "comment": "Line showing the previous computer name and its connection method.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Before: %1$@ · %2$@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "之前：%1$@ · %2$@" } }
+      }
+    },
+    "ui.host_switch_before_still_connected": {
+      "comment": "Line showing the previous computer name, its connection method, and that its connection is verified still active.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Before: %1$@ · %2$@, still connected" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "之前：%1$@ · %2$@，仍在使用" } }
+      }
+    },
+    "ui.host_switch_completed": {
+      "comment": "Confirms selection of the target computer after the connection switch is committed.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Switched to %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已切换到 %@" } }
+      }
+    },
+    "ui.host_switch_failed_title": {
+      "comment": "Title when switching to the target computer fails.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Couldn't switch to %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "没能切换到 %@" } }
+      }
+    },
+    "ui.host_switch_method_not_recorded": {
+      "comment": "Fallback label when a computer's connection method is not recorded.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Method not recorded" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "方式未记录" } }
+      }
+    },
+    "ui.host_switch_this_time": {
+      "comment": "Line showing the connection method used or attempted this time.",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "This time: %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "这次：%@" } }
+      }
+    },
     "ui.hosting_service": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
