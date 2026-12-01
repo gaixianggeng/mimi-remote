@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gaixianggeng/mimi-remote/internal/agybridge"
 	"github.com/gaixianggeng/mimi-remote/internal/cliinspect"
+	"github.com/gaixianggeng/mimi-remote/internal/setup"
 )
 
 const (
@@ -242,7 +242,7 @@ func (r *Router) pairingClaude(ctx context.Context, mode pairingProbeMode) bool 
 	r.refreshClaudeBridgeProbeIfStale()
 	probe := r.claudeBridgeProbe()
 	env := probe.launchEnv(r.cfg.Claude)
-	if !probe.Healthy || probe.cliPath == "" || !r.pairingAdapterHandshake(ctx, mode, r.claudeBridge, probe.Path, r.cfg.Claude.Args, env) {
+	if !probe.Healthy || probe.cliPath == "" || !r.pairingAdapterHandshake(ctx, mode, r.claudeBridge, probe.Path, r.cfg.Claude.Args, env, nil) {
 		return false
 	}
 	// Supported Claude authentication is reported by the selected CLI in the
@@ -258,17 +258,15 @@ func (r *Router) pairingAgy(ctx context.Context, mode pairingProbeMode) bool {
 	if mode == passivePairing && r.agyAdapter.runningSince() == nil {
 		return false
 	}
-	probe := r.inspectAgyAdapter(ctx, func(path string, env []string) (agybridge.AgyAuthState, string) {
-		return agybridge.CheckAgyAuthStatus(ctx, path, env)
-	})
-	return probe.Healthy && r.pairingAdapterHandshake(ctx, mode, r.agyAdapter, probe.Path, r.cfg.Agy.Args, probe.launchEnv(r.cfg.Agy))
+	probe := r.currentAgyAdapterProbeFor(ctx, setup.NewRuntimeDiscovery(), agyProbePairing)
+	return probe.Healthy && r.pairingAdapterHandshake(ctx, mode, r.agyAdapter, probe.Path, r.cfg.Agy.Args, probe.launchEnv(r.cfg.Agy), r.agyAdapterStderrConsumer(probe))
 }
 
-func (r *Router) pairingAdapterHandshake(ctx context.Context, mode pairingProbeMode, supervisor *claudeBridgeSupervisor, path string, args []string, env map[string]string) bool {
+func (r *Router) pairingAdapterHandshake(ctx context.Context, mode pairingProbeMode, supervisor *claudeBridgeSupervisor, path string, args []string, env map[string]string, consume func(string) bool) bool {
 	if supervisor == nil || ctx.Err() != nil {
 		return false
 	}
-	if _, err := supervisor.ensureRunning(path, args, env, mode == explicitPairing); err != nil || ctx.Err() != nil {
+	if _, err := supervisor.ensureWithStderr(path, args, env, mode == explicitPairing, consume); err != nil || ctx.Err() != nil {
 		return false
 	}
 	rpc, err := dialResidentAdapterRPC(ctx, supervisor, "pairing")

@@ -840,13 +840,16 @@ func claudeBridgeDebugLine(line string) bool {
 // captureClaudeBridgeStderr 把 bridge 的 stderr 分流：详细记录窗口内全部写进本机调试日志；
 // debug / trace 行只进调试日志，其余照旧进标准日志。
 func captureClaudeBridgeStderr(stderr io.Reader, sensitiveValues []string) {
-	captureResidentAdapterStderr("claude-bridge", "claude bridge", stderr, sensitiveValues)
+	captureResidentAdapterStderr("claude-bridge", "claude bridge", stderr, sensitiveValues, nil)
 }
 
-func captureResidentAdapterStderr(debugComponent string, label string, stderr io.Reader, sensitiveValues []string) {
+func captureResidentAdapterStderr(debugComponent string, label string, stderr io.Reader, sensitiveValues []string, consume func(string) bool) {
 	scanner := bufio.NewScanner(stderr)
 	scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
 	for scanner.Scan() {
+		if consume != nil && consume(scanner.Text()) {
+			continue
+		}
 		line := sanitizeClaudeBridgeDiagnostic(scanner.Text(), sensitiveValues)
 		if line == "" {
 			continue

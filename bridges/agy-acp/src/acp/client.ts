@@ -1,6 +1,7 @@
 import type { Readable, Writable } from "node:stream";
 import { classifyFrame, ErrorCode, errorFrame, resultFrame, RpcError, type RequestId } from "@mimi/appserver-kit/rpc/frames.ts";
 import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
+import { isAgySuspension } from "../agy/suspension.ts";
 import type {
   AcpClientInfo,
   AcpConfigOption,
@@ -27,6 +28,8 @@ export interface AcpClientOptions {
   onSessionUpdate?: (sessionId: string, update: AcpSessionUpdate) => void;
   onRequestPermission?: (params: AcpRequestPermissionParams, signal: AbortSignal) => Promise<AcpRequestPermissionResult>;
   onClose?: (error?: Error) => void;
+  onAccountSuspended?: () => void;
+  assertAccountAvailable?: () => void;
   log?: (message: string) => void;
   /** `session/load` 响应返回后等待尾部异步历史回放静默的窗口（毫秒），默认 200ms。 */
   replaySettleMs?: number;
@@ -229,6 +232,9 @@ export class AcpClient {
   }
 
   private call(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<unknown> {
+    if (method === "session/new" || method === "session/load" || method === "session/prompt") {
+      this.options.assertAccountAvailable?.();
+    }
     if (this.closed) {
       return Promise.reject(new RpcError(ErrorCode.internalError, `ACP connection closed before ${method}`));
     }
@@ -296,7 +302,9 @@ export class AcpClient {
             if (raw.error && typeof raw.error === "object") {
               const code = typeof raw.error.code === "number" ? raw.error.code : ErrorCode.internalError;
               const message = typeof raw.error.message === "string" ? raw.error.message : `ACP ${pending.method} failed`;
-              pending.reject(new RpcError(code, message, raw.error.data));
+              const error = new RpcError(code, message, raw.error.data);
+              if (isAgySuspension(error)) this.options.onAccountSuspended?.();
+              pending.reject(error);
             } else {
               pending.resolve(raw.result);
             }

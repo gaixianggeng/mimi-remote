@@ -43,6 +43,10 @@ while [ $# -gt 0 ]; do
       case "$TEST_AUTH_STATE" in
         signed_in) echo "gemini-4-neon-high"; exit 0 ;;
         signed_out) echo "Error: Please sign in to view available models." >&2; exit 1 ;;
+        suspended)
+          echo "Please sign in. This service has been disabled in this account for violation of Terms of Service." >&2
+          exit 1
+          ;;
         unknown) echo "Usage: agy models [flags]" >&2; exit 2 ;;
       esac
       exit 2
@@ -99,6 +103,13 @@ exit 2
 	}
 	if resUnknown.Available || resUnknown.Reason != "agy_auth_unknown" || resUnknown.LoggedIn != nil {
 		t.Fatalf("expected available=false reason=agy_auth_unknown logged_in=nil, got %+v", resUnknown)
+	}
+	resSuspended, err := ConfigureAgy(t.Context(), writeCfg(t, "suspended"), AgyActivationEnabled, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resSuspended.Available || resSuspended.Reason != "agy_auth_unknown" || resSuspended.LoggedIn != nil || resSuspended.Message != agybridge.AgyAuthUnknownMessage {
+		t.Fatal("suspension must use the existing unavailable result without reporting signed_out")
 	}
 
 	// 2) Signed out must report agy_signed_out with LoggedIn == false.

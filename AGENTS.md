@@ -11,6 +11,7 @@
 | 新增、修改或提交源码 | [源码行数](docs/operations/agent-guides/source-size.md) |
 | 选择或执行验证、等待 CI、交付或 push | [分层验证](docs/operations/agent-guides/verification.md) |
 | iOS 构建、运行、测试、UI 调试或设备管理 | [iOS 设备与构建](docs/operations/agent-guides/ios.md) |
+| 消费者 OAuth、个人权益和自动化调用 | [消费者 OAuth 使用边界](docs/operations/agent-guides/consumer-oauth.md) |
 
 ## 始终适用的边界
 

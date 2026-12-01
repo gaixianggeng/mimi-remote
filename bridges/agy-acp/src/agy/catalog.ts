@@ -1,3 +1,4 @@
+import { isAgySuspension } from "./suspension.ts";
 import { stat } from "node:fs/promises";
 import os from "node:os";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
@@ -250,7 +251,7 @@ export function createAcpSessionBackend(
         if (isTimeout) {
           recordOtherDiag({ status: "timeout", timeoutMs: hardMs, elapsedMs });
         } else {
-          recordOtherDiag({ status: "failed", error: errorText(error), elapsedMs });
+          recordOtherDiag({ status: "failed", error: isAgySuspension(error) ? "tos_suspended" : errorText(error), elapsedMs });
         }
         return {
           ok: false,

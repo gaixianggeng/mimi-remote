@@ -102,6 +102,15 @@ while [ $# -gt 0 ]; do
           echo "Error: Please sign in to view available models. Launch the CLI without arguments to sign in." >&2
           exit 1
           ;;
+        suspended)
+          echo "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service." >&2
+          echo "Please sign in to view available models." >&2
+          exit 1
+          ;;
+        ordinary_403)
+          echo "PERMISSION_DENIED (code 403): Permission denied by the service." >&2
+          exit 1
+          ;;
         slow)
           /bin/sleep 2
           exit 0
@@ -143,6 +152,13 @@ exit 2
 	state, msg = CheckAgyAuthStatus(context.Background(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE=unknown"))
 	if state != AgyAuthUnknown || !strings.Contains(msg, "unexpected upstream failure") {
 		t.Fatalf("expected unknown on generic error, got state=%s msg=%q", state, msg)
+	}
+
+	for mode, want := range map[string]AgyAuthState{"suspended": AgyAuthSuspended, "ordinary_403": AgyAuthUnknown} {
+		state, msg := CheckAgyAuthStatus(t.Context(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE="+mode))
+		if state != want || (want == AgyAuthSuspended && msg != AgyAuthUnknownMessage) {
+			t.Fatalf("%s: state=%s, want %s", mode, state, want)
+		}
 	}
 
 	shortCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)

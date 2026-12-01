@@ -1,0 +1,58 @@
+import { ErrorCode, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
+
+const POLICY_DENIAL = "this service has been disabled in this account for violation of terms of service";
+
+// 只检查有界的 CLI 错误内容，普通 403 和登录提示不构成停用证据。
+export function isAgySuspension(value: unknown): boolean {
+  let remaining = 128;
+  function visit(entry: unknown, depth: number): boolean {
+    if (--remaining < 0 || depth > 6) return false;
+    if (typeof entry === "string") {
+      return entry.slice(0, 64 * 1024).toLowerCase().replace(/\s+/g, " ").includes(POLICY_DENIAL);
+    }
+    if (entry instanceof AgyUsageSuspended) return true;
+    if (entry instanceof Error) {
+      return visit(entry.message, depth + 1) || visit((entry as RpcError).data, depth + 1);
+    }
+    if (!entry || typeof entry !== "object") return false;
+    for (const key of Object.keys(entry)) {
+      if (remaining <= 0) break;
+      if (visit((entry as Record<string, unknown>)[key], depth + 1)) return true;
+    }
+    return false;
+  }
+  return visit(value, 0);
+}
+
+export class AgyUsageSuspended extends Error {}
+
+export const AGY_ACCOUNT_PROBE_METHOD = "mimi/internal/agy/account-probe";
+
+export class AgyAccountSuspension {
+  generation = 0;
+  source: "acp" | "usage" | "models" | undefined;
+
+  constructor(private readonly onSuspended: (generation: number) => void) {}
+
+  get suspended(): boolean {
+    return this.source !== undefined;
+  }
+
+  report(generation: number, source: "acp" | "usage" | "models" = "acp"): void {
+    if (generation !== this.generation || this.suspended) return;
+    this.source = source;
+    this.onSuspended(generation);
+  }
+
+  recheck(generation: number): void {
+    if (generation <= this.generation) return;
+    this.generation = generation;
+    this.source = undefined;
+  }
+
+  assertAvailable(generation = this.generation): void {
+    if (this.suspended || generation !== this.generation) {
+      throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp has been closed");
+    }
+  }
+}

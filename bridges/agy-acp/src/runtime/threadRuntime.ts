@@ -13,6 +13,7 @@ import type {
 } from "../acp/types.ts";
 import { updatesToTurns } from "../agy/history.ts";
 import type { PersistedToolMapping } from "../agy/overlay.ts";
+import { isAgySuspension } from "../agy/suspension.ts";
 import {
   detectExternalConcurrentWrite,
   type ExternalWriteBaseline,
@@ -706,7 +707,9 @@ export class ThreadRuntime {
         })
         .catch((error) => {
           // 诸如 `gemini-pro-orchestrator` 等不支持思考档位的模型拒绝 `thought_level` 时忽略并继续对话。
-          logger.debug("agy.thought_level.skipped", { model: settings.model ?? null, effort: settings.effort, error: errorText(error) });
+          if (!isAgySuspension(error)) {
+            logger.debug("agy.thought_level.skipped", { model: settings.model ?? null, effort: settings.effort, error: errorText(error) });
+          }
         });
     }
   }

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -48,6 +49,9 @@ var appServerAgyAllowedMethods = map[string]struct{}{
 type agyAdapterProbe struct {
 	cliPath           string
 	cliAbsent         bool
+	cliFile           os.FileInfo
+	account           agyAccountKey
+	generation        uint64
 	Status            string
 	Path              string
 	Version           string
@@ -59,19 +63,24 @@ type agyAdapterProbe struct {
 	Capabilities      *agybridge.AdapterCapabilities
 }
 
-type agyAuthProbeCache struct {
-	path      string
-	envKey    string
-	state     agybridge.AgyAuthState
-	message   string
-	checkedAt time.Time
+type agyProbeMode uint8
+
+const (
+	agyProbeCached agyProbeMode = iota
+	agyProbePairing
+	agyProbeManual
+)
+
+type agyAccountKey struct {
+	path, config string
 }
 
-type agyAuthProbeFlight struct {
-	key     string
-	done    chan struct{}
-	state   agybridge.AgyAuthState
-	message string
+type agyAuthProbeCache struct {
+	account    agyAccountKey
+	generation uint64
+	state      agybridge.AgyAuthState
+	message    string
+	checkedAt  time.Time
 }
 
 const (
@@ -123,65 +132,164 @@ func agyAdapterFix(probe agyAdapterProbe) string {
 	}
 }
 
-func (r *Router) checkAgyAuthStatusCached(agyPath string, env []string) (agybridge.AgyAuthState, string) {
-	now := time.Now().UTC()
-	envKey := agybridge.AgyAuthCacheKey(env)
-	flightKey := agyPath + "\x00" + envKey
+func agyAccountConfigKey(cfg config.AgyConfig, environment []string) string {
+	return strings.Join([]string{
+		agybridge.AgyAuthCacheKey(environment),
+		cfg.Env[agybridge.AgyBinaryEnvKey],
+		os.Getenv(agybridge.AgyBinaryEnvKey),
+		cfg.Env["PATH"],
+		os.Getenv("PATH"),
+	}, "\x00")
+}
+
+func (r *Router) resetAgyAuthLocked(account agyAccountKey) {
+	r.agyAuth = agyAuthProbeCache{account: account, generation: r.agyAuth.generation + 1}
+	r.agyRuntimeQuota = nil
+	r.agyRuntimeQuotaCheckedAt = time.Time{}
+}
+
+func (r *Router) checkAgyAuthStatusCached(ctx context.Context, probe *agyAdapterProbe, env []string, mode agyProbeMode) (agybridge.AgyAuthState, string) {
 	r.agyMu.Lock()
+	if r.agyAuth.account != probe.account {
+		r.resetAgyAuthLocked(probe.account)
+	}
 	cached := r.agyAuth
-	if cached.path == agyPath && cached.envKey == envKey && cached.state != "" && !cached.checkedAt.IsZero() {
-		ttl := agyAuthSignedInCacheTTL
-		switch cached.state {
-		case agybridge.AgyAuthSignedOut:
-			ttl = agyAuthSignedOutCacheTTL
-		case agybridge.AgyAuthUnknown:
-			ttl = agyAuthUnknownCacheTTL
-		}
-		if now.Sub(cached.checkedAt) < ttl {
-			r.agyMu.Unlock()
-			return cached.state, cached.message
-		}
-	}
-	if r.agyAuthInFlight != nil && r.agyAuthInFlight.key == flightKey {
-		flight := r.agyAuthInFlight
-		r.agyMu.Unlock()
-		<-flight.done
-		return flight.state, flight.message
-	}
-	flight := &agyAuthProbeFlight{
-		key:  flightKey,
-		done: make(chan struct{}),
-	}
-	r.agyAuthInFlight = flight
+	probe.generation = cached.generation
 	r.agyMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), agyAuthProbeTimeout)
-	defer cancel()
-	state, msg := agybridge.CheckAgyAuthStatus(ctx, agyPath, env)
+	ttl := agyAuthSignedInCacheTTL
+	switch cached.state {
+	case agybridge.AgyAuthSignedOut:
+		ttl = agyAuthSignedOutCacheTTL
+	case agybridge.AgyAuthUnknown:
+		ttl = agyAuthUnknownCacheTTL
+	}
+	if (mode != agyProbeManual && cached.state == agybridge.AgyAuthSuspended) ||
+		(mode == agyProbeCached && time.Since(cached.checkedAt) < ttl) {
+		return cached.state, cached.message
+	}
+
+	authCtx, cancel := context.WithTimeout(ctx, agyAuthProbeTimeout)
+	state, message := agybridge.CheckAgyAuthStatus(authCtx, probe.cliPath, env)
+	cancel()
 
 	r.agyMu.Lock()
-	r.agyAuth = agyAuthProbeCache{
-		path:      agyPath,
-		envKey:    envKey,
-		state:     state,
-		message:   msg,
-		checkedAt: time.Now().UTC(),
+	if probe.account != r.agyAuth.account || probe.generation != r.agyAuth.generation {
+		r.agyMu.Unlock()
+		return agybridge.AgyAuthUnknown, agybridge.AgyAuthUnknownMessage
 	}
-	flight.state = state
-	flight.message = msg
-	if r.agyAuthInFlight == flight {
-		r.agyAuthInFlight = nil
+	adapterRechecked := false
+	if r.agyAuth.state == agybridge.AgyAuthSuspended {
+		if mode != agyProbeManual || state != agybridge.AgyAuthSignedIn {
+			r.agyMu.Unlock()
+			return agybridge.AgyAuthSuspended, agybridge.AgyAuthUnknownMessage
+		}
+		// 只有显式复查成功后才换代，拒绝旧的 ACP stderr 与额度结果。
+		r.resetAgyAuthLocked(probe.account)
+		probe.generation = r.agyAuth.generation
+		r.agyMu.Unlock()
+		if !r.updateRunningAgyAdapterAccount(ctx, *probe, probe.generation, false) {
+			state, message = agybridge.AgyAuthSuspended, agybridge.AgyAuthUnknownMessage
+		}
+		adapterRechecked = true
+		r.agyMu.Lock()
 	}
-	close(flight.done)
+
+	if state == agybridge.AgyAuthSuspended {
+		r.markAgySuspendedLocked()
+		r.agyMu.Unlock()
+		// models 也可能在适配器已经常驻时首先发现停用，通知它暂停取额与新回合。
+		r.updateRunningAgyAdapterAccount(ctx, *probe, probe.generation, true)
+		return state, message
+	}
+	if r.agyAuth.state == agybridge.AgyAuthSuspended {
+		r.agyMu.Unlock()
+		return agybridge.AgyAuthSuspended, agybridge.AgyAuthUnknownMessage
+	}
+	r.agyAuth.state, r.agyAuth.message = state, message
+	r.agyAuth.checkedAt = time.Now().UTC()
 	r.agyMu.Unlock()
-	return state, msg
+	if mode == agyProbeManual && !adapterRechecked {
+		// 即使 CLI 账户健康，也允许显式复查释放另一个会话目录的停用结论。
+		r.updateRunningAgyAdapterAccount(ctx, *probe, 0, false)
+	}
+	return state, message
+}
+
+const agyAccountSuspendedLine = "mimi-agy-account-suspended "
+const agyAccountProbeMethod = "mimi/internal/agy/account-probe"
+
+func (r *Router) markAgySuspendedLocked() {
+	if r.agyAuth.state == agybridge.AgyAuthSuspended {
+		return
+	}
+	r.agyAuth.state, r.agyAuth.message = agybridge.AgyAuthSuspended, agybridge.AgyAuthUnknownMessage
+	r.agyAuth.checkedAt = time.Now().UTC()
+	r.agyRuntimeQuota = nil
+	r.agyRuntimeQuotaCheckedAt = time.Time{}
+	debuglog.Printf("agy-adapter", "account probe category=tos_suspended")
+}
+
+func (r *Router) observeAgyAdapterStderr(probe agyAdapterProbe, line string) bool {
+	raw, ok := strings.CutPrefix(line, agyAccountSuspendedLine)
+	if !ok {
+		return false
+	}
+	generation, err := strconv.ParseUint(raw, 10, 53)
+	if err != nil {
+		return true
+	}
+	if generation == 0 {
+		generation = probe.generation
+	}
+	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
+	if r.agyAuth.account == probe.account && r.agyAuth.generation == generation {
+		r.markAgySuspendedLocked()
+	}
+	return true
+}
+
+func (r *Router) agyAdapterStderrConsumer(probe agyAdapterProbe) func(string) bool {
+	return func(line string) bool {
+		return r.observeAgyAdapterStderr(probe, line)
+	}
+}
+
+func (r *Router) ensureAgyAdapter(bin string, probe agyAdapterProbe) (string, error) {
+	return r.agyAdapter.ensureWithStderr(bin, r.cfg.Agy.Args, probe.launchEnv(r.cfg.Agy), true, r.agyAdapterStderrConsumer(probe))
+}
+
+func (r *Router) updateRunningAgyAdapterAccount(ctx context.Context, probe agyAdapterProbe, generation uint64, suspended bool) bool {
+	if r.agyAdapter == nil || r.agyAdapter.runningSince() == nil {
+		return true
+	}
+	if _, err := r.agyAdapter.ensureRunning(probe.Path, r.cfg.Agy.Args, probe.launchEnv(r.cfg.Agy), false); err != nil {
+		return false
+	}
+	conn, _, err := r.agyAdapter.dial()
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	client := appserver.NewClient(conn, conn, appserver.ClientOptions{})
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(ctx, claudeRuntimeProbeTimeout)
+	defer cancel()
+	err = client.Call(ctx, agyAccountProbeMethod, map[string]any{"generation": generation, "suspended": suspended}, nil)
+	var rpcErr *appserver.RPCError
+	// 旧适配器不会报告终态，也没有需要清除的内部停用缓存。
+	return err == nil || (errors.As(err, &rpcErr) && rpcErr.Code == -32601)
 }
 
 func (r *Router) refreshAgyAdapterProbe() agyAdapterProbe {
-	return r.setAgyAdapterProbe(r.inspectAgyAdapter(context.Background(), r.checkAgyAuthStatusCached))
+	r.agyInspectMu.Lock()
+	defer r.agyInspectMu.Unlock()
+	env := agybridge.BuildEnv(r.cfg.Agy.Env)
+	return r.setAgyAdapterProbe(r.inspectAgyAdapter(context.Background(), env, agyAccountConfigKey(r.cfg.Agy, env), agyProbeCached))
 }
 
-func (r *Router) inspectAgyAdapter(ctx context.Context, account func(string, []string) (agybridge.AgyAuthState, string)) agyAdapterProbe {
+func (r *Router) inspectAgyAdapter(ctx context.Context, env []string, configKey string, mode agyProbeMode) agyAdapterProbe {
 	probe := agyAdapterProbe{Status: "disabled"}
 	if !r.cfg.Agy.Enabled {
 		return probe
@@ -196,7 +304,6 @@ func (r *Router) inspectAgyAdapter(ctx context.Context, account func(string, []s
 	}
 	probe.Path = path
 
-	env := agybridge.BuildEnv(r.cfg.Agy.Env)
 	verCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	out, err := cliinspect.Stdout(verCtx, path, env, append(append([]string{}, r.cfg.Agy.Args...), "--version")...)
 	cancel()
@@ -233,13 +340,19 @@ func (r *Router) inspectAgyAdapter(ctx context.Context, account func(string, []s
 		}
 		return probe
 	}
-	authState, authMsg := account(candidate.Path, env)
+	probe.cliFile, _ = os.Stat(candidate.Path)
+	probe.account = agyAccountKey{path: candidate.Path, config: configKey}
+	return r.probeAgyAccount(ctx, probe, env, mode)
+}
+
+func (r *Router) probeAgyAccount(ctx context.Context, probe agyAdapterProbe, env []string, mode agyProbeMode) agyAdapterProbe {
+	authState, authMsg := r.checkAgyAuthStatusCached(ctx, &probe, env, mode)
 	switch authState {
 	case agybridge.AgyAuthSignedOut:
 		probe.Status = "agy_signed_out"
 		probe.Error = authMsg
 		return probe
-	case agybridge.AgyAuthUnknown:
+	case agybridge.AgyAuthUnknown, agybridge.AgyAuthSuspended:
 		probe.Status = "agy_auth_unknown"
 		probe.Error = authMsg
 		return probe
@@ -247,12 +360,19 @@ func (r *Router) inspectAgyAdapter(ctx context.Context, account func(string, []s
 
 	probe.Status = "ready"
 	probe.Healthy = true
+	probe.Error = ""
 	return probe
 }
 
 func (r *Router) setAgyAdapterProbe(probe agyAdapterProbe) agyAdapterProbe {
 	r.agyMu.Lock()
+	if probe.generation != 0 && probe.generation != r.agyAuth.generation {
+		current := r.applyAgySuspensionLocked(r.agyProbe)
+		r.agyMu.Unlock()
+		return current
+	}
 	probe.CheckedAt = time.Now().UTC()
+	probe = r.applyAgySuspensionLocked(probe)
 	r.agyProbe = probe
 	r.agyMu.Unlock()
 	if debuglog.Enabled() {
@@ -260,8 +380,7 @@ func (r *Router) setAgyAdapterProbe(probe agyAdapterProbe) agyAdapterProbe {
 		if probe.Capabilities != nil {
 			methods = len(probe.Capabilities.Methods)
 		}
-		debuglog.Printf("agy-adapter", "probe bin=%s version=%s status=%s healthy=%t methods=%d error=%q",
-			filepath.Base(probe.Path), probe.Version, probe.Status, probe.Healthy, methods, probe.Error)
+		debuglog.Printf("agy-adapter", "probe status=%s healthy=%t methods=%d", probe.Status, probe.Healthy, methods)
 	}
 	return probe
 }
@@ -275,7 +394,16 @@ func (r *Router) agyAdapterProbeSnapshot() agyAdapterProbe {
 	if r.agyProbe.CheckedAt.IsZero() {
 		return agyAdapterProbe{Status: "unknown"}
 	}
-	return r.agyProbe
+	return r.applyAgySuspensionLocked(r.agyProbe)
+}
+
+func (r *Router) applyAgySuspensionLocked(probe agyAdapterProbe) agyAdapterProbe {
+	if probe.account == r.agyAuth.account && r.agyAuth.state == agybridge.AgyAuthSuspended {
+		probe.Status = "agy_auth_unknown"
+		probe.Healthy = false
+		probe.Error = agybridge.AgyAuthUnknownMessage
+	}
+	return probe
 }
 
 func (p agyAdapterProbe) launchEnv(cfg config.AgyConfig) map[string]string {
@@ -295,7 +423,7 @@ func (r *Router) invalidateAgyMissingProbe() agyAdapterProbe {
 	probe.Error = "未检测到 Antigravity CLI (agy)。请先在电脑安装 agy 并完成登录。"
 	probe.CheckedAt = time.Now().UTC()
 	r.agyProbe = probe
-	r.agyAuth = agyAuthProbeCache{}
+	r.resetAgyAuthLocked(agyAccountKey{})
 	r.agyMu.Unlock()
 	return probe
 }
@@ -308,35 +436,61 @@ func (r *Router) currentAgyAdapterProbe() agyAdapterProbe {
 }
 
 func (r *Router) currentAgyAdapterProbeWithDiscovery(discovery setup.RuntimeDiscovery) agyAdapterProbe {
-	if !r.cfg.Agy.Enabled {
-		return r.agyAdapterProbeSnapshot()
-	}
+	return r.currentAgyAdapterProbeFor(context.Background(), discovery, agyProbeCached)
+}
+
+func (r *Router) currentAgyAdapterProbeFor(ctx context.Context, discovery setup.RuntimeDiscovery, mode agyProbeMode) agyAdapterProbe {
+	r.agyInspectMu.Lock()
+	defer r.agyInspectMu.Unlock()
 	probe := r.agyAdapterProbeSnapshot()
+	if !r.cfg.Agy.Enabled {
+		return probe
+	}
+	env := agybridge.BuildEnv(r.cfg.Agy.Env)
+	configKey := agyAccountConfigKey(r.cfg.Agy, env)
+	refresh := func() agyAdapterProbe {
+		return r.setAgyAdapterProbe(r.inspectAgyAdapter(ctx, env, configKey, mode))
+	}
+	if probe.account.path != "" && probe.account.config != configKey {
+		return refresh()
+	}
 	ttl := claudeBridgeProbeCacheTTL
 	if probe.Status == "agy_auth_unknown" {
 		ttl = agyAuthUnknownCacheTTL
 	}
-	if probe.CheckedAt.IsZero() || time.Since(probe.CheckedAt) >= ttl {
-		return r.refreshAgyAdapterProbe()
+	r.agyMu.Lock()
+	suspended := probe.generation != 0 && probe.generation == r.agyAuth.generation && r.agyAuth.state == agybridge.AgyAuthSuspended
+	r.agyMu.Unlock()
+	if probe.CheckedAt.IsZero() || (!suspended && (mode != agyProbeCached || time.Since(probe.CheckedAt) >= ttl)) {
+		return refresh()
 	}
 	if probe.Status == "agy_missing" && !probe.cliAbsent {
-		// An installed CLI failed inspection. Its continued presence is not a
-		// reason to retry before the cached result expires.
+		// CLI 仍在但探测失败时，等待短期缓存到期再试。
 		return probe
 	}
-	env := agybridge.BuildEnv(r.cfg.Agy.Env)
 	req := setup.AgyRuntime(r.cfg.Agy, probe.MinimumCLIVersion, env)
 	path := firstNonEmpty(probe.cliPath, os.Getenv(agybridge.AgyBinaryEnvKey), req.Pin, "agy")
-	if _, err := discovery.LookupExecutable(context.Background(), req, path); err != nil {
-		if probe.Healthy || probe.Status != "agy_missing" {
+	if _, err := discovery.LookupExecutable(ctx, req, path); err != nil {
+		if probe.Status != "agy_missing" {
 			return r.invalidateAgyMissingProbe()
 		}
 		return probe
 	}
-	if probe.Status == "agy_missing" {
-		return r.refreshAgyAdapterProbe()
+	if suspended && probe.cliFile != nil {
+		file, err := os.Stat(probe.cliPath)
+		if err == nil && (!os.SameFile(probe.cliFile, file) || !probe.cliFile.ModTime().Equal(file.ModTime()) || probe.cliFile.Size() != file.Size()) {
+			// 同一路径上的 CLI 被替换也允许重新探测。
+			mode = agyProbeManual
+			probe.cliFile = file
+		}
 	}
-	return probe
+	if suspended && mode == agyProbeManual {
+		return r.setAgyAdapterProbe(r.probeAgyAccount(ctx, probe, env, mode))
+	}
+	if probe.Status == "agy_missing" {
+		return refresh()
+	}
+	return r.agyAdapterProbeSnapshot()
 }
 
 func (r *Router) agyChannelConfig(req *http.Request) appServerChannel {
@@ -598,7 +752,7 @@ func (r *Router) appServerAgyGatewayWS(w http.ResponseWriter, req *http.Request)
 	defer cancel()
 	bin := firstNonEmpty(probe.Path, strings.TrimSpace(r.cfg.Agy.AdapterBin))
 	start := time.Now()
-	if _, err := r.agyAdapter.ensure(bin, r.cfg.Agy.Args, probe.launchEnv(r.cfg.Agy)); err != nil {
+	if _, err := r.ensureAgyAdapter(bin, probe); err != nil {
 		log.Printf("agy adapter ensure failed err=%v", err)
 		if errors.Is(err, errAdapterRestartRequired) {
 			writeGatewayRuntimeError(client, "AGY_ADAPTER_START_FAILED", errAdapterRestartRequired.Error())
@@ -727,8 +881,8 @@ func (r *Router) appServerAgyGatewayWS(w http.ResponseWriter, req *http.Request)
 	}
 }
 
-func (r *Router) probeAgyRuntime(ctx context.Context) runtimeAccountStatus {
-	status := runtimeAccountStatus{
+func (r *Router) probeAgyRuntime(ctx context.Context) (status runtimeAccountStatus) {
+	status = runtimeAccountStatus{
 		ID:           "agy",
 		Title:        "Antigravity",
 		Enabled:      r.cfg.Agy.Enabled,
@@ -741,7 +895,15 @@ func (r *Router) probeAgyRuntime(ctx context.Context) runtimeAccountStatus {
 	}
 	status.State = runtimeStateUnavailable
 	status.Reason = "adapter_unavailable"
-	probe := r.currentAgyAdapterProbe()
+	probe := r.currentAgyAdapterProbeFor(ctx, setup.NewRuntimeDiscovery(), agyRuntimeProbeMode(ctx))
+	status.agyGeneration = probe.generation
+	defer func() {
+		r.agyMu.Lock()
+		defer r.agyMu.Unlock()
+		if r.agyAuth.state == agybridge.AgyAuthSuspended && r.agyAuth.account == probe.account {
+			applyAgyRuntimeSuspension(&status)
+		}
+	}()
 	if !probe.Healthy {
 		switch probe.Status {
 		case "agy_missing", "agy_unsupported", "agy_auth_unknown":
@@ -759,7 +921,7 @@ func (r *Router) probeAgyRuntime(ctx context.Context) runtimeAccountStatus {
 	bin := firstNonEmpty(probe.Path, strings.TrimSpace(r.cfg.Agy.AdapterBin))
 	ensureDone := make(chan error, 1)
 	go func() {
-		_, err := r.agyAdapter.ensure(bin, r.cfg.Agy.Args, probe.launchEnv(r.cfg.Agy))
+		_, err := r.ensureAgyAdapter(bin, probe)
 		ensureDone <- err
 	}()
 	select {
@@ -811,7 +973,7 @@ func (r *Router) probeAgyRuntime(ctx context.Context) runtimeAccountStatus {
 	if !probe.supportsMethod("account/rateLimits/read") {
 		return status
 	}
-	if cached := r.cachedAgyRuntimeQuota(time.Now().UTC()); cached != nil {
+	if cached := r.cachedAgyRuntimeQuota(probe.generation, time.Now().UTC()); cached != nil {
 		applyAgyRuntimeQuota(&status, cached)
 		return status
 	}
@@ -845,8 +1007,9 @@ func (r *Router) probeAgyRuntime(ctx context.Context) runtimeAccountStatus {
 			return status
 		}
 		limits := normalizeRuntimeRateLimits(result.limits, "agy")
-		r.storeAgyRuntimeQuota(limits)
-		applyAgyRuntimeQuota(&status, limits)
+		if r.storeAgyRuntimeQuota(probe.generation, limits) {
+			applyAgyRuntimeQuota(&status, limits)
+		}
 	case <-presentationTimer.C:
 		status.Reason = "quota_refresh_in_progress"
 		keepQuotaProbeAlive = true
@@ -857,7 +1020,7 @@ func (r *Router) probeAgyRuntime(ctx context.Context) runtimeAccountStatus {
 			select {
 			case result := <-quotaResult:
 				if result.err == nil {
-					r.storeAgyRuntimeQuota(
+					r.storeAgyRuntimeQuota(probe.generation,
 						normalizeRuntimeRateLimits(result.limits, "agy"),
 					)
 				}
@@ -873,10 +1036,11 @@ func (r *Router) probeAgyRuntime(ctx context.Context) runtimeAccountStatus {
 
 const agyRuntimeQuotaHardLimit = 22 * time.Second
 
-func (r *Router) cachedAgyRuntimeQuota(now time.Time) *runtimeRateLimits {
-	r.agyRuntimeQuotaMu.RLock()
-	defer r.agyRuntimeQuotaMu.RUnlock()
-	if r.agyRuntimeQuota == nil ||
+func (r *Router) cachedAgyRuntimeQuota(generation uint64, now time.Time) *runtimeRateLimits {
+	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
+	if r.agyAuth.generation != generation || r.agyAuth.state == agybridge.AgyAuthSuspended ||
+		r.agyRuntimeQuota == nil ||
 		r.agyRuntimeQuotaCheckedAt.IsZero() ||
 		now.Sub(r.agyRuntimeQuotaCheckedAt) < 0 ||
 		now.Sub(r.agyRuntimeQuotaCheckedAt) >= runtimeStatusSuccessTTL {
@@ -885,14 +1049,24 @@ func (r *Router) cachedAgyRuntimeQuota(now time.Time) *runtimeRateLimits {
 	return r.agyRuntimeQuota
 }
 
-func (r *Router) storeAgyRuntimeQuota(limits *runtimeRateLimits) {
-	if limits == nil || strings.EqualFold(limits.Availability, "unavailable") {
-		return
+func (r *Router) storeAgyRuntimeQuota(generation uint64, limits *runtimeRateLimits) bool {
+	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
+	if r.agyAuth.generation != generation || r.agyAuth.state == agybridge.AgyAuthSuspended {
+		return false
 	}
-	r.agyRuntimeQuotaMu.Lock()
-	r.agyRuntimeQuota = limits
-	r.agyRuntimeQuotaCheckedAt = time.Now().UTC()
-	r.agyRuntimeQuotaMu.Unlock()
+	if limits != nil && !strings.EqualFold(limits.Availability, "unavailable") {
+		r.agyRuntimeQuota = limits
+		r.agyRuntimeQuotaCheckedAt = time.Now().UTC()
+	}
+	return true
+}
+
+func applyAgyRuntimeSuspension(status *runtimeAccountStatus) {
+	status.State = runtimeStateUnavailable
+	status.Reason = "agy_auth_unknown"
+	status.RateLimits = nil
+	status.PlanType = ""
 }
 
 func applyAgyRuntimeQuota(status *runtimeAccountStatus, limits *runtimeRateLimits) {

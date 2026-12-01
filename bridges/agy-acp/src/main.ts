@@ -24,7 +24,11 @@ function wire(): { registry: SessionRegistry; app: App } {
     idleTtlMs: 600_000,
     onExpire: (session) => app?.manager.unsubscribeSession(session),
   });
-  app = createApp({ log });
+  app = createApp({
+    log,
+    // 独立于会话订阅。预热也可能先于任何网关连接报告停用。
+    onAccountSuspended: (generation) => process.stderr.write(`mimi-agy-account-suspended ${generation}\n`),
+  });
   const created = app;
   registry.onCreate = (session) => session.setBusyCheck(() => created.manager.isSessionBusy(session));
   return { registry, app: created };

@@ -20,6 +20,7 @@ import (
 	"github.com/gaixianggeng/mimi-remote/internal/config"
 	"github.com/gaixianggeng/mimi-remote/internal/projects"
 	runtimebudget "github.com/gaixianggeng/mimi-remote/internal/runtimestatus"
+	"github.com/gaixianggeng/mimi-remote/internal/setup"
 )
 
 func TestAgyRuntimeNormalizationAndChannelDeclaration(t *testing.T) {
@@ -1433,13 +1434,13 @@ func TestAgyRuntimeQuotaCacheAndApply(t *testing.T) {
 	now := time.Now().UTC()
 
 	// Unavailable snapshots must never be cached.
-	router.storeAgyRuntimeQuota(&runtimeRateLimits{
+	router.storeAgyRuntimeQuota(0, &runtimeRateLimits{
 		LimitID:           "agy",
 		LimitName:         "Gemini",
 		Availability:      "unavailable",
 		UnavailableReason: "headless_statusline_unavailable",
 	})
-	if cached := router.cachedAgyRuntimeQuota(now); cached != nil {
+	if cached := router.cachedAgyRuntimeQuota(0, now); cached != nil {
 		t.Fatalf("expected unavailable quota not to be cached, got %+v", cached)
 	}
 
@@ -1455,9 +1456,9 @@ func TestAgyRuntimeQuotaCacheAndApply(t *testing.T) {
 		Primary:      &runtimeRateLimitWindow{UsedPercent: &usedPrimary, WindowDurationMin: &durPrimary},
 		Secondary:    &runtimeRateLimitWindow{UsedPercent: &usedSecondary, WindowDurationMin: &durSecondary},
 	}
-	router.storeAgyRuntimeQuota(available)
+	router.storeAgyRuntimeQuota(0, available)
 	afterStore := time.Now().UTC()
-	cached := router.cachedAgyRuntimeQuota(afterStore)
+	cached := router.cachedAgyRuntimeQuota(0, afterStore)
 	if cached == nil || cached.LimitName != "Gemini" || cached.Secondary == nil || *cached.Secondary.UsedPercent != 29 {
 		t.Fatalf("expected cached Gemini quota, got %+v", cached)
 	}
@@ -1474,8 +1475,183 @@ func TestAgyRuntimeQuotaCacheAndApply(t *testing.T) {
 	}
 
 	// Expired cache returns nil.
-	if expired := router.cachedAgyRuntimeQuota(now.Add(runtimeStatusSuccessTTL + time.Second)); expired != nil {
+	if expired := router.cachedAgyRuntimeQuota(0, now.Add(runtimeStatusSuccessTTL+time.Second)); expired != nil {
 		t.Fatalf("expected expired cache to return nil, got %+v", expired)
+	}
+}
+
+func TestAgyModelsSuspensionPersistsUntilManualRecheckOrProfileChange(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	adapter := writeFakeAgyAdapterScript(t, dir)
+	bin := filepath.Join(dir, "fake-agy")
+	t.Setenv(agybridge.AgyBinaryEnvKey, bin)
+	script := `#!/bin/sh
+printf '%s\n' "$1" >> "$0.calls"
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+if [ "$2" = "recovered-profile" ] || [ -f "$0.recovered" ]; then exit 0; fi
+echo "This service has been disabled in this account for violation of Terms of Service." >&2
+exit 1
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Router{cfg: config.Config{Agy: config.AgyConfig{
+		Enabled: true, AdapterBin: adapter, Env: map[string]string{"PATH": dir},
+	}}}
+	first := r.currentAgyAdapterProbe()
+	if first.Healthy || first.Status != "agy_auth_unknown" || first.Error != agybridge.AgyAuthUnknownMessage {
+		t.Fatal("the models suspension must use the existing unavailable response")
+	}
+	r.agyProbe.CheckedAt = time.Now().Add(-time.Hour)
+	r.agyAuth.checkedAt = r.agyProbe.CheckedAt
+	for range 3 {
+		if r.currentAgyAdapterProbe().Healthy {
+			t.Fatal("a background request retried the suspended account")
+		}
+	}
+	if calls, err := os.ReadFile(bin + ".calls"); err != nil || string(calls) != "--version\nmodels\n" {
+		t.Fatal("background reads must reuse the suspension without invoking the fake CLI")
+	}
+	if err := os.WriteFile(bin+".recovered", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.runtimeStatus = newRuntimeStatusSnapshotCache(func(ctx context.Context) runtimeStatusResponse {
+		r.currentAgyAdapterProbeFor(ctx, setup.NewRuntimeDiscovery(), agyRuntimeProbeMode(ctx))
+		return runtimeStatusResponse{}
+	}, func() runtimeStatusResponse { return runtimeStatusResponse{} })
+	t.Cleanup(r.runtimeStatus.Close)
+	req := httptest.NewRequest(http.MethodGet, "/api/runtime/status?refresh=wait", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	recorder := httptest.NewRecorder()
+	r.runtimeStatusHandler(recorder, req)
+	recovered := r.currentAgyAdapterProbe()
+	if recorder.Code != http.StatusOK || !recovered.Healthy || recovered.generation == first.generation {
+		t.Fatal("the manual refresh must allow a new probe generation")
+	}
+	r.observeAgyAdapterStderr(recovered, agyAccountSuspendedLine+"0")
+	r.cfg.Agy.Env[agybridge.AgyAppDataDirEnvKey] = "recovered-profile"
+	if changed := r.currentAgyAdapterProbe(); !changed.Healthy || changed.generation == recovered.generation {
+		t.Fatal("switching profiles must allow a new probe generation")
+	}
+	r.observeAgyAdapterStderr(recovered, agyAccountSuspendedLine+"0")
+	if !r.currentAgyAdapterProbe().Healthy {
+		t.Fatal("stderr from the previous profile must be ignored")
+	}
+}
+
+func TestAgyAdapterSuspensionClearsQuotaAndRejectsLateResults(t *testing.T) {
+	account := agyAccountKey{path: "fake-agy", config: "test"}
+	probe := agyAdapterProbe{account: account, generation: 1, Status: "ready", Healthy: true}
+	r := &Router{
+		cfg:     config.Config{Agy: config.AgyConfig{Enabled: true}},
+		agyAuth: agyAuthProbeCache{account: account, generation: 1, state: agybridge.AgyAuthSignedIn},
+	}
+	r.setAgyAdapterProbe(probe)
+	quota := &runtimeRateLimits{Availability: "available"}
+	r.storeAgyRuntimeQuota(probe.generation, quota)
+	snapshot := runtimeStatusResponse{Runtimes: []runtimeAccountStatus{{
+		ID: appServerRuntimeAgyID, Enabled: true, State: runtimeStateConnected, RateLimits: quota, agyGeneration: probe.generation,
+	}}}
+	captureResidentAdapterStderr("agy-adapter", "Antigravity adapter", strings.NewReader(agyAccountSuspendedLine+"0\n"), nil, r.agyAdapterStderrConsumer(probe))
+	if got := r.setAgyAdapterProbe(probe); got.Healthy || got.Status != "agy_auth_unknown" {
+		t.Fatal("a late ready observation replaced the terminal probe")
+	}
+	if r.storeAgyRuntimeQuota(probe.generation, quota) || r.cachedAgyRuntimeQuota(probe.generation, time.Now()) != nil {
+		t.Fatal("stale quota must be discarded after the private signal")
+	}
+	if got := r.withCurrentAgyRuntimeStatus(snapshot).Runtimes[0]; got.RateLimits != nil || got.State != runtimeStateUnavailable || snapshot.Runtimes[0].RateLimits == nil {
+		t.Fatal("the runtime response must hide old quota without mutating its cached snapshot")
+	}
+	r.resetAgyAuthLocked(account)
+	newGeneration := r.agyAuth.generation
+	r.observeAgyAdapterStderr(probe, agyAccountSuspendedLine+"0")
+	if r.agyAuth.state == agybridge.AgyAuthSuspended || r.storeAgyRuntimeQuota(probe.generation, quota) {
+		t.Fatal("results from the old generation must be ignored after recheck")
+	}
+	r.observeAgyAdapterStderr(probe, agyAccountSuspendedLine+strconv.FormatUint(newGeneration, 10))
+	if r.agyAuth.state != agybridge.AgyAuthSuspended {
+		t.Fatal("the resident adapter must be able to report suspension again after recheck")
+	}
+}
+
+func TestAgyModelsSuspensionPausesAndRechecksRunningAdapter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	steps := filepath.Join(dir, "steps")
+	adapter := writeTestBridge(t, `IFS= read -r request
+case "$request" in
+  *'"method":"mimi/internal/agy/account-probe"'*'"suspended":true'*) echo pause >> "$MIMI_TEST_STEPS" ;;
+  *'"method":"mimi/internal/agy/account-probe"'*'"suspended":false'*) echo recheck >> "$MIMI_TEST_STEPS" ;;
+  *) exit 1 ;;
+esac
+printf '{"id":1,"result":{}}\n'
+`)
+	for suffix, content := range map[string]string{
+		".version":      "mimi-agy-adapter 0.1.0",
+		".capabilities": `{"name":"mimi-agy-adapter","version":"0.1.0","methods":["initialize"],"agy":{"minimumVersion":"1.5.0"}}`,
+	} {
+		if err := os.WriteFile(adapter+suffix, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := filepath.Join(dir, "fake-agy")
+	t.Setenv(agybridge.AgyBinaryEnvKey, bin)
+	if err := os.WriteFile(bin, []byte(`#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+if [ ! -f "$0.suspended" ]; then exit 0; fi
+echo "This service has been disabled in this account for violation of Terms of Service." >&2
+exit 1
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Router{agyAdapter: newAgyAdapterSupervisor(), cfg: config.Config{Agy: config.AgyConfig{
+		Enabled: true, AdapterBin: adapter, Env: map[string]string{"PATH": dir, "MIMI_TEST_STEPS": steps},
+	}}}
+	t.Cleanup(r.agyAdapter.shutdown)
+	before := r.currentAgyAdapterProbe()
+	if !before.Healthy {
+		t.Fatal("fake account must start healthy")
+	}
+	if _, err := r.ensureAgyAdapter(adapter, before); err != nil {
+		t.Fatal("could not start the fake adapter")
+	}
+	if err := os.WriteFile(bin+".suspended", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if after := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbePairing); after.Healthy || after.Status != "agy_auth_unknown" {
+		t.Fatal("models must pause an already running adapter")
+	}
+	if err := os.Remove(bin + ".suspended"); err != nil {
+		t.Fatal(err)
+	}
+	if after := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeManual); !after.Healthy || after.generation == before.generation {
+		t.Fatal("manual refresh must activate a new generation on the running adapter")
+	}
+	if raw, err := os.ReadFile(steps); err != nil || string(raw) != "pause\nrecheck\n" {
+		t.Fatal("the resident adapter must receive the pause and the manual recheck")
+	}
+}
+
+func TestAgyCannotUseCodexReviewAutoTitleOrHostRecheck(t *testing.T) {
+	policy, _ := newInboundPolicyForTest(t, appServerRuntimeAgyID)
+	for _, method := range []string{"review/start", agyAccountProbeMethod} {
+		payload := []byte(fmt.Sprintf(`{"id":1,"method":%q,"params":{"threadId":"allowed","source":"codex","clientInfo":{"name":"mimi_remote_mac_status"}}}`, method))
+		if _, err := policy.validateClientFrame(websocket.TextMessage, payload); err == nil || !strings.Contains(err.message, "method 不允许") {
+			t.Fatalf("the agy route must reject %s regardless of claimed source", method)
+		}
+	}
+	if !(&appServerGatewayPolicy{runtimeID: appServerRuntimeCodexID}).methodAllowed("review/start") {
+		t.Fatal("review must remain on the Codex route")
+	}
+	generator := newCodexAutoThreadTitleGenerator(&Router{})
+	title, updated, err := generator.GenerateAndSet(t.Context(), autoThreadTitleRequest{RuntimeID: appServerRuntimeAgyID})
+	if !autoThreadTitleRuntimeSupported(appServerRuntimeCodexID) || title != "" || updated || err != nil {
+		t.Fatal("agy must not start the Codex automatic title path")
 	}
 }
 

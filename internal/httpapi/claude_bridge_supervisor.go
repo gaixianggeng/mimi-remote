@@ -161,6 +161,10 @@ func (s *claudeBridgeSupervisor) ensure(bin string, args []string, env map[strin
 }
 
 func (s *claudeBridgeSupervisor) ensureRunning(bin string, args []string, env map[string]string, allowStart bool) (string, error) {
+	return s.ensureWithStderr(bin, args, env, allowStart, nil)
+}
+
+func (s *claudeBridgeSupervisor) ensureWithStderr(bin string, args []string, env map[string]string, allowStart bool, consume func(string) bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	spec := s.specOrDefault()
@@ -181,14 +185,14 @@ func (s *claudeBridgeSupervisor) ensureRunning(bin string, args []string, env ma
 		log.Printf("%s exited; starting a replacement", spec.DisplayName)
 		s.reset()
 	}
-	if err := s.start(bin, args, env); err != nil {
+	if err := s.start(bin, args, env, consume); err != nil {
 		s.reset()
 		return "", err
 	}
 	return s.address, nil
 }
 
-func (s *claudeBridgeSupervisor) start(bin string, args []string, env map[string]string) error {
+func (s *claudeBridgeSupervisor) start(bin string, args []string, env map[string]string, consume func(string) bool) error {
 	spec := s.specOrDefault()
 	if s.dir == "" {
 		dir, err := os.MkdirTemp("", spec.TempDirPrefix)
@@ -221,7 +225,7 @@ func (s *claudeBridgeSupervisor) start(bin string, args []string, env map[string
 	}
 	s.startedAt = time.Now().UTC()
 	debuglog.Printf(spec.DebugComponent, "started bin=%s pid=%d", filepath.Base(bin), cmd.Process.Pid)
-	go captureResidentAdapterStderr(spec.DebugComponent, spec.DisplayName, stderr, sensitiveValues)
+	go captureResidentAdapterStderr(spec.DebugComponent, spec.DisplayName, stderr, sensitiveValues, consume)
 
 	done := make(chan struct{})
 	s.launchBin, s.launchArgs, s.launchEnv = bin, slices.Clone(args), maps.Clone(env)

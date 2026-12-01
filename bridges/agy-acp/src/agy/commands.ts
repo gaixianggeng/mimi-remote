@@ -1,3 +1,4 @@
+import { isAgySuspension } from "./suspension.ts";
 import { errorText, logger } from "../util/logging.ts";
 import type { AcpAvailableCommand } from "../acp/types.ts";
 import { SharedReadonlyAcp } from "./binary.ts";
@@ -121,8 +122,10 @@ export class CommandCatalog {
         return commands;
       })
       .catch((error) => {
-        logger.debug("agy.commands.failed", { error: errorText(error) });
-        this.options.log?.(`agy command discovery failed: ${errorText(error)}`);
+        if (!isAgySuspension(error)) {
+          logger.debug("agy.commands.failed", { error: errorText(error) });
+          this.options.log?.(`agy command discovery failed: ${errorText(error)}`);
+        }
         return existing?.commands ?? [];
       });
     this.cache.set(key, { commands: existing?.commands ?? [], fetchedAt: existing?.fetchedAt ?? 0, inflight });

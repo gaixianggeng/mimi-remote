@@ -17,6 +17,7 @@ import { GitRepoIndex } from "./agy/git.ts";
 import { acpModelDiscovery, ModelCatalog, type DiscoverAgyModels } from "./agy/models.ts";
 import { AgyOverlay } from "./agy/overlay.ts";
 import { AgyRateLimitCatalog, createCliRateLimitsFetcher, type FetchAgyRateLimits } from "./agy/rateLimits.ts";
+import { AGY_ACCOUNT_PROBE_METHOD, AgyAccountSuspension } from "./agy/suspension.ts";
 import { createAccountHandlers } from "./handlers/account.ts";
 import { createCommandHandlers } from "./handlers/commands.ts";
 import { createHistoryHandlers } from "./handlers/history.ts";
@@ -37,7 +38,7 @@ export interface CapabilityDeclaration {
 const ACCEPTED_NOTIFICATIONS = ["initialized"];
 
 export function capabilityDeclaration(router: Router): CapabilityDeclaration {
-  const methods = [...router.methods(), ...ACCEPTED_NOTIFICATIONS].sort();
+  const methods = [...router.methods().filter((method) => method !== AGY_ACCOUNT_PROBE_METHOD), ...ACCEPTED_NOTIFICATIONS].sort();
   return {
     name: ADAPTER_NAME,
     version: ADAPTER_VERSION,
@@ -73,6 +74,7 @@ export interface AppOptions {
   idleCloseMs?: number;
   externalWritePollMs?: number;
   onOtherListDiagnostic?: (diag: OtherListDiagnostic) => void;
+  onAccountSuspended?: (generation: number) => void;
 }
 
 export interface App {
@@ -100,12 +102,24 @@ export function createApp(options: AppOptions): App {
   const agyGate = new AgyVersionGate(agyExecutable, options.probeAgy ?? defaultProbeAgy, env);
   const overlay = new AgyOverlay(path.join(stateDir, "overlay.json"));
   const git = new GitRepoIndex();
-  const cliSharedAcp = new SharedReadonlyAcp(agyExecutable, spawnTransport, env, appDataDirForOrigin("cli", env()));
+  const cliAppDataDir = appDataDirForOrigin("cli", env());
+  const cliSuspension = new AgyAccountSuspension((generation) => {
+    rateLimits.clearAccountCache();
+    cliSharedAcp.retireForAccountRecheck();
+    options.onAccountSuspended?.(generation);
+  });
+  const cliSharedAcp = new SharedReadonlyAcp(agyExecutable, spawnTransport, env, cliAppDataDir, undefined, cliSuspension);
   let managerRef: ThreadManager | undefined;
   const otherAppDataDir = appDataDirForOrigin("other", env());
+  // Other 的错误只停用它自己的会话目录，不能令 CLI 账户的额度失效。
+  const otherSuspension = otherAppDataDir === cliAppDataDir ? cliSuspension : new AgyAccountSuspension(() => {
+    otherSharedAcp.retireForAccountRecheck();
+    options.log("agy other account probe category=tos_suspended");
+  });
   const otherSharedAcp = new SharedReadonlyAcp(
     agyExecutable, spawnTransport, env, otherAppDataDir,
     () => managerRef?.hasBusyTurnInDirectory(otherAppDataDir) ?? false,
+    otherSuspension,
   );
   let catalogRef: AgyCatalog | undefined;
   let historyRef: AgyHistoryStore | undefined;
@@ -119,10 +133,8 @@ export function createApp(options: AppOptions): App {
       options.onOtherListDiagnostic,
     );
 
-  const models = new ModelCatalog({
-    discover: options.discoverModels ?? acpModelDiscovery(cliSharedAcp),
-    log: options.log,
-  });
+  const discoverModels = options.discoverModels ?? acpModelDiscovery(cliSharedAcp);
+  const models = new ModelCatalog({ discover: discoverModels, log: options.log });
 
   const commands = new CommandCatalog({
     discover: options.discoverCommands ?? acpCommandDiscovery(cliSharedAcp),
@@ -133,11 +145,13 @@ export function createApp(options: AppOptions): App {
   const rateLimits = new AgyRateLimitCatalog({
     fetch: options.fetchRateLimits ?? createCliRateLimitsFetcher(agyExecutable, env),
     log: options.log,
+    accountSuspension: cliSuspension,
     onUpdated: (snapshot) => managerRef?.broadcast("account/rateLimits/updated", { rateLimits: snapshot }),
   });
 
   const originFor = (appDataDirName?: string) => appDataDirName === otherAppDataDir ? "other" : "cli";
-  const sharedAcpFor = (appDataDirName?: string) => originFor(appDataDirName) === "other" ? otherSharedAcp : cliSharedAcp;
+  const sharedAcpFor = (appDataDirName?: string) =>
+    otherSuspension !== cliSuspension && originFor(appDataDirName) === "other" ? otherSharedAcp : cliSharedAcp;
   const manager = new ThreadManager({
     acquireClient: (appDataDirName) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true }),
     releaseClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).release(client),
@@ -199,7 +213,10 @@ export function createApp(options: AppOptions): App {
     (threadId) => activeTurnId(threadId) !== undefined,
     async (threadId) => Boolean((await catalog.externalActivity(threadId))?.externallyBusy),
   );
-  const turns = createTurnHandlers({ manager, catalog, history, overlay, agyGate, env });
+  const turns = createTurnHandlers({
+    manager, catalog, history, overlay, agyGate, env,
+    assertNewSessionAvailable: () => cliSuspension.assertAvailable(),
+  });
   const account = createAccountHandlers(models, () => rateLimits.read());
   const commandHandlers = createCommandHandlers(commands);
 
@@ -211,6 +228,29 @@ export function createApp(options: AppOptions): App {
   });
 
   const handlers = new Map<string, Handler>([
+    // 仅宿主通过常驻适配器的本机连接调用。网关白名单和能力声明均不公开此方法。
+    [AGY_ACCOUNT_PROBE_METHOD, (params) => {
+      const { generation, suspended } = (params as { generation?: number; suspended?: boolean } | null) ?? {};
+      if (typeof generation !== "number" || !Number.isSafeInteger(generation)) return {};
+      if (suspended === true) {
+        if (generation >= cliSuspension.generation) cliSuspension.report(cliSuspension.generation, "models");
+        return {};
+      }
+      if (suspended !== false) return {};
+      if (otherSuspension !== cliSuspension && otherSuspension.suspended) {
+        otherSharedAcp.retireForAccountRecheck(true);
+        otherSuspension.recheck(otherSuspension.generation + 1);
+      }
+      if (generation > cliSuspension.generation) {
+        const recheckAcp = cliSuspension.source === "acp";
+        cliSharedAcp.retireForAccountRecheck(true);
+        rateLimits.clearAccountCache();
+        cliSuspension.recheck(generation);
+        // models 可以正常而 ACP 已停用，复查也需要走一次 ACP。
+        if (recheckAcp) void discoverModels().catch(() => {});
+      }
+      return {};
+    }],
     ["initialize", initialize],
     ["thread/list", (params) => threads.list(params)],
     ["thread/read", (params) => threads.read(params)],

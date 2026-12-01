@@ -30,7 +30,7 @@ export interface FakeAgyBehavior {
   sessions?: FakeStoredSession[];
   commands?: AcpAvailableCommand[];
   beforeListReply?: (appDataDirName: string) => Promise<void>;
-  sessionNewError?: { code: number; message: string };
+  sessionNewError?: { code: number; message: string; data?: unknown };
   onPrompt?: (ctx: {
     session: FakeStoredSession;
     prompt: AcpContentBlock[];

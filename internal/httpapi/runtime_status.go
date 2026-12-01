@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/gorilla/websocket"
 
+	"github.com/gaixianggeng/mimi-remote/internal/agybridge"
 	"github.com/gaixianggeng/mimi-remote/internal/appserver"
 	runtimebudget "github.com/gaixianggeng/mimi-remote/internal/runtimestatus"
 )
@@ -46,6 +48,15 @@ type runtimeStatusResponse struct {
 	Refreshing bool                   `json:"refreshing"`
 	Stale      bool                   `json:"stale"`
 	Runtimes   []runtimeAccountStatus `json:"runtimes"`
+}
+
+type runtimeStatusManualRefreshKey struct{}
+
+func agyRuntimeProbeMode(ctx context.Context) agyProbeMode {
+	if ctx.Value(runtimeStatusManualRefreshKey{}) == true {
+		return agyProbeManual
+	}
+	return agyProbeCached
 }
 
 type runtimeStatusSnapshotCache struct {
@@ -140,7 +151,7 @@ func (c *runtimeStatusSnapshotCache) Refresh(ctx context.Context) runtimeStatusR
 		target = c.refreshGen + 1
 		c.forceNext = true
 	} else {
-		c.startRefreshLocked()
+		c.startManualRefreshLocked()
 		target = c.refreshGen
 	}
 	done := c.refreshDoneLocked(target)
@@ -170,6 +181,12 @@ func (c *runtimeStatusSnapshotCache) Refresh(ctx context.Context) runtimeStatusR
 
 func (c *runtimeStatusSnapshotCache) startRefreshLocked() {
 	c.startProbeLocked(c.probe)
+}
+
+func (c *runtimeStatusSnapshotCache) startManualRefreshLocked() {
+	c.startProbeLocked(func(ctx context.Context) runtimeStatusResponse {
+		return c.probe(context.WithValue(ctx, runtimeStatusManualRefreshKey{}, true))
+	})
 }
 
 func (c *runtimeStatusSnapshotCache) startProbeLocked(probe func(context.Context) runtimeStatusResponse) {
@@ -202,7 +219,7 @@ func (c *runtimeStatusSnapshotCache) refresh(generation uint64, probe func(conte
 	c.refreshing = false
 	if !c.closed && c.forceNext {
 		c.forceNext = false
-		c.startRefreshLocked()
+		c.startManualRefreshLocked()
 	} else if c.closed {
 		for pendingGeneration := range c.refreshDone {
 			c.closeRefreshDoneLocked(pendingGeneration)
@@ -320,6 +337,8 @@ type runtimeAccountStatus struct {
 	Reason       string                 `json:"reason,omitempty"`
 	LoginCommand string                 `json:"login_command,omitempty"`
 	RateLimits   *runtimeRateLimits     `json:"rate_limits,omitempty"`
+
+	agyGeneration uint64
 }
 
 type runtimeRateLimits struct {
@@ -398,7 +417,26 @@ func (r *Router) runtimeStatusHandler(w http.ResponseWriter, req *http.Request) 
 		http.Error(w, "invalid refresh mode", http.StatusBadRequest)
 		return
 	}
-	writeJSON(w, http.StatusOK, response)
+	writeJSON(w, http.StatusOK, r.withCurrentAgyRuntimeStatus(response))
+}
+
+func (r *Router) withCurrentAgyRuntimeStatus(response runtimeStatusResponse) runtimeStatusResponse {
+	r.agyMu.Lock()
+	auth := r.agyAuth
+	r.agyMu.Unlock()
+	for i, row := range response.Runtimes {
+		if row.ID != appServerRuntimeAgyID || !row.Enabled {
+			continue
+		}
+		// 菜单快照可能先于停用信号生成，或来自已经切换的账户代次。
+		if auth.state == agybridge.AgyAuthSuspended || (row.agyGeneration != 0 && row.agyGeneration != auth.generation) {
+			applyAgyRuntimeSuspension(&row)
+			response.Runtimes = slices.Clone(response.Runtimes)
+			response.Runtimes[i] = row
+		}
+		break
+	}
+	return response
 }
 
 // SetCodexRuntimeStartedAt 连接 serve 层托管的 resident Codex 进程与本机状态接口。
