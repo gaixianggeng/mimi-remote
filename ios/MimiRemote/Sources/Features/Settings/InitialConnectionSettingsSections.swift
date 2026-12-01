@@ -397,7 +397,7 @@ struct InitialConnectionSettingsSections: View {
             // 避免两个连接事务争抢后导致 bootstrap 提前返回。
             _ = await appStore.detectLocalAgent()
         }
-        .task(id: appStore.activeConnectionProfileID) {
+        .task(id: automaticRouteProbeState) {
             await autoRefreshRouteProbeIfNeeded()
         }
         .task(id: appStore.activeHostScope) {
@@ -406,9 +406,6 @@ struct InitialConnectionSettingsSections: View {
     }
 
     /// 设备首页是用户看连接状态的地方，进入时重新核实，而不是展示上一次探测留下的结论。
-    /// connectionStatus 只由主动探测写入：冷启动首个 preflight 在隧道建好前几乎必然失败，
-    /// 之后真实会话链路连上了也没人改回来。已经是 .connected 时 preflightConnection 直接返回，
-    /// 不产生网络请求；正在探测时由 AppStore 内部互斥去重。
     private func preflightConnectionIfNeeded() async {
         guard probesRouteAutomatically, mode == .deviceHome,
               appStore.isConfigured, !appStore.requiresRePairing else { return }
@@ -416,13 +413,18 @@ struct InitialConnectionSettingsSections: View {
         _ = await appStore.preflightConnection()
     }
 
+    private var automaticRouteProbeState: DeviceRouteProbeState {
+        DeviceRouteProbeState(appStore: appStore, sessionStore: sessionStore)
+    }
+
     /// 切到这台电脑就该直接看到延迟，不必先点刷新；30 秒内已有结果就不重复打扰网络。
     private func autoRefreshRouteProbeIfNeeded() async {
         guard probesRouteAutomatically, mode == .deviceHome, appStore.isConfigured else { return }
         // 新鲜度按电脑判断：上一台电脑 10 秒前测过，不等于这一台不用测。
-        if routeProbeBelongsToActiveProfile {
+        guard !automaticRouteProbeState.waitsForConnection else { return }
+        if routeProbeBelongsToActiveProfile && !(appStore.connectionStatus.isConnected && routeProbeFailed) {
             let lastCheckedAt = tailcatController.isEnabled
-                ? tailcatController.lastDiagnostic?.checkedAt
+                ? draft.tailcatRouteProbe?.checkedAt
                 : draft.fallbackRouteProbe?.checkedAt
             if let lastCheckedAt, Date().timeIntervalSince(lastCheckedAt) < 30 {
                 return
@@ -533,12 +535,13 @@ struct InitialConnectionSettingsSections: View {
     private var routeProbeBelongsToActiveProfile: Bool {
         draft.routeProbeProfileID != nil
             && draft.routeProbeProfileID == appStore.activeConnectionProfileID
+            && draft.measuredRouteGeneration == appStore.connectionGeneration
     }
 
     private var routeProbeFailed: Bool {
         guard routeProbeBelongsToActiveProfile else { return false }
         if tailcatController.isEnabled {
-            return tailcatController.lastDiagnostic.map(ConnectionRouteFormatting.isFailure) ?? false
+            return draft.tailcatRouteProbe.map(ConnectionRouteFormatting.isFailure) ?? false
         }
         return draft.fallbackRouteProbe.map { !$0.succeeded } ?? false
     }
@@ -549,7 +552,7 @@ struct InitialConnectionSettingsSections: View {
             return L10n.text("ui.route_not_probed")
         }
         if tailcatController.isEnabled {
-            guard let diagnostic = tailcatController.lastDiagnostic else {
+            guard let diagnostic = draft.tailcatRouteProbe else {
                 return L10n.text("ui.route_not_probed")
             }
             return ConnectionRouteFormatting.briefSummary(diagnostic)
@@ -563,42 +566,38 @@ struct InitialConnectionSettingsSections: View {
     /// Tailcat 走 disco-ping + health 计时（controller 持久化历史）；
     /// 回退线路走 tailscaleNetworkPath + 同样的 health 计时，两边口径一致。
     private func refreshRouteProbe() async {
-        guard !draft.isProbingRoute else { return }
-        draft.isProbingRoute = true
-        defer { draft.isProbingRoute = false }
-        // 探测期间可能切换电脑：结果记在发起时的那台名下，展示时再与当前电脑比对。
-        let profileID = appStore.activeConnectionProfileID
-
-        if tailcatController.isEnabled {
-            let diagnostic = await tailcatController.refreshPathDiagnostic(appStore: appStore)
-            if diagnostic != nil, !Task.isCancelled {
-                draft.routeProbeProfileID = profileID
+        await draft.runRouteProbe(appStore: appStore) {
+            if tailcatController.isEnabled {
+                return await tailcatController.refreshPathDiagnostic(appStore: appStore).map(DeviceRouteMeasurement.tailcat)
             }
-            return
+            return await measureFallbackRoute()
         }
-        guard appStore.isConfigured else { return }
+    }
+
+    private func measureFallbackRoute() async -> DeviceRouteMeasurement? {
+        guard appStore.isConfigured, let client = try? appStore.client() else { return nil }
+        let scope = ConnectionProbeScope(appStore)
         let startedAt = Date()
         var httpMillis: Int?
         var succeeded = false
         do {
-            _ = try await appStore.client().health()
+            _ = try await client.health()
             httpMillis = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
             succeeded = true
         } catch is CancellationError {
-            return
+            return nil
         } catch {
             succeeded = false
         }
-        let path = try? await appStore.client().tailscaleNetworkPath()
-        guard !Task.isCancelled else { return }
-        draft.routeProbeProfileID = profileID
-        draft.fallbackRouteProbe = FallbackRouteProbe(
+        guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return nil }
+        let path = try? await client.tailscaleNetworkPath()
+        return .fallback(FallbackRouteProbe(
             checkedAt: Date(),
             pathKind: path?.kind,
             relayRegion: path?.relayRegion,
             httpMillis: httpMillis,
             succeeded: succeeded
-        )
+        ))
     }
 
     /// 其它电脑和添加电脑回答的是同一个问题：「还能连哪台」。合成一组：已保存的电脑在上，

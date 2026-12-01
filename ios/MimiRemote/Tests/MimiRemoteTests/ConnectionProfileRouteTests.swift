@@ -169,6 +169,35 @@ final class ConnectionProfileRouteTests: XCTestCase {
         XCTAssertFalse(probeURLs.contains { $0.absoluteString.contains("runtime=codex") })
     }
 
+    func testGatewayProbeHonorsItsInitializeTimeoutAndClosesTransport() async throws {
+        let transport = FakeCodexAppServerTransport()
+        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
+        defer { fixture.invalidate() }
+        let finished = expectation(description: "短连接在探测预算内结束")
+        let probe = Task {
+            defer { finished.fulfill() }
+            try await AppStore.defaultConnectionRouteProbe(
+                endpoint: "http://127.0.0.1:8787", token: "token", timeout: 0.2,
+                session: fixture.session, transportFactory: { transport }
+            )
+        }
+        _ = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        await fulfillment(of: [finished], timeout: 3)
+        probe.cancel()
+        switch await probe.result {
+        case .failure(let error):
+            guard case let CodexAppServerConnectionError.outcomeUnknown(method, _, cause) = error else {
+                return XCTFail("预期已发送的 initialize 握手超时，实际为 \(error)")
+            }
+            XCTAssertEqual(method, "initialize")
+            XCTAssertEqual(cause, L10n.text("ui.request_timed_out_after_sending"))
+        case .success:
+            XCTFail("未应答的握手不能通过")
+        }
+        let closes = await transport.closeCallCount()
+        XCTAssertGreaterThanOrEqual(closes, 1)
+    }
+
     func testValidateConnectionUsesClaudeOnlyGateway() async throws {
         let suiteName = "ConnectionProfileRouteTests.Validate.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

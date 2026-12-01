@@ -203,6 +203,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let navigation = SettingsNavigationState()
         if let routeProbe {
             navigation.connectionDraft.routeProbeProfileID = profiles.first?.id
+            navigation.connectionDraft.measuredRouteGeneration = fixture.appStore.connectionGeneration
             navigation.connectionDraft.fallbackRouteProbe = routeProbe
         }
         let view = ConnectionSettingsView(

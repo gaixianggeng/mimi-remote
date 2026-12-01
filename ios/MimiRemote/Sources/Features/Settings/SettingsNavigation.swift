@@ -1,5 +1,19 @@
 import SwiftUI
 
+struct DeviceRouteProbeState: Equatable {
+    let scope: ConnectionProbeScope
+    let isConnected: Bool
+    let waitsForConnection: Bool
+
+    @MainActor
+    init(appStore: AppStore, sessionStore: SessionStore) {
+        scope = ConnectionProbeScope(appStore)
+        isConnected = appStore.connectionStatus.isConnected
+        waitsForConnection = (appStore.isTailcatExperimentModeEnabled && appStore.tailcatExperimentEndpoint == nil)
+            || (sessionStore.isEstablishingConnection && !isConnected)
+    }
+}
+
 /// 设置路径放在工作台外壳中。横竖屏更换 NavigationStack 时仍能恢复同一个详情页，
 /// 不把这些临时导航信息写进用户偏好或会话恢复格式。
 enum SettingsDestination: Hashable {
@@ -141,7 +155,11 @@ final class ConnectionSettingsDraft: ObservableObject {
     @Published var copiedConnectionProfileID: String?
     // 设备首页线路行的探测状态放草稿里，Section 重建或旋转都不丢。
     // 结果记着属于哪台电脑：切换后不能拿 A 的路径和延迟冒充 B 的。
-    @Published var isProbingRoute = false
+    @Published private(set) var activeRouteProbeID: UUID?
+    var isProbingRoute: Bool { activeRouteProbeID != nil }
+    private var routeProbeTask: Task<Void, Never>?
+    var measuredRouteGeneration: Int?
+    @Published var tailcatRouteProbe: TailcatPathDiagnostic?
     @Published var fallbackRouteProbe: FallbackRouteProbe?
     @Published var routeProbeProfileID: String?
     var copyConnectionTask: Task<Void, Never>?
@@ -150,6 +168,42 @@ final class ConnectionSettingsDraft: ObservableObject {
     private var loadedProfileID: String?
     private var loadedEndpoint = ""
     private var loadedToken = ""
+
+    /// SwiftUI 会先取消旧页的 .task 再调度新任务，但旧网络调用可能尚未退出。
+    /// 新请求排在旧操作后；被更近请求取代的等待者不会再发起测量。
+    func runRouteProbe(
+        appStore: AppStore,
+        measure: @escaping @MainActor () async -> DeviceRouteMeasurement?
+    ) async {
+        guard !Task.isCancelled else { return }
+        let scope = ConnectionProbeScope(appStore)
+        let id = UUID()
+        let previous = routeProbeTask
+        previous?.cancel()
+        let task = Task { @MainActor in
+            await previous?.value
+            guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return }
+            guard let measurement = await measure(), !Task.isCancelled,
+                  scope == ConnectionProbeScope(appStore) else { return }
+            switch measurement {
+            case .tailcat(let result): tailcatRouteProbe = result
+            case .fallback(let result): fallbackRouteProbe = result
+            }
+            routeProbeProfileID = appStore.activeConnectionProfileID
+            measuredRouteGeneration = scope.routeGeneration
+        }
+        routeProbeTask = task
+        activeRouteProbeID = id
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if activeRouteProbeID == id {
+            routeProbeTask = nil
+            activeRouteProbeID = nil
+        }
+    }
 
     func setConnectionAttemptError(
         _ error: String?,
@@ -350,4 +404,9 @@ struct WorkbenchSettingsPage: View {
         .environmentObject(qrScannerPresentation)
         .environment(\.settingsUsesWorkbenchCanvas, true)
     }
+}
+
+enum DeviceRouteMeasurement {
+    case tailcat(TailcatPathDiagnostic)
+    case fallback(FallbackRouteProbe)
 }

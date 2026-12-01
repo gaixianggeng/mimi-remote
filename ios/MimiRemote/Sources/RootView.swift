@@ -195,62 +195,18 @@ struct RootView: View {
             }
 #endif
             // Tailcat 本地转发必须先于首批 REST/WebSocket client 建立；关闭实验时此调用立即返回。
-            let tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore)
+            let tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore, forStartup: true)
             guard !tailcatExperimentController.isEnabled || tailcatReady else { return }
 #if targetEnvironment(macCatalyst)
             // Catalyst 先完成本机选路，再创建首批 REST/WebSocket client；否则并行 bootstrap
             // 可能已经拿 Tailscale 地址建好 runtime，导致本次启动无法真正切到 loopback。
             await appStore.preflightConnection()
-#endif
-            let requestedRoute = workbenchRoute
-            let requestedRouteRevision = workbenchRouteRevision
-            let requestedSnapshot = decodedSessionRestoreSnapshot
-            await sessionStore.bootstrap()
-
-            guard workbenchRoute == requestedRoute,
-                  workbenchRouteRevision == requestedRouteRevision else {
-                return
-            }
-            guard requestedRoute.detailSessionID != nil else {
-                return
-            }
-            guard let requestedSnapshot else {
-                // endpoint 或快照失效时安全回到列表，但不能覆盖 bootstrap 期间产生的新导航。
-                setWorkbenchRoute(.sessions)
-                return
-            }
-
-            let restoreLease = sessionStore.currentSelectionLease()
-            let restoredSession = await sessionStore.resolveSessionForRestore(requestedSnapshot)
-            guard workbenchRoute == requestedRoute,
-                  workbenchRouteRevision == requestedRouteRevision,
-                  sessionStore.isSelectionLeaseCurrent(restoreLease) else {
-                return
-            }
-            guard let restoredSession else {
-                setWorkbenchRoute(.sessions)
-                return
-            }
-            _ = await sessionStore.selectSession(
-                restoredSession,
-                reason: .restoration,
-                ifCurrent: restoreLease
-            )
-        }
-        .task {
-            guard !appStore.hasNoConfiguredHost else { return }
-            // SwiftUI 不保证兄弟 .task 的执行顺序，所以这条 preflight 必须自己持有一份预热窗口，
-            // 不能依赖上面的启动任务先抢到令牌；否则它的首次失败仍会抢先发布 .failed。
-            // 预热是引用计数的，两条链路各持有一份不会互相提前关窗。
-            let warmUpToken = sessionStore.beginConnectionWarmUp()
-            defer { sessionStore.endConnectionWarmUp(warmUpToken) }
-            let tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore)
-            guard !tailcatExperimentController.isEnabled || tailcatReady else { return }
-#if targetEnvironment(macCatalyst)
-            // 已在上面的有序启动任务中完成。
+            await bootstrapAndRestoreSelection()
 #else
-            // 冷启动先并行探测真实控制面和 WebSocket，设置页无需用户手动测试即可看到连接状态。
-            await appStore.preflightConnection()
+            async let verified = appStore.preflightConnection()
+            await bootstrapAndRestoreSelection()
+            hasCompletedInitialBootstrap = true
+            _ = await verified
 #endif
         }
         .task(id: lockScreenApprovalRoutingTaskID) {
@@ -439,6 +395,43 @@ struct RootView: View {
         LockScreenApprovalRoutingTaskID(
             closedReason: notificationRoutingGate.closedReason,
             pending: notificationResponseAdapter.approvalInbox.pending
+        )
+    }
+
+    private func bootstrapAndRestoreSelection() async {
+        let requestedRoute = workbenchRoute
+        let requestedRouteRevision = workbenchRouteRevision
+        let requestedSnapshot = decodedSessionRestoreSnapshot
+        await sessionStore.bootstrap()
+
+        guard workbenchRoute == requestedRoute,
+              workbenchRouteRevision == requestedRouteRevision else {
+            return
+        }
+        guard requestedRoute.detailSessionID != nil else {
+            return
+        }
+        guard let requestedSnapshot else {
+            // endpoint 或快照失效时安全回到列表，但不能覆盖 bootstrap 期间产生的新导航。
+            setWorkbenchRoute(.sessions)
+            return
+        }
+
+        let restoreLease = sessionStore.currentSelectionLease()
+        let restoredSession = await sessionStore.resolveSessionForRestore(requestedSnapshot)
+        guard workbenchRoute == requestedRoute,
+              workbenchRouteRevision == requestedRouteRevision,
+              sessionStore.isSelectionLeaseCurrent(restoreLease) else {
+            return
+        }
+        guard let restoredSession else {
+            setWorkbenchRoute(.sessions)
+            return
+        }
+        _ = await sessionStore.selectSession(
+            restoredSession,
+            reason: .restoration,
+            ifCurrent: restoreLease
         )
     }
 
