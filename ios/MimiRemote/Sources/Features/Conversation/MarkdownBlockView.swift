@@ -6,6 +6,7 @@ struct MarkdownBlockView: View {
     let block: MarkdownBlock
     let style: MarkdownStyle
     var selectable = false
+    var blockPath: [Int] = []
 
     private enum ListMetrics {
         // 缩短 marker 占位和 marker 到正文的间距，减少多层列表的 leading；
@@ -67,7 +68,8 @@ struct MarkdownBlockView: View {
             ConversationImagePreview(
                 source: .markdown(reference.source),
                 title: reference.displayText,
-                style: style
+                style: style,
+                blockPath: blockPath
             )
         case let .table(header, rows, alignments):
             table(header: header, rows: rows, alignments: alignments)
@@ -131,8 +133,13 @@ struct MarkdownBlockView: View {
                 HStack(alignment: .top, spacing: ListMetrics.markerContentSpacing) {
                     marker(index, item)
                     VStack(alignment: .leading, spacing: tight ? 3 : style.blockSpacing) {
-                        ForEach(item.blocks) { child in
-                            MarkdownBlockView(block: child, style: style, selectable: selectable)
+                        ForEach(Array(item.blocks.enumerated()), id: \.element.id) { childIndex, child in
+                            MarkdownBlockView(
+                                block: child,
+                                style: style,
+                                selectable: selectable,
+                                blockPath: blockPath + [index, childIndex]
+                            )
                         }
                     }
                 }
@@ -142,13 +149,18 @@ struct MarkdownBlockView: View {
 
     private func taskList(_ items: [MarkdownTaskListItem]) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            ForEach(items) { item in
+            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 HStack(alignment: .top, spacing: ListMetrics.markerContentSpacing) {
                     taskCheckbox(item.checked, width: ListMetrics.taskMarkerWidth)
 
                     VStack(alignment: .leading, spacing: 3) {
-                        ForEach(item.blocks) { child in
-                            MarkdownBlockView(block: child, style: style, selectable: selectable)
+                        ForEach(Array(item.blocks.enumerated()), id: \.element.id) { childIndex, child in
+                            MarkdownBlockView(
+                                block: child,
+                                style: style,
+                                selectable: selectable,
+                                blockPath: blockPath + [index, childIndex]
+                            )
                         }
                     }
                 }
@@ -170,11 +182,11 @@ struct MarkdownBlockView: View {
                 .frame(width: 3)
 
             if selectable {
-                MessageMarkdownBody(blocks: blocks, style: style)
+                MessageMarkdownBody(blocks: blocks, style: style, blockPathPrefix: blockPath)
             } else {
                 VStack(alignment: .leading, spacing: style.blockSpacing) {
-                    ForEach(blocks) { child in
-                        MarkdownBlockView(block: child, style: style)
+                    ForEach(Array(blocks.enumerated()), id: \.element.id) { childIndex, child in
+                        MarkdownBlockView(block: child, style: style, blockPath: blockPath + [childIndex])
                     }
                 }
             }
@@ -239,11 +251,11 @@ struct MarkdownBlockView: View {
             }
 
             if selectable {
-                MessageMarkdownBody(blocks: blocks, style: style)
+                MessageMarkdownBody(blocks: blocks, style: style, blockPathPrefix: blockPath)
             } else {
                 VStack(alignment: .leading, spacing: style.blockSpacing) {
-                    ForEach(blocks) { child in
-                        MarkdownBlockView(block: child, style: style)
+                    ForEach(Array(blocks.enumerated()), id: \.element.id) { childIndex, child in
+                        MarkdownBlockView(block: child, style: style, blockPath: blockPath + [childIndex])
                     }
                 }
             }
@@ -410,6 +422,8 @@ struct ConversationImagePreview: View {
     var fillsAvailableWidth = false
     var contentAlignment: Alignment = .leading
     var contentSizedMaxWidth: CGFloat?
+    var blockPath: [Int]?
+    var galleryPresentationOverride: ConversationImageGalleryPresentation?
 
     init(
         source: ConversationImageSource,
@@ -420,7 +434,9 @@ struct ConversationImagePreview: View {
         showsCaption: Bool = true,
         fillsAvailableWidth: Bool = false,
         contentAlignment: Alignment = .leading,
-        contentSizedMaxWidth: CGFloat? = nil
+        contentSizedMaxWidth: CGFloat? = nil,
+        blockPath: [Int]? = nil,
+        galleryPresentationOverride: ConversationImageGalleryPresentation? = nil
     ) {
         self.source = source
         self.title = title
@@ -431,6 +447,8 @@ struct ConversationImagePreview: View {
         self.fillsAvailableWidth = fillsAvailableWidth
         self.contentAlignment = contentAlignment
         self.contentSizedMaxWidth = contentSizedMaxWidth
+        self.blockPath = blockPath
+        self.galleryPresentationOverride = galleryPresentationOverride
     }
 
     var body: some View {
@@ -450,9 +468,11 @@ struct ConversationImagePreview: View {
             showsCaption: showsCaption,
             fillsAvailableWidth: fillsAvailableWidth,
             contentAlignment: contentAlignment,
-            contentSizedMaxWidth: contentSizedMaxWidth
+            contentSizedMaxWidth: contentSizedMaxWidth,
+            blockPath: blockPath,
+            galleryPresentationOverride: galleryPresentationOverride
         )
-        // Profile 改变时重建媒体叶子状态，旧 Mac 的 UIImage/QuickLook URL 不会闪现在新 Mac。
+        // Profile 改变时重建媒体叶子状态，旧 Mac 的 UIImage/预览状态不会闪现在新 Mac。
         .id(identity)
     }
 }
@@ -461,10 +481,12 @@ private struct ConversationImagePreviewContent: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @Environment(\.conversationTimelineIsScrolling) private var isTimelineScrolling
     @Environment(\.conversationMediaLayoutWillChange) private var mediaLayoutWillChange
+    @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
+    @Environment(\.conversationImageGalleryContext) private var galleryContext
     @State private var embeddedImage: UIImage?
     @State private var localImage: UIImage?
     @State private var localFileURL: URL?
-    @State private var quickLookURL: URL?
+    @State private var fallbackGalleryPresentation: ConversationImageGalleryPresentation?
     @State private var isLoadingLocalImage = false
     @State private var loadError: String?
     @State private var pendingResult: ImageLoadResult?
@@ -486,6 +508,8 @@ private struct ConversationImagePreviewContent: View {
     var fillsAvailableWidth = false
     var contentAlignment: Alignment = .leading
     var contentSizedMaxWidth: CGFloat?
+    var blockPath: [Int]?
+    var galleryPresentationOverride: ConversationImageGalleryPresentation?
 
     init(
         profileID: String,
@@ -497,7 +521,9 @@ private struct ConversationImagePreviewContent: View {
         showsCaption: Bool = true,
         fillsAvailableWidth: Bool = false,
         contentAlignment: Alignment = .leading,
-        contentSizedMaxWidth: CGFloat? = nil
+        contentSizedMaxWidth: CGFloat? = nil,
+        blockPath: [Int]? = nil,
+        galleryPresentationOverride: ConversationImageGalleryPresentation? = nil
     ) {
         self.profileID = profileID
         self.source = source
@@ -509,6 +535,8 @@ private struct ConversationImagePreviewContent: View {
         self.fillsAvailableWidth = fillsAvailableWidth
         self.contentAlignment = contentAlignment
         self.contentSizedMaxWidth = contentSizedMaxWidth
+        self.blockPath = blockPath
+        self.galleryPresentationOverride = galleryPresentationOverride
         let cachedImage: UIImage?
         switch source {
         case .dataURL:
@@ -555,12 +583,43 @@ private struct ConversationImagePreviewContent: View {
             }
         }
         .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, alignment: contentAlignment)
-        .quickLookPreview($quickLookURL)
+        .fullScreenCover(item: $fallbackGalleryPresentation) { presentation in
+            ConversationImageGalleryViewer(presentation: presentation) {
+                fallbackGalleryPresentation = nil
+            }
+            .presentationBackground(.clear)
+        }
         .task(id: ImageLoadAttempt(media: mediaRequestIdentity, retry: retryGeneration)) {
             await loadSourceIfNeeded()
         }
         .onChange(of: isTimelineScrolling) { _, scrolling in
             if !scrolling { publishPendingImage() }
+        }
+    }
+
+    private func openImageGallery() {
+        let presentation: ConversationImageGalleryPresentation?
+        if let galleryPresentationOverride {
+            presentation = galleryPresentationOverride
+        } else if let blockPath, let galleryContext {
+            presentation = galleryContext.presentation(
+                forBlockPath: blockPath,
+                fallbackSource: source,
+                fallbackTitle: title
+            )
+        } else {
+            presentation = ConversationImageGalleryCollector.singlePresentation(
+                source: source,
+                title: title
+            )
+        }
+        guard let presentation else {
+            return
+        }
+        if let presentConversationImageGallery {
+            presentConversationImageGallery(presentation)
+        } else {
+            fallbackGalleryPresentation = presentation
         }
     }
 
@@ -578,7 +637,13 @@ private struct ConversationImagePreviewContent: View {
         switch source {
         case .dataURL:
             if let image = embeddedImage {
-                imageView(Image(uiImage: image), sourceSize: image.size)
+                Button {
+                    openImageGallery()
+                } label: {
+                    imageView(Image(uiImage: image), sourceSize: image.size)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text("ui.preview_picture"))
             } else if isLoadingLocalImage {
                 loadingPlaceholder
             } else {
@@ -586,7 +651,13 @@ private struct ConversationImagePreviewContent: View {
             }
         case .remoteURL(let url):
             if let image = embeddedImage {
-                imageView(Image(uiImage: image), sourceSize: image.size)
+                Button {
+                    openImageGallery()
+                } label: {
+                    imageView(Image(uiImage: image), sourceSize: image.size)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(L10n.text("ui.preview_picture"))
             } else if isLoadingLocalImage {
                 loadingPlaceholder
             } else {
@@ -673,12 +744,11 @@ private struct ConversationImagePreviewContent: View {
         Group {
             if let localImage {
                 Button {
-                    quickLookURL = localFileURL
+                    openImageGallery()
                 } label: {
                     imageView(Image(uiImage: localImage), sourceSize: localImage.size)
                 }
                 .buttonStyle(.plain)
-                .disabled(localFileURL == nil)
                 .accessibilityLabel(L10n.text("ui.preview_picture"))
             } else if isLoadingLocalImage {
                 loadingPlaceholder
@@ -702,12 +772,11 @@ private struct ConversationImagePreviewContent: View {
         Group {
             if let localImage {
                 Button {
-                    quickLookURL = localFileURL
+                    openImageGallery()
                 } label: {
                     imageView(Image(uiImage: localImage), sourceSize: localImage.size)
                 }
                 .buttonStyle(.plain)
-                .disabled(localFileURL == nil)
                 .accessibilityLabel(L10n.text("ui.preview_historical_pictures"))
             } else if isLoadingLocalImage {
                 loadingPlaceholder
@@ -868,6 +937,7 @@ private struct ConversationImagePreviewContent: View {
             guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else {
                 return
             }
+            ConversationPreviewFileCache.store(url, for: mediaRequestIdentity)
             let image = await DataURLImageDecoder.image(
                 fromFileURL: url,
                 cacheKey: source.id,

@@ -2,31 +2,45 @@ import SwiftUI
 
 struct MessageMarkdownBody: View {
     @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.conversationImageGalleryContext) private var inheritedGalleryContext
     let blocks: [MarkdownBlock]
     let style: MarkdownStyle
     var fillsWidth = true
+    var blockPathPrefix: [Int] = []
 
     var body: some View {
         let textStyle = MessageTextStyle(markdown: style, fontPreset: themeStore.uiFontPreset, codeFontPreset: themeStore.codeFontPreset)
+        let galleryContext = inheritedGalleryContext ?? ConversationImageGalleryCollector.context(from: blocks)
         VStack(alignment: .leading, spacing: style.blockSpacing) {
             ForEach(segments) { segment in
                 if segment.isText {
                     MessageSelectableText(content: .markdown(segment.blocks), style: textStyle, fillsWidth: fillsWidth)
                 } else if let block = segment.blocks.first {
-                    MarkdownBlockView(block: block, style: style, selectable: true)
+                    MarkdownBlockView(
+                        block: block,
+                        style: style,
+                        selectable: true,
+                        blockPath: blockPathPrefix + [segment.startIndex]
+                    )
                 }
             }
         }
         .fixedSize(horizontal: false, vertical: true)
+        .environment(\.conversationImageGalleryContext, galleryContext)
     }
 
     private var segments: [Segment] {
         var result: [Segment] = []
-        for block in blocks {
+        for (index, block) in blocks.enumerated() {
             if block.supportsContinuousTextSelection, result.last?.isText == true {
                 result[result.count - 1].blocks.append(block)
             } else {
-                result.append(Segment(id: block.id, blocks: [block], isText: block.supportsContinuousTextSelection))
+                result.append(Segment(
+                    id: block.id,
+                    startIndex: index,
+                    blocks: [block],
+                    isText: block.supportsContinuousTextSelection
+                ))
             }
         }
         return result
@@ -34,6 +48,7 @@ struct MessageMarkdownBody: View {
 
     private struct Segment: Identifiable {
         let id: Int
+        let startIndex: Int
         var blocks: [MarkdownBlock]
         let isText: Bool
     }

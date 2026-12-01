@@ -4,7 +4,10 @@ import SwiftUI
 /// 离线 UI 回归：真实图片视图和 SessionStore，只替换 HTTP 传输，不读主机文件。
 struct DebugImageRecoveryFixture: View {
     @StateObject private var store: SessionStore
+    @StateObject private var themeStore = ThemeStore()
     @State private var reads = 0
+    @State private var galleryPresentation: ConversationImageGalleryPresentation?
+    private let isMultiImageGalleryMode: Bool
 
     init(appStore: AppStore) {
         let configuration = URLSessionConfiguration.ephemeral
@@ -15,22 +18,63 @@ struct DebugImageRecoveryFixture: View {
             appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
             workspaceHostClientFactory: { client }
         ))
+        self.isMultiImageGalleryMode = ProcessInfo.processInfo.arguments.contains("--debug-image-gallery-multi")
     }
 
     var body: some View {
-        VStack(spacing: 20) {
-            ConversationImagePreview(source: .localPath(ImageRecoveryFixtureProtocol.path), title: nil,
-                                     style: .make(role: .assistant, colorScheme: .light), showsCaption: false)
-                .environmentObject(store)
-            Text(reads, format: .number.grouping(.never))
-                .accessibilityIdentifier("image.fixture.reads")
-        }
-        .padding()
-        .task {
-            while !Task.isCancelled {
-                reads = ImageRecoveryFixtureProtocol.readCount
-                try? await Task.sleep(for: .milliseconds(100))
+        Group {
+            if isMultiImageGalleryMode {
+                multiImageGalleryFixture
+            } else {
+                VStack(spacing: 20) {
+                    ConversationImagePreview(source: .localPath(ImageRecoveryFixtureProtocol.path), title: nil,
+                                             style: .make(role: .assistant, colorScheme: .light), showsCaption: false)
+                        .environmentObject(store)
+                    Text(reads, format: .number.grouping(.never))
+                        .accessibilityIdentifier("image.fixture.reads")
+                }
+                .padding()
+                .task {
+                    while !Task.isCancelled {
+                        reads = ImageRecoveryFixtureProtocol.readCount
+                        try? await Task.sleep(for: .milliseconds(100))
+                    }
+                }
             }
+        }
+        .environmentObject(themeStore)
+        .environmentObject(store)
+    }
+
+    private var multiImageGalleryFixture: some View {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAYAAACNiR0NAAAAHklEQVR4nGNQKLjzn5qYYdTAUQNHDRw1cNTAkWogAJhax16XIFzAAAAAAElFTkSuQmCC"
+        let markdown = """
+        返回三张示例图片：
+
+        ![第一张](\(png))
+
+        ![第二张](\(png))
+
+        ![第三张](\(png))
+        """
+        let blocks = MarkdownParser.shared.parse(markdown).blocks
+        return ScrollView {
+            MessageMarkdownBody(
+                blocks: blocks,
+                style: .make(role: .assistant, colorScheme: .light),
+                fillsWidth: true
+            )
+            .padding(20)
+        }
+        .accessibilityIdentifier("image.fixture.multiContainer")
+        .environment(\.presentConversationImageGallery) { presentation in
+            galleryPresentation = presentation
+        }
+        .fullScreenCover(item: $galleryPresentation) { presentation in
+            ConversationImageGalleryViewer(presentation: presentation) {
+                galleryPresentation = nil
+            }
+            .presentationBackground(.clear)
         }
     }
 }

@@ -4,6 +4,7 @@ import SwiftUI
 struct ConversationMessageContent: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
     let message: ConversationMessage
     let layout: ConversationLayout
     let skills: [SkillCapability]
@@ -214,6 +215,15 @@ struct ConversationMessageContent: View {
                         previewingPath: previewingPath,
                         previewError: previewError,
                         onPreview: { reference in
+                            if ConversationFileReferenceDetector.isImagePath(reference.path),
+                               let presentConversationImageGallery,
+                               let presentation = ConversationImageGalleryCollector.presentation(
+                                   from: references.filter { ConversationFileReferenceDetector.isImagePath($0.path) },
+                                   selectingPath: reference.path
+                               ) {
+                                presentConversationImageGallery(presentation)
+                                return
+                            }
                             Task { await preview(reference) }
                         }
                     )
@@ -271,7 +281,7 @@ struct ConversationMessageContent: View {
                 alignment: .trailing,
                 spacing: 8
             ) {
-                ForEach(userImageSources) { source in
+                ForEach(Array(userImageSources.enumerated()), id: \.offset) { index, source in
                     ConversationImagePreview(
                         source: source,
                         title: nil,
@@ -279,14 +289,18 @@ struct ConversationMessageContent: View {
                         statusStyle: statusStyle,
                         maxHeight: 208,
                         showsCaption: false,
-                        fillsAvailableWidth: true
+                        fillsAvailableWidth: true,
+                        galleryPresentationOverride: ConversationImageGalleryCollector.presentation(
+                            from: userImageSources,
+                            selectingRawIndex: index
+                        )
                     )
                     .frame(height: 220, alignment: .center)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
-            ForEach(userImageSources) { source in
+            ForEach(Array(userImageSources.enumerated()), id: \.offset) { index, source in
                 // 单图按图片实际渲染尺寸收缩媒体卡，并继续保持用户消息的右侧语义。
                 ConversationImagePreview(
                     source: source,
@@ -296,7 +310,11 @@ struct ConversationMessageContent: View {
                     maxHeight: 320,
                     showsCaption: false,
                     contentAlignment: .trailing,
-                    contentSizedMaxWidth: layout.userBubbleMaxWidth
+                    contentSizedMaxWidth: layout.userBubbleMaxWidth,
+                    galleryPresentationOverride: ConversationImageGalleryCollector.presentation(
+                        from: userImageSources,
+                        selectingRawIndex: index
+                    )
                 )
             }
             .frame(maxWidth: .infinity, alignment: .trailing)

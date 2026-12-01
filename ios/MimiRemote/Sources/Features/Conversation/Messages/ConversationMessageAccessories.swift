@@ -283,12 +283,14 @@ struct RuntimeSummaryCard: View {
         )
         let plan = MessageRenderPlanCache.shared.plan(for: message)
         let blocks = displayBlocks(for: plan)
+        let galleryContext = ConversationImageGalleryCollector.context(from: blocks)
 
         return VStack(alignment: .leading, spacing: style.blockSpacing) {
-            ForEach(blocks) { block in
-                MarkdownBlockView(block: block, style: style)
+            ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
+                MarkdownBlockView(block: block, style: style, blockPath: [index])
             }
         }
+        .environment(\.conversationImageGalleryContext, galleryContext)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
