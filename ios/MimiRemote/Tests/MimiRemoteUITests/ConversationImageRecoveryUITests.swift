@@ -105,28 +105,48 @@ final class ConversationImageRecoveryUITests: XCTestCase {
         waitForLabel(counter, expected: "2 / 3")
 
         let image = viewer.images["第二张"]
-        try waitForGestureState(of: image, "第二张图片应已按原比例适配画廊") {
+        let fitted = try waitForGestureState(of: image, "第二张图片应已按原比例适配画廊") {
             $0.zoomScale == 1 && !image.frame.isEmpty
         }
         let fittedFrame = image.frame
-        image.pinch(withScale: 2.5, velocity: 2)
-        let zoomed = try waitForGestureState(of: image, "双指张开应放大第二张图片") { $0.zoomScale > 1.1 }
+        // 模拟器合成捏合的幅度会波动，先验证真实比例变化，再用双击取得足够的平移空间。
+        try waitForGestureState(of: image, "双指张开应放大第二张图片", pinches: [
+            { image.pinch(withScale: 2.5, velocity: 2) },
+            { image.pinch(withScale: 2.5, velocity: 0.5) }
+        ]) {
+            $0.zoomScale > fitted.zoomScale + 0.02 && counter.label == "2 / 3"
+        }
+        try waitForGestureState(of: image, "双指合拢应将第二张图片缩回适配比例", pinches: Array(repeating: {
+            viewer.pinch(withScale: 0.2, velocity: -0.5)
+        }, count: 3)) {
+            $0.zoomScale == 1 && counter.label == "2 / 3"
+        }
+        assertImage(image, returnedTo: fittedFrame)
 
         let center = viewer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let viewport = viewer.frame
+        center.doubleTap()
+        let zoomed = try waitForGestureState(of: image, "双击应放大第二张图片，使其宽高均超过画廊视口") {
+            let frame = image.frame
+            return abs($0.zoomScale - 2.5) < 0.05 && frame.width > viewport.width
+                && frame.height > viewport.height && counter.label == "2 / 3"
+        }
         center.press(forDuration: 0.05, thenDragTo: center.withOffset(CGVector(dx: 0, dy: 160)),
                      withVelocity: .slow, thenHoldForDuration: 0.3)
         let panned = try waitForGestureState(of: image, "下拖应纵向平移放大的图片并停在第 2 页") {
             $0.zoomScale > 1.1 && zoomed.offsetY - $0.offsetY > 10 && counter.label == "2 / 3"
+                && $0.maxDismissProgress == 0 && $0.endDismissProgress == nil
         }
         center.press(forDuration: 0.05, thenDragTo: center.withOffset(CGVector(dx: -180, dy: 0)),
                      withVelocity: .slow, thenHoldForDuration: 0.3)
         try waitForGestureState(of: image, "左拖应横向平移放大的图片并停在第 2 页") {
             $0.zoomScale > 1.1 && $0.offsetX - panned.offsetX > 10 && counter.label == "2 / 3"
+                && $0.maxDismissProgress == 0 && $0.endDismissProgress == nil
         }
 
-        viewer.pinch(withScale: 0.2, velocity: -2)
-        try waitForGestureState(of: image, "双指合拢应缩回最小比例，此前的平移不应触发下拉退出") {
-            $0.zoomScale == 1 && $0.maxDismissProgress == 0 && $0.endDismissProgress == nil
+        center.doubleTap()
+        try waitForGestureState(of: image, "再次双击应将第二张图片缩回适配比例") {
+            $0.zoomScale == 1 && counter.label == "2 / 3" && $0.maxDismissProgress == 0 && $0.endDismissProgress == nil
         }
         assertImage(image, returnedTo: fittedFrame)
         center.press(forDuration: 0.1, thenDragTo: center.withOffset(CGVector(dx: 0, dy: 55)),
@@ -160,22 +180,37 @@ final class ConversationImageRecoveryUITests: XCTestCase {
 
     @discardableResult
     private func waitForGestureState(
-        of image: XCUIElement, _ description: String,
+        of image: XCUIElement, _ description: String, pinches: [() -> Void] = [],
         file: StaticString = #filePath, line: UInt = #line,
         matching: @escaping (GestureState) -> Bool
     ) throws -> GestureState {
         var matched: GestureState?
+        var lastValue = "未读到图片手势状态"
         let ready = NSPredicate { _, _ in
-            guard image.exists, let value = image.value as? String,
-                  let state = try? JSONDecoder().decode(GestureState.self, from: Data(value.utf8)),
+            guard image.exists, let value = image.value as? String else { return false }
+            lastValue = value
+            guard let state = try? JSONDecoder().decode(GestureState.self, from: Data(value.utf8)),
                   matching(state) else { return false }
             matched = state
             return true
         }
-        let observed = XCTNSPredicateExpectation(predicate: ready, object: image)
-        observed.expectationDescription = description
-        wait(for: [observed], timeout: 8)
-        return try XCTUnwrap(matched, description, file: file, line: line)
+        func observation() -> XCTNSPredicateExpectation {
+            let observed = XCTNSPredicateExpectation(predicate: ready, object: image)
+            observed.expectationDescription = description
+            return observed
+        }
+        if pinches.isEmpty {
+            wait(for: [observation()], timeout: 8)
+        } else {
+            for (index, pinch) in pinches.enumerated() {
+                pinch()
+                let result = XCTWaiter.wait(for: [observation()], timeout: 2)
+                if result == .timedOut && index + 1 < pinches.count { continue }
+                XCTAssertEqual(result, .completed, "\(description)，最后观测：\(lastValue)", file: file, line: line)
+                break
+            }
+        }
+        return try XCTUnwrap(matched, "\(description)，最后观测：\(lastValue)", file: file, line: line)
     }
 
     private func assertImage(_ image: XCUIElement, returnedTo frame: CGRect) {
