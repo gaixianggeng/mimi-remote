@@ -169,7 +169,7 @@ jobs:
           python3 - "$RUNNER_TEMP/conversation-image-recovery.json" <<'PY'
           import json, sys
           result = json.load(open(sys.argv[1]))
-          assert result["totalTestCount"] == result["passedTests"] == 2, result
+          assert result["totalTestCount"] == result["passedTests"] == 4, result
           PY
 
       - name: Preserve image recovery UI evidence

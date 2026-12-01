@@ -6,7 +6,7 @@ struct DebugImageRecoveryFixture: View {
     @StateObject private var store: SessionStore
     @StateObject private var themeStore = ThemeStore()
     @State private var reads = 0
-    @State private var galleryPresentation: ConversationImageGalleryPresentation?
+    @State private var galleryPresentation: ScopedImageGalleryPresentation?
     private let isMultiImageGalleryMode: Bool
 
     init(appStore: AppStore) {
@@ -68,10 +68,10 @@ struct DebugImageRecoveryFixture: View {
         }
         .accessibilityIdentifier("image.fixture.multiContainer")
         .environment(\.presentConversationImageGallery) { presentation in
-            galleryPresentation = presentation
+            galleryPresentation = ScopedImageGalleryPresentation(selection: presentation, hostScope: store.appStore.activeHostScope)
         }
         .fullScreenCover(item: $galleryPresentation) { presentation in
-            ConversationImageGalleryViewer(presentation: presentation) {
+            ConversationImageGalleryViewer(presentation: presentation, sessionStore: store) {
                 galleryPresentation = nil
             }
             .presentationBackground(.clear)
@@ -89,19 +89,31 @@ private final class ImageRecoveryFixtureProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
 
+    // URLSession 可能将原始 JSON 请求体转换为流；两次读取都必须请求同一条授权路径。
+    private static func requestedPath(in request: URLRequest) -> String? {
+        guard let stream = request.httpBody.map({ InputStream(data: $0) }) ?? request.httpBodyStream else { return nil }
+        stream.open()
+        defer { stream.close() }
+        let payload = try? JSONSerialization.jsonObject(with: stream) as? [String: String]
+        return payload?["path"]
+    }
+
     override func startLoading() {
         guard let url = request.url, url.host == "image-recovery.invalid",
               url.path == "/api/files/read", request.httpMethod == "POST",
-              request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture" else {
+              request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture",
+              Self.requestedPath(in: request) == Self.path else {
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
             return
         }
         let count = Self.lock.withLock { Self.reads += 1; return Self.reads }
-        if count == 1 {
+        let arguments = ProcessInfo.processInfo.arguments
+        let revokeAfterThumbnail = arguments.contains("--debug-image-recovery-revoke-after-thumbnail")
+        if count == 1 && !revokeAfterThumbnail {
             client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
             return
         }
-        let denied = ProcessInfo.processInfo.arguments.contains("--debug-image-recovery-denied")
+        let denied = arguments.contains("--debug-image-recovery-denied") || (revokeAfterThumbnail && count > 1)
         let body: Data
         if denied {
             body = Data(#"{"error":"file is outside authorization scope"}"#.utf8)

@@ -486,7 +486,7 @@ private struct ConversationImagePreviewContent: View {
     @State private var embeddedImage: UIImage?
     @State private var localImage: UIImage?
     @State private var localFileURL: URL?
-    @State private var fallbackGalleryPresentation: ConversationImageGalleryPresentation?
+    @State private var fallbackGalleryPresentation: ScopedImageGalleryPresentation?
     @State private var isLoadingLocalImage = false
     @State private var loadError: String?
     @State private var pendingResult: ImageLoadResult?
@@ -551,22 +551,10 @@ private struct ConversationImagePreviewContent: View {
                 profileID: profileID,
                 maxPixelSize: 1_600
             )
-        case .localPath, .historyMedia:
-            cachedImage = DataURLImageDecoder.cachedImage(
-                cacheKey: source.id,
-                profileID: profileID,
-                maxPixelSize: 1_600,
-                fromFile: true
-            )
-        case .unsupported:
+        case .localPath, .historyMedia, .unsupported:
             cachedImage = nil
         }
-        switch source {
-        case .localPath, .historyMedia:
-            _localImage = State(initialValue: cachedImage)
-        default:
-            _embeddedImage = State(initialValue: cachedImage)
-        }
+        _embeddedImage = State(initialValue: cachedImage)
         // 冷加载首帧直接使用占位，缓存命中首帧直接显示图片，避免复用行先闪错误卡再变高。
         _isLoadingLocalImage = State(initialValue: cachedImage == nil)
     }
@@ -584,7 +572,7 @@ private struct ConversationImagePreviewContent: View {
         }
         .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, alignment: contentAlignment)
         .fullScreenCover(item: $fallbackGalleryPresentation) { presentation in
-            ConversationImageGalleryViewer(presentation: presentation) {
+            ConversationImageGalleryViewer(presentation: presentation, sessionStore: sessionStore) {
                 fallbackGalleryPresentation = nil
             }
             .presentationBackground(.clear)
@@ -619,7 +607,7 @@ private struct ConversationImagePreviewContent: View {
         if let presentConversationImageGallery {
             presentConversationImageGallery(presentation)
         } else {
-            fallbackGalleryPresentation = presentation
+            fallbackGalleryPresentation = ScopedImageGalleryPresentation(selection: presentation, hostScope: sessionStore.appStore.activeHostScope)
         }
     }
 
@@ -749,6 +737,7 @@ private struct ConversationImagePreviewContent: View {
                     imageView(Image(uiImage: localImage), sourceSize: localImage.size)
                 }
                 .buttonStyle(.plain)
+                .disabled(localFileURL == nil)
                 .accessibilityLabel(L10n.text("ui.preview_picture"))
             } else if isLoadingLocalImage {
                 loadingPlaceholder
@@ -777,6 +766,7 @@ private struct ConversationImagePreviewContent: View {
                     imageView(Image(uiImage: localImage), sourceSize: localImage.size)
                 }
                 .buttonStyle(.plain)
+                .disabled(localFileURL == nil)
                 .accessibilityLabel(L10n.text("ui.preview_historical_pictures"))
             } else if isLoadingLocalImage {
                 loadingPlaceholder
@@ -918,8 +908,7 @@ private struct ConversationImagePreviewContent: View {
                 : "ui.the_local_path_is_empty_and_the_image")))
             return
         }
-        // 命中解码缓存时保留图像与行高，但仍走授权预览接口取得 QuickLook URL。
-        // 不把本机路径当作 iPad 文件，也不跳过主机边界或历史缓存过期检查。
+        // 缩略图与画廊各自请求授权；同一路径可能在两次请求之间换成另一张图。
         if localImage == nil {
             mediaLayoutWillChange()
             isLoadingLocalImage = true
@@ -937,10 +926,9 @@ private struct ConversationImagePreviewContent: View {
             guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else {
                 return
             }
-            ConversationPreviewFileCache.store(url, for: mediaRequestIdentity)
             let image = await DataURLImageDecoder.image(
                 fromFileURL: url,
-                cacheKey: source.id,
+                cacheKey: url.absoluteString,
                 profileID: profileID,
                 maxPixelSize: 1_600
             )

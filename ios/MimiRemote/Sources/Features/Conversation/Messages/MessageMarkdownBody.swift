@@ -7,10 +7,11 @@ struct MessageMarkdownBody: View {
     let style: MarkdownStyle
     var fillsWidth = true
     var blockPathPrefix: [Int] = []
+    var galleryContext: ConversationImageGalleryContext?
 
     var body: some View {
         let textStyle = MessageTextStyle(markdown: style, fontPreset: themeStore.uiFontPreset, codeFontPreset: themeStore.codeFontPreset)
-        let galleryContext = inheritedGalleryContext ?? ConversationImageGalleryCollector.context(from: blocks)
+        let context = galleryContext ?? inheritedGalleryContext ?? ConversationImageGalleryCollector.context(from: blocks)
         VStack(alignment: .leading, spacing: style.blockSpacing) {
             ForEach(segments) { segment in
                 if segment.isText {
@@ -26,7 +27,7 @@ struct MessageMarkdownBody: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
-        .environment(\.conversationImageGalleryContext, galleryContext)
+        .environment(\.conversationImageGalleryContext, context)
     }
 
     private var segments: [Segment] {

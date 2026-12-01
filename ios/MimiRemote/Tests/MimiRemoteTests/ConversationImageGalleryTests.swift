@@ -5,11 +5,6 @@ import XCTest
 
 @MainActor
 final class ConversationImageGalleryTests: XCTestCase {
-    override func tearDown() {
-        ConversationPreviewFileCache.removeAll()
-        super.tearDown()
-    }
-
     func testCollectorTraversesNestedMarkdownImagesInDocumentOrderAndPreservesDuplicates() {
         let markdown = """
         ![首图](file:///tmp/first.png)
@@ -51,42 +46,46 @@ final class ConversationImageGalleryTests: XCTestCase {
         XCTAssertEqual(duplicatePresentation?.initialIndex, 4, "点击重复的第二张图应定位到自身索引")
     }
 
-    func testUserImagePresentationMapsSelectionAcrossFilteredUnsupportedSources() {
-        let sources: [ConversationImageSource] = [
-            .unsupported("bad"),
-            .localPath("/tmp/a.png"),
-            .localPath("/tmp/b.png"),
-            .historyMedia(id: "hist-3")
+    func testUserMarkdownAndStructuredImagesOpenAtTheirIndicesInOneGallery() throws {
+        let blocks = MarkdownParser.shared.parse("![正文](file:///tmp/a.png)").blocks
+        let inputs: [CodexAppServerUserInput] = [
+            .image(url: "unsupported://bad"),
+            .localImage(path: "/tmp/a.png"),
+            .localImage(path: "/tmp/b.png")
         ]
+        let sources = inputs.compactMap(ConversationImageSource.input)
+        let context = ConversationImageGalleryCollector.context(from: blocks, userImages: sources)
+        let body = try XCTUnwrap(context.presentation(forBlockPath: [0], fallbackSource: .localPath("/tmp/a.png"), fallbackTitle: nil))
+        let attachment = try XCTUnwrap(context.presentation(forRawIndex: 2))
 
-        let presentation = ConversationImageGalleryCollector.presentation(
-            from: sources,
-            selectingRawIndex: 2
-        )
-
-        XCTAssertEqual(presentation?.items.count, 3)
-        XCTAssertEqual(presentation?.initialIndex, 1)
-        XCTAssertEqual(presentation?.items[1].source, .localPath("/tmp/b.png"))
+        XCTAssertEqual(body.items.map(\.source), [.localPath("/tmp/a.png"), .localPath("/tmp/a.png"), .localPath("/tmp/b.png")])
+        XCTAssertEqual(body.items, attachment.items)
+        XCTAssertEqual(Set(body.items.map(\.id)).count, 3)
+        XCTAssertEqual(body.initialIndex, 0)
+        XCTAssertNil(context.presentation(forRawIndex: 0))
+        XCTAssertEqual(context.presentation(forRawIndex: 1)?.initialIndex, 1)
+        XCTAssertEqual(attachment.initialIndex, 2)
     }
 
-    func testFileReferenceImageDetectionAndGallerySelection() {
+    func testAssistantMarkdownAndImageFileStripOpenAtTheirIndicesInOneGallery() throws {
         XCTAssertTrue(ConversationFileReferenceDetector.isImagePath("/tmp/shot.PNG"))
         XCTAssertTrue(ConversationFileReferenceDetector.isImagePath("/tmp/photo.heic"))
         XCTAssertFalse(ConversationFileReferenceDetector.isImagePath("/tmp/report.pdf"))
         XCTAssertFalse(ConversationFileReferenceDetector.isImagePath("/tmp/data.csv"))
 
-        let refs = [
-            ConversationFileReference(path: "/tmp/one.png", name: "one.png"),
-            ConversationFileReference(path: "/tmp/two.jpg", name: "two.jpg"),
-            ConversationFileReference(path: "/tmp/three.webp", name: "three.webp")
-        ]
-        let presentation = ConversationImageGalleryCollector.presentation(
-            from: refs,
-            selectingPath: "/tmp/two.jpg"
-        )
-        XCTAssertEqual(presentation?.items.count, 3)
-        XCTAssertEqual(presentation?.initialIndex, 1)
-        XCTAssertEqual(presentation?.items[1].displayCaption, "two.jpg")
+        let markdown = "![正文](file:///tmp/one.png)\n\n/tmp/report.pdf\n\n/tmp/two.jpg"
+        let blocks = MarkdownParser.shared.parse(markdown).blocks
+        let references = ConversationFileReferencePresentation.references(in: markdown, renderedBlocks: blocks)
+        let context = ConversationImageGalleryCollector.context(from: blocks, fileReferences: references)
+        let body = try XCTUnwrap(context.presentation(forBlockPath: [0], fallbackSource: .localPath("/tmp/one.png"), fallbackTitle: nil))
+        let strip = try XCTUnwrap(context.presentation(forFilePath: "/tmp/two.jpg"))
+
+        XCTAssertEqual(body.items.map(\.source), [.localPath("/tmp/one.png"), .localPath("/tmp/two.jpg")])
+        XCTAssertEqual(body.items, strip.items)
+        XCTAssertEqual(body.initialIndex, 0)
+        XCTAssertEqual(strip.initialIndex, 1)
+        XCTAssertEqual(strip.items[1].displayCaption, "two.jpg")
+        XCTAssertNil(context.presentation(forFilePath: "/tmp/report.pdf"))
     }
 
     func testDisplayCaptionHidesInternalURIsAndShortensRawLocalPath() {
@@ -163,28 +162,92 @@ final class ConversationImageGalleryTests: XCTestCase {
         XCTAssertEqual(ConversationImageGalleryDismissMetrics.chromeOpacity(forProgress: 1), 0)
     }
 
-    func testPreviewFileCacheIsolatesProfilesAndEvictsDeletedFiles() throws {
-        let tempDir = FileManager.default.temporaryDirectory
-        let fileA = tempDir.appendingPathComponent("gallery-cache-test-\(UUID().uuidString)-a.png")
-        let fileB = tempDir.appendingPathComponent("gallery-cache-test-\(UUID().uuidString)-b.png")
-        try Data([0x89, 0x50]).write(to: fileA)
-        try Data([0x89, 0x50]).write(to: fileB)
-        defer {
-            try? FileManager.default.removeItem(at: fileA)
-            try? FileManager.default.removeItem(at: fileB)
+    func testNewGalleryReadsChangedContentsAtSamePathBeforeDisplayingAndSharing() async throws {
+        let path = "/tmp/gallery-replaced.png"
+        let appStore = makeIsolatedAppStore()
+        let item = ConversationImageGalleryItem(id: "0", source: .localPath(path), title: nil)
+        var previousURL: URL?
+        // 使用相同主机、路径和文件名，只改变授权响应中的图片内容。
+        for width in [12, 24] {
+            let data = try png(width: width)
+            let response = FileReadResponse(path: path, name: "gallery-replaced.png", contentType: "image/png",
+                                            size: Int64(data.count), contentBase64: data.base64EncodedString())
+            let client = MockSessionStoreClient(projects: [], sessions: [], fileReadResults: [path: .success(response)])
+            let store = SessionStore(appStore: appStore, conversationStore: ConversationStore(),
+                                     logStore: LogStore(), clientFactory: { client })
+            var shared: GallerySharePayload?
+            let coordinator = makeCoordinator(items: [item], store: store) { shared = $0 }
+            XCTAssertNil(coordinator.cachedState(for: 0).image)
+            coordinator.publishSharePayload(for: 0)
+            XCTAssertNil(shared)
+
+            coordinator.loadIfNeeded(index: 0, forceRetry: false)
+            await coordinator.tasks[0]?.task.value
+            let image = try XCTUnwrap(coordinator.cachedState(for: 0).image)
+            XCTAssertEqual(image.size.width / image.size.height, CGFloat(width) / 12, accuracy: 0.01)
+            coordinator.publishSharePayload(for: 0)
+            guard case .fileURL(let url) = shared else { return XCTFail("文件页应分享本次授权返回的副本") }
+            XCTAssertNotEqual(previousURL, url)
+            XCTAssertEqual(try Data(contentsOf: url), data)
+            XCTAssertEqual(client.requestedFileReadPaths, [path])
+            previousURL = url
         }
+    }
 
-        let idA = MediaRequestIdentity(profileID: "host-a", resourceID: "local:/tmp/shared.png")
-        let idB = MediaRequestIdentity(profileID: "host-b", resourceID: "local:/tmp/shared.png")
-        ConversationPreviewFileCache.store(fileA, for: idA)
-        ConversationPreviewFileCache.store(fileB, for: idB)
+    func testPagingEvictsDistantLoadsAndReloadsCurrentShareOnReturn() async throws {
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        let items = try (0..<8).map { index in
+            let data = try png(width: 12 + index)
+            return ConversationImageGalleryItem(
+                id: String(index), source: .markdown("data:image/png;base64,\(data.base64EncodedString())"), title: nil
+            )
+        }
+        var shared: GallerySharePayload?
+        let coordinator = makeCoordinator(items: items, store: store) { shared = $0 }
+        let container = ImageGalleryContainerViewController(items: items, initialIndex: 0, reduceMotion: true, loader: coordinator)
+        coordinator.container = container
+        container.onPageChanged = { coordinator.publishSharePayload(for: $0) }
+        container.loadViewIfNeeded()
+        let firstLoad = try XCTUnwrap(coordinator.tasks[0])
 
-        XCTAssertEqual(ConversationPreviewFileCache.cachedURL(for: idA), fileA)
-        XCTAssertEqual(ConversationPreviewFileCache.cachedURL(for: idB), fileB)
+        // 同一轮主线程内快速前翻再回滑，使首轮被取消的任务和重载任务同时待完成。
+        for index in Array(1..<items.count) + Array((0..<(items.count - 1)).reversed()) {
+            container.scrollToPage(index: index)
+            let window = Set([index - 1, index, index + 1].filter(items.indices.contains))
+            XCTAssertEqual(Set(coordinator.states.keys), window)
+            XCTAssertTrue(Set(coordinator.tasks.keys).isSubset(of: window))
+        }
+        let reloaded = try XCTUnwrap(coordinator.tasks[0])
+        XCTAssertTrue(firstLoad.task.isCancelled)
+        XCTAssertNotEqual(firstLoad.id, reloaded.id)
+        await firstLoad.task.value
+        await reloaded.task.value
+        guard case .image(let image) = shared else { return XCTFail("回滑后应恢复当前页的分享") }
+        XCTAssertTrue(image === coordinator.states[0]?.image)
+        XCTAssertEqual(image.size.width / image.size.height, 1, accuracy: 0.01)
+        XCTAssertEqual(Set(coordinator.states.keys), [0, 1])
+        coordinator.cancelAll()
+    }
 
-        try FileManager.default.removeItem(at: fileA)
-        XCTAssertNil(ConversationPreviewFileCache.cachedURL(for: idA), "临时文件被清理后应自动判定为未命中")
-        XCTAssertEqual(ConversationPreviewFileCache.cachedURL(for: idB), fileB)
+    private func png(width: Int) throws -> Data {
+        let size = CGSize(width: CGFloat(width), height: 12)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let image = renderer.image { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        return try XCTUnwrap(image.pngData())
+    }
+
+    private func makeCoordinator(
+        items: [ConversationImageGalleryItem], store: SessionStore, onShare: @escaping (GallerySharePayload?) -> Void
+    ) -> ConversationImageGalleryPager.Coordinator {
+        ConversationImageGalleryPager(
+            items: items, hostScope: store.appStore.activeHostScope, sessionStore: store,
+            currentIndex: .constant(0), reduceMotion: true, dismissTrigger: 0,
+            onToggleChrome: {}, onDismissProgressChanged: { _ in },
+            onCurrentSharePayloadChanged: onShare, onRequestDismiss: {}
+        ).makeCoordinator()
     }
 
     func testGalleryViewerHostsMultipleImagesWithoutCrash() {
@@ -203,8 +266,8 @@ final class ConversationImageGalleryTests: XCTestCase {
             initialIndex: 1
         )!
 
-        let view = ConversationImageGalleryViewer(presentation: presentation, onDismiss: {})
-            .environmentObject(store)
+        let scoped = ScopedImageGalleryPresentation(selection: presentation, hostScope: store.appStore.activeHostScope)
+        let view = ConversationImageGalleryViewer(presentation: scoped, sessionStore: store, onDismiss: {})
         let host = UIHostingController(rootView: view)
         host.loadViewIfNeeded()
         host.view.frame = CGRect(x: 0, y: 0, width: 400, height: 800)

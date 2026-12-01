@@ -55,9 +55,28 @@ struct ConversationImageGalleryPresentation: Identifiable, Hashable {
     }
 }
 
+/// 在点击入口时冻结主机身份，避免全屏视图创建时已经切换了连接代次。
+struct ScopedImageGalleryPresentation: Identifiable {
+    let selection: ConversationImageGalleryPresentation
+    let hostScope: HostScope
+    var id: UUID { selection.id }
+}
+
 struct ConversationImageGalleryContext: Equatable {
     let items: [ConversationImageGalleryItem]
     let indexByPath: [[Int]: Int]
+    let indexByFilePath: [String: Int]
+    let indexByRawIndex: [Int: Int]
+
+    func presentation(forFilePath path: String) -> ConversationImageGalleryPresentation? {
+        guard let index = indexByFilePath[path] else { return nil }
+        return ConversationImageGalleryPresentation(items: items, initialIndex: index)
+    }
+
+    func presentation(forRawIndex rawIndex: Int) -> ConversationImageGalleryPresentation? {
+        guard let index = indexByRawIndex[rawIndex] else { return nil }
+        return ConversationImageGalleryPresentation(items: items, initialIndex: index)
+    }
 
     func presentation(
         forBlockPath path: [Int],
@@ -75,7 +94,11 @@ struct ConversationImageGalleryContext: Equatable {
 }
 
 enum ConversationImageGalleryCollector {
-    static func context(from blocks: [MarkdownBlock]) -> ConversationImageGalleryContext {
+    static func context(
+        from blocks: [MarkdownBlock],
+        fileReferences: [ConversationFileReference] = [],
+        userImages: [ConversationImageSource] = []
+    ) -> ConversationImageGalleryContext {
         var items: [ConversationImageGalleryItem] = []
         var indexByPath: [[Int]: Int] = [:]
 
@@ -113,57 +136,24 @@ enum ConversationImageGalleryCollector {
         }
 
         collect(blocks, prefix: [])
-        return ConversationImageGalleryContext(items: items, indexByPath: indexByPath)
-    }
-
-    static func presentation(
-        from sources: [ConversationImageSource],
-        selectingRawIndex rawIndex: Int
-    ) -> ConversationImageGalleryPresentation? {
-        var items: [ConversationImageGalleryItem] = []
-        var selectedIndex = 0
-        var matchedSelection = false
-
-        for (index, source) in sources.enumerated() {
-            guard source.supportsFullScreenPreview else {
-                continue
-            }
-            if index == rawIndex {
-                selectedIndex = items.count
-                matchedSelection = true
-            }
+        // 跟随消息的显示顺序追加入口；同源图片在正文与附件中各占一页。
+        var indexByFilePath: [String: Int] = [:]
+        for (index, reference) in fileReferences.enumerated() where ConversationFileReferenceDetector.isImagePath(reference.path) {
+            indexByFilePath[reference.path] = items.count
             items.append(ConversationImageGalleryItem(
-                id: "\(index):\(source.id)",
-                source: source,
-                title: nil
-            ))
-        }
-
-        guard !items.isEmpty else {
-            return nil
-        }
-        return ConversationImageGalleryPresentation(
-            items: items,
-            initialIndex: matchedSelection ? selectedIndex : 0
-        )
-    }
-
-    static func presentation(
-        from references: [ConversationFileReference],
-        selectingPath path: String
-    ) -> ConversationImageGalleryPresentation? {
-        let items = references.enumerated().map { index, reference in
-            ConversationImageGalleryItem(
                 id: "ref-\(index):\(reference.path)",
                 source: .localPath(reference.path),
                 title: reference.name
-            )
+            ))
         }
-        guard !items.isEmpty else {
-            return nil
+        var indexByRawIndex: [Int: Int] = [:]
+        for (index, source) in userImages.enumerated() where source.supportsFullScreenPreview {
+            indexByRawIndex[index] = items.count
+            items.append(ConversationImageGalleryItem(id: "user-\(index):\(source.id)", source: source, title: nil))
         }
-        let selectedIndex = references.firstIndex { $0.path == path } ?? 0
-        return ConversationImageGalleryPresentation(items: items, initialIndex: selectedIndex)
+        return ConversationImageGalleryContext(
+            items: items, indexByPath: indexByPath, indexByFilePath: indexByFilePath, indexByRawIndex: indexByRawIndex
+        )
     }
 
     static func singlePresentation(
@@ -219,47 +209,6 @@ enum ConversationImageGalleryDismissMetrics {
     static func shouldDismiss(translationY: CGFloat, velocityY: CGFloat) -> Bool {
         translationY >= dismissDistanceThreshold
             || (translationY >= dismissFlickDistanceThreshold && velocityY >= dismissFlickVelocityThreshold)
-    }
-}
-
-/// 复用会话时间线里已经授权拉取并落盘的预览临时文件 URL，避免点开大图或左右滑动时重复请求 agentd。
-@MainActor
-enum ConversationPreviewFileCache {
-    private static var urlsByIdentity: [MediaRequestIdentity: URL] = [:]
-    private static var insertionOrder: [MediaRequestIdentity] = []
-    private static let maxEntries = 64
-
-    static func cachedURL(for identity: MediaRequestIdentity) -> URL? {
-        guard let url = urlsByIdentity[identity] else {
-            return nil
-        }
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            urlsByIdentity.removeValue(forKey: identity)
-            insertionOrder.removeAll { $0 == identity }
-            return nil
-        }
-        return url
-    }
-
-    static func store(_ url: URL, for identity: MediaRequestIdentity) {
-        if urlsByIdentity[identity] == nil {
-            insertionOrder.append(identity)
-        }
-        urlsByIdentity[identity] = url
-        while insertionOrder.count > maxEntries {
-            let evicted = insertionOrder.removeFirst()
-            urlsByIdentity.removeValue(forKey: evicted)
-        }
-    }
-
-    static func remove(for identity: MediaRequestIdentity) {
-        urlsByIdentity.removeValue(forKey: identity)
-        insertionOrder.removeAll { $0 == identity }
-    }
-
-    static func removeAll() {
-        urlsByIdentity.removeAll()
-        insertionOrder.removeAll()
     }
 }
 
