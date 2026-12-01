@@ -47,15 +47,18 @@ struct DebugImageRecoveryFixture: View {
     }
 
     private var multiImageGalleryFixture: some View {
-        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAYAAACNiR0NAAAAHklEQVR4nGNQKLjzn5qYYdTAUQNHDRw1cNTAkWogAJhax16XIFzAAAAAAElFTkSuQmCC"
+        // 合成 PNG 依次为 40×20、20×20、20×40，保留中间的方图用于双轴平移。
+        let landscape = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAJElEQVR4nGM4EmQ8IIhh1OJRi0ctHrV41OJRi0ctHrV45FgMAGq2BF3NOAz1AAAAAElFTkSuQmCC"
+        let square = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABQAAAAUCAYAAACNiR0NAAAAHklEQVR4nGNQKLjzn5qYYdTAUQNHDRw1cNTAkWogAJhax16XIFzAAAAAAElFTkSuQmCC"
+        let portrait = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABQAAAAoCAIAAABxU02MAAAAJElEQVR4nGMwmhhNNmIY1TyqeVTzqOZRzaOaRzWPah7VTC4CAMn1fe5jtnuCAAAAAElFTkSuQmCC"
         let markdown = """
         返回三张示例图片：
 
-        ![第一张](\(png))
+        ![第一张](\(landscape))
 
-        ![第二张](\(png))
+        ![第二张](\(square))
 
-        ![第三张](\(png))
+        ![第三张](\(portrait))
         """
         let blocks = MarkdownParser.shared.parse(markdown).blocks
         return ScrollView {

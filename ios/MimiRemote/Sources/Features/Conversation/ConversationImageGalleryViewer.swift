@@ -1015,6 +1015,9 @@ private final class ImageGalleryPageViewController: UIViewController, UIScrollVi
             "maxDismissProgress": maxDismissProgress
         ]
         values["endDismissProgress"] = endDismissProgress
+        if let size = imageView.image?.size, size.height > 0 {
+            values["imageAspectRatio"] = size.width / size.height
+        }
         if let data = try? JSONEncoder().encode(values) {
             imageView.accessibilityValue = String(decoding: data, as: UTF8.self)
         }

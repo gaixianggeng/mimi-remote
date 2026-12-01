@@ -105,9 +105,7 @@ final class ConversationImageRecoveryUITests: XCTestCase {
         waitForLabel(counter, expected: "2 / 3")
 
         let image = viewer.images["第二张"]
-        let fitted = try waitForGestureState(of: image, "第二张图片应已按原比例适配画廊") {
-            $0.zoomScale == 1 && !image.frame.isEmpty
-        }
+        let fitted = try waitForFittedImage(image, in: viewer, aspectRatio: 1)
         let fittedFrame = image.frame
         // 模拟器合成捏合的幅度会波动，先验证真实比例变化，再用双击取得足够的平移空间。
         try waitForGestureState(of: image, "双指张开应放大第二张图片", pinches: [
@@ -159,23 +157,38 @@ final class ConversationImageRecoveryUITests: XCTestCase {
 
         viewer.swipeLeft()
         waitForLabel(counter, expected: "3 / 3")
+        try waitForFittedImage(viewer.images["第三张"], in: viewer, aspectRatio: 0.5)
 
         viewer.swipeRight()
         waitForLabel(counter, expected: "2 / 3")
+        try waitForFittedImage(image, in: viewer, aspectRatio: 1)
 
         viewer.swipeRight()
         waitForLabel(counter, expected: "1 / 3")
+        try waitForFittedImage(viewer.images["第一张"], in: viewer, aspectRatio: 2)
 
         pullDownToDismiss(viewer)
         XCTAssertTrue(secondPreview.waitForExistence(timeout: 5), "下拉关闭画廊后应返回消息详情页")
     }
 
     private struct GestureState: Decodable {
+        let imageAspectRatio: CGFloat
         let zoomScale: CGFloat
         let offsetX: CGFloat
         let offsetY: CGFloat
         let maxDismissProgress: CGFloat
         let endDismissProgress: CGFloat?
+    }
+
+    @discardableResult
+    private func waitForFittedImage(_ image: XCUIElement, in viewer: XCUIElement, aspectRatio: CGFloat) throws -> GestureState {
+        let viewport = viewer.frame
+        let center = CGPoint(x: viewport.midX, y: viewport.midY)
+        // 预加载的邻页也可能有图片，只接受位于画廊中央的那张。
+        return try waitForGestureState(of: image, "画廊中央应显示宽高比为 \(aspectRatio) 的适配图片") {
+            let frame = image.frame
+            return $0.imageAspectRatio == aspectRatio && $0.zoomScale == 1 && !frame.isEmpty && frame.contains(center)
+        }
     }
 
     @discardableResult
