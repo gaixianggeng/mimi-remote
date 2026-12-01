@@ -86,12 +86,15 @@ final class ConversationImageRecoveryUITests: XCTestCase {
         waitForExpectations(timeout: 5)
     }
 
-    func testMultiImageGallerySwipesLeftRightAndPullsDownToDismiss() {
+    func testMultiImageGallerySwipesLeftRightAndPullsDownToDismiss() throws {
         let previews = app.buttons.matching(identifier: "预览图片")
         let secondPreview = previews.element(boundBy: 1)
-        XCTAssertTrue(secondPreview.waitForExistence(timeout: 8), "多图消息应渲染三张可点击图片")
-        XCTAssertEqual(previews.count, 3)
-
+        let previewsReady = NSPredicate { _, _ in
+            let buttons = previews.allElementsBoundByIndex
+            return buttons.count == 3 && buttons.allSatisfy { $0.isEnabled } && secondPreview.isHittable
+        }
+        expectation(for: previewsReady, evaluatedWith: previews)
+        waitForExpectations(timeout: 8)
         secondPreview.tap()
 
         let viewer = app.otherElements["conversation.imageGallery.viewer"]
@@ -99,29 +102,38 @@ final class ConversationImageRecoveryUITests: XCTestCase {
 
         let counter = app.staticTexts["conversation.imageGallery.counter"]
         XCTAssertTrue(counter.waitForExistence(timeout: 4))
-        XCTAssertEqual(counter.label, "2 / 3", "点击第二张图时应直接定位到 2 / 3")
+        waitForLabel(counter, expected: "2 / 3")
 
         let image = viewer.images["第二张"]
-        XCTAssertTrue(image.waitForExistence(timeout: 8))
+        try waitForGestureState(of: image, "第二张图片应已按原比例适配画廊") {
+            $0.zoomScale == 1 && !image.frame.isEmpty
+        }
         let fittedFrame = image.frame
-        XCTAssertGreaterThan(fittedFrame.width, 0)
-        XCTAssertGreaterThan(fittedFrame.height, 0)
-        viewer.pinch(withScale: 2.5, velocity: 2)
-        let enlarged = image.frame
-        XCTAssertTrue(enlarged.width > fittedFrame.width * 1.1 || enlarged.height > fittedFrame.height * 1.1)
+        image.pinch(withScale: 2.5, velocity: 2)
+        let zoomed = try waitForGestureState(of: image, "双指张开应放大第二张图片") { $0.zoomScale > 1.1 }
 
         let center = viewer.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        center.press(forDuration: 0.05, thenDragTo: center.withOffset(CGVector(dx: 0, dy: 160)))
-        XCTAssertTrue(viewer.exists)
-        XCTAssertEqual(counter.label, "2 / 3")
-        center.press(forDuration: 0.05, thenDragTo: center.withOffset(CGVector(dx: -180, dy: 0)))
-        XCTAssertTrue(viewer.exists)
-        XCTAssertEqual(counter.label, "2 / 3")
+        center.press(forDuration: 0.05, thenDragTo: center.withOffset(CGVector(dx: 0, dy: 160)),
+                     withVelocity: .slow, thenHoldForDuration: 0.3)
+        let panned = try waitForGestureState(of: image, "下拖应纵向平移放大的图片并停在第 2 页") {
+            $0.zoomScale > 1.1 && zoomed.offsetY - $0.offsetY > 10 && counter.label == "2 / 3"
+        }
+        center.press(forDuration: 0.05, thenDragTo: center.withOffset(CGVector(dx: -180, dy: 0)),
+                     withVelocity: .slow, thenHoldForDuration: 0.3)
+        try waitForGestureState(of: image, "左拖应横向平移放大的图片并停在第 2 页") {
+            $0.zoomScale > 1.1 && $0.offsetX - panned.offsetX > 10 && counter.label == "2 / 3"
+        }
 
         viewer.pinch(withScale: 0.2, velocity: -2)
+        try waitForGestureState(of: image, "双指合拢应缩回最小比例，此前的平移不应触发下拉退出") {
+            $0.zoomScale == 1 && $0.maxDismissProgress == 0 && $0.endDismissProgress == nil
+        }
         assertImage(image, returnedTo: fittedFrame)
         center.press(forDuration: 0.1, thenDragTo: center.withOffset(CGVector(dx: 0, dy: 55)),
                      withVelocity: .slow, thenHoldForDuration: 0.3)
+        try waitForGestureState(of: image, "短拖应产生正进度，松手后应归零") {
+            $0.maxDismissProgress > 0 && $0.endDismissProgress == 0
+        }
         assertImage(image, returnedTo: fittedFrame)
         XCTAssertEqual(counter.label, "2 / 3")
 
@@ -136,6 +148,34 @@ final class ConversationImageRecoveryUITests: XCTestCase {
 
         pullDownToDismiss(viewer)
         XCTAssertTrue(secondPreview.waitForExistence(timeout: 5), "下拉关闭画廊后应返回消息详情页")
+    }
+
+    private struct GestureState: Decodable {
+        let zoomScale: CGFloat
+        let offsetX: CGFloat
+        let offsetY: CGFloat
+        let maxDismissProgress: CGFloat
+        let endDismissProgress: CGFloat?
+    }
+
+    @discardableResult
+    private func waitForGestureState(
+        of image: XCUIElement, _ description: String,
+        file: StaticString = #filePath, line: UInt = #line,
+        matching: @escaping (GestureState) -> Bool
+    ) throws -> GestureState {
+        var matched: GestureState?
+        let ready = NSPredicate { _, _ in
+            guard image.exists, let value = image.value as? String,
+                  let state = try? JSONDecoder().decode(GestureState.self, from: Data(value.utf8)),
+                  matching(state) else { return false }
+            matched = state
+            return true
+        }
+        let observed = XCTNSPredicateExpectation(predicate: ready, object: image)
+        observed.expectationDescription = description
+        wait(for: [observed], timeout: 8)
+        return try XCTUnwrap(matched, description, file: file, line: line)
     }
 
     private func assertImage(_ image: XCUIElement, returnedTo frame: CGRect) {

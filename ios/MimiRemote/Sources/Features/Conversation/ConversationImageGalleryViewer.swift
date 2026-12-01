@@ -896,6 +896,13 @@ final class ImageGalleryContainerViewController: UIViewController,
         let velocity = recognizer.velocity(in: view)
         let containerHeight = max(1, view.bounds.height)
 
+        func publishProgress(_ progress: CGFloat) {
+            #if DEBUG
+            currentPage?.recordFixtureDismissProgress(progress, phase: recognizer.state)
+            #endif
+            onDismissProgressChanged?(progress)
+        }
+
         switch recognizer.state {
         case .began:
             pagerScrollView?.isScrollEnabled = false
@@ -909,7 +916,7 @@ final class ImageGalleryContainerViewController: UIViewController,
             let scale = ConversationImageGalleryDismissMetrics.imageScale(forProgress: progress)
             pageViewController.view.transform = CGAffineTransform(translationX: translation.x, y: effectiveY)
                 .scaledBy(x: scale, y: scale)
-            onDismissProgressChanged?(progress)
+            publishProgress(progress)
 
         case .ended, .cancelled, .failed:
             pagerScrollView?.isScrollEnabled = true
@@ -920,7 +927,7 @@ final class ImageGalleryContainerViewController: UIViewController,
                 )
             if shouldDismiss {
                 isDismissing = true
-                onDismissProgressChanged?(1)
+                publishProgress(1)
                 let finalY = max(translation.y, 0) + 220
                 let currentScale = ConversationImageGalleryDismissMetrics.imageScale(
                     forProgress: ConversationImageGalleryDismissMetrics.progress(
@@ -950,7 +957,7 @@ final class ImageGalleryContainerViewController: UIViewController,
                 ) {
                     self.pageViewController.view.transform = .identity
                 }
-                onDismissProgressChanged?(0)
+                publishProgress(0)
             }
 
         default:
@@ -973,6 +980,50 @@ private final class ImageGalleryPageViewController: UIViewController, UIScrollVi
 
     private var lastLayoutSize: CGSize = .zero
     private var pendingRenderState: ImageGalleryPageRenderState?
+
+    #if DEBUG
+    private static let reportsFixtureGestures: Bool = {
+        let arguments = ProcessInfo.processInfo.arguments
+        return arguments.contains("--debug-image-recovery-fixture") && arguments.contains("--debug-image-gallery-multi")
+    }()
+    private var maxDismissProgress: CGFloat = 0
+    private var endDismissProgress: CGFloat?
+
+    func recordFixtureDismissProgress(_ progress: CGFloat, phase: UIGestureRecognizer.State) {
+        guard Self.reportsFixtureGestures else { return }
+        // 拖动结束后测试才能读取快照，保留本次峰值，只在正常松手时记录结束进度。
+        switch phase {
+        case .began:
+            maxDismissProgress = progress
+            endDismissProgress = nil
+        case .changed:
+            maxDismissProgress = max(maxDismissProgress, progress)
+        case .ended:
+            endDismissProgress = progress
+        default:
+            return
+        }
+        publishFixtureGestureState()
+    }
+
+    private func publishFixtureGestureState() {
+        guard Self.reportsFixtureGestures else { return }
+        var values = [
+            "zoomScale": scrollView.zoomScale,
+            "offsetX": scrollView.contentOffset.x,
+            "offsetY": scrollView.contentOffset.y,
+            "maxDismissProgress": maxDismissProgress
+        ]
+        values["endDismissProgress"] = endDismissProgress
+        if let data = try? JSONEncoder().encode(values) {
+            imageView.accessibilityValue = String(decoding: data, as: UTF8.self)
+        }
+    }
+
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        publishFixtureGestureState()
+    }
+    #endif
 
     var onToggleChrome: (() -> Void)?
     var onRetry: (() -> Void)?
@@ -1144,6 +1195,10 @@ private final class ImageGalleryPageViewController: UIViewController, UIScrollVi
             bottom: verticalInset,
             right: horizontalInset
         )
+        #if DEBUG
+        // 初次适配和每次缩放都会在此完成居中，此时可读取实际比例与偏移。
+        publishFixtureGestureState()
+        #endif
     }
 
     private func configureErrorView() {
