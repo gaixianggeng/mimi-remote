@@ -89,7 +89,7 @@ struct ManagedConnectionSubscriptionView: View {
         }
         .fullScreenCover(
             item: qrScannerPresentation.presentationBinding(for: .relaySubscription),
-            onDismiss: qrScannerPresentation.didDismiss
+            onDismiss: { qrScannerPresentation.didDismiss(from: .relaySubscription) }
         ) { intent in
             QRCodeScannerSheet(
                 onDismiss: qrScannerPresentation.dismiss,

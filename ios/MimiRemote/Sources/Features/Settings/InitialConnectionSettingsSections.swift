@@ -90,16 +90,6 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
         self.cameraAuthorizationStatus = cameraAuthorizationStatus
     }
 
-    func configure(
-        onSubmit: @escaping SubmissionHandler,
-        onChooseManualConnection: @escaping (ConnectionQRCodeScanIntent) -> Void,
-        onDismiss: @escaping () -> Void
-    ) {
-        submissionHandler = onSubmit
-        manualConnectionHandler = onChooseManualConnection
-        dismissalHandler = onDismiss
-    }
-
     /// 只有 `host` 指向的宿主会真正呈现扫码页；其它页面拿到的绑定始终是 nil。
     func presentationBinding(
         for host: ConnectionQRCodeScannerHost
@@ -125,13 +115,19 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
 
     func request(
         _ requestedIntent: ConnectionQRCodeScanIntent,
-        from host: ConnectionQRCodeScannerHost
+        from host: ConnectionQRCodeScannerHost,
+        onSubmit: SubmissionHandler? = nil,
+        onChooseManualConnection: ((ConnectionQRCodeScanIntent) -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
     ) {
-        guard !isRequestingCameraAuthorization else {
+        guard !isCoverPresented, !isRequestingCameraAuthorization else {
             return
         }
 
         self.host = host
+        submissionHandler = onSubmit
+        manualConnectionHandler = onChooseManualConnection
+        dismissalHandler = onDismiss
 
         guard cameraAuthorizationStatus() == .notDetermined else {
             intent = requestedIntent
@@ -201,9 +197,14 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
         return await submissionHandler(rawValue, intent)
     }
 
-    func didDismiss() {
+    func didDismiss(from owner: ConnectionQRCodeScannerHost) {
+        guard host == owner, isCoverPresented else { return }
+        let finish = dismissalHandler
+        submissionHandler = nil
+        manualConnectionHandler = nil
+        dismissalHandler = nil
         isCoverPresented = false
-        dismissalHandler?()
+        finish?()
         // 关闭动画结束后才推出开通页；Cover 还在退场时推送，导航栈不会接受。
         if let pendingManagedConnectionHost {
             self.pendingManagedConnectionHost = nil
@@ -332,7 +333,8 @@ struct InitialConnectionSettingsSections: View {
     /// 手动表单只在添加电脑页渲染；设备首页上的扫码/重新配对回落到手动时，由外壳把那一页推出来。
     var onRequestManualConnection: (() -> Void)? = nil
     /// 配对或添加电脑提交成功后的导航收尾（由添加页自动返回上一层，或由独立设置 sheet 自动关闭）。
-    var onPairingCompleted: ((_ opensManagedConnection: Bool) -> Void)? = nil
+    var usesDevicePath = false
+    var onPairingCompleted: ((PendingConnectionPairingCompletion) -> Void)? = nil
     /// 快照容器要的是确定的静态画面：探测结果带时间戳、spinner 取决于网络耗时，都不能进基线。
     /// 同时关掉进入页面时的连接状态核实，快照里的状态就是传入的状态。
     var probesRouteAutomatically = true
@@ -1272,8 +1274,6 @@ struct InitialConnectionSettingsSections: View {
             footer()
         }
         .settingsGroupRowStyle()
-        // 真正的相机 Cover 由 SettingsView 根层呈现，避免 Form.Section 重建后丢失 presenter。
-        .onAppear(perform: configureQRCodeScannerPresentation)
         .confirmationDialog(
             activeRemovalConfirmation?.title ?? L10n.text("ui.confirm_to_delete_connection_credentials"),
             isPresented: removalConfirmationBinding,
@@ -1530,7 +1530,7 @@ struct InitialConnectionSettingsSections: View {
             : .addConnectionProfile
         pendingManualConnectionIntent = nil
         draft.pendingPairingCompletion = nil
-        qrScannerPresentation.request(intent, from: scannerHost)
+        requestScanner(intent)
     }
 
     private func pasteConnectionInfo() {
@@ -1584,8 +1584,9 @@ struct InitialConnectionSettingsSections: View {
         }
     }
 
-    private func configureQRCodeScannerPresentation() {
-        qrScannerPresentation.configure(
+    private func requestScanner(_ intent: ConnectionQRCodeScanIntent) {
+        qrScannerPresentation.request(
+            intent, from: scannerHost,
             onSubmit: { rawValue, intent in
                 // 「扫电脑」入口扫到另一台设备出示的邀请码：按系统相机打开链接处理，
                 // 后续启用和跳转由工作台统一完成，不报成配对失败（#989）。
@@ -1611,10 +1612,7 @@ struct InitialConnectionSettingsSections: View {
         setConnectionAttemptError(nil, route: nil, forAddComputer: false)
         pendingManualConnectionIntent = nil
         draft.pendingPairingCompletion = nil
-        qrScannerPresentation.request(
-            .repairCurrentProfile(expectedProfileID: activeProfileID),
-            from: scannerHost
-        )
+        requestScanner(.repairCurrentProfile(expectedProfileID: activeProfileID))
     }
 
     private func finishQRCodeScannerPresentation() {
@@ -1623,7 +1621,7 @@ struct InitialConnectionSettingsSections: View {
         }
         if let completion = draft.pendingPairingCompletion {
             draft.pendingPairingCompletion = nil
-            onPairingCompleted?(completion.opensManagedConnectionInStack)
+            onPairingCompleted?(completion)
             return
         }
         guard let intent = pendingManualConnectionIntent else {
@@ -1766,7 +1764,7 @@ struct InitialConnectionSettingsSections: View {
             endpoint = appStore.endpoint
             token = appStore.token
             isAddingConnectionProfile = false
-            onPairingCompleted?(false)
+            onPairingCompleted?(.finish)
             guard await refreshCommittedConnection(
                 maxWait: wasConfigured ? 10 : 45,
                 route: currentConnectionRoute ?? attemptedRoute,
@@ -1835,11 +1833,12 @@ struct InitialConnectionSettingsSections: View {
                 wantsMimiRelaySetup: RelayServiceChoice.fromPairingURL(url) == .mimi,
                 mode: mode,
                 isPresentedInSettingsSheet: settingsSheetDismiss != nil,
-                activeProfileID: appStore.activeConnectionProfileID
+                activeProfileID: appStore.activeConnectionProfileID,
+                usesDevicePath: usesDevicePath
             )
-            if completion.opensManagedConnectionInStack {
+            if completion == .managedInScannerStack {
                 qrScannerPresentation.scheduleManagedConnectionOnDismiss()
-            } else if let deferredMimiProfileID = completion.deferredMimiRelaySetupProfileID {
+            } else if case .managedInWorkbench(let deferredMimiProfileID) = completion {
                 // 立即以状态驱动登记后续 Mimi 中转配置，不依赖可能被替换的宿主视图关闭回调；
                 // RootView 与工作台会等待扫码 Cover 的 isCoverPresented 归零后再消费。
                 sessionStore.mimiRelaySetupProfileID = deferredMimiProfileID
@@ -1847,7 +1846,7 @@ struct InitialConnectionSettingsSections: View {
             if isPresentedInScanner {
                 draft.pendingPairingCompletion = completion
             } else {
-                onPairingCompleted?(false)
+                onPairingCompleted?(completion)
             }
             // 二维码在这里已经完成真实连接验证并提交。首屏数据继续后台加载，
             // 不让扫码页额外卡住最多 45 秒，也不要求用户重复扫描配对码。

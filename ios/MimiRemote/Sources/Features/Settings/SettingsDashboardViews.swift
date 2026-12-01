@@ -49,11 +49,15 @@ struct ConnectionSettingsView: View {
                 mode: .deviceHome,
                 onRequestProfileRename: { navigation.profileRenamePresentation.present($0) },
                 onRequestManualConnection: {
-                    navigation.connectionDraft.beginAddingComputer()
-                    isPresentingAddComputerForManualConnection = true
+                    if isDevicesTab {
+                        navigation.devicePath.append(.addComputer)
+                    } else {
+                        navigation.connectionDraft.beginAddingComputer()
+                        isPresentingAddComputerForManualConnection = true
+                    }
                 },
-                onPairingCompleted: { opensManagedConnection in
-                    if !opensManagedConnection, let settingsSheetDismiss {
+                onPairingCompleted: { completion in
+                    if completion != .managedInScannerStack, let settingsSheetDismiss {
                         settingsSheetDismiss()
                     }
                 },
@@ -125,7 +129,7 @@ struct ConnectionSettingsView: View {
         }
         .fullScreenCover(
             item: qrScannerPresentation.presentationBinding(for: .connectionSettings),
-            onDismiss: qrScannerPresentation.didDismiss
+            onDismiss: { qrScannerPresentation.didDismiss(from: .connectionSettings) }
         ) { intent in
             QRCodeScannerSheet(
                 onDismiss: qrScannerPresentation.dismiss,
@@ -264,8 +268,10 @@ struct AddComputerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
     @EnvironmentObject private var themeStore: ThemeStore
+    @EnvironmentObject private var appStore: AppStore
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
     @ObservedObject var navigation: SettingsNavigationState
+    var usesDevicePath = false
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -277,9 +283,12 @@ struct AddComputerView: View {
                 transientPreferences: navigation.transientPreferences,
                 mode: .addComputer,
                 onRequestProfileRename: { navigation.profileRenamePresentation.present($0) },
-                onPairingCompleted: { opensManagedConnection in
-                    if let settingsSheetDismiss {
-                        if !opensManagedConnection {
+                usesDevicePath: usesDevicePath,
+                onPairingCompleted: { completion in
+                    if usesDevicePath {
+                        navigation.finishAddingComputerInDevices(completion, activeProfileID: appStore.activeConnectionProfileID)
+                    } else if let settingsSheetDismiss {
+                        if completion != .managedInScannerStack {
                             settingsSheetDismiss()
                         }
                     } else {
@@ -314,7 +323,7 @@ struct AddComputerView: View {
         }
         .fullScreenCover(
             item: qrScannerPresentation.presentationBinding(for: .addComputer),
-            onDismiss: qrScannerPresentation.didDismiss
+            onDismiss: { qrScannerPresentation.didDismiss(from: .addComputer) }
         ) { intent in
             QRCodeScannerSheet(
                 onDismiss: qrScannerPresentation.dismiss,

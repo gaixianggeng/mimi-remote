@@ -165,20 +165,19 @@ final class ConnectionSettingsDraftTests: XCTestCase {
             isPresentedInSettingsSheet: false,
             activeProfileID: "mac-1"
         )
-        XCTAssertFalse(firstMimiScan.opensManagedConnectionInStack)
-        XCTAssertEqual(firstMimiScan.deferredMimiRelaySetupProfileID, "mac-1")
+        XCTAssertEqual(firstMimiScan, .managedInWorkbench("mac-1"))
 
-        // 工作台添加电脑页扫 Mimi 二维码：退出添加页后由工作台推入中转页，避免返回再落回添加页。
+        // 设备 Tab 添加电脑的路径直接替换为中转页。
         let addComputerMimiScan = PendingConnectionPairingCompletion.resolve(
             wasConfigured: true,
             isPresentedInScanner: true,
             wantsMimiRelaySetup: true,
             mode: .addComputer,
             isPresentedInSettingsSheet: false,
-            activeProfileID: "mac-2"
+            activeProfileID: "mac-2",
+            usesDevicePath: true
         )
-        XCTAssertFalse(addComputerMimiScan.opensManagedConnectionInStack)
-        XCTAssertEqual(addComputerMimiScan.deferredMimiRelaySetupProfileID, "mac-2")
+        XCTAssertEqual(addComputerMimiScan, .managedInDevices("mac-2"))
 
         // 粘贴普通配对链接：直接完成返回，不触发中转配置。
         let addComputerPaste = PendingConnectionPairingCompletion.resolve(
@@ -189,8 +188,7 @@ final class ConnectionSettingsDraftTests: XCTestCase {
             isPresentedInSettingsSheet: false,
             activeProfileID: "mac-2"
         )
-        XCTAssertFalse(addComputerPaste.opensManagedConnectionInStack)
-        XCTAssertNil(addComputerPaste.deferredMimiRelaySetupProfileID)
+        XCTAssertEqual(addComputerPaste, .finish)
 
         // 设置 sheet 中重新配对扫码 Mimi 二维码：在当前栈推出中转页。
         let repairSheetMimiScan = PendingConnectionPairingCompletion.resolve(
@@ -201,16 +199,12 @@ final class ConnectionSettingsDraftTests: XCTestCase {
             isPresentedInSettingsSheet: true,
             activeProfileID: "mac-1"
         )
-        XCTAssertTrue(repairSheetMimiScan.opensManagedConnectionInStack)
-        XCTAssertNil(repairSheetMimiScan.deferredMimiRelaySetupProfileID)
+        XCTAssertEqual(repairSheetMimiScan, .managedInScannerStack)
     }
 
     func testPendingPairingCompletionSurvivesConnectionReloadUntilClearedByNewFlow() {
         let draft = ConnectionSettingsDraft()
-        let completion = PendingConnectionPairingCompletion(
-            opensManagedConnectionInStack: false,
-            deferredMimiRelaySetupProfileID: "mac-2"
-        )
+        let completion = PendingConnectionPairingCompletion.managedInDevices("mac-2")
         draft.pendingPairingCompletion = completion
 
         let didReload = draft.reloadIfConnectionChanged(
@@ -380,13 +374,13 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         // 这里只验证 Cover 生命周期，相机权限由已授权状态固定，避免受系统弹窗干扰。
         let presentation = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
         var dismissCallbackCount = 0
-        presentation.configure(
+        presentation.request(
+            .initialConnection, from: .connectionSettings,
             onSubmit: { _, _ in .accepted("OK") },
             onChooseManualConnection: { _ in },
             onDismiss: { dismissCallbackCount += 1 }
         )
 
-        presentation.request(.initialConnection, from: .connectionSettings)
         XCTAssertEqual(presentation.intent, .initialConnection)
         XCTAssertTrue(presentation.isCoverPresented)
 
@@ -397,7 +391,7 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         XCTAssertEqual(dismissCallbackCount, 0)
 
         // 系统收起动画结束触发 didDismiss 后，Cover 生命周期才真正结束。
-        presentation.didDismiss()
+        presentation.didDismiss(from: .connectionSettings)
         XCTAssertFalse(presentation.isCoverPresented)
         XCTAssertEqual(dismissCallbackCount, 1)
     }
@@ -418,9 +412,70 @@ final class ConnectionSettingsDraftTests: XCTestCase {
         XCTAssertTrue(presentation.isCoverPresented)
         XCTAssertNil(presentation.managedConnectionHost)
 
-        presentation.didDismiss()
+        presentation.didDismiss(from: .connectionSettings)
         XCTAssertFalse(presentation.isCoverPresented)
         XCTAssertEqual(presentation.managedConnectionHost, .connectionSettings)
+    }
+
+    func testDevicesAddOwnsOneNavigationAfterScannerDismissal() {
+        for wantsMimi in [false, true] {
+            let navigation = SettingsNavigationState()
+            navigation.mePath = [.appearance]
+            navigation.devicePath = [.addComputer]
+            let scanner = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+            let completion = PendingConnectionPairingCompletion.resolve(
+                wasConfigured: true, isPresentedInScanner: true, wantsMimiRelaySetup: wantsMimi,
+                mode: .addComputer, isPresentedInSettingsSheet: false, activeProfileID: "mac-2",
+                usesDevicePath: true
+            )
+            var completions = 0
+            scanner.request(.addConnectionProfile, from: .addComputer, onDismiss: {
+                completions += 1
+                navigation.finishAddingComputerInDevices(completion, activeProfileID: "mac-2")
+            })
+            scanner.dismiss()
+            scanner.request(.initialConnection, from: .connectionSettings, onDismiss: { XCTFail("宿主重建不能抢走完成回调") })
+            scanner.didDismiss(from: .connectionSettings)
+            XCTAssertTrue(scanner.isCoverPresented)
+            XCTAssertEqual(navigation.devicePath, [.addComputer])
+            scanner.didDismiss(from: .addComputer)
+            scanner.didDismiss(from: .addComputer)
+            XCTAssertEqual(completions, 1)
+            XCTAssertEqual(navigation.devicePath, wantsMimi ? [.managedConnection] : [])
+            XCTAssertEqual(navigation.mePath, [.appearance])
+        }
+    }
+
+    func testRepairKeepsRequestingPageUntilItsCoverCloses() async {
+        for isSettingsSheet in [false, true] {
+            let scanner = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+            let repair = ConnectionQRCodeScanIntent.repairCurrentProfile(expectedProfileID: "mac-1")
+            var submitted: ConnectionQRCodeScanIntent?
+            var dismissCount = 0
+            scanner.request(repair, from: .connectionSettings, onSubmit: { _, intent in
+                submitted = intent
+                return .accepted("OK")
+            }, onDismiss: { dismissCount += 1 })
+            scanner.request(.addConnectionProfile, from: .addComputer, onSubmit: { _, _ in
+                XCTFail("另一页不能接管已经开始的重新配对")
+                return .rejected("Unexpected request")
+            })
+            _ = await scanner.submit("test", intent: repair)
+            XCTAssertEqual(submitted, repair)
+            let completion = PendingConnectionPairingCompletion.resolve(
+                wasConfigured: true, isPresentedInScanner: true, wantsMimiRelaySetup: true,
+                mode: .deviceHome, isPresentedInSettingsSheet: isSettingsSheet, activeProfileID: "mac-1"
+            )
+            XCTAssertEqual(completion, .managedInScannerStack)
+            scanner.scheduleManagedConnectionOnDismiss()
+            scanner.dismiss()
+            scanner.didDismiss(from: .addComputer)
+            XCTAssertEqual(dismissCount, 0)
+            XCTAssertNil(scanner.managedConnectionHost)
+            scanner.didDismiss(from: .connectionSettings)
+            XCTAssertEqual(dismissCount, 1)
+            XCTAssertEqual(scanner.managedConnectionHost, .connectionSettings)
+        }
     }
 
     func testPendingRelaySetupTriggerTracksScannerCoverLifecycle() {
