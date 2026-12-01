@@ -224,6 +224,7 @@ struct InitialConnectionSettingsSections: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.deviceConnectionPhase) private var deviceConnectionPhase
     @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
     @Environment(\.enterWorkbenchFromInitialSetup) private var enterWorkbenchFromInitialSetup
     @EnvironmentObject private var appStore: AppStore
@@ -408,13 +409,14 @@ struct InitialConnectionSettingsSections: View {
     /// 设备首页是用户看连接状态的地方，进入时重新核实，而不是展示上一次探测留下的结论。
     private func preflightConnectionIfNeeded() async {
         guard probesRouteAutomatically, mode == .deviceHome,
-              appStore.isConfigured, !appStore.requiresRePairing else { return }
+              deviceConnectionPhase == .settled, appStore.isConfigured,
+              devicePresentation.terminalExplanation == nil else { return }
         sessionStore.lastPairingLinkRoute = nil
         _ = await appStore.preflightConnection()
     }
 
     private var automaticRouteProbeState: DeviceRouteProbeState {
-        DeviceRouteProbeState(appStore: appStore, sessionStore: sessionStore)
+        DeviceRouteProbeState(appStore: appStore, presentation: devicePresentation)
     }
 
     /// 切到这台电脑就该直接看到延迟，不必先点刷新；30 秒内已有结果就不重复打扰网络。
@@ -522,10 +524,10 @@ struct InitialConnectionSettingsSections: View {
     /// 线路行：切到这台电脑就能直接看到走哪条路、多少延迟，并原地刷新。
     private func routeStatusRow(tokens: ThemeTokens) -> some View {
         RouteStatusRow(
-            value: routeProbeSummary,
-            isFailed: routeProbeFailed,
-            isBusy: draft.isProbingRoute,
-            isEnabled: appStore.isConfigured
+            value: devicePresentation.pendingRouteTitle ?? routeProbeSummary,
+            isFailed: !devicePresentation.isConnecting && routeProbeFailed,
+            isBusy: !devicePresentation.isConnecting && draft.isProbingRoute,
+            isEnabled: appStore.isConfigured && !devicePresentation.isConnecting
         ) {
             Task { await refreshRouteProbe() }
         }
@@ -536,10 +538,15 @@ struct InitialConnectionSettingsSections: View {
         draft.routeProbeProfileID != nil
             && draft.routeProbeProfileID == appStore.activeConnectionProfileID
             && draft.measuredRouteGeneration == appStore.connectionGeneration
+            && !(appStore.connectionStatus.isConnected && measuredRouteFailed
+                && draft.measuredStatusRevision != appStore.connectionStatusRevision)
     }
 
     private var routeProbeFailed: Bool {
-        guard routeProbeBelongsToActiveProfile else { return false }
+        routeProbeBelongsToActiveProfile && measuredRouteFailed
+    }
+
+    private var measuredRouteFailed: Bool {
         if tailcatController.isEnabled {
             return draft.tailcatRouteProbe.map(ConnectionRouteFormatting.isFailure) ?? false
         }
@@ -658,13 +665,13 @@ struct InitialConnectionSettingsSections: View {
                 HStack(spacing: 6) {
                     computerSubtitle(
                         item,
-                        state: compactConnectionStatusTitle,
+                        state: devicePresentation.title,
                         stateTint: statusColor
                     )
                     .font(themeStore.uiFont(size: profileDetailPointSize))
                     .lineLimit(1)
 
-                    if isDisplayingConnectionProgress {
+                    if devicePresentation.isConnecting {
                         ProgressView()
                             .controlSize(.small)
                     }
@@ -754,33 +761,8 @@ struct InitialConnectionSettingsSections: View {
         .accessibilityIdentifier("settings.profile.\(item.id)")
     }
 
-    /// 卡片上的状态要跟用户的实际体验一致。connectionStatus 是最近一次探测的结论，冷启动
-    /// 首个探测几乎必然失败并遗留 .failed；预热窗口内这只是过程，显示为「连接中」。
-    /// 会话列表和电脑切换菜单用的是同一条判断。
-    private var displayedConnectionStatus: ConnectionStatus {
-        if case .connected = appStore.connectionStatus {
-            return appStore.connectionStatus
-        }
-        if sessionStore.isEstablishingConnection {
-            return .testing
-        }
-        return appStore.connectionStatus
-    }
-
-    /// 卡片主行的 spinner 跟随展示状态；表单提交门禁（isConnectionTesting）仍只看真实探测态。
-    private var isDisplayingConnectionProgress: Bool {
-        if case .testing = displayedConnectionStatus {
-            return true
-        }
-        return false
-    }
-
-    /// 系统状态文案带电脑名（「已连接 Mimi Mac 助手」）；卡片主行上一行就是电脑名，这里只留状态词。
-    private var compactConnectionStatusTitle: String {
-        if case .connected = displayedConnectionStatus {
-            return L10n.text("ui.connected")
-        }
-        return displayedConnectionStatus.title
+    private var devicePresentation: DeviceConnectionPresentation {
+        DeviceConnectionPresentation(appStore: appStore, sessionStore: sessionStore, phase: deviceConnectionPhase)
     }
 
     private func computerGlyph(_ item: ConnectionProfileSettingsItem) -> some View {
@@ -1433,14 +1415,12 @@ struct InitialConnectionSettingsSections: View {
     }
 
     private var statusColor: Color {
-        switch displayedConnectionStatus {
+        switch devicePresentation.status {
         case .connected:
             return themeStore.tokens(for: colorScheme).success
         case .failed:
             return themeStore.tokens(for: colorScheme).warning
-        case .testing:
-            return themeStore.tokens(for: colorScheme).warning
-        case .idle:
+        case .testing, .idle:
             return .secondary
         }
     }
@@ -1498,8 +1478,9 @@ struct InitialConnectionSettingsSections: View {
     private var displayErrorMessage: String? {
         // 预热窗口内卡片显示「连接中」，不能同时贴一条上一轮探测留下的过期错误；
         // 表单自己的错误（localError）不受影响。
-        if localError == nil, sessionStore.isEstablishingConnection {
-            return nil
+        if localError == nil {
+            if let terminal = devicePresentation.terminalExplanation { return terminal }
+            if devicePresentation.isConnecting { return nil }
         }
         if let localError {
             return ConnectionFailureGuidance.friendlyMessage(

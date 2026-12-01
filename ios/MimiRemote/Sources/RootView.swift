@@ -336,6 +336,7 @@ struct RootView: View {
             hostStatusStore.cancel()
             sessionStore.cancelMimiRelay()
         }
+        .environment(\.deviceConnectionPhase, deviceConnectionPhase)
         .environment(\.themeSystemColorScheme, colorScheme)
         .preferredColorScheme(themeStore.preferredColorScheme)
         .tint(tokens.accent)
@@ -398,6 +399,13 @@ struct RootView: View {
         )
     }
 
+    private var deviceConnectionPhase: DeviceConnectionPhase {
+        if needsTailcatRecoveryAfterBackground && (sessionStore.isAppInBackground || foregroundResume.isInFlight) {
+            return .restoringRoute
+        }
+        return hasCompletedInitialBootstrap ? .settled : .startup
+    }
+
     private func bootstrapAndRestoreSelection() async {
         let requestedRoute = workbenchRoute
         let requestedRouteRevision = workbenchRouteRevision
@@ -456,11 +464,37 @@ struct RootView: View {
             await sessionStore.resumeFromForeground()
             return .completed
         }
+        let outcome = await restoreForegroundConnection(recoverTailcat: recoverTailcat)
+        if outcome == .completed {
+            await refreshLockScreenApprovalLifecycle(markFailure: true)
+        }
+        return outcome
+    }
+
+    private func restoreForegroundConnection(recoverTailcat: Bool) async -> ForegroundResumeOutcome {
+        let warmUp = recoverTailcat ? sessionStore.beginConnectionWarmUp() : SessionStore.invalidConnectionWarmUpToken
+        defer { sessionStore.endConnectionWarmUp(warmUp) }
         if recoverTailcat {
+            let scope = appStore.activeHostScope
+            let credentials = appStore.credentialLifecycleGeneration
             let tailcatReady = await tailcatExperimentController
                 .recoverRouteFromForeground(appStore: appStore)
             guard !Task.isCancelled else { return .cancelled }
             guard tailcatReady else {
+                if appStore.activeHostScope == scope, appStore.credentialLifecycleGeneration == credentials,
+                   appStore.connectionTermination == nil,
+                   sessionStore.connectionTermination == nil, !sessionStore.isNetworkUnavailable {
+                    let message: String?
+                    switch tailcatExperimentController.state {
+                    case .failed(let failure): message = failure
+                    case .unavailable, .needsAddress: message = tailcatExperimentController.state.connectionMethodSummary
+                    default: message = nil
+                    }
+                    if let message {
+                        appStore.connectionStatus = .failed(message)
+                        appStore.lastError = message
+                    }
+                }
                 // 保留 needsTailcatRecoveryAfterBackground，下一次 .active 继续重试。
                 // Tailcat 未就绪时 endpoint 被锁到不可用的 loopback，恢复只会本机失败。
                 await sessionStore.resumeFromForeground()
@@ -469,8 +503,15 @@ struct RootView: View {
             needsTailcatRecoveryAfterBackground = false
         }
         guard !Task.isCancelled else { return .cancelled }
-        await sessionStore.resumeFromForeground()
-        await refreshLockScreenApprovalLifecycle(markFailure: true)
+        if recoverTailcat, !appStore.connectionStatus.isConnected, !sessionStore.isNetworkUnavailable,
+           sessionStore.connectionTermination == nil, !appStore.requiresRePairing {
+            // 列表恢复与验证并行；用户停在设备页时也能用新的网关结果结束等待。
+            async let verified = appStore.preflightConnection()
+            await sessionStore.resumeFromForeground()
+            _ = await verified
+        } else {
+            await sessionStore.resumeFromForeground()
+        }
         return .completed
     }
 

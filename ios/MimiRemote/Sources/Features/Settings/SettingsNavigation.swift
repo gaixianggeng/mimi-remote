@@ -1,16 +1,66 @@
 import SwiftUI
 
+/// RootView 在第一帧就知道本场景即将恢复已配对电脑，不必等异步任务写入探测状态。
+enum DeviceConnectionPhase: EnvironmentKey {
+    case startup, restoringRoute, settled
+    static let defaultValue = Self.settled
+}
+
+extension EnvironmentValues {
+    var deviceConnectionPhase: DeviceConnectionPhase {
+        get { self[DeviceConnectionPhase.self] }
+        set { self[DeviceConnectionPhase.self] = newValue }
+    }
+}
+
+struct DeviceConnectionPresentation {
+    let status: ConnectionStatus
+    let title: String
+    let terminalExplanation: String?
+
+    var isConnecting: Bool { status == .testing }
+    var pendingRouteTitle: String? { isConnecting ? L10n.text("ui.waiting") : nil }
+
+    @MainActor
+    init(appStore: AppStore, sessionStore: SessionStore, phase: DeviceConnectionPhase) {
+        if let termination = appStore.connectionTermination ?? sessionStore.connectionTermination {
+            status = .failed(termination.message)
+            title = termination.title
+            terminalExplanation = termination.message
+        } else if sessionStore.isNetworkUnavailable {
+            let message = L10n.text("ui.error_offline")
+            status = .failed(message)
+            title = L10n.text("ui.offline")
+            terminalExplanation = message
+        } else {
+            terminalExplanation = nil
+            let hasSavedHost = appStore.activeConnectionProfile != nil
+            if hasSavedHost && phase == .restoringRoute {
+                // 后台之前的 .connected 对本次恢复还不是证据。
+                status = .testing
+            } else if appStore.connectionStatus.isConnected {
+                status = appStore.connectionStatus
+            } else if sessionStore.isEstablishingConnection || (hasSavedHost && phase == .startup) {
+                status = .testing
+            } else {
+                status = appStore.connectionStatus
+            }
+            title = status.isConnected ? L10n.text("ui.connected") : status.title
+        }
+    }
+}
+
 struct DeviceRouteProbeState: Equatable {
     let scope: ConnectionProbeScope
     let isConnected: Bool
     let waitsForConnection: Bool
 
     @MainActor
-    init(appStore: AppStore, sessionStore: SessionStore) {
+    init(appStore: AppStore, presentation: DeviceConnectionPresentation) {
         scope = ConnectionProbeScope(appStore)
-        isConnected = appStore.connectionStatus.isConnected
-        waitsForConnection = (appStore.isTailcatExperimentModeEnabled && appStore.tailcatExperimentEndpoint == nil)
-            || (sessionStore.isEstablishingConnection && !isConnected)
+        isConnected = presentation.status.isConnected
+        waitsForConnection = presentation.isConnecting || presentation.terminalExplanation != nil
+            || (appStore.isTailcatExperimentModeEnabled && appStore.tailcatExperimentEndpoint == nil)
     }
 }
 
@@ -159,6 +209,7 @@ final class ConnectionSettingsDraft: ObservableObject {
     var isProbingRoute: Bool { activeRouteProbeID != nil }
     private var routeProbeTask: Task<Void, Never>?
     var measuredRouteGeneration: Int?
+    var measuredStatusRevision: UInt64?
     @Published var tailcatRouteProbe: TailcatPathDiagnostic?
     @Published var fallbackRouteProbe: FallbackRouteProbe?
     @Published var routeProbeProfileID: String?
@@ -183,6 +234,7 @@ final class ConnectionSettingsDraft: ObservableObject {
         let task = Task { @MainActor in
             await previous?.value
             guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return }
+            let revision = appStore.connectionStatusRevision
             guard let measurement = await measure(), !Task.isCancelled,
                   scope == ConnectionProbeScope(appStore) else { return }
             switch measurement {
@@ -191,6 +243,7 @@ final class ConnectionSettingsDraft: ObservableObject {
             }
             routeProbeProfileID = appStore.activeConnectionProfileID
             measuredRouteGeneration = scope.routeGeneration
+            measuredStatusRevision = revision
         }
         routeProbeTask = task
         activeRouteProbeID = id

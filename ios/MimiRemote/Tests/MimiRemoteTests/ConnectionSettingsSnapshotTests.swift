@@ -49,6 +49,19 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
     }
 
+    func testSavedComputerStartsConnectingWithStaleHTTPFailure() {
+        assertConnectionSettings(
+            profiles: [makeProfile(
+                id: "test-mac", name: "测试电脑", endpoint: "http://100.64.0.10:8787",
+                dnsName: "test.tail.example.ts.net", deviceName: "test", platform: .apple
+            )], width: 393, height: 852, connectionStatus: .failed("HTTP 请求失败"),
+            routeProbe: FallbackRouteProbe(
+                checkedAt: Date(), pathKind: .direct, relayRegion: nil, httpMillis: nil, succeeded: false
+            ),
+            phase: .startup, named: "saved-computer-connecting"
+        )
+    }
+
     func testSingleUnavailableConnectionKeepsRecoveryActionsVisible() {
         assertConnectionSettings(
             profiles: [
@@ -188,6 +201,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         colorScheme: ColorScheme = .light,
         connectionStatus: ConnectionStatus? = nil,
         routeProbe: FallbackRouteProbe? = nil,
+        phase: DeviceConnectionPhase = .settled,
         named name: String,
         file: StaticString = #file,
         testName: String = #function,
@@ -201,9 +215,13 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         // 线路自动探测依赖网络耗时且结果带时间戳，快照里必须关掉，让线路行停在「未检测」；
         // 需要看线路结论时直接给草稿塞一条记在当前电脑名下的探测结果。
         let navigation = SettingsNavigationState()
+        if phase == .startup, case .failed(let message) = connectionStatus {
+            fixture.appStore.lastError = message
+        }
         if let routeProbe {
             navigation.connectionDraft.routeProbeProfileID = profiles.first?.id
             navigation.connectionDraft.measuredRouteGeneration = fixture.appStore.connectionGeneration
+            navigation.connectionDraft.measuredStatusRevision = fixture.appStore.connectionStatusRevision
             navigation.connectionDraft.fallbackRouteProbe = routeProbe
         }
         let view = ConnectionSettingsView(
@@ -223,10 +241,30 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             storeKit: LiveManagedConnectionStoreKitClient(),
             entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
         ))
+        .environment(\.deviceConnectionPhase, phase)
         .environment(\.colorScheme, colorScheme)
         .environment(\.dynamicTypeSize, dynamicTypeSize)
         .frame(width: width, height: height)
 
+        if phase == .startup {
+            let image = Snapshotting<AnyView, UIImage>.wait(
+                for: 0.5, on: .image(drawHierarchyInKeyWindow: true, precision: 0.98, layout: .fixed(width: width, height: height))
+            )
+            let presentation = DeviceConnectionPresentation(appStore: fixture.appStore, sessionStore: fixture.sessionStore, phase: phase)
+            XCTAssertEqual(presentation.title, "连接中")
+            XCTAssertEqual(presentation.pendingRouteTitle, "等待中")
+            XCTAssertNil(presentation.terminalExplanation)
+            let rendered = expectation(description: "实际设备卡片已渲染")
+            image.snapshot(AnyView(view)).run { snapshot in
+                let attachment = XCTAttachment(image: snapshot)
+                attachment.name = name
+                attachment.lifetime = .keepAlways
+                self.add(attachment)
+                rendered.fulfill()
+            }
+            wait(for: [rendered], timeout: 5)
+            return
+        }
         if let failure = verifySnapshot(
             of: view,
             as: .wait(
