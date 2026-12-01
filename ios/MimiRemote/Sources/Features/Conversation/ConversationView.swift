@@ -21,6 +21,7 @@ struct ConversationView: View {
     @State private var measuredTopStatusHeight: CGFloat = 0
     @State private var showingWriterConflictSharedGuide = false
     @State private var writerConflictSharedGuideOriginLease: HostSessionLease?
+    @State private var imageGalleryPresentation: ScopedImageGalleryPresentation?
     private let initialGoalStatusExpanded: Bool
 
     init(initialGoalStatusExpanded: Bool = false) {
@@ -95,6 +96,9 @@ struct ConversationView: View {
                     deepensTopScrollEdge: usesCompactNavigation && !usesFloatingCapsuleHeader,
                     hidesBottomScrollEdge: composerChromeUnderlay.hidesBottomScrollEdge
                 )
+                .environment(\.presentConversationImageGallery) { presentation in
+                    imageGalleryPresentation = ScopedImageGalleryPresentation(selection: presentation, hostScope: sessionStore.appStore.activeHostScope)
+                }
             }
             // 测量层必须先占满 NavigationStack 实际分配的详情列，再把结果回写给
             // ConversationLayout。若跟随 List / Composer 的 intrinsic width 收缩，
@@ -178,6 +182,12 @@ struct ConversationView: View {
                     ),
                     hostPlatform: sessionStore.activeHostPlatform
                 )
+            }
+            .fullScreenCover(item: $imageGalleryPresentation) { presentation in
+                ConversationImageGalleryViewer(presentation: presentation, sessionStore: sessionStore) {
+                    imageGalleryPresentation = nil
+                }
+                .presentationBackground(.clear)
             }
         }
     }

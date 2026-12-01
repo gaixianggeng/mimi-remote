@@ -1488,6 +1488,11 @@ enum ConversationFileReferenceDetector {
         references(in: text, limit: limit, allowedExtensions: imageExtensions)
     }
 
+    static func isImagePath(_ path: String) -> Bool {
+        let ext = URL(fileURLWithPath: path).pathExtension.lowercased()
+        return imageExtensions.contains(ext)
+    }
+
     private static func references(
         in text: String,
         limit: Int,

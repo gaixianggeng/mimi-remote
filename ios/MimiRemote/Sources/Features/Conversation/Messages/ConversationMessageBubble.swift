@@ -4,6 +4,7 @@ import SwiftUI
 struct ConversationMessageContent: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
     let message: ConversationMessage
     let layout: ConversationLayout
     let skills: [SkillCapability]
@@ -204,16 +205,22 @@ struct ConversationMessageContent: View {
         } else if shouldRenderMarkdownMessage {
             let plan = MessageRenderPlanCache.shared.plan(for: message, rendering: presentationContent)
             let references = fileReferences(renderedBlocks: plan.blocks)
+            let context = ConversationImageGalleryCollector.context(from: plan.blocks, fileReferences: references)
             if references.isEmpty {
-                markdownContent(plan: plan, style: style)
+                markdownContent(plan: plan, style: style, context: context)
             } else {
                 VStack(alignment: .leading, spacing: style.blockSpacing) {
-                    markdownContent(plan: plan, style: style)
+                    markdownContent(plan: plan, style: style, context: context)
                     FileReferencePreviewStrip(
                         references: references,
                         previewingPath: previewingPath,
                         previewError: previewError,
                         onPreview: { reference in
+                            if let presentConversationImageGallery,
+                               let presentation = context.presentation(forFilePath: reference.path) {
+                                presentConversationImageGallery(presentation)
+                                return
+                            }
                             Task { await preview(reference) }
                         }
                     )
@@ -227,17 +234,20 @@ struct ConversationMessageContent: View {
 
     private func userImageContent(style: MarkdownStyle) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let text = userImageText
+        let plan = userMarkdownPlan(for: text)
+        let sources = userImageSources
+        let context = ConversationImageGalleryCollector.context(from: plan?.blocks ?? [], userImages: sources)
         return VStack(alignment: .trailing, spacing: 8) {
-            let text = userImageText
             if !text.isEmpty {
-                userTextContent(text, style: style)
+                userTextContent(text, plan: plan, style: style, context: context)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(tokens.userBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
 
-            userImageGallery(style: style)
+            userImageGallery(sources: sources, style: style, context: context)
 
             userPayloadAccessories(style: style)
 
@@ -252,7 +262,9 @@ struct ConversationMessageContent: View {
     }
 
     @ViewBuilder
-    private func userImageGallery(style: MarkdownStyle) -> some View {
+    private func userImageGallery(
+        sources: [ConversationImageSource], style: MarkdownStyle, context: ConversationImageGalleryContext
+    ) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
         // 图片网格位于用户气泡之外；加载/失败状态必须使用页面中性表面，
         // 避免气泡语义色渗入独立媒体状态卡。
@@ -262,7 +274,7 @@ struct ConversationMessageContent: View {
             fontScale: themeStore.fontScale,
             tokens: tokens
         )
-        if userImageSources.count > 1 {
+        if sources.count > 1 {
             LazyVGrid(
                 columns: [
                     GridItem(.flexible(), spacing: 8),
@@ -271,7 +283,7 @@ struct ConversationMessageContent: View {
                 alignment: .trailing,
                 spacing: 8
             ) {
-                ForEach(userImageSources) { source in
+                ForEach(Array(sources.enumerated()), id: \.offset) { index, source in
                     ConversationImagePreview(
                         source: source,
                         title: nil,
@@ -279,14 +291,15 @@ struct ConversationMessageContent: View {
                         statusStyle: statusStyle,
                         maxHeight: 208,
                         showsCaption: false,
-                        fillsAvailableWidth: true
+                        fillsAvailableWidth: true,
+                        galleryPresentationOverride: context.presentation(forRawIndex: index)
                     )
                     .frame(height: 220, alignment: .center)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
-            ForEach(userImageSources) { source in
+            ForEach(Array(sources.enumerated()), id: \.offset) { index, source in
                 // 单图按图片实际渲染尺寸收缩媒体卡，并继续保持用户消息的右侧语义。
                 ConversationImagePreview(
                     source: source,
@@ -296,7 +309,8 @@ struct ConversationMessageContent: View {
                     maxHeight: 320,
                     showsCaption: false,
                     contentAlignment: .trailing,
-                    contentSizedMaxWidth: layout.userBubbleMaxWidth
+                    contentSizedMaxWidth: layout.userBubbleMaxWidth,
+                    galleryPresentationOverride: context.presentation(forRawIndex: index)
                 )
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
@@ -304,8 +318,10 @@ struct ConversationMessageContent: View {
     }
 
     @ViewBuilder
-    private func markdownContent(plan: MessageRenderPlan, style: MarkdownStyle) -> some View {
-        MessageMarkdownBody(blocks: plan.blocks, style: style, fillsWidth: message.role == .assistant)
+    private func markdownContent(
+        plan: MessageRenderPlan, style: MarkdownStyle, context: ConversationImageGalleryContext?
+    ) -> some View {
+        MessageMarkdownBody(blocks: plan.blocks, style: style, fillsWidth: message.role == .assistant, galleryContext: context)
     }
 
     private var isAssistantDocument: Bool {
@@ -351,18 +367,24 @@ struct ConversationMessageContent: View {
         VStack(alignment: .leading, spacing: 9) {
             let text = structuredPayloadText
             if !text.isEmpty {
-                userTextContent(text, style: style)
+                userTextContent(text, plan: userMarkdownPlan(for: text), style: style)
             }
             userPayloadAccessories(style: style)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    private func userMarkdownPlan(for text: String) -> MessageRenderPlan? {
+        guard ConversationMarkdownPresentation.containsLink(in: text) else { return nil }
+        return MessageRenderPlanCache.shared.plan(for: message, rendering: text)
+    }
+
     @ViewBuilder
-    private func userTextContent(_ text: String, style: MarkdownStyle) -> some View {
-        if ConversationMarkdownPresentation.containsLink(in: text) {
-            let plan = MessageRenderPlanCache.shared.plan(for: message, rendering: text)
-            markdownContent(plan: plan, style: style)
+    private func userTextContent(
+        _ text: String, plan: MessageRenderPlan?, style: MarkdownStyle, context: ConversationImageGalleryContext? = nil
+    ) -> some View {
+        if let plan {
+            markdownContent(plan: plan, style: style, context: context)
         } else {
             MessagePlainText(text: text, style: style)
         }
