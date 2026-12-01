@@ -32,7 +32,10 @@ actor TailcatLocalProbeGate {
     }
 }
 
-enum TailcatRuntimeStubError: Error, Equatable {
+enum TailcatRuntimeStubError: LocalizedError, Equatable {
+    var errorDescription: String? { self == .timedOut ? "context deadline exceeded" : nil }
+
+    case timedOut
     case startFailed
     case unhealthy
     case closeFailed

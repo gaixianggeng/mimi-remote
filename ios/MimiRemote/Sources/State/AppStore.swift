@@ -56,7 +56,7 @@ final class AppStore: ObservableObject {
     private let hostSwitchPreparationTimeout: TimeInterval
     private let usesDefaultRouteProbe: Bool
     var ephemeralLocalProfileID: String?
-    private var isConnectionPreflightRunning = false
+    private var runningPreflight: ConnectionProbeScope?
     /// Tailcat 隧道已建好但请求仍失败时通知连接诊断；不参与连接决策。
     var onTailcatPreflightFailure: ((Error) -> Void)?
     private var automaticSettingsConnectionTestState: AutomaticSettingsConnectionTestState = .pending
@@ -87,7 +87,7 @@ final class AppStore: ObservableObject {
         }
     }
     private var credentialSuspensionTask: Task<Void, Never>?
-    private var credentialLifecycleGeneration: UInt64 = 0
+    private(set) var credentialLifecycleGeneration: UInt64 = 0
     // 仅由 AppStoreCapabilities extension 使用，用 generation 拒绝迟到的协商响应。
     var capabilityNegotiationGeneration: UInt64 = 0
 #if DEBUG
@@ -1238,8 +1238,12 @@ final class AppStore: ObservableObject {
 #if DEBUG
         if debugLaunchConfiguration.applyStoreScreenshotConnectionState(status: &connectionStatus, lastError: &lastError) { return true }
 #endif
+        let scope = ConnectionProbeScope(self)
+        guard scope.canVerify(self) else { return false }
         let usesTailcatExperiment = isTailcatExperimentModeEnabled
         if usesTailcatExperiment, tailcatExperimentEndpoint == nil {
+            // 启动准备拥有这段窗口，后台自动探测不能把尚未建立的本地端口当成故障。
+            guard force else { return false }
             let error = URLError(.notConnectedToInternet)
             connectionStatus = .failed(error.localizedDescription)
             lastError = error.localizedDescription
@@ -1249,15 +1253,14 @@ final class AppStore: ObservableObject {
         let localAvailable = usesTailcatExperiment || !shouldProbeLocal
             ? false
             : await detectLocalAgent(force: force)
+        guard scope.canVerify(self) else { return false }
         if !force, case .connected = connectionStatus {
             return true
         }
         // RootView 和设置页可能同时触发；只保留一次探测，避免重复建立 WebSocket。
-        guard !isConnectionPreflightRunning else {
-            return false
-        }
-        isConnectionPreflightRunning = true
-        defer { isConnectionPreflightRunning = false }
+        guard runningPreflight != scope else { return false }
+        runningPreflight = scope
+        defer { if runningPreflight == scope { runningPreflight = nil } }
 
         guard isConfigured else {
             guard localAvailable else {
@@ -1268,10 +1271,11 @@ final class AppStore: ObservableObject {
             connectionStatus = .testing
             lastError = nil
             do {
-                try await connectToLocalAgentWithAutomaticPairing()
+                try await connectToLocalAgentWithAutomaticPairing(scope: scope)
                 return true
             } catch {
-                if Task.isCancelled || error is CancellationError {
+                guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
+                if Self.isConnectionProbeCancellation(error) {
                     restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
                     return false
                 }
@@ -1330,20 +1334,13 @@ final class AppStore: ObservableObject {
         var configuredRouteError: Error?
         for candidate in candidates {
             do {
-                try await routeProbe(candidate.endpoint, token, candidate.timeout)
-                if candidate.route == .configured || candidate.route == .tailcat,
-                   let profile = activeConnectionProfile {
-                    try await validateConnectionCandidateIdentityAndRefreshHostMetadata(
-                        from: candidate.endpoint,
-                        profileID: profile.id,
-                        expectedRevision: profile.revision,
-                        expectedInstallationID: profile.installationID,
-                        profileName: profile.displayName,
-                        token: token,
-                        timeout: routeProbeTimeout,
-                        versionProbe: routeVersionProbe
-                    )
-                }
+                try await verifyPreflightCandidate(
+                    endpoint: candidate.endpoint, route: candidate.route, token: token,
+                    timeout: candidate.timeout, identityTimeout: routeProbeTimeout,
+                    retryTransient: usesTailcatExperiment && !force,
+                    scope: scope, snapshot: probeSnapshot, probe: routeProbe, versionProbe: routeVersionProbe
+                )
+                guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
                 // 身份校验必须先于发布 active route；否则 DNSName 被复用时会短暂连接到错误主机。
                 activateConnectionRoute(candidate.route, endpoint: candidate.endpoint)
                 connectionTermination = nil
@@ -1351,7 +1348,8 @@ final class AppStore: ObservableObject {
                 lastError = nil
                 return true
             } catch {
-                if Task.isCancelled || error is CancellationError {
+                guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
+                if Self.isConnectionProbeCancellation(error) {
                     restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
                     return false
                 }
@@ -1360,17 +1358,22 @@ final class AppStore: ObservableObject {
                 if candidate.route == .configured ||
                     AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
                     AgentAPIClient.normalizedEndpoint(normalizedEndpoint) {
-                    configuredRouteError = error
+                    // DNS 身份不匹配后仍可验证 IP，但后续超时不能覆盖确定的身份或鉴权错误。
+                    if configuredRouteError.map(Self.isTransientGatewayProbeFailure) != false
+                        || !Self.isTransientGatewayProbeFailure(error) {
+                        configuredRouteError = error
+                    }
                 }
             }
         }
 
         if !usesTailcatExperiment, localAvailable {
             do {
-                try await connectToLocalAgentWithAutomaticPairing()
+                try await connectToLocalAgentWithAutomaticPairing(scope: scope)
                 return true
             } catch {
-                if Task.isCancelled || error is CancellationError {
+                guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
+                if Self.isConnectionProbeCancellation(error) {
                     restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
                     return false
                 }
@@ -1379,10 +1382,12 @@ final class AppStore: ObservableObject {
             }
         }
 
-        if !usesTailcatExperiment {
-            resetConnectionRoute()
-        }
+        guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
         let finalError = configuredRouteError ?? URLError(.cannotConnectToHost)
+        if connectionStatus.isConnected, Self.isTransientGatewayProbeFailure(finalError) {
+            return true
+        }
+        if !usesTailcatExperiment { resetConnectionRoute() }
         if !usesTailcatExperiment, acceptsCredentialInvalidation(finalError) {
             markCredentialsInvalid()
             return false
@@ -1867,22 +1872,11 @@ final class AppStore: ObservableObject {
         }
     }
 
-    private static func defaultLocalAgentProbe(endpoint: String, timeout: TimeInterval) async throws {
-        _ = try await AgentAPIClient(endpoint: endpoint, token: "").health(timeout: timeout)
-    }
-
-    private static func defaultLocalAgentPairingClaim(endpoint: String, timeout: TimeInterval) async throws -> String {
-        let response = try await AgentAPIClient(endpoint: endpoint, token: "").claimLocalPairing(timeout: timeout)
-        let claimedToken = response.token.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !claimedToken.isEmpty else {
-            throw PairingLinkError.missingToken
-        }
-        return claimedToken
-    }
-
-    private func connectToLocalAgentWithAutomaticPairing() async throws {
+    private func connectToLocalAgentWithAutomaticPairing(scope: ConnectionProbeScope) async throws {
         let timeout = min(routeProbeTimeout, 2)
         let rawClaimedToken = try await localAgentPairingClaim(localAgentEndpoint, timeout)
+        try Task.checkCancellation()
+        guard scope.canVerify(self) else { throw CancellationError() }
         let claimedToken = rawClaimedToken.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !claimedToken.isEmpty else {
             throw PairingLinkError.missingToken
@@ -1898,6 +1892,8 @@ final class AppStore: ObservableObject {
             // 本机直连指向的就是当前设备，「这台电脑」比读到的设备名更准确。
             adoptsHostDeviceName: false
         )
+        try Task.checkCancellation()
+        guard scope.canVerify(self) else { throw CancellationError() }
         _ = try await commitConnectionSettings(prepared)
         activateConnectionRoute(.local, endpoint: localAgentEndpoint)
         connectionTermination = nil

@@ -457,7 +457,7 @@ actor CodexAppServerSessionRuntime {
         // Codex 探针使用无名短连接，既不接管正式会话，也不占常驻 broker 槽位。
         let gatewayURL = try gatewayURL(from: config, purpose: .probe)
         let probe = CodexAppServerConnection(transport: transportFactory())
-        try await probe.connect(url: gatewayURL, token: token)
+        try await probe.connect(url: gatewayURL, token: token, initializeTimeout: requestTimeout)
         await probe.disconnect()
     }
 

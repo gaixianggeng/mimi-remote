@@ -195,62 +195,18 @@ struct RootView: View {
             }
 #endif
             // Tailcat 本地转发必须先于首批 REST/WebSocket client 建立；关闭实验时此调用立即返回。
-            let tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore)
+            let tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore, forStartup: true)
             guard !tailcatExperimentController.isEnabled || tailcatReady else { return }
 #if targetEnvironment(macCatalyst)
             // Catalyst 先完成本机选路，再创建首批 REST/WebSocket client；否则并行 bootstrap
             // 可能已经拿 Tailscale 地址建好 runtime，导致本次启动无法真正切到 loopback。
             await appStore.preflightConnection()
-#endif
-            let requestedRoute = workbenchRoute
-            let requestedRouteRevision = workbenchRouteRevision
-            let requestedSnapshot = decodedSessionRestoreSnapshot
-            await sessionStore.bootstrap()
-
-            guard workbenchRoute == requestedRoute,
-                  workbenchRouteRevision == requestedRouteRevision else {
-                return
-            }
-            guard requestedRoute.detailSessionID != nil else {
-                return
-            }
-            guard let requestedSnapshot else {
-                // endpoint 或快照失效时安全回到列表，但不能覆盖 bootstrap 期间产生的新导航。
-                setWorkbenchRoute(.sessions)
-                return
-            }
-
-            let restoreLease = sessionStore.currentSelectionLease()
-            let restoredSession = await sessionStore.resolveSessionForRestore(requestedSnapshot)
-            guard workbenchRoute == requestedRoute,
-                  workbenchRouteRevision == requestedRouteRevision,
-                  sessionStore.isSelectionLeaseCurrent(restoreLease) else {
-                return
-            }
-            guard let restoredSession else {
-                setWorkbenchRoute(.sessions)
-                return
-            }
-            _ = await sessionStore.selectSession(
-                restoredSession,
-                reason: .restoration,
-                ifCurrent: restoreLease
-            )
-        }
-        .task {
-            guard !appStore.hasNoConfiguredHost else { return }
-            // SwiftUI 不保证兄弟 .task 的执行顺序，所以这条 preflight 必须自己持有一份预热窗口，
-            // 不能依赖上面的启动任务先抢到令牌；否则它的首次失败仍会抢先发布 .failed。
-            // 预热是引用计数的，两条链路各持有一份不会互相提前关窗。
-            let warmUpToken = sessionStore.beginConnectionWarmUp()
-            defer { sessionStore.endConnectionWarmUp(warmUpToken) }
-            let tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore)
-            guard !tailcatExperimentController.isEnabled || tailcatReady else { return }
-#if targetEnvironment(macCatalyst)
-            // 已在上面的有序启动任务中完成。
+            await bootstrapAndRestoreSelection()
 #else
-            // 冷启动先并行探测真实控制面和 WebSocket，设置页无需用户手动测试即可看到连接状态。
-            await appStore.preflightConnection()
+            async let verified = appStore.preflightConnection()
+            await bootstrapAndRestoreSelection()
+            hasCompletedInitialBootstrap = true
+            _ = await verified
 #endif
         }
         .task(id: lockScreenApprovalRoutingTaskID) {
@@ -380,6 +336,7 @@ struct RootView: View {
             hostStatusStore.cancel()
             sessionStore.cancelMimiRelay()
         }
+        .environment(\.deviceConnectionPhase, deviceConnectionPhase)
         .environment(\.themeSystemColorScheme, colorScheme)
         .preferredColorScheme(themeStore.preferredColorScheme)
         .tint(tokens.accent)
@@ -442,6 +399,50 @@ struct RootView: View {
         )
     }
 
+    private var deviceConnectionPhase: DeviceConnectionPhase {
+        if needsTailcatRecoveryAfterBackground && (sessionStore.isAppInBackground || foregroundResume.isInFlight) {
+            return .restoringRoute
+        }
+        return hasCompletedInitialBootstrap ? .settled : .startup
+    }
+
+    private func bootstrapAndRestoreSelection() async {
+        let requestedRoute = workbenchRoute
+        let requestedRouteRevision = workbenchRouteRevision
+        let requestedSnapshot = decodedSessionRestoreSnapshot
+        await sessionStore.bootstrap()
+
+        guard workbenchRoute == requestedRoute,
+              workbenchRouteRevision == requestedRouteRevision else {
+            return
+        }
+        guard requestedRoute.detailSessionID != nil else {
+            return
+        }
+        guard let requestedSnapshot else {
+            // endpoint 或快照失效时安全回到列表，但不能覆盖 bootstrap 期间产生的新导航。
+            setWorkbenchRoute(.sessions)
+            return
+        }
+
+        let restoreLease = sessionStore.currentSelectionLease()
+        let restoredSession = await sessionStore.resolveSessionForRestore(requestedSnapshot)
+        guard workbenchRoute == requestedRoute,
+              workbenchRouteRevision == requestedRouteRevision,
+              sessionStore.isSelectionLeaseCurrent(restoreLease) else {
+            return
+        }
+        guard let restoredSession else {
+            setWorkbenchRoute(.sessions)
+            return
+        }
+        _ = await sessionStore.selectSession(
+            restoredSession,
+            reason: .restoration,
+            ifCurrent: restoreLease
+        )
+    }
+
     /// 前台恢复链路本体。每一步失败都要返回明确结论，而不是提前 return 让调用方猜。
     private func performForegroundResume(recoverTailcat: Bool) async -> ForegroundResumeOutcome {
         await lockScreenApprovalStore.reconcileDeliveredNotifications()
@@ -463,11 +464,37 @@ struct RootView: View {
             await sessionStore.resumeFromForeground()
             return .completed
         }
+        let outcome = await restoreForegroundConnection(recoverTailcat: recoverTailcat)
+        if outcome == .completed {
+            await refreshLockScreenApprovalLifecycle(markFailure: true)
+        }
+        return outcome
+    }
+
+    private func restoreForegroundConnection(recoverTailcat: Bool) async -> ForegroundResumeOutcome {
+        let warmUp = recoverTailcat ? sessionStore.beginConnectionWarmUp() : SessionStore.invalidConnectionWarmUpToken
+        defer { sessionStore.endConnectionWarmUp(warmUp) }
         if recoverTailcat {
+            let scope = appStore.activeHostScope
+            let credentials = appStore.credentialLifecycleGeneration
             let tailcatReady = await tailcatExperimentController
                 .recoverRouteFromForeground(appStore: appStore)
             guard !Task.isCancelled else { return .cancelled }
             guard tailcatReady else {
+                if appStore.activeHostScope == scope, appStore.credentialLifecycleGeneration == credentials,
+                   appStore.connectionTermination == nil,
+                   sessionStore.connectionTermination == nil, !sessionStore.isNetworkUnavailable {
+                    let message: String?
+                    switch tailcatExperimentController.state {
+                    case .failed(let failure): message = failure
+                    case .unavailable, .needsAddress: message = tailcatExperimentController.state.connectionMethodSummary
+                    default: message = nil
+                    }
+                    if let message {
+                        appStore.connectionStatus = .failed(message)
+                        appStore.lastError = message
+                    }
+                }
                 // 保留 needsTailcatRecoveryAfterBackground，下一次 .active 继续重试。
                 // Tailcat 未就绪时 endpoint 被锁到不可用的 loopback，恢复只会本机失败。
                 await sessionStore.resumeFromForeground()
@@ -476,8 +503,15 @@ struct RootView: View {
             needsTailcatRecoveryAfterBackground = false
         }
         guard !Task.isCancelled else { return .cancelled }
-        await sessionStore.resumeFromForeground()
-        await refreshLockScreenApprovalLifecycle(markFailure: true)
+        if recoverTailcat, !appStore.connectionStatus.isConnected, !sessionStore.isNetworkUnavailable,
+           sessionStore.connectionTermination == nil, !appStore.requiresRePairing {
+            // 列表恢复与验证并行；用户停在设备页时也能用新的网关结果结束等待。
+            async let verified = appStore.preflightConnection()
+            await sessionStore.resumeFromForeground()
+            _ = await verified
+        } else {
+            await sessionStore.resumeFromForeground()
+        }
         return .completed
     }
 

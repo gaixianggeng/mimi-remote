@@ -308,9 +308,41 @@ final class TailcatExperimentController: ObservableObject {
         var previousFreeAddress: String? = nil
     }
 
-    private struct RoutePreparation {
+    /// 唯一的任务负责启动、发布和回收代理；每个窗口只持有一份等待权。
+    private final class RoutePreparation: @unchecked Sendable {
         let id: UUID
-        let task: Task<Result<String, Error>, Never>
+        let generation: UInt64
+        let scope: ConnectionProbeScope
+        let task: Task<ConnectionProbeScope?, Never>
+        private let lock = NSLock()
+        private var waiters: Set<UUID> = []
+
+        init(id: UUID, generation: UInt64, scope: ConnectionProbeScope, task: Task<ConnectionProbeScope?, Never>) {
+            self.id = id
+            self.generation = generation
+            self.scope = scope
+            self.task = task
+        }
+
+        var waiterCount: Int { lock.withLock { waiters.count } }
+
+        func value() async -> ConnectionProbeScope? {
+            let id = UUID()
+            _ = lock.withLock { waiters.insert(id) }
+            defer { release(id, cancelled: false) }
+            return await withTaskCancellationHandler {
+                let result = await task.value
+                return Task.isCancelled ? nil : result
+            } onCancel: {
+                self.release(id, cancelled: true)
+            }
+        }
+
+        private func release(_ id: UUID, cancelled: Bool) {
+            lock.withLock {
+                if waiters.remove(id) != nil, cancelled, waiters.isEmpty { task.cancel() }
+            }
+        }
     }
 
     private let defaults: UserDefaults
@@ -326,6 +358,9 @@ final class TailcatExperimentController: ObservableObject {
     private let networkKind: () -> TailcatConnectionFailure.NetworkKind
     private var generation: UInt64 = 0
     private var preparationTask: RoutePreparation?
+#if DEBUG
+    var routePreparationWaiterCountForTesting: Int { preparationTask?.waiterCount ?? 0 }
+#endif
     private var pendingPairing: PendingPairing?
 
     init(
@@ -424,6 +459,7 @@ final class TailcatExperimentController: ObservableObject {
         } else {
             state = .starting
         }
+        if initialEnabled { appStore.setTailcatExperimentModeEnabled(true) }
         appStore.onTailcatPreflightFailure = { [weak self] error in
             self?.recordConnectionFailure(stage: .preflight, error: error)
         }
@@ -562,12 +598,27 @@ final class TailcatExperimentController: ObservableObject {
     }
 
     @discardableResult
-    func prepareRoute(appStore: AppStore) async -> Bool {
-        await prepareRoute(
+    func prepareRoute(appStore: AppStore, forStartup: Bool = false) async -> Bool {
+        let scope = ConnectionProbeScope(appStore)
+        let routeGeneration = generation
+        let ready = await prepareRoute(
             appStore: appStore,
             forceRestart: false,
-            refreshPathDiagnosticAfterPreparation: true
+            refreshPathDiagnosticAfterPreparation: true,
+            forStartup: forStartup
         )
+        if forStartup, !ready, isEnabled, !Task.isCancelled, generation == routeGeneration,
+           scope.canVerify(appStore) {
+            let message: String
+            switch state {
+            case .failed(let failure): message = failure
+            case .needsAddress, .unavailable: message = state.connectionMethodSummary
+            default: return ready
+            }
+            appStore.connectionStatus = .failed(message)
+            appStore.lastError = message
+        }
+        return ready
     }
 
     /// 本地监听与 Tailcat 引擎都可用时复用线路，避免前台切换打断健康连接。
@@ -587,9 +638,6 @@ final class TailcatExperimentController: ObservableObject {
         }
         if let inFlightPreparation = preparationTask {
             _ = await inFlightPreparation.task.value
-            if preparationTask?.id == inFlightPreparation.id {
-                preparationTask = nil
-            }
         }
         guard !Task.isCancelled else { return false }
         let capturedGeneration = generation
@@ -653,7 +701,8 @@ final class TailcatExperimentController: ObservableObject {
     private func prepareRoute(
         appStore: AppStore,
         forceRestart: Bool,
-        refreshPathDiagnosticAfterPreparation: Bool
+        refreshPathDiagnosticAfterPreparation: Bool,
+        forStartup: Bool = false
     ) async -> Bool {
         let connectionStartedAt = now()
         let reportsManagedConnection = appStore.activeConnectionProfile?.connectionRoute.isManaged == true
@@ -679,75 +728,82 @@ final class TailcatExperimentController: ObservableObject {
         }
 
         let capturedGeneration = generation
+        let scope = ConnectionProbeScope(appStore)
+        func isCurrent() -> Bool {
+            generation == capturedGeneration && isEnabled && address == capturedAddress
+                && (!forStartup || scope.canVerify(appStore))
+        }
+        guard !Task.isCancelled, isCurrent() else { return false }
+        if let existing = preparationTask {
+            if existing.generation == capturedGeneration, existing.scope == scope, !existing.task.isCancelled {
+                let published = await existing.value()
+                if let published {
+                    return generation == capturedGeneration && published == ConnectionProbeScope(appStore)
+                }
+                guard !Task.isCancelled, existing.task.isCancelled, isCurrent() else { return false }
+            }
+            // 前一个任务连同其回收动作全部退出后再创建新引擎，避免不同代次争用本地代理。
+            _ = await existing.task.value
+            guard !Task.isCancelled, isCurrent() else { return false }
+            return await prepareRoute(
+                appStore: appStore, forceRestart: forceRestart,
+                refreshPathDiagnosticAfterPreparation: refreshPathDiagnosticAfterPreparation, forStartup: forStartup
+            )
+        }
         state = .starting
-        var preparationID: UUID?
-        var ownsPreparation = false
-        do {
-            let privateKey = try loadOrCreatePrivateKey()
-            publicKey = try bridge.publicKey(privateKey)
-            let preparation: RoutePreparation
-            if let preparationTask {
-                preparation = preparationTask
-            } else {
-                ownsPreparation = true
-                let task = Task<Result<String, Error>, Never> {
-                    do {
-                        return .success(try await runtime.start(
-                            address: capturedAddress,
-                            privateKey: privateKey
-                        ))
-                    } catch {
-                        return .failure(error)
+        let preparationID = UUID()
+        let task = Task<ConnectionProbeScope?, Never> { @MainActor in
+            defer {
+                if preparationTask?.id == preparationID {
+                    preparationTask = nil
+                }
+            }
+            do {
+                try Task.checkCancellation()
+                let privateKey = try loadOrCreatePrivateKey()
+                publicKey = try bridge.publicKey(privateKey)
+                let endpoint = try await StartupConnectionRecovery.attempt(retryWhen: { error in
+                    guard forStartup else { return false }
+                    let reason = TailcatConnectionFailure.Reason(error: error)
+                    return reason == .network || reason == .timeout
+                }) {
+                    guard isCurrent() else { throw CancellationError() }
+                    return try await self.runtime.start(address: capturedAddress, privateKey: privateKey)
+                }
+                guard !Task.isCancelled, isCurrent() else {
+                    if appStore.tailcatExperimentEndpoint != endpoint {
+                        try? await runtime.stop(ifCurrentEndpoint: endpoint)
+                    }
+                    return nil
+                }
+                appStore.setTailcatExperimentEndpoint(endpoint)
+                state = .connected(endpoint: endpoint)
+                if refreshPathDiagnosticAfterPreparation {
+                    Task {
+                        await refreshPathDiagnostic(
+                            appStore: appStore,
+                            reportManagedConnectionEvent: reportsManagedConnection,
+                            connectionStartedAt: connectionStartedAt
+                        )
                     }
                 }
-                preparation = RoutePreparation(id: UUID(), task: task)
-                preparationTask = preparation
-            }
-            preparationID = preparation.id
-            let result = await preparation.task.value
-            if preparationTask?.id == preparation.id {
-                preparationTask = nil
-            }
-            let endpoint = try result.get()
-            guard !Task.isCancelled,
-                  capturedGeneration == generation,
-                  isEnabled,
-                  capturedAddress == address else {
-                try? await runtime.stop(ifCurrentEndpoint: endpoint)
-                return false
-            }
-            appStore.setTailcatExperimentEndpoint(endpoint)
-            state = .connected(endpoint: endpoint)
-            if refreshPathDiagnosticAfterPreparation, ownsPreparation {
-                Task {
-                    await refreshPathDiagnostic(
-                        appStore: appStore,
-                        reportManagedConnectionEvent: reportsManagedConnection,
-                        connectionStartedAt: connectionStartedAt
-                    )
-                }
-            }
-            return true
-        } catch {
-            if let preparationID, preparationTask?.id == preparationID {
-                preparationTask = nil
-            }
-            guard !Task.isCancelled, capturedGeneration == generation else { return false }
-            appStore.setTailcatExperimentEndpoint(nil)
-            state = .failed(message: error.localizedDescription)
-            if ownsPreparation {
+                return ConnectionProbeScope(appStore)
+            } catch {
+                guard !Task.isCancelled, isCurrent(), !AppStore.isConnectionProbeCancellation(error) else { return nil }
+                appStore.setTailcatExperimentEndpoint(nil)
+                state = .failed(message: error.localizedDescription)
                 recordConnectionFailure(stage: .tunnelStart, error: error)
                 enqueueManagedConnectionAttempt(
-                    enabled: reportsManagedConnection,
-                    path: .unknown,
-                    succeeded: false,
-                    startedAt: connectionStartedAt,
-                    error: error,
-                    regionCode: nil
+                    enabled: reportsManagedConnection, path: .unknown, succeeded: false,
+                    startedAt: connectionStartedAt, error: error, regionCode: nil
                 )
+                return nil
             }
-            return false
         }
+        let preparation = RoutePreparation(id: preparationID, generation: capturedGeneration, scope: scope, task: task)
+        preparationTask = preparation
+        let published = await preparation.value()
+        return generation == capturedGeneration && published == ConnectionProbeScope(appStore)
     }
 
     func preparePairingURL(
@@ -1402,6 +1458,11 @@ final class TailcatExperimentController: ObservableObject {
         connectionStartedAt: Date? = nil
     ) async -> TailcatPathDiagnostic? {
         guard isEnabled else { return nil }
+        let capturedGeneration = generation
+        let scope = appStore.map(ConnectionProbeScope.init)
+        func isCurrent() -> Bool {
+            !Task.isCancelled && generation == capturedGeneration && appStore.map(ConnectionProbeScope.init) == scope
+        }
         var path = "failed"
         var latencyMillis: Int?
         var derpRegionCode: String?
@@ -1414,10 +1475,12 @@ final class TailcatExperimentController: ObservableObject {
             derpRegionCode = result.derpRegionCode
             pathSucceeded = true
         } catch {
+            guard isCurrent() else { return nil }
             connectionError = error
             recordConnectionFailure(stage: .routeProbe, error: error)
         }
 
+        guard isCurrent() else { return nil }
         var requestLatencyMillis: Int?
         var requestSucceeded: Bool?
         if let appStore, appStore.isConfigured {
@@ -1430,11 +1493,13 @@ final class TailcatExperimentController: ObservableObject {
                 )
                 requestSucceeded = true
             } catch {
+                guard isCurrent() else { return nil }
                 requestSucceeded = false
                 connectionError = error
                 recordConnectionFailure(stage: .requestProbe, error: error)
             }
         }
+        guard isCurrent() else { return nil }
         let diagnostic = TailcatPathDiagnostic(
             id: UUID(),
             checkedAt: Date(),

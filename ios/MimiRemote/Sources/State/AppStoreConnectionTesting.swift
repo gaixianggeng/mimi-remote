@@ -52,6 +52,69 @@ extension AppStore {
         try await runtime.validateDirectGateway()
     }
 
+    static func defaultLocalAgentProbe(endpoint: String, timeout: TimeInterval) async throws {
+        _ = try await AgentAPIClient(endpoint: endpoint, token: "").health(timeout: timeout)
+    }
+
+    static func defaultLocalAgentPairingClaim(endpoint: String, timeout: TimeInterval) async throws -> String {
+        let response = try await AgentAPIClient(endpoint: endpoint, token: "").claimLocalPairing(timeout: timeout)
+        let claimedToken = response.token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !claimedToken.isEmpty else {
+            throw PairingLinkError.missingToken
+        }
+        return claimedToken
+    }
+
+    /// 放弃失去归属的探测。新线路不能继承旧连接的成功或错误，新的状态写入同样不能被清空。
+    func acceptsPreflightResult(_ scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot) -> Bool {
+        if scope.canVerify(self) { return true }
+        if case .testing = connectionStatus, connectionStatusRevision == snapshot.revision &+ 1,
+           connectionTermination == nil {
+            connectionStatus = .idle
+            lastError = nil
+        }
+        return false
+    }
+
+    static func isTransientGatewayProbeFailure(_ error: Error) -> Bool {
+        if case let AgentAPIError.server(status, _) = error {
+            return [502, 503, 504].contains(status)
+        }
+        // 已发出的 initialize 超时会携带 outcomeUnknown。只有这条无名探测握手可以重新建立。
+        if case let CodexAppServerConnectionError.outcomeUnknown(method, _, cause) = error {
+            return method == "initialize" && cause == L10n.text("ui.request_timed_out_after_sending")
+        }
+        return ConnectionFailureGuidance.isReachabilityFailure(error)
+    }
+
+    func verifyPreflightCandidate(
+        endpoint: String, route: ActiveConnectionRoute, token: String,
+        timeout: TimeInterval, identityTimeout: TimeInterval, retryTransient: Bool,
+        scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot,
+        probe: ConnectionRouteProbe, versionProbe: ConnectionRouteVersionProbe?
+    ) async throws {
+        let profile = activeConnectionProfile
+        try await StartupConnectionRecovery.attempt(retryWhen: { error in
+            guard retryTransient, scope.canVerify(self),
+                  connectionStatusRevision == snapshot.revision &+ 1,
+                  (error as? URLError)?.code != .notConnectedToInternet else { return false }
+            return Self.isTransientGatewayProbeFailure(error)
+        }) {
+            guard scope.canVerify(self) else { throw CancellationError() }
+            try await probe(endpoint, token, timeout)
+            try Task.checkCancellation()
+            guard scope.canVerify(self) else { throw CancellationError() }
+            if route != .local, let profile {
+                try await validateConnectionCandidateIdentityAndRefreshHostMetadata(
+                    from: endpoint, profileID: profile.id, expectedRevision: profile.revision,
+                    expectedInstallationID: profile.installationID, profileName: profile.displayName,
+                    token: token, timeout: identityTimeout, versionProbe: versionProbe
+                )
+            }
+            try Task.checkCancellation()
+        }
+    }
+
     func testConnection(
         endpoint: String,
         token: String,
@@ -154,5 +217,39 @@ extension AppStore {
             return true
         }
         return (error as? URLError)?.code == .cancelled
+    }
+}
+
+/// 一次短退避仅用于可恢复的首连错误。每次操作自行核对当前电脑与线路的归属。
+@MainActor
+enum StartupConnectionRecovery {
+    static func attempt<T>(retryWhen: (Error) -> Bool, operation: () async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        do {
+            return try await operation()
+        } catch {
+            guard !Task.isCancelled, retryWhen(error) else { throw error }
+            try await Task.sleep(for: .milliseconds(300))
+            return try await operation()
+        }
+    }
+}
+
+/// 探测的归属包含临时路由和前后台凭据代次。界面状态变化不改变正在验证的主机身份。
+struct ConnectionProbeScope: Equatable {
+    let host: HostScope
+    let routeGeneration: Int
+    private let credentialGeneration: UInt64
+    private let tokenFingerprint: String?
+
+    @MainActor init(_ store: AppStore) {
+        host = store.activeHostScope
+        routeGeneration = store.connectionGeneration
+        credentialGeneration = store.credentialLifecycleGeneration
+        tokenFingerprint = store.authenticatedCredentialFingerprint
+    }
+
+    @MainActor func canVerify(_ store: AppStore) -> Bool {
+        self == Self(store) && !store.isCredentialMemorySuspended && store.connectionTermination == nil
     }
 }

@@ -5,6 +5,127 @@ import XCTest
 /// 会话通道连上就是「已连接」，首页线路行只写直连/中转和延迟。
 @MainActor
 final class ConnectionStatusReconciliationTests: XCTestCase {
+    func testDeviceStatusTracksStartupAndForegroundWithoutADeadline() throws {
+        let suite = "DeviceConnectionPresentation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = ConnectionProfile(id: "test-mac", displayName: "Mac", endpoint: "http://100.64.0.10:8787", lastSuccessfulAt: nil)
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let vault = TokenStore(keychain: TestKeychainOperations())
+        try vault.save("token", profileID: profile.id)
+        let app = AppStore(defaults: defaults, tokenStore: vault, prefersLocalConnection: false)
+        let store = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        func card(_ phase: DeviceConnectionPhase) -> DeviceConnectionPresentation {
+            DeviceConnectionPresentation(appStore: app, sessionStore: store, phase: phase)
+        }
+
+        XCTAssertFalse(store.isConnectionWarmUpActive)
+        XCTAssertEqual(card(.startup).status, .testing, "Root 启动任务之前的第一帧")
+        let warmUp = store.beginConnectionWarmUp()
+        app.connectionStatus = .failed("HTTP 请求失败")
+        app.lastError = "HTTP 请求失败"
+        XCTAssertEqual(card(.settled).status, .testing, "只要实际的启动重试还在运行，就继续显示连接中")
+        XCTAssertNotNil(card(.settled).pendingRouteTitle)
+        app.markLiveConnectionEstablished()
+        XCTAssertTrue(card(.startup).status.isConnected, "首屏数据加载中也立即显示已验证的成功")
+        XCTAssertNil(card(.startup).pendingRouteTitle)
+        XCTAssertEqual(card(.restoringRoute).status, .testing, "回前台选路期间不采用后台前的连接结论")
+        store.endConnectionWarmUp(warmUp)
+        app.connectionStatus = .failed("unreachable")
+        XCTAssertEqual(card(.settled).status, .failed("unreachable"))
+        XCTAssertNil(card(.settled).pendingRouteTitle)
+
+        store.networkReachabilityStatus = .unsatisfied
+        XCTAssertEqual(card(.startup).title, L10n.text("ui.offline"))
+        XCTAssertEqual(card(.restoringRoute).terminalExplanation, L10n.text("ui.error_offline"))
+        app.markCredentialsInvalid()
+        XCTAssertEqual(card(.startup).title, ConnectionTerminationStatus.credentialsInvalid.title)
+        XCTAssertEqual(card(.startup).terminalExplanation, ConnectionTerminationStatus.credentialsInvalid.message)
+    }
+
+    func testLiveConnectionCannotOverrideFailedInstallationVerification() async throws {
+        let suite = "LateInstallationCheck.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let profile = ConnectionProfile(
+            id: "test-mac", displayName: "Mac", endpoint: "http://100.64.0.10:8787",
+            lastSuccessfulAt: nil, installationID: "expected"
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("token", profileID: profile.id)
+        let gate = TailcatLocalProbeGate()
+        let store = AppStore(
+            defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: false,
+            routeProbe: { _, _, _ in }, routeVersionProbe: { _, _, _ in
+                _ = await gate.probe()
+                return VersionResponse(name: "agentd", version: "test", installationID: "different")
+            }
+        )
+        let preflight = Task { await store.preflightConnection() }
+        await gate.waitForProbe()
+        store.markLiveConnectionEstablished()
+        await gate.finish(true)
+
+        let connected = await preflight.value
+        XCTAssertFalse(connected)
+        let mismatch = ConnectionProfileError.installationIdentityMismatch(profileName: "Mac")
+        XCTAssertEqual(store.connectionStatus, .failed(mismatch.localizedDescription))
+    }
+
+    func testRouteChangeDoesNotLeaveAnAbandonedPreflightTesting() async throws {
+        let gate = TailcatLocalProbeGate()
+        let store = AppStore(
+            defaults: try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString)),
+            tokenStore: TokenStore(keychain: TestKeychainOperations()), prefersLocalConnection: false,
+            routeProbe: { _, _, _ in _ = await gate.probe() }
+        )
+        store.endpoint = "http://100.64.0.10:8787"
+        store.token = "token"
+        store.connectionStatus = .connected("previous route")
+        let preflight = Task { await store.preflightConnection(force: true) }
+        await gate.waitForProbe()
+        store.setTailcatExperimentModeEnabled(true)
+        await gate.finish(true)
+        let connected = await preflight.value
+        XCTAssertFalse(connected)
+        XCTAssertEqual(store.connectionStatus, .idle)
+    }
+
+    func testDeviceRouteProbeHandsOffAfterOlderMeasurementFinishes() async throws {
+        let draft = ConnectionSettingsDraft()
+        let store = makeIsolatedAppStore()
+        let gate = TailcatLocalProbeGate()
+        func result(_ latency: Int) -> DeviceRouteMeasurement {
+            .fallback(FallbackRouteProbe(
+                checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: latency, succeeded: true
+            ))
+        }
+        let first = Task {
+            await draft.runRouteProbe(appStore: store) {
+                _ = await gate.probe()
+                return result(100)
+            }
+        }
+        await gate.waitForProbe()
+        let firstID = draft.activeRouteProbeID
+        store.setTailcatExperimentModeEnabled(true)
+        let second = Task { await draft.runRouteProbe(appStore: store) { result(20) } }
+        try await waitUntil { draft.activeRouteProbeID != firstID }
+        XCTAssertNil(draft.fallbackRouteProbe)
+        await gate.finish(true)
+        await first.value
+        await second.value
+        XCTAssertFalse(draft.isProbingRoute)
+        XCTAssertEqual(draft.fallbackRouteProbe?.httpMillis, 20)
+        XCTAssertEqual(draft.measuredRouteGeneration, store.connectionGeneration)
+    }
+
     func testCancelledPreflightKeepsPreviousStatusInsteadOfIdle() async throws {
         let suiteName = "ConnectionStatusReconciliationTests.CancelledPreflight.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
