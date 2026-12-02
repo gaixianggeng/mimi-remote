@@ -9,8 +9,8 @@ import { capabilityDeclaration, createApp } from "../src/app.ts";
 import type { AcpSessionUpdate } from "../src/acp/types.ts";
 import type { SpawnAgyTransport } from "../src/agy/binary.ts";
 import type { OtherListDiagnostic } from "../src/agy/catalog.ts";
-import { parseAgyUsageOutput, type FetchAgyRateLimits } from "../src/agy/rateLimits.ts";
-import { AGY_ACCOUNT_PROBE_METHOD } from "../src/agy/suspension.ts";
+import { parseAgyUsageOutput, unavailableAgyRateLimits, type FetchAgyRateLimits } from "../src/agy/rateLimits.ts";
+import { AGY_ACCOUNT_PROBE_METHOD, AgyUsageSuspended } from "../src/agy/suspension.ts";
 import { FakeAgyWorld } from "./support/fake-agy.ts";
 
 describe("mimi-agy-adapter end-to-end runtime", () => {
@@ -43,6 +43,8 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
       onOtherListDiagnostic?: (diag: OtherListDiagnostic) => void;
       fetchRateLimits?: FetchAgyRateLimits;
       onAccountSuspended?: (generation: number) => void;
+      startupAccountGeneration?: number;
+      startupAccountSuspended?: boolean;
     } = {},
   ) {
     const env = extra.env ?? (() => ({ HOME: fakeHome }));
@@ -55,6 +57,8 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
       env,
       fetchRateLimits: extra.fetchRateLimits,
       onAccountSuspended: extra.onAccountSuspended,
+      startupAccountGeneration: extra.startupAccountGeneration,
+      startupAccountSuspended: extra.startupAccountSuspended,
       ...(extra.externalWritePollMs !== undefined ? { externalWritePollMs: extra.externalWritePollMs } : {}),
       ...(extra.onOtherListDiagnostic ? { onOtherListDiagnostic: extra.onOtherListDiagnostic } : {}),
     });
@@ -147,6 +151,68 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
       },
     };
   }
+
+  test("a suspended replacement preserves initialize and blocks warmup and new sessions", async () => {
+    const world = new FakeAgyWorld();
+    let usageCalls = 0;
+    const harness = await createTestHarness(world, {
+      startupAccountGeneration: 7,
+      startupAccountSuspended: true,
+      fetchRateLimits: async () => { usageCalls++; return null; },
+    });
+    try {
+      // 即使启动时调度预热，也不能运行 fake agy，initialize 保留原有响应。
+      harness.app.models.warm();
+      harness.app.rateLimits.warm();
+      await expect(harness.rpc("initialize")).resolves.toMatchObject({ userAgent: expect.stringContaining("mimi-agy-adapter/") });
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow("SharedReadonlyAcp has been closed");
+      await expect(harness.rpc("account/rateLimits/read")).resolves.toMatchObject({ rateLimits: unavailableAgyRateLimits() });
+      expect(world.spawns).toHaveLength(0);
+      expect(usageCalls).toBe(0);
+      await expect(harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 7, suspended: true }))
+        .resolves.toEqual({ generation: 7 });
+      await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 8, suspended: false });
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).resolves.toHaveProperty("thread");
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("expired usage keeps main's quota and plan fallback after suspension", async () => {
+    const quota = parseAgyUsageOutput(JSON.stringify({
+      status: "SUCCESS",
+      groups: [{ name: "Gemini Models", buckets: [{ window: "5h", remaining_fraction: 0.8 }] }],
+    }), "Google AI Ultra");
+    if (!quota) throw new Error("invalid fake usage");
+    let calls = 0;
+    const harness = await createTestHarness(new FakeAgyWorld(), {
+      fetchRateLimits: async () => {
+        if (++calls === 1) return quota;
+        throw new AgyUsageSuspended();
+      },
+    });
+    try {
+      // 宿主的缓存查询与 adapter 是否已收到暂停信号无关。
+      const coldCache = await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { quotaOnly: true });
+      expect(coldCache).toEqual({ rateLimits: unavailableAgyRateLimits() });
+      expect(calls).toBe(0);
+      const baseline = await harness.rpc("account/rateLimits/read");
+      expect(baseline).toMatchObject({ rateLimits: { planType: "Google AI Ultra", primary: { usedPercent: 20 } } });
+      harness.app.rateLimits.invalidateAfterTurn();
+      const warmCache = await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { quotaOnly: true });
+      expect(warmCache).toEqual({ rateLimits: baseline.rateLimits });
+      expect(calls).toBe(1);
+      const denied = await harness.rpc("account/rateLimits/read");
+      expect(denied).toEqual(baseline);
+      harness.app.rateLimits.warm();
+      harness.app.rateLimits.invalidateAfterTurn();
+      const paused = await harness.rpc("account/rateLimits/read");
+      expect(paused).toEqual(baseline);
+      expect(calls).toBe(2);
+    } finally {
+      await harness.close();
+    }
+  });
 
   test("ACP error data wins over a sign-in hint and blocks retries until recheck", async () => {
     const denial = "This service has been disabled in this account for violation of Terms of Service.";

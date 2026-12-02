@@ -165,6 +165,10 @@ func (s *claudeBridgeSupervisor) ensureRunning(bin string, args []string, env ma
 }
 
 func (s *claudeBridgeSupervisor) ensureWithStderr(bin string, args []string, env map[string]string, allowStart bool, consume func(string) bool) (string, error) {
+	return s.ensureWithStartupEnv(bin, args, env, allowStart, consume, nil)
+}
+
+func (s *claudeBridgeSupervisor) ensureWithStartupEnv(bin string, args []string, env map[string]string, allowStart bool, consume func(string) bool, startupEnv map[string]string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	spec := s.specOrDefault()
@@ -185,14 +189,14 @@ func (s *claudeBridgeSupervisor) ensureWithStderr(bin string, args []string, env
 		log.Printf("%s exited; starting a replacement", spec.DisplayName)
 		s.reset()
 	}
-	if err := s.start(bin, args, env, consume); err != nil {
+	if err := s.start(bin, args, env, consume, startupEnv); err != nil {
 		s.reset()
 		return "", err
 	}
 	return s.address, nil
 }
 
-func (s *claudeBridgeSupervisor) start(bin string, args []string, env map[string]string, consume func(string) bool) error {
+func (s *claudeBridgeSupervisor) start(bin string, args []string, env map[string]string, consume func(string) bool, startupEnv map[string]string) error {
 	spec := s.specOrDefault()
 	if s.dir == "" {
 		dir, err := os.MkdirTemp("", spec.TempDirPrefix)
@@ -210,7 +214,14 @@ func (s *claudeBridgeSupervisor) start(bin string, args []string, env map[string
 	var bridgeEnvironment []string
 	var sensitiveValues []string
 	if spec.BuildEnv != nil {
-		bridgeEnvironment, sensitiveValues = spec.BuildEnv(env)
+		processEnv := env
+		if len(startupEnv) != 0 {
+			// 启动时的账户状态会变化，不能参与常驻进程的配置比较。
+			processEnv = make(map[string]string, len(env)+len(startupEnv))
+			maps.Copy(processEnv, env)
+			maps.Copy(processEnv, startupEnv)
+		}
+		bridgeEnvironment, sensitiveValues = spec.BuildEnv(processEnv)
 	} else {
 		bridgeEnvironment = os.Environ()
 	}

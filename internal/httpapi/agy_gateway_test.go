@@ -1440,7 +1440,7 @@ func TestAgyRuntimeQuotaCacheAndApply(t *testing.T) {
 		Availability:      "unavailable",
 		UnavailableReason: "headless_statusline_unavailable",
 	})
-	if cached := router.cachedAgyRuntimeQuota(0, now); cached != nil {
+	if cached, read := router.agyRuntimeQuotaFor(0, now); cached != nil || read != agyQuotaFetch {
 		t.Fatalf("expected unavailable quota not to be cached, got %+v", cached)
 	}
 
@@ -1458,7 +1458,7 @@ func TestAgyRuntimeQuotaCacheAndApply(t *testing.T) {
 	}
 	router.storeAgyRuntimeQuota(0, available)
 	afterStore := time.Now().UTC()
-	cached := router.cachedAgyRuntimeQuota(0, afterStore)
+	cached, _ := router.agyRuntimeQuotaFor(0, afterStore)
 	if cached == nil || cached.LimitName != "Gemini" || cached.Secondary == nil || *cached.Secondary.UsedPercent != 29 {
 		t.Fatalf("expected cached Gemini quota, got %+v", cached)
 	}
@@ -1475,7 +1475,7 @@ func TestAgyRuntimeQuotaCacheAndApply(t *testing.T) {
 	}
 
 	// Expired cache returns nil.
-	if expired := router.cachedAgyRuntimeQuota(0, now.Add(runtimeStatusSuccessTTL+time.Second)); expired != nil {
+	if expired, read := router.agyRuntimeQuotaFor(0, now.Add(runtimeStatusSuccessTTL+time.Second)); expired != nil || read != agyQuotaFetch {
 		t.Fatalf("expected expired cache to return nil, got %+v", expired)
 	}
 }
@@ -1565,15 +1565,15 @@ func TestAgyAdapterSuspensionPreservesCachedQuotaAndRejectsLateResults(t *testin
 		t.Fatalf("ACP/usage suspension must preserve main ready status while keeping internal suspension signal, got %+v", got)
 	}
 	// 同代次已缓存的额度保留与 main 一致，但停用后晚到的额度写入必须被拒绝。
-	if r.cachedAgyRuntimeQuota(probe.generation, time.Now()) == nil {
-		t.Fatal("cached quota from current generation should remain available for main-compatible runtime/status")
-	}
-	if r.storeAgyRuntimeQuota(probe.generation, quota) {
-		t.Fatal("late quota writes must be discarded after the private suspension signal")
+	late := *quota
+	late.PlanType = "late plan"
+	r.storeAgyRuntimeQuota(probe.generation, &late)
+	if cached, read := r.agyRuntimeQuotaFor(probe.generation, time.Now()); cached != quota || read == agyQuotaFetch {
+		t.Fatal("suspended status must retain the previous quota without fetching or accepting late writes")
 	}
 	r.resetAgyAuthLocked(account)
 	newGeneration := r.agyAuth.generation
-	if r.cachedAgyRuntimeQuota(probe.generation, time.Now()) != nil {
+	if cached, read := r.agyRuntimeQuotaFor(probe.generation, time.Now()); cached != nil || read != agyQuotaUseSnapshot {
 		t.Fatal("resetting generation must clear cached quota from the previous generation")
 	}
 	r.observeAgyAdapterStderr(probe, agyAccountSuspendedLine+"0")
@@ -1600,6 +1600,9 @@ func TestAgyACPOrUsageSuspensionMatchesMainPublicResponses(t *testing.T) {
     *'"method":"account/rateLimits/read"'*)
       echo read >> "$MIMI_TEST_QUOTA_CALLS"
       printf '{"jsonrpc":"2.0","id":2,"result":{"rateLimits":{"limitId":"agy","limitName":"Gemini","planType":"Google AI Ultra","availability":"available","primary":{"usedPercent":15,"windowDurationMins":300}}}}\n'
+      ;;
+    *'"method":"mimi/internal/agy/account-probe"'*'"quotaOnly":true'*)
+      printf '{"id":2,"result":{}}\n'
       ;;
     *'"method":"mimi/internal/agy/account-probe"'*)
       printf '{"jsonrpc":"2.0","id":1,"result":{"generation":1}}\n'
@@ -1644,7 +1647,9 @@ done
 	}
 	r.runtimeStatus = newRuntimeStatusSnapshotCache(func(ctx context.Context) runtimeStatusResponse {
 		now := time.Now().UTC()
-		return runtimeStatusResponse{CheckedAt: &now, Runtimes: []runtimeAccountStatus{r.probeAgyRuntime(ctx)}}
+		// 测试重新计算普通 GET 的快照，避免 Refresh 把它变成账户手动复查。
+		probeCtx := context.WithValue(ctx, runtimeStatusManualRefreshKey{}, false)
+		return runtimeStatusResponse{CheckedAt: &now, Runtimes: []runtimeAccountStatus{r.probeAgyRuntime(probeCtx)}}
 	}, func() runtimeStatusResponse { return runtimeStatusResponse{} })
 	t.Cleanup(r.runtimeStatus.Close)
 	readRuntimeStatusHTTP := func() runtimeStatusResponse {
@@ -1677,6 +1682,9 @@ done
 
 	// 仅收到 ACP / usage 停用信号（models 仍正常）。
 	probe := r.agyAdapterProbeSnapshot()
+	r.agyMu.Lock()
+	r.agyRuntimeQuotaCheckedAt = time.Now().Add(-2 * runtimeStatusSuccessTTL)
+	r.agyMu.Unlock()
 	r.observeAgyAdapterStderr(probe, agyAccountSuspendedLine+"0")
 	if !r.agyAuth.suspended {
 		t.Fatal("expected host internal suspension signal to be recorded")
@@ -1690,7 +1698,8 @@ done
 		t.Fatalf("config channel must match main on ACP/usage-only suspension: got %+v want %+v", suspendedChannel, baselineChannel)
 	}
 
-	// 2) runtime/status HTTP 序列化与 probeAgyRuntime 必须保留 connected、额度、套餐字段，与 main 对照一致，且不再调用 models 或 /usage。
+	// 2) 即使宿主额度缓存已过期，也保留 main 在 /usage 失败时回退的额度和套餐。
+	_ = r.runtimeStatus.Refresh(t.Context())
 	suspendedHTTP := readRuntimeStatusHTTP()
 	if len(suspendedHTTP.Runtimes) != 1 || len(baselineHTTP.Runtimes) != 1 {
 		t.Fatalf("unexpected runtime status entries: got=%+v baseline=%+v", suspendedHTTP.Runtimes, baselineHTTP.Runtimes)
@@ -1965,9 +1974,21 @@ func TestAgyManualRefreshSyncRPCFailureDoesNotPublishHealthyResult(t *testing.T)
 		t.Skip("shell script fixture requires POSIX")
 	}
 	dir := t.TempDir()
-	// 同步 RPC 始终返回非 -32601 的内部错误，模拟常驻适配器同步失败。
+	// initialize 正常，但账户同步需要适配器确认。
 	adapter := writeTestBridge(t, `IFS= read -r request
-printf '{"id":1,"error":{"code":-32603,"message":"sync failed"}}\n'
+case "$request" in
+  *'"method":"initialize"'*)
+    printf '{"id":1,"result":{"userAgent":"fixture"}}\n'
+    IFS= read -r initialized
+    ;;
+  *'"method":"mimi/internal/agy/account-probe"'*)
+    if [ -f "$MIMI_TEST_SYNC_READY" ]; then
+      printf '{"id":1,"result":{"generation":2}}\n'
+    else
+      printf '{"id":1,"error":{"code":-32603,"message":"sync failed"}}\n'
+    fi
+    ;;
+esac
 `)
 	for suffix, content := range map[string]string{
 		".version":      "mimi-agy-adapter 0.1.0",
@@ -1982,8 +2003,9 @@ printf '{"id":1,"error":{"code":-32603,"message":"sync failed"}}\n'
 	if err := os.WriteFile(bin, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.5.14\"; exit 0; fi\necho \"gemini-4-neon-high\"\nexit 0\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
+	syncReady := filepath.Join(dir, "sync-ready")
 	r := &Router{agyAdapter: newAgyAdapterSupervisor(), cfg: config.Config{Agy: config.AgyConfig{
-		Enabled: true, AdapterBin: adapter, Env: map[string]string{"PATH": dir},
+		Enabled: true, AdapterBin: adapter, Env: map[string]string{"PATH": dir, "MIMI_TEST_SYNC_READY": syncReady},
 	}}}
 	t.Cleanup(r.agyAdapter.shutdown)
 
@@ -1994,25 +2016,45 @@ printf '{"id":1,"error":{"code":-32603,"message":"sync failed"}}\n'
 	if _, err := r.ensureAgyAdapter(adapter, initial); err != nil {
 		t.Fatalf("start fake adapter: %v", err)
 	}
+	var pairingRow runtimeAccountStatus
+	if !r.pairingAgyStatus(t.Context(), explicitPairing, &pairingRow) {
+		t.Fatal("healthy models and initialize must admit pairing as on main")
+	}
+	pairingRow.ID = appServerRuntimeAgyID
 
 	// 1) 宿主尚未判停时，显式刷新同步 RPC 失败不得发布健康结果，也不得换代。
 	afterUnsuspendedFail := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeManual)
 	if afterUnsuspendedFail.Healthy || afterUnsuspendedFail.Status != "agy_auth_unknown" || r.agyAuth.generation != initial.generation {
 		t.Fatalf("manual refresh RPC failure while unsuspended must not publish healthy result or advance generation, got probe=%+v auth=%+v", afterUnsuspendedFail, r.agyAuth)
 	}
+	oldEvidenceAccepted := r.pairingAgySnapshotValid(pairingRow)
+	newProbeAccepted := r.pairingAgy(t.Context(), explicitPairing)
+	if oldEvidenceAccepted || newProbeAccepted {
+		t.Error("pairing must reject both old evidence and a new models observation while adapter sync is unconfirmed")
+	}
+	if err := os.WriteFile(syncReady, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	afterSync := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeManual)
+	if !afterSync.Healthy || !r.pairingAgy(t.Context(), explicitPairing) {
+		t.Fatal("a confirmed sync must restore the healthy pairing result")
+	}
+	if err := os.Remove(syncReady); err != nil {
+		t.Fatal(err)
+	}
 
 	// 2) 宿主已判停时，显式刷新同步 RPC 失败不得发布健康结果、不得解除停用、不得换代。
-	r.observeAgyAdapterStderr(initial, agyAccountSuspendedLine+"0")
+	r.observeAgyAdapterStderr(afterSync, agyAccountSuspendedLine+"0")
 	if !r.agyAuth.suspended {
 		t.Fatal("expected suspension to be recorded")
 	}
 	afterSuspendedFail := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeManual)
-	if afterSuspendedFail.Healthy || !afterSuspendedFail.suspended || !r.agyAuth.suspended || r.agyAuth.generation != initial.generation {
+	if afterSuspendedFail.Healthy || !afterSuspendedFail.suspended || !r.agyAuth.suspended || r.agyAuth.generation != afterSync.generation {
 		t.Fatalf("manual refresh RPC failure while suspended must keep suspension and not publish healthy result, got probe=%+v auth=%+v", afterSuspendedFail, r.agyAuth)
 	}
 }
 
-func TestAgyModelsSuspensionPausesAndRechecksRunningAdapter(t *testing.T) {
+func TestAgyModelsSuspensionRetriesMissedPauseAndRechecksRunningAdapter(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fixture requires POSIX")
 	}
@@ -2020,7 +2062,13 @@ func TestAgyModelsSuspensionPausesAndRechecksRunningAdapter(t *testing.T) {
 	steps := filepath.Join(dir, "steps")
 	adapter := writeTestBridge(t, `IFS= read -r request
 case "$request" in
-  *'"method":"mimi/internal/agy/account-probe"'*'"suspended":true'*) echo pause >> "$MIMI_TEST_STEPS" ;;
+  *'"method":"mimi/internal/agy/account-probe"'*'"suspended":true'*)
+    if [ ! -f "$MIMI_TEST_STEPS" ]; then
+      echo missed >> "$MIMI_TEST_STEPS"
+      exit 0
+    fi
+    echo pause >> "$MIMI_TEST_STEPS"
+    ;;
   *'"method":"mimi/internal/agy/account-probe"'*'"suspended":false'*) echo recheck >> "$MIMI_TEST_STEPS" ;;
   *) exit 1 ;;
 esac
@@ -2061,14 +2109,17 @@ exit 1
 	if after := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbePairing); after.Healthy || after.Status != "agy_auth_unknown" {
 		t.Fatal("models must pause an already running adapter")
 	}
+	if after := r.currentAgyAdapterProbe(); !after.suspended {
+		t.Fatal("the next observation must retain suspension and retry the missed pause")
+	}
 	if err := os.Remove(bin + ".suspended"); err != nil {
 		t.Fatal(err)
 	}
 	if after := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeManual); !after.Healthy || after.generation == before.generation {
 		t.Fatal("manual refresh must activate a new generation on the running adapter")
 	}
-	if raw, err := os.ReadFile(steps); err != nil || string(raw) != "pause\nrecheck\n" {
-		t.Fatal("the resident adapter must receive the pause and the manual recheck")
+	if raw, err := os.ReadFile(steps); err != nil || string(raw) != "missed\npause\nrecheck\n" {
+		t.Fatalf("the resident adapter must receive the retried pause and the manual recheck: %q, %v", raw, err)
 	}
 }
 

@@ -119,7 +119,7 @@ func (r *Router) pairingAgySnapshotValid(row runtimeAccountStatus) bool {
 	}
 	r.agyMu.Lock()
 	defer r.agyMu.Unlock()
-	if r.agyAuth.suspended {
+	if r.agyAuth.suspended || r.agyAuth.syncPending {
 		return false
 	}
 	if row.agyGeneration != 0 && row.agyGeneration != r.agyAuth.generation {
@@ -348,7 +348,7 @@ func (r *Router) pairingClaude(ctx context.Context, mode pairingProbeMode) bool 
 func (r *Router) pairingAgyProbeCurrent(probe agyAdapterProbe) bool {
 	r.agyMu.Lock()
 	defer r.agyMu.Unlock()
-	if r.agyAuth.suspended {
+	if r.agyAuth.suspended || r.agyAuth.syncPending {
 		return false
 	}
 	if probe.account != (agyAccountKey{}) && r.agyAuth.account != probe.account {
@@ -365,10 +365,11 @@ func (r *Router) pairingAgyStatus(ctx context.Context, mode pairingProbeMode, st
 		return false
 	}
 	probe := r.currentAgyAdapterProbeFor(ctx, setup.NewRuntimeDiscovery(), agyProbePairing)
-	if !probe.Healthy || probe.suspended {
+	if !probe.Healthy || !r.pairingAgyProbeCurrent(probe) || ctx.Err() != nil {
 		return false
 	}
-	if !r.pairingAdapterHandshake(ctx, mode, r.agyAdapter, probe.Path, r.cfg.Agy.Args, probe.launchEnv(r.cfg.Agy), r.agyAdapterStderrConsumer(probe)) {
+	if _, err := r.ensureAgyAdapterFor(probe.Path, probe, mode == explicitPairing); err != nil ||
+		!r.pairingAdapterInitialize(ctx, r.agyAdapter) {
 		return false
 	}
 	if !r.pairingAgyProbeCurrent(probe) {
@@ -389,6 +390,13 @@ func (r *Router) pairingAdapterHandshake(ctx context.Context, mode pairingProbeM
 		return false
 	}
 	if _, err := supervisor.ensureWithStderr(path, args, env, mode == explicitPairing, consume); err != nil || ctx.Err() != nil {
+		return false
+	}
+	return r.pairingAdapterInitialize(ctx, supervisor)
+}
+
+func (r *Router) pairingAdapterInitialize(ctx context.Context, supervisor *claudeBridgeSupervisor) bool {
+	if ctx.Err() != nil {
 		return false
 	}
 	rpc, err := dialResidentAdapterRPC(ctx, supervisor, "pairing")

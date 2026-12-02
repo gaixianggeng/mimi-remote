@@ -73,7 +73,15 @@ export class AgyAccountSuspension {
   private validFromGeneration = 0;
   source: "acp" | "usage" | "models" | undefined;
 
-  constructor(private readonly onSuspended: (generation: number) => void) {}
+  constructor(
+    private readonly onSuspended: (generation: number) => void,
+    startupGeneration = 0,
+    startupSuspended = false,
+  ) {
+    if (Number.isSafeInteger(startupGeneration) && startupGeneration > 0) this.generation = startupGeneration;
+    // 由宿主下发的已知停用需要先于预热生效，也无需向宿主重复上报。
+    if (startupSuspended) this.source = "models";
+  }
 
   get suspended(): boolean {
     return this.source !== undefined;
