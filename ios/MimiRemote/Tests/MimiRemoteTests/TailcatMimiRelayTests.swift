@@ -721,4 +721,109 @@ extension TailcatExperimentRoutingTests {
         XCTAssertEqual(starts, 1)
     }
 
+    /// 启用任务刚创建尚未调度就被取消时，旧任务不能延迟写入 requestID 或误回滚随后启动的新任务（#1200）。
+    func testImmediateCancelBeforeTaskStartsDoesNotReuseRequestIDOrRollbackNextActivation() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        let secondStarted = expectation(description: "second activation reached server")
+        ManagedUpgradeURLProtocol.configure { request in
+            if request.request.url?.lastPathComponent == "rollback" {
+                request.respond(body: #"{"state":"rolled_back"}"#)
+            } else {
+                secondStarted.fulfill()
+                // 用确定拒绝快速结束第二次任务，避免轮询等待 90 秒。
+                request.respond(status: 409, body: #"{"code":"tailcat_agents_disabled","error":"全部助手已关闭"}"#)
+            }
+        }
+        let fixture = try makeControllerFixture(startResults: [])
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        try await seedUpgradeProfile(fixture.store, endpoint: "http://127.0.0.1:9", dnsName: nil)
+        let profileID = try XCTUnwrap(fixture.store.activeConnectionProfileID)
+        let sessions = SessionStore(
+            appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller
+        )
+
+        sessions.activateMimiRelay()
+        let firstTask = try XCTUnwrap(sessions.mimiRelay.task)
+        let firstID = fixture.controller.relayActivationRequestID(profileID: profileID)
+        sessions.cancelMimiRelay()
+        sessions.activateMimiRelay()
+        let secondTask = try XCTUnwrap(sessions.mimiRelay.task)
+        let secondID = fixture.controller.relayActivationRequestID(profileID: profileID)
+
+        XCTAssertNotEqual(secondID, firstID, "同帧取消后重建启用必须分配新 requestID")
+        await fulfillment(of: [secondStarted], timeout: 3)
+        await firstTask.value
+        await secondTask.value
+
+        let requests = ManagedUpgradeURLProtocol.requests
+        let activations = requests.filter { $0.url?.lastPathComponent == "managed-pairing-operations" }
+        XCTAssertEqual(activations.count, 1, "未调度即取消的旧任务不得向服务端发起启用")
+        let body = try XCTUnwrap(activations.first?.httpBody)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: body) as? [String: String])
+        XCTAssertEqual(payload["request_id"], secondID.uuidString)
+        XCTAssertFalse(
+            requests.contains { $0.url?.path.contains(firstID.uuidString) == true },
+            "未发出启用请求的旧任务不得对服务端发送回滚"
+        )
+    }
+
+    /// 新增电脑切到新档案后，同一帧连续触发多次 reconcileMimiRelay 不得打断刚为新档案启动的启用（#1200）。
+    func testRepeatedReconcileAfterProfileSwitchKeepsNewActivationAlive() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        let activated = expectation(description: "single activation request")
+        ManagedUpgradeURLProtocol.configure { request in
+            if request.request.url?.lastPathComponent == "rollback" {
+                request.respond(body: #"{"state":"rolled_back"}"#)
+            } else {
+                activated.fulfill()
+                request.respond(status: 409, body: #"{"code":"tailcat_agents_disabled","error":"全部助手已关闭"}"#)
+            }
+        }
+        let fixture = try makeControllerFixture(startResults: [])
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        try await seedUpgradeProfile(fixture.store, endpoint: "http://127.0.0.1:9", dnsName: nil)
+        let profileID = try XCTUnwrap(fixture.store.activeConnectionProfileID)
+        fixture.controller.selectRelayService(.mimi, profileID: profileID)
+
+        let grant = ManagedConnectionEntitlementGrant(
+            entitlement: ManagedConnectionEntitlement(
+                id: "ent-1", productID: ManagedConnectionProductID.betaRedemption, status: .active,
+                expiresAt: Date().addingTimeInterval(3600)
+            ),
+            token: "tok", tokenExpiresAt: Date().addingTimeInterval(900)
+        )
+        struct StubEntitlementAPI: ManagedConnectionEntitlementAPIClient {
+            let grant: ManagedConnectionEntitlementGrant
+            func resolve(signedAppTransaction: String, signedTransaction: String) async throws -> ManagedConnectionEntitlementGrant { grant }
+            func redeem(code: String) async throws -> ManagedConnectionEntitlementGrant { grant }
+        }
+        let entitlements = ManagedConnectionEntitlementStore(
+            storeKit: LiveManagedConnectionStoreKitClient(),
+            entitlementAPI: StubEntitlementAPI(grant: grant)
+        )
+        await entitlements.redeem(code: "MIMI-TEST-1200")
+
+        let sessions = SessionStore(
+            appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller
+        )
+        // 模拟此前正在跟踪旧电脑档案，随后新增并切换到当前档案。
+        sessions.mimiRelay.profileID = "previous-mac"
+
+        sessions.reconcileMimiRelay(entitlements)
+        let firstOperationID = try XCTUnwrap(sessions.mimiRelay.operationID)
+        let firstTask = try XCTUnwrap(sessions.mimiRelay.task)
+
+        // 模拟同帧后续 .onChange(of: activeConnectionProfileID) 再次触发对账。
+        sessions.reconcileMimiRelay(entitlements)
+        XCTAssertEqual(sessions.mimiRelay.operationID, firstOperationID, "同一新档案的后续对账不能取消刚启动的启用")
+        XCTAssertFalse(firstTask.isCancelled)
+
+        await fulfillment(of: [activated], timeout: 3)
+        await firstTask.value
+    }
+
 }

@@ -214,18 +214,24 @@ extension SessionStore {
             controller.selectRelayService(.mimi, profileID: context.profile.id)
             mimiRelay.profileID = context.profile.id
             let operationID = UUID()
+            // 同步分配并持久化 requestID：即使任务尚未调度就被 cancelMimiRelay() 取消，
+            // 清理也能立刻移除旧 ID，防止旧任务在取消后写入 ID 被新任务复用并互相回滚（#1200）。
+            let requestID = controller.relayActivationRequestID(profileID: context.profile.id)
             mimiRelay.operationID = operationID
             isActivatingMimiRelay = true
             mimiRelayNotice = L10n.text("ui.relay_activating")
             mimiRelay.task = Task { @MainActor in
                 defer { finishMimiRelay(operationID) }
-                let requestID = controller.relayActivationRequestID(profileID: context.profile.id)
                 // 回滚也会终止操作，包括传输失败；迟到的清理只能移除自己的编号。
                 defer { controller.clearRelayActivationRequest(profileID: context.profile.id, matching: requestID) }
+                guard !Task.isCancelled else { return }
+                var didRequestActivation = false
                 do {
                     if context.profile.connectionRoute == .customTailcat {
                         try await controller.preserveFreeRoute(appStore: appStore)
                     }
+                    try Task.checkCancellation()
+                    didRequestActivation = true
                     let link = try await context.requestRelayActivation(requestID: requestID, appStore: appStore)
                     guard let url = URL(string: link.pairURL) else { throw AgentAPIError.invalidResponse }
                     _ = try await applyManagedPairingURL(url, upgrading: context)
@@ -233,10 +239,14 @@ extension SessionStore {
                     mimiRelayNotice = L10n.text("ui.relay_enabled")
                     _ = await refreshAfterConnectionCommit(maxWait: 10)
                 } catch is CancellationError {
-                    await context.rollbackRelayActivation(requestID: requestID, appStore: appStore)
+                    if didRequestActivation {
+                        await context.rollbackRelayActivation(requestID: requestID, appStore: appStore)
+                    }
                     return
                 } catch {
-                    await context.rollbackRelayActivation(requestID: requestID, appStore: appStore)
+                    if didRequestActivation {
+                        await context.rollbackRelayActivation(requestID: requestID, appStore: appStore)
+                    }
                     guard context.isCurrent(in: appStore), !Task.isCancelled else { return }
                     if appStore.acceptsCredentialInvalidation(error) {
                         appStore.markCredentialsInvalid()
