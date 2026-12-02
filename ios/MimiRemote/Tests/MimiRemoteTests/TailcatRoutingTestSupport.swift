@@ -83,10 +83,9 @@ actor TailcatExperimentRuntimeStub: TailcatExperimentRuntimeProtocol {
 
     func prepare(address: String, privateKey: String) async throws -> String {
         preparedAddressLog.append(address)
-        if let preparedEndpoint {
-            _ = try await discardPrepared(endpoint: preparedEndpoint)
-        }
-        let previousAddress = activeAddress
+        let previousAddress = preparedEndpoint != nil ? preparedPreviousAddress : activeAddress
+        preparedEndpoint = nil
+        preparedPreviousAddress = nil
         closeActiveEngine()
         do {
             let endpoint = try await nextEndpoint()

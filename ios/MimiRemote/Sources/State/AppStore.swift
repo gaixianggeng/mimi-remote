@@ -525,7 +525,8 @@ final class AppStore: ObservableObject {
         tailscaleDNSName: String? = nil,
         tailscaleDeviceName: String? = nil,
         hostDeviceName: String? = nil,
-        adoptsHostDeviceName: Bool = true
+        adoptsHostDeviceName: Bool = true,
+        preparationTimeout: TimeInterval? = nil
     ) async throws -> PreparedConnectionSettings {
         let normalizedEndpoint = try Self.validatedEndpoint(endpoint)
         let normalizedDNSName = ConnectionProfile.normalizedTailscaleDNSName(tailscaleDNSName)
@@ -549,7 +550,8 @@ final class AppStore: ObservableObject {
                         tailscaleDNSName: normalizedDNSName,
                         tailscaleDeviceName: normalizedDeviceName,
                         hostDeviceName: hostDeviceName,
-                        adoptsHostDeviceName: adoptsHostDeviceName
+                        adoptsHostDeviceName: adoptsHostDeviceName,
+                        preparationTimeout: preparationTimeout
                     )
                 }
 
@@ -1648,20 +1650,23 @@ final class AppStore: ObservableObject {
         tailscaleDNSName: String?,
         tailscaleDeviceName: String?,
         hostDeviceName: String?,
-        adoptsHostDeviceName: Bool
+        adoptsHostDeviceName: Bool,
+        preparationTimeout: TimeInterval? = nil
     ) async throws -> PreparedConnectionSettings {
-        let deadline = Date().addingTimeInterval(hostSwitchPreparationTimeout)
+        let effectiveTimeout = preparationTimeout ?? hostSwitchPreparationTimeout
+        let attemptTimeout = effectiveTimeout > hostSwitchPreparationTimeout ? min(8, effectiveTimeout / 2) : 4
+        let deadline = Date().addingTimeInterval(effectiveTimeout)
         let client = AgentAPIClient(endpoint: activeEndpoint, token: token, session: agentAPISession)
         HostSwitchSignpost.begin("switch_prepare")
         defer { HostSwitchSignpost.end("switch_prepare") }
 
         async let versionResponse: VersionResponse = Self.retryingIdempotentTransportRequest(
-            deadline: deadline
+            deadline: deadline, attemptTimeout: attemptTimeout
         ) { timeout in
             try await client.version(timeout: timeout)
         }
         async let configResponse: CodexAppServerConfigResponse = Self.retryingIdempotentTransportRequest(
-            deadline: deadline
+            deadline: deadline, attemptTimeout: attemptTimeout
         ) { timeout in
             try await client.appServerConfig(timeout: timeout)
         }
@@ -1779,6 +1784,7 @@ final class AppStore: ObservableObject {
 
     private static func retryingIdempotentTransportRequest<T>(
         deadline: Date,
+        attemptTimeout: TimeInterval = 4,
         operation: @escaping (_ timeout: TimeInterval) async throws -> T
     ) async throws -> T {
         var attempt = 0
@@ -1789,7 +1795,7 @@ final class AppStore: ObservableObject {
                 throw URLError(.timedOut)
             }
             do {
-                return try await operation(min(4, remaining))
+                return try await operation(min(attemptTimeout, remaining))
             } catch {
                 guard attempt == 0,
                       isRetryableTransportError(error),
