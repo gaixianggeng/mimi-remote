@@ -769,6 +769,30 @@ extension TailcatExperimentRoutingTests {
         )
     }
 
+    func testProfileEditedBeforeActivationStartsSendsNeitherRequestNorRollback() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        ManagedUpgradeURLProtocol.configure { request in
+            request.respond(status: 409, body: #"{"code":"unexpected_request"}"#)
+        }
+        let fixture = try makeControllerFixture(startResults: [])
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        try await seedUpgradeProfile(fixture.store, endpoint: "http://127.0.0.1:9")
+        let profileID = try XCTUnwrap(fixture.store.activeConnectionProfileID)
+        let sessions = SessionStore(
+            appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller
+        )
+
+        sessions.activateMimiRelay()
+        let task = try XCTUnwrap(sessions.mimiRelay.task)
+        // 同一个 MainActor 回合里编辑档案，任务开始时已捕获的 revision 过期。
+        XCTAssertTrue(try fixture.store.renameConnectionProfile(id: profileID, displayName: "Renamed Mac"))
+        await task.value
+
+        XCTAssertTrue(ManagedUpgradeURLProtocol.requests.isEmpty, "过期档案不能向原电脑发送启用或回滚")
+    }
+
     /// 新增电脑切到新档案后，同一帧连续触发多次 reconcileMimiRelay 不得打断刚为新档案启动的启用（#1200）。
     func testRepeatedReconcileAfterProfileSwitchKeepsNewActivationAlive() async throws {
         URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)

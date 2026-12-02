@@ -230,9 +230,9 @@ extension SessionStore {
                     if context.profile.connectionRoute == .customTailcat {
                         try await controller.preserveFreeRoute(appStore: appStore)
                     }
-                    try Task.checkCancellation()
-                    didRequestActivation = true
-                    let link = try await context.requestRelayActivation(requestID: requestID, appStore: appStore)
+                    let link = try await context.requestRelayActivation(requestID: requestID, appStore: appStore) {
+                        didRequestActivation = true
+                    }
                     guard let url = URL(string: link.pairURL) else { throw AgentAPIError.invalidResponse }
                     _ = try await applyManagedPairingURL(url, upgrading: context)
                     guard appStore.activeConnectionProfileID == context.profile.id, !Task.isCancelled else { return }
