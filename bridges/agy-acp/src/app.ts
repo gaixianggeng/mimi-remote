@@ -230,7 +230,8 @@ export function createApp(options: AppOptions): App {
   const handlers = new Map<string, Handler>([
     // 仅宿主通过常驻适配器的本机连接调用。网关白名单和能力声明均不公开此方法。
     [AGY_ACCOUNT_PROBE_METHOD, (params) => {
-      const { generation, suspended } = (params as { generation?: number; suspended?: boolean } | null) ?? {};
+      const { generation, recoveryGeneration, suspended } =
+        (params as { generation?: number; recoveryGeneration?: number; suspended?: boolean } | null) ?? {};
       if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) return {};
       if (suspended === true) {
         if (generation >= cliSuspension.generation) cliSuspension.report(cliSuspension.generation, "models");
@@ -241,15 +242,26 @@ export function createApp(options: AppOptions): App {
         otherSharedAcp.retireForAccountRecheck(true);
         otherSuspension.recheck(otherSuspension.generation + 1);
       }
+      if (cliSuspension.suspended) {
+        if (generation > 0) {
+          const target =
+            typeof recoveryGeneration === "number" && Number.isSafeInteger(recoveryGeneration) && recoveryGeneration > generation
+              ? recoveryGeneration
+              : generation;
+          const nextGeneration = Math.max(target, cliSuspension.generation + 1);
+          const recheckAcp = cliSuspension.source === "acp";
+          cliSharedAcp.retireForAccountRecheck(true);
+          rateLimits.clearAccountCache();
+          cliSuspension.recheck(nextGeneration);
+          // models 可以正常而 ACP 已停用，复查也需要走一次 ACP。
+          if (recheckAcp) void discoverModels().catch(() => {});
+          return { generation: nextGeneration };
+        }
+        return { generation: cliSuspension.generation };
+      }
+      // 健康同账户刷新保留已有共享 ACP 客户端与有效代次，仅在需要时单调对齐代次编号。
       if (generation > 0) {
-        const nextGeneration = Math.max(generation, cliSuspension.generation + 1);
-        const recheckAcp = cliSuspension.source === "acp";
-        cliSharedAcp.retireForAccountRecheck(true);
-        rateLimits.clearAccountCache();
-        cliSuspension.recheck(nextGeneration);
-        // models 可以正常而 ACP 已停用，复查也需要走一次 ACP。
-        if (recheckAcp) void discoverModels().catch(() => {});
-        return { generation: nextGeneration };
+        cliSuspension.syncGeneration(generation);
       }
       return { generation: cliSuspension.generation };
     }],

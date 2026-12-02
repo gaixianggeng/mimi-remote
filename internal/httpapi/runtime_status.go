@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net"
 	"net/http"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -417,26 +416,7 @@ func (r *Router) runtimeStatusHandler(w http.ResponseWriter, req *http.Request) 
 		http.Error(w, "invalid refresh mode", http.StatusBadRequest)
 		return
 	}
-	writeJSON(w, http.StatusOK, r.withCurrentAgyRuntimeStatus(response))
-}
-
-func (r *Router) withCurrentAgyRuntimeStatus(response runtimeStatusResponse) runtimeStatusResponse {
-	r.agyMu.Lock()
-	auth := r.agyAuth
-	r.agyMu.Unlock()
-	for i, row := range response.Runtimes {
-		if row.ID != appServerRuntimeAgyID || !row.Enabled {
-			continue
-		}
-		// 菜单快照可能先于停用信号生成，或来自已经切换的账户代次。
-		if auth.suspended || (row.agyGeneration != 0 && row.agyGeneration != auth.generation) {
-			applyAgyRuntimeSuspension(&row, auth)
-			response.Runtimes = slices.Clone(response.Runtimes)
-			response.Runtimes[i] = row
-		}
-		break
-	}
-	return response
+	writeJSON(w, http.StatusOK, response)
 }
 
 // SetCodexRuntimeStartedAt 连接 serve 层托管的 resident Codex 进程与本机状态接口。

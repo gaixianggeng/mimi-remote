@@ -18,6 +18,7 @@ import (
 	"github.com/gaixianggeng/mimi-remote/internal/agybridge"
 	"github.com/gaixianggeng/mimi-remote/internal/config"
 	"github.com/gaixianggeng/mimi-remote/internal/harnessclient"
+	"github.com/gaixianggeng/mimi-remote/internal/setup"
 )
 
 func isolatePairingAssistantEnv(t *testing.T) {
@@ -510,5 +511,81 @@ func TestPairingAssistantRejectsAndRechecksAgySnapshotAfterSuspension(t *testing
 	r.agyMu.Unlock()
 	if r.pairingAssistantStillFresh(gen) {
 		t.Fatal("snapshot from superseded agy generation must not pass still-fresh check")
+	}
+}
+
+func TestPairingHealthyAgyManualRefreshOverlapDoesNotReportProbeTimeout(t *testing.T) {
+	isolatePairingAssistantEnv(t)
+	// 常驻适配器支持 initialize 与内部 account-probe 同步；健康同账户刷新保持原代次。
+	const body = `while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"id":1,"result":{"userAgent":"fixture"}}\n'
+      ;;
+    *'"method":"mimi/internal/agy/account-probe"'*)
+      printf '{"id":1,"result":{"generation":1}}\n'
+      ;;
+  esac
+done
+`
+	bridge := writeTestBridge(t, body)
+	cli := writeTestBridgeWithVersion(t, "1.5.14")
+	for suffix, content := range map[string]string{
+		".version":      "mimi-agy-adapter 0.1.0",
+		".capabilities": `{"name":"mimi-agy-adapter","version":"0.1.0","methods":["initialize"],"agy":{"minimumVersion":"1.5.0"}}`,
+	} {
+		if err := os.WriteFile(bridge+suffix, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(cli+".account", []byte("fixture-model\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := newPairingTestServer(t)
+	r := s.router
+	codex := false
+	r.cfg.Codex = config.CodexConfig{Enabled: &codex}
+	r.cfg.Claude.Enabled = false
+	r.cfg.DeepSeek.Enabled = false
+	r.cfg.Agy = config.AgyConfig{
+		Enabled:    true,
+		AdapterBin: bridge,
+		Env:        map[string]string{agybridge.AgyBinaryEnvKey: cli},
+	}
+	r.agyAdapter = newAgyAdapterSupervisor()
+	t.Cleanup(r.agyAdapter.shutdown)
+
+	const gen = "fixture-generation"
+	r.pairingGeneration = func() string { return gen }
+	r.pairingStatus = newRuntimeStatusSnapshotCache(
+		func(ctx context.Context) runtimeStatusResponse {
+			return r.refreshPairingAssistants(ctx, explicitPairing)
+		},
+		func() runtimeStatusResponse { return runtimeStatusResponse{} },
+	)
+	t.Cleanup(r.pairingStatus.Close)
+
+	// 1) 模拟配对流程：助手检查通过，并在 route 签发阶段与健康 agy 强制刷新重叠。
+	initialGen := uint64(0)
+	failure := r.pairingGateFor(t.Context(), func(ctx context.Context) *tailcatActionFailure {
+		initialGen = r.agyAdapterProbeSnapshot().generation
+		refreshed := r.currentAgyAdapterProbeFor(ctx, setup.NewRuntimeDiscovery(), agyProbeManual)
+		if !refreshed.Healthy || refreshed.suspended || refreshed.generation != initialGen {
+			t.Errorf("healthy manual refresh must keep generation %d, got %+v", initialGen, refreshed)
+		}
+		return nil
+	}, explicitPairing, gen)
+	if failure != nil {
+		t.Fatalf("healthy same-account manual refresh overlapping pairing must not fail with probe_timeout, got %+v", failure)
+	}
+	if !r.pairingAssistantStillFresh(gen) {
+		t.Fatal("tail pairing freshness check must remain valid after healthy same-account manual refresh")
+	}
+
+	// 2) 若在签发前收到停用信号，旧快照仍必须被拒绝。
+	probe := r.agyAdapterProbeSnapshot()
+	r.observeAgyAdapterStderr(probe, agyAccountSuspendedLine+"0")
+	if r.pairingAssistantStillFresh(gen) {
+		t.Fatal("suspended agy snapshot must still be rejected by tail freshness check")
 	}
 }

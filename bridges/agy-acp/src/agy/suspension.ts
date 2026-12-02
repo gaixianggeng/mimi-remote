@@ -20,7 +20,14 @@ const DIAGNOSTIC_KEYS = new Set([
   "stderr",
 ]);
 
-// 只检查有界的 CLI 错误内容，普通 403 和登录提示不构成停用证据。
+const NON_SUSPENSION_RPC_CODES = new Set<number>([
+  ErrorCode.parseError,
+  ErrorCode.invalidRequest,
+  ErrorCode.methodNotFound,
+  ErrorCode.invalidParams,
+]);
+
+// 只检查有界的 CLI 错误内容，普通 403、登录提示和 JSON-RPC 参数/协议错误不构成停用证据。
 export function isAgySuspension(value: unknown): boolean {
   let remaining = 128;
   function visit(entry: unknown, depth: number): boolean {
@@ -29,6 +36,7 @@ export function isAgySuspension(value: unknown): boolean {
       return entry.slice(0, 64 * 1024).toLowerCase().replace(/\s+/g, " ").includes(POLICY_DENIAL);
     }
     if (entry instanceof AgyUsageSuspended) return true;
+    if (entry instanceof RpcError && NON_SUSPENSION_RPC_CODES.has(entry.code)) return false;
     if (entry instanceof Error) {
       return (
         visit(entry.message, depth + 1) ||
@@ -44,6 +52,8 @@ export function isAgySuspension(value: unknown): boolean {
       }
       return false;
     }
+    const code = (entry as { code?: unknown }).code;
+    if (typeof code === "number" && NON_SUSPENSION_RPC_CODES.has(code)) return false;
     for (const key of Object.keys(entry)) {
       if (remaining <= 0) break;
       if (!DIAGNOSTIC_KEYS.has(key.toLowerCase())) continue;
@@ -60,6 +70,7 @@ export const AGY_ACCOUNT_PROBE_METHOD = "mimi/internal/agy/account-probe";
 
 export class AgyAccountSuspension {
   generation = 0;
+  private validFromGeneration = 0;
   source: "acp" | "usage" | "models" | undefined;
 
   constructor(private readonly onSuspended: (generation: number) => void) {}
@@ -69,19 +80,26 @@ export class AgyAccountSuspension {
   }
 
   report(generation: number, source: "acp" | "usage" | "models" = "acp"): void {
-    if (generation !== this.generation || this.suspended) return;
+    if (generation < this.validFromGeneration || this.suspended) return;
     this.source = source;
-    this.onSuspended(generation);
+    this.onSuspended(this.generation);
+  }
+
+  // 健康同账户同步代次，不作废刷新前已取得的正常 ACP 客户端。
+  syncGeneration(generation: number): void {
+    if (this.suspended || generation <= this.generation) return;
+    this.generation = generation;
   }
 
   recheck(generation: number): void {
     if (generation <= this.generation) return;
     this.generation = generation;
+    this.validFromGeneration = generation;
     this.source = undefined;
   }
 
   assertAvailable(generation = this.generation): void {
-    if (this.suspended || generation !== this.generation) {
+    if (this.suspended || generation < this.validFromGeneration) {
       throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp has been closed");
     }
   }

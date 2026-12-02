@@ -291,6 +291,79 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
     }
   });
 
+  test("healthy same-account refresh keeps acquired ACP client alive for overlapping turn prompt", async () => {
+    let prompts = 0;
+    let enteredSessionLoad!: () => void;
+    const sessionLoadEntered = new Promise<void>((resolve) => { enteredSessionLoad = resolve; });
+    let releaseSessionLoad!: () => void;
+    const sessionLoadGate = new Promise<void>((resolve) => { releaseSessionLoad = resolve; });
+    const world = new FakeAgyWorld({
+      onPrompt: async ({ emitUpdate }) => {
+        prompts++;
+        emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+        return { stopReason: "end_turn" };
+      },
+    });
+    const observed: number[] = [];
+    const harness = await createTestHarness(world, {
+      onAccountSuspended: (generation) => observed.push(generation),
+      spawnTransport: (opts) => {
+        const transport = world.spawnTransport(opts);
+        const origWrite = transport.stdin.write.bind(transport.stdin);
+        let intercepted = false;
+        transport.stdin.write = ((chunk: unknown, ...rest: unknown[]) => {
+          const text = String(chunk);
+          if (!intercepted && text.includes('"method":"session/set_mode"')) {
+            intercepted = true;
+            enteredSessionLoad();
+            void sessionLoadGate.then(() => {
+              (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+            });
+            return true;
+          }
+          return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+        }) as typeof transport.stdin.write;
+        return transport;
+      },
+    });
+    try {
+      // 先创建会话取得健康 ACP 客户端。
+      const started = await harness.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      // 发起回合：线程已取得 ACP 客户端，但在发送 session/prompt 前停在 session/set_mode。
+      const turnPromise = harness.rpc("turn/start", {
+        threadId: started.thread.id,
+        cwd: workspaceDir,
+        collaborationMode: { mode: "plan" },
+        input: [{ type: "text", text: "overlapping turn", text_elements: [] }],
+      });
+      await sessionLoadEntered;
+
+      // 在已取得 ACP 客户端、尚未发 session/prompt 的窗口内，宿主触发健康同账户强制刷新。
+      const synced = await harness.rpc<{ generation: number }>(AGY_ACCOUNT_PROBE_METHOD, {
+        generation: 1,
+        recoveryGeneration: 2,
+        suspended: false,
+      });
+      expect(synced.generation).toBe(1);
+      releaseSessionLoad();
+
+      await turnPromise;
+      const deadline = Date.now() + 2_000;
+      while (!harness.notifications.some((frame) => frame.method === "turn/completed") && Date.now() < deadline) {
+        await Bun.sleep(10);
+      }
+      expect(harness.notifications.find((frame) => frame.method === "turn/completed")?.params).toMatchObject({
+        turn: { status: "completed" },
+      });
+      expect(prompts).toBe(1);
+      expect(world.spawns).toHaveLength(1);
+      expect(observed).toEqual([]);
+    } finally {
+      releaseSessionLoad();
+      await harness.close();
+    }
+  });
+
   test("declares capabilities, sends clientCapabilities: {}, streams turns, usage, auto-title, and slash commands", async () => {
     const world = new FakeAgyWorld();
     let quotaFetches = 0;
