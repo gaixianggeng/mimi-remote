@@ -14,34 +14,26 @@ extension UnifiedWorkbenchShell {
         } else {
             isIOS26OrLater = false
         }
-        let hasBottomTabBar = WorkbenchPageLayout.hasBottomTabBar(
+        let hasSystemBottomTabBar = WorkbenchPageLayout.hasBottomTabBar(
             isPhone: layout.isPhone,
             isHorizontallyCompact: horizontalSizeClass == .compact,
             isIOS26OrLater: isIOS26OrLater
         )
-        // iPadOS 18 起 regular-width iPad 已把 Tab 栏放在顶部；18–25 只有 compact-width
-        // iPad 仍回到底部，26 起两种 iPad 宽度都在顶部。iPhone 始终保留底部 Tab 栏。
-        // 仍按底部 Tab 栏预留 118pt，会在列表底部留下一整块空气，
-        // 也会把右下角浮起的新建按钮顶离屏幕边缘、看起来既不贴边又压住内容。
-        let bottomChromeClearance = hasBottomTabBar
+        let usesTabletBottomTabBar = UIDevice.current.userInterfaceIdiom == .pad && !hasSystemBottomTabBar
+        // iPad 独立底栏用 safeAreaInset 留位，列表和浮动操作已拿到缩短后的内容区域。
+        let bottomChromeClearance = hasSystemBottomTabBar
             ? WorkbenchPageLayout.compactBottomChromeClearance(
                 bottomSafeAreaInset: bottomSafeAreaInset
             )
             : max(bottomSafeAreaInset, WorkbenchPageLayout.regularPadding)
-        // 会话搜索是列表上方的扁平搜索框，不再接管导航栏，设备入口浮层无需为它让位。
-        let showsTabletHostSwitcher = !layout.isPhone
-            && (
-                navigationState.compactSelectedTab == .sessions
-                    ? navigationState.compactSessionPath.isEmpty
-                    : navigationState.compactSelectedTab == .workspaces
-                        && navigationState.compactWorkspacePath.isEmpty
-            )
+        let showsTabletHostSwitcher = !layout.isPhone && isBrowsingCompactRootList
 
         return compactNavigationRoot(
             layout: layout,
             tokens: tokens,
             bottomContentMargin: bottomChromeClearance,
-            hasBottomTabBar: hasBottomTabBar
+            hasSystemBottomTabBar: hasSystemBottomTabBar,
+            usesTabletBottomTabBar: usesTabletBottomTabBar
         )
         // 浮层归 Shell 所有，但"正文是不是已经在表达进行中"只有根页面知道：
         // 预热窗口和目录加载都算，所以不能在这里用 store 重新推一遍。
@@ -56,9 +48,6 @@ extension UnifiedWorkbenchShell {
                     rootShowsConnectionProgress: rootShowsConnectionProgress
                 )
                 .padding(.leading, 10)
-                // 与 Tab 胶囊、顶栏「···」「+」共用同一条中心线（实测 y≈53.5pt）。
-                // TabView overlay 的原点比那条线高，这里补回来；数值随
-                // workbenchToolbarChromeCircle 的 40pt 直径一起标定。
                 .offset(y: WorkbenchChromeIconMetrics.compactHostSwitcherCenterOffset)
             }
         }
@@ -66,8 +55,7 @@ extension UnifiedWorkbenchShell {
         // （见 compactTabRoot / settingsPage），避免工作区嵌套横向分页时系统把 Tab 栏保持透明（#1108）。
         .environment(\.workbenchBottomChromeClearance, bottomChromeClearance)
         .environment(\.workbenchHasCompactTabBar, true)
-        // 页面按系统 Tab 栏的实际位置决定右下角能不能放浮起按钮。
-        .environment(\.workbenchHasBottomTabBar, hasBottomTabBar)
+        .environment(\.workbenchHasBottomTabBar, hasSystemBottomTabBar)
         .themedWorkbenchNavigationChrome(
             tokens: tokens,
             colorScheme: themeStore.resolvedColorScheme(for: colorScheme)
@@ -79,23 +67,24 @@ extension UnifiedWorkbenchShell {
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
         bottomContentMargin: CGFloat,
-        hasBottomTabBar: Bool
+        hasSystemBottomTabBar: Bool,
+        usesTabletBottomTabBar: Bool
     ) -> some View {
         let usesIndependentStacks = WorkbenchPageLayout.usesIndependentCompactNavigationStacks(
-            hasBottomTabBar: hasBottomTabBar
+            hasBottomTabBar: hasSystemBottomTabBar
         )
         if usesIndependentStacks || navigationState.compactSelectedTab.isGlobalSettings {
-            // 设置页已有独立的类型化路径。顶部 Tab 选中设置时不再套工作台栈，
+            // 设置页已有独立的类型化路径，选中设置时不再套工作台栈，
             // 避免两个 NavigationStack 同时管理标题、安全区和返回转场。
             compactTabs(
                 layout: layout,
                 tokens: tokens,
                 bottomContentMargin: bottomContentMargin,
-                usesIndependentStacks: usesIndependentStacks
+                usesIndependentStacks: usesIndependentStacks,
+                usesTabletBottomTabBar: usesTabletBottomTabBar
             )
         } else {
-            // 顶部 Tab 的详情必须位于 TabView 之外。这样 push/pop 只切换一个导航容器，
-            // 系统不会在同一转场里再独立改变顶部 Tab 的安全区和导航标题位置。
+            // iPad 的会话详情从外层栈推入，转场时覆盖整个标签容器。
             NavigationStack(
                 path: compactPathBinding(
                     for: navigationState.compactSelectedTab,
@@ -106,7 +95,8 @@ extension UnifiedWorkbenchShell {
                     layout: layout,
                     tokens: tokens,
                     bottomContentMargin: bottomContentMargin,
-                    usesIndependentStacks: false
+                    usesIndependentStacks: false,
+                    usesTabletBottomTabBar: usesTabletBottomTabBar
                 )
                 .navigationDestination(for: AppDestination.self) { destination in
                     compactDestination(
@@ -124,9 +114,11 @@ extension UnifiedWorkbenchShell {
         layout: WorkbenchLayout,
         tokens: ThemeTokens,
         bottomContentMargin: CGFloat,
-        usesIndependentStacks: Bool
+        usesIndependentStacks: Bool,
+        usesTabletBottomTabBar: Bool
     ) -> some View {
-        TabView(selection: compactTabBinding(layout: layout)) {
+        let selection = compactTabBinding(layout: layout)
+        return TabView(selection: selection) {
             compactTabRoot(
                 for: .sessions,
                 usesIndependentStack: usesIndependentStacks,
@@ -135,6 +127,7 @@ extension UnifiedWorkbenchShell {
             ) {
                 sessionList(layout: layout, bottomContentMargin: bottomContentMargin)
             }
+            .hidesSystemWorkbenchTabBar(usesTabletBottomTabBar)
             .tabItem { compactTabItem(.sessions) }
             .tag(CompactWorkbenchTab.sessions)
 
@@ -146,18 +139,39 @@ extension UnifiedWorkbenchShell {
             ) {
                 workspaces(layout: layout, bottomContentMargin: bottomContentMargin)
             }
+            .hidesSystemWorkbenchTabBar(usesTabletBottomTabBar)
             .tabItem { compactTabItem(.workspaces) }
             .tag(CompactWorkbenchTab.workspaces)
 
             settingsPage(tab: .devices, layout: layout)
                 .compactTabBarChrome(tokens: tokens, reduceTransparency: reduceTransparency)
+                .hidesSystemWorkbenchTabBar(usesTabletBottomTabBar)
                 .tabItem { compactTabItem(.devices) }
                 .tag(CompactWorkbenchTab.devices)
 
             settingsPage(tab: .me, layout: layout)
                 .compactTabBarChrome(tokens: tokens, reduceTransparency: reduceTransparency)
+                .hidesSystemWorkbenchTabBar(usesTabletBottomTabBar)
                 .tabItem { compactTabItem(.me) }
                 .tag(CompactWorkbenchTab.me)
+        }
+        // 旧版 iPadOS 在窗口进入 compact size class 后会恢复系统底栏，重建控制器以重置隐藏状态。
+        .id(usesTabletBottomTabBar)
+        // 系统顶栏隐藏后仍为设备切换菜单留出一行，避免盖住搜索和工作区胶囊。
+        .safeAreaPadding(
+            .top,
+            usesTabletBottomTabBar && isBrowsingCompactRootList
+                ? WorkbenchChromeIconMetrics.minimumHitTarget
+                : 0
+        )
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if usesTabletBottomTabBar && isOnCompactTabRoot {
+                CompactTabletTabBar(selection: selection, tint: tokens.accent)
+                    .frame(maxWidth: 380)
+                    .frame(height: WorkbenchPageLayout.compactTabBarVisualHeight)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+            }
         }
         .phoneTabBarMinimization(
             enabled: layout.usesPhoneIntegratedBottomChrome,
@@ -173,8 +187,14 @@ extension UnifiedWorkbenchShell {
         }
     }
 
-    /// 四个入口共用一处组装：图标是放大后的 24pt 模板图，标题保留，
-    /// 命中区域和选中反馈仍由系统 Tab 提供。
+    private var isOnCompactTabRoot: Bool {
+        switch navigationState.compactSelectedTab {
+        case .sessions, .workspaces: return isBrowsingCompactRootList
+        case .devices: return settingsNavigation.devicePath.isEmpty
+        case .me: return settingsNavigation.mePath.isEmpty
+        }
+    }
+
     func compactTabItem(_ tab: CompactWorkbenchTab) -> some View {
         Label { Text(tab.title) } icon: { tab.navigationIcon.navigationImage() }
             .accessibilityIdentifier(tab.accessibilityIdentifier)
@@ -254,7 +274,95 @@ extension UnifiedWorkbenchShell {
 
 }
 
+/// 独立 UIKit Tab 栏负责底部布局与选中反馈，页面和路由仍由 SwiftUI TabView 驱动。
+struct CompactTabletTabBar: UIViewRepresentable {
+    @Binding var selection: CompactWorkbenchTab
+    let tint: Color
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(selection: $selection)
+    }
+
+    func makeUIView(context: Context) -> UITabBar {
+        let bar = UITabBar()
+        bar.accessibilityIdentifier = "compactTabletTabBar"
+        // 让底栏采用图标在上、标题在下的系统排版；页面仍保留 iPad 的实际 size class。
+        bar.traitOverrides.horizontalSizeClass = .compact
+        bar.itemPositioning = .fill
+        bar.items = CompactWorkbenchTab.allCases.enumerated().map { index, tab in
+            let image = UIImage(named: tab.navigationIcon.assetName)?.withRenderingMode(.alwaysTemplate)
+            let item = UITabBarItem(title: tab.title, image: image, tag: index)
+            item.accessibilityIdentifier = tab.accessibilityIdentifier
+            return item
+        }
+        bar.delegate = context.coordinator
+        return bar
+    }
+
+    func updateUIView(_ bar: UITabBar, context: Context) {
+        context.coordinator.selection = $selection
+        bar.tintColor = UIColor(tint)
+        for (item, tab) in zip(bar.items ?? [], CompactWorkbenchTab.allCases) {
+            if item.title != tab.title {
+                item.title = tab.title
+            }
+            if tab == selection && bar.selectedItem !== item {
+                bar.selectedItem = item
+            }
+        }
+    }
+
+    final class Coordinator: NSObject, UITabBarDelegate {
+        var selection: Binding<CompactWorkbenchTab>
+
+        init(selection: Binding<CompactWorkbenchTab>) {
+            self.selection = selection
+        }
+
+        func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
+            selection.wrappedValue = CompactWorkbenchTab.allCases[item.tag]
+        }
+    }
+}
+
+/// iPad 的顶部 Tab 栏由 UIKit 控制器管理，外层 NavigationStack 上的 SwiftUI toolbar 偏好
+/// 无法隐藏它。只在用独立底栏的页面内找到对应控制器。
+private struct CompactTabletTopBarHider: UIViewControllerRepresentable {
+    func makeUIViewController(context: Context) -> Controller { Controller() }
+
+    func updateUIViewController(_ controller: Controller, context: Context) {
+        controller.hideTopBar()
+    }
+
+    final class Controller: UIViewController {
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            hideTopBar()
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            hideTopBar()
+        }
+
+        func hideTopBar() {
+            guard let tabs = tabBarController, !tabs.isTabBarHidden else { return }
+            tabs.setTabBarHidden(true, animated: false)
+        }
+    }
+}
+
 private extension View {
+    func hidesSystemWorkbenchTabBar(_ hidesTabBar: Bool) -> some View {
+        background {
+            if hidesTabBar {
+                CompactTabletTopBarHider()
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
     @ViewBuilder
     func phoneTabBarMinimization(enabled: Bool, isBrowsingList: Bool) -> some View {
         if #available(iOS 26.0, *), enabled {

@@ -54,7 +54,7 @@ final class WorkbenchNavigationBindingScheduler {
     }
 }
 
-enum CompactWorkbenchTab: String, Hashable {
+enum CompactWorkbenchTab: String, Hashable, CaseIterable {
     case sessions
     case workspaces
     case devices
@@ -1567,7 +1567,7 @@ enum WorkbenchPageLayout {
             + compactTabBarBreathingRoom
     }
 
-    // 把系统可用性结果显式传入，让 iPadOS 26 的位置变化可脱离真实运行环境单测。
+    // TabView 自带的标签栏位置。独立 iPad 底栏由工作台通过安全区留位。
     static func hasBottomTabBar(
         isPhone: Bool,
         isHorizontallyCompact: Bool,
@@ -1665,11 +1665,8 @@ private struct WorkbenchHasCompactTabBarKey: EnvironmentKey {
     static let defaultValue = false
 }
 
-/// Tab 栏是否位于屏幕**底部**。iPhone 始终是；iPad 按横向 size class 与系统版本适配。
-///
-/// 这不等同于 `workbenchHasCompactTabBar`：那个只回答「有没有紧凑 Tab 栏」，
-/// 两个平台都为真。页面要决定「右下角能不能放浮起按钮」时必须问这一个——
-/// 底部已经站着一条浮动 Tab 栏时再浮一颗按钮，同一个角上叠两层浮动材质，层级会塌。
+/// TabView 自带的底栏会浮在内容上，页面需要为它避让。
+/// 独立 iPad 底栏已通过 safeAreaInset 缩短内容区域，页面可按常规布局。
 private struct WorkbenchHasBottomTabBarKey: EnvironmentKey {
     static let defaultValue = false
 }
