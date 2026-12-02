@@ -1382,6 +1382,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         composerDefaults.set(true, forKey: "composer.shortcuts.expanded")
 
         return ConversationView(initialGoalStatusExpanded: goalExpanded)
+            .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
             .environmentObject(sessionStore)
             .environmentObject(conversationStore)
             .environmentObject(themeStore)
