@@ -97,7 +97,7 @@ type Router struct {
 	claudeRuntimeQuota          *runtimeRateLimits
 	claudeRuntimeQuotaCheckedAt time.Time
 	// Antigravity (agy) 额度同样按短展示预算探测并在 Router 内缓存脱敏窗口。
-	agyRuntimeQuotaMu        sync.RWMutex
+	// 与账户探测共用 agyMu，停用时原子清除额度并拒绝写入晚到的结果。
 	agyRuntimeQuota          *runtimeRateLimits
 	agyRuntimeQuotaCheckedAt time.Time
 	// Token 活动只是低频展示数据。缓存成功响应可以让 iOS 重进「我的」页或重连后
@@ -148,9 +148,10 @@ type Router struct {
 	claudeForeground  map[string]*claudeForegroundLease
 	claudeBridge      *claudeBridgeSupervisor
 	agyMu             sync.Mutex
+	agyInspectMu      sync.Mutex
+	agyAdapterAccount agyAccountKey // agyInspectMu
 	agyProbe          agyAdapterProbe
 	agyAuth           agyAuthProbeCache
-	agyAuthInFlight   *agyAuthProbeFlight
 	activeAgySessions int
 	agyForeground     map[string]*claudeForegroundLease
 	agyAdapter        *claudeBridgeSupervisor

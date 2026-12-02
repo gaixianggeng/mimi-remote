@@ -3,11 +3,11 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { ErrorCode, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
-import { logger } from "../util/logging.ts";
 import { AcpClient, DEFAULT_ACP_INITIALIZE_TIMEOUT_MS, type AcpClientOptions, type AcpTransport } from "../acp/client.ts";
 import type { AcpSessionSummary, AcpSessionUpdate } from "../acp/types.ts";
 import { MINIMUM_AGY_VERSION, ADAPTER_NAME, ADAPTER_VERSION } from "../version.ts";
 import { resolveAgyDataPaths, sanitizeAgyEnv } from "./env.ts";
+import { isAgySuspension, type AgyAccountSuspension } from "./suspension.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -100,6 +100,7 @@ export interface SpawnAgyAcpOptions {
   addDirs?: readonly string[];
   appDataDirName?: string;
   env?: NodeJS.ProcessEnv;
+  onAccountSuspended?: () => void;
 }
 
 export type SpawnAgyTransport = (options: SpawnAgyAcpOptions) => AcpTransport;
@@ -136,9 +137,9 @@ export function defaultSpawnAgyTransport(options: SpawnAgyAcpOptions): AcpTransp
   if (child.stderr) {
     void (async () => {
       try {
-        for await (const event of readLines(child.stderr)) {
-          if (event.type === "line" && event.text) {
-            logger.debug("agy.stderr", { pid: child.pid ?? null, line: event.text.slice(0, 500) });
+        for await (const event of readLines(child.stderr, 64 * 1024)) {
+          if (event.type === "line" && isAgySuspension(event.text)) {
+            options.onAccountSuspended?.();
           }
         }
       } catch {
@@ -232,7 +233,13 @@ export class SharedReadonlyAcp {
     private readonly env: () => NodeJS.ProcessEnv = () => process.env,
     private readonly appDataDirName?: string,
     private readonly hasActiveTurn: () => boolean = () => false,
+    private readonly accountSuspension?: AgyAccountSuspension,
   ) {}
+
+  retireForAccountRecheck(abortStartup = false): void {
+    if (this.client) void this.retire(this.client);
+    if (abortStartup) this.connecting?.controller.abort();
+  }
 
   subscribeUpdates(listener: (sessionId: string, update: AcpSessionUpdate) => void): () => void {
     this.updateListeners.add(listener);
@@ -250,6 +257,7 @@ export class SharedReadonlyAcp {
   }
 
   private async acquireClient(options?: AcquireOptions, allowRetiringList = false): Promise<AcpClient> {
+    this.accountSuspension?.assertAvailable();
     if (this.disposed) {
       throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp has been closed");
     }
@@ -274,7 +282,7 @@ export class SharedReadonlyAcp {
     }
     if (!this.connecting) {
       const controller = new AbortController();
-      const ready = this.connect(controller.signal, options?.timeoutMs).finally(() => {
+      const ready = this.connect(controller, options?.timeoutMs).finally(() => {
         this.connecting = undefined;
       });
       this.connecting = { ready, controller, waiters: new Set() };
@@ -326,8 +334,13 @@ export class SharedReadonlyAcp {
     users.onIdle?.();
   }
 
-  private async connect(signal: AbortSignal, timeoutMs?: number): Promise<AcpClient> {
+  private async connect(controller: AbortController, timeoutMs?: number): Promise<AcpClient> {
+    const { signal } = controller;
     let createdClient: AcpClient | undefined;
+    const generation = this.accountSuspension?.generation;
+    const onAccountSuspended = () => {
+      if (generation !== undefined) this.accountSuspension?.report(generation);
+    };
     createdClient = await startAgyAcpClient(
       this.spawnTransport,
       {
@@ -336,8 +349,15 @@ export class SharedReadonlyAcp {
         sandbox: false,
         ...(this.appDataDirName ? { appDataDirName: this.appDataDirName } : {}),
         env: this.env(),
+        onAccountSuspended: () => {
+          onAccountSuspended();
+          // stderr 可能是 CLI 初始化时的唯一应答，不必继续等 initialize 超时。
+          if (!createdClient && this.accountSuspension?.suspended) controller.abort();
+        },
       },
       {
+        onAccountSuspended,
+        assertAccountAvailable: () => this.accountSuspension?.assertAvailable(generation),
         onSessionUpdate: (sessionId, update) => {
           for (const listener of this.updateListeners) {
             listener(sessionId, update);
@@ -351,7 +371,7 @@ export class SharedReadonlyAcp {
       },
       { signal, timeoutMs: Math.max(timeoutMs ?? 0, DEFAULT_ACP_INITIALIZE_TIMEOUT_MS) },
     );
-    if (this.disposed || signal.aborted || createdClient.isClosed) {
+    if (this.disposed || signal.aborted || createdClient.isClosed || this.accountSuspension?.suspended) {
       await createdClient.close().catch(() => {});
       throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp closed while connecting");
     }
@@ -404,7 +424,10 @@ export class SharedReadonlyAcp {
           if (!this.hasActiveTurn() && !this.turnUsers.has(client) && !client.hasPendingWork) void this.retire(client);
           throw error;
         }
-        if (attempt > 0 || !client.isClosed || this.disposed) throw error;
+        // 保留触发停用的原始 RPC 错误，不能用关闭后的重连错误覆盖它。
+        if (attempt > 0 || !client.isClosed || this.disposed || this.accountSuspension?.suspended || isAgySuspension(error)) {
+          throw error;
+        }
       }
     }
   }

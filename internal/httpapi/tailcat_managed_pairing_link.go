@@ -212,7 +212,7 @@ func (r *Router) signTailcatPair(ctx context.Context, status tailcatStatus, gene
 	if generation != r.currentPairingGeneration(ctx) {
 		return agentsetup.Result{}, pairingFailure("service_version_mismatch", "service_daemon")
 	}
-	if !time.Now().Before(nodeExpiry) || !r.pairingStatus.stillFreshForPairing(generation) {
+	if !time.Now().Before(nodeExpiry) || !r.pairingAssistantStillFresh(generation) {
 		return agentsetup.Result{}, pairingFailure("probe_timeout", "network_tailcat")
 	}
 	return pair, nil

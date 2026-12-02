@@ -5,6 +5,7 @@ import type { AgyCatalog, AgyHistoryStore, SessionRecord } from "../agy/catalog.
 import { appDataDirForOrigin } from "../agy/env.ts";
 import { directoryExists } from "../agy/git.ts";
 import type { AgyOverlay } from "../agy/overlay.ts";
+import { isAgySuspension } from "../agy/suspension.ts";
 import type { ThreadManager } from "../runtime/manager.ts";
 import {
   collaborationModeName,
@@ -18,6 +19,7 @@ import { errorText } from "../util/logging.ts";
 import { desktopOwnerSummary, toThread, type AdapterThread } from "./threads.ts";
 
 function normalizeAcpAuthError(error: unknown): unknown {
+  if (isAgySuspension(error)) return error;
   const text = errorText(error).toLowerCase();
   if (
     text.includes("authentication required")
@@ -42,6 +44,7 @@ export interface TurnHandlerDeps {
   history: AgyHistoryStore;
   overlay: AgyOverlay;
   agyGate: { ensure(): Promise<string> };
+  assertNewSessionAvailable?: () => void;
   env?: () => NodeJS.ProcessEnv;
 }
 
@@ -135,6 +138,7 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
     async threadStart(raw: unknown, context: RequestContext) {
       const params = asParams(raw);
       const cwd = requireString(params, "cwd", "thread/start");
+      deps.assertNewSessionAvailable?.();
       await deps.agyGate.ensure();
       const startSettings = runSettingsFor(params);
       let runtime: ThreadRuntime;

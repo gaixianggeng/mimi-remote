@@ -3,8 +3,9 @@ import os from "node:os";
 import { promisify } from "node:util";
 import type { RateLimitSnapshot } from "@mimi/appserver-kit/protocol/codex/v2/RateLimitSnapshot.ts";
 import type { RateLimitWindow } from "@mimi/appserver-kit/protocol/codex/v2/RateLimitWindow.ts";
-import { errorText, logger } from "../util/logging.ts";
+import { logger } from "../util/logging.ts";
 import { resolveAgyDataPaths, sanitizeAgyEnv } from "./env.ts";
+import { AgyUsageSuspended, isAgySuspension, type AgyAccountSuspension } from "./suspension.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -244,14 +245,25 @@ export function createCliRateLimitsFetcher(
 ): FetchAgyRateLimits {
   return async () => {
     const baseEnv = env();
-    const { stdout } = await execFileAsync(executable(), agyUsageCommandArgs(baseEnv), {
+    const { stdout, stderr } = await execFileAsync(executable(), agyUsageCommandArgs(baseEnv), {
       cwd: os.tmpdir(),
       env: sanitizeAgyEnv(baseEnv),
       timeout: timeoutMs,
       maxBuffer: 1024 * 1024,
+    }).catch((error) => {
+      if (isAgySuspension(error) || isAgySuspension(error.stderr) || usageOutputReportsSuspension(error.stdout)) {
+        throw new AgyUsageSuspended();
+      }
+      throw error;
     });
-    return parseAgyUsageOutput(stdout);
+    const limits = parseAgyUsageOutput(stdout);
+    if (isAgySuspension(stderr) || (!limits && usageOutputReportsSuspension(stdout))) throw new AgyUsageSuspended();
+    return limits;
   };
+}
+
+function usageOutputReportsSuspension(stdout: unknown): boolean {
+  return typeof stdout === "string" && (isAgySuspension(stdout) || isAgySuspension(parseJsonObjectFromOutput(stdout)));
 }
 
 export interface AgyRateLimitCatalogOptions {
@@ -261,6 +273,7 @@ export interface AgyRateLimitCatalogOptions {
   now?: () => number;
   log?: (message: string) => void;
   onUpdated?: (snapshot: RateLimitSnapshot) => void;
+  accountSuspension?: AgyAccountSuspension;
 }
 
 export class AgyRateLimitCatalog {
@@ -273,6 +286,15 @@ export class AgyRateLimitCatalog {
 
   constructor(private readonly options: AgyRateLimitCatalogOptions) {}
 
+  clearAccountCache(): void {
+    this.cached = undefined;
+    this.observedPlanType = undefined;
+    this.fetchedAt = 0;
+    this.failedAt = 0;
+    // 旧 /usage 可以晚到，但不得写入新探测代次或广播旧额度。
+    this.inflight = undefined;
+  }
+
   observePlanType(tierName: string | undefined): void {
     const trimmed = tierName?.trim();
     if (!trimmed) return;
@@ -284,8 +306,8 @@ export class AgyRateLimitCatalog {
 
   warm(): void {
     this.backgroundRefreshEnabled = true;
-    void this.read().catch((error) => {
-      logger.debug("agy.rateLimits.warm_failed", { error: errorText(error) });
+    void this.read().catch(() => {
+      logger.debug("agy.rateLimits.warm_failed");
     });
   }
 
@@ -293,12 +315,15 @@ export class AgyRateLimitCatalog {
   invalidateAfterTurn(): void {
     this.fetchedAt = 0;
     if (!this.backgroundRefreshEnabled) return;
-    void this.read().catch((error) => {
-      logger.debug("agy.rateLimits.refresh_failed", { error: errorText(error) });
+    void this.read().catch(() => {
+      logger.debug("agy.rateLimits.refresh_failed");
     });
   }
 
   async read(forceReload = false): Promise<RateLimitSnapshot> {
+    const account = this.options.accountSuspension;
+    if (account?.suspended) return this.cachedOrUnavailable();
+    const generation = account?.generation;
     const now = this.options.now ?? Date.now;
     const ttlMs = this.options.ttlMs ?? DEFAULT_TTL_MS;
     const cooldownMs = this.options.failureCooldownMs ?? DEFAULT_FAILURE_COOLDOWN_MS;
@@ -311,13 +336,15 @@ export class AgyRateLimitCatalog {
       return this.inflight;
     }
     if (!forceReload && this.failedAt > 0 && currentTime - this.failedAt < cooldownMs) {
-      return this.cached ? this.withPlanType(this.cached) : unavailableAgyRateLimits();
+      return this.cachedOrUnavailable();
     }
 
     const previousKey = this.cached ? JSON.stringify(this.cached) : undefined;
     const run = this.options
       .fetch()
       .then((fetched) => {
+        if (this.inflight !== run) return unavailableAgyRateLimits();
+        if (account?.suspended) return this.cachedOrUnavailable();
         const ts = now();
         if (fetched) {
           const enriched = this.withPlanType(fetched);
@@ -330,13 +357,19 @@ export class AgyRateLimitCatalog {
           return enriched;
         }
         this.failedAt = ts;
-        return this.cached ? this.withPlanType(this.cached) : unavailableAgyRateLimits();
+        return this.cachedOrUnavailable();
       })
       .catch((error) => {
+        if (this.inflight !== run) return unavailableAgyRateLimits();
+        if (account?.suspended) return this.cachedOrUnavailable();
+        if (account && generation !== undefined && isAgySuspension(error)) {
+          account.report(generation, "usage");
+          return this.cachedOrUnavailable();
+        }
         this.failedAt = now();
-        logger.debug("agy.rateLimits.failed", { error: errorText(error) });
-        this.options.log?.(`agy rate limits fetch failed: ${errorText(error)}`);
-        return this.cached ? this.withPlanType(this.cached) : unavailableAgyRateLimits();
+        logger.debug("agy.rateLimits.failed");
+        this.options.log?.("agy rate limits fetch failed");
+        return this.cachedOrUnavailable();
       })
       .finally(() => {
         if (this.inflight === run) this.inflight = undefined;
@@ -344,6 +377,10 @@ export class AgyRateLimitCatalog {
 
     this.inflight = run;
     return run;
+  }
+
+  cachedOrUnavailable(): RateLimitSnapshot {
+    return this.cached ? this.withPlanType(this.cached) : unavailableAgyRateLimits();
   }
 
   private withPlanType(snapshot: RateLimitSnapshot): RateLimitSnapshot {

@@ -17,6 +17,13 @@ const USAGE = `用法：
 `;
 
 const log = (message: string) => logText("info", message);
+const startupAccountGeneration = Number(process.env.MIMI_INTERNAL_AGY_ACCOUNT_GENERATION ?? 0);
+const startupAccountSuspended = process.env.MIMI_INTERNAL_AGY_ACCOUNT_SUSPENDED === "true";
+const startupAccountModelsSuspended = process.env.MIMI_INTERNAL_AGY_ACCOUNT_MODELS_SUSPENDED === "true";
+// 启动状态只在宿主和 adapter 之间传递。
+delete process.env.MIMI_INTERNAL_AGY_ACCOUNT_GENERATION;
+delete process.env.MIMI_INTERNAL_AGY_ACCOUNT_SUSPENDED;
+delete process.env.MIMI_INTERNAL_AGY_ACCOUNT_MODELS_SUSPENDED;
 
 function wire(): { registry: SessionRegistry; app: App } {
   let app: App | undefined;
@@ -24,7 +31,14 @@ function wire(): { registry: SessionRegistry; app: App } {
     idleTtlMs: 600_000,
     onExpire: (session) => app?.manager.unsubscribeSession(session),
   });
-  app = createApp({ log });
+  app = createApp({
+    log,
+    startupAccountGeneration,
+    startupAccountSuspended,
+    startupAccountModelsSuspended,
+    // 独立于会话订阅。预热也可能先于任何网关连接报告停用。
+    onAccountSuspended: (generation) => process.stderr.write(`mimi-agy-account-suspended ${generation}\n`),
+  });
   const created = app;
   registry.onCreate = (session) => session.setBusyCheck(() => created.manager.isSessionBusy(session));
   return { registry, app: created };
@@ -44,7 +58,7 @@ function connectionDeps(app: App, registry: SessionRegistry) {
 async function serve(target: ListenTarget): Promise<void> {
   const { registry, app } = wire();
   registry.startReaper();
-  app.models.warm();
+  if (!startupAccountSuspended) app.models.warm();
   app.rateLimits.warm();
   const removeSocket = () => (target.kind === "unix" ? rm(target.path, { force: true }) : Promise.resolve());
   await removeSocket();

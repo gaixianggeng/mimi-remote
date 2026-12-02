@@ -41,11 +41,21 @@ const (
 )
 
 type runtimeStatusResponse struct {
-	timelyRows bool                   // Partial generations contain only observations completed before the deadline.
-	CheckedAt  *time.Time             `json:"checked_at,omitempty"`
-	Refreshing bool                   `json:"refreshing"`
-	Stale      bool                   `json:"stale"`
-	Runtimes   []runtimeAccountStatus `json:"runtimes"`
+	timelyRows    bool                   // Partial generations contain only observations completed before the deadline.
+	agyGeneration uint64                 // 配对快照生成时的 agy 账户代次，用于感知换代恢复或停用失效。
+	CheckedAt     *time.Time             `json:"checked_at,omitempty"`
+	Refreshing    bool                   `json:"refreshing"`
+	Stale         bool                   `json:"stale"`
+	Runtimes      []runtimeAccountStatus `json:"runtimes"`
+}
+
+type runtimeStatusManualRefreshKey struct{}
+
+func agyRuntimeProbeMode(ctx context.Context) agyProbeMode {
+	if ctx.Value(runtimeStatusManualRefreshKey{}) == true {
+		return agyProbeManual
+	}
+	return agyProbeCached
 }
 
 type runtimeStatusSnapshotCache struct {
@@ -140,7 +150,7 @@ func (c *runtimeStatusSnapshotCache) Refresh(ctx context.Context) runtimeStatusR
 		target = c.refreshGen + 1
 		c.forceNext = true
 	} else {
-		c.startRefreshLocked()
+		c.startManualRefreshLocked()
 		target = c.refreshGen
 	}
 	done := c.refreshDoneLocked(target)
@@ -170,6 +180,12 @@ func (c *runtimeStatusSnapshotCache) Refresh(ctx context.Context) runtimeStatusR
 
 func (c *runtimeStatusSnapshotCache) startRefreshLocked() {
 	c.startProbeLocked(c.probe)
+}
+
+func (c *runtimeStatusSnapshotCache) startManualRefreshLocked() {
+	c.startProbeLocked(func(ctx context.Context) runtimeStatusResponse {
+		return c.probe(context.WithValue(ctx, runtimeStatusManualRefreshKey{}, true))
+	})
 }
 
 func (c *runtimeStatusSnapshotCache) startProbeLocked(probe func(context.Context) runtimeStatusResponse) {
@@ -202,7 +218,7 @@ func (c *runtimeStatusSnapshotCache) refresh(generation uint64, probe func(conte
 	c.refreshing = false
 	if !c.closed && c.forceNext {
 		c.forceNext = false
-		c.startRefreshLocked()
+		c.startManualRefreshLocked()
 	} else if c.closed {
 		for pendingGeneration := range c.refreshDone {
 			c.closeRefreshDoneLocked(pendingGeneration)
@@ -320,6 +336,8 @@ type runtimeAccountStatus struct {
 	Reason       string                 `json:"reason,omitempty"`
 	LoginCommand string                 `json:"login_command,omitempty"`
 	RateLimits   *runtimeRateLimits     `json:"rate_limits,omitempty"`
+
+	agyGeneration uint64
 }
 
 type runtimeRateLimits struct {

@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gaixianggeng/mimi-remote/internal/agybridge"
 	"github.com/gaixianggeng/mimi-remote/internal/cliinspect"
+	"github.com/gaixianggeng/mimi-remote/internal/setup"
 )
 
 const (
@@ -87,11 +87,80 @@ func (c *runtimeStatusSnapshotCache) freshPairingSnapshotLocked() (runtimeStatus
 	return runtimeStatusResponse{}, false
 }
 
-func (c *runtimeStatusSnapshotCache) stillFreshForPairing(generation string) bool {
+func (c *runtimeStatusSnapshotCache) freshPairingSnapshotFor(generation string) (runtimeStatusResponse, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	snapshot, fresh := c.freshPairingSnapshotLocked()
-	return !c.closed && c.pairingGeneration == generation && fresh && len(snapshot.Runtimes) > 0
+	if c.closed || c.pairingGeneration != generation || !fresh || len(snapshot.Runtimes) == 0 {
+		return runtimeStatusResponse{}, false
+	}
+	return snapshot, true
+}
+
+func (c *runtimeStatusSnapshotCache) invalidatePairingSnapshot(generation string, checkedAt *time.Time) {
+	if c == nil || checkedAt == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pairingGeneration == generation && c.hasResult && c.snapshot.CheckedAt != nil && c.snapshot.CheckedAt.Equal(*checkedAt) {
+		c.hasResult = false
+	}
+}
+
+func (c *runtimeStatusSnapshotCache) stillFreshForPairing(generation string) bool {
+	_, ok := c.freshPairingSnapshotFor(generation)
+	return ok
+}
+
+func (r *Router) pairingAgySnapshotValid(row runtimeAccountStatus) bool {
+	if row.ID != appServerRuntimeAgyID {
+		return true
+	}
+	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
+	if r.agyAuth.suspended || r.agyAuth.syncPending {
+		return false
+	}
+	if row.agyGeneration != 0 && row.agyGeneration != r.agyAuth.generation {
+		return false
+	}
+	return true
+}
+
+func (r *Router) pairingSnapshotHasUsableAssistant(snapshot runtimeStatusResponse) (usable bool, staleAgy bool) {
+	for _, row := range snapshot.Runtimes {
+		if !row.Enabled || row.State != runtimeStateAvailable || !r.pairingAssistantEnabled(row.ID) {
+			continue
+		}
+		if !r.pairingAgySnapshotValid(row) {
+			staleAgy = true
+			continue
+		}
+		return true, false
+	}
+	return false, staleAgy
+}
+
+func (r *Router) pairingAssistantStillFresh(generation string) bool {
+	if r.pairingStatus == nil {
+		return false
+	}
+	snapshot, ok := r.pairingStatus.freshPairingSnapshotFor(generation)
+	if !ok {
+		return false
+	}
+	usable, _ := r.pairingSnapshotHasUsableAssistant(snapshot)
+	return usable
+}
+
+func (r *Router) pairingAgyNegSnapshotStale(snapshot runtimeStatusResponse) bool {
+	if !r.cfg.Agy.Enabled || len(snapshot.Runtimes) > 0 || snapshot.agyGeneration == 0 {
+		return false
+	}
+	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
+	return !r.agyAuth.suspended && r.agyAuth.generation != snapshot.agyGeneration
 }
 
 func (r *Router) checkPairingAssistant(ctx context.Context, generation string, mode pairingProbeMode) *tailcatActionFailure {
@@ -104,8 +173,18 @@ func (r *Router) checkPairingAssistant(ctx context.Context, generation string, m
 	if ctx.Err() != nil || snapshot.CheckedAt == nil {
 		return pairingFailure("probe_timeout", "assistant_any")
 	}
-	for _, row := range snapshot.Runtimes {
-		if row.Enabled && row.State == runtimeStateAvailable && r.pairingAssistantEnabled(row.ID) {
+	usable, staleAgy := r.pairingSnapshotHasUsableAssistant(snapshot)
+	if usable {
+		return nil
+	}
+	if staleAgy || r.pairingAgyNegSnapshotStale(snapshot) {
+		// 快照生成后若 agy 收到停用信号或切换了代次，必须作废旧快照并重新复核。
+		r.pairingStatus.invalidatePairingSnapshot(generation, snapshot.CheckedAt)
+		snapshot = r.pairingStatus.pairingSnapshot(ctx, generation, mode)
+		if ctx.Err() != nil || snapshot.CheckedAt == nil {
+			return pairingFailure("probe_timeout", "assistant_any")
+		}
+		if usable, _ := r.pairingSnapshotHasUsableAssistant(snapshot); usable {
 			return nil
 		}
 	}
@@ -134,12 +213,18 @@ func (r *Router) refreshPairingAssistants(ctx context.Context, mode pairingProbe
 	probes := [...]struct {
 		id      string
 		timeout time.Duration
-		run     func(context.Context, pairingProbeMode) bool
+		run     func(context.Context, pairingProbeMode, *runtimeAccountStatus) bool
 	}{
-		{"codex", codexRuntimeProbeTimeout, r.pairingCodex},
-		{"claude", 8 * time.Second, r.pairingClaude},
-		{"agy", pairingRefreshTimeout, r.pairingAgy},
-		{"deepseek", 4 * time.Second, r.pairingDeepSeek},
+		{"codex", codexRuntimeProbeTimeout, func(ctx context.Context, mode pairingProbeMode, _ *runtimeAccountStatus) bool {
+			return r.pairingCodex(ctx, mode)
+		}},
+		{"claude", 8 * time.Second, func(ctx context.Context, mode pairingProbeMode, _ *runtimeAccountStatus) bool {
+			return r.pairingClaude(ctx, mode)
+		}},
+		{"agy", pairingRefreshTimeout, r.pairingAgyStatus},
+		{"deepseek", 4 * time.Second, func(ctx context.Context, mode pairingProbeMode, _ *runtimeAccountStatus) bool {
+			return r.pairingDeepSeek(ctx, mode)
+		}},
 	}
 	results := make(chan runtimeAccountStatus, len(probes))
 	pending := 0
@@ -157,7 +242,7 @@ func (r *Router) refreshPairingAssistants(ctx context.Context, mode pairingProbe
 		r.pairingWorkers.wg.Go(func() {
 			probeCtx, stop := context.WithTimeout(ctx, probe.timeout)
 			status := runtimeAccountStatus{ID: probe.id, Enabled: true, State: runtimeStateUnavailable}
-			if probe.run(probeCtx, mode) && probeCtx.Err() == nil {
+			if probe.run(probeCtx, mode, &status) && probeCtx.Err() == nil {
 				status.State = runtimeStateAvailable
 			} else if probeCtx.Err() != nil {
 				status.Reason = "probe_timeout"
@@ -182,8 +267,14 @@ func (r *Router) refreshPairingAssistants(ctx context.Context, mode pairingProbe
 	if timedOut {
 		return runtimeStatusResponse{}
 	}
+	var agyGen uint64
+	if r.cfg.Agy.Enabled {
+		r.agyMu.Lock()
+		agyGen = r.agyAuth.generation
+		r.agyMu.Unlock()
+	}
 	now := time.Now().UTC()
-	return runtimeStatusResponse{CheckedAt: &now}
+	return runtimeStatusResponse{CheckedAt: &now, agyGeneration: agyGen}
 }
 
 func (r *Router) pairingCodex(ctx context.Context, mode pairingProbeMode) bool {
@@ -242,7 +333,7 @@ func (r *Router) pairingClaude(ctx context.Context, mode pairingProbeMode) bool 
 	r.refreshClaudeBridgeProbeIfStale()
 	probe := r.claudeBridgeProbe()
 	env := probe.launchEnv(r.cfg.Claude)
-	if !probe.Healthy || probe.cliPath == "" || !r.pairingAdapterHandshake(ctx, mode, r.claudeBridge, probe.Path, r.cfg.Claude.Args, env) {
+	if !probe.Healthy || probe.cliPath == "" || !r.pairingAdapterHandshake(ctx, mode, r.claudeBridge, probe.Path, r.cfg.Claude.Args, env, nil) {
 		return false
 	}
 	// Supported Claude authentication is reported by the selected CLI in the
@@ -254,21 +345,58 @@ func (r *Router) pairingClaude(ctx context.Context, mode pairingProbeMode) bool 
 	return err == nil && json.Unmarshal(raw, &account) == nil && account.LoggedIn
 }
 
-func (r *Router) pairingAgy(ctx context.Context, mode pairingProbeMode) bool {
+func (r *Router) pairingAgyProbeCurrent(probe agyAdapterProbe) bool {
+	r.agyMu.Lock()
+	defer r.agyMu.Unlock()
+	if r.agyAuth.suspended || r.agyAuth.syncPending {
+		return false
+	}
+	if probe.account != (agyAccountKey{}) && r.agyAuth.account != probe.account {
+		return false
+	}
+	if probe.generation != 0 && r.agyAuth.generation != probe.generation {
+		return false
+	}
+	return true
+}
+
+func (r *Router) pairingAgyStatus(ctx context.Context, mode pairingProbeMode, status *runtimeAccountStatus) bool {
 	if mode == passivePairing && r.agyAdapter.runningSince() == nil {
 		return false
 	}
-	probe := r.inspectAgyAdapter(ctx, func(path string, env []string) (agybridge.AgyAuthState, string) {
-		return agybridge.CheckAgyAuthStatus(ctx, path, env)
-	})
-	return probe.Healthy && r.pairingAdapterHandshake(ctx, mode, r.agyAdapter, probe.Path, r.cfg.Agy.Args, probe.launchEnv(r.cfg.Agy))
+	probe := r.currentAgyAdapterProbeFor(ctx, setup.NewRuntimeDiscovery(), agyProbePairing)
+	if !probe.Healthy || !r.pairingAgyProbeCurrent(probe) || ctx.Err() != nil {
+		return false
+	}
+	if _, err := r.ensureAgyAdapterFor(probe.Path, probe, mode == explicitPairing); err != nil ||
+		!r.pairingAdapterInitialize(ctx, r.agyAdapter) {
+		return false
+	}
+	if !r.pairingAgyProbeCurrent(probe) {
+		return false
+	}
+	if status != nil {
+		status.agyGeneration = probe.generation
+	}
+	return true
 }
 
-func (r *Router) pairingAdapterHandshake(ctx context.Context, mode pairingProbeMode, supervisor *claudeBridgeSupervisor, path string, args []string, env map[string]string) bool {
+func (r *Router) pairingAgy(ctx context.Context, mode pairingProbeMode) bool {
+	return r.pairingAgyStatus(ctx, mode, nil)
+}
+
+func (r *Router) pairingAdapterHandshake(ctx context.Context, mode pairingProbeMode, supervisor *claudeBridgeSupervisor, path string, args []string, env map[string]string, consume func(string) bool) bool {
 	if supervisor == nil || ctx.Err() != nil {
 		return false
 	}
-	if _, err := supervisor.ensureRunning(path, args, env, mode == explicitPairing); err != nil || ctx.Err() != nil {
+	if _, err := supervisor.ensureWithStderr(path, args, env, mode == explicitPairing, consume); err != nil || ctx.Err() != nil {
+		return false
+	}
+	return r.pairingAdapterInitialize(ctx, supervisor)
+}
+
+func (r *Router) pairingAdapterInitialize(ctx context.Context, supervisor *claudeBridgeSupervisor) bool {
+	if ctx.Err() != nil {
 		return false
 	}
 	rpc, err := dialResidentAdapterRPC(ctx, supervisor, "pairing")

@@ -3,6 +3,7 @@ import type { Model } from "@mimi/appserver-kit/protocol/codex/v2/Model.ts";
 import { errorText, logger } from "../util/logging.ts";
 import type { AcpSessionOpenResult } from "../acp/types.ts";
 import { SharedReadonlyAcp } from "./binary.ts";
+import { isAgySuspension } from "./suspension.ts";
 
 const KNOWN_EFFORTS = ["low", "medium", "high", "xhigh"] as const;
 
@@ -151,7 +152,7 @@ export class ModelCatalog {
 
   warm(): void {
     void this.list().catch((error) => {
-      logger.debug("agy.models.warm_failed", { error: errorText(error) });
+      if (!isAgySuspension(error)) logger.debug("agy.models.warm_failed", { error: errorText(error) });
     });
   }
 
@@ -178,7 +179,7 @@ export class ModelCatalog {
       })
       .catch((error) => {
         this.failedAt = Date.now();
-        this.options.log?.(`agy model discovery failed: ${errorText(error)}`);
+        if (!isAgySuspension(error)) this.options.log?.(`agy model discovery failed: ${errorText(error)}`);
         if (this.cached) return this.cached;
         throw error;
       })

@@ -9,7 +9,8 @@ import { capabilityDeclaration, createApp } from "../src/app.ts";
 import type { AcpSessionUpdate } from "../src/acp/types.ts";
 import type { SpawnAgyTransport } from "../src/agy/binary.ts";
 import type { OtherListDiagnostic } from "../src/agy/catalog.ts";
-import { parseAgyUsageOutput, type FetchAgyRateLimits } from "../src/agy/rateLimits.ts";
+import { parseAgyUsageOutput, unavailableAgyRateLimits, type FetchAgyRateLimits } from "../src/agy/rateLimits.ts";
+import { AGY_ACCOUNT_PROBE_METHOD, AgyUsageSuspended } from "../src/agy/suspension.ts";
 import { FakeAgyWorld } from "./support/fake-agy.ts";
 
 describe("mimi-agy-adapter end-to-end runtime", () => {
@@ -41,6 +42,9 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
       env?: () => NodeJS.ProcessEnv;
       onOtherListDiagnostic?: (diag: OtherListDiagnostic) => void;
       fetchRateLimits?: FetchAgyRateLimits;
+      onAccountSuspended?: (generation: number) => void;
+      startupAccountGeneration?: number;
+      startupAccountSuspended?: boolean;
     } = {},
   ) {
     const env = extra.env ?? (() => ({ HOME: fakeHome }));
@@ -52,6 +56,9 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
       spawnTransport: extra.spawnTransport ?? world.spawnTransport,
       env,
       fetchRateLimits: extra.fetchRateLimits,
+      onAccountSuspended: extra.onAccountSuspended,
+      startupAccountGeneration: extra.startupAccountGeneration,
+      startupAccountSuspended: extra.startupAccountSuspended,
       ...(extra.externalWritePollMs !== undefined ? { externalWritePollMs: extra.externalWritePollMs } : {}),
       ...(extra.onOtherListDiagnostic ? { onOtherListDiagnostic: extra.onOtherListDiagnostic } : {}),
     });
@@ -144,6 +151,287 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
       },
     };
   }
+
+  test("a suspended replacement preserves initialize and blocks warmup and new sessions", async () => {
+    const world = new FakeAgyWorld();
+    let usageCalls = 0;
+    const harness = await createTestHarness(world, {
+      startupAccountGeneration: 7,
+      startupAccountSuspended: true,
+      fetchRateLimits: async () => { usageCalls++; return null; },
+    });
+    try {
+      // 即使启动时调度预热，也不能运行 fake agy，initialize 保留原有响应。
+      harness.app.models.warm();
+      harness.app.rateLimits.warm();
+      await expect(harness.rpc("initialize")).resolves.toMatchObject({ userAgent: expect.stringContaining("mimi-agy-adapter/") });
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow("SharedReadonlyAcp has been closed");
+      await expect(harness.rpc("account/rateLimits/read")).resolves.toMatchObject({ rateLimits: unavailableAgyRateLimits() });
+      expect(world.spawns).toHaveLength(0);
+      expect(usageCalls).toBe(0);
+      await expect(harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 7, suspended: true }))
+        .resolves.toEqual({ generation: 7 });
+      await expect(harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 8, alignOnly: true }))
+        .resolves.toEqual({ generation: 8, suspensionSource: "inherited" });
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow("SharedReadonlyAcp has been closed");
+      await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 9, suspended: false });
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).resolves.toHaveProperty("thread");
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("expired usage keeps main's quota and plan fallback after suspension", async () => {
+    const quota = parseAgyUsageOutput(JSON.stringify({
+      status: "SUCCESS",
+      groups: [{ name: "Gemini Models", buckets: [{ window: "5h", remaining_fraction: 0.8 }] }],
+    }), "Google AI Ultra");
+    if (!quota) throw new Error("invalid fake usage");
+    let calls = 0;
+    const harness = await createTestHarness(new FakeAgyWorld(), {
+      fetchRateLimits: async () => {
+        if (++calls === 1) return quota;
+        throw new AgyUsageSuspended();
+      },
+    });
+    try {
+      // 宿主的缓存查询与 adapter 是否已收到暂停信号无关。
+      const coldCache = await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { quotaOnly: true });
+      expect(coldCache).toEqual({ rateLimits: unavailableAgyRateLimits() });
+      expect(calls).toBe(0);
+      const baseline = await harness.rpc("account/rateLimits/read");
+      expect(baseline).toMatchObject({ rateLimits: { planType: "Google AI Ultra", primary: { usedPercent: 20 } } });
+      harness.app.rateLimits.invalidateAfterTurn();
+      const warmCache = await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { quotaOnly: true });
+      expect(warmCache).toEqual({ rateLimits: baseline.rateLimits });
+      expect(calls).toBe(1);
+      const denied = await harness.rpc("account/rateLimits/read");
+      expect(denied).toEqual(baseline);
+      harness.app.rateLimits.warm();
+      harness.app.rateLimits.invalidateAfterTurn();
+      const paused = await harness.rpc("account/rateLimits/read");
+      expect(paused).toEqual(baseline);
+      expect(calls).toBe(2);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("ACP error data wins over a sign-in hint and blocks retries until recheck", async () => {
+    const denial = "This service has been disabled in this account for violation of Terms of Service.";
+    const error = { code: 403, message: "Please sign in", data: { cause: { detail: denial } } };
+    const behavior = { sessionNewError: error as typeof error | undefined };
+    const world = new FakeAgyWorld(behavior);
+    const observed: number[] = [];
+    let usageCalls = 0;
+    const harness = await createTestHarness(world, {
+      onAccountSuspended: (generation) => observed.push(generation),
+      fetchRateLimits: async () => { usageCalls++; return null; },
+    });
+    try {
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow(JSON.stringify(error));
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow("SharedReadonlyAcp has been closed");
+      await harness.rpc("account/rateLimits/read");
+      harness.app.rateLimits.invalidateAfterTurn();
+      expect(world.spawns).toHaveLength(1);
+      expect(usageCalls).toBe(0);
+      expect(observed).toEqual([0]);
+      expect(capabilityDeclaration(harness.app.router).methods).not.toContain(AGY_ACCOUNT_PROBE_METHOD);
+
+      behavior.sessionNewError = undefined;
+      await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 7, suspended: false });
+      world.spawns[0]?.onAccountSuspended?.();
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).resolves.toHaveProperty("thread");
+      expect(world.spawns).toHaveLength(2);
+      expect(observed).toEqual([0]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("ordinary ACP 403 does not pause the account", async () => {
+    const error = { code: 403, message: "PERMISSION_DENIED: Access denied." };
+    const world = new FakeAgyWorld({ sessionNewError: error });
+    const observed: number[] = [];
+    const harness = await createTestHarness(world, { onAccountSuspended: (generation) => observed.push(generation) });
+    try {
+      for (let i = 0; i < 2; i += 1) {
+        await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow(JSON.stringify(error));
+      }
+      expect(world.spawns).toHaveLength(1);
+      expect(observed).toEqual([]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("background model discovery can report suspension without a thread subscription", async () => {
+    const message = "This service has been disabled in this account for violation of Terms of Service.";
+    const world = new FakeAgyWorld({ sessionNewError: { code: 403, message } });
+    const observed: number[] = [];
+    const harness = await createTestHarness(world, { onAccountSuspended: (generation) => observed.push(generation) });
+    try {
+      harness.app.models.warm();
+      await expect(harness.app.models.list()).rejects.toThrow(message);
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow("SharedReadonlyAcp has been closed");
+      expect(observed).toEqual([0]);
+      expect(world.spawns).toHaveLength(1);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("models suspension from the host also blocks an already running adapter", async () => {
+    const world = new FakeAgyWorld();
+    let usageCalls = 0;
+    const harness = await createTestHarness(world, {
+      fetchRateLimits: async () => { usageCalls++; return null; },
+    });
+    try {
+      await harness.rpc("thread/start", { cwd: workspaceDir });
+      await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 1, suspended: true });
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow("SharedReadonlyAcp has been closed");
+      await harness.rpc("account/rateLimits/read");
+      expect(usageCalls).toBe(0);
+      expect(world.spawns).toHaveLength(1);
+      await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 2, suspended: false });
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).resolves.toHaveProperty("thread");
+      expect(world.spawns).toHaveLength(2);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("explicit recheck resyncs generation when resident adapter is ahead of host", async () => {
+    const denial = "This service has been disabled in this account for violation of Terms of Service.";
+    const behavior: { sessionNewError?: { code: number; message: string } } = {};
+    const world = new FakeAgyWorld(behavior);
+    const observed: number[] = [];
+    const harness = await createTestHarness(world, {
+      onAccountSuspended: (generation) => observed.push(generation),
+    });
+    try {
+      await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 5, suspended: false });
+      behavior.sessionNewError = { code: 403, message: denial };
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow(denial);
+      expect(observed).toEqual([5]);
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow("SharedReadonlyAcp has been closed");
+
+      // 即使宿主因失步发送较小的正代次（如 2），显式复查也必须推进到新代次 6 并解除停用。
+      behavior.sessionNewError = undefined;
+      const synced = await harness.rpc<{ generation: number }>(AGY_ACCOUNT_PROBE_METHOD, { generation: 2, suspended: false });
+      expect(synced.generation).toBe(6);
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).resolves.toHaveProperty("thread");
+
+      // 再次停用时应使用同步后的新代次 6 通知宿主。
+      behavior.sessionNewError = { code: 403, message: denial };
+      await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 6, suspended: true });
+      expect(observed).toEqual([5, 6]);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("a prompt-only suspension retains the failed turn and stops further turns", async () => {
+    const denial = "This service has been disabled in this account for violation of Terms of Service.";
+    let prompts = 0;
+    const world = new FakeAgyWorld({
+      onPrompt: async () => { prompts++; throw new Error(denial); },
+    });
+    const observed: number[] = [];
+    const harness = await createTestHarness(world, { onAccountSuspended: (generation) => observed.push(generation) });
+    try {
+      const started = await harness.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      const params = { threadId: started.thread.id, input: [{ type: "text", text: "synthetic prompt", text_elements: [] }] };
+      await harness.rpc("turn/start", params);
+      const deadline = Date.now() + 2_000;
+      while (!harness.notifications.some((frame) => frame.method === "turn/completed") && Date.now() < deadline) {
+        await Bun.sleep(10);
+      }
+      expect(harness.notifications.find((frame) => frame.method === "turn/completed")?.params).toMatchObject({
+        turn: { status: "failed", error: { message: `Error: ${denial}` } },
+      });
+      await expect(harness.rpc("turn/start", params)).rejects.toThrow("SharedReadonlyAcp has been closed");
+      expect(observed).toEqual([0]);
+      expect(prompts).toBe(1);
+      expect(world.spawns).toHaveLength(1);
+    } finally {
+      await harness.close();
+    }
+  });
+
+  test("healthy same-account refresh keeps acquired ACP client alive for overlapping turn prompt", async () => {
+    let prompts = 0;
+    let enteredSessionLoad!: () => void;
+    const sessionLoadEntered = new Promise<void>((resolve) => { enteredSessionLoad = resolve; });
+    let releaseSessionLoad!: () => void;
+    const sessionLoadGate = new Promise<void>((resolve) => { releaseSessionLoad = resolve; });
+    const world = new FakeAgyWorld({
+      onPrompt: async ({ emitUpdate }) => {
+        prompts++;
+        emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } });
+        return { stopReason: "end_turn" };
+      },
+    });
+    const observed: number[] = [];
+    const harness = await createTestHarness(world, {
+      onAccountSuspended: (generation) => observed.push(generation),
+      spawnTransport: (opts) => {
+        const transport = world.spawnTransport(opts);
+        const origWrite = transport.stdin.write.bind(transport.stdin);
+        let intercepted = false;
+        transport.stdin.write = ((chunk: unknown, ...rest: unknown[]) => {
+          const text = String(chunk);
+          if (!intercepted && text.includes('"method":"session/set_mode"')) {
+            intercepted = true;
+            enteredSessionLoad();
+            void sessionLoadGate.then(() => {
+              (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+            });
+            return true;
+          }
+          return (origWrite as (...args: unknown[]) => boolean)(chunk, ...rest);
+        }) as typeof transport.stdin.write;
+        return transport;
+      },
+    });
+    try {
+      // 先创建会话取得健康 ACP 客户端。
+      const started = await harness.rpc<{ thread: { id: string } }>("thread/start", { cwd: workspaceDir });
+      // 发起回合：线程已取得 ACP 客户端，但在发送 session/prompt 前停在 session/set_mode。
+      const turnPromise = harness.rpc("turn/start", {
+        threadId: started.thread.id,
+        cwd: workspaceDir,
+        collaborationMode: { mode: "plan" },
+        input: [{ type: "text", text: "overlapping turn", text_elements: [] }],
+      });
+      await sessionLoadEntered;
+
+      // 在已取得 ACP 客户端、尚未发 session/prompt 的窗口内，宿主触发健康同账户强制刷新。
+      const synced = await harness.rpc<{ generation: number }>(AGY_ACCOUNT_PROBE_METHOD, {
+        generation: 1,
+        recoveryGeneration: 2,
+        suspended: false,
+      });
+      expect(synced.generation).toBe(1);
+      releaseSessionLoad();
+
+      await turnPromise;
+      const deadline = Date.now() + 2_000;
+      while (!harness.notifications.some((frame) => frame.method === "turn/completed") && Date.now() < deadline) {
+        await Bun.sleep(10);
+      }
+      expect(harness.notifications.find((frame) => frame.method === "turn/completed")?.params).toMatchObject({
+        turn: { status: "completed" },
+      });
+      expect(prompts).toBe(1);
+      expect(world.spawns).toHaveLength(1);
+      expect(observed).toEqual([]);
+    } finally {
+      releaseSessionLoad();
+      await harness.close();
+    }
+  });
 
   test("declares capabilities, sends clientCapabilities: {}, streams turns, usage, auto-title, and slash commands", async () => {
     const world = new FakeAgyWorld();
