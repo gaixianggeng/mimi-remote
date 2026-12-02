@@ -510,10 +510,9 @@ export class AgyCatalog {
   }
 
   /**
-   * 返回按 `dirs` 过滤后的未分页候选记录及同一次查询的不可变 `listMeta`；
-   * 过滤、排序与游标切页统一由 `handlers/threads.ts` 负责。
+   * 按目录和可选归档状态选择候选，返回同一次查询的 listMeta。排序与分页由 handler 负责。
    */
-  async list(dirs?: readonly string[]): Promise<AgyCatalogListResult> {
+  async list(dirs?: readonly string[], archived?: boolean): Promise<AgyCatalogListResult> {
     await this.deps.overlay.load();
     const { summaries, listMeta } = await this.fetchSummaries();
     const activeMap = this.deps.inMemorySessions?.() ?? new Map();
@@ -522,8 +521,9 @@ export class AgyCatalog {
       : (sessionId: string) => this.deps.backend.resolveSessionOrigin(sessionId);
 
     const byId = new Map<string, { summary: AcpSessionSummary; origin: AgySessionOrigin }>();
+    const matchesArchive = (id: string) => archived === undefined || this.deps.overlay.isArchived(id) === archived;
     for (const item of summaries) {
-      if (!item.sessionId) continue;
+      if (!item.sessionId || !matchesArchive(item.sessionId)) continue;
       const origin = await resolveOrigin(item.sessionId);
       if (activeMap.has(item.sessionId)) {
         byId.set(item.sessionId, { summary: item, origin: origin ?? "cli" });
@@ -534,7 +534,7 @@ export class AgyCatalog {
       }
     }
     for (const [sessionId, mem] of activeMap) {
-      if (!byId.has(sessionId)) {
+      if (!byId.has(sessionId) && matchesArchive(sessionId)) {
         byId.set(sessionId, {
           summary: {
             sessionId,

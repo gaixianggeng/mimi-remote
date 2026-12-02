@@ -1,3 +1,4 @@
+import Vision
 import XCTest
 
 /// 点击真实 SwiftUI 图片卡；不靠数组断言或重建视图掩盖失败后的死路。
@@ -216,8 +217,19 @@ final class ConversationImageRecoveryUITests: XCTestCase {
         let titledItem = app.navigationBars.descendants(matching: .any).matching(title).firstMatch
         let content = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "Export reading notes")).firstMatch
         let opened = NSPredicate { _, _ in titledBar.exists || titledItem.exists || content.exists }
-        expectation(for: opened, evaluatedWith: app)
-        waitForExpectations(timeout: 10)
+        let preview = XCTNSPredicateExpectation(predicate: opened, object: app)
+        if XCTWaiter.wait(for: [preview], timeout: 10) != .completed {
+            // 系统预览有时由独立进程绘制，宿主无障碍树只剩根节点。确认屏上确有文件正文。
+            let request = VNRecognizeTextRequest()
+            request.recognitionLanguages = ["en-US"]
+            let screen = try XCTUnwrap(XCUIScreen.main.screenshot().image.cgImage)
+            try VNImageRequestHandler(cgImage: screen).perform([request])
+            let text = (request.results ?? [])
+                .compactMap { $0.topCandidates(1).first?.string }
+                .joined(separator: " ")
+            XCTAssertTrue(text.contains("The two images show a trend and a layout"),
+                          "系统预览应显示 reading-notes.md 的正文")
+        }
         XCTAssertFalse(viewer.exists)
     }
 

@@ -391,33 +391,16 @@ extension AppStore {
     }
 
     func validateConnectionCandidateIdentityAndRefreshHostMetadata(
-        from routeEndpoint: String,
-        profileID: String,
-        expectedRevision: UInt64,
-        expectedInstallationID: String?,
-        profileName: String,
-        token: String,
-        timeout: TimeInterval,
-        versionProbe: ConnectionRouteVersionProbe?
-    ) async throws {
-        let expectedID = expectedInstallationID?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        guard let expectedID, !expectedID.isEmpty, let versionProbe else { return }
-        let version = try await versionProbe(routeEndpoint, token, timeout)
-        let actualID = version.installationID?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        guard let actualID, !actualID.isEmpty else {
+        version: VersionResponse, profile: ConnectionProfile
+    ) throws {
+        guard let actualID = Self.normalizedInstallationID(version.installationID) else {
             throw ConnectionProfileError.installationIdentityRequired
         }
-        guard actualID == expectedID else {
-            throw ConnectionProfileError.installationIdentityMismatch(profileName: profileName)
-        }
+        try Self.validateInstallationIdentity(
+            actual: actualID, expected: profile.installationID, profileName: profile.displayName
+        )
         _ = refreshConnectionProfileHostMetadata(
-            profileID: profileID,
-            expectedRevision: expectedRevision,
-            version: version
+            profileID: profile.id, expectedRevision: profile.revision, version: version
         )
     }
 }

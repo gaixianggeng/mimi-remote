@@ -434,6 +434,8 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         XCTAssertEqual(options.map(\.model), ["harness-model"],
                        "Codex 上游不可用时仍应能进入已配置的 native 通道准备流程")
         XCTAssertEqual(options.first?.runtimeProvider, "deepseek")
+        XCTAssertEqual(fake.modelOptionsCallCount, 1)
+        XCTAssertEqual(fake.channelAvailableCallCount, 0, "聚合目录读取本身已验证原生通道健康")
     }
 
     func testCodexModelPreparationDoesNotWaitForBlockedHarnessCatalog() async throws {
