@@ -568,10 +568,21 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         var bar = try waitForSelection(.sessions)
         let frame = bar.convert(bar.bounds, to: host.view)
         XCTAssertEqual(frame.midX, host.view.bounds.midX, accuracy: 1)
-        // 原生栏可能比 SwiftUI 给定的高度稍高；按中心检验它是否紧贴安全区排版。
+        // 原生栏可能比 SwiftUI 给定的高度稍高，按标签中心比较下移量。
+        let safeBottom = host.view.safeAreaInsets.bottom
+        let drop = WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: safeBottom)
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 25), 10)
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 15), 5)
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 0), 0)
+        XCTAssertEqual(WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: 300), 0)
         let expectedCenterY = host.view.safeAreaLayoutGuide.layoutFrame.maxY
-            - WorkbenchPageLayout.compactTabBarVisualHeight / 2
+            - WorkbenchPageLayout.compactTabBarVisualHeight / 2 + drop
         XCTAssertEqual(frame.midY, expectedCenterY, accuracy: 1)
+        let lowerItemPoint = CGPoint(x: bar.bounds.width * 3 / 8, y: bar.bounds.maxY - 12)
+        let itemHit = try XCTUnwrap(bar.hitTest(lowerItemPoint, with: nil))
+        XCTAssertFalse(itemHit === bar)
+        let windowHit = window.hitTest(bar.convert(lowerItemPoint, to: window), with: nil)
+        XCTAssertTrue(windowHit === itemHit, "下移后的标签仍应接收到靠近底沿的点击")
         XCTAssertEqual(
             bar.items?.map(\.accessibilityIdentifier),
             CompactWorkbenchTab.allCases.map { Optional($0.accessibilityIdentifier) }

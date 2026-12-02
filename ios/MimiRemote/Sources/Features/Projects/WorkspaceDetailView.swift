@@ -22,6 +22,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @Environment(\.timeZone) private var timeZone
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
@@ -103,7 +104,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             .overlay(alignment: .bottomTrailing) {
                 if !hasBottomTabBar {
                     newSessionButton(tokens: tokens)
-                        .padding(WorkspaceSessionFabMetrics.overlayInsets(inCompactNavigation: hasCompactTabBar))
+                        .padding(fabInsets)
                 }
             }
         }

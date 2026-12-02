@@ -150,15 +150,18 @@ enum WorkspaceSessionFabMetrics {
     static let edgeInset: CGFloat = 20
 
     /// 紧凑 iPad 的新建按钮与原生底栏并排，右侧仍沿用页面边距。
-    @MainActor
-    static func overlayInsets(inCompactNavigation: Bool) -> EdgeInsets {
-        let besideTabletTabBar = inCompactNavigation && UIDevice.current.userInterfaceIdiom == .pad
-        return EdgeInsets(top: 0, leading: 0, bottom: besideTabletTabBar ? 12 : edgeInset, trailing: edgeInset)
+    static func overlayInsets(tabletTabBarDrop: CGFloat?) -> EdgeInsets {
+        let bottom = tabletTabBarDrop.map { 12 - $0 } ?? edgeInset
+        return EdgeInsets(top: 0, leading: 0, bottom: bottom, trailing: edgeInset)
     }
 
     /// 列表底部要额外让出的高度，保证最后一行能滚到浮起按钮**之上**被读到，
     /// 而不是永远压在按钮底下。柔化边缘只负责让它淡出，让不让得开是另一回事。
     static var contentBottomAllowance: CGFloat { diameter + edgeInset * 2 }
+}
+
+extension EnvironmentValues {
+    @Entry var workspaceSessionFabInsets = WorkspaceSessionFabMetrics.overlayInsets(tabletTabBarDrop: nil)
 }
 
 /// 会话按「现在要不要你」分三段。三段共用标题与留白节奏，状态差异由

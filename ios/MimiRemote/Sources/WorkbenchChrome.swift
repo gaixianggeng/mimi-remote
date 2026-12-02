@@ -1548,9 +1548,17 @@ enum WorkbenchPageLayout {
     // iOS 26 的浮动 Tab Bar 没有公开可读取的实时高度。这里统一维护其视觉高度，
     // 再叠加设备 safe area 与 20pt 呼吸区，避免三个顶层页面各自猜一套底部留白。
     static let compactTabBarVisualHeight: CGFloat = 64
+
     static let compactTabBarBreathingRoom: CGFloat = 20
     static let compactTabBarMinimumSafeArea: CGFloat = 20
     static let defaultCompactBottomSafeAreaInset: CGFloat = 34
+
+    /// 标签行最多借用 10pt 底部安全区。较大的底部遮挡（例如停靠键盘）仍完整避让。
+    static func compactTabletTabBarDrop(bottomSafeAreaInset: CGFloat) -> CGFloat {
+        guard bottomSafeAreaInset <= compactTabBarVisualHeight else { return 0 }
+        return min(10, max(0, bottomSafeAreaInset - 10))
+    }
+
     static var defaultCompactBottomChromeClearance: CGFloat {
         compactBottomChromeClearance(
             bottomSafeAreaInset: defaultCompactBottomSafeAreaInset

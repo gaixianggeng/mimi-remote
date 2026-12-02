@@ -183,6 +183,7 @@ struct SessionListView: View {
     @ScaledMetric(relativeTo: .subheadline) private var searchFieldTextSize: CGFloat = 15
     @ScaledMetric(relativeTo: .subheadline) private var searchFieldGlyphSize: CGFloat = 14
     /// 底部浮着 Tab 栏时新建留在顶栏，否则改用右下角浮起按钮。
+    @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey)
     private var preferredRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
@@ -401,7 +402,7 @@ struct SessionListView: View {
         .overlay(alignment: .bottomTrailing) {
             if showsSessionChrome && !hasBottomTabBar {
                 newSessionFab(tokens: tokens)
-                    .padding(WorkspaceSessionFabMetrics.overlayInsets(inCompactNavigation: usesCompactNavigation))
+                    .padding(fabInsets)
             }
         }
         .navigationTitle("")
