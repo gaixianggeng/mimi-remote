@@ -103,6 +103,31 @@ final class SettingsNavigationState: ObservableObject {
     let connectionDraft = ConnectionSettingsDraft()
     let transientPreferences = SettingsTransientPreferences()
 
+    func finishPairingInDevices(_ completion: PendingConnectionPairingCompletion, activeProfileID: String?) {
+        switch completion {
+        case .finish:
+            if devicePath.last == .addComputer {
+                devicePath.removeLast()
+            }
+        case .managedInDevices(let profileID):
+            if profileID == activeProfileID {
+                openManagedConnectionInDevices(replacesAddComputer: true)
+            } else if devicePath.last == .addComputer {
+                devicePath.removeLast()
+            }
+        case .managedInScannerStack, .managedInWorkbench:
+            break
+        }
+    }
+
+    func openManagedConnectionInDevices(replacesAddComputer: Bool = true) {
+        if replacesAddComputer, devicePath.last == .addComputer {
+            devicePath[devicePath.count - 1] = .managedConnection
+        } else if devicePath.last != .managedConnection {
+            devicePath.append(.managedConnection)
+        }
+    }
+
     private func clearErrorWhenEnteringAddComputer(
         from oldPath: [SettingsDestination],
         to newPath: [SettingsDestination]
@@ -125,9 +150,11 @@ struct FallbackRouteProbe: Equatable {
 }
 
 /// 配对成功时若仍在全屏扫码页内展示完成态，等扫码页关闭后再执行返回或续接中转配置。
-struct PendingConnectionPairingCompletion: Equatable {
-    let opensManagedConnectionInStack: Bool
-    let deferredMimiRelaySetupProfileID: String?
+enum PendingConnectionPairingCompletion: Equatable {
+    case finish
+    case managedInScannerStack
+    case managedInWorkbench(String)
+    case managedInDevices(String)
 
     /// 统一决定扫码或粘贴配对成功后的跳转归属，避免首次连接、添加电脑与设置 sheet 各自处理竞态。
     static func resolve(
@@ -136,19 +163,15 @@ struct PendingConnectionPairingCompletion: Equatable {
         wantsMimiRelaySetup: Bool,
         mode: ConnectionSettingsSectionsMode,
         isPresentedInSettingsSheet: Bool,
-        activeProfileID: String?
+        activeProfileID: String?,
+        usesDevicePath: Bool = false
     ) -> Self {
-        let opensManagedInCurrentStack = wantsMimiRelaySetup
-            && wasConfigured
-            && isPresentedInScanner
-            && !(mode == .addComputer && !isPresentedInSettingsSheet)
-        let deferredMimiProfileID = wantsMimiRelaySetup && !opensManagedInCurrentStack
-            ? activeProfileID
-            : nil
-        return Self(
-            opensManagedConnectionInStack: opensManagedInCurrentStack,
-            deferredMimiRelaySetupProfileID: deferredMimiProfileID
-        )
+        guard wantsMimiRelaySetup else { return .finish }
+        if usesDevicePath, let activeProfileID { return .managedInDevices(activeProfileID) }
+        if wasConfigured && isPresentedInScanner && !(mode == .addComputer && !isPresentedInSettingsSheet) {
+            return .managedInScannerStack
+        }
+        return activeProfileID.map(Self.managedInWorkbench) ?? .finish
     }
 }
 
@@ -336,6 +359,7 @@ struct SettingsDestinationView: View {
     @ObservedObject var navigation: SettingsNavigationState
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
     let destination: SettingsDestination
+    var usesDevicePath = false
 
     @AppStorage("agentd.developerMode") private var developerModeEnabled = false
     @AppStorage(AppLanguage.preferenceKey) private var appLanguageRawValue = AppLanguage.system.rawValue
@@ -411,7 +435,7 @@ struct SettingsDestinationView: View {
         case .managedConnectionDevices:
             ManagedConnectionDevicesView(qrScannerPresentation: qrScannerPresentation)
         case .addComputer:
-            AddComputerView(qrScannerPresentation: qrScannerPresentation, navigation: navigation)
+            AddComputerView(qrScannerPresentation: qrScannerPresentation, navigation: navigation, usesDevicePath: usesDevicePath)
         case .speedTest:
             ConnectionSpeedTestView(transientPreferences: navigation.transientPreferences)
         case .tailcat:
@@ -439,7 +463,10 @@ struct WorkbenchSettingsPage: View {
                         isDevicesTab: true
                     )
                     .navigationDestination(for: SettingsDestination.self) { destination in
-                        SettingsDestinationView(navigation: navigation, qrScannerPresentation: qrScannerPresentation, destination: destination)
+                        SettingsDestinationView(
+                            navigation: navigation, qrScannerPresentation: qrScannerPresentation,
+                            destination: destination, usesDevicePath: true
+                        )
                     }
 
                 }
