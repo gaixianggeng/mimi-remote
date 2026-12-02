@@ -1435,7 +1435,7 @@ final class MessageRenderPlanCache {
 
     private func renumber(_ blocks: [MarkdownBlock]) -> [MarkdownBlock] {
         blocks.enumerated().map { index, block in
-            MarkdownBlock(id: index, sourceByteRange: block.sourceByteRange, kind: block.kind)
+            block.renumbered(to: index)
         }
     }
 

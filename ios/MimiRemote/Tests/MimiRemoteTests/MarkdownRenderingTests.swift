@@ -82,6 +82,67 @@ final class MarkdownRenderingTests: XCTestCase {
         }
     }
 
+    func testAgyHTMLArtifactPresentationOnlyHidesStandaloneTagsWithVisibleCards() {
+        let text = """
+        <agent-embed src="file:///tmp/preview%20one.html"></agent-embed>
+
+        <agent-embed src="https://example.invalid/remote.html"></agent-embed>
+
+        <agent-embed src="file:///tmp/unlisted.html"></agent-embed>
+
+        <div>Ordinary HTML</div>
+
+        `<agent-embed src="file:///tmp/preview%20one.html"></agent-embed>`
+
+        ```html
+        <agent-embed src="file:///tmp/preview%20one.html"></agent-embed>
+        ```
+        """
+        let blocks = MarkdownParser.shared.parse(text).blocks
+        let files = Array(ConversationFileReferenceDetector.references(in: text).prefix(1))
+        let artifact = AgyHTMLArtifactPresentation(blocks: blocks, references: files)
+        XCTAssertEqual(artifact.paths, ["/tmp/preview one.html"])
+        XCTAssertEqual(artifact.blocks, Array(blocks.dropFirst()))
+        XCTAssertEqual(AgyHTMLArtifactPresentation(blocks: blocks, references: []).blocks, blocks)
+    }
+
+    func testAgyHTMLArtifactPresentationHidesAdjacentEmbedsButKeepsOtherHTML() {
+        let text = """
+        <agent-embed src="file:///tmp/first.html"></agent-embed>
+        <agent-embed src="file:///tmp/second.html"></agent-embed>
+        <div>Keep this HTML block</div>
+        <agent-embed src="file:///tmp/example.html"></agent-embed>
+        """
+        let blocks = MarkdownParser.shared.parse(text).blocks
+        let files = ConversationFileReferenceDetector.references(in: text)
+        let artifact = AgyHTMLArtifactPresentation(blocks: blocks, references: files)
+        XCTAssertEqual(artifact.paths, ["/tmp/first.html", "/tmp/second.html"])
+        guard let block = artifact.blocks.first, case .paragraph(let visible) = block.kind else {
+            return XCTFail("Expected plain HTML text")
+        }
+        XCTAssertTrue(visible.plain.hasPrefix("<div>Keep this HTML block</div>"))
+        XCTAssertTrue(visible.plain.contains("/tmp/example.html"))
+    }
+
+    func testAgyHTMLPreviewOnlyRewritesKnownRuntimeAndPlacesPolicyFirst() throws {
+        let html = """
+        <!doctype html>
+        <script defer src='\(AgyHTMLPreviewSource.scriptURL.absoluteString)'></script>
+        <script src="https://example.invalid/other.js"></script>
+        """
+        let source = try AgyHTMLPreviewSource(data: Data(html.utf8))
+        XCTAssertTrue(source.usesTailwind)
+        let prepared = String(decoding: source.document(themeCSS: ":root { --foreground: black; }"), as: UTF8.self)
+        XCTAssertTrue(prepared.contains("src='mimi-agy-preview://artifact/tailwind.js'"))
+        XCTAssertFalse(prepared.contains(AgyHTMLPreviewSource.scriptURL.absoluteString))
+        XCTAssertTrue(prepared.contains("https://example.invalid/other.js"))
+        XCTAssertTrue(prepared.contains("default-src 'none'"))
+        XCTAssertTrue(try XCTUnwrap(prepared.range(of: "Content-Security-Policy")).lowerBound
+            < XCTUnwrap(prepared.range(of: "<script")).lowerBound)
+        let ordinary = try AgyHTMLPreviewSource(data: Data("<p>Plain artifact</p>".utf8))
+        XCTAssertFalse(ordinary.usesTailwind)
+    }
+
     func testMarkdownParserBuildsGFMBlocks() {
         let result = MarkdownParser.shared.parse("""
         # 标题
