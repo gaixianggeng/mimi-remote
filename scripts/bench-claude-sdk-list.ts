@@ -258,11 +258,11 @@ try {
     };
     const rawCatalog = new Catalog(deps);
     const timedCatalog = Object.create(rawCatalog) as Catalog;
-    timedCatalog.list = async (dirs?: readonly string[]): Promise<SessionRecord[]> => {
+    timedCatalog.list = async (...args: Parameters<Catalog["list"]>): Promise<SessionRecord[]> => {
       lastCatalogStart = performance.now();
       lastPrepareEnd = lastCatalogStart;
       lastSessionsListMs = 0;
-      const res = await rawCatalog.list(dirs);
+      const res = await rawCatalog.list(...args);
       lastCatalogEnd = performance.now();
       return res;
     };

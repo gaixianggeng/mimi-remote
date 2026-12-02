@@ -59,18 +59,27 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
         let tokenStore = TokenStore(keychain: TestKeychainOperations())
         try tokenStore.save("token", profileID: profile.id)
-        let gate = TailcatLocalProbeGate()
+        let gateway = AsyncStream<Void>.makeStream()
+        let identity = AsyncStream<Void>.makeStream()
+        let gatewayStarted = expectation(description: "已发出网关握手")
+        let identityStarted = expectation(description: "网关仍在握手时已发出身份请求")
         let store = AppStore(
             defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: false,
-            routeProbe: { _, _, _ in }, routeVersionProbe: { _, _, _ in
-                _ = await gate.probe()
+            routeProbe: { _, _, _ in
+                gatewayStarted.fulfill()
+                for await _ in gateway.stream { break }
+            }, routeVersionProbe: { _, _, _ in
+                identityStarted.fulfill()
+                for await _ in identity.stream { break }
                 return VersionResponse(name: "agentd", version: "test", installationID: "different")
             }
         )
         let preflight = Task { await store.preflightConnection() }
-        await gate.waitForProbe()
+        await fulfillment(of: [gatewayStarted, identityStarted], timeout: 2)
+        XCTAssertEqual(store.connectionStatus, .testing)
+        gateway.continuation.finish()
         store.markLiveConnectionEstablished()
-        await gate.finish(true)
+        identity.continuation.finish()
 
         let connected = await preflight.value
         XCTAssertFalse(connected)

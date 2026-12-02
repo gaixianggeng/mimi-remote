@@ -168,15 +168,13 @@ func refreshProjectAvailability(project Project) Project {
 	if project.Path == "" {
 		return project
 	}
-	if _, err := os.Lstat(project.Path); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			project.Missing = true
-		}
-		return project
-	}
 	realPath, err := filepath.EvalSymlinks(project.Path)
 	if err != nil {
-		project.Missing = true
+		// EvalSymlinks already checked the path on success. On failure distinguish a
+		// missing or dangling entry from an inaccessible path as before.
+		if _, statErr := os.Lstat(project.Path); statErr == nil || errors.Is(statErr, os.ErrNotExist) {
+			project.Missing = true
+		}
 		return project
 	}
 	info, err := os.Stat(realPath)
@@ -190,9 +188,11 @@ func refreshProjectAvailability(project Project) Project {
 }
 
 func (r *Registry) List() []Project {
-	base := r.ListCached()
-	out := make([]Project, len(base))
-	for i, project := range base {
+	if r == nil {
+		return []Project{}
+	}
+	out := r.ListCached()
+	for i, project := range out {
 		obsSeq := r.nextSeq.Add(1)
 		refreshed := refreshProjectAvailability(project)
 		out[i] = r.applyRefreshedProject(refreshed, obsSeq)
@@ -224,15 +224,16 @@ func (r *Registry) applyRefreshedProject(next Project, obsSeq uint64) Project {
 			winning = prev
 		} else {
 			r.projectRefreshSeq[next.ID] = obsSeq
-			changed := prev.RealPath != next.RealPath || prev.Missing != next.Missing
-			r.projects[next.ID] = next
-			for i := range r.list {
-				if r.list[i].ID == next.ID {
-					r.list[i] = next
-					break
+			if prev != next {
+				r.projects[next.ID] = next
+				for i := range r.list {
+					if r.list[i].ID == next.ID {
+						r.list[i] = next
+						break
+					}
 				}
 			}
-			if changed {
+			if prev.RealPath != next.RealPath || prev.Missing != next.Missing {
 				r.indexGen++
 				r.pathCandidates = buildProjectPathCandidates(r.list)
 				r.invalidatePathMatchCacheLocked(r.indexGen)

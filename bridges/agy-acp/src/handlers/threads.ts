@@ -150,7 +150,7 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
 
       const key = (record: SessionRecord): [number, string] => [byCreated ? record.createdAt : record.updatedAt, record.id];
       const sign = direction === "desc" ? -1 : 1;
-      const { records: candidates, listMeta } = await catalog.list(readDirs(params.cwd));
+      const { records: candidates, listMeta } = await catalog.list(readDirs(params.cwd), archived);
       const records = candidates
         .filter((record) => record.archived === archived)
         .filter((record) => !search || `${record.name ?? ""}\n${record.preview}`.toLowerCase().includes(search))
