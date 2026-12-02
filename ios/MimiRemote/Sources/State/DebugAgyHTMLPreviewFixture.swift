@@ -17,7 +17,7 @@ struct DebugAgyHTMLPreviewFixture: View {
         let project = AgentProject(id: "demo", name: "Synthetic workspace", path: "/tmp/agy-preview-fixture")
         let date = Date(timeIntervalSince1970: 1_785_005_400)
         let session = AgentSession(id: "agy-preview", projectID: project.id, project: project.name, dir: project.path,
-                                   title: "合成 agy 预览会话", status: "history", source: "agy", runtimeProvider: "agy",
+                                   title: "Synthetic agy preview", status: "history", source: "agy", runtimeProvider: "agy",
                                    resumeID: "agy-preview", createdAt: date, updatedAt: date)
         store.projects = [project]
         store.sidebarProjects = [project]
