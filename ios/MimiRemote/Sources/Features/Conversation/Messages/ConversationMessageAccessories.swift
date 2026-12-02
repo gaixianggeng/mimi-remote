@@ -1,48 +1,63 @@
 import SwiftUI
 import UIKit
 
+/// 相邻的图片共用网格；文档穿插在图片之间时，保持回复里的阅读顺序。
+struct FileReferenceGroup: Identifiable {
+    let id: String
+    let containsImages: Bool
+    private(set) var references: [ConversationFileReference]
+
+    static func ordered(_ references: [ConversationFileReference]) -> [Self] {
+        var groups: [Self] = []
+        for reference in references {
+            let isImage = ConversationFileReferenceDetector.isImagePath(reference.path)
+            if groups.last?.containsImages == isImage {
+                groups[groups.count - 1].references.append(reference)
+            } else {
+                groups.append(Self(id: reference.path, containsImages: isImage, references: [reference]))
+            }
+        }
+        return groups
+    }
+}
+
+extension ConversationFileReference {
+    var documentSymbol: String {
+        switch URL(fileURLWithPath: path).pathExtension.lowercased() {
+        case "md", "txt", "rtf", "log", "doc", "docx", "pages": "doc.text"
+        case "pdf": "doc.richtext"
+        case "csv", "xls", "xlsx", "numbers": "tablecells"
+        case "ppt", "pptx": "rectangle.on.rectangle"
+        case "html": "globe"
+        case "json", "yaml", "yml": "chevron.left.forwardslash.chevron.right"
+        case "zip": "doc.zipper"
+        default: "doc"
+        }
+    }
+}
+
 struct FileReferencePreviewStrip: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let references: [ConversationFileReference]
+    let imageGallery: ConversationImageGalleryContext
+    let style: MarkdownStyle
+    let availableWidth: CGFloat
     let previewingPath: String?
     let previewError: String?
     let onPreview: (ConversationFileReference) -> Void
 
     var body: some View {
-        let tokens = themeStore.tokens(for: colorScheme)
-
-        VStack(alignment: .leading, spacing: 6) {
-            ForEach(references) { reference in
-                Button {
-                    onPreview(reference)
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "doc.viewfinder")
-                            .font(themeStore.uiFont(.caption, weight: .semibold))
-                            .foregroundStyle(tokens.accent)
-                            .frame(width: 18, height: 18)
-                        Text(reference.name)
-                            .font(themeStore.uiFont(.caption, weight: .medium))
-                            .foregroundStyle(tokens.primaryText)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if previewingPath == reference.path {
-                            ProgressView()
-                                .controlSize(.mini)
-                        }
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
-                    .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(tokens.border, lineWidth: 1)
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(FileReferenceGroup.ordered(references)) { group in
+                if group.containsImages {
+                    imageGroup(group.references)
+                } else {
+                    ForEach(group.references) { reference in
+                        documentButton(reference)
                     }
                 }
-                .buttonStyle(.plain)
-                .disabled(previewingPath != nil)
-                .accessibilityLabel(L10n.format("ui.preview_value", reference.name))
             }
 
             if let previewError {
@@ -53,6 +68,95 @@ struct FileReferencePreviewStrip: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func imageGroup(_ images: [ConversationFileReference]) -> some View {
+        if images.count == 1, let reference = images.first {
+            imageTile(reference, isSingle: true)
+        } else {
+            let columns = Array(repeating: GridItem(.flexible(), spacing: 8, alignment: .topLeading),
+                                count: dynamicTypeSize.isAccessibilitySize ? 1 : 2)
+            LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
+                ForEach(images) { reference in
+                    imageTile(reference, isSingle: false)
+                }
+            }
+            .frame(maxWidth: 560, alignment: .leading)
+        }
+    }
+
+    private func imageTile(_ reference: ConversationFileReference, isSingle: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ConversationImagePreview(
+                source: .localPath(reference.path),
+                title: reference.name,
+                style: style,
+                maxHeight: isSingle ? 240 : 148,
+                showsCaption: false,
+                fillsAvailableWidth: !isSingle,
+                contentSizedMaxWidth: isSingle ? min(availableWidth, 360) : nil,
+                galleryPresentationOverride: imageGallery.presentation(forFilePath: reference.path)
+            )
+            // 缩略图可能仍在加载或因旧版主机而失败，文件名始终可以直接打开原预览。
+            Button {
+                onPreview(reference)
+            } label: {
+                Text(verbatim: reference.name)
+                    .font(style.captionFont)
+                    .foregroundStyle(style.secondaryColor)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                    .truncationMode(.middle)
+                    .frame(minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(L10n.format("ui.preview_value", reference.name))
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(verbatim: reference.name))
+    }
+
+    private func documentButton(_ reference: ConversationFileReference) -> some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        return Button {
+            onPreview(reference)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: reference.documentSymbol)
+                    .font(themeStore.uiFont(.body, weight: .medium))
+                    .foregroundStyle(tokens.accent)
+                    .frame(width: 30, height: 30)
+                    .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 7))
+                    .accessibilityHidden(true)
+                Text(verbatim: reference.name)
+                    .font(themeStore.uiFont(.subheadline, weight: .medium))
+                    .foregroundStyle(tokens.primaryText)
+                    .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 2)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if previewingPath == reference.path {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "chevron.right")
+                        .font(themeStore.uiFont(.caption2, weight: .semibold))
+                        .foregroundStyle(tokens.secondaryText)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 44)
+            .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(tokens.border, lineWidth: 1)
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+        }
+        .frame(maxWidth: 420, alignment: .leading)
+        .buttonStyle(.plain)
+        .disabled(previewingPath != nil)
+        .accessibilityLabel(L10n.format("ui.preview_value", reference.name))
     }
 }
 

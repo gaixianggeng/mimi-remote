@@ -85,6 +85,52 @@ final class AgentAPIClientRequestTests: XCTestCase {
         )
     }
 
+    func testFileImageVariantsKeepLegacyBodyAndUseConditionalRequestHeader() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AgentAPIRequestStubURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let client = AgentAPIClient(endpoint: "https://fixture.invalid", token: "fixture", session: session)
+
+        for (variant, version) in [(FileImageVariant.preview, Optional("v1")), (.original, nil)] {
+            AgentAPIRequestStubURLProtocol.reset()
+            do {
+                _ = try await client.readImageFile(path: "/sample.png", variant: variant, ifVersion: version)
+                XCTFail("Expected request-capture stub to return 500")
+            } catch AgentAPIError.server(let status, _) {
+                XCTAssertEqual(status, 500)
+            }
+            let request = try XCTUnwrap(AgentAPIRequestStubURLProtocol.lastRequest())
+            XCTAssertEqual(request.url?.query, "variant=\(variant.rawValue)")
+            XCTAssertEqual(request.url?.path, "/api/files/read")
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Mimi-If-Content-Version"), version)
+            let body = try XCTUnwrap(request.httpBody)
+            XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: body), ["path": "/sample.png"])
+        }
+    }
+
+    func testFileImageDecodesLegacyContentAndVersionOnlyResponses() throws {
+        let legacy = Data(#"{"path":"/a","name":"a","content_type":"image/png","size":1,"content_base64":"YQ=="}"#.utf8)
+        guard case .content(let content, nil) = try JSONDecoder().decode(FileImageReadResponse.self, from: legacy) else {
+            return XCTFail("Expected complete legacy image")
+        }
+        XCTAssertEqual(content.contentBase64, "YQ==")
+        XCTAssertNil(content.originalByteCount)
+        let derived = Data(#"{"path":"/a","name":"a.jpg","content_type":"image/jpeg","size":1,"content_base64":"YQ==","original_byte_count":42}"#.utf8)
+        guard case .content(let preview, _) = try JSONDecoder().decode(FileImageReadResponse.self, from: derived) else {
+            return XCTFail("Expected derived image")
+        }
+        XCTAssertEqual(preview.originalByteCount, 42)
+        let unchanged = Data(#"{"unchanged":true,"contentVersion":"sample-version"}"#.utf8)
+        guard case .unchanged(let version) = try JSONDecoder().decode(FileImageReadResponse.self, from: unchanged) else {
+            return XCTFail("Expected unchanged image")
+        }
+        XCTAssertEqual(version, "sample-version")
+        XCTAssertThrowsError(try JSONDecoder().decode(FileImageReadResponse.self, from: Data(#"{"unchanged":true}"#.utf8)))
+    }
+
     func testEveryRESTRequestMatchesAgentDContract() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [AgentAPIRequestStubURLProtocol.self]

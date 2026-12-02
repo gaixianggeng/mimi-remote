@@ -213,6 +213,9 @@ struct ConversationMessageContent: View {
                     markdownContent(plan: plan, style: style, context: context)
                     FileReferencePreviewStrip(
                         references: references,
+                        imageGallery: context,
+                        style: style,
+                        availableWidth: layout.assistantBubbleMaxWidth,
                         previewingPath: previewingPath,
                         previewError: previewError,
                         onPreview: { reference in

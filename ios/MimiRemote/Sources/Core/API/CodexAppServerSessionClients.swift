@@ -80,6 +80,11 @@ final class CodexAppServerSessionAPIClient: SessionStoreAPIClient {
         try await runtime.readFile(path: path)
     }
 
+    func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
+        let client = AgentAPIClient(endpoint: runtime.endpoint, token: runtime.token)
+        return try await client.readImageFile(path: path, variant: variant, ifVersion: ifVersion)
+    }
+
     func readHistoryMedia(id: String) async throws -> FileReadResponse {
         try await runtime.readHistoryMedia(id: id)
     }
@@ -323,6 +328,9 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
     func executeWorktreeCleanup(paths: [String], planID: String) async throws -> WorktreeCleanupResponse { try await codexClient.executeWorktreeCleanup(paths: paths, planID: planID) }
     func listDirectories(path: String) async throws -> DirectoryListResponse { try await codexClient.listDirectories(path: path) }
     func readFile(path: String) async throws -> FileReadResponse { try await codexClient.readFile(path: path) }
+    func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
+        try await codexClient.readImageFile(path: path, variant: variant, ifVersion: ifVersion)
+    }
     func readHistoryMedia(id: String) async throws -> FileReadResponse { try await codexClient.readHistoryMedia(id: id) }
     func readHistoryOutput(id: String) async throws -> FileReadResponse { try await codexClient.readHistoryOutput(id: id) }
     func commandActions(path: String) async throws -> [AgentCommandAction] { try await codexClient.commandActions(path: path) }

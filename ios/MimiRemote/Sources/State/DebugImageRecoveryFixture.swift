@@ -3,11 +3,13 @@ import SwiftUI
 
 /// 离线 UI 回归：真实图片视图和 SessionStore，只替换 HTTP 传输，不读主机文件。
 struct DebugImageRecoveryFixture: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @StateObject private var store: SessionStore
     @StateObject private var themeStore = ThemeStore()
     @State private var reads = 0
     @State private var galleryPresentation: ScopedImageGalleryPresentation?
     private let isMultiImageGalleryMode: Bool
+    private let isMixedFilesMode: Bool
 
     init(appStore: AppStore) {
         let configuration = URLSessionConfiguration.ephemeral
@@ -18,13 +20,14 @@ struct DebugImageRecoveryFixture: View {
             appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
             workspaceHostClientFactory: { client }
         ))
+        self.isMixedFilesMode = ProcessInfo.processInfo.arguments.contains("--debug-mixed-file-references")
         self.isMultiImageGalleryMode = ProcessInfo.processInfo.arguments.contains("--debug-image-gallery-multi")
     }
 
     var body: some View {
         Group {
-            if isMultiImageGalleryMode {
-                multiImageGalleryFixture
+            if isMixedFilesMode || isMultiImageGalleryMode {
+                galleryFixture
             } else {
                 VStack(spacing: 20) {
                     ConversationImagePreview(source: .localPath(ImageRecoveryFixtureProtocol.path), title: nil,
@@ -44,6 +47,48 @@ struct DebugImageRecoveryFixture: View {
         }
         .environmentObject(themeStore)
         .environmentObject(store)
+    }
+
+    private var galleryFixture: some View {
+        Group {
+            if isMixedFilesMode {
+                mixedFilesFixture
+            } else {
+                multiImageGalleryFixture
+            }
+        }
+        .environment(\.presentConversationImageGallery) { presentation in
+            galleryPresentation = ScopedImageGalleryPresentation(selection: presentation, hostScope: store.appStore.activeHostScope)
+        }
+        .fullScreenCover(item: $galleryPresentation) { presentation in
+            ConversationImageGalleryViewer(presentation: presentation, sessionStore: store) {
+                galleryPresentation = nil
+            }
+            .presentationBackground(.clear)
+        }
+    }
+
+    private var mixedFilesFixture: some View {
+        GeometryReader { geometry in
+            let layout = ConversationLayout(containerWidth: geometry.size.width, horizontalSizeClass: horizontalSizeClass)
+            ScrollView {
+                ConversationMessageContent(
+                    message: MixedFileFixture.message, layout: layout, skills: [],
+                    retry: { _ in }, stop: {}, previewFile: { try await store.previewFile(path: $0) }
+                )
+                .padding(.horizontal, layout.horizontalInset)
+                .padding(.vertical, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .accessibilityIdentifier("image.fixture.mixedFiles")
+            .accessibilityValue(Text(verbatim: String(reads)))
+        }
+        .task {
+            while !Task.isCancelled {
+                reads = ImageRecoveryFixtureProtocol.documentReadCount
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
     }
 
     private var multiImageGalleryFixture: some View {
@@ -70,15 +115,43 @@ struct DebugImageRecoveryFixture: View {
             .padding(20)
         }
         .accessibilityIdentifier("image.fixture.multiContainer")
-        .environment(\.presentConversationImageGallery) { presentation in
-            galleryPresentation = ScopedImageGalleryPresentation(selection: presentation, hostScope: store.appStore.activeHostScope)
+    }
+}
+
+private enum MixedFileFixture {
+    static let notes = "/tmp/file-preview-fixture/reading-notes.md"
+    static let chart = "/tmp/file-preview-fixture/trend.png"
+    static let layout = "/tmp/file-preview-fixture/layout.png"
+    static let message = ConversationMessage(
+        stableID: "mixed-file-references-fixture", role: .assistant,
+        content: """
+        导出的文件
+
+        [阅读说明](file://\(notes)) · [趋势图](file://\(chart)) · [布局图](file://\(layout))
+        """
+    )
+
+    static func payload(for path: String) -> FileReadResponse? {
+        let base64: String
+        let contentType: String
+        switch path {
+        case notes:
+            base64 = Data("# Export reading notes\n\nThe two images show a trend and a layout.".utf8).base64EncodedString()
+            contentType = "text/markdown"
+        case chart:
+            // 合成的 192×96 柱状图。
+            base64 = "iVBORw0KGgoAAAANSUhEUgAAAMAAAABgCAMAAAB8Ho3bAAAAFVBMVEXx9fobLkQccH08oKH+/v3P3OP7uHxkvbsEAAAArklEQVR42u3aSQqAMBAAwbj9/8seDShBcVxGq885TGncwNIlrwAAAAAAhADGZgAALmKAqwHDKgBbCAAA4A8ASVJIY7IAAADeD6g+bwEAAHYDpjuqRjuy6j1noHlsM2yhjdH6JQAAAIAHbpAAACdHAwAACALEv+lXo51cZQvlBlz8iAIAyAiIHA0AAACg7v7RAD4DiH6Hf+h7wBYCAAAAAAAAyP6zRzMAAABJkkqZAXitpR5zXjdKAAAAAElFTkSuQmCC"
+            contentType = "image/png"
+        case layout:
+            // 合成的 96×192 卡片布局图，宽高比和像素均与第一张不同。
+            base64 = "iVBORw0KGgoAAAANSUhEUgAAAGAAAADACAMAAADMWpbkAAAAFVBMVEXx9fobLkQccH08oKH+/v3P3OP7uHxkvbsEAAAAtElEQVR42u3ZMQ6DMBAEQJKY/P/JVKEwEkqss/GR2Q9MsXBIy/LonAUASASU0wA8Rd8Ar0OyAUoGtAMisqeEBwDoAzzrjAF++Lr8K5C/ZADAuQ4F1ubMAii5SwdzAUoO7mBGQMkAAOBiQMQoCACEAYe/jWOAwEntrkD+kgEA59ooqGSjoJKNggAAAGAUFKOgNxkwKfCuMwYInNTuCuQvGQBwro2CSjYKKtkoCAAAAEZBEflkAwKduLrXHUlQAAAAAElFTkSuQmCC"
+            contentType = "image/png"
+        default:
+            return nil
         }
-        .fullScreenCover(item: $galleryPresentation) { presentation in
-            ConversationImageGalleryViewer(presentation: presentation, sessionStore: store) {
-                galleryPresentation = nil
-            }
-            .presentationBackground(.clear)
-        }
+        let size = Data(base64Encoded: base64)!.count
+        return FileReadResponse(path: path, name: URL(fileURLWithPath: path).lastPathComponent,
+                                contentType: contentType, size: Int64(size), contentBase64: base64)
     }
 }
 
@@ -86,6 +159,8 @@ private final class ImageRecoveryFixtureProtocol: URLProtocol {
     static let path = "/tmp/mimi-image-recovery-fixture.png"
     private static let lock = NSLock()
     nonisolated(unsafe) private static var reads = 0
+    nonisolated(unsafe) private static var documentReads = 0
+    static var documentReadCount: Int { lock.withLock { documentReads } }
     static var readCount: Int { lock.withLock { reads } }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
@@ -105,12 +180,23 @@ private final class ImageRecoveryFixtureProtocol: URLProtocol {
         guard let url = request.url, url.host == "image-recovery.invalid",
               url.path == "/api/files/read", request.httpMethod == "POST",
               request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture",
-              Self.requestedPath(in: request) == Self.path else {
+              let path = Self.requestedPath(in: request) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("--debug-mixed-file-references"), let payload = MixedFileFixture.payload(for: path) {
+            if path == MixedFileFixture.notes {
+                Self.lock.withLock { Self.documentReads += 1 }
+            }
+            finish(url: url, status: 200, body: try! JSONEncoder().encode(payload))
+            return
+        }
+        guard path == Self.path else {
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
             return
         }
         let count = Self.lock.withLock { Self.reads += 1; return Self.reads }
-        let arguments = ProcessInfo.processInfo.arguments
         let revokeAfterThumbnail = arguments.contains("--debug-image-recovery-revoke-after-thumbnail")
         if count == 1 && !revokeAfterThumbnail {
             client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
@@ -128,7 +214,11 @@ private final class ImageRecoveryFixtureProtocol: URLProtocol {
                 size: Int64(Data(base64Encoded: png)!.count), contentBase64: png
             ))
         }
-        let response = HTTPURLResponse(url: url, statusCode: denied ? 403 : 200,
+        finish(url: url, status: denied ? 403 : 200, body: body)
+    }
+
+    private func finish(url: URL, status: Int, body: Data) {
+        let response = HTTPURLResponse(url: url, statusCode: status,
                                        httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: body)
