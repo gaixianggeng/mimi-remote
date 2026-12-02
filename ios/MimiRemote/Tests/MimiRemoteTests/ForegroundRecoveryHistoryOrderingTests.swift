@@ -215,6 +215,37 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
         XCTAssertEqual(fixture.socket.connectedSessionIDs.count, connectsBeforeResume)
     }
 
+    func testForegroundResumeSupersedesInFlightNetworkReconnect() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue)
+        let store = fixture.store
+        await enterBackgroundWithSelectedSession(fixture)
+        let connectsBeforeRecovery = fixture.socket.connectedSessionIDs.count
+
+        // 离线回前台保留了等待重连的会话。联网恢复发出历史请求后，场景再次激活。
+        store.isAppInBackground = false
+        store.appLifecycleSuspendedSessionID = nil
+        store.networkSuspendedSessionID = fixture.session.id
+        fixture.client.historyPage = recoveredHistoryPage()
+        fixture.client.blocksHistory = true
+        let networkRecovery = Task {
+            await store.recoverAfterNetworkBecameAvailable(
+                pathGeneration: store.networkPathGeneration,
+                hostScope: store.appStore.activeHostScope
+            )
+        }
+        await waitUntil("联网恢复开始加载历史") { fixture.client.blockedHistoryCount == 1 }
+        let foregroundRecovery = Task { await store.resumeFromForeground() }
+        await waitUntil("新一轮前台恢复接管会话") { fixture.client.blockedHistoryCount == 2 }
+
+        fixture.client.releaseBlockedHistory()
+        await networkRecovery.value
+        await foregroundRecovery.value
+
+        XCTAssertEqual(fixture.socket.connectedSessionIDs.count, connectsBeforeRecovery + 1)
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, false)
+    }
+
     // MARK: - Fixture
 
     private struct Fixture {

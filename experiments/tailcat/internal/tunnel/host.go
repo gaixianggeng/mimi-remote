@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/gaixianggeng/mimi-remote/experiments/tailcat/internal/privatefile"
@@ -30,9 +31,11 @@ type HostConfig struct {
 }
 
 type Host struct {
-	server  *tailcat.Server
-	address tailcat.Addr
-	public  string
+	server     *tailcat.Server
+	address    tailcat.Addr
+	public     string
+	allowed    tailcat.KeySet
+	restricted atomic.Bool
 }
 
 func StartHost(config HostConfig) (*Host, error) {
@@ -42,7 +45,7 @@ func StartHost(config HostConfig) (*Host, error) {
 	if err := requireLoopbackAddress(config.TargetAddr); err != nil {
 		return nil, fmt.Errorf("agentd 目标地址：%w", err)
 	}
-	allowedClients := make([]key.NodePublic, 0, len(config.AllowedClientKeys)+1)
+	host := &Host{}
 	clientKeys := append([]string(nil), config.AllowedClientKeys...)
 	if config.AllowedClientKey != "" {
 		clientKeys = append(clientKeys, config.AllowedClientKey)
@@ -52,13 +55,10 @@ func StartHost(config HostConfig) (*Host, error) {
 		if err != nil {
 			return nil, err
 		}
-		allowedClients = append(allowedClients, allowedClient)
+		host.allowed.Add(allowedClient)
 	}
-	if !config.AllowAllClients && len(allowedClients) == 0 {
-		// Tailcat 把空白名单解释为允许所有客户端。实验服务未配对时必须显式
-		// 放入一个永远不会分发的占位键，保证稳定地址默认拒绝连接。
-		allowedClients = append(allowedClients, key.NewNode().Public())
-	}
+	// 稳定地址未配对时拒绝所有客户端。临时配对节点可以显式开放连接。
+	host.restricted.Store(!config.AllowAllClients || len(clientKeys) != 0)
 	if err := privatefile.Check(config.AddressPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -70,7 +70,7 @@ func StartHost(config HostConfig) (*Host, error) {
 	server := &tailcat.Server{
 		Key:            privateKey,
 		Logf:           hostEventLogf(config.Events),
-		AllowedClients: allowedClients,
+		AllowClient:    host.allowsClient,
 		ServedTCPPorts: []filter.PortRange{{First: config.RemotePort, Last: config.RemotePort}},
 		// Tailcat v0.6.0 起 Start 默认给地址生成随机 PSK，每次重启都会换新地址。
 		// 已配对 iPad 持有的是无 PSK 地址，旧版客户端解析时还会静默忽略 PSK 字段，
@@ -116,7 +116,10 @@ func StartHost(config HostConfig) (*Host, error) {
 		server.Close()
 		return nil, fmt.Errorf("写入 Tailcat 地址：%w", err)
 	}
-	return &Host{server: server, address: address, public: privateKey.Public().String()}, nil
+	host.server = server
+	host.address = address
+	host.public = privateKey.Public().String()
+	return host, nil
 }
 
 func emitHostEvent(emit func(HostEvent), event HostEvent) {
@@ -133,8 +136,13 @@ func (h *Host) AddAllowedClient(rawKey string) error {
 	if err != nil {
 		return err
 	}
-	h.server.AddAllowedClient(client)
+	h.allowed.Add(client)
+	h.restricted.Store(true)
 	return nil
+}
+
+func (h *Host) allowsClient(client key.NodePublic) bool {
+	return !h.restricted.Load() || h.allowed.Contains(client)
 }
 
 func (h *Host) Address() string {

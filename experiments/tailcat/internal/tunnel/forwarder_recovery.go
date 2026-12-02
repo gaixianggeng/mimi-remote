@@ -75,26 +75,23 @@ func (f *Forwarder) checkActiveClient() {
 	}
 	// 服务端重启可能让已建立的 WebSocket 永久等待。探测隧道本身，
 	// 不把业务响应慢当成故障；没有活动连接时也不产生后台流量。
-	ctx, cancel := context.WithTimeout(f.ctx, forwarderAttemptTimeout)
-	_, err := client.transport.DiscoPing(ctx)
-	cancel()
-	if err != nil && f.ctx.Err() == nil {
-		// 单次 DISCO 丢包不能销毁仍承载业务流的引擎。第二次限时探测也失败，
-		// 才把错误视为引擎失效并关闭属于这一代的活动连接。
-		ctx, cancel = context.WithTimeout(f.ctx, forwarderAttemptTimeout)
-		_, err = client.transport.DiscoPing(ctx)
-		cancel()
-		if err != nil && f.ctx.Err() == nil {
-			_, _ = f.recoverClient(f.ctx, client)
-		}
+	if _, err := probeClientWithRetry(f.ctx, client, forwarderAttemptTimeout); err != nil && f.ctx.Err() == nil {
+		_, _ = f.recoverClient(f.ctx, client)
 	}
 }
 
-func (f *Forwarder) confirmClientAlive(ctx context.Context, client *forwarderClient) error {
-	probeContext, cancel := context.WithTimeout(ctx, forwarderAttemptTimeout)
-	defer cancel()
-	_, err := client.transport.DiscoPing(probeContext)
-	return err
+func probeClientWithRetry(ctx context.Context, client *forwarderClient, timeout time.Duration) (*ipnstate.PingResult, error) {
+	// 一次 DISCO 丢包不能证明引擎失效。复用同一引擎确认，两个探测都受调用方总预算限制。
+	probe := func() (*ipnstate.PingResult, error) {
+		probeContext, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		return client.transport.DiscoPing(probeContext)
+	}
+	result, err := probe()
+	if err != nil && ctx.Err() == nil {
+		return probe()
+	}
+	return result, err
 }
 
 func (f *Forwarder) clientForRequest(ctx context.Context) (*forwarderClient, error) {

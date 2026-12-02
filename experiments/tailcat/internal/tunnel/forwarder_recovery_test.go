@@ -441,6 +441,66 @@ func TestForwarderTransientDialFailureDoesNotCloseOtherActiveStreams(t *testing.
 	}
 }
 
+func TestForwarderPreservesActiveStreamsWhenDialAndFirstProbeFail(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	var dials, probes, created atomic.Int32
+	initial := &stubTunnelClient{
+		dial: func(ctx context.Context, _ uint16) (net.Conn, error) {
+			if dials.Add(1) == 1 {
+				return nil, errors.New("transient dial failure")
+			}
+			return (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+		},
+		disco: func(context.Context) (*ipnstate.PingResult, error) {
+			if probes.Add(1) == 1 {
+				return nil, errors.New("transient probe failure")
+			}
+			return &ipnstate.PingResult{DERPRegionID: 1}, nil
+		},
+	}
+	f := newStubForwarder(t, initial, func() tunnelClient {
+		created.Add(1)
+		return &stubTunnelClient{}
+	})
+	active, remote := net.Pipe()
+	defer remote.Close()
+	t.Cleanup(func() { active.Close() })
+	f.mu.Lock()
+	f.connections[active] = f.current
+	f.mu.Unlock()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	response, err := client.Get(f.Endpoint())
+	if err != nil {
+		t.Fatalf("短暂拨号与探测失败后没有复用健康引擎：%v (probes=%d rebuilds=%d)", err, probes.Load(), created.Load())
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNoContent || dials.Load() != 2 || probes.Load() != 2 {
+		t.Fatalf("恢复结果异常：status=%d dials=%d probes=%d", response.StatusCode, dials.Load(), probes.Load())
+	}
+	if created.Load() != 0 || initial.closes.Load() != 0 {
+		t.Fatal("短暂失败重建了健康引擎")
+	}
+
+	if err := remote.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := activeRead(active)
+		readDone <- err
+	}()
+	if _, err := remote.Write([]byte("x")); err != nil {
+		t.Fatalf("短暂失败关闭了原有活动流：%v", err)
+	}
+	if err := <-readDone; err != nil {
+		t.Fatalf("原有活动流读取失败：%v", err)
+	}
+}
+
 func TestForwarderRetriesSecondDialFailedAfterConcurrentRecovery(t *testing.T) {
 	var received, oldDials, newDials, created atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

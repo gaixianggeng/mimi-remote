@@ -118,19 +118,11 @@ func (f *Forwarder) DiscoPing(ctx context.Context) (PathDiagnostic, error) {
 	if err != nil {
 		return PathDiagnostic{}, err
 	}
-	probeContext, cancel := context.WithTimeout(ctx, forwarderAttemptTimeout)
-	result, err := client.transport.DiscoPing(probeContext)
-	cancel()
+	result, err := probeClientWithRetry(ctx, client, forwarderAttemptTimeout)
 	if err != nil && ctx.Err() == nil {
-		// 用同一引擎再确认一次，避免单个瞬态探测错误关闭全部活动流。
-		probeContext, cancel = context.WithTimeout(ctx, forwarderAttemptTimeout)
-		result, err = client.transport.DiscoPing(probeContext)
-		cancel()
-		if err != nil && ctx.Err() == nil {
-			client, err = f.recoverClient(ctx, client)
-			if err == nil {
-				result, err = client.transport.DiscoPing(ctx)
-			}
+		client, err = f.recoverClient(ctx, client)
+		if err == nil {
+			result, err = client.transport.DiscoPing(ctx)
 		}
 	}
 	if err != nil {
@@ -229,8 +221,8 @@ func (f *Forwarder) proxy(localConn net.Conn, remotePort uint16) {
 		stopAttempt()
 		if err != nil && dialContext.Err() == nil {
 			// TCP 目标短暂不可达不代表 Tailcat 引擎已经失效。只有同一引擎的
-			// 限时存活确认也失败，才进入会关闭活动流的恢复流程。
-			if probeErr := f.confirmClientAlive(dialContext, client); probeErr != nil {
+			// 两次限时探测均失败，才进入会关闭活动流的恢复流程。两次共享原有探测预算。
+			if _, probeErr := probeClientWithRetry(dialContext, client, forwarderAttemptTimeout/2); probeErr != nil {
 				client, err = f.recoverClient(dialContext, client)
 			} else {
 				err = nil

@@ -1795,7 +1795,7 @@ extension SessionStore {
         setWebSocketStatus(.disconnected)
     }
 
-    func resumeFromForeground() async {
+    func resumeFromForeground(failedTailcatPathGeneration: Int? = nil) async {
 #if DEBUG
         guard !isDebugWorkbenchUISeedActive else {
             return
@@ -1819,12 +1819,19 @@ extension SessionStore {
         let reconnectSessionID = appLifecycleSuspendedSessionID ?? networkSuspendedSessionID
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
-        guard !isNetworkUnavailable else {
-            // 前台恢复时已知离线就不发 10 秒 REST 重试；把会话交还给 NWPath 恢复事件。
+        let waitingForTailcat = failedTailcatPathGeneration != nil && needsTailcatRouteForNetworkRecovery
+        guard !isNetworkUnavailable, !waitingForTailcat else {
+            // 路径或代理未就绪时保留会话，等到网络恢复后再发业务请求。
             if let reconnectSessionID, sessionsByID[reconnectSessionID] != nil {
                 networkSuspendedSessionID = reconnectSessionID
             }
-            setStatusMessage(L10n.text("ui.the_network_is_unavailable_and_will_automatically_reconnect_682354fa"), presentation: .silent)
+            if isNetworkUnavailable {
+                setStatusMessage(L10n.text("ui.the_network_is_unavailable_and_will_automatically_reconnect_682354fa"), presentation: .silent)
+            } else if waitingForTailcat, let failedTailcatPathGeneration,
+                      failedTailcatPathGeneration != networkPathGeneration, networkReachabilityStatus == .satisfied {
+                // 前台探测仍在等待时到达的联网事件，已被后台状态挡住。退出后台后补上这一次恢复。
+                scheduleNetworkRecovery()
+            }
             return
         }
         var recoveryHistory: Task<Bool, Never>?
@@ -1874,7 +1881,8 @@ extension SessionStore {
         guard !Task.isCancelled, !isAppInBackground else { return }
         ensureAllQueuedSessionMonitoring()
 
-        guard connectionTermination == nil,
+        guard recoveryGeneration == recoveryHistoryGeneration,
+              connectionTermination == nil,
               !appStore.requiresRePairing,
               !isNetworkUnavailable,
               isSelectionLeaseCurrent(foregroundSelectionLease),
