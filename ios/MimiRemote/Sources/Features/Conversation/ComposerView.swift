@@ -210,11 +210,6 @@ struct ComposerView: View {
         // 不再叠加玻璃材质、键帽高光或投影。
         VStack(alignment: .leading, spacing: 10) {
             queuedTurnTray
-            // iPhone 把会话状态并入唯一 Composer 外壳；iPad 继续使用独立托盘，
-            // 保留宽屏上的信息密度与既有收起布局。
-            if !usesNarrowComposerLayout {
-                composerStatusTray
-            }
             pendingApprovalAction
             pendingUserInputAction
             voiceErrorMessage
@@ -227,6 +222,10 @@ struct ComposerView: View {
             attachmentStrip
             composerStatusRow
             nativePromptSuggestionNotice
+            // 宽布局把独立状态条放在提示和附件下方，窄布局在输入卡内显示状态。
+            if !usesNarrowComposerLayout {
+                composerStatusTray
+            }
             composerInputRow(tokens: tokens)
         }
         // 零尺寸键盘快捷键不能作为 VStack 的 arranged child：即使自身是 0×0，
