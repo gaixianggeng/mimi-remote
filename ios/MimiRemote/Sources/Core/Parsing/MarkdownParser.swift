@@ -488,7 +488,7 @@ struct MarkdownParser {
 
     private func renumber(_ blocks: [MarkdownBlock]) -> [MarkdownBlock] {
         blocks.enumerated().map { index, block in
-            MarkdownBlock(id: index, sourceByteRange: block.sourceByteRange, kind: block.kind)
+            block.renumbered(to: index)
         }
     }
 
@@ -534,7 +534,9 @@ struct MarkdownParser {
             if let image = standaloneImageReference(from: paragraph.children) {
                 return MarkdownBlock(id: id, sourceByteRange: range, kind: .image(image))
             }
-            return MarkdownBlock(id: id, sourceByteRange: range, kind: .paragraph(inlineText(from: paragraph.children)))
+            let html = paragraph.child(at: 0) is InlineHTML ? rawHTML(from: paragraph.children) : nil
+            return MarkdownBlock(id: id, sourceByteRange: range, kind: .paragraph(inlineText(from: paragraph.children)),
+                                 rawHTML: html)
         }
 
         if let heading = markup as? Heading {
@@ -600,7 +602,7 @@ struct MarkdownParser {
 
         if let html = markup as? HTMLBlock {
             let inline = MarkdownInlineText(attributed: AttributedString(html.rawHTML), plain: html.rawHTML, hasFormatting: false)
-            return MarkdownBlock(id: id, sourceByteRange: range, kind: .paragraph(inline))
+            return MarkdownBlock(id: id, sourceByteRange: range, kind: .paragraph(inline), rawHTML: html.rawHTML)
         }
 
         let fallback = inlineText(from: markup.children)
@@ -608,6 +610,23 @@ struct MarkdownParser {
             return nil
         }
         return MarkdownBlock(id: id, sourceByteRange: range, kind: .paragraph(fallback))
+    }
+
+    private func rawHTML(from children: MarkupChildren) -> String? {
+        var html = ""
+        for child in children {
+            switch child {
+            case let tag as InlineHTML:
+                html += tag.rawHTML
+            case is SoftBreak, is LineBreak:
+                html += "\n"
+            case let text as Markdown.Text where text.string.trimmingCharacters(in: .whitespaces).isEmpty:
+                html += text.string
+            default:
+                return nil
+            }
+        }
+        return html
     }
 
     private func childBlocks(

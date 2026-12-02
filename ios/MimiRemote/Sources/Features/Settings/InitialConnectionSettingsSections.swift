@@ -637,15 +637,28 @@ struct InitialConnectionSettingsSections: View {
             showsDivider: !ownsPresentation
         )
 
+        let rows = Group {
+            ForEach(items) { item in
+                otherComputerRow(item)
+                if let failure = draft.hostSwitchFailure, failure.targetProfileID == item.id {
+                    HostSwitchFailureInlineRow(failure: failure)
+                }
+            }
+            if sessionStore.isConnectionSwitchInProgress {
+                Button {
+                    sessionStore.cancelConnectionSwitch()
+                } label: {
+                    ConnectionRowLabel(title: L10n.text("ui.cancel_computer_switch"), systemImage: "xmark.circle")
+                }
+                .settingsStandardListRow()
+                .accessibilityIdentifier("settings.profile.cancelSwitch")
+            }
+            addComputerEntryRow
+        }
+
         if ownsPresentation {
             connectionPresentationSection {
-                ForEach(items) { item in
-                    otherComputerRow(item)
-                    if let failure = draft.hostSwitchFailure, failure.targetProfileID == item.id {
-                        HostSwitchFailureInlineRow(failure: failure)
-                    }
-                }
-                addComputerEntryRow
+                rows
             } header: {
                 header
             } footer: {
@@ -653,13 +666,7 @@ struct InitialConnectionSettingsSections: View {
             }
         } else {
             Section {
-                ForEach(items) { item in
-                    otherComputerRow(item)
-                    if let failure = draft.hostSwitchFailure, failure.targetProfileID == item.id {
-                        HostSwitchFailureInlineRow(failure: failure)
-                    }
-                }
-                addComputerEntryRow
+                rows
             } header: {
                 header
             }

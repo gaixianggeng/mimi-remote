@@ -405,8 +405,6 @@ struct SessionListView: View {
                     .padding(WorkspaceSessionFabMetrics.edgeInset)
             }
         }
-        // iPad 紧凑布局的设备入口浮在 TabView 上、归 Shell 所有；它要不要让位只有这里知道。
-        .workbenchRootShowsConnectionProgress(presentationState.showsInPlaceConnectionProgress)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(usesPhoneSingleRowHeader ? .hidden : .automatic, for: .navigationBar)

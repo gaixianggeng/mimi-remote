@@ -14642,6 +14642,23 @@
         }
       }
     },
+    "ui.file_preview_agy_styles_unavailable": {
+      "comment": "Shown above an interactive agy HTML artifact when its stylesheet runtime could not load.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview styles couldn’t load. The preview may look different."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览样式加载失败，页面显示可能与原样式不同。"
+          }
+        }
+      }
+    },
     "ui.file_preview_file_read_failed": {
       "comment": "File preview error shown when agentd cannot read the file for an unspecified reason.",
       "localizations": {

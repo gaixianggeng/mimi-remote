@@ -198,7 +198,12 @@ struct HostSwitcherMenu: View {
                         .lineLimit(1)
                 }
             }
-            .frame(maxWidth: usesCondensedSidebarMetrics ? 136 : 150, alignment: .leading)
+            .frame(
+                maxWidth: usesCondensedSidebarMetrics ? 136 : 150,
+                minHeight: WorkbenchChromeIconMetrics.minimumHitTarget,
+                alignment: .leading
+            )
+            .contentShape(Rectangle())
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(Text(switcherAccessibilityLabel(
                 profileName: profileName,

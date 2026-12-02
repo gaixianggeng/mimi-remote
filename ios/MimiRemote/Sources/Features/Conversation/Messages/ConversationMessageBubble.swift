@@ -11,6 +11,8 @@ struct ConversationMessageContent: View {
     let retry: (ConversationMessage) -> Void
     let stop: () -> Void
     let previewFile: (String) async throws -> URL
+    var supportsAgyHTML = false
+    @State private var agyHTMLPreview: AgyHTMLPreview?
     @State private var previewURL: URL?
     @State private var previewingPath: String?
     @State private var previewError: String?
@@ -31,6 +33,9 @@ struct ConversationMessageContent: View {
         }
             .frame(maxWidth: maxContentWidth, alignment: contentAlignment)
             .quickLookPreview($previewURL)
+            .sheet(item: $agyHTMLPreview) { preview in
+                AgyHTMLPreviewView(preview: preview)
+            }
     }
 
     private var userImageBubbleSurface: some View {
@@ -205,12 +210,18 @@ struct ConversationMessageContent: View {
         } else if shouldRenderMarkdownMessage {
             let plan = MessageRenderPlanCache.shared.plan(for: message, rendering: presentationContent)
             let references = fileReferences(renderedBlocks: plan.blocks)
-            let context = ConversationImageGalleryCollector.context(from: plan.blocks, fileReferences: references)
+            let artifacts = AgyHTMLArtifactPresentation(
+                blocks: plan.blocks,
+                references: supportsAgyHTML ? references : []
+            )
+            let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: references)
             if references.isEmpty {
-                markdownContent(plan: plan, style: style, context: context)
+                markdownContent(blocks: artifacts.blocks, style: style, context: context)
             } else {
                 VStack(alignment: .leading, spacing: style.blockSpacing) {
-                    markdownContent(plan: plan, style: style, context: context)
+                    if !artifacts.blocks.isEmpty {
+                        markdownContent(blocks: artifacts.blocks, style: style, context: context)
+                    }
                     FileReferencePreviewStrip(
                         references: references,
                         imageGallery: context,
@@ -224,7 +235,7 @@ struct ConversationMessageContent: View {
                                 presentConversationImageGallery(presentation)
                                 return
                             }
-                            Task { await preview(reference) }
+                            Task { await preview(reference, interactiveHTML: artifacts.paths.contains(reference.path)) }
                         }
                     )
                 }
@@ -322,9 +333,9 @@ struct ConversationMessageContent: View {
 
     @ViewBuilder
     private func markdownContent(
-        plan: MessageRenderPlan, style: MarkdownStyle, context: ConversationImageGalleryContext?
+        blocks: [MarkdownBlock], style: MarkdownStyle, context: ConversationImageGalleryContext?
     ) -> some View {
-        MessageMarkdownBody(blocks: plan.blocks, style: style, fillsWidth: message.role == .assistant, galleryContext: context)
+        MessageMarkdownBody(blocks: blocks, style: style, fillsWidth: message.role == .assistant, galleryContext: context)
     }
 
     private var isAssistantDocument: Bool {
@@ -387,7 +398,7 @@ struct ConversationMessageContent: View {
         _ text: String, plan: MessageRenderPlan?, style: MarkdownStyle, context: ConversationImageGalleryContext? = nil
     ) -> some View {
         if let plan {
-            markdownContent(plan: plan, style: style, context: context)
+            markdownContent(blocks: plan.blocks, style: style, context: context)
         } else {
             MessagePlainText(text: text, style: style)
         }
@@ -579,7 +590,7 @@ struct ConversationMessageContent: View {
         return ConversationFileReferencePresentation.references(in: message.content, renderedBlocks: renderedBlocks)
     }
 
-    private func preview(_ reference: ConversationFileReference) async {
+    private func preview(_ reference: ConversationFileReference, interactiveHTML: Bool) async {
         previewingPath = reference.path
         previewError = nil
         defer {
@@ -588,7 +599,12 @@ struct ConversationMessageContent: View {
             }
         }
         do {
-            previewURL = try await previewFile(reference.path)
+            let url = try await previewFile(reference.path)
+            if interactiveHTML {
+                agyHTMLPreview = AgyHTMLPreview(name: reference.name, fileURL: url)
+            } else {
+                previewURL = url
+            }
         } catch {
             previewError = userFacingPreviewError(error)
         }

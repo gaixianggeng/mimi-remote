@@ -54,7 +54,7 @@ final class WorkbenchNavigationBindingScheduler {
     }
 }
 
-enum CompactWorkbenchTab: String, Hashable {
+enum CompactWorkbenchTab: String, Hashable, CaseIterable {
     case sessions
     case workspaces
     case devices
@@ -851,11 +851,6 @@ enum WorkbenchChromeIconMetrics {
     /// 顶栏磨砂圆的视觉直径。取 40 而不是 44，是因为这正是系统给自己的工具栏圆
     /// 分配的尺寸——实测把 label 硬设成 44pt，系统会压回 40pt。
     static let toolbarCircleDiameter: CGFloat = 40
-    /// iPad 紧凑布局里设备入口是 TabView 的浮层，不受导航栏排版约束，要自己对齐到
-    /// Tab 胶囊与顶栏按钮的中心线（iPad mini 竖屏实测三者都在 y=53.8pt）。
-    /// 磨砂圆统一成 40pt 之后浮层原点正好落在那条线上，所以这里是 0；
-    /// 日后若改动 `toolbarCircleDiameter` 或浮层的 padding，要重新标定这个值。
-    static let compactHostSwitcherCenterOffset: CGFloat = 0
 }
 
 struct WorkbenchChromeIcon: View {
@@ -1567,7 +1562,7 @@ enum WorkbenchPageLayout {
             + compactTabBarBreathingRoom
     }
 
-    // 把系统可用性结果显式传入，让 iPadOS 26 的位置变化可脱离真实运行环境单测。
+    // TabView 自带的标签栏位置。独立 iPad 底栏由工作台通过安全区留位。
     static func hasBottomTabBar(
         isPhone: Bool,
         isHorizontallyCompact: Bool,
@@ -1665,11 +1660,8 @@ private struct WorkbenchHasCompactTabBarKey: EnvironmentKey {
     static let defaultValue = false
 }
 
-/// Tab 栏是否位于屏幕**底部**。iPhone 始终是；iPad 按横向 size class 与系统版本适配。
-///
-/// 这不等同于 `workbenchHasCompactTabBar`：那个只回答「有没有紧凑 Tab 栏」，
-/// 两个平台都为真。页面要决定「右下角能不能放浮起按钮」时必须问这一个——
-/// 底部已经站着一条浮动 Tab 栏时再浮一颗按钮，同一个角上叠两层浮动材质，层级会塌。
+/// TabView 自带的底栏会浮在内容上，页面需要为它避让。
+/// 独立 iPad 底栏已通过 safeAreaInset 缩短内容区域，页面可按常规布局。
 private struct WorkbenchHasBottomTabBarKey: EnvironmentKey {
     static let defaultValue = false
 }
@@ -1677,26 +1669,6 @@ private struct WorkbenchHasBottomTabBarKey: EnvironmentKey {
 /// 紧凑导航会话详情是否启用悬浮胶囊顶栏；启用后顶部由胶囊自身提供玻璃材质，不再叠加全宽加深雾带。
 private struct WorkbenchUsesFloatingCapsuleHeaderKey: EnvironmentKey {
     static let defaultValue = false
-}
-
-/// 根页面向上报告"正文此刻自己就在表达进行中"（连接过渡或目录加载）。
-///
-/// 页面自己持有的设备入口（iPhone 工作区胶囊行、会话页顶栏）可以直接读页面状态；
-/// iPad 紧凑布局那枚浮层归 Shell 所有、拿不到页面内部的展示状态，只能由页面沿视图树
-/// 报上来。两条路径必须得出同一个结论，否则同一屏上又会出现两处转圈。
-struct WorkbenchRootConnectionProgressKey: PreferenceKey {
-    static let defaultValue = false
-
-    static func reduce(value: inout Bool, nextValue: () -> Bool) {
-        value = value || nextValue()
-    }
-}
-
-extension View {
-    /// 页面在这里声明"进行中已经由我表达"。
-    func workbenchRootShowsConnectionProgress(_ showsProgress: Bool) -> some View {
-        preference(key: WorkbenchRootConnectionProgressKey.self, value: showsProgress)
-    }
 }
 
 extension EnvironmentValues {
