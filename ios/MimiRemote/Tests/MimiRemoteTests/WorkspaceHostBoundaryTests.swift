@@ -36,6 +36,119 @@ final class WorkspaceHostBoundaryTests: XCTestCase {
         XCTAssertEqual(changes, [Set([session.id]), Set<SessionID>()], "重复 waiter 只发布一次开始和一次结束")
     }
 
+    func testImageCopiesRevalidatePermissionVariantAndMissingFiles() async throws {
+        let host = WorkspaceHostProbe(projects: [])
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            workspaceHostClientFactory: { host }
+        )
+        let path = "/fixture/\(UUID().uuidString).png"
+        let bytes = Data("preview".utf8)
+        let payload = FileReadResponse(path: path, name: URL(fileURLWithPath: path).lastPathComponent,
+                                       contentType: "image/png", size: Int64(bytes.count), contentBase64: bytes.base64EncodedString())
+        var versions: [String?] = []
+        host.imageHandler = { requestedPath, variant, version in
+            XCTAssertEqual(requestedPath, path)
+            versions.append(version)
+            var response = payload
+            response.originalByteCount = variant == .preview ? 100 : nil
+            return version.map { .unchanged(version: $0) } ?? .content(response, version: "v1")
+        }
+        let first = try await store.previewImageFile(path: path, variant: .preview)
+        let again = try await store.previewImageFile(path: path, variant: .preview)
+        XCTAssertEqual(first, again)
+        XCTAssertFalse(first.isOriginal)
+        XCTAssertEqual(versions, [nil, "v1"])
+
+        let original = try await store.previewImageFile(path: path, variant: .original)
+        XCTAssertTrue(original.isOriginal)
+        XCTAssertEqual(versions, [nil, "v1", nil])
+        try FileManager.default.removeItem(at: first.url)
+        let recovered = try await store.previewImageFile(path: path, variant: .preview)
+        XCTAssertEqual(try Data(contentsOf: recovered.url), bytes)
+        XCTAssertEqual(versions, [nil, "v1", nil, "v1", nil])
+        host.imageHandler = { _, _, version in
+            XCTAssertEqual(version, "v1")
+            throw AgentAPIError.server(status: 403, message: "denied")
+        }
+        do {
+            _ = try await store.previewImageFile(path: path, variant: .preview)
+            XCTFail("A cached copy cannot replace fresh authorization")
+        } catch AgentAPIError.server(let status, _) {
+            XCTAssertEqual(status, 403)
+        }
+    }
+
+    func testOriginalReturnedForPreviewCanBeAuthorizedForSharingWithoutAnotherBody() async throws {
+        let host = WorkspaceHostProbe(projects: [])
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            workspaceHostClientFactory: { host }
+        )
+        let path = "/fixture/unchanged.png"
+        let payload = FileReadResponse(path: path, name: "unchanged.png", contentType: "image/png", size: 1, contentBase64: "YQ==")
+        var requests: [FileImageVariant] = []
+        host.imageHandler = { _, variant, version in
+            requests.append(variant)
+            switch variant {
+            case .preview:
+                XCTAssertNil(version)
+                return .content(payload, version: "identical")
+            case .original:
+                XCTAssertEqual(version, "identical")
+                return .unchanged(version: "identical")
+            }
+        }
+        let preview = try await store.previewImageFile(path: path, variant: .preview)
+        let original = try await store.previewImageFile(path: path, variant: .original)
+        XCTAssertEqual(requests, [.preview, .original])
+        XCTAssertTrue(preview.isOriginal)
+        XCTAssertEqual(original, preview)
+    }
+
+    func testOverlappingImageReadsWaitForBodyThenRevalidateTheirOwnAccess() async throws {
+        let host = WorkspaceHostProbe(projects: [])
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            workspaceHostClientFactory: { host }
+        )
+        let path = "/fixture/overlap.png"
+        let firstEntered = expectation(description: "File body is in flight")
+        let secondEntered = expectation(description: "Another consumer asks for the same image")
+        var releaseFirst: CheckedContinuation<Void, Never>?
+        var versions: [String?] = []
+        host.imageHandler = { _, _, version in
+            versions.append(version)
+            if versions.count == 1 {
+                await withCheckedContinuation {
+                    releaseFirst = $0
+                    firstEntered.fulfill()
+                }
+                return .content(FileReadResponse(path: path, name: "overlap.png", contentType: "image/png",
+                                                 size: 1, contentBase64: "YQ=="), version: "v1")
+            }
+            throw AgentAPIError.server(status: 403, message: "access changed")
+        }
+        let first = Task { try await store.previewImageFile(path: path, variant: .preview) }
+        await fulfillment(of: [firstEntered], timeout: 3)
+        let release = try XCTUnwrap(releaseFirst)
+        let second = Task {
+            secondEntered.fulfill()
+            return try await store.previewImageFile(path: path, variant: .preview)
+        }
+        await fulfillment(of: [secondEntered], timeout: 3)
+        release.resume()
+        let copy = try await first.value
+        XCTAssertTrue(copy.isOriginal)
+        do {
+            _ = try await second.value
+            XCTFail("The second request must revalidate its own access")
+        } catch AgentAPIError.server(let status, _) {
+            XCTAssertEqual(status, 403)
+        }
+        XCTAssertEqual(versions, [nil, "v1"])
+    }
+
     func testWorkspaceBootstrapCatalogAndWorktreeListDoNotCreateSessionRuntime() async throws {
         let host = WorkspaceHostProbe(projects: [root])
         var sessionClientCreations = 0
@@ -766,6 +879,7 @@ private final class WorkspaceHostProbe: WorkspaceHostAPIClient {
     var projectRequests = 0
     var projectHandler: (@MainActor () async throws -> [AgentProject])?
     var worktreeListRequests = 0
+    var imageHandler: (@MainActor (String, FileImageVariant, String?) async throws -> FileImageReadResponse)?
     var listHandler: (@MainActor () async throws -> [WorktreeListItem])?
     var createHandler: (@MainActor () async -> WorktreeCreateResponse)?
 
@@ -793,6 +907,10 @@ private final class WorkspaceHostProbe: WorkspaceHostAPIClient {
     func executeWorktreeCleanup(paths: [String], planID: String) async throws -> WorktreeCleanupResponse { throw AgentAPIError.invalidResponse }
     func listDirectories(path: String) async throws -> DirectoryListResponse { throw AgentAPIError.invalidResponse }
     func readFile(path: String) async throws -> FileReadResponse { throw AgentAPIError.invalidResponse }
+    func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
+        guard let imageHandler else { throw AgentAPIError.invalidResponse }
+        return try await imageHandler(path, variant, ifVersion)
+    }
     func readHistoryMedia(id: String) async throws -> FileReadResponse { throw AgentAPIError.invalidResponse }
     func readHistoryOutput(id: String) async throws -> FileReadResponse { throw AgentAPIError.invalidResponse }
     func commandActions(path: String) async throws -> [AgentCommandAction] { throw AgentAPIError.invalidResponse }

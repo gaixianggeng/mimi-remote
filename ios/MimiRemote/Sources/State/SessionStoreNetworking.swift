@@ -99,7 +99,7 @@ final class StaticNetworkPathStatusSource: NetworkPathStatusSource {
     func stop() { onStatusChange = nil }
 }
 
-protocol SessionStoreAPIClient {
+protocol SessionStoreAPIClient: FileImageReading {
     func projects() async throws -> [AgentProject]
     func modelOptions() async throws -> [CodexAppServerModelOption]
     /// 发送准备只读取目标 Runtime；模型菜单仍使用无参数入口聚合全部目录。
@@ -126,7 +126,6 @@ protocol SessionStoreAPIClient {
     func previewWorktreeCleanup() async throws -> WorktreeCleanupResponse
     func executeWorktreeCleanup(paths: [String], planID: String) async throws -> WorktreeCleanupResponse
     func listDirectories(path: String) async throws -> DirectoryListResponse
-    func readFile(path: String) async throws -> FileReadResponse
     func readHistoryMedia(id: String) async throws -> FileReadResponse
     func readHistoryOutput(id: String) async throws -> FileReadResponse
     func commandActions(path: String) async throws -> [AgentCommandAction]

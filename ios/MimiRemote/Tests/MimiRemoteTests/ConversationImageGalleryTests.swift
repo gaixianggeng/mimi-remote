@@ -173,8 +173,12 @@ final class ConversationImageGalleryTests: XCTestCase {
             let response = FileReadResponse(path: path, name: "gallery-replaced.png", contentType: "image/png",
                                             size: Int64(data.count), contentBase64: data.base64EncodedString())
             let client = MockSessionStoreClient(projects: [], sessions: [], fileReadResults: [path: .success(response)])
+            let denied = MockSessionStoreClient(projects: [], sessions: [], fileReadResults: [
+                path: .failure(AgentAPIError.server(status: 403, message: "Access denied"))
+            ])
+            var currentClient = client
             let store = SessionStore(appStore: appStore, conversationStore: ConversationStore(),
-                                     logStore: LogStore(), clientFactory: { client })
+                                     logStore: LogStore(), clientFactory: { currentClient })
             var shared: GallerySharePayload?
             let coordinator = makeCoordinator(items: [item], store: store) { shared = $0 }
             XCTAssertNil(coordinator.cachedState(for: 0).image)
@@ -186,11 +190,24 @@ final class ConversationImageGalleryTests: XCTestCase {
             let image = try XCTUnwrap(coordinator.cachedState(for: 0).image)
             XCTAssertEqual(image.size.width / image.size.height, CGFloat(width) / 12, accuracy: 0.01)
             coordinator.publishSharePayload(for: 0)
-            guard case .fileURL(let url) = shared else { return XCTFail("文件页应分享本次授权返回的副本") }
+            guard case .localFile = shared else { return XCTFail("预览就绪后可按需取原文件") }
+            coordinator.loadOriginalIfNeeded(index: 0)
+            await coordinator.tasks[0]?.task.value
+            coordinator.publishSharePayload(for: 0)
+            guard case .localFile = shared else { return XCTFail("已放大后分享仍需重验权限") }
+            let url = try await coordinator.originalForSharing(at: 0)
             XCTAssertNotEqual(previousURL, url)
             XCTAssertEqual(try Data(contentsOf: url), data)
-            XCTAssertEqual(client.requestedFileReadPaths, [path])
+            XCTAssertEqual(client.requestedFileReadPaths, [path, path])
             previousURL = url
+
+            currentClient = denied
+            do {
+                _ = try await coordinator.originalForSharing(at: 0)
+                XCTFail("已打开的原件在权限撤回后不能分享")
+            } catch AgentAPIError.server(let status, _) {
+                XCTAssertEqual(status, 403)
+            }
         }
     }
 
@@ -209,12 +226,14 @@ final class ConversationImageGalleryTests: XCTestCase {
         container.onPageChanged = { coordinator.publishSharePayload(for: $0) }
         container.loadViewIfNeeded()
         let firstLoad = try XCTUnwrap(coordinator.tasks[0])
+        XCTAssertNil(coordinator.tasks[1], "当前图出现之前，邻图不争抢下载")
 
         // 同一轮主线程内快速前翻再回滑，使首轮被取消的任务和重载任务同时待完成。
         for index in Array(1..<items.count) + Array((0..<(items.count - 1)).reversed()) {
             container.scrollToPage(index: index)
             let window = Set([index - 1, index, index + 1].filter(items.indices.contains))
-            XCTAssertEqual(Set(coordinator.states.keys), window)
+            XCTAssertNotNil(coordinator.states[index])
+            XCTAssertTrue(Set(coordinator.states.keys).isSubset(of: window))
             XCTAssertTrue(Set(coordinator.tasks.keys).isSubset(of: window))
         }
         let reloaded = try XCTUnwrap(coordinator.tasks[0])
@@ -246,7 +265,7 @@ final class ConversationImageGalleryTests: XCTestCase {
             items: items, hostScope: store.appStore.activeHostScope, sessionStore: store,
             currentIndex: .constant(0), reduceMotion: true, dismissTrigger: 0,
             onToggleChrome: {}, onDismissProgressChanged: { _ in },
-            onCurrentSharePayloadChanged: onShare, onRequestDismiss: {}
+            onCurrentSharePayloadChanged: { _, payload in onShare(payload) }, onRequestDismiss: {}
         ).makeCoordinator()
     }
 

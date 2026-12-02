@@ -1,7 +1,45 @@
 import Foundation
 
+enum FileImageVariant: String {
+    case preview
+    case original
+}
+
+enum FileImageReadResponse: Decodable {
+    case content(FileReadResponse, version: String?)
+    case unchanged(version: String)
+
+    private enum CodingKeys: String, CodingKey { case contentVersion, unchanged }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        let version = try fields.decodeIfPresent(String.self, forKey: .contentVersion)
+        if try fields.decodeIfPresent(Bool.self, forKey: .unchanged) == true {
+            guard let version, !version.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .contentVersion, in: fields, debugDescription: "Missing version for unchanged image"
+                )
+            }
+            self = .unchanged(version: version)
+        } else {
+            self = .content(try FileReadResponse(from: decoder), version: version)
+        }
+    }
+}
+
+protocol FileImageReading {
+    func readFile(path: String) async throws -> FileReadResponse
+    func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse
+}
+
+extension FileImageReading {
+    func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
+        .content(try await readFile(path: path), version: nil)
+    }
+}
+
 /// 主机资源由 agentd REST 提供；工作区浏览不应创建任一 Agent 会话 Runtime。
-protocol WorkspaceHostAPIClient {
+protocol WorkspaceHostAPIClient: FileImageReading {
     func projects() async throws -> [AgentProject]
     func resolveWorkspace(path: String) async throws -> AgentWorkspace
     func createWorktree(path: String, name: String?, base: String?, branch: String?) async throws -> WorktreeCreateResponse
@@ -12,7 +50,6 @@ protocol WorkspaceHostAPIClient {
     func previewWorktreeCleanup() async throws -> WorktreeCleanupResponse
     func executeWorktreeCleanup(paths: [String], planID: String) async throws -> WorktreeCleanupResponse
     func listDirectories(path: String) async throws -> DirectoryListResponse
-    func readFile(path: String) async throws -> FileReadResponse
     func readHistoryMedia(id: String) async throws -> FileReadResponse
     func readHistoryOutput(id: String) async throws -> FileReadResponse
     func commandActions(path: String) async throws -> [AgentCommandAction]
@@ -48,6 +85,9 @@ struct SessionClientWorkspaceHostAdapter: WorkspaceHostAPIClient {
         try await client.listDirectories(path: path)
     }
     func readFile(path: String) async throws -> FileReadResponse { try await client.readFile(path: path) }
+    func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
+        try await client.readImageFile(path: path, variant: variant, ifVersion: ifVersion)
+    }
     func readHistoryMedia(id: String) async throws -> FileReadResponse { try await client.readHistoryMedia(id: id) }
     func readHistoryOutput(id: String) async throws -> FileReadResponse { try await client.readHistoryOutput(id: id) }
     func commandActions(path: String) async throws -> [AgentCommandAction] {

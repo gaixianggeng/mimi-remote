@@ -743,6 +743,14 @@ struct AgentAPIClient {
         return try await request(path: "/api/files/read", method: "POST", body: body)
     }
 
+    func readImageFile(path: String, variant: FileImageVariant, ifVersion: String?) async throws -> FileImageReadResponse {
+        let headers = ifVersion.map { ["X-Mimi-If-Content-Version": $0] } ?? [:]
+        return try await request(
+            path: "/api/files/read?variant=\(variant.rawValue)", method: "POST", headers: headers,
+            body: try JSONEncoder().encode(FileReadRequest(path: path))
+        )
+    }
+
     func readHistoryMedia(id: String) async throws -> FileReadResponse {
         let encodedID = Self.percentEncodedPathComponent(id)
         return try await request(path: "/api/app-server/history-media/\(encodedID)", method: "GET", body: Optional<Data>.none)
@@ -1046,7 +1054,7 @@ struct AgentAPIClient {
             }
             let message = decodeError(data)
             // 新版 agentd 会给文件读取失败附带稳定 code；先保留结构化信息，避免 403 被鉴权逻辑吞掉。
-            if path == "/api/files/read",
+            if path.split(separator: "?", maxSplits: 1).first == "/api/files/read",
                let fileError = FileAccessAPIError.decode(status: http.statusCode, data: data) {
                 throw fileError
             }

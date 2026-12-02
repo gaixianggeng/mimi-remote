@@ -14,6 +14,7 @@ final class ConversationImageRecoveryUITests: XCTestCase {
             app.launchArguments.append("--debug-image-recovery-denied")
         }
         if name.contains("MultiImageGallery") { app.launchArguments.append("--debug-image-gallery-multi") }
+        if name.contains("MixedFileReferences") { app.launchArguments.append("--debug-mixed-file-references") }
         app.launch()
     }
 
@@ -169,6 +170,55 @@ final class ConversationImageRecoveryUITests: XCTestCase {
 
         pullDownToDismiss(viewer)
         XCTAssertTrue(secondPreview.waitForExistence(timeout: 5), "下拉关闭画廊后应返回消息详情页")
+    }
+
+    func testMultiImageGalleryFromMixedFileReferences() throws {
+        let document = app.buttons.matching(NSPredicate(format: "label == %@", "预览 reading-notes.md")).firstMatch
+        let previews = app.buttons.matching(NSPredicate(format: "label == %@", "预览图片"))
+        let ready = NSPredicate { _, _ in
+            let buttons = previews.allElementsBoundByIndex
+            return document.isHittable && buttons.count == 2 && buttons.allSatisfy { $0.isEnabled && $0.isHittable }
+        }
+        expectation(for: ready, evaluatedWith: previews)
+        waitForExpectations(timeout: 10)
+
+        let ordered = previews.allElementsBoundByIndex.sorted { $0.frame.minX < $1.frame.minX }
+        XCTAssertLessThanOrEqual(document.frame.maxY, ordered[0].frame.minY + 1)
+        XCTAssertLessThanOrEqual(ordered[0].frame.maxX, ordered[1].frame.minX + 1, "两张连续 PNG 应在同一行并排")
+        XCTAssertLessThan(abs(ordered[0].frame.minY - ordered[1].frame.minY), 3)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", "预览 trend.png")).firstMatch.isHittable)
+        XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", "预览 layout.png")).firstMatch.isHittable)
+        let fixture = app.scrollViews["image.fixture.mixedFiles"]
+        XCTAssertEqual(fixture.value as? String, "0", "展示缩略图不应后台请求 Markdown 文档")
+
+        let mixed = XCTAttachment(screenshot: app.screenshot())
+        mixed.name = "混合文件引用－文档与图片缩略图"
+        mixed.lifetime = .keepAlways
+        add(mixed)
+
+        ordered[1].tap()
+        let viewer = app.otherElements["conversation.imageGallery.viewer"]
+        XCTAssertTrue(viewer.waitForExistence(timeout: 6))
+        let counter = app.staticTexts["conversation.imageGallery.counter"]
+        waitForLabel(counter, expected: "2 / 2")
+        try waitForFittedImage(viewer.images["layout.png"], in: viewer, aspectRatio: 0.5)
+        viewer.swipeRight()
+        waitForLabel(counter, expected: "1 / 2")
+        try waitForFittedImage(viewer.images["trend.png"], in: viewer, aspectRatio: 2)
+        pullDownToDismiss(viewer)
+        XCTAssertTrue(document.isHittable)
+        XCTAssertEqual(fixture.value as? String, "0", "打开和翻动图片也不应预取文档")
+
+        document.tap()
+        // QuickLook 可能按系统版本展示文件名（带本地内容摘要）或 Markdown 正文。
+        let title = NSPredicate(format: "label CONTAINS[c] %@ OR identifier CONTAINS[c] %@", "reading-notes", "reading-notes")
+        let titledBar = app.navigationBars.matching(title).firstMatch
+        let titledItem = app.navigationBars.descendants(matching: .any).matching(title).firstMatch
+        let content = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "Export reading notes")).firstMatch
+        let opened = NSPredicate { _, _ in titledBar.exists || titledItem.exists || content.exists }
+        expectation(for: opened, evaluatedWith: app)
+        waitForExpectations(timeout: 10)
+        XCTAssertFalse(viewer.exists)
     }
 
     private struct GestureState: Decodable {

@@ -921,7 +921,7 @@ private struct ConversationImagePreviewContent: View {
             if isHistory {
                 url = try await sessionStore.previewHistoryMedia(id: target)
             } else {
-                url = try await sessionStore.previewFile(path: target)
+                url = try await sessionStore.previewImageFile(path: target, variant: .preview).url
             }
             guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else {
                 return
