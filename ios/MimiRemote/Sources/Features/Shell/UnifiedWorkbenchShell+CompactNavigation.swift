@@ -16,7 +16,7 @@ extension UnifiedWorkbenchShell {
         }
         let hasSystemBottomTabBar = WorkbenchPageLayout.hasBottomTabBar(
             isPhone: layout.isPhone,
-            isHorizontallyCompact: horizontalSizeClass == .compact,
+            isHorizontallyCompact: settingsModalHasCompactWidth ?? (horizontalSizeClass == .compact),
             isIOS26OrLater: isIOS26OrLater
         )
         let usesTabletBottomTabBar = UIDevice.current.userInterfaceIdiom == .pad && !hasSystemBottomTabBar
@@ -26,7 +26,6 @@ extension UnifiedWorkbenchShell {
                 bottomSafeAreaInset: bottomSafeAreaInset
             )
             : max(bottomSafeAreaInset, WorkbenchPageLayout.regularPadding)
-        let showsTabletHostSwitcher = !layout.isPhone && isBrowsingCompactRootList
 
         return compactNavigationRoot(
             layout: layout,
@@ -35,22 +34,6 @@ extension UnifiedWorkbenchShell {
             hasSystemBottomTabBar: hasSystemBottomTabBar,
             usesTabletBottomTabBar: usesTabletBottomTabBar
         )
-        // 浮层归 Shell 所有，但"正文是不是已经在表达进行中"只有根页面知道：
-        // 预热窗口和目录加载都算，所以不能在这里用 store 重新推一遍。
-        .overlayPreferenceValue(
-            WorkbenchRootConnectionProgressKey.self,
-            alignment: .topLeading
-        ) { rootShowsConnectionProgress in
-            if showsTabletHostSwitcher {
-                compactTabletHostSwitcher(
-                    layout: layout,
-                    tokens: tokens,
-                    rootShowsConnectionProgress: rootShowsConnectionProgress
-                )
-                .padding(.leading, 10)
-                .offset(y: WorkbenchChromeIconMetrics.compactHostSwitcherCenterOffset)
-            }
-        }
         // 原生 Tab 保留系统交互；iOS 18–25 的 Tab 栏材质必须挂在 TabView 内部的根视图上才生效
         // （见 compactTabRoot / settingsPage），避免工作区嵌套横向分页时系统把 Tab 栏保持透明（#1108）。
         .environment(\.workbenchBottomChromeClearance, bottomChromeClearance)
@@ -157,13 +140,6 @@ extension UnifiedWorkbenchShell {
         }
         // 旧版 iPadOS 在窗口进入 compact size class 后会恢复系统底栏，重建控制器以重置隐藏状态。
         .id(usesTabletBottomTabBar)
-        // 系统顶栏隐藏后仍为设备切换菜单留出一行，避免盖住搜索和工作区胶囊。
-        .safeAreaPadding(
-            .top,
-            usesTabletBottomTabBar && isBrowsingCompactRootList
-                ? WorkbenchChromeIconMetrics.minimumHitTarget
-                : 0
-        )
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if usesTabletBottomTabBar && isOnCompactTabRoot {
                 CompactTabletTabBar(selection: selection, tint: tokens.accent)
@@ -200,6 +176,7 @@ extension UnifiedWorkbenchShell {
             .accessibilityIdentifier(tab.accessibilityIdentifier)
     }
 
+    @ViewBuilder
     func compactTabRoot<Content: View>(
         for tab: CompactWorkbenchTab,
         usesIndependentStack: Bool,
@@ -207,71 +184,24 @@ extension UnifiedWorkbenchShell {
         tokens: ThemeTokens,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        Group {
-            if usesIndependentStack {
-                NavigationStack(path: compactPathBinding(for: tab, layout: layout)) {
-                    content()
-                        .compactTabBarChrome(tokens: tokens, reduceTransparency: reduceTransparency)
-                        .navigationDestination(for: AppDestination.self) { destination in
-                            compactDestination(
-                                destination,
-                                layout: layout,
-                                tokens: tokens,
-                                shouldHideTabBar: !layout.usesPhoneIntegratedBottomChrome
-                            )
-                        }
-                }
-            } else {
+        if usesIndependentStack {
+            NavigationStack(path: compactPathBinding(for: tab, layout: layout)) {
                 content()
                     .compactTabBarChrome(tokens: tokens, reduceTransparency: reduceTransparency)
+                    .navigationDestination(for: AppDestination.self) { destination in
+                        compactDestination(
+                            destination,
+                            layout: layout,
+                            tokens: tokens,
+                            shouldHideTabBar: !layout.usesPhoneIntegratedBottomChrome
+                        )
+                    }
             }
+        } else {
+            content()
+                .compactTabBarChrome(tokens: tokens, reduceTransparency: reduceTransparency)
         }
-        // 没选中的 Tab 仍然留在内存里继续汇报。浮层只跟着当前这一页走，
-        // 否则另一页的加载态会替看得见的这页把徽标按下去。
-        .transformPreference(WorkbenchRootConnectionProgressKey.self) { showsProgress in
-            if navigationState.compactSelectedTab != tab {
-                showsProgress = false
-            }
-        }
     }
-
-    /// TabView 上的自由浮层。命中区域保持 44pt，但磨砂圆按顶栏那档画成 40pt——
-    /// 它和导航栏里的「···」「+」在同一条视线上，直径不一致会立刻被看出来。
-    func compactTabletHostSwitcher(
-        layout: WorkbenchLayout,
-        tokens: ThemeTokens,
-        rootShowsConnectionProgress: Bool
-    ) -> some View {
-        HostSwitcherMenu(
-            presentation: .toolbar,
-            // 当前根页面自己在讲"正在连接/正在加载"时让位，顶栏不再叠第二枚转圈；
-            // 判据由页面报上来，与它自己那枚设备入口用的是同一个值。
-            suppressesProgressBadge: rootShowsConnectionProgress,
-            manageConnections: { openConnectionSettings(layout: layout) }
-        )
-        .simultaneousGesture(
-            TapGesture().onEnded {
-                // 设备入口移到 Shell 后仍需保持会话页原有的收键盘行为。
-                dismissSessionSearchKeyboard()
-            }
-        )
-        .frame(
-            width: WorkbenchChromeIconMetrics.minimumHitTarget,
-            height: WorkbenchChromeIconMetrics.minimumHitTarget
-        )
-        .contentShape(Circle())
-        .workbenchToolbarChromeCircle(tokens: tokens)
-    }
-
-    func dismissSessionSearchKeyboard() {
-        UIApplication.shared.sendAction(
-            #selector(UIResponder.resignFirstResponder),
-            to: nil,
-            from: nil,
-            for: nil
-        )
-    }
-
 }
 
 /// 独立 UIKit Tab 栏负责底部布局与选中反馈，页面和路由仍由 SwiftUI TabView 驱动。
