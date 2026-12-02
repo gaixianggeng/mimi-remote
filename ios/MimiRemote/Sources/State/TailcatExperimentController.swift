@@ -184,7 +184,12 @@ actor TailcatExperimentRuntime: TailcatExperimentRuntimeProtocol {
         try Task.checkCancellation()
         // 同一次配对事务里从临时配对节点切到稳定节点时，直接关闭前一个候选代理并继承最初的回滚配置，
         // 避免先白白重连旧稳定节点、下一毫秒又撕毁重连导致耗时翻倍与 DERP 同私钥竞争（#1190）。
-        let previousConfiguration = preparedProxy?.previousConfiguration ?? configuration
+        let previousConfiguration: Configuration?
+        if let preparedProxy {
+            previousConfiguration = preparedProxy.previousConfiguration
+        } else {
+            previousConfiguration = configuration
+        }
         try closeCurrentProxy()
         let nextConfiguration = Configuration(address: address, privateKey: privateKey)
         let nextProxy: any TailcatProxyProtocol
@@ -907,10 +912,9 @@ final class TailcatExperimentController: ObservableObject {
             guard !stableAddress.isEmpty else {
                 throw PairingLinkError.missingTailcatAddress
             }
-            let stableEndpoint = try await runtime.prepare(
-                address: stableAddress,
-                privateKey: privateKey
-            )
+            let stableEndpoint = try await measurePairingStage(.pairingStableTunnel) {
+                try await runtime.prepare(address: stableAddress, privateKey: privateKey)
+            }
             candidateEndpoint = stableEndpoint
             try ensureCurrent(operationGeneration)
             // 已连接电脑升级时保留原有备用线路。配对票据中的 loopback 参与签名和 claim，
@@ -920,15 +924,17 @@ final class TailcatExperimentController: ObservableObject {
             )
             // 新建 Tailcat 稳定隧道首次经 DERP 建连常需 4-6 秒，放宽本次配对验证窗口，
             // 避免把已领票的健康电脑误判为 8 秒切换超时（#1190）。
-            let prepared = try await appStore.prepareRoutedConnectionSettings(
-                endpoint: canonicalEndpoint,
-                activeEndpoint: stableEndpoint,
-                tailcatAddress: stableAddress,
-                managed: claimedManaged,
-                token: response.token,
-                profileTarget: resolvedProfileTarget,
-                preparationTimeout: 16
-            )
+            let prepared = try await measurePairingStage(.pairingGatewayVerification) {
+                try await appStore.prepareRoutedConnectionSettings(
+                    endpoint: canonicalEndpoint,
+                    activeEndpoint: stableEndpoint,
+                    tailcatAddress: stableAddress,
+                    managed: claimedManaged,
+                    token: response.token,
+                    profileTarget: resolvedProfileTarget,
+                    preparationTimeout: 16
+                )
+            }
             try ensureCurrent(operationGeneration)
             pendingPairing = PendingPairing(
                 generation: operationGeneration,
@@ -1049,7 +1055,9 @@ final class TailcatExperimentController: ObservableObject {
         appStore.setTailcatExperimentEndpoint(nil)
         let endpoint: String
         do {
-            endpoint = try await runtime.prepare(address: address, privateKey: privateKey)
+            endpoint = try await measurePairingStage(.pairingTemporaryTunnel) {
+                try await runtime.prepare(address: address, privateKey: privateKey)
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -1060,7 +1068,9 @@ final class TailcatExperimentController: ObservableObject {
         onPreparedEndpoint(endpoint)
         do {
             try ensureCurrent(operationGeneration)
-            let response = try await AgentAPIClient(endpoint: endpoint, token: "").claimPairing(claim)
+            let response = try await measurePairingStage(.pairingTicketClaim) {
+                try await AgentAPIClient(endpoint: endpoint, token: "").claimPairing(claim)
+            }
             try ensureCurrent(operationGeneration)
             onClaimed()
             if restoresPreviousOnSuccess {
@@ -1071,6 +1081,26 @@ final class TailcatExperimentController: ObservableObject {
         } catch {
             try? await runtime.discardPrepared(endpoint: endpoint)
             onPreparedEndpoint(nil)
+            throw error
+        }
+    }
+
+    private func measurePairingStage<Value>(
+        _ stage: AppDiagnosticStage,
+        operation: () async throws -> Value
+    ) async rethrows -> Value {
+        let start = DispatchTime.now().uptimeNanoseconds
+        var result = AppDiagnosticResult.succeeded
+        defer {
+            let elapsed = DispatchTime.now().uptimeNanoseconds - start
+            AppDiagnostics.record(stage: stage, result: result, durationMilliseconds: Int(elapsed / 1_000_000))
+        }
+        do {
+            let value = try await operation()
+            if Task.isCancelled { result = .cancelled }
+            return value
+        } catch {
+            result = AppStore.isConnectionProbeCancellation(error) ? .cancelled : .failed
             throw error
         }
     }

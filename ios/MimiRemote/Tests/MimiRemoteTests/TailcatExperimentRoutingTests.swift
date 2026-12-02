@@ -1041,6 +1041,11 @@ final class TailcatExperimentRoutingTests: XCTestCase {
     }
 
     func testCancelledPairingPreparationDiscardsPairEndpointAndRestoresRoute() async throws {
+        let loggingKey = AppDiagnosticsPolicy.detailedLoggingExpirationKey
+        let previousExpiration = UserDefaults.standard.object(forKey: loggingKey)
+        AppDiagnosticsPolicy.setDetailedLoggingEnabled(true)
+        defer { UserDefaults.standard.set(previousExpiration, forKey: loggingKey) }
+
         let fixture = try makeControllerFixture(
             startResults: [
                 .success("http://127.0.0.1:49152"),
@@ -1075,6 +1080,16 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertFalse(pairEndpointRemains)
         XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, "http://127.0.0.1:49154")
         XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49154"))
+
+        let exported = try await AppDiagnostics.exportData()
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let events = try exported.split(separator: 0x0A).map {
+            try decoder.decode(AppDiagnosticEvent.self, from: Data($0))
+        }
+        let tunnel = try XCTUnwrap(events.last { $0.stage == .pairingTemporaryTunnel })
+        XCTAssertEqual(tunnel.result, .cancelled)
+        XCTAssertNotNil(tunnel.durationMilliseconds)
     }
 
     func testConnectedPrepareRouteDoesNotRestartProxy() async throws {
@@ -2173,6 +2188,40 @@ final class TailcatExperimentRoutingTests: XCTestCase {
             ["tailcat:old-stable", "tailcat:pair-node", "tailcat:new-stable", "tailcat:old-stable"],
             "整体配对失败丢弃新稳定节点时仍须恢复到最初的旧稳定代理"
         )
+    }
+
+    func testDiscardingFirstPairingStableRouteLeavesRuntimeDisconnected() async throws {
+        let recorder = TailcatProxyFactoryRecorder(results: [
+            .success("http://127.0.0.1:49152"),
+            .success("http://127.0.0.1:49153"),
+        ])
+        let runtime = TailcatExperimentRuntime(proxyFactory: recorder.make)
+        _ = try await runtime.prepare(address: "tailcat:pair", privateKey: "private-key")
+        let stable = try await runtime.prepare(address: "tailcat:stable", privateKey: "private-key")
+
+        let restored = try await runtime.discardPrepared(endpoint: stable)
+        let current = await runtime.currentEndpoint()
+        XCTAssertNil(restored)
+        XCTAssertNil(current)
+        XCTAssertEqual(recorder.snapshot().addresses, ["tailcat:pair", "tailcat:stable"])
+    }
+
+    func testFailedFirstPairingStableStartLeavesRuntimeDisconnected() async throws {
+        let recorder = TailcatProxyFactoryRecorder(results: [
+            .success("http://127.0.0.1:49152"),
+            .failure(.startFailed),
+        ])
+        let runtime = TailcatExperimentRuntime(proxyFactory: recorder.make)
+        _ = try await runtime.prepare(address: "tailcat:pair", privateKey: "private-key")
+
+        await XCTAssertThrowsErrorAsync(
+            try await runtime.prepare(address: "tailcat:stable", privateKey: "private-key")
+        ) { error in
+            XCTAssertEqual(error as? TailcatRuntimeStubError, .startFailed)
+        }
+        let current = await runtime.currentEndpoint()
+        XCTAssertNil(current)
+        XCTAssertEqual(recorder.snapshot().addresses, ["tailcat:pair", "tailcat:stable"])
     }
 
     /// 已有 Tailcat 连接时重新扫码配对：领票后直接切到稳定节点，不再多启动一次旧稳定代理（#1190）。
