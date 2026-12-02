@@ -489,6 +489,11 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             logStore: logStore,
             tailcatExperimentController: tailcat
         )
+        appStore.enterDebugWorkbenchWithoutPairing()
+        appStore.replaceConnectionProfiles([
+            ConnectionProfile(id: "test", displayName: "Demo", endpoint: "https://example.invalid", lastSuccessfulAt: nil)
+        ])
+        sessionStore.applyDebugWorkbenchUISeedIfNeeded()
         let settingsNavigation = SettingsNavigationState()
         let root = UnifiedWorkbenchShell(
             showingInspector: .constant(false),
@@ -563,15 +568,16 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         var bar = try waitForSelection(.sessions)
         let frame = bar.convert(bar.bounds, to: host.view)
         XCTAssertEqual(frame.midX, host.view.bounds.midX, accuracy: 1)
-        let bottomGap = host.view.bounds.maxY - frame.maxY
-        XCTAssertGreaterThanOrEqual(bottomGap, host.view.safeAreaInsets.bottom)
-        XCTAssertLessThanOrEqual(bottomGap, host.view.safeAreaInsets.bottom + 16)
+        // 原生栏可能比 SwiftUI 给定的高度稍高；按中心检验它是否紧贴安全区排版。
+        let expectedCenterY = host.view.safeAreaLayoutGuide.layoutFrame.maxY
+            - WorkbenchPageLayout.compactTabBarVisualHeight / 2
+        XCTAssertEqual(frame.midY, expectedCenterY, accuracy: 1)
         XCTAssertEqual(
             bar.items?.map(\.accessibilityIdentifier),
             CompactWorkbenchTab.allCases.map { Optional($0.accessibilityIdentifier) }
         )
 
-        for tab in [CompactWorkbenchTab.devices, .me, .sessions, .workspaces] {
+        for tab in [CompactWorkbenchTab.devices, .me, .workspaces, .sessions] {
             let item = try XCTUnwrap(bar.items?.first { $0.accessibilityIdentifier == tab.accessibilityIdentifier })
             bar.delegate?.tabBar?(bar, didSelect: item)
             bar = try waitForSelection(tab)

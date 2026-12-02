@@ -146,7 +146,6 @@ extension UnifiedWorkbenchShell {
                     .frame(maxWidth: 380)
                     .frame(height: WorkbenchPageLayout.compactTabBarVisualHeight)
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
             }
         }
         .phoneTabBarMinimization(

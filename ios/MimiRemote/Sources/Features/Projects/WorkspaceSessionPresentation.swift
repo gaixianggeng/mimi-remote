@@ -147,8 +147,15 @@ enum WorkspaceSessionRowMetrics {
 enum WorkspaceSessionFabMetrics {
     static let diameter: CGFloat = 54
     // 回到筛选行里的形态不再单独定尺寸：它与会话 tab 顶栏的新建按钮同为 44pt 磨砂圆（#563）。
-    /// 距屏幕右下两条边的留白，两个方向取同一个值，按钮才落在视觉上的角上。
     static let edgeInset: CGFloat = 20
+
+    /// 紧凑 iPad 的新建按钮与原生底栏并排，右侧仍沿用页面边距。
+    @MainActor
+    static func overlayInsets(inCompactNavigation: Bool) -> EdgeInsets {
+        let besideTabletTabBar = inCompactNavigation && UIDevice.current.userInterfaceIdiom == .pad
+        return EdgeInsets(top: 0, leading: 0, bottom: besideTabletTabBar ? 12 : edgeInset, trailing: edgeInset)
+    }
+
     /// 列表底部要额外让出的高度，保证最后一行能滚到浮起按钮**之上**被读到，
     /// 而不是永远压在按钮底下。柔化边缘只负责让它淡出，让不让得开是另一回事。
     static var contentBottomAllowance: CGFloat { diameter + edgeInset * 2 }
