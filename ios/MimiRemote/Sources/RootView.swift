@@ -1124,7 +1124,8 @@ private struct MimiRelayConnectionLifecycle: ViewModifier {
             sessionStore.reconcileMimiRelay(managedConnectionEntitlementStore)
         }
         .onChange(of: appStore.activeConnectionProfileID) { _, _ in
-            sessionStore.cancelMimiRelay()
+            // reconcileMimiRelay 内部已按 mimiRelay.profileID != profile.id 取消旧电脑任务；
+            // 这里不能无条件 cancelMimiRelay()，否则前面其他 onChange 刚为新电脑启动的启用会被立即打断并触发自回滚（#1200）。
             sessionStore.reconcileMimiRelay(managedConnectionEntitlementStore)
         }
     }
