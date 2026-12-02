@@ -73,13 +73,15 @@ extension AppStore {
         tailcatAddress: String,
         managed: Bool = false,
         token: String,
-        profileTarget: PreparedConnectionProfileTarget
+        profileTarget: PreparedConnectionProfileTarget,
+        preparationTimeout: TimeInterval? = nil
     ) async throws -> PreparedConnectionSettings {
         let canonicalEndpoint = try Self.validatedEndpoint(endpoint)
         let routed = try await prepareConnectionSettings(
             endpoint: activeEndpoint,
             token: token,
-            profileTarget: profileTarget
+            profileTarget: profileTarget,
+            preparationTimeout: preparationTimeout
         )
         return PreparedConnectionSettings(
             endpoint: canonicalEndpoint,

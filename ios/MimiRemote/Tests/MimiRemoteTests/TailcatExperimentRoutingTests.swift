@@ -2141,4 +2141,107 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertEqual(TailcatConnectionFailure.Reason(error: BridgedError(errorDescription: "boom")), .unknown)
     }
 
+    /// 连续 prepare（如从临时配对节点直接切到稳定节点）不得在中间白白重连旧稳定代理；
+    /// 若后续丢弃仍须能回滚到最初的旧稳定代理（#1190）。
+    func testRuntimeChainedPrepareTransitionsDirectlyWithoutRestoringOldRoute() async throws {
+        let recorder = TailcatProxyFactoryRecorder(results: [
+            .success("http://127.0.0.1:49152"),
+            .success("http://127.0.0.1:49153"),
+            .success("http://127.0.0.1:49154"),
+            .success("http://127.0.0.1:49155"),
+        ])
+        let runtime = TailcatExperimentRuntime(proxyFactory: recorder.make)
+
+        _ = try await runtime.start(address: "tailcat:old-stable", privateKey: "private-key")
+        _ = try await runtime.prepare(address: "tailcat:pair-node", privateKey: "private-key")
+        let stableEndpoint = try await runtime.prepare(address: "tailcat:new-stable", privateKey: "private-key")
+
+        let beforeDiscard = recorder.snapshot()
+        XCTAssertEqual(beforeDiscard.maximumActiveCount, 1)
+        XCTAssertEqual(
+            beforeDiscard.addresses,
+            ["tailcat:old-stable", "tailcat:pair-node", "tailcat:new-stable"],
+            "从临时配对节点切到稳定节点时不得中途恢复旧稳定代理"
+        )
+
+        let restored = try await runtime.discardPrepared(endpoint: stableEndpoint)
+        let afterDiscard = recorder.snapshot()
+        XCTAssertEqual(restored, "http://127.0.0.1:49155")
+        XCTAssertEqual(afterDiscard.maximumActiveCount, 1)
+        XCTAssertEqual(
+            afterDiscard.addresses,
+            ["tailcat:old-stable", "tailcat:pair-node", "tailcat:new-stable", "tailcat:old-stable"],
+            "整体配对失败丢弃新稳定节点时仍须恢复到最初的旧稳定代理"
+        )
+    }
+
+    /// 已有 Tailcat 连接时重新扫码配对：领票后直接切到稳定节点，不再多启动一次旧稳定代理（#1190）。
+    func testRepairPairingSkipsRedundantOldRouteRestoreBetweenPairAndStable() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        ManagedUpgradeURLProtocol.configure { request in
+            request.respond(body: #"{"endpoint":"http://127.0.0.1:8787","token":"repaired-token","tailcat_address":"tailcat:free-stable"}"#)
+        }
+        let fixture = try makeControllerFixture(
+            startResults: [
+                .success("http://127.0.0.1:49152"), // 原先已连接的旧稳定线路
+                .success("http://127.0.0.1:49153"), // 临时配对节点
+                .success("http://127.0.0.1:49154"), // 领票后直接切入的新稳定线路（不再重连旧线路）
+            ]
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        fixture.controller.setAddress("tailcat:old-stable")
+        let enabled = await fixture.controller.setEnabled(true, appStore: fixture.store)
+        XCTAssertTrue(enabled)
+
+        let url = try XCTUnwrap(URL(string: Self.managedTailcatPairingURL + "&tailcat_free_pair_address=tailcat%3Afree-pair"))
+        let prepared = try await fixture.controller.preparePairingURL(
+            url,
+            appStore: fixture.store,
+            profileTarget: .currentOrNew(displayName: nil)
+        )
+
+        XCTAssertEqual(prepared.activeEndpoint, "http://127.0.0.1:49154")
+        let startCount = await fixture.runtime.startCallCount()
+        let addresses = await fixture.runtime.preparedAddresses()
+        XCTAssertEqual(startCount, 3, "原连接 1 次 + 临时配对 1 次 + 新稳定 1 次，不得出现第 4 次多余旧代理重连")
+        XCTAssertEqual(addresses, ["tailcat:free-pair", "tailcat:free-stable"])
+    }
+
+    /// 领票成功但返回缺失稳定地址时，必须关闭临时配对代理并恢复原稳定线路（#1190）。
+    func testPairingFailureAfterClaimRestoresOriginalStableRouteOnce() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        ManagedUpgradeURLProtocol.configure { request in
+            request.respond(body: #"{"endpoint":"http://127.0.0.1:8787","token":"repaired-token","tailcat_address":""}"#)
+        }
+        let fixture = try makeControllerFixture(
+            startResults: [
+                .success("http://127.0.0.1:49152"), // 原稳定线路
+                .success("http://127.0.0.1:49153"), // 临时配对节点
+                .success("http://127.0.0.1:49154"), // 失败后恢复原稳定线路
+            ]
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        fixture.controller.setAddress("tailcat:old-stable")
+        let enabled = await fixture.controller.setEnabled(true, appStore: fixture.store)
+        XCTAssertTrue(enabled)
+
+        let url = try XCTUnwrap(URL(string: Self.freeTailcatPairingURL))
+        await XCTAssertThrowsErrorAsync(
+            try await fixture.controller.preparePairingURL(
+                url,
+                appStore: fixture.store,
+                profileTarget: .currentOrNew(displayName: nil)
+            )
+        ) { error in
+            XCTAssertEqual(error as? PairingLinkError, .missingTailcatAddress)
+        }
+
+        let currentEndpoint = await fixture.runtime.currentEndpoint()
+        XCTAssertEqual(currentEndpoint, "http://127.0.0.1:49154")
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, "http://127.0.0.1:49154")
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49154"))
+    }
+
 }

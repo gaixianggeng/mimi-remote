@@ -182,10 +182,9 @@ actor TailcatExperimentRuntime: TailcatExperimentRuntimeProtocol {
 
     func prepare(address: String, privateKey: String) async throws -> String {
         try Task.checkCancellation()
-        if let preparedProxy {
-            _ = try await discardPrepared(endpoint: preparedProxy.endpoint)
-        }
-        let previousConfiguration = configuration
+        // 同一次配对事务里从临时配对节点切到稳定节点时，直接关闭前一个候选代理并继承最初的回滚配置，
+        // 避免先白白重连旧稳定节点、下一毫秒又撕毁重连导致耗时翻倍与 DERP 同私钥竞争（#1190）。
+        let previousConfiguration = preparedProxy?.previousConfiguration ?? configuration
         try closeCurrentProxy()
         let nextConfiguration = Configuration(address: address, privateKey: privateKey)
         let nextProxy: any TailcatProxyProtocol
@@ -854,7 +853,8 @@ final class TailcatExperimentController: ObservableObject {
                         do {
                             let free = try await claimThroughPairNode(
                                 address: freePairAddress, claim: link.ticket.claimRequest(tailcatClientKey: clientKey),
-                                privateKey: privateKey, managed: false, appStore: appStore, generation: operationGeneration
+                                privateKey: privateKey, managed: false, appStore: appStore, generation: operationGeneration,
+                                restoresPreviousOnSuccess: true
                             )
                             preparedFreeAddress = free.tailcatAddress
                         } catch {
@@ -868,7 +868,8 @@ final class TailcatExperimentController: ObservableObject {
                         privateKey: privateKey,
                         proofClient: nodeProofClient,
                         appStore: appStore,
-                        generation: operationGeneration
+                        generation: operationGeneration,
+                        onPreparedEndpoint: { candidateEndpoint = $0 }
                     )
                     claimedManaged = true
                 } catch {
@@ -885,7 +886,8 @@ final class TailcatExperimentController: ObservableObject {
                         privateKey: privateKey,
                         managed: false,
                         appStore: appStore,
-                        generation: operationGeneration
+                        generation: operationGeneration,
+                        onPreparedEndpoint: { candidateEndpoint = $0 }
                     )
                 }
             } else {
@@ -895,7 +897,8 @@ final class TailcatExperimentController: ObservableObject {
                     privateKey: privateKey,
                     managed: false,
                     appStore: appStore,
-                    generation: operationGeneration
+                    generation: operationGeneration,
+                    onPreparedEndpoint: { candidateEndpoint = $0 }
                 )
             }
             try ensureCurrent(operationGeneration)
@@ -915,13 +918,16 @@ final class TailcatExperimentController: ObservableObject {
             let canonicalEndpoint = try AppStore.validatedEndpoint(
                 preservingEndpoint ?? (response.endpoint.isEmpty ? link.ticket.endpoint : response.endpoint)
             )
+            // 新建 Tailcat 稳定隧道首次经 DERP 建连常需 4-6 秒，放宽本次配对验证窗口，
+            // 避免把已领票的健康电脑误判为 8 秒切换超时（#1190）。
             let prepared = try await appStore.prepareRoutedConnectionSettings(
                 endpoint: canonicalEndpoint,
                 activeEndpoint: stableEndpoint,
                 tailcatAddress: stableAddress,
                 managed: claimedManaged,
                 token: response.token,
-                profileTarget: resolvedProfileTarget
+                profileTarget: resolvedProfileTarget,
+                preparationTimeout: 16
             )
             try ensureCurrent(operationGeneration)
             pendingPairing = PendingPairing(
@@ -969,7 +975,8 @@ final class TailcatExperimentController: ObservableObject {
         privateKey: String,
         proofClient: AgentAPIClient?,
         appStore: AppStore,
-        generation operationGeneration: UInt64
+        generation operationGeneration: UInt64,
+        onPreparedEndpoint: (String?) -> Void = { _ in }
     ) async throws -> PairingClaimResponse {
         guard let macInstallationID = link.managedMacInstallationID,
               let macTailcatPublicKey = link.managedMacTailcatPublicKey,
@@ -1019,14 +1026,15 @@ final class TailcatExperimentController: ObservableObject {
             privateKey: privateKey,
             managed: true,
             appStore: appStore,
-            generation: operationGeneration
+            generation: operationGeneration,
+            onPreparedEndpoint: onPreparedEndpoint
         ) {
             managedPairingAuthorizer.didCompleteManagedPairing(authorization)
         }
     }
 
-    /// 连上临时配对节点并领取连接信息。无论成败都关掉这个节点的隧道，调用方接着要连稳定节点，
-    /// 或者换另一个配对节点重试。
+    /// 连上临时配对节点并领取连接信息。默认在领票成功后保留候选态供下一步 `runtime.prepare(stableAddress)`
+    /// 直接接管并继承原始回滚目标，避免中间白白重连旧稳定代理；失败时仍立即回滚。
     private func claimThroughPairNode(
         address: String,
         claim: PairingClaimRequest,
@@ -1034,6 +1042,8 @@ final class TailcatExperimentController: ObservableObject {
         managed: Bool,
         appStore: AppStore,
         generation operationGeneration: UInt64,
+        restoresPreviousOnSuccess: Bool = false,
+        onPreparedEndpoint: (String?) -> Void = { _ in },
         onClaimed: () -> Void = {}
     ) async throws -> PairingClaimResponse {
         appStore.setTailcatExperimentEndpoint(nil)
@@ -1047,15 +1057,20 @@ final class TailcatExperimentController: ObservableObject {
             recordConnectionFailure(stage: .tunnelStart, error: error)
             throw TailcatPairingError.pairNodeUnreachable(managed: managed)
         }
+        onPreparedEndpoint(endpoint)
         do {
             try ensureCurrent(operationGeneration)
             let response = try await AgentAPIClient(endpoint: endpoint, token: "").claimPairing(claim)
             try ensureCurrent(operationGeneration)
             onClaimed()
-            _ = try await runtime.discardPrepared(endpoint: endpoint)
+            if restoresPreviousOnSuccess {
+                _ = try? await runtime.discardPrepared(endpoint: endpoint)
+                onPreparedEndpoint(nil)
+            }
             return response
         } catch {
             try? await runtime.discardPrepared(endpoint: endpoint)
+            onPreparedEndpoint(nil)
             throw error
         }
     }
