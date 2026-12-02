@@ -103,15 +103,28 @@ final class SettingsNavigationState: ObservableObject {
     let connectionDraft = ConnectionSettingsDraft()
     let transientPreferences = SettingsTransientPreferences()
 
-    func finishAddingComputerInDevices(_ completion: PendingConnectionPairingCompletion, activeProfileID: String?) {
-        guard devicePath.last == .addComputer else { return }
+    func finishPairingInDevices(_ completion: PendingConnectionPairingCompletion, activeProfileID: String?) {
         switch completion {
         case .finish:
-            devicePath.removeLast()
-        case .managedInDevices(let profileID) where profileID == activeProfileID:
-            devicePath[devicePath.count - 1] = .managedConnection
-        default:
+            if devicePath.last == .addComputer {
+                devicePath.removeLast()
+            }
+        case .managedInDevices(let profileID):
+            if profileID == activeProfileID {
+                openManagedConnectionInDevices(replacesAddComputer: true)
+            } else if devicePath.last == .addComputer {
+                devicePath.removeLast()
+            }
+        case .managedInScannerStack, .managedInWorkbench:
             break
+        }
+    }
+
+    func openManagedConnectionInDevices(replacesAddComputer: Bool = true) {
+        if replacesAddComputer, devicePath.last == .addComputer {
+            devicePath[devicePath.count - 1] = .managedConnection
+        } else if devicePath.last != .managedConnection {
+            devicePath.append(.managedConnection)
         }
     }
 

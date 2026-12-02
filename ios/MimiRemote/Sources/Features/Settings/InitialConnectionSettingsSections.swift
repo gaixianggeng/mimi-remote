@@ -78,6 +78,7 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
     @Published private(set) var host: ConnectionQRCodeScannerHost = .connectionSettings
     @Published private(set) var managedConnectionHost: ConnectionQRCodeScannerHost?
     private var pendingManagedConnectionHost: ConnectionQRCodeScannerHost?
+    private var pendingManagedConnectionAction: (() -> Void)?
 
     private let cameraAuthorizationStatus: () -> AVAuthorizationStatus
     private var submissionHandler: SubmissionHandler?
@@ -128,6 +129,8 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
         submissionHandler = onSubmit
         manualConnectionHandler = onChooseManualConnection
         dismissalHandler = onDismiss
+        pendingManagedConnectionHost = nil
+        pendingManagedConnectionAction = nil
 
         guard cameraAuthorizationStatus() == .notDetermined else {
             intent = requestedIntent
@@ -161,8 +164,14 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
     }
 
     /// 扫码失败页的「开通托管连接」：关掉扫码页，由发起扫码的那一页推出开通页。
-    func openManagedConnection() {
-        pendingManagedConnectionHost = host
+    func openManagedConnection(onDismiss action: (() -> Void)? = nil) {
+        if let action {
+            pendingManagedConnectionAction = action
+            pendingManagedConnectionHost = nil
+        } else {
+            pendingManagedConnectionHost = host
+            pendingManagedConnectionAction = nil
+        }
         intent = nil
     }
 
@@ -200,15 +209,20 @@ final class ConnectionQRCodeScannerPresentation: ObservableObject {
     func didDismiss(from owner: ConnectionQRCodeScannerHost) {
         guard host == owner, isCoverPresented else { return }
         let finish = dismissalHandler
+        let openManaged = pendingManagedConnectionAction
+        let managedHost = pendingManagedConnectionHost
         submissionHandler = nil
         manualConnectionHandler = nil
         dismissalHandler = nil
+        pendingManagedConnectionAction = nil
+        pendingManagedConnectionHost = nil
         isCoverPresented = false
         finish?()
         // 关闭动画结束后才推出开通页；Cover 还在退场时推送，导航栈不会接受。
-        if let pendingManagedConnectionHost {
-            self.pendingManagedConnectionHost = nil
-            managedConnectionHost = pendingManagedConnectionHost
+        if let openManaged {
+            openManaged()
+        } else if let managedHost {
+            managedConnectionHost = managedHost
         }
     }
 }

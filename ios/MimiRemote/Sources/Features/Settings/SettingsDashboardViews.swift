@@ -56,8 +56,11 @@ struct ConnectionSettingsView: View {
                         isPresentingAddComputerForManualConnection = true
                     }
                 },
+                usesDevicePath: isDevicesTab,
                 onPairingCompleted: { completion in
-                    if completion != .managedInScannerStack, let settingsSheetDismiss {
+                    if isDevicesTab {
+                        navigation.finishPairingInDevices(completion, activeProfileID: appStore.activeConnectionProfileID)
+                    } else if completion != .managedInScannerStack, let settingsSheetDismiss {
                         settingsSheetDismiss()
                     }
                 },
@@ -95,9 +98,14 @@ struct ConnectionSettingsView: View {
                 .settingsGroupRowStyle()
             }
         }
-        .navigationDestination(isPresented: $isPresentingAddComputerForManualConnection) {
-            AddComputerView(qrScannerPresentation: qrScannerPresentation, navigation: navigation)
-        }
+        .modifier(
+            ConditionalNavigationDestinationModifier(
+                isEnabled: !isDevicesTab,
+                isPresented: $isPresentingAddComputerForManualConnection
+            ) {
+                AddComputerView(qrScannerPresentation: qrScannerPresentation, navigation: navigation)
+            }
+        )
         .themedSettingsForm(tokens: tokens)
         // 普通操作和展开箭头保持中性；扫码按钮单独使用主操作色。
         .tint(tokens.secondaryText)
@@ -124,9 +132,14 @@ struct ConnectionSettingsView: View {
         // 紧凑布局把连接页 push 进导航栈后，根层已不在被呈现的层级里，点击扫码不会有任何反应。
         // 这一层是整页而不是 Form.Section，权限弹窗引起的 Section 重建不会销毁它。
         // 扫码失败页点了「开通托管连接」后从这里推出开通页，不依赖所在的是哪条导航栈。
-        .navigationDestination(isPresented: qrScannerPresentation.managedConnectionBinding(for: .connectionSettings)) {
-            ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation)
-        }
+        .modifier(
+            ConditionalNavigationDestinationModifier(
+                isEnabled: !isDevicesTab,
+                isPresented: qrScannerPresentation.managedConnectionBinding(for: .connectionSettings)
+            ) {
+                ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation)
+            }
+        )
         .fullScreenCover(
             item: qrScannerPresentation.presentationBinding(for: .connectionSettings),
             onDismiss: { qrScannerPresentation.didDismiss(from: .connectionSettings) }
@@ -136,7 +149,15 @@ struct ConnectionSettingsView: View {
                 onChooseManualConnection: {
                     qrScannerPresentation.chooseManualConnection(for: intent)
                 },
-                onOpenManagedConnection: { qrScannerPresentation.openManagedConnection() },
+                onOpenManagedConnection: {
+                    if isDevicesTab {
+                        qrScannerPresentation.openManagedConnection {
+                            navigation.openManagedConnectionInDevices(replacesAddComputer: false)
+                        }
+                    } else {
+                        qrScannerPresentation.openManagedConnection()
+                    }
+                },
                 onCode: { rawValue in
                     await qrScannerPresentation.submit(rawValue, intent: intent)
                 }
@@ -286,7 +307,7 @@ struct AddComputerView: View {
                 usesDevicePath: usesDevicePath,
                 onPairingCompleted: { completion in
                     if usesDevicePath {
-                        navigation.finishAddingComputerInDevices(completion, activeProfileID: appStore.activeConnectionProfileID)
+                        navigation.finishPairingInDevices(completion, activeProfileID: appStore.activeConnectionProfileID)
                     } else if let settingsSheetDismiss {
                         if completion != .managedInScannerStack {
                             settingsSheetDismiss()
@@ -318,9 +339,14 @@ struct AddComputerView: View {
         // 扫码 Cover 必须由当前真正显示的页面持有。这一页 push 在设备页之上，
         // 设备页已经不在被呈现的层级里，仍挂在那里的 presenter 不会呈现。
         // 扫码失败页点了「开通托管连接」后从这里推出开通页，不依赖所在的是哪条导航栈。
-        .navigationDestination(isPresented: qrScannerPresentation.managedConnectionBinding(for: .addComputer)) {
-            ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation)
-        }
+        .modifier(
+            ConditionalNavigationDestinationModifier(
+                isEnabled: !usesDevicePath,
+                isPresented: qrScannerPresentation.managedConnectionBinding(for: .addComputer)
+            ) {
+                ManagedConnectionSubscriptionView(qrScannerPresentation: qrScannerPresentation)
+            }
+        )
         .fullScreenCover(
             item: qrScannerPresentation.presentationBinding(for: .addComputer),
             onDismiss: { qrScannerPresentation.didDismiss(from: .addComputer) }
@@ -330,7 +356,15 @@ struct AddComputerView: View {
                 onChooseManualConnection: {
                     qrScannerPresentation.chooseManualConnection(for: intent)
                 },
-                onOpenManagedConnection: { qrScannerPresentation.openManagedConnection() },
+                onOpenManagedConnection: {
+                    if usesDevicePath {
+                        qrScannerPresentation.openManagedConnection {
+                            navigation.openManagedConnectionInDevices(replacesAddComputer: false)
+                        }
+                    } else {
+                        qrScannerPresentation.openManagedConnection()
+                    }
+                },
                 onCode: { rawValue in
                     await qrScannerPresentation.submit(rawValue, intent: intent)
                 }
@@ -338,5 +372,21 @@ struct AddComputerView: View {
         }
         // 安装说明只在这一页，分享面板同理只由这一页呈现（#424 真机验收）。
         .modifier(HostInstallerSharePresenter(preferences: navigation.transientPreferences))
+    }
+}
+
+/// 设备 Tab 统一通过 `NavigationStack(path: $navigation.devicePath)` 导航，不在同一栈中混用
+/// `navigationDestination(isPresented:)`；非设备 Tab（首次连接、独立设置 sheet）仍按原路径推出。
+private struct ConditionalNavigationDestinationModifier<Destination: View>: ViewModifier {
+    let isEnabled: Bool
+    let isPresented: Binding<Bool>
+    @ViewBuilder let destination: () -> Destination
+
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.navigationDestination(isPresented: isPresented, destination: destination)
+        } else {
+            content
+        }
     }
 }

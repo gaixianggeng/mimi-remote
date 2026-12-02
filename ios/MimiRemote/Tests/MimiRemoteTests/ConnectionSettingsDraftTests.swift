@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import MimiRemote
 
@@ -431,7 +433,7 @@ final class ConnectionSettingsDraftTests: XCTestCase {
             var completions = 0
             scanner.request(.addConnectionProfile, from: .addComputer, onDismiss: {
                 completions += 1
-                navigation.finishAddingComputerInDevices(completion, activeProfileID: "mac-2")
+                navigation.finishPairingInDevices(completion, activeProfileID: "mac-2")
             })
             scanner.dismiss()
             scanner.request(.initialConnection, from: .connectionSettings, onDismiss: { XCTFail("宿主重建不能抢走完成回调") })
@@ -444,6 +446,185 @@ final class ConnectionSettingsDraftTests: XCTestCase {
             XCTAssertEqual(navigation.devicePath, wantsMimi ? [.managedConnection] : [])
             XCTAssertEqual(navigation.mePath, [.appearance])
         }
+
+        // 退场期间如果当前档案已经切换或清空，不能滞留在添加电脑页。
+        let staleNavigation = SettingsNavigationState()
+        staleNavigation.devicePath = [.addComputer]
+        staleNavigation.finishPairingInDevices(.managedInDevices("mac-2"), activeProfileID: "mac-1")
+        XCTAssertEqual(staleNavigation.devicePath, [])
+    }
+
+    func testDevicesHomeMimiPairingAndFailureOpenManagedRouteThroughDevicePath() {
+        for wasConfigured in [false, true] {
+            let navigation = SettingsNavigationState()
+            let scanner = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+            let completion = PendingConnectionPairingCompletion.resolve(
+                wasConfigured: wasConfigured, isPresentedInScanner: true, wantsMimiRelaySetup: true,
+                mode: .deviceHome, isPresentedInSettingsSheet: false, activeProfileID: "mac-1",
+                usesDevicePath: true
+            )
+            XCTAssertEqual(completion, .managedInDevices("mac-1"))
+            scanner.request(.repairCurrentProfile(expectedProfileID: "mac-1"), from: .connectionSettings, onDismiss: {
+                navigation.finishPairingInDevices(completion, activeProfileID: "mac-1")
+            })
+            scanner.dismiss()
+            scanner.didDismiss(from: .connectionSettings)
+            XCTAssertEqual(navigation.devicePath, [.managedConnection])
+            XCTAssertNil(scanner.managedConnectionHost)
+        }
+
+        // 设备首页与添加电脑页扫码失败点「开通托管连接」，均通过 devicePath 推出，不混用 isPresented。
+        let homeNav = SettingsNavigationState()
+        let homeScanner = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+        homeScanner.request(.repairCurrentProfile(expectedProfileID: "mac-1"), from: .connectionSettings)
+        homeScanner.openManagedConnection { homeNav.openManagedConnectionInDevices(replacesAddComputer: false) }
+        XCTAssertEqual(homeNav.devicePath, [])
+        homeScanner.didDismiss(from: .connectionSettings)
+        XCTAssertEqual(homeNav.devicePath, [.managedConnection])
+        XCTAssertNil(homeScanner.managedConnectionHost)
+
+        let addNav = SettingsNavigationState()
+        addNav.devicePath = [.addComputer]
+        let addScanner = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+        addScanner.request(.addConnectionProfile, from: .addComputer)
+        addScanner.openManagedConnection { addNav.openManagedConnectionInDevices(replacesAddComputer: false) }
+        addScanner.didDismiss(from: .addComputer)
+        XCTAssertEqual(addNav.devicePath, [.addComputer, .managedConnection])
+        XCTAssertNil(addScanner.managedConnectionHost)
+    }
+
+    func testDevicesTabNavigationStackLeavesNonEmptyTopViewAfterPairingTransitions() throws {
+        let suite = "DevicesNavStack.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let themeSuite = suite + ".theme"
+        let themeDefaults = try XCTUnwrap(UserDefaults(suiteName: themeSuite))
+        defer { themeDefaults.removePersistentDomain(forName: themeSuite) }
+
+        let keychain = TestKeychainOperations()
+        let tokenStore = TokenStore(keychain: keychain)
+        let profile = ConnectionProfile(
+            id: "mac-1", displayName: "Studio", endpoint: "http://127.0.0.1:18787",
+            lastSuccessfulAt: Date(), installationID: "inst-1", hostPlatform: .apple,
+            connectionRoute: .customTailcat
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        try tokenStore.save("test-token", profileID: profile.id)
+
+        let appStore = AppStore(defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: false)
+        appStore.connectionStatus = .connected("test")
+        let tailcatController = TailcatExperimentController(appStore: appStore, defaults: defaults, tokenStore: tokenStore)
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let sessionStore = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: tailcatController, clientFactory: { client }
+        )
+        let lockScreenApprovalStore = LockScreenApprovalStore(
+            defaults: defaults,
+            ticketStore: PushTicketStore(keychain: keychain),
+            identityStore: PushInstallationIdentityStore(keychain: keychain)
+        )
+        let entitlementStore = ManagedConnectionEntitlementStore(
+            storeKit: LiveManagedConnectionStoreKitClient(),
+            entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
+        )
+        let navigation = SettingsNavigationState()
+        let scanner = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+
+        let page = WorkbenchSettingsPage(
+            navigation: navigation,
+            qrScannerPresentation: scanner,
+            tab: .devices,
+            usesCompactNavigation: true,
+            onOpenDevices: {},
+            onReturnToMe: {}
+        )
+        .defaultAppStorage(defaults)
+        .environmentObject(appStore)
+        .environmentObject(sessionStore)
+        .environmentObject(ThemeStore(defaults: themeDefaults))
+        .environmentObject(tailcatController)
+        .environmentObject(lockScreenApprovalStore)
+        .environmentObject(entitlementStore)
+
+        let bounds = CGRect(x: 0, y: 0, width: 744, height: 1133)
+        let host = UIHostingController(rootView: page)
+        let window: UIWindow
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            window = UIWindow(windowScene: scene)
+            window.frame = bounds
+        } else {
+            window = UIWindow(frame: bounds)
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        host.view.frame = bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        func findNavigationController(in vc: UIViewController) -> UINavigationController? {
+            if let nav = vc as? UINavigationController { return nav }
+            for child in vc.children {
+                if let found = findNavigationController(in: child) { return found }
+            }
+            return nil
+        }
+
+        func waitUntil(timeout: TimeInterval = 3.0, _ condition: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if condition() { return true }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            return condition()
+        }
+
+        func assertTopControllerRendered(
+            in nav: UINavigationController,
+            expectedCount: Int,
+            context: String
+        ) throws {
+            let settled = waitUntil {
+                nav.viewControllers.count == expectedCount
+                    && nav.transitionCoordinator == nil
+                    && !(nav.topViewController?.view.subviews.isEmpty ?? true)
+                    && !((nav.topViewController?.navigationItem.title ?? "").isEmpty)
+            }
+            XCTAssertTrue(settled, "\(context): 顶层页面应完成转场并带标题和内容子视图")
+            let top = try XCTUnwrap(nav.topViewController, context)
+            XCTAssertEqual(nav.viewControllers.count, expectedCount, context)
+            XCTAssertFalse((top.navigationItem.title ?? "").isEmpty, "\(context): 顶层不应无导航标题")
+            XCTAssertFalse(top.view.subviews.isEmpty, "\(context): 顶层不应为空内容视图")
+        }
+
+        XCTAssertTrue(waitUntil { findNavigationController(in: host) != nil }, "设备 Tab 应挂载 UINavigationController")
+        let nav = try XCTUnwrap(findNavigationController(in: host))
+        try assertTopControllerRendered(in: nav, expectedCount: 1, context: "初始设备首页")
+
+        // 1. 添加电脑页 -> 普通扫码成功 -> 返回设备首页，顶层不得残留空白页。
+        navigation.devicePath = [.addComputer]
+        try assertTopControllerRendered(in: nav, expectedCount: 2, context: "进入添加电脑页")
+        navigation.finishPairingInDevices(.finish, activeProfileID: profile.id)
+        try assertTopControllerRendered(in: nav, expectedCount: 1, context: "普通扫码后回到设备首页")
+
+        // 2. 添加电脑页 -> Mimi 中转扫码成功 -> 替换为中转配置页，检查顶层内容非空且返回回设备首页。
+        navigation.devicePath = [.addComputer]
+        try assertTopControllerRendered(in: nav, expectedCount: 2, context: "再次进入添加电脑页")
+        navigation.finishPairingInDevices(.managedInDevices(profile.id), activeProfileID: profile.id)
+        try assertTopControllerRendered(in: nav, expectedCount: 2, context: "添加电脑扫 Mimi 码替换为中转页")
+        navigation.devicePath = []
+        try assertTopControllerRendered(in: nav, expectedCount: 1, context: "从中转页返回设备首页")
+
+        // 3. 设备首页重新配对扫 Mimi 码 -> 通过 devicePath 推出中转配置页并可正常返回。
+        navigation.finishPairingInDevices(.managedInDevices(profile.id), activeProfileID: profile.id)
+        try assertTopControllerRendered(in: nav, expectedCount: 2, context: "设备首页重扫 Mimi 码推出中转页")
+        navigation.devicePath = []
+        try assertTopControllerRendered(in: nav, expectedCount: 1, context: "首页重扫中转页返回设备首页")
     }
 
     func testRepairKeepsRequestingPageUntilItsCoverCloses() async {
