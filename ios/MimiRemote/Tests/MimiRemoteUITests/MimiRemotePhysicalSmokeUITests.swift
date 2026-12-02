@@ -1066,7 +1066,7 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
                 : sidebarHostSwitcher
             XCTAssertTrue(hostSwitcher.waitForExistence(timeout: 10), "工作区应保留当前布局对应的主机切换入口")
             assertMinimumTouchTarget(hostSwitcher, named: "工作区主机切换入口")
-            hostSwitcher.tap()
+            hostSwitcher.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap()
             let checkHostStatus = firstExistingButton(labels: ["检查主机状态", "Check Host Status"], timeout: 6)
             XCTAssertNotNil(checkHostStatus, "主机入口改色后仍应打开原有连接菜单")
             // 主机菜单从左上角的入口原位展开，会同时盖住入口本身和通用关闭位置（窗口 4%/8%），
@@ -1095,9 +1095,9 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         XCTAssertNotNil(cardGit, "低频 Git 能力应降级到项目胶囊的长按菜单，而不是被删除")
         cardGit?.tap()
 
-        let complete = firstExistingButton(labels: ["完成", "Done"], timeout: 8)
-        XCTAssertNotNil(complete, "长按菜单的 Git 入口应继续打开绑定当前工作区的 Git 面板")
-        complete?.tap()
+        let gitPanel = app.navigationBars["sample-app"]
+        XCTAssertTrue(gitPanel.waitForExistence(timeout: 8), "长按菜单应打开对应工作区的 Git 面板")
+        gitPanel.buttons.firstMatch.tap()
     }
 
     func testWideIPadWorkspaceSessionDetailShowsWorkspaceBackButton() throws {
