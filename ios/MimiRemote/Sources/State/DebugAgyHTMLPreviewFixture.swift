@@ -64,6 +64,24 @@ private final class AgyHTMLFixtureProtocol: URLProtocol {
         let script = ProcessInfo.processInfo.arguments.contains("--debug-agy-html-inline-only") ? "" : """
         <script src="\(AgyHTMLPreviewSource.scriptURL.absoluteString)"></script>
         """
+        let zoomProbe = ProcessInfo.processInfo.arguments.contains("--debug-agy-html-zoom-probe") ? """
+        <input id="zoom-probe" aria-label="Preview zoom" type="text" value="waiting" readonly tabindex="-1"
+          style="position:absolute;z-index:1;pointer-events:none;transform-origin:top left;width:76px;font:14px system-ui">
+        <script>
+        const viewport = window.visualViewport;
+        const zoomProbe = document.getElementById('zoom-probe');
+        function reportZoom() {
+          const scale = viewport.scale;
+          zoomProbe.style.left = (viewport.pageLeft + 12 / scale) + 'px';
+          zoomProbe.style.top = (viewport.pageTop + 12 / scale) + 'px';
+          zoomProbe.style.transform = 'scale(' + (1 / scale) + ')';
+          zoomProbe.value = scale.toFixed(3);
+        }
+        viewport.addEventListener('resize', reportZoom);
+        viewport.addEventListener('scroll', reportZoom);
+        reportZoom();
+        </script>
+        """ : ""
         return """
         <!doctype html>
         <html lang="en">
@@ -117,6 +135,7 @@ private final class AgyHTMLFixtureProtocol: URLProtocol {
           document.getElementById('plan').textContent = 'Plan B visible';
         });
         </script>
+        \(zoomProbe)
         </body>
         </html>
         """

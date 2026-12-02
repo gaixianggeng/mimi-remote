@@ -17,38 +17,62 @@ struct AgyHTMLPreviewView: View {
     let preview: AgyHTMLPreview
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if failed {
-                    ContentUnavailableView(
-                        L10n.text("ui.file_preview_file_read_failed"), systemImage: "doc.badge.exclamationmark"
-                    )
-                } else if let page {
-                    VStack(spacing: 0) {
-                        if page.missingTailwind {
-                            Text(L10n.text("ui.file_preview_agy_styles_unavailable"))
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                                .padding(10)
-                        }
-                        AgyHTMLWebView(page: page) {
-                            failed = true
-                        }
-                    }
-                } else {
-                    ProgressView()
-                }
-            }
-            .navigationTitle(preview.name)
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button(L10n.text("ui.close")) { dismiss() }
-                        .accessibilityIdentifier("conversation.agyHTML.close")
-                }
-            }
+        VStack(spacing: 0) {
+            header
+            Divider()
+            previewContent
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
         }
         .task { await preparePage() }
+    }
+
+    // Keep dismissal in the sheet layout, outside WebKit's zoomable viewport.
+    private var header: some View {
+        HStack(spacing: 12) {
+            Button {
+                dismiss()
+            } label: {
+                Text(L10n.text("ui.close"))
+                    .frame(minWidth: 44, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .keyboardShortcut(.cancelAction)
+            .accessibilityIdentifier("conversation.agyHTML.close")
+
+            Text(verbatim: preview.name)
+                .font(.headline)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .accessibilityAddTraits(.isHeader)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(themeStore.tokens(for: colorScheme).surface)
+    }
+
+    @ViewBuilder
+    private var previewContent: some View {
+        if failed {
+            ContentUnavailableView(
+                L10n.text("ui.file_preview_file_read_failed"), systemImage: "doc.badge.exclamationmark"
+            )
+        } else if let page {
+            VStack(spacing: 0) {
+                if page.missingTailwind {
+                    Text(L10n.text("ui.file_preview_agy_styles_unavailable"))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(10)
+                }
+                AgyHTMLWebView(page: page) {
+                    failed = true
+                }
+            }
+        } else {
+            ProgressView()
+        }
     }
 
     private func preparePage() async {
