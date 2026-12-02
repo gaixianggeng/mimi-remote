@@ -2,10 +2,13 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
+import { ErrorCode, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import type { RateLimitSnapshot } from "@mimi/appserver-kit/protocol/codex/v2/RateLimitSnapshot.ts";
+import { AcpClient } from "../src/acp/client.ts";
 import { defaultSpawnAgyTransport, SharedReadonlyAcp } from "../src/agy/binary.ts";
 import { AgyRateLimitCatalog, createCliRateLimitsFetcher, parseAgyUsageOutput, unavailableAgyRateLimits } from "../src/agy/rateLimits.ts";
-import { AgyAccountSuspension } from "../src/agy/suspension.ts";
+import { AgyAccountSuspension, isAgySuspension } from "../src/agy/suspension.ts";
 
 const DENIAL = "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service.";
 const USAGE = JSON.stringify({
@@ -93,5 +96,69 @@ test.skipIf(process.platform === "win32")("a bounded ACP stderr diagnostic pause
   } finally {
     await acp.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("request echoes in ACP error data do not trigger suspension while diagnostic fields still do", async () => {
+  // 负例：普通参数错误中的请求/prompt 回显含 ToS 句子不得判停。
+  expect(
+    isAgySuspension(
+      new RpcError(ErrorCode.invalidParams, "Invalid params", {
+        request: { prompt: [{ type: "text", text: DENIAL }] },
+      }),
+    ),
+  ).toBe(false);
+  expect(
+    isAgySuspension(
+      new RpcError(ErrorCode.invalidParams, "Invalid params", {
+        request: { message: DENIAL },
+        params: { prompt: DENIAL },
+        input: DENIAL,
+        payload: { detail: DENIAL },
+      }),
+    ),
+  ).toBe(false);
+  expect(
+    isAgySuspension({
+      error: {
+        message: "Invalid params",
+        request: { prompt: DENIAL },
+      },
+    }),
+  ).toBe(false);
+
+  // 正例：真实诊断字段含 ToS 句子仍能判停。
+  expect(isAgySuspension(new RpcError(403, DENIAL))).toBe(true);
+  expect(isAgySuspension(new RpcError(403, "Please sign in", DENIAL))).toBe(true);
+  expect(isAgySuspension(new RpcError(403, "Please sign in", { cause: { detail: DENIAL } }))).toBe(true);
+  expect(isAgySuspension(new RpcError(-32603, "failed", { details: [{ reason: DENIAL }] }))).toBe(true);
+  expect(isAgySuspension(new RpcError(-32603, "failed", { error: { message: DENIAL } }))).toBe(true);
+  expect(isAgySuspension(new RpcError(-32603, "failed", { stderr: DENIAL }))).toBe(true);
+
+  // 结合 AcpClient 验证普通参数错误回显 prompt 不会触发 onAccountSuspended。
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  let suspendedCount = 0;
+  const client = new AcpClient(
+    { stdin, stdout, close: async () => { stdin.end(); stdout.end(); } },
+    { clientInfo: { name: "test", version: "0.0.1" }, onAccountSuspended: () => { suspendedCount++; } },
+  );
+  try {
+    const pending = client.sessionPrompt("sess-1", [{ type: "text", text: DENIAL }]);
+    stdout.write(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        error: {
+          code: ErrorCode.invalidParams,
+          message: "Invalid params",
+          data: { request: { prompt: [{ type: "text", text: DENIAL }] } },
+        },
+      })}\n`,
+    );
+    await expect(pending).rejects.toThrow("Invalid params");
+    expect(suspendedCount).toBe(0);
+  } finally {
+    await client.close();
   }
 });

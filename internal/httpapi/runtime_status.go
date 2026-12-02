@@ -15,7 +15,6 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/gaixianggeng/mimi-remote/internal/agybridge"
 	"github.com/gaixianggeng/mimi-remote/internal/appserver"
 	runtimebudget "github.com/gaixianggeng/mimi-remote/internal/runtimestatus"
 )
@@ -43,11 +42,12 @@ const (
 )
 
 type runtimeStatusResponse struct {
-	timelyRows bool                   // Partial generations contain only observations completed before the deadline.
-	CheckedAt  *time.Time             `json:"checked_at,omitempty"`
-	Refreshing bool                   `json:"refreshing"`
-	Stale      bool                   `json:"stale"`
-	Runtimes   []runtimeAccountStatus `json:"runtimes"`
+	timelyRows    bool                   // Partial generations contain only observations completed before the deadline.
+	agyGeneration uint64                 // 配对快照生成时的 agy 账户代次，用于感知换代恢复或停用失效。
+	CheckedAt     *time.Time             `json:"checked_at,omitempty"`
+	Refreshing    bool                   `json:"refreshing"`
+	Stale         bool                   `json:"stale"`
+	Runtimes      []runtimeAccountStatus `json:"runtimes"`
 }
 
 type runtimeStatusManualRefreshKey struct{}
@@ -429,8 +429,8 @@ func (r *Router) withCurrentAgyRuntimeStatus(response runtimeStatusResponse) run
 			continue
 		}
 		// 菜单快照可能先于停用信号生成，或来自已经切换的账户代次。
-		if auth.state == agybridge.AgyAuthSuspended || (row.agyGeneration != 0 && row.agyGeneration != auth.generation) {
-			applyAgyRuntimeSuspension(&row)
+		if auth.suspended || (row.agyGeneration != 0 && row.agyGeneration != auth.generation) {
+			applyAgyRuntimeSuspension(&row, auth)
 			response.Runtimes = slices.Clone(response.Runtimes)
 			response.Runtimes[i] = row
 		}

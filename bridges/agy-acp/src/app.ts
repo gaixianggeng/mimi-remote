@@ -231,25 +231,27 @@ export function createApp(options: AppOptions): App {
     // 仅宿主通过常驻适配器的本机连接调用。网关白名单和能力声明均不公开此方法。
     [AGY_ACCOUNT_PROBE_METHOD, (params) => {
       const { generation, suspended } = (params as { generation?: number; suspended?: boolean } | null) ?? {};
-      if (typeof generation !== "number" || !Number.isSafeInteger(generation)) return {};
+      if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) return {};
       if (suspended === true) {
         if (generation >= cliSuspension.generation) cliSuspension.report(cliSuspension.generation, "models");
-        return {};
+        return { generation: cliSuspension.generation };
       }
       if (suspended !== false) return {};
       if (otherSuspension !== cliSuspension && otherSuspension.suspended) {
         otherSharedAcp.retireForAccountRecheck(true);
         otherSuspension.recheck(otherSuspension.generation + 1);
       }
-      if (generation > cliSuspension.generation) {
+      if (generation > 0) {
+        const nextGeneration = Math.max(generation, cliSuspension.generation + 1);
         const recheckAcp = cliSuspension.source === "acp";
         cliSharedAcp.retireForAccountRecheck(true);
         rateLimits.clearAccountCache();
-        cliSuspension.recheck(generation);
+        cliSuspension.recheck(nextGeneration);
         // models 可以正常而 ACP 已停用，复查也需要走一次 ACP。
         if (recheckAcp) void discoverModels().catch(() => {});
+        return { generation: nextGeneration };
       }
-      return {};
+      return { generation: cliSuspension.generation };
     }],
     ["initialize", initialize],
     ["thread/list", (params) => threads.list(params)],

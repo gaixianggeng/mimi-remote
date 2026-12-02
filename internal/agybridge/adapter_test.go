@@ -104,6 +104,10 @@ while [ $# -gt 0 ]; do
           ;;
         suspended)
           echo "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service." >&2
+          exit 1
+          ;;
+        suspended_with_signin)
+          echo "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service." >&2
           echo "Please sign in to view available models." >&2
           exit 1
           ;;
@@ -154,11 +158,24 @@ exit 2
 		t.Fatalf("expected unknown on generic error, got state=%s msg=%q", state, msg)
 	}
 
-	for mode, want := range map[string]AgyAuthState{"suspended": AgyAuthSuspended, "ordinary_403": AgyAuthUnknown} {
-		state, msg := CheckAgyAuthStatus(t.Context(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE="+mode))
-		if state != want || (want == AgyAuthSuspended && msg != AgyAuthUnknownMessage) {
-			t.Fatalf("%s: state=%s, want %s", mode, state, want)
-		}
+	const denialLine = "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service."
+	state, msg, suspended := ProbeAgyAuthStatus(t.Context(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE=suspended"))
+	if state != AgyAuthUnknown || msg != denialLine || !suspended {
+		t.Fatalf("suspended: got state=%s msg=%q suspended=%v, want unknown + CLI first line + suspended=true", state, msg, suspended)
+	}
+	pubState, pubMsg := CheckAgyAuthStatus(t.Context(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE=suspended"))
+	if pubState != AgyAuthUnknown || pubMsg != denialLine {
+		t.Fatalf("CheckAgyAuthStatus(suspended): got state=%s msg=%q, want unknown + %q", pubState, pubMsg, denialLine)
+	}
+
+	state, msg, suspended = ProbeAgyAuthStatus(t.Context(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE=suspended_with_signin"))
+	if state != AgyAuthSignedOut || !strings.Contains(msg, "尚未登录") || !suspended {
+		t.Fatalf("suspended_with_signin: got state=%s msg=%q suspended=%v", state, msg, suspended)
+	}
+
+	state, msg, suspended = ProbeAgyAuthStatus(t.Context(), agyBin, append(append([]string{}, baseEnv...), "MOCK_AUTH_MODE=ordinary_403"))
+	if state != AgyAuthUnknown || msg != "PERMISSION_DENIED (code 403): Permission denied by the service." || suspended {
+		t.Fatalf("ordinary_403: got state=%s msg=%q suspended=%v", state, msg, suspended)
 	}
 
 	shortCtx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)

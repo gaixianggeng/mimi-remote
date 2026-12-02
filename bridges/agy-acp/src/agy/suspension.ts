@@ -2,6 +2,24 @@ import { ErrorCode, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 
 const POLICY_DENIAL = "this service has been disabled in this account for violation of terms of service";
 
+// 仅检查明确的诊断字段，避免把普通 ACP 参数错误中的请求/prompt 回显误判为账户停用。
+const DIAGNOSTIC_KEYS = new Set([
+  "cause",
+  "data",
+  "description",
+  "detail",
+  "details",
+  "diagnostic",
+  "diagnostics",
+  "error",
+  "errormessage",
+  "error_message",
+  "errors",
+  "message",
+  "reason",
+  "stderr",
+]);
+
 // 只检查有界的 CLI 错误内容，普通 403 和登录提示不构成停用证据。
 export function isAgySuspension(value: unknown): boolean {
   let remaining = 128;
@@ -12,11 +30,23 @@ export function isAgySuspension(value: unknown): boolean {
     }
     if (entry instanceof AgyUsageSuspended) return true;
     if (entry instanceof Error) {
-      return visit(entry.message, depth + 1) || visit((entry as RpcError).data, depth + 1);
+      return (
+        visit(entry.message, depth + 1) ||
+        visit((entry as RpcError).data, depth + 1) ||
+        visit((entry as { cause?: unknown }).cause, depth + 1)
+      );
     }
     if (!entry || typeof entry !== "object") return false;
+    if (Array.isArray(entry)) {
+      for (const item of entry) {
+        if (remaining <= 0) break;
+        if (visit(item, depth + 1)) return true;
+      }
+      return false;
+    }
     for (const key of Object.keys(entry)) {
       if (remaining <= 0) break;
+      if (!DIAGNOSTIC_KEYS.has(key.toLowerCase())) continue;
       if (visit((entry as Record<string, unknown>)[key], depth + 1)) return true;
     }
     return false;

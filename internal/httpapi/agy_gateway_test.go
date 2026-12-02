@@ -1502,8 +1502,9 @@ exit 1
 		Enabled: true, AdapterBin: adapter, Env: map[string]string{"PATH": dir},
 	}}}
 	first := r.currentAgyAdapterProbe()
-	if first.Healthy || first.Status != "agy_auth_unknown" || first.Error != agybridge.AgyAuthUnknownMessage {
-		t.Fatal("the models suspension must use the existing unavailable response")
+	const wantDenial = "This service has been disabled in this account for violation of Terms of Service."
+	if first.Healthy || first.Status != "agy_auth_unknown" || first.Error != wantDenial || !first.suspended {
+		t.Fatalf("the models suspension must preserve main CLI first-line error and set internal suspension, got %+v", first)
 	}
 	r.agyProbe.CheckedAt = time.Now().Add(-time.Hour)
 	r.agyAuth.checkedAt = r.agyProbe.CheckedAt
@@ -1528,16 +1529,16 @@ exit 1
 	recorder := httptest.NewRecorder()
 	r.runtimeStatusHandler(recorder, req)
 	recovered := r.currentAgyAdapterProbe()
-	if recorder.Code != http.StatusOK || !recovered.Healthy || recovered.generation == first.generation {
+	if recorder.Code != http.StatusOK || !recovered.Healthy || recovered.suspended || recovered.generation == first.generation {
 		t.Fatal("the manual refresh must allow a new probe generation")
 	}
 	r.observeAgyAdapterStderr(recovered, agyAccountSuspendedLine+"0")
 	r.cfg.Agy.Env[agybridge.AgyAppDataDirEnvKey] = "recovered-profile"
-	if changed := r.currentAgyAdapterProbe(); !changed.Healthy || changed.generation == recovered.generation {
+	if changed := r.currentAgyAdapterProbe(); !changed.Healthy || changed.suspended || changed.generation == recovered.generation {
 		t.Fatal("switching profiles must allow a new probe generation")
 	}
 	r.observeAgyAdapterStderr(recovered, agyAccountSuspendedLine+"0")
-	if !r.currentAgyAdapterProbe().Healthy {
+	if cur := r.currentAgyAdapterProbe(); !cur.Healthy || cur.suspended {
 		t.Fatal("stderr from the previous profile must be ignored")
 	}
 }
@@ -1550,30 +1551,222 @@ func TestAgyAdapterSuspensionClearsQuotaAndRejectsLateResults(t *testing.T) {
 		agyAuth: agyAuthProbeCache{account: account, generation: 1, state: agybridge.AgyAuthSignedIn},
 	}
 	r.setAgyAdapterProbe(probe)
-	quota := &runtimeRateLimits{Availability: "available"}
+	quota := &runtimeRateLimits{Availability: "available", PlanType: "Google AI Ultra"}
 	r.storeAgyRuntimeQuota(probe.generation, quota)
 	snapshot := runtimeStatusResponse{Runtimes: []runtimeAccountStatus{{
-		ID: appServerRuntimeAgyID, Enabled: true, State: runtimeStateConnected, RateLimits: quota, agyGeneration: probe.generation,
+		ID: appServerRuntimeAgyID, Enabled: true, State: runtimeStateConnected, PlanType: "Google AI Ultra", RateLimits: quota, agyGeneration: probe.generation,
 	}}}
 	captureResidentAdapterStderr("agy-adapter", "Antigravity adapter", strings.NewReader(agyAccountSuspendedLine+"0\n"), nil, r.agyAdapterStderrConsumer(probe))
-	if got := r.setAgyAdapterProbe(probe); got.Healthy || got.Status != "agy_auth_unknown" {
-		t.Fatal("a late ready observation replaced the terminal probe")
+	if got := r.setAgyAdapterProbe(probe); !got.Healthy || got.Status != "ready" || got.Error != "" || !got.suspended {
+		t.Fatalf("ACP/usage suspension must preserve main ready status while keeping internal suspension signal, got %+v", got)
 	}
 	if r.storeAgyRuntimeQuota(probe.generation, quota) || r.cachedAgyRuntimeQuota(probe.generation, time.Now()) != nil {
 		t.Fatal("stale quota must be discarded after the private signal")
 	}
-	if got := r.withCurrentAgyRuntimeStatus(snapshot).Runtimes[0]; got.RateLimits != nil || got.State != runtimeStateUnavailable || snapshot.Runtimes[0].RateLimits == nil {
-		t.Fatal("the runtime response must hide old quota without mutating its cached snapshot")
+	if got := r.withCurrentAgyRuntimeStatus(snapshot).Runtimes[0]; got.RateLimits != nil || got.PlanType != "" || got.State != runtimeStateAvailable || got.Reason != "" || snapshot.Runtimes[0].RateLimits == nil {
+		t.Fatalf("ACP/usage suspension must hide old quota while preserving main available status without mutating snapshot, got %+v", got)
 	}
 	r.resetAgyAuthLocked(account)
 	newGeneration := r.agyAuth.generation
 	r.observeAgyAdapterStderr(probe, agyAccountSuspendedLine+"0")
-	if r.agyAuth.state == agybridge.AgyAuthSuspended || r.storeAgyRuntimeQuota(probe.generation, quota) {
+	if r.agyAuth.suspended || r.storeAgyRuntimeQuota(probe.generation, quota) {
 		t.Fatal("results from the old generation must be ignored after recheck")
 	}
 	r.observeAgyAdapterStderr(probe, agyAccountSuspendedLine+strconv.FormatUint(newGeneration, 10))
-	if r.agyAuth.state != agybridge.AgyAuthSuspended {
+	if !r.agyAuth.suspended {
 		t.Fatal("the resident adapter must be able to report suspension again after recheck")
+	}
+}
+
+func TestAgyACPOrUsageSuspensionPreservesMainPublicStatusAndBlocksWSAdmission(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	adapter := writeFakeAgyAdapterScript(t, dir)
+	bin := filepath.Join(dir, "fake-agy")
+	t.Setenv(agybridge.AgyBinaryEnvKey, bin)
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.5.14\"; exit 0; fi\necho \"gemini-4-neon-high\"\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Router{
+		upgrader: websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
+		cfg: config.Config{Agy: config.AgyConfig{
+			Enabled: true, AdapterBin: adapter, Env: map[string]string{"PATH": dir},
+		}},
+	}
+	probe := r.currentAgyAdapterProbe()
+	if !probe.Healthy || probe.suspended {
+		t.Fatalf("expected healthy unsuspended initial probe, got %+v", probe)
+	}
+	// 仅收到 ACP / usage 停用信号（models 仍正常）。
+	r.observeAgyAdapterStderr(probe, agyAccountSuspendedLine+"0")
+
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/config", nil)
+	ch := r.agyChannelConfig(req)
+	if !ch.GatewayAvailable || ch.Bridge == nil || ch.Bridge.Status != "ready" || !ch.Bridge.Healthy || ch.Bridge.LastProbeError != "" {
+		t.Fatalf("config channel status must match main on ACP/usage-only suspension, got %+v", ch)
+	}
+	status := r.probeAgyRuntime(t.Context())
+	if status.State != runtimeStateAvailable || status.Reason != "" || status.RateLimits != nil {
+		t.Fatalf("runtime status must stay available without old quota on ACP/usage-only suspension, got %+v", status)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(r.appServerAgyGatewayWS))
+	t.Cleanup(server.Close)
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial agy ws: %v", err)
+	}
+	defer conn.Close()
+	_, payload, err := conn.ReadMessage()
+	if err != nil {
+		t.Fatalf("read ws rejection: %v", err)
+	}
+	if !strings.Contains(string(payload), "AGY_ADAPTER_UNAVAILABLE") {
+		t.Fatalf("expected suspended account WS admission rejection, got %s", string(payload))
+	}
+}
+
+func TestAgySuspensionSurvivesCancelTimeoutAndTransientCLIMissing(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	adapter := writeFakeAgyAdapterScript(t, dir)
+	bin := filepath.Join(dir, "fake-agy")
+	t.Setenv(agybridge.AgyBinaryEnvKey, bin)
+	script := `#!/bin/sh
+printf '%s\n' "$1" >> "$0.calls"
+if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
+if [ -f "$0.recovered" ]; then echo "gemini-4-neon-high"; exit 0; fi
+echo "This service has been disabled in this account for violation of Terms of Service." >&2
+exit 1
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Router{cfg: config.Config{Agy: config.AgyConfig{
+		Enabled: true, AdapterBin: adapter, Env: map[string]string{"PATH": dir},
+	}}}
+	first := r.currentAgyAdapterProbe()
+	if !first.suspended || first.Status != "agy_auth_unknown" {
+		t.Fatalf("expected initial suspended probe, got %+v", first)
+	}
+
+	// 1) 取消的探测不得清空停用缓存，也不得改为 agy_missing。
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	afterCancel := r.currentAgyAdapterProbeFor(canceledCtx, setup.NewRuntimeDiscovery(), agyProbePairing)
+	if !afterCancel.suspended || afterCancel.Status != "agy_auth_unknown" || !r.agyAuth.suspended {
+		t.Fatalf("canceled probe must keep suspension cache intact, got probe=%+v auth=%+v", afterCancel, r.agyAuth)
+	}
+
+	// 2) 超时的文件系统检查不得清空停用缓存，也不得改为 agy_missing。
+	slowDiscovery := setup.NewRuntimeDiscovery()
+	releaseStat := make(chan struct{})
+	defer close(releaseStat)
+	slowDiscovery.Stat = func(string) (os.FileInfo, error) {
+		<-releaseStat
+		return nil, os.ErrNotExist
+	}
+	timeoutCtx, cancelTimeout := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancelTimeout()
+	afterTimeout := r.currentAgyAdapterProbeFor(timeoutCtx, slowDiscovery, agyProbePairing)
+	if !afterTimeout.suspended || afterTimeout.Status != "agy_auth_unknown" || !r.agyAuth.suspended {
+		t.Fatalf("timed out probe must keep suspension cache intact, got probe=%+v auth=%+v", afterTimeout, r.agyAuth)
+	}
+
+	// 3) CLI 短暂消失后放回，后台探测不得清空停用缓存或重跑 models。
+	backup := bin + ".gone"
+	if err := os.Rename(bin, backup); err != nil {
+		t.Fatal(err)
+	}
+	missing := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeCached)
+	if missing.Status != "agy_missing" || !r.agyAuth.suspended {
+		t.Fatalf("transient missing CLI should report agy_missing while preserving suspension cache, got probe=%+v auth=%+v", missing, r.agyAuth)
+	}
+	if err := os.WriteFile(bin+".recovered", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(backup, bin); err != nil {
+		t.Fatal(err)
+	}
+	restored := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeCached)
+	if !restored.suspended || restored.Healthy || restored.Status != "agy_auth_unknown" || !r.agyAuth.suspended {
+		t.Fatalf("restoring CLI must retain suspension without background recovery, got probe=%+v auth=%+v", restored, r.agyAuth)
+	}
+	callsRaw, err := os.ReadFile(bin + ".calls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(callsRaw), "models\n") != 1 {
+		t.Fatalf("expected no extra models invocation after cancel/timeout/transient missing, got %q", string(callsRaw))
+	}
+
+	// 4) 显式复查后才真正解除停用并推进新代次。
+	recovered := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeManual)
+	if !recovered.Healthy || recovered.suspended || recovered.generation <= first.generation {
+		t.Fatalf("manual recheck must recover and advance generation, got %+v (first=%+v)", recovered, first)
+	}
+}
+
+func TestAgyManualRecheckResyncsDesyncedResidentAdapter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX")
+	}
+	dir := t.TempDir()
+	requests := filepath.Join(dir, "requests")
+	// 模拟常驻适配器已停用且代次超前（如代次 9），宿主侧因失步尚未标记停用。
+	adapter := writeTestBridge(t, `IFS= read -r request
+printf '%s\n' "$request" >> "$MIMI_TEST_REQUESTS"
+printf '{"id":1,"result":{"generation":9}}\n'
+`)
+	for suffix, content := range map[string]string{
+		".version":      "mimi-agy-adapter 0.1.0",
+		".capabilities": `{"name":"mimi-agy-adapter","version":"0.1.0","methods":["initialize"],"agy":{"minimumVersion":"1.5.0"}}`,
+	} {
+		if err := os.WriteFile(adapter+suffix, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bin := filepath.Join(dir, "fake-agy")
+	t.Setenv(agybridge.AgyBinaryEnvKey, bin)
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"1.5.14\"; exit 0; fi\necho \"gemini-4-neon-high\"\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	r := &Router{agyAdapter: newAgyAdapterSupervisor(), cfg: config.Config{Agy: config.AgyConfig{
+		Enabled: true, AdapterBin: adapter, Env: map[string]string{"PATH": dir, "MIMI_TEST_REQUESTS": requests},
+	}}}
+	t.Cleanup(r.agyAdapter.shutdown)
+
+	before := r.currentAgyAdapterProbe()
+	if !before.Healthy || before.suspended {
+		t.Fatalf("expected initial healthy probe, got %+v", before)
+	}
+	if _, err := r.ensureAgyAdapter(adapter, before); err != nil {
+		t.Fatalf("start fake adapter: %v", err)
+	}
+
+	// 宿主此时 r.agyAuth.suspended == false，显式刷新仍必须推送正代次并与常驻适配器同步到新代次 9。
+	after := r.currentAgyAdapterProbeFor(t.Context(), setup.NewRuntimeDiscovery(), agyProbeManual)
+	if !after.Healthy || after.suspended || after.generation != 9 || r.agyAuth.generation != 9 {
+		t.Fatalf("manual refresh must sync desynced adapter generation to 9, got probe=%+v auth=%+v", after, r.agyAuth)
+	}
+	raw, err := os.ReadFile(requests)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"method":"mimi/internal/agy/account-probe"`) ||
+		!strings.Contains(string(raw), `"suspended":false`) ||
+		strings.Contains(string(raw), `"generation":0`) {
+		t.Fatalf("manual refresh must send a positive generation to resident adapter, got %s", string(raw))
+	}
+	// 同步到新代次 9 后，适配器再次使用代次 9 上报停用时宿主必须正确识别。
+	r.observeAgyAdapterStderr(before, agyAccountSuspendedLine+"9")
+	if !r.agyAuth.suspended {
+		t.Fatal("host must accept suspension signal on synced generation 9")
 	}
 }
 

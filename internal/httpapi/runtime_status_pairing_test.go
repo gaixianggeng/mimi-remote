@@ -446,3 +446,69 @@ func TestPairingRefreshIsKeyedToAppliedGeneration(t *testing.T) {
 		t.Fatal("previous generation's fresh failure reused after a hot change")
 	}
 }
+
+func TestPairingAssistantRejectsAndRechecksAgySnapshotAfterSuspension(t *testing.T) {
+	isolatePairingAssistantEnv(t)
+	const body = "IFS= read -r initialize\nprintf '{\"id\":1,\"result\":{\"userAgent\":\"fixture\"}}\\n'\nIFS= read -r initialized\n"
+	bridge := writeTestBridge(t, body)
+	cli := writeTestBridgeWithVersion(t, "1.5.14")
+	for suffix, content := range map[string]string{
+		".version":      "mimi-agy-adapter 0.1.0",
+		".capabilities": `{"name":"mimi-agy-adapter","version":"0.1.0","methods":["initialize"],"agy":{"minimumVersion":"1.5.0"}}`,
+	} {
+		if err := os.WriteFile(bridge+suffix, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(cli+".account", []byte("fixture-model\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	codex := false
+	_, r := appServerGatewayRouterFixtureWithRouter(t, "", func(out *config.Config) {
+		out.Codex = config.CodexConfig{Enabled: &codex}
+		out.Agy = config.AgyConfig{
+			Enabled:    true,
+			AdapterBin: bridge,
+			Env:        map[string]string{agybridge.AgyBinaryEnvKey: cli},
+		}
+	})
+	t.Cleanup(r.Shutdown)
+
+	const gen = "fixture-generation"
+	if failure := r.checkPairingAssistant(t.Context(), gen, explicitPairing); failure != nil {
+		t.Fatalf("initial healthy agy pairing should pass, got %+v", failure)
+	}
+	if !r.pairingAssistantStillFresh(gen) {
+		t.Fatal("fresh healthy agy snapshot should pass still-fresh check")
+	}
+
+	// 快照生成后（仍在 15s TTL 内）收到常驻适配器停用信号，配对准入与尾部复核都必须拒绝。
+	probe := r.agyAdapterProbeSnapshot()
+	r.observeAgyAdapterStderr(probe, agyAccountSuspendedLine+"0")
+	if r.pairingAssistantStillFresh(gen) {
+		t.Fatal("tail pairing freshness check must reject agy snapshot after suspension")
+	}
+	if failure := r.checkPairingAssistant(t.Context(), gen, explicitPairing); failure == nil || failure.code != "no_enabled_assistant" {
+		t.Fatalf("explicit pairing must reject stale agy snapshot after suspension, got %+v", failure)
+	}
+	if failure := r.checkPairingAssistant(t.Context(), gen, passivePairing); failure == nil || failure.code != "no_enabled_assistant" {
+		t.Fatalf("passive pairing must reject stale agy snapshot after suspension, got %+v", failure)
+	}
+
+	// 换代但未停用时（如账户配置/显式刷新切换代次），旧代次快照也必须失效并复核当前状态。
+	r.agyMu.Lock()
+	r.resetAgyAuthLocked(probe.account)
+	r.agyMu.Unlock()
+	if failure := r.checkPairingAssistant(t.Context(), gen, explicitPairing); failure != nil {
+		t.Fatalf("after recovery on a new generation, pairing recheck should pass, got %+v", failure)
+	}
+	if !r.pairingAssistantStillFresh(gen) {
+		t.Fatal("recovered agy snapshot on current generation should be fresh")
+	}
+	r.agyMu.Lock()
+	r.resetAgyAuthLocked(probe.account)
+	r.agyMu.Unlock()
+	if r.pairingAssistantStillFresh(gen) {
+		t.Fatal("snapshot from superseded agy generation must not pass still-fresh check")
+	}
+}

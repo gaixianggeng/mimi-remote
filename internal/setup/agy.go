@@ -327,7 +327,7 @@ func preflightAgy(ctx context.Context, cfg config.Config) agyPreflightResult {
 			Reason:     "agy_signed_out",
 			Message:    authMsg,
 		}
-	case agybridge.AgyAuthUnknown, agybridge.AgyAuthSuspended:
+	case agybridge.AgyAuthUnknown:
 		return agyPreflightResult{
 			AgyBin:     bestBin,
 			AgyVersion: bestVersion,

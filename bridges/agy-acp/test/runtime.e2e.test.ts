@@ -233,6 +233,36 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
     }
   });
 
+  test("explicit recheck resyncs generation when resident adapter is ahead of host", async () => {
+    const denial = "This service has been disabled in this account for violation of Terms of Service.";
+    const behavior: { sessionNewError?: { code: number; message: string } } = {};
+    const world = new FakeAgyWorld(behavior);
+    const observed: number[] = [];
+    const harness = await createTestHarness(world, {
+      onAccountSuspended: (generation) => observed.push(generation),
+    });
+    try {
+      await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 5, suspended: false });
+      behavior.sessionNewError = { code: 403, message: denial };
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow(denial);
+      expect(observed).toEqual([5]);
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow("SharedReadonlyAcp has been closed");
+
+      // 即使宿主因失步发送较小的正代次（如 2），显式复查也必须推进到新代次 6 并解除停用。
+      behavior.sessionNewError = undefined;
+      const synced = await harness.rpc<{ generation: number }>(AGY_ACCOUNT_PROBE_METHOD, { generation: 2, suspended: false });
+      expect(synced.generation).toBe(6);
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).resolves.toHaveProperty("thread");
+
+      // 再次停用时应使用同步后的新代次 6 通知宿主。
+      behavior.sessionNewError = { code: 403, message: denial };
+      await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 6, suspended: true });
+      expect(observed).toEqual([5, 6]);
+    } finally {
+      await harness.close();
+    }
+  });
+
   test("a prompt-only suspension retains the failed turn and stops further turns", async () => {
     const denial = "This service has been disabled in this account for violation of Terms of Service.";
     let prompts = 0;

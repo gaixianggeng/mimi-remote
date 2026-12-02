@@ -44,7 +44,7 @@ while [ $# -gt 0 ]; do
         signed_in) echo "gemini-4-neon-high"; exit 0 ;;
         signed_out) echo "Error: Please sign in to view available models." >&2; exit 1 ;;
         suspended)
-          echo "Please sign in. This service has been disabled in this account for violation of Terms of Service." >&2
+          echo "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service." >&2
           exit 1
           ;;
         unknown) echo "Usage: agy models [flags]" >&2; exit 2 ;;
@@ -108,8 +108,9 @@ exit 2
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resSuspended.Available || resSuspended.Reason != "agy_auth_unknown" || resSuspended.LoggedIn != nil || resSuspended.Message != agybridge.AgyAuthUnknownMessage {
-		t.Fatal("suspension must use the existing unavailable result without reporting signed_out")
+	const wantDenial = "PERMISSION_DENIED (code 403): This service has been disabled in this account for violation of Terms of Service."
+	if resSuspended.Available || resSuspended.Reason != "agy_auth_unknown" || resSuspended.LoggedIn != nil || resSuspended.Message != wantDenial {
+		t.Fatalf("models ToS denial must preserve main unavailable status and CLI first-line message, got %+v", resSuspended)
 	}
 
 	// 2) Signed out must report agy_signed_out with LoggedIn == false.

@@ -27,7 +27,6 @@ const (
 	AgyAuthSignedIn  AgyAuthState = "signed_in"
 	AgyAuthSignedOut AgyAuthState = "signed_out"
 	AgyAuthUnknown   AgyAuthState = "unknown"
-	AgyAuthSuspended AgyAuthState = "suspended" // 仅供宿主内部判断。
 )
 
 const AgyAuthUnknownMessage = "无法确认 Antigravity CLI 登录状态，正在重试确认"
@@ -184,10 +183,17 @@ func CheckAgySignedIn(ctx context.Context, bin string, env []string) (bool, stri
 	return state == AgyAuthSignedIn, msg
 }
 
-// CheckAgyAuthStatus 区分已登录、明确未登录、明确停用与探测未知（例如超时或参数/网络故障），
+// CheckAgyAuthStatus 区分已登录（signed_in）、明确未登录（signed_out）与探测未知（unknown，例如超时或参数/网络故障），
 // 并以 `agy 1.5.14+` 实际支持的全局参数位置传入与真实 ACP 一致的账户目录配置（B11）。
 // 未知状态不得当成已就绪缓存，也不得在启用入口被误归为未登录。
 func CheckAgyAuthStatus(ctx context.Context, bin string, env []string) (AgyAuthState, string) {
+	state, msg, _ := ProbeAgyAuthStatus(ctx, bin, env)
+	return state, msg
+}
+
+// ProbeAgyAuthStatus 在保留 CheckAgyAuthStatus 对外状态与文案映射的前提下，
+// 额外返回仅供宿主内部使用的账户 ToS 停用信号。
+func ProbeAgyAuthStatus(ctx context.Context, bin string, env []string) (AgyAuthState, string, bool) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 15*time.Second)
@@ -198,20 +204,24 @@ func CheckAgyAuthStatus(ctx context.Context, bin string, env []string) (AgyAuthS
 	cmd.Env = env
 	output, err := cmd.CombinedOutput()
 	text := strings.TrimSpace(string(output))
-	if strings.Contains(strings.ToLower(strings.Join(strings.Fields(text), " ")),
-		"this service has been disabled in this account for violation of terms of service") {
-		return AgyAuthSuspended, AgyAuthUnknownMessage
-	}
+	suspended := IsAgySuspensionOutput(text)
 	if err == nil {
-		return AgyAuthSignedIn, ""
+		return AgyAuthSignedIn, "", suspended
 	}
 	if IsAgySignedOutOutput(text) {
-		return AgyAuthSignedOut, "Antigravity CLI 尚未登录，请在终端运行 agy 完成登录"
+		return AgyAuthSignedOut, "Antigravity CLI 尚未登录，请在终端运行 agy 完成登录", suspended
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return AgyAuthUnknown, "Antigravity CLI 登录状态探测超时，正在重试确认"
+		return AgyAuthUnknown, "Antigravity CLI 登录状态探测超时，正在重试确认", suspended
 	}
-	return AgyAuthUnknown, firstLineOrFallback(text, AgyAuthUnknownMessage)
+	return AgyAuthUnknown, firstLineOrFallback(text, AgyAuthUnknownMessage), suspended
+}
+
+func IsAgySuspensionOutput(raw string) bool {
+	return strings.Contains(
+		strings.ToLower(strings.Join(strings.Fields(raw), " ")),
+		"this service has been disabled in this account for violation of terms of service",
+	)
 }
 
 // CheckAgySignedOut 仅在 `agy models` 明确输出未登录/需认证提示时返回 signedOut=true。
