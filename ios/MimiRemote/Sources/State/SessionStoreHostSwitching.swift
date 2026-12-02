@@ -83,9 +83,14 @@ struct ManagedConnectionUpgradeContext {
         await Task { @MainActor in try? await cleanupClient.rollbackManagedRelay(requestID: requestID) }.value
     }
 
-    func requestRelayActivation(requestID: UUID, appStore: AppStore) async throws -> ManagedPairingLinkResponse {
+    func requestRelayActivation(
+        requestID: UUID, appStore: AppStore, onRequestStart: @escaping @MainActor () -> Void
+    ) async throws -> ManagedPairingLinkResponse {
         try checkCurrent(in: appStore)
-        let result = try await client.activateManagedRelay(requestID: requestID)
+        let result = try await client.activateManagedRelay(requestID: requestID) {
+            try checkCurrent(in: appStore)
+            onRequestStart()
+        }
         try checkCurrent(in: appStore)
         return result
     }

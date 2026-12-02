@@ -606,7 +606,9 @@ struct AgentAPIClient {
     }
 
     /// 免费 Tailcat 启用中转时电脑会短暂重连；同一 request_id 重发只取回原操作，不重复配对。
-    func activateManagedRelay(requestID: UUID) async throws -> ManagedPairingLinkResponse {
+    func activateManagedRelay(
+        requestID: UUID, onRequestStart: (@MainActor () throws -> Void)? = nil
+    ) async throws -> ManagedPairingLinkResponse {
         let path = "/api/tailcat/managed-pairing-operations"
         let body = try JSONSerialization.data(withJSONObject: ["request_id": requestID.uuidString])
         let deadline = Date().addingTimeInterval(90)
@@ -618,7 +620,8 @@ struct AgentAPIClient {
                     path: accepted ? path + "/" + requestID.uuidString : path,
                     method: accepted ? "GET" : "POST",
                     body: accepted ? nil : body,
-                    timeout: min(10, max(1, deadline.timeIntervalSinceNow))
+                    timeout: min(10, max(1, deadline.timeIntervalSinceNow)),
+                    onRequestStart: accepted ? nil : onRequestStart
                 )
                 guard operation.id.lowercased() == requestID.uuidString.lowercased() else {
                     throw AgentAPIError.invalidResponse
@@ -997,7 +1000,8 @@ struct AgentAPIClient {
         headers: [String: String] = [:],
         body: Data?,
         timeout: TimeInterval = 20,
-        rejectedSuccessStatuses: Set<Int> = []
+        rejectedSuccessStatuses: Set<Int> = [],
+        onRequestStart: (@MainActor () throws -> Void)? = nil
     ) async throws -> T {
         // ATS 为兼容 Tailscale 裸 IP 需要允许 HTTP；每次真正发请求前仍由应用层策略重新校验，避免未来调用点绕过设置页。
         let baseURL = try EndpointTransportPolicy.validatedURL(endpoint)
@@ -1022,6 +1026,7 @@ struct AgentAPIClient {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
 
+        if let onRequestStart { try await onRequestStart() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw AgentAPIError.invalidResponse
