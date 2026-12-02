@@ -1051,22 +1051,30 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
     func testWorkspaceKeepsGitInCardMenuOnlyAndHostSwitcherUsable() throws {
         try relaunchDirectlyIntoWorkspaces()
 
-        // 紧凑布局使用顶栏入口，宽 iPad 使用侧栏入口；分离标识避免误把侧栏当成顶栏样式覆盖。
         let toolbarHostSwitcher = app.descendant(identifier: "hostSwitcher.toolbar.menu")
-        let sidebarHostSwitcher = app.descendant(identifier: "hostSwitcher.sidebar.menu")
-        let hostSwitcher = toolbarHostSwitcher.waitForExistence(timeout: 3)
-            ? toolbarHostSwitcher
-            : sidebarHostSwitcher
-        XCTAssertTrue(hostSwitcher.waitForExistence(timeout: 10), "工作区应保留当前布局对应的主机切换入口")
-        assertMinimumTouchTarget(hostSwitcher, named: "工作区主机切换入口")
-        hostSwitcher.tap()
-        let checkHostStatus = firstExistingButton(labels: ["检查主机状态", "Check Host Status"], timeout: 6)
-        XCTAssertNotNil(checkHostStatus, "主机入口改色后仍应打开原有连接菜单")
-        // 主机菜单从左上角的入口原位展开，会同时盖住入口本身和通用关闭位置（窗口 4%/8%），
-        // 点在那里只会点中菜单标题行，后面的长按就落到菜单项上。改为点菜单外右侧中部的空白（#678）。
-        app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.6)).tap()
-        if let checkHostStatus {
-            XCTAssertTrue(checkHostStatus.waitForNonExistence(timeout: 5), "主机菜单应能关闭")
+        if UIDevice.current.userInterfaceIdiom == .pad && app.frame.width < 860 {
+            XCTAssertFalse(toolbarHostSwitcher.exists)
+            let devices = app.descendant(identifier: "compactTab.devices")
+            XCTAssertTrue(devices.waitForExistence(timeout: 8))
+            devices.tap()
+            XCTAssertTrue(app.descendant(identifier: "settings.devices.page").waitForExistence(timeout: 8))
+            app.descendant(identifier: "compactTab.workspaces").tap()
+        } else {
+            let sidebarHostSwitcher = app.descendant(identifier: "hostSwitcher.sidebar.menu")
+            let hostSwitcher = toolbarHostSwitcher.waitForExistence(timeout: 3)
+                ? toolbarHostSwitcher
+                : sidebarHostSwitcher
+            XCTAssertTrue(hostSwitcher.waitForExistence(timeout: 10), "工作区应保留当前布局对应的主机切换入口")
+            assertMinimumTouchTarget(hostSwitcher, named: "工作区主机切换入口")
+            hostSwitcher.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap()
+            let checkHostStatus = firstExistingButton(labels: ["检查主机状态", "Check Host Status"], timeout: 6)
+            XCTAssertNotNil(checkHostStatus, "主机入口改色后仍应打开原有连接菜单")
+            // 主机菜单从左上角的入口原位展开，会同时盖住入口本身和通用关闭位置（窗口 4%/8%），
+            // 点在那里只会点中菜单标题行，后面的长按就落到菜单项上。改为点菜单外右侧中部的空白（#678）。
+            app.windows.firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.7, dy: 0.6)).tap()
+            if let checkHostStatus {
+                XCTAssertTrue(checkHostStatus.waitForNonExistence(timeout: 5), "主机菜单应能关闭")
+            }
         }
 
         let openDirectory = app.descendant(identifier: "workspace.toolbar.openDirectory")
@@ -1087,9 +1095,9 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         XCTAssertNotNil(cardGit, "低频 Git 能力应降级到项目胶囊的长按菜单，而不是被删除")
         cardGit?.tap()
 
-        let complete = firstExistingButton(labels: ["完成", "Done"], timeout: 8)
-        XCTAssertNotNil(complete, "长按菜单的 Git 入口应继续打开绑定当前工作区的 Git 面板")
-        complete?.tap()
+        let gitPanel = app.navigationBars["sample-app"]
+        XCTAssertTrue(gitPanel.waitForExistence(timeout: 8), "长按菜单应打开对应工作区的 Git 面板")
+        gitPanel.buttons.firstMatch.tap()
     }
 
     func testWideIPadWorkspaceSessionDetailShowsWorkspaceBackButton() throws {

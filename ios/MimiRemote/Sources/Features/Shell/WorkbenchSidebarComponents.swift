@@ -271,7 +271,7 @@ enum WorkbenchNavigationIcon {
     case devices
     case me
 
-    private var assetName: String {
+    var assetName: String {
         switch self {
         case .sessions: return "SessionsNavigation"
         case .workspaces: return "WorkspaceNavigation"

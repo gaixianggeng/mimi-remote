@@ -22,6 +22,7 @@ struct UnifiedWorkbenchShell: View {
     @StateObject var settingsNavigation = SettingsNavigationState()
     @StateObject var settingsQRCodeScanner = ConnectionQRCodeScannerPresentation()
     @State private var lastCompactNavigation: Bool?
+    @State var settingsModalHasCompactWidth: Bool?
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @SceneStorage("workbench.floatingSidebarVisible") private var storedFloatingSidebarVisible = true
     @SceneStorage("workbench.compactSelectedTab.v1") var storedCompactSelectedTabRawValue = ""
@@ -125,6 +126,10 @@ struct UnifiedWorkbenchShell: View {
                 }
             }
             .focusedSceneValue(\.workbenchCommands, keyboardCommandActions(layout: layout))
+            .onChange(of: settingsModalIsPresented, initial: true) { _, presented in
+                // 旧版 iPadOS 会随窗口宽度更换底栏宿主，扫码或重命名期间沿用呈现时的布局。
+                settingsModalHasCompactWidth = presented ? horizontalSizeClass == .compact : nil
+            }
             .sheet(isPresented: $isSessionJumpPanelPresented) {
                 SessionJumpPanel(
                     sections: sidebarMonitorSections(now: Date()),

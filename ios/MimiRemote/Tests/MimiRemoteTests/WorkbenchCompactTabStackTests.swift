@@ -474,6 +474,132 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
     }
 
     @MainActor
+    func testNarrowIPadWorkbenchPlacesNativeTabBarAtBottomAndSwitchesTabs() throws {
+        let suite = "CompactTabletTabBarTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keychain = TestKeychainOperations()
+        let appStore = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain))
+        let conversationStore = ConversationStore()
+        let logStore = LogStore()
+        let tailcat = TailcatExperimentController(appStore: appStore)
+        let sessionStore = SessionStore(
+            appStore: appStore,
+            conversationStore: conversationStore,
+            logStore: logStore,
+            tailcatExperimentController: tailcat
+        )
+        let settingsNavigation = SettingsNavigationState()
+        let root = UnifiedWorkbenchShell(
+            showingInspector: .constant(false),
+            restorationRoute: .constant(.sessions),
+            settingsNavigation: settingsNavigation
+        )
+        .frame(width: 744)
+        .environment(\.horizontalSizeClass, .regular)
+        .defaultAppStorage(defaults)
+        .environmentObject(appStore)
+        .environmentObject(sessionStore)
+        .environmentObject(conversationStore)
+        .environmentObject(logStore)
+        .environmentObject(SessionContextStore())
+        .environmentObject(ThemeStore(defaults: defaults))
+        .environmentObject(WorkspaceAppearanceStore(defaults: defaults))
+        .environmentObject(SessionNotificationResponseAdapter())
+        .environmentObject(HostStatusStore())
+        .environmentObject(tailcat)
+        .environmentObject(LockScreenApprovalStore(
+            defaults: defaults,
+            ticketStore: PushTicketStore(keychain: keychain),
+            identityStore: PushInstallationIdentityStore(keychain: keychain)
+        ))
+        .environmentObject(ManagedConnectionEntitlementStore(
+            storeKit: LiveManagedConnectionStoreKitClient(),
+            entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
+        ))
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousKeyWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: root)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKey()
+        }
+
+        func visibleTabBars(in view: UIView) -> [UITabBar] {
+            guard !view.isHidden, view.alpha > 0.01 else { return [] }
+            if let bar = view as? UITabBar, !bar.bounds.isEmpty { return [bar] }
+            return view.subviews.flatMap { visibleTabBars(in: $0) }
+        }
+
+        func tabControllers(in controller: UIViewController) -> [UITabBarController] {
+            (controller as? UITabBarController).map { [$0] } ?? controller.children.flatMap { tabControllers(in: $0) }
+        }
+
+        func waitForSelection(_ tab: CompactWorkbenchTab) throws -> UITabBar {
+            let index = try XCTUnwrap(CompactWorkbenchTab.allCases.firstIndex(of: tab))
+            let deadline = Date().addingTimeInterval(3)
+            repeat {
+                host.view.layoutIfNeeded()
+                let bars = visibleTabBars(in: host.view)
+                let systemTabs = tabControllers(in: host)
+                if systemTabs.allSatisfy(\.isTabBarHidden),
+                   systemTabs.contains(where: { $0.selectedIndex == index }),
+                   bars.count == 1,
+                   let bar = bars.first,
+                   bar.accessibilityIdentifier == "compactTabletTabBar",
+                   bar.selectedItem?.accessibilityIdentifier == tab.accessibilityIdentifier {
+                    return bar
+                }
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            } while Date() < deadline
+            return try XCTUnwrap(nil, "找不到当前页唯一的底部原生标签栏：\(tab)")
+        }
+
+        var bar = try waitForSelection(.sessions)
+        let frame = bar.convert(bar.bounds, to: host.view)
+        XCTAssertEqual(frame.midX, host.view.bounds.midX, accuracy: 1)
+        let bottomGap = host.view.bounds.maxY - frame.maxY
+        XCTAssertGreaterThanOrEqual(bottomGap, host.view.safeAreaInsets.bottom)
+        XCTAssertLessThanOrEqual(bottomGap, host.view.safeAreaInsets.bottom + 16)
+        XCTAssertEqual(
+            bar.items?.map(\.accessibilityIdentifier),
+            CompactWorkbenchTab.allCases.map { Optional($0.accessibilityIdentifier) }
+        )
+
+        for tab in [CompactWorkbenchTab.devices, .me, .sessions, .workspaces] {
+            let item = try XCTUnwrap(bar.items?.first { $0.accessibilityIdentifier == tab.accessibilityIdentifier })
+            bar.delegate?.tabBar?(bar, didSelect: item)
+            bar = try waitForSelection(tab)
+            if tab == .me {
+                settingsNavigation.mePath = [.language]
+                let deadline = Date().addingTimeInterval(3)
+                while !visibleTabBars(in: host.view).isEmpty && Date() < deadline {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                }
+                XCTAssertTrue(visibleTabBars(in: host.view).isEmpty, "设置详情应隐藏底栏")
+                XCTAssertTrue(tabControllers(in: host).allSatisfy(\.isTabBarHidden))
+                settingsNavigation.mePath = []
+                bar = try waitForSelection(.me)
+            }
+        }
+
+        // 选中项的玻璃指示器在 UIKit 完成转场后才会到达目标位置。
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        let screenshot = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+        }
+        let attachment = XCTAttachment(image: screenshot)
+        attachment.name = "iPad 底部主导航"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    @MainActor
     func testReadOnlySubagentDestinationHidesBottomTabBarOnPhone() throws {
         let defaultsSuite = "ReadOnlySubagentTabBarTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsSuite))

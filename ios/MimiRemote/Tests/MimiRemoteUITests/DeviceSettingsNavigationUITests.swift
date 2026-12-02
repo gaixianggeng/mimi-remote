@@ -41,7 +41,9 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         assertDeviceNavigation()
         capture("devices-portrait")
         XCUIDevice.shared.orientation = .landscapeLeft
-        Thread.sleep(forTimeInterval: 2)
+        let landscapeWindow = NSPredicate { _, _ in self.app.frame.width > self.app.frame.height }
+        expectation(for: landscapeWindow, evaluatedWith: nil)
+        waitForExpectations(timeout: 10)
         assertDeviceNavigation()
         capture("devices-landscape")
         openMe()
@@ -470,6 +472,7 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         } else {
             XCTAssertTrue(element("sidebar.me").waitForExistence(timeout: 8))
             XCTAssertTrue(element("sidebar.devices").waitForExistence(timeout: 8))
+            XCTAssertFalse(element("compactTabletTabBar").exists)
             XCTAssertFalse(element("settings.devices.backToMe").exists)
         }
     }
