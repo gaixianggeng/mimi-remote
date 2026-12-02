@@ -1898,13 +1898,11 @@ printf '{"id":1,"result":{"generation":9}}\n'
 }
 
 func TestAgyHealthyTransientCLIMissingPreservesResidentAdapterGeneration(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("shell script fixture requires POSIX")
-	}
-	dir := t.TempDir()
-	adapter := writeFakeAgyAdapterScript(t, dir)
-	bin := filepath.Join(dir, "fake-agy")
-	t.Setenv(agybridge.AgyBinaryEnvKey, bin)
+	r := newAgySuspensionTestRouter(t, `if IFS= read -r line; then
+  printf 'mimi-agy-account-suspended %s\n' "$MIMI_INTERNAL_AGY_ACCOUNT_GENERATION" >&2
+fi
+`, map[string]string{})
+	bin := r.cfg.Agy.Env[agybridge.AgyBinaryEnvKey]
 	script := `#!/bin/sh
 printf '%s\n' "$1" >> "$0.calls"
 if [ "$1" = "--version" ]; then echo "1.5.14"; exit 0; fi
@@ -1914,14 +1912,15 @@ exit 0
 	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	r := &Router{cfg: config.Config{Agy: config.AgyConfig{
-		Enabled: true, AdapterBin: adapter, Env: map[string]string{"PATH": dir},
-	}}}
 
 	initial := r.currentAgyAdapterProbe()
 	if !initial.Healthy || initial.suspended || initial.generation == 0 {
 		t.Fatalf("expected initial healthy probe with positive generation, got %+v", initial)
 	}
+	if _, err := r.ensureAgyAdapter(initial.Path, initial); err != nil {
+		t.Fatalf("start fake adapter: %v", err)
+	}
+	startedAt := r.agyAdapter.runningSince()
 
 	// 健康时 CLI 短暂移走再放回，同一账户恢复前后的代次必须保持一致。
 	backup := bin + ".gone"
@@ -1940,11 +1939,23 @@ exit 0
 		t.Fatalf("restoring same CLI must keep generation %d, got %+v", initial.generation, restored)
 	}
 
-	// 常驻适配器沿用启动时的 initial.generation 映射，首次 ACP / usage 判停发出 0 仍必须被宿主接收。
-	r.observeAgyAdapterStderr(initial, agyAccountSuspendedLine+"0")
-	if !r.agyAuth.suspended {
-		t.Fatal("host dropped resident adapter first suspension signal after transient CLI missing")
+	if _, err := r.ensureAgyAdapter(restored.Path, restored); err != nil {
+		t.Fatalf("reuse fake adapter: %v", err)
 	}
+	if running := r.agyAdapter.runningSince(); startedAt == nil || running == nil || !running.Equal(*startedAt) {
+		t.Fatalf("expected to reuse the running adapter, started at %v before and %v after", startedAt, running)
+	}
+	conn, _, err := r.agyAdapter.dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := fmt.Fprintln(conn, "emit suspension"); err != nil {
+		t.Fatal(err)
+	}
+	waitForBootTest(t, "resident agy adapter suspension report", func() bool {
+		return r.agyAdapterProbeSnapshot().suspended
+	})
 
 	// 收到停用信号后，后台探测不得继续调用 models。
 	r.agyMu.Lock()

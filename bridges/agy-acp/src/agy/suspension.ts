@@ -71,16 +71,17 @@ export const AGY_ACCOUNT_PROBE_METHOD = "mimi/internal/agy/account-probe";
 export class AgyAccountSuspension {
   generation = 0;
   private validFromGeneration = 0;
-  source: "acp" | "usage" | "models" | undefined;
+  source: "acp" | "usage" | "models" | "inherited" | undefined;
 
   constructor(
     private readonly onSuspended: (generation: number) => void,
     startupGeneration = 0,
     startupSuspended = false,
+    startupModelsSuspended = false,
   ) {
     if (Number.isSafeInteger(startupGeneration) && startupGeneration > 0) this.generation = startupGeneration;
     // 由宿主下发的已知停用需要先于预热生效，也无需向宿主重复上报。
-    if (startupSuspended) this.source = "models";
+    if (startupSuspended) this.source = startupModelsSuspended ? "models" : "inherited";
   }
 
   get suspended(): boolean {
@@ -93,10 +94,9 @@ export class AgyAccountSuspension {
     this.onSuspended(this.generation);
   }
 
-  // 健康同账户同步代次，不作废刷新前已取得的正常 ACP 客户端。
+  // 同账户对齐代次，不清除停用或作废已经取得的 ACP 客户端。
   syncGeneration(generation: number): void {
-    if (this.suspended || generation <= this.generation) return;
-    this.generation = generation;
+    this.generation = Math.max(this.generation, generation);
   }
 
   recheck(generation: number): void {

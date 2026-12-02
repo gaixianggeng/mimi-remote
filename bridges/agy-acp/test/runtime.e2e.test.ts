@@ -171,7 +171,10 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
       expect(usageCalls).toBe(0);
       await expect(harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 7, suspended: true }))
         .resolves.toEqual({ generation: 7 });
-      await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 8, suspended: false });
+      await expect(harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 8, alignOnly: true }))
+        .resolves.toEqual({ generation: 8, suspensionSource: "inherited" });
+      await expect(harness.rpc("thread/start", { cwd: workspaceDir })).rejects.toThrow("SharedReadonlyAcp has been closed");
+      await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 9, suspended: false });
       await expect(harness.rpc("thread/start", { cwd: workspaceDir })).resolves.toHaveProperty("thread");
     } finally {
       await harness.close();

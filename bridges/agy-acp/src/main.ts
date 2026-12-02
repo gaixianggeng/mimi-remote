@@ -19,9 +19,11 @@ const USAGE = `用法：
 const log = (message: string) => logText("info", message);
 const startupAccountGeneration = Number(process.env.MIMI_INTERNAL_AGY_ACCOUNT_GENERATION ?? 0);
 const startupAccountSuspended = process.env.MIMI_INTERNAL_AGY_ACCOUNT_SUSPENDED === "true";
+const startupAccountModelsSuspended = process.env.MIMI_INTERNAL_AGY_ACCOUNT_MODELS_SUSPENDED === "true";
 // 启动状态只在宿主和 adapter 之间传递。
 delete process.env.MIMI_INTERNAL_AGY_ACCOUNT_GENERATION;
 delete process.env.MIMI_INTERNAL_AGY_ACCOUNT_SUSPENDED;
+delete process.env.MIMI_INTERNAL_AGY_ACCOUNT_MODELS_SUSPENDED;
 
 function wire(): { registry: SessionRegistry; app: App } {
   let app: App | undefined;
@@ -33,6 +35,7 @@ function wire(): { registry: SessionRegistry; app: App } {
     log,
     startupAccountGeneration,
     startupAccountSuspended,
+    startupAccountModelsSuspended,
     // 独立于会话订阅。预热也可能先于任何网关连接报告停用。
     onAccountSuspended: (generation) => process.stderr.write(`mimi-agy-account-suspended ${generation}\n`),
   });

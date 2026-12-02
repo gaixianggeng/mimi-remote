@@ -149,6 +149,7 @@ type Router struct {
 	claudeBridge      *claudeBridgeSupervisor
 	agyMu             sync.Mutex
 	agyInspectMu      sync.Mutex
+	agyAdapterAccount agyAccountKey // agyInspectMu
 	agyProbe          agyAdapterProbe
 	agyAuth           agyAuthProbeCache
 	activeAgySessions int

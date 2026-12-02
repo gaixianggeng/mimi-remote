@@ -1,11 +1,14 @@
 package httpapi
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -20,13 +23,102 @@ import (
 	"github.com/gaixianggeng/mimi-remote/internal/setup"
 )
 
+func TestAgyDiscoveryReturnRecoversSuspensionFromResidentAdapter(t *testing.T) {
+	suspension := filepath.Join(t.TempDir(), "suspended")
+	r := newAgySuspensionTestRouter(t, `if IFS= read -r line; then
+  case "$line" in
+    'report suspension')
+      printf 'mimi-agy-account-suspended %s\n' "$MIMI_INTERNAL_AGY_ACCOUNT_GENERATION" >&2
+      : > "$MIMI_TEST_SUSPENSION"
+      echo reported
+      ;;
+    *'"alignOnly":true'*)
+      generation="$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"generation":\([0-9]*\).*/\1/p')"
+      if [ -f "$MIMI_TEST_SUSPENSION" ]; then
+        printf '{"jsonrpc":"2.0","id":1,"result":{"generation":%s,"suspensionSource":"usage"}}\n' "$generation"
+      fi
+      ;;
+  esac
+fi
+`, map[string]string{"MIMI_TEST_SUSPENSION": suspension})
+	t.Setenv(agybridge.AgyBinaryEnvKey, "")
+	delete(r.cfg.Agy.Env, agybridge.AgyBinaryEnvKey)
+	primaryDir, fallbackDir := t.TempDir(), t.TempDir()
+	r.cfg.Agy.Env["PATH"] = strings.Join([]string{primaryDir, fallbackDir}, string(os.PathListSeparator))
+	primary, fallback := filepath.Join(primaryDir, "agy"), filepath.Join(fallbackDir, "agy")
+	for path, version := range map[string]string{primary: "1.5.15", fallback: "1.5.14"} {
+		script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo %s; else echo fixture-model; fi\n", version)
+		if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	discovery := setup.NewRuntimeDiscovery()
+	lookPath := discovery.LookPath
+	discovery.LookPath = func(path string, env []string) (string, error) {
+		if path != primary && path != fallback {
+			return "", exec.ErrNotFound
+		}
+		return lookPath(path, env)
+	}
+	discover := func() agyAdapterProbe {
+		return r.currentAgyAdapterProbeFor(t.Context(), discovery, agyProbePairing)
+	}
+	initial := discover()
+	if !initial.Healthy || initial.cliPath != primary {
+		t.Fatalf("expected healthy primary CLI, got %+v", initial)
+	}
+	if _, err := r.ensureAgyAdapter(initial.Path, initial); err != nil {
+		t.Fatal(err)
+	}
+	startedAt := r.agyAdapter.runningSince()
+	if err := os.Rename(primary, primary+".gone"); err != nil {
+		t.Fatal(err)
+	}
+	alternate := discover()
+	if !alternate.Healthy || alternate.cliPath != fallback || alternate.generation <= initial.generation {
+		t.Fatalf("expected discovery to select the fallback CLI, got %+v", alternate)
+	}
+
+	conn, _, err := r.agyAdapter.dial()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintln(conn, "report suspension"); err != nil {
+		t.Fatal(err)
+	}
+	if line, err := bufio.NewReader(conn).ReadString('\n'); err != nil || line != "reported\n" {
+		t.Fatalf("expected resident process to report suspension, got %q: %v", line, err)
+	}
+	if r.agyAdapterProbeSnapshot().suspended {
+		t.Fatal("the primary adapter's suspension must not suspend the fallback CLI")
+	}
+
+	if err := os.Rename(primary+".gone", primary); err != nil {
+		t.Fatal(err)
+	}
+	restored := discover()
+	if restored.cliPath != primary || !restored.suspended || restored.generation <= alternate.generation {
+		t.Fatalf("returning to the primary CLI must recover its resident suspension, got %+v", restored)
+	}
+	if _, err := r.ensureAgyAdapter(restored.Path, restored); err != nil {
+		t.Fatal(err)
+	}
+	if running := r.agyAdapter.runningSince(); startedAt == nil || running == nil || !running.Equal(*startedAt) {
+		t.Fatalf("expected to reuse the running adapter, started at %v before and %v after", startedAt, running)
+	}
+}
+
 func TestAgyReplacementInheritsSuspensionBeforeWebSocketInitialize(t *testing.T) {
 	dir := t.TempDir()
 	startup := filepath.Join(dir, "startup")
 	r := newAgySuspensionTestRouter(t, `while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
-      printf '%s:%s\n' "$MIMI_INTERNAL_AGY_ACCOUNT_GENERATION" "$MIMI_INTERNAL_AGY_ACCOUNT_SUSPENDED" >> "$MIMI_TEST_STARTUP"
+      printf '%s:%s:%s\n' "$MIMI_INTERNAL_AGY_ACCOUNT_GENERATION" "$MIMI_INTERNAL_AGY_ACCOUNT_SUSPENDED" "$MIMI_INTERNAL_AGY_ACCOUNT_MODELS_SUSPENDED" >> "$MIMI_TEST_STARTUP"
       printf '{"jsonrpc":"2.0","id":1,"result":{"userAgent":"mimi-agy-adapter/0.1.0"}}\n'
       ;;
   esac
@@ -66,7 +158,7 @@ done
 	}
 	got, err := os.ReadFile(startup)
 	gen := strconv.FormatUint(probe.generation, 10)
-	if err != nil || string(got) != gen+":false\n"+gen+":true\n" {
+	if err != nil || string(got) != gen+":false:false\n"+gen+":true:false\n" {
 		t.Fatalf("replacement must start with the host's suspended generation: got %q, err=%v", got, err)
 	}
 }

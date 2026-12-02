@@ -77,6 +77,7 @@ export interface AppOptions {
   onAccountSuspended?: (generation: number) => void;
   startupAccountGeneration?: number;
   startupAccountSuspended?: boolean;
+  startupAccountModelsSuspended?: boolean;
 }
 
 export interface App {
@@ -108,7 +109,7 @@ export function createApp(options: AppOptions): App {
   const cliSuspension = new AgyAccountSuspension((generation) => {
     cliSharedAcp.retireForAccountRecheck();
     options.onAccountSuspended?.(generation);
-  }, options.startupAccountGeneration, options.startupAccountSuspended);
+  }, options.startupAccountGeneration, options.startupAccountSuspended, options.startupAccountModelsSuspended);
   const cliSharedAcp = new SharedReadonlyAcp(agyExecutable, spawnTransport, env, cliAppDataDir, undefined, cliSuspension);
   let managerRef: ThreadManager | undefined;
   const otherAppDataDir = appDataDirForOrigin("other", env());
@@ -231,11 +232,15 @@ export function createApp(options: AppOptions): App {
   const handlers = new Map<string, Handler>([
     // 仅宿主通过常驻适配器的本机连接调用。网关白名单和能力声明均不公开此方法。
     [AGY_ACCOUNT_PROBE_METHOD, (params) => {
-      const { generation, recoveryGeneration, suspended, quotaOnly } =
-        (params as { generation?: number; recoveryGeneration?: number; suspended?: boolean; quotaOnly?: boolean } | null) ?? {};
+      const { generation, recoveryGeneration, suspended, quotaOnly, alignOnly } =
+        (params as { generation?: number; recoveryGeneration?: number; suspended?: boolean; quotaOnly?: boolean; alignOnly?: boolean } | null) ?? {};
       // 即使暂停尚未同步，宿主读取缓存时也不能触发 /usage。
       if (quotaOnly === true) return { rateLimits: rateLimits.cachedOrUnavailable() };
       if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 0) return {};
+      if (alignOnly === true) {
+        cliSuspension.syncGeneration(generation);
+        return { generation: cliSuspension.generation, suspensionSource: cliSuspension.source };
+      }
       if (suspended === true) {
         if (generation >= cliSuspension.generation) {
           cliSuspension.syncGeneration(generation);
