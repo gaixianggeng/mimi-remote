@@ -378,6 +378,7 @@ final class SessionStore: ObservableObject {
     // 这样既能跨横竖屏导致的 ComposerView 重建恢复，又不会扩大敏感数据存储范围。
     var pendingUserInputFormStateCache = PendingUserInputFormState()
     let clientFactory: () throws -> any SessionStoreAPIClient
+    var fileImageCopies = FileImageCopyIndex()
     let workspaceHostClientFactory: () throws -> any WorkspaceHostAPIClient
     let webSocketFactory: () -> any SessionWebSocketClient
     let sessionWebSocketFactory: ((AgentSession) -> any SessionWebSocketClient)?

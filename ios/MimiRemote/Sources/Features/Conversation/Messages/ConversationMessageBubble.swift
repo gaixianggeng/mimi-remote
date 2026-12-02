@@ -224,6 +224,9 @@ struct ConversationMessageContent: View {
                     }
                     FileReferencePreviewStrip(
                         references: references,
+                        imageGallery: context,
+                        style: style,
+                        availableWidth: layout.assistantBubbleMaxWidth,
                         previewingPath: previewingPath,
                         previewError: previewError,
                         onPreview: { reference in

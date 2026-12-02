@@ -16,6 +16,8 @@ struct ConversationImageGalleryViewer: View {
     @State private var dismissProgress: CGFloat = 0
     @State private var shareItem: GalleryShareItem?
     @State private var currentSharePayload: GallerySharePayload?
+    @State private var pendingShareIndex: Int?
+    @State private var imageError: String?
     @State private var dismissTrigger = 0
     @State private var didFinishDismiss = false
 
@@ -58,10 +60,20 @@ struct ConversationImageGalleryViewer: View {
                     },
                     onDismissProgressChanged: { progress in
                         dismissProgress = progress
+                        if progress > 0 { pendingShareIndex = nil }
                     },
-                    onCurrentSharePayloadChanged: { payload in
+                    pendingShareIndex: pendingShareIndex,
+                    onCurrentSharePayloadChanged: { index, payload in
                         currentSharePayload = payload
+                        if pendingShareIndex != index { pendingShareIndex = nil }
                     },
+                    onPreparedShare: { index, url in
+                        guard pendingShareIndex == index, currentIndex == index,
+                              appStore.activeHostScope == hostScope, !didFinishDismiss else { return }
+                        pendingShareIndex = nil
+                        if let url { shareItem = GalleryShareItem(activityItem: url) }
+                    },
+                    onImageError: { imageError = $0 },
                     onRequestDismiss: {
                         finishDismiss()
                     }
@@ -98,6 +110,14 @@ struct ConversationImageGalleryViewer: View {
                 currentSharePayload = nil
                 finishDismiss()
             }
+        }
+        .alert(L10n.text("ui.image_loading_failed"), isPresented: Binding(
+            get: { imageError != nil },
+            set: { if !$0 { imageError = nil } }
+        )) {
+            Button(L10n.text("ui.close"), role: .cancel) {}
+        } message: {
+            Text(imageError ?? "")
         }
         .sheet(item: $shareItem) { item in
             ConversationImageGalleryShareSheet(activityItem: item.activityItem)
@@ -157,11 +177,23 @@ struct ConversationImageGalleryViewer: View {
             Spacer(minLength: 8)
 
             Button {
-                if appStore.activeHostScope == hostScope, let payload = currentSharePayload {
-                    shareItem = GalleryShareItem(payload: payload)
+                guard appStore.activeHostScope == hostScope, let payload = currentSharePayload else { return }
+                switch payload {
+                case .localFile:
+                    pendingShareIndex = currentIndex
+                case .fileURL(let url):
+                    shareItem = GalleryShareItem(activityItem: url)
+                case .image(let image):
+                    shareItem = GalleryShareItem(activityItem: image)
                 }
             } label: {
-                Image(systemName: "square.and.arrow.up")
+                Group {
+                    if pendingShareIndex == currentIndex {
+                        ProgressView().tint(.white)
+                    } else {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.white.opacity(currentSharePayload == nil ? 0.35 : 1))
                     .frame(width: 44, height: 44)
@@ -172,7 +204,7 @@ struct ConversationImageGalleryViewer: View {
                     }
             }
             .buttonStyle(.plain)
-            .disabled(currentSharePayload == nil)
+            .disabled(currentSharePayload == nil || pendingShareIndex != nil)
             .accessibilityLabel(L10n.text("ui.share"))
             .accessibilityIdentifier("conversation.imageGallery.share")
         }
@@ -242,6 +274,7 @@ struct ConversationImageGalleryViewer: View {
 
     private func requestAnimatedClose() {
         guard !didFinishDismiss else { return }
+        pendingShareIndex = nil
         dismissTrigger += 1
     }
 
@@ -258,22 +291,14 @@ struct ConversationImageGalleryViewer: View {
 }
 
 enum GallerySharePayload {
+    case localFile
     case fileURL(URL)
     case image(UIImage)
 }
 
 private struct GalleryShareItem: Identifiable {
     let id = UUID()
-    let payload: GallerySharePayload
-
-    var activityItem: Any {
-        switch payload {
-        case .fileURL(let url):
-            return url
-        case .image(let image):
-            return image
-        }
-    }
+    let activityItem: Any
 }
 
 private struct ConversationImageGalleryShareSheet: UIViewControllerRepresentable {
@@ -295,7 +320,10 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
     let dismissTrigger: Int
     let onToggleChrome: () -> Void
     let onDismissProgressChanged: (CGFloat) -> Void
-    let onCurrentSharePayloadChanged: (GallerySharePayload?) -> Void
+    var pendingShareIndex: Int? = nil
+    let onCurrentSharePayloadChanged: (Int, GallerySharePayload?) -> Void
+    var onPreparedShare: (Int, URL?) -> Void = { _, _ in }
+    var onImageError: (String) -> Void = { _ in }
     let onRequestDismiss: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -333,6 +361,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
         if uiViewController.currentIndex != currentIndex {
             uiViewController.scrollToPage(index: currentIndex)
         }
+        context.coordinator.updateShareRequest(index: pendingShareIndex == currentIndex ? pendingShareIndex : nil)
         if context.coordinator.lastDismissTrigger != dismissTrigger {
             context.coordinator.lastDismissTrigger = dismissTrigger
             uiViewController.animateCloseAndDismiss()
@@ -354,11 +383,15 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
             var fileURL: URL?
             var isLoading: Bool
             var errorMessage: String?
-            var loadedFullResolution: Bool
+            var finishedInitialLoad: Bool
+            var canLoadOriginal = false
         }
 
         private(set) var states: [Int: PageState] = [:]
         private(set) var tasks: [Int: (id: UUID, task: Task<Void, Never>)] = [:]
+
+        private var shareIndex: Int?
+        private var shareTask: Task<Void, Never>?
 
         private var isHostCurrent: Bool {
             parent.sessionStore.appStore.activeHostScope == parent.hostScope
@@ -387,12 +420,12 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                     fileURL: nil,
                     isLoading: true,
                     errorMessage: nil,
-                    loadedFullResolution: false
+                    finishedInitialLoad: false
                 )
                 notifyPage(index)
             } else {
                 let current = ensureInitialState(for: index)
-                if current.loadedFullResolution {
+                if current.finishedInitialLoad {
                     return
                 }
                 if tasks[index] != nil {
@@ -400,11 +433,20 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                 }
             }
 
+            startLoad(index: index, original: false)
+        }
+
+        func loadOriginalIfNeeded(index: Int) {
+            guard isHostCurrent, states[index]?.canLoadOriginal == true, tasks[index] == nil else { return }
+            startLoad(index: index, original: true)
+        }
+
+        private func startLoad(index: Int, original: Bool) {
             let item = parent.items[index]
             let id = UUID()
             let task = Task { [weak self] in
                 guard let self else { return }
-                let state = await performLoad(index: index, item: item, id: id)
+                let state = await performLoad(index: index, item: item, id: id, original: original)
                 // 在同一次主线程执行中检查归属并发布，旧任务不能清理或覆盖回滑后的新任务。
                 guard tasks[index]?.id == id else { return }
                 tasks[index] = nil
@@ -427,6 +469,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
         }
 
         func cancelAll() {
+            updateShareRequest(index: nil)
             for entry in tasks.values {
                 entry.task.cancel()
             }
@@ -436,16 +479,69 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
 
         func publishSharePayload(for index: Int) {
             guard isHostCurrent else {
-                parent.onCurrentSharePayloadChanged(nil)
+                parent.onCurrentSharePayloadChanged(index, nil)
                 return
             }
             let state = ensureInitialState(for: index)
-            if let fileURL = state.fileURL {
-                parent.onCurrentSharePayloadChanged(.fileURL(fileURL))
+            if parent.items.indices.contains(index), case .localPath = parent.items[index].source, state.image != nil {
+                parent.onCurrentSharePayloadChanged(index, .localFile)
+            } else if let fileURL = state.fileURL {
+                parent.onCurrentSharePayloadChanged(index, .fileURL(fileURL))
             } else if let image = state.image {
-                parent.onCurrentSharePayloadChanged(.image(image))
+                parent.onCurrentSharePayloadChanged(index, .image(image))
             } else {
-                parent.onCurrentSharePayloadChanged(nil)
+                parent.onCurrentSharePayloadChanged(index, nil)
+            }
+        }
+
+        func originalForSharing(at index: Int) async throws -> URL {
+            guard isHostCurrent, parent.items.indices.contains(index), states[index]?.image != nil,
+                  case .localPath(let path) = parent.items[index].source else { throw CancellationError() }
+            // 每次显式分享均让当前主机确认权限和版本，即使画廊已为缩放读取过原件。
+            let copy = try await parent.sessionStore.previewImageFile(path: path, variant: .original)
+            try Task.checkCancellation()
+            guard isHostCurrent else { throw CancellationError() }
+            let image = await DataURLImageDecoder.image(
+                fromFileURL: copy.url, cacheKey: copy.url.absoluteString,
+                profileID: parent.sessionStore.mediaProfileScope, maxPixelSize: 4_096
+            )
+            guard !Task.isCancelled, isHostCurrent, states[index]?.image != nil else { throw CancellationError() }
+            guard let image, FileManager.default.isReadableFile(atPath: copy.url.path) else {
+                throw FilePreviewStoreError.invalidPayload
+            }
+            // 分享文件可能刚在原路径被替换；展示与本次交给系统的内容保持一致。
+            tasks.removeValue(forKey: index)?.task.cancel()
+            states[index] = PageState(image: image, fileURL: copy.url, isLoading: false,
+                                      errorMessage: nil, finishedInitialLoad: true)
+            notifyPage(index)
+            return copy.url
+        }
+
+        func updateShareRequest(index: Int?) {
+            guard index != shareIndex else { return }
+            shareTask?.cancel()
+            shareTask = nil
+            shareIndex = index
+            guard let index else { return }
+            shareTask = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    let url = try await originalForSharing(at: index)
+                    guard !Task.isCancelled, isHostCurrent, container?.currentIndex == index else { return }
+                    parent.onPreparedShare(index, url)
+                } catch {
+                    guard !Task.isCancelled, isHostCurrent, container?.currentIndex == index else { return }
+                    let message = FilePreviewErrorPresentation.message(for: error)
+                    if error is URLError {
+                        parent.onImageError(message)
+                    } else {
+                        tasks.removeValue(forKey: index)?.task.cancel()
+                        states[index] = PageState(image: nil, fileURL: nil, isLoading: false,
+                                                  errorMessage: message, finishedInitialLoad: true)
+                        notifyPage(index)
+                    }
+                    parent.onPreparedShare(index, nil)
+                }
             }
         }
 
@@ -454,7 +550,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                 return existing
             }
             guard parent.items.indices.contains(index) else {
-                return PageState(image: nil, fileURL: nil, isLoading: false, errorMessage: nil, loadedFullResolution: true)
+                return PageState(image: nil, fileURL: nil, isLoading: false, errorMessage: nil, finishedInitialLoad: true)
             }
             let item = parent.items[index]
             let profileID = parent.sessionStore.mediaProfileScope
@@ -491,7 +587,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                 fileURL: nil,
                 isLoading: cachedImage == nil,
                 errorMessage: nil,
-                loadedFullResolution: false
+                finishedInitialLoad: false
             )
             states[index] = state
             return state
@@ -500,7 +596,8 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
         private func performLoad(
             index: Int,
             item: ConversationImageGalleryItem,
-            id: UUID
+            id: UUID,
+            original: Bool
         ) async -> PageState? {
             guard isCurrentLoad(index: index, id: id) else { return nil }
             let profileID = parent.sessionStore.mediaProfileScope
@@ -519,7 +616,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                     fileURL: nil,
                     isLoading: false,
                     errorMessage: finalImage == nil ? L10n.text("ui.image_data_cannot_be_decoded") : nil,
-                    loadedFullResolution: true
+                    finishedInitialLoad: true
                 )
 
             case .remoteURL(let url):
@@ -536,7 +633,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                     fileURL: nil,
                     isLoading: false,
                     errorMessage: finalImage == nil ? L10n.text("ui.image_loading_failed") : nil,
-                    loadedFullResolution: true
+                    finishedInitialLoad: true
                 )
 
             case .localPath(let path):
@@ -545,6 +642,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                     id: id,
                     target: path.trimmingCharacters(in: .whitespacesAndNewlines),
                     isHistory: false,
+                    original: original,
                     profileID: profileID
                 )
 
@@ -563,7 +661,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                     fileURL: nil,
                     isLoading: false,
                     errorMessage: L10n.text("ui.this_image_address_is_not_supported_yet"),
-                    loadedFullResolution: true
+                    finishedInitialLoad: true
                 )
             }
         }
@@ -573,6 +671,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
             id: UUID,
             target: String,
             isHistory: Bool,
+            original: Bool = false,
             profileID: String
         ) async -> PageState? {
             guard isCurrentLoad(index: index, id: id) else { return nil }
@@ -584,16 +683,25 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                     errorMessage: L10n.text(isHistory
                         ? "ui.the_historical_image_id_is_empty_and_cannot"
                         : "ui.the_local_path_is_empty_and_the_image"),
-                    loadedFullResolution: true
+                    finishedInitialLoad: true
                 )
             }
 
             do {
                 let url: URL
+                let retainsFile: Bool
                 if isHistory {
                     url = try await parent.sessionStore.previewHistoryMedia(id: target)
+                    retainsFile = true
+                } else if original, let localOriginal = states[index]?.fileURL,
+                          FileManager.default.isReadableFile(atPath: localOriginal.path) {
+                    // 旧主机或无法缩小的图片已在本次画廊授权中传过原件，放大只需本地下采样。
+                    url = localOriginal
+                    retainsFile = true
                 } else {
-                    url = try await parent.sessionStore.previewFile(path: target)
+                    let copy = try await parent.sessionStore.previewImageFile(path: target, variant: original ? .original : .preview)
+                    url = copy.url
+                    retainsFile = copy.isOriginal
                 }
                 guard isCurrentLoad(index: index, id: id) else { return nil }
 
@@ -601,29 +709,36 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                     fromFileURL: url,
                     cacheKey: url.absoluteString,
                     profileID: profileID,
-                    maxPixelSize: 4_096
+                    maxPixelSize: isHistory || original ? 4_096 : 1_600
                 )
                 // 即使解码缓存命中，分享也需要本次响应的副本仍可读取。
                 let image = FileManager.default.isReadableFile(atPath: url.path) ? decoded : nil
                 return PageState(
                     image: image,
-                    fileURL: image == nil ? nil : url,
+                    fileURL: image != nil && retainsFile ? url : nil,
                     isLoading: false,
                     errorMessage: image == nil ? L10n.text(isHistory
                         ? "ui.historical_pictures_were_read_but_could_not_be"
                         : "ui.the_file_was_read_but_could_not_be") : nil,
-                    loadedFullResolution: true
+                    finishedInitialLoad: true,
+                    canLoadOriginal: image != nil && !isHistory && !original
                 )
             } catch is CancellationError {
                 return nil
             } catch {
                 let message = isHistory ? userFacingHistoryMediaError(error) : FilePreviewErrorPresentation.message(for: error)
+                if original, error is URLError, let preview = states[index], preview.image != nil {
+                    if isCurrentLoad(index: index, id: id), container?.currentIndex == index {
+                        parent.onImageError(message)
+                    }
+                    return preview
+                }
                 return PageState(
                     image: nil,
                     fileURL: nil,
                     isLoading: false,
                     errorMessage: message,
-                    loadedFullResolution: true
+                    finishedInitialLoad: true
                 )
             }
         }
@@ -666,6 +781,7 @@ protocol ImageGalleryPageLoading: AnyObject {
     func cachedState(for index: Int) -> ImageGalleryPageRenderState
     func loadIfNeeded(index: Int, forceRetry: Bool)
     func retainPages(in window: ClosedRange<Int>)
+    func loadOriginalIfNeeded(index: Int)
 }
 
 final class ImageGalleryContainerViewController: UIViewController,
@@ -743,6 +859,9 @@ final class ImageGalleryContainerViewController: UIViewController,
 
     func updatePage(at index: Int, renderState: ImageGalleryPageRenderState) {
         pages[index]?.apply(renderState: renderState)
+        if index == currentIndex, !renderState.isLoading {
+            preloadNeighbors(of: index)
+        }
     }
 
     func scrollToPage(index: Int) {
@@ -798,6 +917,10 @@ final class ImageGalleryContainerViewController: UIViewController,
         page.onToggleChrome = { [weak self] in
             self?.onToggleChrome?()
         }
+        page.onZoom = { [weak self] in
+            guard let self, currentIndex == index else { return }
+            loader?.loadOriginalIfNeeded(index: index)
+        }
         page.onRetry = { [weak self] in
             self?.loader?.loadIfNeeded(index: index, forceRetry: true)
         }
@@ -805,12 +928,18 @@ final class ImageGalleryContainerViewController: UIViewController,
             page.apply(renderState: state)
         }
         pages[index] = page
-        loader?.loadIfNeeded(index: index, forceRetry: false)
         return page
     }
 
     private func preloadAround(_ index: Int) {
-        for candidate in [index, index - 1, index + 1] where items.indices.contains(candidate) {
+        loader?.loadIfNeeded(index: index, forceRetry: false)
+        if loader?.cachedState(for: index).isLoading == false {
+            preloadNeighbors(of: index)
+        }
+    }
+
+    private func preloadNeighbors(of index: Int) {
+        for candidate in [index - 1, index + 1] where items.indices.contains(candidate) {
             loader?.loadIfNeeded(index: candidate, forceRetry: false)
         }
     }
@@ -1030,6 +1159,7 @@ private final class ImageGalleryPageViewController: UIViewController, UIScrollVi
 
     var onToggleChrome: (() -> Void)?
     var onRetry: (() -> Void)?
+    var onZoom: (() -> Void)?
 
     var currentZoomScale: CGFloat {
         scrollView.zoomScale
@@ -1133,7 +1263,7 @@ private final class ImageGalleryPageViewController: UIViewController, UIScrollVi
             imageView.isHidden = false
             loadingIndicator.stopAnimating()
             errorContainer.isHidden = true
-            if !hadImage || imageView.frame.isEmpty || (scrollView.zoomScale <= 1.01 && aspectRatioChanged) {
+            if !hadImage || imageView.frame.isEmpty || aspectRatioChanged {
                 layoutImageAtRest()
             }
         } else if renderState.isLoading {
@@ -1158,6 +1288,10 @@ private final class ImageGalleryPageViewController: UIViewController, UIScrollVi
 
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
         imageView.isHidden ? nil : imageView
+    }
+
+    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
+        onZoom?()
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
@@ -1251,6 +1385,7 @@ private final class ImageGalleryPageViewController: UIViewController, UIScrollVi
             scrollView.setZoomScale(1.0, animated: !reduceMotion)
             return
         }
+        onZoom?()
         let targetScale = min(2.5, scrollView.maximumZoomScale)
         let tapPoint = recognizer.location(in: imageView)
         let width = scrollView.bounds.width / targetScale

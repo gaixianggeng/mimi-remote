@@ -154,7 +154,7 @@ jobs:
           key: ios-spm-derived-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode_key }}-${{ hashFiles('ios/MimiRemote/MimiRemote.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
 
       - name: Run image recovery UI regressions
-        # 普通 XCTest 宿主没有可操作的 SwiftUI 元素树；这两项必须真实点击图片卡。
+        # 普通 XCTest 宿主没有可操作的 SwiftUI 元素树；图片回归需要真实点击图片卡。
         # 仍通过统一入口持有固定 M5 租约，不连接真实 agentd 或读取用户文件。
         env:
           SCHEME: MimiRemotePhysicalUITests
@@ -169,7 +169,7 @@ jobs:
           python3 - "$RUNNER_TEMP/conversation-image-recovery.json" <<'PY'
           import json, sys
           result = json.load(open(sys.argv[1]))
-          assert result["totalTestCount"] == result["passedTests"] == 4, result
+          assert result["totalTestCount"] == result["passedTests"] == 5, result
           PY
 
       - name: Preserve image recovery UI evidence

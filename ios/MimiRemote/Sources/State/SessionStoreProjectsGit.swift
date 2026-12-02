@@ -11,6 +11,40 @@ struct WorkspaceHostLease {
     let client: any WorkspaceHostAPIClient
 }
 
+struct FileImageCopy: Equatable {
+    let url: URL
+    let isOriginal: Bool
+}
+
+/// 本次运行内最多记住 64 个已下载副本的位置。文件仍由 MediaWorker 按原有生命周期管理。
+struct FileImageCopyIndex {
+    struct Key: Hashable {
+        let profileID: String
+        let path: String
+        let variant: FileImageVariant
+    }
+
+    struct Entry {
+        let key: Key
+        let version: String
+        let copy: FileImageCopy
+    }
+
+    var firstReads: [Key: Task<FileImageCopy, Error>] = [:]
+    private var entries: [Entry] = []
+
+    func copy(for key: Key) -> Entry? {
+        entries.first { $0.key == key }
+    }
+
+    mutating func remember(key: Key, version: String?, copy: FileImageCopy) {
+        entries.removeAll { $0.key == key }
+        guard let version, !version.isEmpty else { return }
+        entries.append(Entry(key: key, version: version, copy: copy))
+        if entries.count > 64 { entries.removeFirst() }
+    }
+}
+
 // 文件预览、命令动作、Git、项目列表与网络恢复按工作区能力集中。
 extension SessionStore {
     func captureWorkspaceHostLease() throws -> WorkspaceHostLease {
@@ -71,6 +105,65 @@ extension SessionStore {
     func previewFile(path: String) async throws -> URL {
         try await previewMedia { client in
             try await client.readFile(path: path)
+        }
+    }
+
+    func previewImageFile(path: String, variant: FileImageVariant) async throws -> FileImageCopy {
+        let lease = try captureWorkspaceHostLease()
+        let key = FileImageCopyIndex.Key(profileID: mediaProfileScope, path: path, variant: variant)
+        try requireCurrentWorkspaceHost(lease)
+        // 列表可能已开始取同一张图；等首次正文落盘后，画廊仍用自己的请求重验权限和版本。
+        if let firstRead = fileImageCopies.firstReads[key] {
+            _ = await firstRead.result
+            try requireCurrentWorkspaceHost(lease)
+            return try await readFileImageCopy(lease: lease, key: key)
+        }
+        if fileImageCopies.copy(for: key) != nil {
+            return try await readFileImageCopy(lease: lease, key: key)
+        }
+        let firstRead = Task {
+            defer { fileImageCopies.firstReads[key] = nil }
+            return try await readFileImageCopy(lease: lease, key: key)
+        }
+        fileImageCopies.firstReads[key] = firstRead
+        return try await withTaskCancellationHandler {
+            let copy = try await firstRead.value
+            try requireCurrentWorkspaceHost(lease)
+            return copy
+        } onCancel: {
+            firstRead.cancel()
+        }
+    }
+
+    private func readFileImageCopy(lease: WorkspaceHostLease, key: FileImageCopyIndex.Key) async throws -> FileImageCopy {
+        try requireCurrentWorkspaceHost(lease)
+        let cached = fileImageCopies.copy(for: key)
+        do {
+            var response = try await lease.client.readImageFile(path: key.path, variant: key.variant, ifVersion: cached?.version)
+            try requireCurrentWorkspaceHost(lease)
+            if case .unchanged(let version) = response {
+                // 主机已按当前权限核准本次请求，且确认了这一份副本的内容版本。
+                if let cached, cached.version == version, FileManager.default.isReadableFile(atPath: cached.copy.url.path) {
+                    return cached.copy
+                }
+                // 系统可能在运行中回收临时文件，只有重新读取正文才能恢复预览。
+                guard cached != nil else { throw AgentAPIError.invalidResponse }
+                response = try await lease.client.readImageFile(path: key.path, variant: key.variant, ifVersion: nil)
+                try requireCurrentWorkspaceHost(lease)
+            }
+            guard case .content(let content, let version) = response else { throw AgentAPIError.invalidResponse }
+            let url = try await MediaWorker.shared.previewURL(from: MediaPreviewPayload(response: content), profileID: key.profileID)
+            try requireCurrentWorkspaceHost(lease)
+            let copy = FileImageCopy(url: url, isOriginal: key.variant == .original || content.originalByteCount == nil)
+            fileImageCopies.remember(key: key, version: version, copy: copy)
+            if key.variant == .preview, copy.isOriginal {
+                let original = FileImageCopyIndex.Key(profileID: key.profileID, path: key.path, variant: .original)
+                fileImageCopies.remember(key: original, version: version, copy: copy)
+            }
+            return copy
+        } catch {
+            try requireCurrentWorkspaceHost(lease)
+            throw error
         }
     }
 

@@ -556,6 +556,31 @@ final class MarkdownRenderingTests: XCTestCase {
         XCTAssertEqual(inline.plain, "参考 /tmp/screen.png 继续分析")
     }
 
+    func testFileReferenceGroupsPreserveInterleavedDocumentsAndImages() {
+        let paths = ["one.PNG", "two.jpg", "notes.md", "preview.html", "three.webp", "report.pdf"]
+        let references = paths.map { ConversationFileReference(path: "/project/\($0)", name: $0) }
+        let groups = FileReferenceGroup.ordered(references)
+
+        XCTAssertEqual(groups.map(\.containsImages), [true, false, true, false])
+        XCTAssertEqual(groups.map { $0.references.map(\.name) }, [
+            ["one.PNG", "two.jpg"], ["notes.md", "preview.html"], ["three.webp"], ["report.pdf"]
+        ])
+        XCTAssertEqual(groups.map(\.id), [references[0].id, references[2].id, references[4].id, references[5].id])
+        XCTAssertTrue(FileReferenceGroup.ordered([]).isEmpty)
+    }
+
+    func testDocumentReferenceSymbolsDistinguishFormatsAndPreserveUnknownFiles() {
+        let expected = [
+            "notes.md": "doc.text", "print.PDF": "doc.richtext", "data.csv": "tablecells",
+            "slides.pptx": "rectangle.on.rectangle", "preview.html": "globe",
+            "settings.yaml": "chevron.left.forwardslash.chevron.right", "bundle.zip": "doc.zipper",
+            "unknown.bin": "doc"
+        ]
+        for (name, symbol) in expected {
+            XCTAssertEqual(ConversationFileReference(path: "/project/\(name)", name: name).documentSymbol, symbol, name)
+        }
+    }
+
     func testImageReferenceDetectorOnlyReturnsImagePaths() {
         let references = ConversationFileReferenceDetector.imageReferences(in: """
         看 /repo/screen.png 和 /repo/report.pdf，再对比 file:///repo/nested/photo.webp。

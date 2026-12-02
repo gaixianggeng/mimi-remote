@@ -1381,6 +1381,7 @@ struct FileReadResponse: Codable, Hashable {
     let contentType: String
     let size: Int64
     let contentBase64: String
+    var originalByteCount: Int64? = nil
 
     enum CodingKeys: String, CodingKey {
         case path
@@ -1388,6 +1389,7 @@ struct FileReadResponse: Codable, Hashable {
         case contentType = "content_type"
         case size
         case contentBase64 = "content_base64"
+        case originalByteCount = "original_byte_count"
     }
 }
 

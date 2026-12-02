@@ -475,7 +475,16 @@ func historyMediaFileReadResponse(id string, contentType string, data []byte, or
 }
 
 func deriveHistoryMediaVariant(entry appServerHistoryMediaEntry) (appServerHistoryMediaVariant, bool) {
-	img, format, ok := decodeHistoryMediaImage(entry.contentType, entry.data)
+	config, _, err := image.DecodeConfig(bytes.NewReader(entry.data))
+	if err != nil || !withinImagePreviewBudget(config) {
+		return appServerHistoryMediaVariant{}, false
+	}
+	return deriveImagePreview(entry.contentType, entry.data, nil)
+}
+
+// 调用方已从同一份数据检查过图片尺寸与解码预算。
+func deriveImagePreview(contentType string, source []byte, pngMetadata *filePNGPreviewMetadata) (appServerHistoryMediaVariant, bool) {
+	img, format, ok := decodeHistoryMediaImage(contentType, source)
 	if !ok {
 		return appServerHistoryMediaVariant{}, false
 	}
@@ -490,18 +499,27 @@ func deriveHistoryMediaVariant(entry appServerHistoryMediaEntry) (appServerHisto
 	resized := false
 	if appServerHistoryMediaDerivedMaxDimension > 0 && max(width, height) > appServerHistoryMediaDerivedMaxDimension {
 		targetWidth, targetHeight := scaledHistoryMediaSize(width, height, appServerHistoryMediaDerivedMaxDimension)
-		dst := image.NewNRGBA(image.Rect(0, 0, targetWidth, targetHeight))
+		destinationRect := image.Rect(0, 0, targetWidth, targetHeight)
+		var dst draw.Image
+		if pngMetadata != nil && pngMetadata.depth == 16 {
+			dst = image.NewNRGBA64(destinationRect)
+		} else {
+			dst = image.NewNRGBA(destinationRect)
+		}
 		// 核心逻辑：降采样只发生在按需取图接口，WebSocket 主链路永远只传短 URL。
 		draw.CatmullRom.Scale(dst, dst.Bounds(), img, bounds, draw.Over, nil)
 		target = dst
 		resized = true
 	}
 
-	if imageHasTransparency(target) {
+	if (pngMetadata != nil && pngMetadata.keepPNG) || imageHasTransparency(target) {
 		if !resized {
 			return appServerHistoryMediaVariant{}, false
 		}
 		data, ok := encodeHistoryMediaPNG(target)
+		if ok && pngMetadata != nil {
+			data = pngMetadata.withColorChunks(data)
+		}
 		return appServerHistoryMediaVariant{contentType: "image/png", data: data}, ok
 	}
 
@@ -510,9 +528,9 @@ func deriveHistoryMediaVariant(entry appServerHistoryMediaEntry) (appServerHisto
 		return appServerHistoryMediaVariant{contentType: "image/jpeg", data: data}, ok
 	}
 
-	if historyMediaIsPNG(entry.contentType, format) {
+	if historyMediaIsPNG(contentType, format) {
 		data, ok := encodeHistoryMediaJPEG(target)
-		if ok && len(data) < len(entry.data)*85/100 {
+		if ok && len(data) < len(source)*85/100 {
 			return appServerHistoryMediaVariant{contentType: "image/jpeg", data: data}, true
 		}
 	}
