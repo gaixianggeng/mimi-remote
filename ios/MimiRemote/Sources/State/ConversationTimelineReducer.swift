@@ -36,6 +36,15 @@ struct ConversationTimelineReducer {
         snapshotOrdering: SnapshotOrdering = .authoritative
     ) -> RebaseResult {
         let snapshot = deduplicatedSnapshot(rawSnapshot)
+        if current.isEmpty, snapshotOrdering == .authoritative {
+            var aliases: [MessageID: UUID] = [:]
+            for message in snapshot {
+                if let stableID = message.stableID {
+                    aliases[stableID] = message.id
+                }
+            }
+            return RebaseResult(messages: snapshot, stableIDAliases: aliases, ambiguousAliasCount: 0, hadOrderingCycle: false)
+        }
         var matchedCurrentBySnapshotIndex: [Int: Int] = [:]
         var consumedCurrentIndices = Set<Int>()
         var ambiguousAliasCount = 0
@@ -131,9 +140,19 @@ struct ConversationTimelineReducer {
         // 老 Claude bridge 或 bridge 重启后的 JSONL 历史可能不给 client_message_id。
         // 未确认回显沿用旧兼容逻辑；已确认消息只允许带本地 client ID 的 user 气泡
         // 与唯一、近时间、且缺 client ID 的历史合并，避免误吞用户刻意发送的重复内容。
+        var echoIndices: [ConversationMessage.Role: [Int]] = [:]
+        if matchedCurrentBySnapshotIndex.count < snapshot.count {
+            for index in current.indices where !consumedCurrentIndices.contains(index) {
+                let local = current[index]
+                if local.sendStatus != .confirmed || (local.role == .user && local.clientMessageID != nil) {
+                    echoIndices[local.role, default: []].append(index)
+                }
+            }
+        }
         for snapshotIndex in snapshot.indices where matchedCurrentBySnapshotIndex[snapshotIndex] == nil {
             let history = snapshot[snapshotIndex]
-            let candidates = current.indices.filter { index in
+            guard let echoes = echoIndices[history.role] else { continue }
+            let candidates = echoes.filter { index in
                 guard !consumedCurrentIndices.contains(index) else { return false }
                 let local = current[index]
                 // 有 client id 的 Guided 消息已经绑定目标 turn。历史必须同时匹配两者；
@@ -149,9 +168,8 @@ struct ConversationTimelineReducer {
                     && local.clientMessageID != nil
                     && history.clientMessageID == nil
                 return (isUnconfirmedLocalEcho || isConfirmedLegacyClaudeEcho)
-                    && local.role == history.role
-                    && local.content == history.content
                     && abs(local.createdAt.timeIntervalSince(history.createdAt)) <= 10 * 60
+                    && local.content == history.content
             }
             guard candidates.count == 1, let currentIndex = candidates.first else {
                 continue

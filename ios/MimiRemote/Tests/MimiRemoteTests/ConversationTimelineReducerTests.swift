@@ -1550,3 +1550,49 @@ extension ConversationDataFlowTests {
         )
     }
 }
+
+@MainActor
+final class ConversationTimelineRebasePerformanceTests: XCTestCase {
+    private func history(_ indices: Range<Int>) -> [ConversationMessage] {
+        indices.map { index in
+            ConversationMessage(
+                stableID: "message-\(index)", turnID: "turn-\(index / 4)", itemID: "entry-\(index)",
+                role: .assistant, content: "历史消息 \(index)", createdAt: Date(timeIntervalSince1970: Double(index)),
+                sendStatus: .confirmed, timelineOrdinal: Int64(index)
+            )
+        }
+    }
+
+    func testAuthoritativeSnapshotPreservesOrderAndAliasesAfterDeduplication() {
+        let first = ConversationMessage(stableID: "shared", itemID: "one", role: .assistant, content: "一")
+        let duplicate = ConversationMessage(itemID: "one", role: .assistant, content: "重复")
+        let last = ConversationMessage(stableID: "shared", itemID: "two", role: .assistant, content: "二",
+                                       createdAt: first.createdAt.addingTimeInterval(-1))
+        let result = ConversationTimelineReducer().rebase(snapshot: [first, duplicate, first, last], current: [])
+        XCTAssertEqual(result.messages.map(\.id), [first.id, last.id])
+        XCTAssertEqual(result.stableIDAliases, ["shared": last.id])
+        XCTAssertFalse(result.hadOrderingCycle)
+    }
+
+    func testFirstAuthoritativeSnapshot() {
+        let page = history(0..<300)
+        let reducer = ConversationTimelineReducer()
+        var result: ConversationTimelineReducer.RebaseResult?
+        measure {
+            result = reducer.rebase(snapshot: page, current: [])
+        }
+        XCTAssertEqual(result?.messages.map(\.id), page.map(\.id))
+        XCTAssertEqual(result?.stableIDAliases.count, page.count)
+    }
+
+    func testPrependingHistoryToConfirmedMessages() {
+        let earlier = history(0..<300)
+        let current = history(300..<600)
+        let reducer = ConversationTimelineReducer()
+        var result: ConversationTimelineReducer.RebaseResult?
+        measure {
+            result = reducer.rebase(snapshot: earlier, current: current)
+        }
+        XCTAssertEqual(result?.messages.map(\.id), (earlier + current).map(\.id))
+    }
+}

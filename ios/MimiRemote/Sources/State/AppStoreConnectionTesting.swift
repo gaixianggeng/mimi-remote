@@ -94,6 +94,8 @@ extension AppStore {
         probe: ConnectionRouteProbe, versionProbe: ConnectionRouteVersionProbe?
     ) async throws {
         let profile = activeConnectionProfile
+        let identityProbe = route != .local && Self.normalizedInstallationID(profile?.installationID) != nil
+            ? versionProbe : nil
         try await StartupConnectionRecovery.attempt(retryWhen: { error in
             guard retryTransient, scope.canVerify(self),
                   connectionStatusRevision == snapshot.revision &+ 1,
@@ -101,17 +103,15 @@ extension AppStore {
             return Self.isTransientGatewayProbeFailure(error)
         }) {
             guard scope.canVerify(self) else { throw CancellationError() }
+            // 网关和安装身份各自从同一候选读取。网关错误仍优先，二者都通过后才更新档案。
+            async let candidateVersion = identityProbe?(endpoint, token, identityTimeout)
             try await probe(endpoint, token, timeout)
+            let version = try await candidateVersion
             try Task.checkCancellation()
             guard scope.canVerify(self) else { throw CancellationError() }
-            if route != .local, let profile {
-                try await validateConnectionCandidateIdentityAndRefreshHostMetadata(
-                    from: endpoint, profileID: profile.id, expectedRevision: profile.revision,
-                    expectedInstallationID: profile.installationID, profileName: profile.displayName,
-                    token: token, timeout: identityTimeout, versionProbe: versionProbe
-                )
+            if let version, let profile {
+                try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
             }
-            try Task.checkCancellation()
         }
     }
 

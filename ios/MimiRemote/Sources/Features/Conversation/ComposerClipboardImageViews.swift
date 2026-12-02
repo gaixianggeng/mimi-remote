@@ -4,6 +4,13 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
+extension EnvironmentValues {
+    @Entry var composerClipboardImageMetadata: @MainActor () -> (hasImages: Bool, changeCount: Int) = {
+        let pasteboard = UIPasteboard.general
+        return (pasteboard.hasImages, pasteboard.changeCount)
+    }
+}
+
 /// 应用级（进程内）剪贴板图片横幅关闭记录。
 ///
 /// 离开再进会话（重建 `ComposerView` / `@State`）或并存多个输入区实例时共用同一份记录，
@@ -160,7 +167,7 @@ extension ComposerView {
     }
 
     func refreshClipboardImageAvailability() {
-        let pasteboard = UIPasteboard.general
+        let pasteboard = clipboardImageMetadata()
         clipboardImageState.refresh(
             hasImages: pasteboard.hasImages,
             changeCount: pasteboard.changeCount,

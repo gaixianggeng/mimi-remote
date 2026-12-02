@@ -166,7 +166,7 @@ export function createThreadHandlers(catalog: Catalog, history: HistoryStore, li
       const sign = direction === "desc" ? -1 : 1;
       let allFiniteTimes = true;
       const records: SessionRecord[] = [];
-      for (const record of await catalog.list(readDirs(params.cwd))) {
+      for (const record of await catalog.list(readDirs(params.cwd), archived)) {
         if (record.archived !== archived) continue;
         if (search && !`${record.name ?? ""}\n${record.preview}`.toLowerCase().includes(search)) continue;
         if (!Number.isFinite(byCreated ? record.createdAt : record.updatedAt)) allFiniteTimes = false;

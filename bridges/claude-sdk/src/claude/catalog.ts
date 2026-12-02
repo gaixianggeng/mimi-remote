@@ -42,13 +42,16 @@ export class Catalog {
    * `dirs` 为空时列出全部会话；否则按仓库列出——目录在 Git 仓库内时包含同仓
    * 所有 worktree 的会话（与 SDK `listSessions({ dir })` 的语义一致）。
    */
-  async list(dirs: readonly string[] | undefined): Promise<SessionRecord[]> {
+  async list(dirs: readonly string[] | undefined, archived?: boolean): Promise<SessionRecord[]> {
     await this.prepare();
     const infos = dirs?.length
       ? (await Promise.all(dirs.map((dir) => this.deps.sessions.list({ dir })))).flat()
       : await this.deps.sessions.list({});
     const unique = new Map<string, SessionInfo>();
-    for (const info of infos) if (!unique.has(info.sessionId)) unique.set(info.sessionId, info);
+    for (const info of infos) {
+      if (archived !== undefined && this.deps.overlay.isArchived(info.sessionId) !== archived) continue;
+      if (!unique.has(info.sessionId)) unique.set(info.sessionId, info);
+    }
     return Promise.all([...unique.values()].map((info) => this.toRecord(info)));
   }
 

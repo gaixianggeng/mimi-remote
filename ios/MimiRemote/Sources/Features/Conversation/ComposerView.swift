@@ -80,6 +80,7 @@ struct ComposerView: View {
     @State var editingQueuedTurn: QueuedTurnEditorDraft?
     @State var showsQueuedTurnManager = false
     @State var isSelectingVoiceDraftText = false
+    @Environment(\.composerClipboardImageMetadata) var clipboardImageMetadata
     @State var clipboardImageState = ComposerClipboardImageState()
     /// 上一次提交的宽度档位，只用于迟滞判断（#835）。
     @State var composerLayoutBaseTier: ComposerLayoutTier?
