@@ -8,6 +8,7 @@ struct MessageMarkdownBody: View {
     var fillsWidth = true
     var blockPathPrefix: [Int] = []
     var galleryContext: ConversationImageGalleryContext?
+    var isProvisionalPlainStreaming = false
 
     var body: some View {
         let textStyle = MessageTextStyle(markdown: style, fontPreset: themeStore.uiFontPreset, codeFontPreset: themeStore.codeFontPreset)
@@ -15,7 +16,7 @@ struct MessageMarkdownBody: View {
         VStack(alignment: .leading, spacing: style.blockSpacing) {
             ForEach(segments) { segment in
                 if segment.isText {
-                    MessageSelectableText(content: .markdown(segment.blocks), style: textStyle, fillsWidth: fillsWidth)
+                    MessageSelectableText(content: textContent(for: segment), style: textStyle, fillsWidth: fillsWidth)
                 } else if let block = segment.blocks.first {
                     MarkdownBlockView(
                         block: block,
@@ -28,6 +29,14 @@ struct MessageMarkdownBody: View {
         }
         .fixedSize(horizontal: false, vertical: true)
         .environment(\.conversationImageGalleryContext, context)
+    }
+
+    private func textContent(for segment: Segment) -> MessageTextContent {
+        if isProvisionalPlainStreaming, segment.blocks.count == 1,
+           case .paragraph(let inline) = segment.blocks.first?.kind, !inline.hasFormatting {
+            return .provisionalStreamingParagraph(inline.plain)
+        }
+        return .markdown(segment.blocks)
     }
 
     private var segments: [Segment] {

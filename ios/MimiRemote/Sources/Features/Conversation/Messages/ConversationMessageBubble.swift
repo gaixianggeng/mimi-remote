@@ -216,11 +216,17 @@ struct ConversationMessageContent: View {
             )
             let context = ConversationImageGalleryCollector.context(from: artifacts.blocks, fileReferences: references)
             if references.isEmpty {
-                markdownContent(blocks: artifacts.blocks, style: style, context: context)
+                markdownContent(
+                    blocks: artifacts.blocks, style: style, context: context,
+                    isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
+                )
             } else {
                 VStack(alignment: .leading, spacing: style.blockSpacing) {
                     if !artifacts.blocks.isEmpty {
-                        markdownContent(blocks: artifacts.blocks, style: style, context: context)
+                        markdownContent(
+                            blocks: artifacts.blocks, style: style, context: context,
+                            isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
+                        )
                     }
                     FileReferencePreviewStrip(
                         references: references,
@@ -333,9 +339,13 @@ struct ConversationMessageContent: View {
 
     @ViewBuilder
     private func markdownContent(
-        blocks: [MarkdownBlock], style: MarkdownStyle, context: ConversationImageGalleryContext?
+        blocks: [MarkdownBlock], style: MarkdownStyle, context: ConversationImageGalleryContext?,
+        isProvisionalPlainStreaming: Bool = false
     ) -> some View {
-        MessageMarkdownBody(blocks: blocks, style: style, fillsWidth: message.role == .assistant, galleryContext: context)
+        MessageMarkdownBody(
+            blocks: blocks, style: style, fillsWidth: message.role == .assistant,
+            galleryContext: context, isProvisionalPlainStreaming: isProvisionalPlainStreaming
+        )
     }
 
     private var isAssistantDocument: Bool {
