@@ -108,6 +108,7 @@ export class ThreadRuntime {
   private query: Query | undefined;
   private input: InputQueue | undefined;
   private pump: Promise<void> | undefined;
+  private stopping: { reason: StopReason; done: Promise<void> } | undefined;
   private applied: RunSettings | undefined;
   /** 正在接收 Claude 输出的 turn。 */
   private current: LiveTurn | undefined;
@@ -208,7 +209,7 @@ export class ThreadRuntime {
    * turn 记为中断。直接给 CLI 发 SIGTERM，不等 SDK 关闭输入后的宽限期，尽量不再写 transcript。
    */
   async yieldToHolder(): Promise<void> {
-    if (!this.query) return;
+    if (!this.query && !this.stopping) return;
     logger.debug("claude.yield", { thread: this.threadId, pid: this.pid ?? null, openTurns: this.openTurns().length });
     this.cancelIdleClose();
     for (const turn of this.openTurns()) turn.markInterrupted();
@@ -256,7 +257,8 @@ export class ThreadRuntime {
       this.reserved = undefined;
     }
     // 等待切换设置期间别处接手、进程已让出：不开 turn，客户端按持有方提示处理。
-    if (!this.input) {
+    const input = this.input;
+    if (!input) {
       throw new RpcError(INVALID_PARAMS, `thread \`${this.threadId}\` was continued by another local claude process`, {
         accepted: false,
         reason: "owned_elsewhere",
@@ -267,14 +269,14 @@ export class ThreadRuntime {
     // 进程可能刚按新的执行边界重启，按它的档位与实际加载的技能改写命令。
     const message = this.commandFor(content, promoted);
     const turn = this.makeLiveTurn(turnId);
+    // 用户消息的 uuid 取 turn ID：transcript 里这条记录就是历史 turn 的锚点，实时与历史 ID 一致。
+    input.push({ type: "user", message: { role: "user", content: message }, parent_tool_use_id: null, uuid: turnId as UUID });
     this.current = turn;
     this.commands.set(turnId, turn);
     logger.debug("turn.start", { thread: this.threadId, turn: turnId, model: this.settings.model ?? null });
     this.cancelIdleClose();
     turn.begin();
     turn.userMessage(turnId, request.clientUserMessageId, request.input);
-    // 用户消息的 uuid 取 turn ID：transcript 里这条记录就是历史 turn 的锚点，实时与历史 ID 一致。
-    this.input!.push({ type: "user", message: { role: "user", content: message }, parent_tool_use_id: null, uuid: turnId as UUID });
     return turn.snapshot();
   }
 
@@ -355,12 +357,19 @@ export class ThreadRuntime {
     this.host.publish(this.threadId, method, params);
 
   private async ensureQuery(): Promise<void> {
+    const stopping = this.stopping;
+    if (stopping) {
+      await stopping.done;
+      if (stopping.reason !== "idle") return;
+    }
     const wanted = this.settings;
     const applied = this.applied;
     const fullAccessChanged =
       applied !== undefined && (applied.permissionMode === "bypassPermissions") !== (wanted.permissionMode === "bypassPermissions");
     const policyChanged = applied !== undefined && JSON.stringify(applied.executionPolicy) !== JSON.stringify(wanted.executionPolicy);
-    if (this.query && (fullAccessChanged || policyChanged)) await this.stopQuery("restart");
+    if (this.query && (fullAccessChanged || policyChanged)) {
+      if (await this.stopQuery("restart") !== "restart") return;
+    }
     const query = this.query;
     if (!query) {
       await this.startQuery(wanted);
@@ -379,14 +388,14 @@ export class ThreadRuntime {
     try {
       for (const step of steps) {
         // 切换途中进程被关闭（让出给别处）：不再对旧进程发控制请求，由调用方处理。
-        if (this.query !== query) return;
+        if (this.query !== query || !this.input) return;
         await step();
       }
     } catch (error) {
-      if (this.query === query) throw error;
+      if (this.query === query && this.input) throw error;
       return;
     }
-    if (this.query === query) this.applied = { ...wanted };
+    if (this.query === query && this.input) this.applied = { ...wanted };
   }
 
   private async startQuery(settings: RunSettings): Promise<void> {
@@ -516,15 +525,32 @@ export class ThreadRuntime {
     }
   }
 
-  private async stopQuery(reason: StopReason): Promise<void> {
+  private async stopQuery(reason: StopReason): Promise<StopReason> {
     this.suggestionTurnId = undefined;
     this.promptSuggestionsEnabled = false;
+    const stopping = this.stopping;
+    if (stopping) {
+      if (reason === "yield" || reason === "close") stopping.reason = reason;
+      await stopping.done;
+      return stopping.reason;
+    }
     const query = this.query;
-    if (!query) return;
+    const pump = this.pump;
+    if (!query || !pump) return reason;
+    const pending = { reason, done: pump };
+    this.stopping = pending;
     this.dropBackgroundTasks(reason);
-    this.input?.close();
-    query.close();
-    await this.pump;
+    // 停止接收用户输入，等待输出流清理完毕后才能启动下一进程。
+    const input = this.input;
+    this.input = undefined;
+    try {
+      input?.close();
+      query.close();
+      await pump;
+      return pending.reason;
+    } finally {
+      this.stopping = undefined;
+    }
   }
 
   /**

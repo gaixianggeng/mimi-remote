@@ -163,6 +163,43 @@ final class PairingWindowStoreTests: XCTestCase {
         XCTAssertFalse(store.canCopyPairingLink)
     }
 
+    func testLateEnableFailureDoesNotSuppressReopenedWindowPairing() async {
+        let now = Date(timeIntervalSince1970: 1_900_000_000)
+        let enableGate = PairingTestGate()
+        let report = Self.makePairReport(
+            tailscaleEnabled: false,
+            tailscaleAvailable: true,
+            tailcatEnabled: true,
+            tailcatAvailable: true,
+            recommendedTransport: .tailscale
+        )
+        var deps = Self.makeDependencies(report: report, now: { now })
+        deps.enableTransport = { _ in
+            await enableGate.wait()
+            throw AgentClientError.onboarding(
+                OnboardingCopyCatalog.synthesizeLocal(code: "command_timeout", step: .networkTailscale)
+            )
+        }
+        deps.pair = { network in
+            Self.makePairing(network: network, expiresAt: Self.formatUTC(now.addingTimeInterval(180)))
+        }
+
+        let store = PairingWindowStore(dependencies: deps)
+        await store.handleAppear()
+        XCTAssertTrue(store.canExplicitlyEnable(.tailscale))
+        let enabling = Task { await store.enableSelectedTransport(.tailscale) }
+        await enableGate.waitUntilWaiting()
+
+        store.handleDisappear()
+        await store.handleAppear(preferredTransport: .tailcat)
+        XCTAssertNil(store.activePairing)
+        enableGate.resume()
+        await enabling.value
+
+        XCTAssertNil(store.pairingError)
+        XCTAssertEqual(store.activePairing?.network, .tailcat)
+    }
+
     // MARK: - Issuance gates: assistant_any, network_any, service_daemon, approval vs main-app login item
 
     func testIssuanceRequiresAssistantAnyNetworkAnyAndServiceDaemonOK() async {

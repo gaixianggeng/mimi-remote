@@ -644,14 +644,20 @@ extension SessionStore {
             )
             return outcome
         }
+        func ownsResolution() -> Bool {
+            !Task.isCancelled && notificationNavigation.isCurrent(navigationIntent)
+                && !notificationNavigation.hasCommitted(navigationIntent)
+        }
         func unavailable(_ key: String, reason: String) -> SessionNotificationOpenOutcome {
+            guard notificationNavigation.isCurrent(navigationIntent) else {
+                return finish(.superseded, reason: "notification_replaced_before_feedback")
+            }
             let message = L10n.text(key)
             setStatusMessage(message)
             return finish(.unavailable(message: message), reason: reason)
         }
 
-        guard !Task.isCancelled, notificationNavigation.isCurrent(navigationIntent),
-              !notificationNavigation.hasCommitted(navigationIntent) else {
+        guard ownsResolution() else {
             return finish(.superseded, reason: "notification_replaced")
         }
         // 调用方在发网络请求前预留的意图若已过期，只有用户可见的导航才让通知让路；
@@ -676,7 +682,11 @@ extension SessionStore {
             resolution = "local"
         } else {
             do {
-                switch try await refreshSessionForNotification(route) {
+                let refreshed = try await refreshSessionForNotification(route)
+                guard ownsResolution() else {
+                    return finish(.superseded, reason: "notification_replaced_during_resolution")
+                }
+                switch refreshed {
                 case .found(let session):
                     targetSession = session
                     resolution = "refreshed"
@@ -692,6 +702,9 @@ extension SessionStore {
                     )
                 }
             } catch {
+                guard ownsResolution() else {
+                    return finish(.superseded, reason: "notification_replaced_during_resolution")
+                }
                 if terminateConnectionIfCredentialsInvalid(error) {
                     return finish(
                         .unavailable(message: L10n.text("ui.the_current_connection_credentials_have_expired_please_re")),
