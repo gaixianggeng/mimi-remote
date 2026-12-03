@@ -170,3 +170,98 @@ test("history passes runtime activity and summary projection through", async () 
   expect(historyCalls).toEqual([["local", true, false], ["remote", false, true], ["remote", false, true]]);
   expect(holderReads).toEqual(["remote", "remote"]);
 });
+
+test("scoped item pages match whole-history projection before pagination", async () => {
+  const threadId = "test-thread";
+  const plan = (id: string, text: string) => ({ type: "plan" as const, id, text });
+  const other = { ...turn("other", 1), items: [plan("0", "other-0"), plan("1", "other-1")] };
+  const duplicate = { ...turn("target", 2), items: [plan("0", "duplicate-0")] };
+
+  for (let length = 0; length <= 5; length++) {
+    for (let pattern = 0; pattern < 2 ** length; pattern++) {
+      const items = Array.from({ length }, (_, index) => plan(String((pattern >> index) & 1), `target-${index}`));
+      const target = { ...turn("target", 0), items };
+      const cases = [
+        { turns: [target, other], turnId: "target" },
+        { turns: [target, other, duplicate], turnId: "target" },
+        { turns: [target, other, duplicate], turnId: undefined },
+      ];
+      for (const { turns, turnId } of cases) {
+        const handlers = createHistoryHandlers({ turns: async () => turns }, (entry) => entry);
+        const scoped = turnId ? turns.filter((entry) => entry.id === turnId) : turns;
+        const entries = scoped.flatMap((entry) =>
+          entry.items.map((item) => ({ turnId: entry.id, item, startedAtMs: null, completedAtMs: null })),
+        );
+        for (const direction of ["asc", "desc"] as const) {
+          const ordered = direction === "asc" ? entries : [...entries].reverse();
+          const cursors: Array<{ raw: unknown; model?: PositionCursor }> = [{ raw: undefined }, { raw: null }];
+          for (const [position, entry] of ordered.entries()) {
+            const id = entry.item.id;
+            const models = [
+              { id, pos: position }, { id, pos: position, incl: true }, { id },
+              { id, pos: (position + 1) % ordered.length }, { id, pos: ordered.length }, { id, pos: 0.5 },
+            ];
+            for (const model of models) cursors.push({ raw: cursorToken(model), model });
+            if (turnId) cursors.push({ raw: { type: "item", itemId: id }, model: { id } });
+          }
+
+          for (const limit of [1, 2, ordered.length + 1]) {
+            for (const { raw, model } of cursors) {
+              const page = await handlers.items({ threadId, turnId, sortDirection: direction, limit, cursor: raw });
+              expect(page).toEqual(legacyPage(entries, (entry) => entry.item.id, direction, limit, model));
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+test("scoped item pagination preserves cursor errors and their precedence", async () => {
+  const target = turn("target", 0);
+  const handlers = createHistoryHandlers({ turns: async () => [target] }, (entry) => entry);
+  const params = { threadId: "test-thread", turnId: target.id };
+  const cases = [
+    { params: { cursor: "" }, message: "thread/items/list.cursor 必须是非空字符串" },
+    { params: { cursor: "!!" }, message: "thread/items/list.cursor 无效" },
+    { params: { cursor: { type: "item", itemId: 0 } }, message: "cursor 锚点无效" },
+    { params: { cursor: cursorToken({ id: "absent", pos: 0 }) }, message: "分页游标已失效" },
+    { params: { cursor: { type: "item", itemId: "absent" } }, message: "分页游标已失效" },
+    { params: { cursor: "", turnId: "missing" }, message: "找不到 turn missing" },
+    { params: { cursor: "", turnId: "missing", limit: 0 }, message: "limit 必须是正整数" },
+  ];
+  for (const { params: overrides, message } of cases) {
+    await expect(handlers.items({ ...params, ...overrides })).rejects.toMatchObject({
+      code: ErrorCode.invalidParams,
+      message,
+    });
+  }
+});
+
+test("a scoped item page with a valid position reads only its anchor and page", async () => {
+  let reads = 0;
+  const items = Array.from({ length: 1_000 }, (_, index) => ({ type: "plan" as const, id: String(index), text: "" }));
+  const target = { ...turn("target", 0), items: new Proxy(items, {
+    get(target, property, receiver) {
+      if (typeof property === "string" && /^[0-9]+$/.test(property)) reads++;
+      return Reflect.get(target, property, receiver);
+    },
+  }) };
+  const handlers = createHistoryHandlers({ turns: async () => [target] }, (entry) => entry);
+  const limit = 3;
+  for (const [sortDirection, expected] of [
+    ["asc", ["501", "502", "503"]],
+    ["desc", ["498", "497", "496"]],
+  ] as const) {
+    reads = 0;
+    const page = await handlers.items({
+      threadId: "test-thread",
+      turnId: target.id,
+      cursor: cursorToken({ id: sortDirection === "asc" ? "500" : "499", pos: 500 }),
+      limit,
+      sortDirection,
+    });
+    expect(page.data.map((entry) => entry.item.id)).toEqual([...expected]);
+    expect(reads).toBeLessThanOrEqual(limit + 1);
+  }
+});

@@ -1,3 +1,4 @@
+import type { ThreadItem } from "../protocol/codex/v2/ThreadItem.ts";
 import type { ThreadItemEntry } from "../protocol/codex/v2/ThreadItemEntry.ts";
 import type { ThreadItemsListResponse } from "../protocol/codex/v2/ThreadItemsListResponse.ts";
 import type { ThreadTurnsListResponse } from "../protocol/codex/v2/ThreadTurnsListResponse.ts";
@@ -64,6 +65,10 @@ function paginate<T>(
   };
 }
 
+function itemEntry(turnId: string, item: ThreadItem): ThreadItemEntry {
+  return { turnId, item, startedAtMs: null, completedAtMs: null };
+}
+
 export function createHistoryHandlers(
   history: { turns(threadId: string, running: boolean, holderActive: boolean): Promise<readonly Turn[]> },
   summarizeTurn: (turn: Turn) => Turn,
@@ -98,9 +103,6 @@ export function createHistoryHandlers(
       const all = await turnsOf(threadId);
       const turns = turnId ? all.filter((turn) => turn.id === turnId) : all;
       if (turnId && turns.length === 0) throw RpcError.invalidParams(`找不到 turn ${turnId}`);
-      const entries: ThreadItemEntry[] = turns.flatMap((turn) =>
-        turn.items.map((item) => ({ turnId: turn.id, item, startedAtMs: null, completedAtMs: null })),
-      );
 
       let cursor: PositionCursor | undefined;
       const rawCursor = params.cursor;
@@ -112,6 +114,13 @@ export function createHistoryHandlers(
       } else {
         cursor = decodeCursor<PositionCursor>(rawCursor, "thread/items/list.cursor");
       }
+
+      if (turnId && turns.length === 1) {
+        const page = paginate(turns[0]!.items, (item) => item.id, direction, limit, cursor);
+        return { ...page, data: page.data.map((item) => itemEntry(turnId, item)) };
+      }
+
+      const entries = turns.flatMap((turn) => turn.items.map((item) => itemEntry(turn.id, item)));
       return paginate(entries, (entry) => entry.item.id, direction, limit, cursor);
     },
   };
