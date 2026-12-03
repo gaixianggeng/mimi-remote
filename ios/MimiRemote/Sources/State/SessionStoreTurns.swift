@@ -1820,13 +1820,12 @@ extension SessionStore {
         let foregroundSelectionLease = currentSelectionLease()
         let recoveryGeneration = beginRecoveryHistoryGeneration()
         let reconnectSessionID = appLifecycleSuspendedSessionID ?? networkSuspendedSessionID
-        appLifecycleSuspendedSessionID = nil
-        networkSuspendedSessionID = nil
         let waitingForTailcat = failedTailcatPathGeneration != nil && needsTailcatRouteForNetworkRecovery
         guard !isNetworkUnavailable, !waitingForTailcat else {
             // 路径或代理未就绪时保留会话，等到网络恢复后再发业务请求。
             if let reconnectSessionID, sessionsByID[reconnectSessionID] != nil {
                 networkSuspendedSessionID = reconnectSessionID
+                appLifecycleSuspendedSessionID = nil
             }
             if isNetworkUnavailable {
                 setStatusMessage(L10n.text("ui.the_network_is_unavailable_and_will_automatically_reconnect_682354fa"), presentation: .silent)
@@ -1888,10 +1887,9 @@ extension SessionStore {
               connectionTermination == nil,
               !appStore.requiresRePairing,
               !isNetworkUnavailable,
-              isSelectionLeaseCurrent(foregroundSelectionLease),
               let reconnectSessionID,
-              selectedSessionID == reconnectSessionID,
-              let session = sessionsByID[reconnectSessionID] else {
+              let session = sessionsByID[reconnectSessionID],
+              takeSuspendedWebSocket(for: reconnectSessionID, selection: foregroundSelectionLease) else {
             return
         }
         // 首屏已对账时合并旧状态，Item 明细继续按需补齐；读取失败仍需 full replay，不能静默

@@ -261,6 +261,71 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
         XCTAssertEqual(fixture.socket.connectedSessionIDs.count, connectsBeforeResume)
     }
 
+    func testNetworkRecoveryTakesOverInFlightForegroundReconnect() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue)
+        let store = fixture.store
+        await enterBackgroundWithSelectedSession(fixture)
+        let connectsBeforeRecovery = fixture.socket.connectedSessionIDs.count
+        fixture.client.historyPage = recoveredHistoryPage()
+        fixture.client.blocksHistory = true
+        let foregroundRecovery = Task { await store.resumeFromForeground() }
+        await waitUntil("回前台已开始加载历史") { fixture.client.blockedHistoryCount == 1 }
+        let foregroundGeneration = store.recoveryHistoryGeneration
+
+        store.applyNetworkReachabilityStatus(.init(sequence: 1, status: .unsatisfied))
+        store.applyNetworkReachabilityStatus(.init(sequence: 2, status: .satisfied))
+        let networkRecovery = store.networkRecoveryTask
+        await waitUntil("联网恢复已接管") { store.recoveryHistoryGeneration != foregroundGeneration }
+        fixture.client.releaseBlockedHistory()
+        await networkRecovery?.value
+        await foregroundRecovery.value
+
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        XCTAssertEqual(fixture.socket.connectedSessionIDs.count, connectsBeforeRecovery + 1)
+        XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, false)
+    }
+
+    func testReturningToListDuringNetworkRecoveryDiscardsSuspendedSubscription() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue)
+        let store = fixture.store
+        await enterBackgroundWithSelectedSession(fixture)
+        let connectsBeforeRecovery = fixture.socket.connectedSessionIDs.count
+        store.applyNetworkReachabilityStatus(.init(sequence: 1, status: .unsatisfied))
+        await store.resumeFromForeground()
+        fixture.client.blocksHistory = true
+        store.applyNetworkReachabilityStatus(.init(sequence: 2, status: .satisfied))
+        let recovery = store.networkRecoveryTask
+        await waitUntil("联网恢复已发起历史请求") { fixture.client.blockedHistoryCount == 1 }
+
+        store.returnToSessionList()
+        fixture.client.releaseBlockedHistory()
+        await recovery?.value
+
+        XCTAssertNil(store.selectedSessionID)
+        XCTAssertNil(store.connectedSessionID)
+        XCTAssertNil(store.networkSuspendedSessionID)
+        XCTAssertEqual(fixture.socket.connectedSessionIDs.count, connectsBeforeRecovery)
+    }
+
+    func testResetConnectionDuringForegroundRecoveryDiscardsSuspendedSubscription() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue)
+        let store = fixture.store
+        await enterBackgroundWithSelectedSession(fixture)
+        let connectsBeforeRecovery = fixture.socket.connectedSessionIDs.count
+        fixture.client.blocksHistory = true
+        let recovery = Task { await store.resumeFromForeground() }
+        await waitUntil("前台恢复已发起历史请求") { fixture.client.blockedHistoryCount == 1 }
+
+        store.resetConnectionForSettingsChange()
+        fixture.client.releaseBlockedHistory()
+        await recovery.value
+
+        XCTAssertEqual(store.selectedSessionID, fixture.session.id)
+        XCTAssertNil(store.connectedSessionID)
+        XCTAssertNil(store.appLifecycleSuspendedSessionID)
+        XCTAssertEqual(fixture.socket.connectedSessionIDs.count, connectsBeforeRecovery)
+    }
+
     func testForegroundResumeSupersedesInFlightNetworkReconnect() async {
         let fixture = makeFixture(status: SessionStatus.idle.rawValue)
         let store = fixture.store
@@ -327,6 +392,7 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
             logStore: LogStore(),
             clientFactory: { client },
             webSocketFactory: { socket },
+            networkPathStatusSource: TestNetworkPathStatusSource(initialStatus: .satisfied),
             sessionListSleep: sessionListSleep
         )
         // 本夹具从已加载过的会话回前台；首屏计时不能占用只用于列表退避的睡眠门闩。

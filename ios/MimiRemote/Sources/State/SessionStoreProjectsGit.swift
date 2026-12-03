@@ -1501,8 +1501,21 @@ extension SessionStore {
         }
     }
 
+    // 历史、列表请求挂起期间保留订阅意图，让后到的前台或联网恢复能接管。
+    // 只有仍持有同一选择的恢复任务，才在真正建立订阅前消费它。
+    func takeSuspendedWebSocket(for sessionID: SessionID, selection: SessionSelectionLease) -> Bool {
+        guard selection.sessionID == sessionID, isSelectionLeaseCurrent(selection),
+              appLifecycleSuspendedSessionID == sessionID || networkSuspendedSessionID == sessionID else {
+            return false
+        }
+        appLifecycleSuspendedSessionID = nil
+        networkSuspendedSessionID = nil
+        return true
+    }
+
     private func resumeNetworkTraffic(reloadWorkspaceCatalog: Bool, isCurrent: () -> Bool) async {
-        let reconnectSessionID = networkSuspendedSessionID
+        let selection = currentSelectionLease()
+        let reconnectSessionID = networkSuspendedSessionID ?? appLifecycleSuspendedSessionID
         let recoveryGeneration = beginRecoveryHistoryGeneration()
         if let reconnectSessionID,
            selectedSessionID == reconnectSessionID,
@@ -1512,7 +1525,7 @@ extension SessionStore {
                 generation: recoveryGeneration
             )
             guard isCurrent(), recoveryGeneration == recoveryHistoryGeneration else { return }
-            if selectedSessionID == reconnectSessionID {
+            if takeSuspendedWebSocket(for: reconnectSessionID, selection: selection) {
                 // 历史成功后只补状态；失败时用完整回放补齐。
                 connectWebSocket(
                     sessionsByID[reconnectSessionID] ?? session,
@@ -1522,7 +1535,6 @@ extension SessionStore {
                 )
             }
         }
-        networkSuspendedSessionID = nil
 
         await reconcilePersistedQueuedTurns()
         guard isCurrent() else { return }
