@@ -169,6 +169,7 @@ final class SessionStore: ObservableObject {
     @Published var errorMessageOrigin: SessionErrorOrigin = .userAction
     @Published var isRefreshingSelectedSession = false
     @Published var isUpdatingThreadGoal = false
+    var threadGoalOperationIDs: Set<UUID> = []
     @Published var threadGoalErrorMessage: String?
     @Published var appServerModelOptions: [CodexAppServerModelOption] = []
     @Published var appServerPermissionProfiles: [CodexAppServerPermissionProfileSummary] = []

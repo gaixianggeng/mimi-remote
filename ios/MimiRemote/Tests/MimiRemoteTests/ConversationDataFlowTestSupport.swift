@@ -528,6 +528,8 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     let sessionArchiveHandler: ((String, Bool) async throws -> Void)?
     let sessionForkResults: [String: Result<AgentSession, Error>]
     let threadGoalSetResults: [String: Result<ThreadGoal, Error>]
+    var threadGoalHandler: ((String) async throws -> ThreadGoal?)?
+    var clearThreadGoalHandler: ((String) async throws -> Void)?
     let sessionResponses: [String: SessionResponse]
     let messagesResult: [CodexHistoryMessage]
     let historyPages: [String: HistoryMessagesPage]
@@ -1285,6 +1287,16 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
             throw MockError.unimplemented
         }
         return response
+    }
+
+    func threadGoal(threadID: String) async throws -> ThreadGoal? {
+        guard let threadGoalHandler else { throw AgentAPIError.invalidResponse }
+        return try await threadGoalHandler(threadID)
+    }
+
+    func clearThreadGoal(threadID: String) async throws {
+        guard let clearThreadGoalHandler else { throw AgentAPIError.invalidResponse }
+        try await clearThreadGoalHandler(threadID)
     }
 
     func setThreadGoal(

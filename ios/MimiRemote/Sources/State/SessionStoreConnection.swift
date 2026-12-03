@@ -3033,8 +3033,7 @@ extension SessionStore {
         pendingUserInputRequestsBySessionID = [:]
         pendingUserInputFormStateCache.resetForSessionChange()
         deliveredRuntimeNotificationIDs = []
-        threadGoalErrorMessage = nil
-        isUpdatingThreadGoal = false
+        resetThreadGoalOperations()
         appServerModelOptions = []
         appServerModelOptionsLastRefresh = nil
         turnModelTasksByRuntime.values.forEach { $0.task.cancel() }
