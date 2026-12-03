@@ -553,6 +553,7 @@ struct RootView: View {
             needsTailcatRecoveryAfterBackground = false
         }
         guard !Task.isCancelled else { return .cancelled }
+        let preparesRuntime = recoverTailcat && sessionStore.canPrepareTailcatForegroundRuntime
         if recoverTailcat, !appStore.connectionStatus.isConnected, !sessionStore.isNetworkUnavailable,
            sessionStore.connectionTermination == nil, !appStore.requiresRePairing {
             // 列表恢复与验证并行；用户停在设备页时也能用新的网关结果结束等待。
@@ -560,7 +561,7 @@ struct RootView: View {
             await sessionStore.resumeFromForeground()
             _ = await verified
         } else {
-            await sessionStore.resumeFromForeground()
+            await sessionStore.resumeFromForeground(preparesForegroundRuntime: preparesRuntime)
         }
         return .completed
     }

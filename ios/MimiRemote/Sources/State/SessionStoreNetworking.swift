@@ -100,6 +100,7 @@ final class StaticNetworkPathStatusSource: NetworkPathStatusSource {
 }
 
 protocol SessionStoreAPIClient: FileImageReading {
+    func prepareForegroundRuntime() async throws -> String?
     func projects() async throws -> [AgentProject]
     func modelOptions() async throws -> [CodexAppServerModelOption]
     /// 发送准备只读取目标 Runtime；模型菜单仍使用无参数入口聚合全部目录。
@@ -201,6 +202,8 @@ protocol SessionStoreAPIClient: FileImageReading {
 }
 
 extension SessionStoreAPIClient {
+    func prepareForegroundRuntime() async throws -> String? { nil }
+
     /// 默认实现只服务单一 Runtime 的客户端与测试替身：没有路由表可写，也不声称知道 runtime。
     func rememberRuntimeRoute(_ runtimeProvider: String?, forSessionID sessionID: SessionID) {}
 

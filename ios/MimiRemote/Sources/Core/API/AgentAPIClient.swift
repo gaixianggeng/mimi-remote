@@ -576,9 +576,12 @@ struct AgentAPIClient {
         return response
     }
 
-    func appServerConfig(timeout: TimeInterval = 20) async throws -> CodexAppServerConfigResponse {
+    func appServerConfig(
+        timeout: TimeInterval = 20,
+        preferCodex: Bool = false
+    ) async throws -> CodexAppServerConfigResponse {
         try await request(
-            path: "/api/app-server/config",
+            path: preferCodex ? "/api/app-server/config?runtime=codex" : "/api/app-server/config",
             method: "GET",
             body: Optional<Data>.none,
             timeout: timeout

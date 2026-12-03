@@ -226,6 +226,7 @@ var appServerClaudeAllowedMethods = map[string]struct{}{
 }
 
 type appServerConfigResponse struct {
+	ConfigScope  string                   `json:"config_scope,omitempty"`
 	GatewayWSURL string                   `json:"gateway_ws_url"`
 	Runtime      appServerRuntimeMetadata `json:"runtime"`
 	Channels     []appServerChannel       `json:"channels,omitempty"`
@@ -519,20 +520,25 @@ func (r *Router) appServerConfigHandler(w http.ResponseWriter, req *http.Request
 		methodNotAllowed(w)
 		return
 	}
-	r.refreshClaudeBridgeProbeIfStale()
-	projectList := r.projects.List()
-	runtimeMeta := r.appServerRuntimeMetadata()
-	log.Printf("app-server config response remote=%s host=%s projects=%d transport=%s gateway_available=%t", requestRemoteHost(req), req.Host, len(projectList), runtimeMeta.Transport, runtimeMeta.GatewayAvailable)
-	writeJSON(w, http.StatusOK, appServerConfigResponse{
+	response := appServerConfigResponse{
 		GatewayWSURL: r.appServerGatewayURL(req),
-		Runtime:      runtimeMeta,
-		Channels:     r.appServerChannels(req),
-		Projects:     projectList,
+		Runtime:      r.appServerRuntimeMetadata(),
+		Projects:     r.projects.List(),
 		Policy: appServerPolicyMetadata{
 			AllowedMethods: appServerAllowedMethodList(),
 			ProjectsSource: "agentd_allowlist",
 		},
-	})
+	}
+	if req.URL.Query().Get("runtime") == appServerRuntimeCodexID && response.Runtime.GatewayAvailable {
+		// 只为已可用的首选 Codex 返回局部配置。否则同一次请求就返回完整发现供客户端降级。
+		response.ConfigScope = appServerRuntimeCodexID
+		response.Channels = []appServerChannel{r.codexAppServerChannel(req, true)}
+	} else {
+		r.refreshClaudeBridgeProbeIfStale()
+		response.Channels = r.appServerChannels(req)
+	}
+	log.Printf("app-server config response remote=%s host=%s projects=%d transport=%s gateway_available=%t", requestRemoteHost(req), req.Host, len(response.Projects), response.Runtime.Transport, response.Runtime.GatewayAvailable)
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (r *Router) appServerRuntimeMetadata() appServerRuntimeMetadata {
@@ -593,12 +599,9 @@ func (r *Router) appServerGatewayURLForRuntime(req *http.Request, runtimeID stri
 	return (&url.URL{Scheme: scheme, Host: host, Path: appServerGatewayPath, RawQuery: values.Encode()}).String()
 }
 
-func (r *Router) appServerChannels(req *http.Request) []appServerChannel {
-	// 方法白名单、能力与权限一律从 runtime 登记表取，channel 只补各自独有的运行态信息
-	// （探测结果、bridge 元数据、gateway 地址）。不要在 channel 里另写一份能力字面量。
+func (r *Router) codexAppServerChannel(req *http.Request, gatewayAvailable bool) appServerChannel {
 	codexSpec, _ := appServerRuntimeSpecFor(appServerRuntimeCodexID)
-	codexUpstream, _ := r.appServerUpstreamWebSocketURL()
-	channels := []appServerChannel{{
+	return appServerChannel{
 		ID:               codexSpec.ID,
 		RuntimeID:        codexSpec.ID,
 		Title:            "Codex",
@@ -607,15 +610,21 @@ func (r *Router) appServerChannels(req *http.Request) []appServerChannel {
 		Protocol:         "app_server_jsonrpc_ws",
 		Enabled:          true,
 		GatewayWSURL:     r.appServerGatewayURLForRuntime(req, codexSpec.ID),
-		GatewayAvailable: codexUpstream != "",
+		GatewayAvailable: gatewayAvailable,
 		Managed:          false,
 		Lifecycle:        "shared_ssh",
 		Methods:          appServerAllowedMethodListForRuntime(codexSpec.ID),
 		Capabilities:     codexSpec.Capabilities,
 		Policy:           codexSpec.Policy,
-	}}
-	if !r.cfg.Codex.IsEnabled() {
-		channels = channels[:0]
+	}
+}
+
+func (r *Router) appServerChannels(req *http.Request) []appServerChannel {
+	// 方法白名单、能力与权限一律从 runtime 登记表取，channel 只补各自独有的运行态信息。
+	var channels []appServerChannel
+	if r.cfg.Codex.IsEnabled() {
+		codexUpstream, _ := r.appServerUpstreamWebSocketURL()
+		channels = append(channels, r.codexAppServerChannel(req, codexUpstream != ""))
 	}
 	if r.cfg.Claude.Enabled {
 		claudeSpec, _ := appServerRuntimeSpecFor(appServerRuntimeClaudeID)

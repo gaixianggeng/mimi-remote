@@ -6,6 +6,52 @@ import XCTest
 /// 列表落地之后，晚到的列表快照不能盖掉状态点读。
 @MainActor
 final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
+    func testVerifiedTailcatForegroundPreparesCodexWhileFetchingProjects() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue)
+        let client = fixture.client
+        let store = fixture.store
+        let appStore = store.appStore
+        appStore.setTailcatExperimentModeEnabled(true)
+        appStore.setTailcatExperimentEndpoint("http://127.0.0.1:49152")
+        appStore.connectionStatus = .connected("Tailcat")
+        XCTAssertFalse(store.canPrepareTailcatForegroundRuntime, "Connected UI state alone is insufficient")
+        appStore.rememberVerifiedTailcatRoute()
+        XCTAssertTrue(store.canPrepareTailcatForegroundRuntime)
+        client.blocksProjects = true
+        client.blocksRuntimePreparation = true
+
+        let refresh = Task { await store.refreshAll(preparesForegroundRuntime: true) }
+        await waitUntil("工作区目录与 Codex 配置同时读取") {
+            client.blockedProjectsCount == 1 && client.blockedRuntimePreparationCount == 1
+        }
+        client.releaseBlockedProjects()
+        await waitUntil("Codex 配置仍在等待时工作区目录已更新") {
+            store.loadedWorkspaceCatalogScope == appStore.activeHostScope
+        }
+        XCTAssertTrue(client.listRuntimeProviders.isEmpty)
+        client.releaseBlockedRuntimePreparation()
+        await refresh.value
+
+        XCTAssertEqual(client.listRuntimeProviders.first, "codex")
+        appStore.setTailcatExperimentEndpoint("http://127.0.0.1:49153")
+        XCTAssertFalse(store.canPrepareTailcatForegroundRuntime, "The replacement route requires its own verification")
+    }
+
+    func testForegroundConfigTimeoutDoesNotImmediatelyFallBackToFullDiscovery() async {
+        let fixture = makeFixture(status: SessionStatus.idle.rawValue)
+        let appStore = fixture.store.appStore
+        appStore.setTailcatExperimentModeEnabled(true)
+        appStore.setTailcatExperimentEndpoint("http://127.0.0.1:49152")
+        appStore.connectionStatus = .connected("Tailcat")
+        appStore.rememberVerifiedTailcatRoute()
+        fixture.client.runtimePreparationError = URLError(.timedOut)
+
+        await fixture.store.refreshAll(preparesForegroundRuntime: true)
+
+        XCTAssertNotNil(fixture.store.errorMessage)
+        XCTAssertTrue(fixture.client.listRuntimeProviders.isEmpty)
+    }
+
     func testForegroundResumeWithPendingDetailsDoesNotReplayCoveredLifecycle() async {
         for runtime in ["claude", "codex"] {
             let fixture = makeFixture(status: SessionStatus.running.rawValue, runtimeProvider: runtime)
@@ -361,6 +407,15 @@ private final class ForegroundRecoveryOrderingClient: SessionStoreAPIClient {
     private(set) var listRuntimeProviders: [String] = []
     private(set) var historyRequestCount = 0
     private(set) var pointReadCount = 0
+    var blocksProjects = false
+    var blocksRuntimePreparation = false
+    var runtimePreparationError: Error?
+    private var blockedProjects: [CheckedContinuation<Void, Never>] = []
+    private var blockedRuntimePreparation: [CheckedContinuation<Void, Never>] = []
+
+    var blockedProjectsCount: Int { blockedProjects.count }
+    var blockedRuntimePreparationCount: Int { blockedRuntimePreparation.count }
+
     private var blockedLists: [CheckedContinuation<SessionsPage, Error>] = []
     private var blockedHistory: [CheckedContinuation<Void, Never>] = []
     private var blockedHistoryItems: [CheckedContinuation<HistoryTurnItemsPage, Error>] = []
@@ -402,7 +457,28 @@ private final class ForegroundRecoveryOrderingClient: SessionStoreAPIClient {
     }
 
     func projects() async throws -> [AgentProject] {
-        projectsResult
+        if blocksProjects { await withCheckedContinuation { blockedProjects.append($0) } }
+        return projectsResult
+    }
+
+    func prepareForegroundRuntime() async throws -> String? {
+        if let runtimePreparationError { throw runtimePreparationError }
+        if blocksRuntimePreparation { await withCheckedContinuation { blockedRuntimePreparation.append($0) } }
+        return "codex"
+    }
+
+    func releaseBlockedProjects() {
+        blocksProjects = false
+        let continuations = blockedProjects
+        blockedProjects = []
+        continuations.forEach { $0.resume() }
+    }
+
+    func releaseBlockedRuntimePreparation() {
+        blocksRuntimePreparation = false
+        let continuations = blockedRuntimePreparation
+        blockedRuntimePreparation = []
+        continuations.forEach { $0.resume() }
     }
 
     func sessions(projectID: String?, cursor: String?, limit: Int?) async throws -> [AgentSession] {

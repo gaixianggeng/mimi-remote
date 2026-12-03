@@ -94,6 +94,7 @@ final class AppServerRuntimeBundle {
 
     private let appServerRuntimeOrder: [String]
     private let appServerRuntimes: [String: CodexAppServerSessionRuntime]
+    private let foregroundConfigProvider: (() async throws -> CodexAppServerConfigResponse)?
 
     var codex: CodexAppServerSessionRuntime {
         appServerRuntimes["codex"]!
@@ -128,6 +129,9 @@ final class AppServerRuntimeBundle {
         harnessFactory: HarnessSessionClientFactory? = nil,
         routes: AppServerRuntimeRouteStore = AppServerRuntimeRouteStore()
     ) {
+        foregroundConfigProvider = {
+            try await AgentAPIClient(endpoint: endpoint, token: token).appServerConfig(preferCodex: true)
+        }
         let providers = RuntimeFeatureSupport.appServerRuntimeProviders
         var built: [String: CodexAppServerSessionRuntime] = [:]
         for provider in providers {
@@ -155,6 +159,7 @@ final class AppServerRuntimeBundle {
         transportFactory: (() -> CodexAppServerTransport)? = nil
     ) {
         let configProvider = suppliedConfigProvider ?? { preparedConfig }
+        foregroundConfigProvider = nil
         let transportFactory = transportFactory ?? { URLSessionCodexAppServerTransport() }
         let providers = RuntimeFeatureSupport.appServerRuntimeProviders
         var built: [String: CodexAppServerSessionRuntime] = [:]
@@ -181,8 +186,10 @@ final class AppServerRuntimeBundle {
         claudeRuntime: CodexAppServerSessionRuntime,
         additionalRuntimes: [String: CodexAppServerSessionRuntime] = [:],
         harness: HarnessSessionClient? = nil,
-        routes: AppServerRuntimeRouteStore = AppServerRuntimeRouteStore()
+        routes: AppServerRuntimeRouteStore = AppServerRuntimeRouteStore(),
+        foregroundConfigProvider: (() async throws -> CodexAppServerConfigResponse)? = nil
     ) {
+        self.foregroundConfigProvider = foregroundConfigProvider
         var built: [String: CodexAppServerSessionRuntime] = [
             "codex": codexRuntime,
             "claude": claudeRuntime
@@ -297,11 +304,23 @@ final class AppServerRuntimeBundle {
         }
     }
 
+    private struct ConfigRefreshResult {
+        let snapshot: CodexAppServerConfigResponse
+        let basis: ConfigGeneration
+    }
+
+    private struct ConfigRefresh {
+        let id: UUID
+        let prefersCodex: Bool
+        let task: Task<ConfigRefreshResult, Error>
+        let predecessor: Task<ConfigRefreshResult, Error>?
+    }
+
     private let configLock = NSLock()
     private var sharedConfig: CodexAppServerConfigResponse?
     private var installedGeneration: ConfigGeneration?
     private var isRetired = false
-    private var configRefreshTask: Task<CodexAppServerConfigResponse, Error>?
+    private var configRefresh: ConfigRefresh?
 
     private func currentConfigGeneration() async -> ConfigGeneration {
         var sequences: [String: UInt64] = [:]
@@ -317,8 +336,9 @@ final class AppServerRuntimeBundle {
         let generation = await currentConfigGeneration()
         let snapshot = await codex.configSnapshot()
         return configLock.withLock {
+            guard !isRetired else { return nil }
             guard let installedGeneration else {
-                guard generation.isInitialZero, let snapshot else {
+                guard generation.isInitialZero, let snapshot, snapshot.configScope == nil else {
                     return nil
                 }
                 self.installedGeneration = generation
@@ -386,37 +406,101 @@ final class AppServerRuntimeBundle {
 
     @discardableResult
     func readConfiguration() async throws -> CodexAppServerConfigResponse {
-        let basis = await currentConfigGeneration()
-        let (task, ownsRefresh) = try configLock.withLock {
-            guard !isRetired, !Task.isCancelled else { throw CancellationError() }
-            if let configRefreshTask { return (configRefreshTask, false) }
-            let task = Task {
-                try Task.checkCancellation()
-                return try await codex.ensureConfig(forceRefresh: true)
-            }
-            configRefreshTask = task
-            return (task, true)
+        try await refreshConfigurationSnapshot(preferCodex: false)
+    }
+
+    private func refreshConfigurationSnapshot(preferCodex: Bool) async throws -> CodexAppServerConfigResponse {
+        let refresh = try startConfigRefresh(preferCodex: preferCodex)
+        if preferCodex || !refresh.prefersCodex {
+            return try await configurationResult(refresh)
         }
-        guard ownsRefresh else { return try await task.value }
-        let refreshed: CodexAppServerConfigResponse
+
+        // 全量调用可复用旧主机返回的完整响应。局部查询失败或只返回 Codex 时，发一次自己的全量请求。
         do {
-            refreshed = try await task.value
+            let snapshot = try await configurationResult(refresh)
+            if snapshot.configScope == nil { return snapshot }
         } catch {
-            configLock.withLock {
-                if configRefreshTask == task { configRefreshTask = nil }
+            try Task.checkCancellation()
+        }
+        let fullRefresh = try startConfigRefresh(preferCodex: false, joinsPreferred: false)
+        return try await configurationResult(fullRefresh)
+    }
+
+    private func startConfigRefresh(preferCodex: Bool, joinsPreferred: Bool = true) throws -> ConfigRefresh {
+        try configLock.withLock {
+            guard !isRetired, !Task.isCancelled else { throw CancellationError() }
+            if let configRefresh, joinsPreferred || !configRefresh.prefersCodex { return configRefresh }
+            let predecessor = configRefresh?.task
+            let id = UUID()
+            let usesPreferredQuery = preferCodex && foregroundConfigProvider != nil
+            let task = Task {
+                defer { configLock.withLock { if configRefresh?.id == id { configRefresh = nil } } }
+                // 若又有一个局部请求抢先进入，先让它收尾，再创建全量查询，避免互相覆盖 Codex 配置。
+                if let predecessor { _ = await predecessor.result }
+                try Task.checkCancellation()
+                return try await fetchConfiguration(preferCodex: usesPreferredQuery)
             }
-            throw error
+            let refresh = ConfigRefresh(id: id, prefersCodex: usesPreferredQuery, task: task, predecessor: predecessor)
+            configRefresh = refresh
+            return refresh
         }
-        for (provider, runtime) in appServerRuntimes where provider != "codex" {
-            await runtime.installConfigSnapshot(refreshed)
+    }
+
+    private func configurationResult(_ refresh: ConfigRefresh) async throws -> CodexAppServerConfigResponse {
+        let result = try await refresh.task.value
+        try await checkConfigBasis(result.basis)
+        return result.snapshot
+    }
+
+    private func checkConfigBasis(_ basis: ConfigGeneration) async throws {
+        guard await currentConfigGeneration() == basis,
+              configLock.withLock({ !isRetired }), !Task.isCancelled else { throw CancellationError() }
+    }
+
+    private func fetchConfiguration(preferCodex: Bool) async throws -> ConfigRefreshResult {
+        let basis = await currentConfigGeneration()
+        let snapshot: CodexAppServerConfigResponse
+        if preferCodex, let foregroundConfigProvider {
+            snapshot = try await foregroundConfigProvider()
+            guard snapshot.configScope == nil || snapshot.configScope == "codex" else {
+                throw AgentAPIError.invalidResponse
+            }
+        } else {
+            snapshot = try await codex.fetchConfigSnapshot()
+            guard snapshot.configScope == nil else { throw AgentAPIError.invalidResponse }
         }
-        let settled = await currentConfigGeneration() == basis ? basis : nil
-        configLock.withLock {
-            installedGeneration = settled
-            sharedConfig = refreshed
-            if configRefreshTask == task { configRefreshTask = nil }
+        try await checkConfigBasis(basis)
+        let providers = snapshot.configScope == nil ? appServerRuntimeOrder : ["codex"]
+        for provider in providers {
+            guard let runtime = appServerRuntimes[provider], let generation = basis.sequences[provider],
+                  await runtime.installConfigSnapshot(snapshot, ifGenerationMatches: generation) else {
+                throw CancellationError()
+            }
         }
-        return refreshed
+        try await checkConfigBasis(basis)
+        if snapshot.configScope == nil {
+            try configLock.withLock {
+                guard !isRetired, !Task.isCancelled else { throw CancellationError() }
+                installedGeneration = basis
+                sharedConfig = snapshot
+            }
+        }
+        return ConfigRefreshResult(snapshot: snapshot, basis: basis)
+    }
+
+    /// 提前读取首选 Codex 通道的配置，实际网关连接由列表请求建立。
+    func prepareForegroundRuntime() async throws -> String? {
+        let config: CodexAppServerConfigResponse
+        if let cached = await cachedConfigIfStillValid() {
+            config = cached
+        } else if let cached = await codex.configSnapshot(), cached.configScope == "codex" {
+            config = cached
+        } else {
+            config = try await refreshConfigurationSnapshot(preferCodex: true)
+        }
+        try Task.checkCancellation()
+        guard configLock.withLock({ !isRetired }) else { throw CancellationError() }
+        return Self.channelAvailable(runtimeProvider: "codex", in: config) ? "codex" : nil
     }
 
     func prepareForHostActivation(handshakeTimeout: TimeInterval? = nil) async throws {
@@ -443,14 +527,15 @@ final class AppServerRuntimeBundle {
     func shutdownForHostSwitch() async {
         let refresh = configLock.withLock {
             isRetired = true
-            return configRefreshTask
+            return configRefresh
         }
-        refresh?.cancel()
-        await harness?.shutdownForHostSwitch()
+        refresh?.task.cancel()
+        refresh?.predecessor?.cancel()
         for provider in appServerRuntimeOrder {
             if let runtime = appServerRuntimes[provider] {
                 await runtime.shutdownForHostSwitch()
             }
         }
+        await harness?.shutdownForHostSwitch()
     }
 }

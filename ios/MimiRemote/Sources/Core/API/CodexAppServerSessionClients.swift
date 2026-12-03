@@ -314,6 +314,10 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         self.init(bundle: AppServerRuntimeBundle(codexRuntime: codexRuntime, claudeRuntime: claudeRuntime))
     }
 
+    func prepareForegroundRuntime() async throws -> String? {
+        try await bundle.prepareForegroundRuntime()
+    }
+
     func projects() async throws -> [AgentProject] { try await codexClient.projects() }
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse {
         try await codexClient.capabilities(path: path, forceReload: forceReload)
