@@ -13,7 +13,7 @@
 | 托管中转激活 | 启用 → 后台准备 → 完成/失败。撤销在进行中请求取消，已完成时检查代次并恢复原线路。状态查询复用操作标识。 | `internal/httpapi/tailcat_activation{,_rollback}.go` 的 `tailcatActivationHandler/tailcatActivationRollbackHandler` |
 | Tailcat sidecar | 启动 → 等控制端点就绪 → 保活。异常退出 → 退避重启。停机切断监听并退役旧进程。短期配对节点由代次和 TTL 回收。 | `internal/httpapi/tailcat_sidecar{,_restart}.go`，`experiments/tailcat/internal/managed/manager.go` 的 `StartPairing/schedulePairExpiryLocked/Reset/Close` |
 | Tailcat 转发 | 确认现有隧道健康 → 建连。故障使同代连接共享恢复并关闭旧引擎。重拨只发生在开始转发之前。停机排空恢复。 | `experiments/tailcat/internal/tunnel/forwarder{,_recovery}.go` 的 `proxy/recoverClient/rebuildClient/Close` |
-| Codex 启动与生命周期 | 按本机 socket、Windows 受管 WebSocket 或 SSH 选择传输。就绪请求共享启动。退出或超时回收进程和代理，下一请求重新探测。 | `internal/appserver/{shared_local,managed_websocket,ssh}.go` 的 `EnsureReady/runReadyFlight/Shutdown` |
+| Codex 启动与生命周期 | 按本机 socket、Windows 受管 WebSocket 或 SSH 选择传输。就绪请求共享启动。退出或超时回收进程和代理，下一请求重新探测。Windows 停机共享终止动作，每次等待独立观察进程退出。 | `internal/appserver/{shared_local,managed_websocket,ssh}.go` 的 `EnsureReady/runReadyFlight/Shutdown` |
 | Codex 网关连接 | 探测后登记 broker，按接管代次发布 sink，旧连接退出不能清除新连接。空闲回收与占位、加载进度、审批及接管状态交互。 | `internal/httpapi/appserver_gateway_broker.go` 的 `registerCodexGatewayBroker/attach/detach/sweep` |
 | Codex 回合、订阅与官方队列 | 启动/恢复请求先保活，确认回合后转活跃，终态触发延迟退订。排队 ACK 结算 RPC，匹配用户消息事件将保活交给活跃回合。最后一个保活原因结束触发退订复核。新页面等待旧退订 ACK。 | `internal/httpapi/appserver_gateway_broker{,_subscriptions}.go` 的 `trackClientFrameForward/observeLifecycle/trackQueuedTurn/releaseIdleThreadSubscriptions` |
 | Codex 请求、列表及历史分页 | 请求进入跟踪表，响应被认领后可能等待根目录探测。提交前复核请求和连接身份。超时回收并保留迟到响应识别。游标绑定上下文、预算和期限。 | `internal/httpapi/appserver_gateway_thread_list_tx.go` 的 `claimUpstreamResponse/processPendingThreadListResponse`，`appserver_gateway_threads.go`，`appserver_gateway_history_continuation.go` |
