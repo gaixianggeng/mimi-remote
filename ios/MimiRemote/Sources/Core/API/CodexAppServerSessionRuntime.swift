@@ -212,6 +212,7 @@ actor CodexAppServerSessionRuntime {
     /// 丢弃配置的次数。Bundle 用它判断共享快照是否还有效：daemon 重载可能只让其中一个
     /// Runtime 断线，而能力判断读的是同一份 channels，所以任一端失效都要让另一个也重读。
     private(set) var configInvalidationSequence: UInt64 = 0
+    private(set) var isRetired = false
     var connection: CodexAppServerConnection?
     var connectionAttempt: CodexAppServerConnectionAttempt?
     var connectionAttemptWaiters: [UUID: CheckedContinuation<CodexAppServerPreparedConnection, Error>] = [:]
@@ -481,6 +482,9 @@ actor CodexAppServerSessionRuntime {
     /// 主机切换结束或候选验证失败时显式释放连接和 pump。
     /// 不能只依赖 deinit，否则短时间内可能同时残留多条业务 WebSocket。
     func shutdownForHostSwitch() async {
+        guard !isRetired else { return }
+        isRetired = true
+        invalidateConfigSnapshot()
         threadPermissionUpdateTasks.values.forEach { $0.task.cancel() }
         threadPermissionUpdateTasks.removeAll()
         await cancelConnectionAttempt()
@@ -3694,11 +3698,13 @@ actor CodexAppServerSessionRuntime {
     }
 
     func ensureConfig(forceRefresh: Bool = false) async throws -> CodexAppServerConfigResponse {
+        try checkConnectionLifetime()
         if let config, !forceRefresh {
             return config
         }
-        let next = try await configProvider()
-        config = next
+        let generation = configInvalidationSequence
+        let next = try await fetchConfigSnapshot()
+        guard installConfigSnapshot(next, ifGenerationMatches: generation) else { throw CancellationError() }
         return next
     }
 

@@ -115,7 +115,11 @@ final class SessionStore: ObservableObject {
     @Published var selectedProjectID: String?
     @Published var selectedSessionID: String? {
         didSet {
-            if selectedSessionID != oldValue { invalidateNativePromptSuggestion() }
+            if selectedSessionID != oldValue {
+                if appLifecycleSuspendedSessionID == oldValue { appLifecycleSuspendedSessionID = nil }
+                if networkSuspendedSessionID == oldValue { networkSuspendedSessionID = nil }
+                invalidateNativePromptSuggestion()
+            }
         }
     }
     /// 路由只监听明确的导航提交，不再把后台数据更新等同于“打开会话”。

@@ -1396,7 +1396,6 @@ extension SessionStore {
         let previousStatus = networkReachabilityStatus
         networkReachabilityStatus = status
         networkPathGeneration += 1
-        let generation = networkPathGeneration
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
 
@@ -1424,9 +1423,20 @@ extension SessionStore {
               !appStore.requiresRePairing else {
             return
         }
-        // unknown 是 NWPathMonitor 首次回调前的正常状态；只有已经存在传输错误或挂起会话时
-        // 才复用现有单次恢复任务，避免健康冷启动额外刷新，也不引入常驻 timer。
+        // unknown 是 NWPathMonitor 首次回调前的正常状态；健康冷启动不重复刷新。
+        scheduleNetworkRecovery()
+    }
+
+    var needsTailcatRouteForNetworkRecovery: Bool {
+        appStore.isConfigured && appStore.isTailcatExperimentModeEnabled
+            && appStore.tailcatExperimentEndpoint == nil && tailcatExperimentController != nil
+            && inFlightConnectionChangeGeneration == nil
+    }
+
+    func scheduleNetworkRecovery() {
+        networkRecoveryTask?.cancel()
         setStatusMessage(L10n.text("ui.the_network_has_been_restored_and_is_reconnecting"))
+        let generation = networkPathGeneration
         let hostScope = appStore.activeHostScope
         networkRecoveryTask = Task { [weak self] in
             await self?.recoverAfterNetworkBecameAvailable(
@@ -1467,17 +1477,45 @@ extension SessionStore {
         pathGeneration: Int,
         hostScope: HostScope
     ) async {
-        guard pathGeneration == networkPathGeneration,
-              hostScope == appStore.activeHostScope,
-              networkReachabilityStatus == .satisfied,
-              !isAppInBackground,
-              connectionTermination == nil,
-              !appStore.requiresRePairing else {
-            return
+        func isCurrent() -> Bool {
+            !Task.isCancelled && pathGeneration == networkPathGeneration
+                && hostScope == appStore.activeHostScope && networkReachabilityStatus == .satisfied
+                && !isAppInBackground && connectionTermination == nil && !appStore.requiresRePairing
+        }
+        guard isCurrent() else { return }
+
+        let repairedTailcat = needsTailcatRouteForNetworkRecovery
+        if repairedTailcat, let controller = tailcatExperimentController {
+            let ready = await controller.recoverMissingRouteAfterNetworkChange(appStore: appStore)
+            guard ready, isCurrent() else { return }
         }
 
-        let reconnectSessionID = networkSuspendedSessionID
+        async let verified = verifyRecoveredTailcatRoute(ifNeeded: repairedTailcat)
+        await resumeNetworkTraffic(reloadWorkspaceCatalog: repairedTailcat) { isCurrent() }
+        await verified
+    }
+
+    private func verifyRecoveredTailcatRoute(ifNeeded: Bool) async {
+        if ifNeeded {
+            _ = await appStore.preflightConnection()
+        }
+    }
+
+    // 历史、列表请求挂起期间保留订阅意图，让后到的前台或联网恢复能接管。
+    // 只有仍持有同一选择的恢复任务，才在真正建立订阅前消费它。
+    func takeSuspendedWebSocket(for sessionID: SessionID, selection: SessionSelectionLease) -> Bool {
+        guard selection.sessionID == sessionID, isSelectionLeaseCurrent(selection),
+              appLifecycleSuspendedSessionID == sessionID || networkSuspendedSessionID == sessionID else {
+            return false
+        }
+        appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
+        return true
+    }
+
+    private func resumeNetworkTraffic(reloadWorkspaceCatalog: Bool, isCurrent: () -> Bool) async {
+        let selection = currentSelectionLease()
+        let reconnectSessionID = networkSuspendedSessionID ?? appLifecycleSuspendedSessionID
         let recoveryGeneration = beginRecoveryHistoryGeneration()
         if let reconnectSessionID,
            selectedSessionID == reconnectSessionID,
@@ -1486,38 +1524,28 @@ extension SessionStore {
                 sessionID: reconnectSessionID,
                 generation: recoveryGeneration
             )
-            guard pathGeneration == networkPathGeneration,
-                  hostScope == appStore.activeHostScope,
-                  networkReachabilityStatus == .satisfied,
-                  !isAppInBackground else {
-                return
+            guard isCurrent(), recoveryGeneration == recoveryHistoryGeneration else { return }
+            if takeSuspendedWebSocket(for: reconnectSessionID, selection: selection) {
+                // 历史成功后只补状态；失败时用完整回放补齐。
+                connectWebSocket(
+                    sessionsByID[reconnectSessionID] ?? session,
+                    isReconnectAttempt: true,
+                    replayBufferedEvents: !didReconcileHistorySnapshot,
+                    allowNonRunning: true
+                )
             }
-            // 恢复事件按 path generation 去重。历史成功后只补状态；失败时完整回放内容兜底。
-            connectWebSocket(
-                sessionsByID[reconnectSessionID] ?? session,
-                isReconnectAttempt: true,
-                replayBufferedEvents: !didReconcileHistorySnapshot,
-                allowNonRunning: true
-            )
         }
 
         await reconcilePersistedQueuedTurns()
-        guard pathGeneration == networkPathGeneration,
-              hostScope == appStore.activeHostScope,
-              networkReachabilityStatus == .satisfied,
-              !isAppInBackground else {
-            return
-        }
+        guard isCurrent() else { return }
         ensureAllQueuedSessionMonitoring()
 
-        guard pathGeneration == networkPathGeneration,
-              hostScope == appStore.activeHostScope,
-              networkReachabilityStatus == .satisfied,
-              connectionTermination == nil,
-              !appStore.requiresRePairing,
-              selectedProjectID != nil else {
+        if reloadWorkspaceCatalog, loadedWorkspaceCatalogScope != appStore.activeHostScope {
+            // 离线启动尚未加载工作区。连接恢复后补齐首屏和会话库。
+            await refreshUntilLoaded(maxWait: 10, autoAttach: true)
             return
         }
+        guard selectedProjectID != nil else { return }
         // 可见轮询在离线期间不会发 REST；恢复后补一次轻量刷新，不等待原轮询 sleep 到期。
         await refreshSelectedProjectSessions(showLoading: false)
     }

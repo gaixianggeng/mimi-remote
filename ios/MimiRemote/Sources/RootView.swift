@@ -87,6 +87,7 @@ struct RootView: View {
     @State private var notificationRouteAlertMessage: String?
     @State private var hasCompletedInitialBootstrap = false
     @State private var workbenchRouteRevision: UInt64 = 0
+    @State private var deferredStartupSelectionRevision: UInt64?
     @State private var activeRestorationProfileID: String?
     /// 严格表示“后台之后还欠一次 Tailcat 健康恢复”；它不再是通知闸门的条件，
     /// 只保证下一次进入前台仍会重试恢复。
@@ -176,6 +177,7 @@ struct RootView: View {
             AppDiagnostics.record(stage: .lifecycle, result: .started, reason: .startup)
             AppDiagnostics.maintain()
             restoreActiveHostNavigationIfNeeded()
+            let startupRouteRevision = workbenchRouteRevision
             // 冷启动时场景可能已经激活而 onChange 不再触发；先把当前前台状态登记进闸门镜像。
             foregroundResume.observeScene(active: scenePhase == .active)
             defer { hasCompletedInitialBootstrap = true }
@@ -194,9 +196,24 @@ struct RootView: View {
                 guard !appStore.hasNoConfiguredHost else { return }
             }
 #endif
-            // Tailcat 本地转发必须先于首批 REST/WebSocket client 建立；关闭实验时此调用立即返回。
-            let tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore, forStartup: true)
-            guard !tailcatExperimentController.isEnabled || tailcatReady else { return }
+            // 已知离线时由网络恢复事件启动 Tailcat；本地转发就绪后才发业务请求。
+            if tailcatExperimentController.isEnabled, sessionStore.isNetworkUnavailable {
+                deferredStartupSelectionRevision = startupRouteRevision
+                return
+            }
+            let startupHost = appStore.activeHostScope
+            let startupPathGeneration = sessionStore.networkPathGeneration
+            var tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore, forStartup: true)
+            if !tailcatReady, sessionStore.needsTailcatRouteForNetworkRecovery,
+               startupHost == appStore.activeHostScope, startupPathGeneration != sessionStore.networkPathGeneration,
+               sessionStore.networkReachabilityStatus == .satisfied, !Task.isCancelled {
+                // 联网事件与冷启动可能共用一次失败的准备。新路径可用时补一次。
+                tailcatReady = await tailcatExperimentController.prepareRoute(appStore: appStore, forStartup: true)
+            }
+            guard !tailcatExperimentController.isEnabled || tailcatReady else {
+                deferredStartupSelectionRevision = startupRouteRevision
+                return
+            }
 #if targetEnvironment(macCatalyst)
             // Catalyst 先完成本机选路，再创建首批 REST/WebSocket client；否则并行 bootstrap
             // 可能已经拿 Tailscale 地址建好 runtime，导致本次启动无法真正切到 loopback。
@@ -208,6 +225,17 @@ struct RootView: View {
             hasCompletedInitialBootstrap = true
             _ = await verified
 #endif
+        }
+        .task(id: deferredStartupSelectionIsReady) {
+            guard deferredStartupSelectionIsReady, let revision = deferredStartupSelectionRevision else { return }
+            defer {
+                if !Task.isCancelled { deferredStartupSelectionRevision = nil }
+            }
+            await restoreStartupSelection(
+                requestedRoute: workbenchRoute,
+                requestedRouteRevision: revision,
+                requestedSnapshot: decodedSessionRestoreSnapshot
+            )
         }
         .task(id: lockScreenApprovalRoutingTaskID) {
             guard let delivery = notificationResponseAdapter.approvalInbox.pending else { return }
@@ -395,7 +423,8 @@ struct RootView: View {
     private var lockScreenApprovalRoutingTaskID: LockScreenApprovalRoutingTaskID {
         LockScreenApprovalRoutingTaskID(
             closedReason: notificationRoutingGate.closedReason,
-            pending: notificationResponseAdapter.approvalInbox.pending
+            pending: notificationResponseAdapter.approvalInbox.pending,
+            tailcatRouteMissing: sessionStore.needsTailcatRouteForNetworkRecovery
         )
     }
 
@@ -406,13 +435,30 @@ struct RootView: View {
         return hasCompletedInitialBootstrap ? .settled : .startup
     }
 
+    private var deferredStartupSelectionIsReady: Bool {
+        deferredStartupSelectionRevision == workbenchRouteRevision
+            && workbenchRoute.detailSessionID != nil && scenePhase == .active && !sessionStore.isLoading
+            && sessionStore.loadedWorkspaceCatalogScope == appStore.activeHostScope
+    }
+
     private func bootstrapAndRestoreSelection() async {
         let requestedRoute = workbenchRoute
         let requestedRouteRevision = workbenchRouteRevision
         let requestedSnapshot = decodedSessionRestoreSnapshot
         await sessionStore.bootstrap()
+        await restoreStartupSelection(
+            requestedRoute: requestedRoute,
+            requestedRouteRevision: requestedRouteRevision,
+            requestedSnapshot: requestedSnapshot
+        )
+    }
 
-        guard workbenchRoute == requestedRoute,
+    private func restoreStartupSelection(
+        requestedRoute: WorkbenchRestorationRoute,
+        requestedRouteRevision: UInt64,
+        requestedSnapshot: SessionRestoreSnapshot?
+    ) async {
+        guard !Task.isCancelled, workbenchRoute == requestedRoute,
               workbenchRouteRevision == requestedRouteRevision else {
             return
         }
@@ -427,7 +473,7 @@ struct RootView: View {
 
         let restoreLease = sessionStore.currentSelectionLease()
         let restoredSession = await sessionStore.resolveSessionForRestore(requestedSnapshot)
-        guard workbenchRoute == requestedRoute,
+        guard !Task.isCancelled, workbenchRoute == requestedRoute,
               workbenchRouteRevision == requestedRouteRevision,
               sessionStore.isSelectionLeaseCurrent(restoreLease) else {
             return
@@ -477,6 +523,11 @@ struct RootView: View {
         if recoverTailcat {
             let scope = appStore.activeHostScope
             let credentials = appStore.credentialLifecycleGeneration
+            let pathGeneration = sessionStore.networkPathGeneration
+            if sessionStore.needsTailcatRouteForNetworkRecovery, sessionStore.isNetworkUnavailable {
+                await sessionStore.resumeFromForeground(failedTailcatPathGeneration: pathGeneration)
+                return .tailcatUnavailable
+            }
             let tailcatReady = await tailcatExperimentController
                 .recoverRouteFromForeground(appStore: appStore)
             guard !Task.isCancelled else { return .cancelled }
@@ -495,14 +546,14 @@ struct RootView: View {
                         appStore.lastError = message
                     }
                 }
-                // 保留 needsTailcatRecoveryAfterBackground，下一次 .active 继续重试。
-                // Tailcat 未就绪时 endpoint 被锁到不可用的 loopback，恢复只会本机失败。
-                await sessionStore.resumeFromForeground()
+                // 网络恢复事件会重建代理，下一次回前台也会检查线路。
+                await sessionStore.resumeFromForeground(failedTailcatPathGeneration: pathGeneration)
                 return .tailcatUnavailable
             }
             needsTailcatRecoveryAfterBackground = false
         }
         guard !Task.isCancelled else { return .cancelled }
+        let preparesRuntime = recoverTailcat && sessionStore.canPrepareTailcatForegroundRuntime
         if recoverTailcat, !appStore.connectionStatus.isConnected, !sessionStore.isNetworkUnavailable,
            sessionStore.connectionTermination == nil, !appStore.requiresRePairing {
             // 列表恢复与验证并行；用户停在设备页时也能用新的网关结果结束等待。
@@ -510,7 +561,7 @@ struct RootView: View {
             await sessionStore.resumeFromForeground()
             _ = await verified
         } else {
-            await sessionStore.resumeFromForeground()
+            await sessionStore.resumeFromForeground(preparesForegroundRuntime: preparesRuntime)
         }
         return .completed
     }
@@ -636,7 +687,8 @@ struct RootView: View {
         guard sessionStore.notificationNavigation.isCurrent(intent) else { return .handled }
         // 恢复失败只对发生失败的那台 Mac 生效；用户切到别的 Mac 后不再用旧结论拦通知。
         if let resumeOutcome = foregroundResume.outcome(forActiveProfileID: appStore.activeConnectionProfileID),
-           resumeOutcome.blocksNotificationRouting {
+           resumeOutcome.blocksNotificationRouting,
+           resumeOutcome != .tailcatUnavailable || sessionStore.needsTailcatRouteForNetworkRecovery {
             NotificationRouteDiagnostics.record(
                 stage: NotificationRouteDiagnostics.Stage.sessionOpen,
                 outcome: "deferred",
@@ -1048,6 +1100,7 @@ private struct NotificationRouteTaskID: Equatable {
 private struct LockScreenApprovalRoutingTaskID: Equatable {
     let closedReason: NotificationRoutingGate.ClosedReason?
     let pending: LockScreenApprovalDelivery?
+    let tailcatRouteMissing: Bool
 }
 
 private struct SessionListPollingTaskID: Equatable {

@@ -625,6 +625,20 @@ final class TailcatExperimentController: ObservableObject {
         return ready
     }
 
+    func recoverMissingRouteAfterNetworkChange(appStore: AppStore) async -> Bool {
+        if case .usingTemporaryRoute(.customTailcat) = state {
+            return await useFreeRouteOnce(appStore: appStore)
+        }
+        if let profile = appStore.activeConnectionProfile, profile.connectionRoute.isManaged,
+           !address.isEmpty,
+           address == (try? tokenStore.loadFreeTailcatAddress(profileID: profile.id)),
+           address != (try? tokenStore.loadTailcatAddress(profileID: profile.id)) {
+            // 前台重建失败会发布 .failed，此时地址仍指向本次选用的免费线路。
+            return await useFreeRouteOnce(appStore: appStore)
+        }
+        return await prepareRoute(appStore: appStore, forStartup: true)
+    }
+
     /// 本地监听与 Tailcat 引擎都可用时复用线路，避免前台切换打断健康连接。
     /// DiscoPing 不经过 loopback 监听，不能单独证明 App 仍能连接本地代理。
     @discardableResult

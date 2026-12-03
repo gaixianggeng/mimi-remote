@@ -64,6 +64,7 @@ final class AppStore: ObservableObject {
     var activeRouteEndpoint: String?
     var isTailcatExperimentModeEnabled = false
     var tailcatExperimentEndpoint: String?
+    var verifiedTailcatRoute: (generation: Int, credential: String)?
     private(set) var activeRuntimeBundle: AppServerRuntimeBundle? {
         didSet {
             if let activeRuntimeBundle, activeRuntimeBundle !== oldValue {
@@ -905,6 +906,7 @@ final class AppStore: ObservableObject {
         }
         // prepare 已对这组凭据验证过 version、config 和 gateway 初始化，提交成功就是「已连接」。
         // 不在这里改写的话，上一轮配对失败留下的 .failed 会被新连接继承，会话页整页报旧错误（#730）。
+        rememberVerifiedTailcatRoute()
         connectionStatus = .connected(activeConnectionRoute.statusTitle)
         lastError = nil
         HostSwitchSignpost.event("host_commit")
@@ -1345,6 +1347,7 @@ final class AppStore: ObservableObject {
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
                 // 身份校验必须先于发布 active route；否则 DNSName 被复用时会短暂连接到错误主机。
                 activateConnectionRoute(candidate.route, endpoint: candidate.endpoint)
+                rememberVerifiedTailcatRoute()
                 connectionTermination = nil
                 connectionStatus = .connected(candidate.route.statusTitle)
                 lastError = nil

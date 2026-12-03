@@ -1,6 +1,25 @@
 import Foundation
 
 extension CodexAppServerSessionRuntime {
+    func checkConnectionLifetime() throws {
+        guard !isRetired, !Task.isCancelled else { throw CancellationError() }
+    }
+
+    func fetchConfigSnapshot() async throws -> CodexAppServerConfigResponse {
+        try checkConnectionLifetime()
+        let snapshot = try await configProvider()
+        try checkConnectionLifetime()
+        return snapshot
+    }
+
+    func installConfigSnapshot(_ snapshot: CodexAppServerConfigResponse, ifGenerationMatches generation: UInt64) -> Bool {
+        guard !isRetired, configInvalidationSequence == generation, !Task.isCancelled else { return false }
+        // 选中会话可能已经读到同代次的完整配置，迟到的局部发现不能覆盖它。
+        if snapshot.configScope != nil, let config, config.configScope == nil { return true }
+        installConfigSnapshot(snapshot)
+        return true
+    }
+
     /// `handshakeTimeout` 只用于这次新建连接的 initialize，不改变之后请求的超时（#801）。
     func ensureConnection(handshakeTimeout: TimeInterval? = nil) async throws -> CodexAppServerConnection {
         if let connection {

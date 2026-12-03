@@ -1795,7 +1795,10 @@ extension SessionStore {
         setWebSocketStatus(.disconnected)
     }
 
-    func resumeFromForeground() async {
+    func resumeFromForeground(
+        failedTailcatPathGeneration: Int? = nil,
+        preparesForegroundRuntime: Bool = false
+    ) async {
 #if DEBUG
         guard !isDebugWorkbenchUISeedActive else {
             return
@@ -1817,14 +1820,20 @@ extension SessionStore {
         let foregroundSelectionLease = currentSelectionLease()
         let recoveryGeneration = beginRecoveryHistoryGeneration()
         let reconnectSessionID = appLifecycleSuspendedSessionID ?? networkSuspendedSessionID
-        appLifecycleSuspendedSessionID = nil
-        networkSuspendedSessionID = nil
-        guard !isNetworkUnavailable else {
-            // 前台恢复时已知离线就不发 10 秒 REST 重试；把会话交还给 NWPath 恢复事件。
+        let waitingForTailcat = failedTailcatPathGeneration != nil && needsTailcatRouteForNetworkRecovery
+        guard !isNetworkUnavailable, !waitingForTailcat else {
+            // 路径或代理未就绪时保留会话，等到网络恢复后再发业务请求。
             if let reconnectSessionID, sessionsByID[reconnectSessionID] != nil {
                 networkSuspendedSessionID = reconnectSessionID
+                appLifecycleSuspendedSessionID = nil
             }
-            setStatusMessage(L10n.text("ui.the_network_is_unavailable_and_will_automatically_reconnect_682354fa"), presentation: .silent)
+            if isNetworkUnavailable {
+                setStatusMessage(L10n.text("ui.the_network_is_unavailable_and_will_automatically_reconnect_682354fa"), presentation: .silent)
+            } else if waitingForTailcat, let failedTailcatPathGeneration,
+                      failedTailcatPathGeneration != networkPathGeneration, networkReachabilityStatus == .satisfied {
+                // 前台探测仍在等待时到达的联网事件，已被后台状态挡住。退出后台后补上这一次恢复。
+                scheduleNetworkRecovery()
+            }
             return
         }
         var recoveryHistory: Task<Bool, Never>?
@@ -1848,7 +1857,7 @@ extension SessionStore {
         }
         // 回前台同样可能赶上 gateway 还没恢复；做几秒的高频重试，避免单次失败后又卡到下次切换。
         // 正常情况下首次 refreshAll 就成功（errorMessage 为 nil），立即返回，不会有额外开销。
-        await refreshUntilLoaded(maxWait: 10, autoAttach: false)
+        await refreshUntilLoaded(maxWait: 10, autoAttach: false, preparesForegroundRuntime: preparesForegroundRuntime)
         guard !Task.isCancelled, !isAppInBackground else {
             // 并行的恢复历史不继承本任务的取消。撤掉本代 job，迟到响应才不会在后台落地。
             recoveryHistory?.cancel()
@@ -1874,13 +1883,13 @@ extension SessionStore {
         guard !Task.isCancelled, !isAppInBackground else { return }
         ensureAllQueuedSessionMonitoring()
 
-        guard connectionTermination == nil,
+        guard recoveryGeneration == recoveryHistoryGeneration,
+              connectionTermination == nil,
               !appStore.requiresRePairing,
               !isNetworkUnavailable,
-              isSelectionLeaseCurrent(foregroundSelectionLease),
               let reconnectSessionID,
-              selectedSessionID == reconnectSessionID,
-              let session = sessionsByID[reconnectSessionID] else {
+              let session = sessionsByID[reconnectSessionID],
+              takeSuspendedWebSocket(for: reconnectSessionID, selection: foregroundSelectionLease) else {
             return
         }
         // 首屏已对账时合并旧状态，Item 明细继续按需补齐；读取失败仍需 full replay，不能静默
