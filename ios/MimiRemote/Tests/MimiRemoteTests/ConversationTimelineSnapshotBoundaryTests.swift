@@ -40,6 +40,73 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         XCTAssertEqual(snapshot.rows.count, 1)
     }
 
+    func testStreamingTailReuseMatchesFreshProjectionAcrossScopeRevisionGap() throws {
+        let store = ConversationStore()
+        store.activate(profileID: "profile")
+        let sessionID = "thread"
+        store.replaceHistorySnapshot([Self.history(id: "older", content: "Previous", createdAt: -7200)], sessionID: sessionID)
+        store.applyAssistantDelta(
+            AgentDelta(text: "First", role: .assistant, kind: .message),
+            metadata: Self.metadata(sequence: 1, revision: 1),
+            fallbackSessionID: sessionID
+        )
+        let cache = ConversationTimelineItemCache()
+        let initial = cache.snapshot(from: store.timelineSource(for: sessionID))
+        XCTAssertFalse(initial.timestampSeparators.isEmpty)
+
+        store.appendUser("Other thread", sessionID: "other")
+        store.applyAssistantDelta(
+            AgentDelta(text: " and second", role: .assistant, kind: .message),
+            metadata: Self.metadata(sequence: 2, revision: 2),
+            fallbackSessionID: sessionID
+        )
+        store.resetLiveTranscript(sessionID: sessionID)
+
+        let source = store.timelineSource(for: sessionID)
+        let updated = cache.snapshot(from: source)
+        let fresh = ConversationTimelineItemCache().snapshot(from: source)
+        XCTAssertEqual(updated.projectedMessageCount, 1)
+        XCTAssertEqual(updated.projectionMode, .tail)
+        XCTAssertEqual(updated.changes, .live)
+        XCTAssertEqual(updated.rows, fresh.rows)
+        XCTAssertEqual(updated.rowIDs, initial.rowIDs)
+        XCTAssertEqual(updated.timestampSeparators, initial.timestampSeparators)
+        XCTAssertEqual(updated.tail, fresh.tail)
+        guard case .message(let reply) = try XCTUnwrap(updated.rows.last) else {
+            return XCTFail("Expected a reply at the tail")
+        }
+        XCTAssertEqual(reply.content, "First and second")
+        XCTAssertEqual(reply.revision, 2)
+    }
+
+    func testFrozenProjectionFallsBackWhenAnEarlierRevisionWasNotDelivered() {
+        let store = ConversationStore()
+        store.activate(profileID: "profile")
+        let sessionID = "thread"
+        let cache = ConversationTimelineItemCache()
+        store.appendUser("Start", sessionID: sessionID)
+        let initial = cache.snapshot(from: store.timelineSource(for: sessionID))
+
+        for (index, text) in ["First", " and second"].enumerated() {
+            store.applyAssistantDelta(
+                AgentDelta(text: text, role: .assistant, kind: .message),
+                metadata: Self.metadata(sequence: Int64(index + 1), revision: index + 1),
+                fallbackSessionID: sessionID
+            )
+            store.resetLiveTranscript(sessionID: sessionID)
+            let frozen = cache.snapshot(from: store.timelineSource(for: sessionID), suspendingUpdates: true)
+            XCTAssertEqual(frozen.revision, initial.revision)
+        }
+
+        let source = store.timelineSource(for: sessionID)
+        let updated = cache.snapshot(from: source)
+        let fresh = ConversationTimelineItemCache().snapshot(from: source)
+        XCTAssertGreaterThan(updated.projectedMessageCount, 1)
+        XCTAssertEqual(updated.rows, fresh.rows)
+        XCTAssertEqual(updated.rowIDs, fresh.rowIDs)
+        XCTAssertEqual(updated.tail, fresh.tail)
+    }
+
     func testFrozenSnapshotAccumulatesHistoryThenLiveReasons() {
         let store = ConversationStore()
         store.activate(profileID: "profile")

@@ -196,6 +196,35 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
         XCTAssertEqual(try message(in: afterScroll.rows[0]).content, streaming.content)
     }
 
+    func testSteerAndLaterFailureRebuildEarlierProcessGroupInSameTurn() throws {
+        var user = makeMessage(id: "user", turnID: "turn", role: .user, kind: .message, content: "Start")
+        user.turnLifecycle = nil
+        var process = makeActivity(id: "process", turnID: "turn", category: .toolCall, title: "Working")
+        process.turnLifecycle = .inProgress
+        var steer = makeMessage(id: "steer", turnID: "turn", role: .user, kind: .message, content: "Continue")
+        steer.turnLifecycle = nil
+        steer.userDelivery = .guided
+        var reply = makeMessage(id: "reply", turnID: "turn", role: .assistant, kind: .message, content: "Result")
+        reply.sendStatus = .sending
+        reply.turnLifecycle = .inProgress
+        let activeTurn = ConversationTimelineActiveTurn(id: "turn")
+        let cache = ConversationTimelineItemCache()
+        let initial = cache.snapshot(from: [user, process], activeTurn: activeTurn)
+        XCTAssertTrue(try group(in: initial.rows[1]).isExpanded)
+
+        let guided = cache.snapshot(from: [user, process, steer], activeTurn: activeTurn)
+        XCTAssertFalse(try group(in: guided.rows[1]).isExpanded)
+        XCTAssertTrue(guided.changes.contains(.historyReplacement))
+        XCTAssertEqual(guided.rows, ConversationTimelineItemBuilder.items(from: [user, process, steer], activeTurn: activeTurn))
+
+        _ = cache.snapshot(from: [user, process, steer, reply], activeTurn: activeTurn)
+        reply.sendStatus = .failed
+        let messages = [user, process, steer, reply]
+        let failed = cache.snapshot(from: messages, activeTurn: activeTurn)
+        XCTAssertEqual(try group(in: failed.rows[1]).lifecycle, .failed)
+        XCTAssertEqual(failed.rows, ConversationTimelineItemBuilder.items(from: messages, activeTurn: activeTurn))
+    }
+
     func testScrollingPublishesCompletionWhileDeferringConcurrentHistoryStructure() throws {
         let scope = ScopedSessionID(profileID: "profile", sessionID: "session")
         var user = makeMessage(id: "user", turnID: "current", role: .user, kind: .message, content: "继续")
