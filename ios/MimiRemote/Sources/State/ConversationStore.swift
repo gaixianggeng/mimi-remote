@@ -1135,6 +1135,11 @@ final class ConversationStore: ObservableObject {
         var list = messagesByScopedSessionID[scopedSessionID] ?? []
         if let index = messageIndex(stableID: pending.stableID, scopedSessionID: scopedSessionID)
             ?? messageIndex(uuid: pending.uuid, scopedSessionID: scopedSessionID) {
+            let extendsStreamingTail = index == list.count - 1
+                && list[index].role == .assistant
+                && list[index].kind == .message
+                && list[index].sendStatus == .sending
+                && pending.kind == .message
             let previousRetainedByteCount = estimatedRetainedByteCount(of: list[index])
             list[index].appendContent(pending.text)
             list[index].kind = pending.kind
@@ -1148,7 +1153,8 @@ final class ConversationStore: ObservableObject {
                 list,
                 scopedSessionID: scopedSessionID,
                 rebuildIndexes: false,
-                retainedByteDelta: retainedByteDelta
+                retainedByteDelta: retainedByteDelta,
+                extendsStreamingTail: extendsStreamingTail
             )
             return true
         }
@@ -1316,7 +1322,8 @@ final class ConversationStore: ObservableObject {
         scopedSessionID: ScopedSessionID,
         rebuildIndexes: Bool = true,
         retainedByteDelta: Int? = nil,
-        changeReasons: ConversationTimelineChangeReasons = .live
+        changeReasons: ConversationTimelineChangeReasons = .live,
+        extendsStreamingTail: Bool = false
     ) {
         touchConversationSession(scopedSessionID)
         if let retainedByteDelta,
@@ -1339,7 +1346,7 @@ final class ConversationStore: ObservableObject {
             let evictedMessages = nextMessagesBySessionID.removeValue(forKey: evictedSessionID) ?? []
             clearConversationSessionState(scopedSessionID: evictedSessionID, messages: evictedMessages)
         }
-        timelineSourceTracker.record(changeReasons, for: scopedSessionID)
+        timelineSourceTracker.record(changeReasons, for: scopedSessionID, extendsStreamingTail: extendsStreamingTail)
         messagesByScopedSessionID = nextMessagesBySessionID
         if rebuildIndexes {
             rebuildMessageIndexes(for: scopedSessionID, messages: list)
