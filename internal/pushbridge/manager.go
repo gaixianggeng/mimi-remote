@@ -278,8 +278,15 @@ func (m *Manager) Decide(
 		m.actions.Fail(actionID)
 		return action, OutcomeProceed, err
 	}
-	m.actions.Settle(actionID, decision)
-	settled, _ := m.actions.Get(actionID)
+	settled, committed := m.actions.Settle(actionID, decision)
+	if !committed {
+		// 回执与已作废动作保持一致。成功写入连接不证明是哪一端解决了审批。
+		if settled.ID == "" {
+			action.State = StateExpired
+			settled = action
+		}
+		return settled, OutcomeGone, nil
+	}
 	// 其余设备上的旧通知必须被撤下：审批已经不可再操作。
 	m.Dispatch(func(deliveryCtx context.Context) {
 		m.fanoutResolved(deliveryCtx, settled, deviceID)

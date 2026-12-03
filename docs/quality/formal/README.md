@@ -30,20 +30,24 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | [HarnessRelay](HarnessRelay.tla) | `relay/handleCancel/writeCarrierForStream` 的流实例与写入顺序。 | 一个可复用流 ID、三个流代次。旧流完成过滤后不能越过退订结束帧向新流写入。 | 40 |
 | [HarnessFollowRetirement](HarnessFollowRetirement.tla) | 上游结束后，`endStream` 按写锁保护的顺序回收本地流、归还名额、发布 End。 | 一个流 ID 和一个名额。移动端收到 End 后，能立即复用 ID 和名额。本地关闭前不能借出名额。 | 7 |
 | [HarnessHostEvents](HarnessHostEvents.tla) | iOS 的宿主级事件观察者与 `HarnessSessionRuntime` 传输代次。 | 两代传输，观察打开、终帧、迟到关闭、重启和停止等待。每代至多绑定一次 `$events`，旧退役不能关闭替代连接。 | 67 |
+| [HarnessTransportRetirement](HarnessTransportRetirement.tla) | `HarnessSessionRuntime.connect/teardown/switchHost` 的物理关闭屏障与按传输对象登记的建连尝试。 | 两个传输对象和两次排队退役。发布在线前物理连接必须可用。旧建连可迟到或一直挂起，替代传输仍能建连。 | 160 |
 | [HarnessPromptObservation](HarnessPromptObservation.tla) | `beginHarnessTurnPush/finishSubmission` 合并同一提交 ID 的数次尝试，日志驱动通知。 | 三次尝试与一次持久消息和回合结束。明确拒绝只归还本次尝试，可能已接受的提交仍能收到完成通知。 | 190 |
 | [HarnessTurnAttribution](HarnessTurnAttribution.tla) | `harnessTurnPushWatchers.observe` 消耗属于 Mimi 提交的终态通知资格。 | 两个连续回合，首轮结束可能缺少去重身份。缺失身份的终态仍结束本轮观察，下一轮不能借用首轮的通知资格。 | 6 |
 | [ManagedProcessShutdown](ManagedProcessShutdown.tla) | Windows 受管 App Server 的 `Shutdown/requestStop/Done` 区分发出终止指令、请求者取消和子进程实际退出。 | 三个停机调用者。返回成功需要已观察到子进程退出。退出后，在公平调度下其余等待者结算。 | 98 |
 | [ClaudeOwnershipObservation](ClaudeOwnershipObservation.tla) | `OwnershipWatcher.scan` 和持有方复查、通知回调。 | 一个会话与三种登记状态。处理成功后才能记录去重键。在登记稳定且读取与交付能成功的公平性假设下，最终发布持有方。 | 27 |
 | [AgyReplayCapture](AgyReplayCapture.tla) | `AcpClient.sessionLoadWithReplay` 的同会话捕获、交接和连接退出。 | 一个会话、三个请求、两个参数范围。回放捕获须由未结束的请求持有，旧完成回调不能恢复已退役捕获。 | 128 |
 | [AgyReplayTimeout](AgyReplayTimeout.tla) | `AcpClient` 超时隔离与 `SharedReadonlyAcp.acquireClient` 的进程退役。 | 两个连接代次、一个发生超时的会话和独立借用者。超时后的历史帧不能进入实时流。隔离会话等待新连接，退役不得中断独立借用者。 | 165 |
+| [BridgeSessionRetention](BridgeSessionRetention.tla) | Claude 与 Antigravity 共用的 `serveConnection/Session.isBusy/SessionRegistry.sweep`。 | 一个具名或匿名会话与两个连接代次。旧代次只允许已受理的工作完成。具名会话在工作期间不回收。匿名连接清理须跟在已受理的处理器之后。 | 47 |
 | [ActivityDelivery](ActivityDelivery.tla) | `LiveActivityEngine.emitLocked/complete/RemoveDevice`，一份设备身份上的不同登记对象。 | 一个设备、三个登记代次、每代最多两个在途 Provider 调用。验证注册归属、投递串行和失败退避的归属。 | 36 |
 | [ActivityTurnIdentity](ActivityTurnIdentity.tla) | `observeLiveActivityNotification` 将回合标识传给 `activityTracker.TurnStarted/TurnEnded`。 | 一个运行时、一个会话、三个可识别回合。已退役回合不会因迟到的启动事件重新活跃，旧终态不终止当前回合。 | 37 |
 | [ActivityTicketRotation](ActivityTicketRotation.tla) | 同一设备更新票据更换后，`complete` 对照当前票据并重新协调。 | 两个更新票据，一个在途投递。替换后的票据有自己的退避状态。 | 16 |
+| [ApprovalDeviceSnapshot](ApprovalDeviceSnapshot.tla) | `ActionStore` 的公开快照与设备注销。 | 两个设备，一次快照读取与注销。注销只更新登记，已返回的设备列表保持稳定。 | 5 |
+| [ApprovalSettlement](ApprovalSettlement.tla) | `Manager.Decide/ActionStore.Settle` 与撤销或过期。 | 一次决定提交，在本地转发和结算之间可撤销。返回 `proceed` 必须对应本地结算成功。 | 12 |
 | [PushDrain](PushDrain.tla) | `Manager.Decide/Dispatch/Close` 的完成通知、接纳与排空。 | 两项投递。关闭结束时没有未完成的通知。 | 22 |
 | [TailcatForwarder](TailcatForwarder.tla) | `proxy/recoverClient/rebuildClient/Close` 的旧引擎退役、新引擎发布、连接转发和停机。 | 两个 TCP 连接，三个引擎代次。已开始的流不会重新发送，迟到拨号不能发布，按关闭回调最终返回的假设验证停机。 | 455 |
 | [SetupPublication](SetupPublication.tla) | `proposal.commit` 和 `inspectPublication` 的日志、伴随文件、配置提交与恢复。 | 分别检查首次安装和已有配置，各只有一个协作写入者，崩溃点位于阶段边界。已提交配置须有相应的伴随文件，重试须保留原提案身份。 | 23 / 18 |
 
-二十三个模型的二十四个通过配置共检查 165,597 个不同状态，各自的待探索队列归零。另有三十六个历史与变异配置触发预期反例。TLC 使用同一版本和输入可复现状态数。
+二十七个模型的二十八个通过配置共检查 165,821 个不同状态，各自的待探索队列归零。另有四十四个历史与变异配置触发预期反例。TLC 使用同一版本和输入可复现状态数。
 
 ## 反例与实现回归
 
@@ -58,14 +62,17 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | Harness 应答等待授权期间已取消，晚到的旧应答仍会提交或结算重投后的事件。控制流过滤器也可能向复用 ID 的新流写入旧结果。 | 提交前核对事件认领和事件流身份。旧流数据写入和退订结束共用写锁及流实例检查。Go `TestHarnessNativeRespondSettledWhileAuthorizingDoesNotSend`、`TestHarnessNativeOldClaimCannotSettleReplayedInteraction`、`TestHarnessNativeRetiredControlDoesNotWriteToReusedStreamID`。 |
 | Harness 客户端收到上游 End 后立即复用流 ID，旧流仍占着登记或名额。 | 结束顺序改为摘除、关闭、归还名额、发布 End。Go `TestHarnessNativeUpstreamEndAllowsImmediateFollowReuse`。 |
 | iOS 在旧宿主流收到 End 后复用即将关闭的连接，或迟到的旧退役关闭已经接管的连接。 | 打开与退役绑定传输代次。停止后重启时等待原退役任务。iOS `HarnessHostEventObserverTests`。 |
+| 页面可以在 Socket 物理关闭前重连，或旧建连完成后误关另一宿主的 Socket。 | 建连等待物理关闭和替代配置安装。每个传输对象独立追踪建连，迟到回调只清理原传输。iOS `HarnessConnectLifecycleTests`。 |
 | 同一 Harness 提交的重复尝试被拒绝，较早接受的尝试也失去完成观察。缺少身份的结束标记会把通知资格遗留给下一轮。 | 分次结算同一逻辑提交，结束标记总会消耗本轮观察。Go `TestDeepSeekRejectedDuplicateKeepsAcceptedPromptObservation`、`TestDeepSeekTurnEndWithoutIdentityClearsNotificationArm`。 |
 | 第一个受管进程停机调用取消后，重复调用在进程尚未退出时返回成功。 | 只共享终止动作，每个调用以真实进程退出为准。Go `TestManagedShutdownRepeatCannotReportExitBeforeProcessReaps`。 |
 | Claude 持有方复核未完成时提前缓存去重键，后续观察同一状态会跳过。Antigravity 两次并行加载同一会话后，已结束的回放捕获可能吞掉实时事件。 | Claude 只记住已处理成功的持有方观察。Antigravity 同范围加载合并，不同范围按会话串行，临时会话关闭也在同一轮内。Bun `ownership.test.ts`、`replayCapture.test.ts`。 |
 | Antigravity 加载超时后，上游继续发送的历史更新被投递为实时消息，迟到的 RPC 回复也没有标记历史帧是否已发完。 | 在旧连接隔离该会话，等独立操作释放连接后，再等进程退出并重连。Bun `replayCapture.test.ts`、`sharedAcp.test.ts`。 |
+| 读错误让匿名会话过早清理，具名会话可能在已受理请求完成前被回收，已接管后旧连接也能开始处理缓冲请求。 | 入场前核对连接代次，具名回收检查在途请求，匿名清理等待已受理的请求。Bun `session.test.ts`。 |
 | 主机切换、同代重置、相同设置重提交之后旧目标请求仍可回写或影响加载指示。并行请求之一完成也可能提前清掉加载指示。 | 请求 UUID 与 HostScope 共同确认完成归属，重置退役所有旧请求。iOS `ThreadGoalCapabilityTests` 覆盖旧成功、旧失败、切回旧主机、同代重置、重复提交及并行等待。 |
 | 一个设备重新登记，原投递的回执改动了新登记的在途状态。旧更新票据失败还会让其替代票据退避。 | 回执先检查登记对象，更新和结束投递还检查票据归属。Go `TestLiveActivityOldDeliveryDoesNotReleaseNewRegistration`、`TestLiveActivityOldTicketFailureDoesNotBackoffReplacement`。 |
 | 上一轮迟到的回合事件使已完成的轮次重新活跃，或提前结束当前轮次。 | 同一运行时与会话保留最近 16 个退役回合标识。明确携带回合标识的事件需要匹配当前回合或满足新回合规则。Go `TestLiveActivityKeepsTurnIdentityAcrossConnections`。 |
 | 锁屏审批完成通知绕过排空，关闭后仍可收尾。 | 所有审批完成广播进入统一投递队列并由关闭等待。Go `TestManagerCloseDrainsResolvedApprovalDelivery`。 |
+| 设备注销修改了已交给调用者的动作快照。上游撤销先于本地结算时，锁屏客户端仍收到成功状态。 | 返回独立快照，在同一个锁内提交并读取结算结果，已撤销或过期时返回 `gone`。Go `TestActionDeviceRevocationDoesNotMutateReturnedSnapshot`、`TestDecisionReportsRevokedWhenResolutionWinsBeforeLocalSettle`。 |
 
 Tailcat 活性检查假设底层关闭完成回调最终返回。目标请求活性检查采用弱公平性，假设一直可完成的请求最终返回。退订的活性检查依赖工作协程运行和上游回应。Claude 持有方的活性检查依赖继续轮询以及回调最终成功。业务层的重试时钟、文件系统语义、APNs 实际交付、第三方 Runtime 以及不同模型间的交错仍需独立验证。
 
@@ -73,6 +80,8 @@ Tailcat 活性检查假设底层关闭完成回调最终返回。目标请求活
 
 锁屏回合模型只比较可识别的回合标识。没有标识的线程状态和审批通知仍使用原逻辑。首次观测到的回合没有可供比较的顺序，缓存回收与进程重启也会结束本地去重范围。
 
-Harness 交互模型的提交点是网关向上游发出应答前的最后一次认领检查。之后到达的取消无法撤回已经发出的 RPC。流退役模型覆盖明确 End 下的本地名额，仍需验证完整名额账本、无 End 的 EOF、远端关闭完成与页面主动重连的组合。
+Harness 交互模型的提交点是网关向上游发出应答前的最后一次认领检查。之后到达的取消无法撤回已经发出的 RPC。流退役模型覆盖明确 End 下的本地名额，传输退役模型覆盖本地 Socket 关闭与页面重连。仍需核对完整名额账本、无 End 的 EOF 和远端关闭完成的组合。原传输永久不返回时，同一对象无法重新建连。
 
 ACP 成功载入仍用静默窗口推断回放结束，协议没有回放结束标记。超时模型验证连接隔离，仍需验证成功应答后超出静默窗口的历史帧。Codex 回合交接模型对回合使用明确标识，仍需覆盖缺失标识、终态证据窗口上限及非空闲驱逐。iOS 能力模型尚未覆盖诊断字典的失败语义。
+
+桥接器的匿名清理需要已受理请求最终结束。锁屏批准模型的结算点在本地，运行时协议没有为这条写入提供决定级的权威回执。

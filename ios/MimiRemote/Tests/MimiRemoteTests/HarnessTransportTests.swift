@@ -1254,6 +1254,13 @@ final class FakeHarnessStreamTransport: HarnessStreamTransport, @unchecked Senda
     /// "并发建连"与"建连期间退役"这两种交错。默认 nil，行为不变。
     var connectGate: (@Sendable () async -> Void)?
 
+    /// 用于保持物理连接关闭在途。每次设置只拦下一次 close。
+    var closeGate: (@Sendable () async -> Void)? {
+        get { lock.withLock { queuedCloseGate } }
+        set { lock.withLock { queuedCloseGate = newValue } }
+    }
+    private var queuedCloseGate: (@Sendable () async -> Void)?
+
     func connect() async throws {
         lock.lock(); _connectCount += 1; lock.unlock()
         if let gate = connectGate { await gate() }
@@ -1286,6 +1293,12 @@ final class FakeHarnessStreamTransport: HarnessStreamTransport, @unchecked Senda
     }
 
     func close() async {
+        let closing = lock.withLock {
+            let pending = queuedCloseGate
+            queuedCloseGate = nil
+            return pending
+        }
+        await closing?()
         lock.lock()
         _closeCount += 1
         _closed = true
@@ -1487,6 +1500,119 @@ final class HarnessConnectLifecycleTests: XCTestCase {
         XCTAssertFalse(stillConnected, "迟到的建连不得复活已退役的连接")
         // 退役本身已推进过代次，这里不应再被旧调用推第二次。
         XCTAssertGreaterThanOrEqual(generationAfter, 1)
+    }
+
+    func testReconnectWaitsForCloseAndUsesReplacementTransport() async throws {
+        let old = FakeHarnessStreamTransport()
+        let replacement = FakeHarnessStreamTransport()
+        let closing = ConnectGate()
+        defer { closing.open() }
+        let runtime = makeRuntime(stream: old)
+        _ = try await runtime.connect()
+        old.closeGate = { await closing.wait() }
+        let swap = Task {
+            await runtime.switchHost(
+                to: HarnessSessionRuntime.Configuration(endpoint: "http://127.0.0.1:9999", token: "fixture"),
+                transports: .init(rpc: FakeHarnessRPCTransport(), stream: replacement)
+            )
+        }
+        await closing.waitUntilEntered()
+
+        let prematureConnect = expectation(description: "旧传输关闭前不能发布新连接")
+        prematureConnect.isInverted = true
+        let reconnect = Task {
+            let generation = try await runtime.connect()
+            if !old.isClosed { prematureConnect.fulfill() }
+            return generation
+        }
+        await fulfillment(of: [prematureConnect], timeout: 0.15)
+        closing.open()
+        await swap.value
+        let generation = try await reconnect.value
+
+        let isCurrent = await runtime.isConnectionCurrent(generation)
+        XCTAssertTrue(isCurrent)
+        XCTAssertEqual(old.connectCount, 1)
+        XCTAssertEqual(replacement.connectCount, 1)
+        XCTAssertFalse(replacement.isClosed)
+        await runtime.shutdown()
+    }
+
+    func testReplacementConnectsEvenWhileCancelledOldConnectHasNotReturned() async throws {
+        let old = FakeHarnessStreamTransport()
+        let replacement = FakeHarnessStreamTransport()
+        let opening = ConnectGate()
+        defer { opening.open() }
+        old.connectGate = { await opening.wait() }
+        let runtime = makeRuntime(stream: old)
+        let stale = Task { try await runtime.connect() }
+        await opening.waitUntilEntered()
+
+        // 关闭不等待忽略取消的旧传输，重复关闭和换宿主也必须可以完成。
+        await runtime.shutdown()
+        await runtime.shutdown()
+        await runtime.switchHost(
+            to: HarnessSessionRuntime.Configuration(endpoint: "http://127.0.0.1:9999", token: "fixture"),
+            transports: .init(rpc: FakeHarnessRPCTransport(), stream: replacement)
+        )
+        let completed = expectation(description: "无需等待旧传输即可建连")
+        let fresh = Task {
+            defer { completed.fulfill() }
+            return try await runtime.connect()
+        }
+        await fulfillment(of: [completed], timeout: 1)
+        opening.open()
+
+        do {
+            _ = try await stale.value
+            XCTFail("退休的建连不得发布连接")
+        } catch let error as HarnessTransportError {
+            XCTAssertEqual(error, .closed)
+        }
+        let current = try await fresh.value
+        let isCurrent = await runtime.isConnectionCurrent(current)
+        XCTAssertTrue(isCurrent)
+        XCTAssertEqual(replacement.connectCount, 1)
+        XCTAssertEqual(replacement.closeCount, 0)
+        await runtime.shutdown()
+    }
+
+    func testReusingSameTransportCannotOvertakeItsRetiredConnect() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let opening = ConnectGate()
+        defer { opening.open() }
+        stream.connectGate = { await opening.wait() }
+        let runtime = makeRuntime(stream: stream)
+        let stale = Task { try await runtime.connect() }
+        await opening.waitUntilEntered()
+        await runtime.shutdown()
+
+        let completed = expectation(description: "同一传输的旧建连未完成时应明确返回断开")
+        let earlyRetry = Task {
+            defer { completed.fulfill() }
+            return try await runtime.connect()
+        }
+        await fulfillment(of: [completed], timeout: 1)
+        opening.open()
+        do {
+            _ = try await earlyRetry.value
+            XCTFail("清理完成前不得在同一传输建连")
+        } catch let error as HarnessTransportError {
+            XCTAssertEqual(error, .closed)
+        }
+        do {
+            _ = try await stale.value
+            XCTFail("旧建连不得覆盖退休状态")
+        } catch let error as HarnessTransportError {
+            XCTAssertEqual(error, .closed)
+        }
+
+        stream.connectGate = nil
+        let generation = try await runtime.connect()
+        let isCurrent = await runtime.isConnectionCurrent(generation)
+        XCTAssertTrue(isCurrent)
+        XCTAssertEqual(stream.connectCount, 2)
+        await runtime.shutdown()
     }
 
     // MARK: - 支撑
