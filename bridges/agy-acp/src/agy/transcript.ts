@@ -7,6 +7,7 @@ import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import { resolveAgyDataPaths, type AgySessionOrigin } from "./env.ts";
+import { ProcessSnapshotCache, type SystemProcess } from "./processSnapshot.ts";
 import { acpToolToThreadItem, stableToolItemId, type AcpToolState } from "./tools.ts";
 
 const execFileAsync = promisify(execFile);
@@ -18,7 +19,6 @@ const POST_CANCEL_FLUSH_GRACE_MS = 5_000;
 const MAX_MEDIA_BYTES = 4 * 1024 * 1024;
 const TAIL_READ_BYTES = 64 * 1024;
 const LARGE_TAIL_READ_BYTES = 256 * 1024;
-const PS_CACHE_TTL_MS = 300;
 
 interface TranscriptToolCall {
   id?: string;
@@ -349,32 +349,22 @@ export function analyzeLatestTurnExternalBusy(steps: readonly TranscriptStep[]):
   };
 }
 
-let cachedPsSnapshot: { at: number; lines: Array<{ pid: number; args: string }> } | undefined;
+const processSnapshots = new ProcessSnapshotCache(scanSystemProcesses);
 
-async function listSystemProcesses(options?: { bypassCache?: boolean }): Promise<Array<{ pid: number; args: string }>> {
-  if (process.platform === "win32") return [];
-  const now = Date.now();
-  if (!options?.bypassCache && cachedPsSnapshot && now - cachedPsSnapshot.at < PS_CACHE_TTL_MS) {
-    return cachedPsSnapshot.lines;
-  }
-  try {
-    const { stdout } = await execFileAsync("ps", ["-eo", "pid=,args="], { timeout: 1_000, maxBuffer: 2 * 1024 * 1024 });
-    const lines: Array<{ pid: number; args: string }> = [];
-    for (const raw of stdout.split("\n")) {
-      const trimmed = raw.trim();
-      if (!trimmed) continue;
-      const match = /^(\d+)\s+([\s\S]+)$/.exec(trimmed);
-      if (!match) continue;
-      const pid = Number(match[1]);
-      if (Number.isInteger(pid) && pid > 0) {
-        lines.push({ pid, args: match[2]! });
-      }
+async function scanSystemProcesses(): Promise<SystemProcess[]> {
+  const { stdout } = await execFileAsync("ps", ["-eo", "pid=,args="], { timeout: 1_000, maxBuffer: 2 * 1024 * 1024 });
+  const lines: SystemProcess[] = [];
+  for (const raw of stdout.split("\n")) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const match = /^(\d+)\s+([\s\S]+)$/.exec(trimmed);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (Number.isInteger(pid) && pid > 0) {
+      lines.push({ pid, args: match[2]! });
     }
-    cachedPsSnapshot = { at: Date.now(), lines };
-    return lines;
-  } catch {
-    return [];
   }
+  return lines;
 }
 
 export async function findExternalAgyHolderPid(
@@ -382,8 +372,8 @@ export async function findExternalAgyHolderPid(
   ownPids: ReadonlySet<number> = new Set(),
   options?: { bypassCache?: boolean },
 ): Promise<number | null> {
-  if (!SAFE_SESSION_ID.test(sessionId) || sessionId.length < 4) return null;
-  const procs = await listSystemProcesses(options);
+  if (process.platform === "win32" || !SAFE_SESSION_ID.test(sessionId) || sessionId.length < 4) return null;
+  const procs = await processSnapshots.read(options?.bypassCache);
   for (const proc of procs) {
     if (proc.pid === process.pid || ownPids.has(proc.pid)) continue;
     if (!proc.args.includes(sessionId)) continue;
