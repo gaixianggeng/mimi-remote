@@ -363,10 +363,9 @@ export function createAcpSessionBackend(
       const effectiveCwd = trimmed && (await directoryExists(trimmed)) ? trimmed : os.tmpdir();
       const targetAcp = origin === "other" ? otherSharedAcp : cliSharedAcp;
       return targetAcp.use(async (client) => {
-        const { updates } = await client.sessionLoadWithReplay(sessionId, effectiveCwd);
-        if (!hasLiveSession?.(sessionId)) {
-          await client.sessionClose(sessionId).catch(() => {});
-        }
+        const { updates } = await client.sessionLoadWithReplay(
+          sessionId, effectiveCwd, undefined, undefined, () => !hasLiveSession?.(sessionId),
+        );
         return updates;
       });
     },

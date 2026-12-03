@@ -146,16 +146,13 @@ extension SessionStore {
         expectedHostScope: HostScope? = nil
     ) async {
         let hostScope = expectedHostScope ?? appStore.activeHostScope
-        guard !Task.isCancelled, appStore.activeHostScope == hostScope else {
-            return
-        }
-        if isRefreshingAppServerModels {
-            return
-        }
+        guard !Task.isCancelled, appStore.activeHostScope == hostScope,
+              appServerModelRefreshLease?.hostScope != hostScope else { return }
 
-        isRefreshingAppServerModels = true
+        let lease = AppServerModelRefreshLease(hostScope: hostScope)
+        appServerModelRefreshLease = lease
         defer {
-            if appStore.activeHostScope == hostScope { isRefreshingAppServerModels = false }
+            if appServerModelRefreshLease == lease { appServerModelRefreshLease = nil }
         }
         var didRefreshRuntimeAvailability = false
         do {
@@ -166,13 +163,14 @@ extension SessionStore {
             // **codex 也要探测。** 它同样可能被关掉（host 侧 `HasEnabledAgent()` 就允许
             // 只剩 claude），写死成"恒可用"会让选择器在一个 codex 通道不可用的主机上
             // 仍然提供 codex，而真正能用的 claude 不会顶上来。
-            guard await refreshRuntimeChannelCapabilities(using: client, hostScope: hostScope) else { return }
+            guard await refreshRuntimeChannelCapabilities(using: client, hostScope: hostScope),
+                  ownsAppServerModelRefresh(lease) else { return }
             if availableRuntimeProviders.contains(Self.nativeHarnessRuntimeProvider) {
                 // 用户已启用、agentd 能力兼容且 Harness 健康后，才建立宿主级事件流。
                 // 这只观察上游，不拥有或停止 Harness 正在执行的任务。
                 installNativeHarnessHostEvents()
             } else {
-                stopNativeHarnessHostEvents()
+                stopNativeHarnessHostEvents(onlyIfUnavailable: true)
                 stopNativeHarnessDirectory()
             }
             didRefreshRuntimeAvailability = true
@@ -184,7 +182,7 @@ extension SessionStore {
                 return
             }
             let options = try await client.modelOptions()
-            guard !Task.isCancelled, appStore.activeHostScope == hostScope else { return }
+            guard ownsAppServerModelRefresh(lease) else { return }
             appServerModelOptionsLastRefresh = Date()
             // 聚合目录里某个 Runtime 缺席（次要通道这次没拉成）时，不能记成已刷新，也不能清掉
             // 它上一份目录；否则菜单会落到内置兜底，直到强制刷新才变成真实目录（#778）。
@@ -211,7 +209,7 @@ extension SessionStore {
                 setStatusMessage(options.isEmpty ? L10n.text("ui.model_list_empty_using_built_in_options") : L10n.text("ui.model_list_refreshed"))
             }
         } catch {
-            guard !Task.isCancelled, appStore.activeHostScope == hostScope else { return }
+            guard ownsAppServerModelRefresh(lease) else { return }
             if !didRefreshRuntimeAvailability {
                 availableRuntimeProviders = ["codex"]
                 threadGoalRuntimeProviders = ["codex"]
@@ -226,6 +224,10 @@ extension SessionStore {
                 setStatusMessage(L10n.text("ui.model_list_unavailable_continue_using_built_in_options"))
             }
         }
+    }
+
+    private func ownsAppServerModelRefresh(_ lease: AppServerModelRefreshLease) -> Bool {
+        !Task.isCancelled && appStore.activeHostScope == lease.hostScope && appServerModelRefreshLease == lease
     }
 
     /// 发送解析与 Composer 共用：目录里还没有该 Runtime 时按 Runtime 定向补拉一次。
@@ -275,35 +277,6 @@ extension SessionStore {
                 !refreshedProviders.contains(Self.normalizedRuntimeProvider($0.runtimeProvider))
             } + options
             retainedModelCatalogProviders.subtract(refreshedProviders)
-        }
-    }
-
-    /// 用户点到暂不可用的 Runtime 时只重探该通道；先尝试重读配置，避免沿用
-    /// Mac 端刚启用通道前的缓存。配置刷新失败仍可用旧快照重试健康探测，
-    /// 探测失败不撤销其他已确认可用的通道。
-    func retryRuntimeAvailability(_ runtimeProvider: String) async -> Bool {
-        let provider = Self.normalizedRuntimeProvider(runtimeProvider)
-        guard RuntimeFeatureSupport.runtimeProviders.contains(provider) else { return false }
-        let hostScope = appStore.activeHostScope
-        do {
-            _ = try? await appStore.activeRuntimeBundle?.refreshConfiguration()
-            let available = try await clientFactory().runtimeChannelAvailable(runtimeProvider: provider)
-            guard appStore.activeHostScope == hostScope else { return false }
-            if let client = try? clientFactory() {
-                let diagnostics = await client.runtimeChannelDiagnostics()
-                guard appStore.activeHostScope == hostScope else { return false }
-                runtimeChannelDiagnosticsByProvider = diagnostics
-            }
-            if available {
-                availableRuntimeProviders.insert(provider)
-                await refreshSingleRuntimeCapabilities(provider: provider, hostScope: hostScope)
-                if provider == Self.nativeHarnessRuntimeProvider {
-                    installNativeHarnessHostEvents()
-                }
-            }
-            return available
-        } catch {
-            return false
         }
     }
 

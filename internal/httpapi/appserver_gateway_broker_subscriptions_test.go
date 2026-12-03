@@ -206,3 +206,65 @@ func TestBrokerResumeWaitsForDeferredUnsubscribeAcknowledgement(t *testing.T) {
 		return json.Unmarshal(p, &f) == nil && f.Method == "thread/resume"
 	}, time.Second)
 }
+
+func TestBrokerResolvedApprovalReleasesDeferredSubscription(t *testing.T) {
+	up := newBrokerUpstream(t)
+	server, router := brokerTestServer(t, up.url, true)
+	client := brokerDial(t, server, brokerTestSession)
+	upstream := up.accept(t)
+	up.emit(t, upstream, brokerApprovalFrame)
+	readFrameWithMethod(t, client, "execCommandApproval", time.Second)
+
+	if err := client.WriteMessage(websocket.TextMessage, []byte(`{"id":1,"method":"thread/unsubscribe","params":{"threadId":"thread-1"}}`)); err != nil {
+		t.Fatal(err)
+	}
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	var response struct {
+		ID     int `json:"id"`
+		Result struct {
+			Status string `json:"status"`
+		} `json:"result"`
+	}
+	if err := client.ReadJSON(&response); err != nil {
+		t.Fatal(err)
+	}
+	if response.ID != 1 || response.Result.Status != "unsubscribed" {
+		t.Fatalf("missing local unsubscribe receipt: %+v", response)
+	}
+	broker := waitForBroker(t, router, brokerTestSession, true)
+	broker.mu.Lock()
+	_, deferred := broker.deferredUnsubscribes["thread-1"]
+	broker.mu.Unlock()
+	if !deferred {
+		t.Fatal("pending approval did not keep the subscription")
+	}
+
+	up.emit(t, upstream, brokerResolvedFrame)
+	readFrameWithMethod(t, client, "serverRequest/resolved", time.Second)
+	up.waitForUpstreamFrame(t, func(payload []byte) bool {
+		var frame appServerGatewayFrame
+		return json.Unmarshal(payload, &frame) == nil && frame.Method == "thread/unsubscribe"
+	}, time.Second)
+}
+
+func TestBrokerReleaseReservationRechecksNewWorkAfterScan(t *testing.T) {
+	const threadID = "thread-1"
+	broker := &codexGatewayBroker{
+		activeTurns:          map[string]struct{}{},
+		deferredUnsubscribes: map[string]struct{}{threadID: {}},
+	}
+	if broker.threadNeedsSubscriptionLocked(threadID) {
+		t.Fatal("fixture must be eligible during the candidate scan")
+	}
+	broker.activeTurns[threadID] = struct{}{}
+	if release := broker.reserveDeferredSubscriptionRelease(threadID); release != nil {
+		t.Fatal("newly active work lost its subscription")
+	}
+	if _, ok := broker.deferredUnsubscribes[threadID]; !ok {
+		t.Fatal("deferred unsubscribe was lost")
+	}
+	delete(broker.activeTurns, threadID)
+	if release := broker.reserveDeferredSubscriptionRelease(threadID); release == nil {
+		t.Fatal("idle thread should now release its subscription")
+	}
+}

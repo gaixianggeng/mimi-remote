@@ -129,21 +129,32 @@ func (b *codexGatewayBroker) releaseIdleThreadSubscriptions() {
 	}
 	b.mu.Unlock()
 	for _, threadID := range threads {
-		release := &brokerSubscriptionRelease{id: "mimi-broker-unsubscribe-" + uuid.NewString(), done: make(chan struct{})}
-		b.mu.Lock()
-		// clientFrameMu 保证清理不会越过较新的 resume/queue 写入。
-		delete(b.deferredUnsubscribes, threadID)
-		if b.subscriptionReleases == nil {
-			b.subscriptionReleases = map[string]*brokerSubscriptionRelease{}
+		release := b.reserveDeferredSubscriptionRelease(threadID)
+		if release == nil {
+			continue
 		}
-		b.subscriptionReleases[threadID] = release
-		b.mu.Unlock()
 		payload, _ := json.Marshal(map[string]any{"id": release.id, "method": "thread/unsubscribe", "params": map[string]string{"threadId": threadID}})
 		if err := writeWebSocketFrame(b.upstream, &b.upstreamWriteMu, websocket.TextMessage, payload); err != nil {
 			b.close("broker_unsubscribe_write_failed")
 			return
 		}
 	}
+}
+
+func (b *codexGatewayBroker) reserveDeferredSubscriptionRelease(threadID string) *brokerSubscriptionRelease {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// clientFrameMu 串行客户端写入。上游事件和关闭仍可能在候选扫描后到达。
+	if _, deferred := b.deferredUnsubscribes[threadID]; b.closed || !deferred || b.threadNeedsSubscriptionLocked(threadID) {
+		return nil
+	}
+	release := &brokerSubscriptionRelease{id: "mimi-broker-unsubscribe-" + uuid.NewString(), done: make(chan struct{})}
+	delete(b.deferredUnsubscribes, threadID)
+	if b.subscriptionReleases == nil {
+		b.subscriptionReleases = map[string]*brokerSubscriptionRelease{}
+	}
+	b.subscriptionReleases[threadID] = release
+	return release
 }
 
 func (b *codexGatewayBroker) consumeSubscriptionReleaseResponse(payload []byte) bool {

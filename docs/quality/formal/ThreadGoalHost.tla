@@ -111,7 +111,7 @@ Finish(id) ==
                 ELSE feedback
            /\ busy' = IF allowed THEN TrackOperations /\ registered' /= {} ELSE busy
            /\ retiredFinishClearedBusy' =
-                retiredFinishClearedBusy \/ (request.origin /= CurrentEpoch /\ busy /\ ~busy')
+                (retiredFinishClearedBusy \/ (request.origin /= CurrentEpoch /\ busy /\ ~busy'))
     /\ UNCHANGED <<host, generation, resetRevision, selected>>
 
 Next ==

@@ -132,7 +132,10 @@ export function createApp(options: AppOptions): App {
       cliSharedAcp,
       otherSharedAcp,
       env,
-      (sessionId) => managerRef?.get(sessionId)?.hasLiveProcess() ?? false,
+      (sessionId) => {
+        const runtime = managerRef?.get(sessionId);
+        return runtime?.isBusy() === true || runtime?.hasLiveProcess() === true;
+      },
       options.onOtherListDiagnostic,
     );
 

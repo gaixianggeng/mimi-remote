@@ -565,6 +565,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     var runtimeChannelAvailability: [String: Bool]
     /// 各 Runtime 通道是否声明 thread/goal/*；默认与真实 agentd 一致，只有 Codex 声明（#791）。
     var runtimeThreadGoalSupport: [String: Bool] = ["codex": true]
+    var runtimeThreadGoalSupportHandler: ((String) async throws -> Bool)?
     /// 各 Runtime 通道是否声明 preserve_thread_permissions；默认与新版 agentd 一致（#1177）。
     var runtimePreserveThreadPermissionSupport: [String: Bool] = ["codex": true, "agy": true]
     /// 各 Runtime 通道是否声明 turn/steer；默认与真实 agentd 一致，Codex 与 Claude 声明（#1172）。
@@ -874,7 +875,10 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func runtimeSupportsThreadGoals(runtimeProvider: String) async throws -> Bool {
-        runtimeThreadGoalSupport[runtimeProvider] ?? false
+        if let runtimeThreadGoalSupportHandler {
+            return try await runtimeThreadGoalSupportHandler(runtimeProvider)
+        }
+        return runtimeThreadGoalSupport[runtimeProvider] ?? false
     }
 
     func runtimeSupportsPreserveThreadPermissions(runtimeProvider: String) async throws -> Bool {

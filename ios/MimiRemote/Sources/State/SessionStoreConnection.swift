@@ -3047,6 +3047,7 @@ extension SessionStore {
         permissionProfilesRefreshGeneration += 1
         permissionProfilesRefreshRequestedCWD = nil
         isRefreshingPermissionProfiles = false
+        runtimeCapabilityProbeHistory.retire()
         availableRuntimeProviders = ["codex"]
         runtimeChannelDiagnosticsByProvider = [:]
         threadGoalRuntimeProviders = ["codex"]
@@ -3058,7 +3059,7 @@ extension SessionStore {
         isRefreshingAccountTokenActivity = false
         accountTokenUsageRefreshHostScope = nil
         refreshingUsageRuntimeProviders = []
-        isRefreshingAppServerModels = false
+        appServerModelRefreshLease = nil
         capabilityList = nil
         capabilityErrorMessage = nil
         isRefreshingCapabilities = false

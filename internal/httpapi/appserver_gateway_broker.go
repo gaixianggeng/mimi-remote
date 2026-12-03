@@ -826,7 +826,7 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 	b.observeQueuedTurn(&frame)
 	resumedThread := b.observeResumedThread(&frame)
 	// 收尾独立于上游 reader。新页面等待退订 ACK 时，reader 仍须能消费该 ACK。
-	if resumedThread || method == "turn/completed" || method == "thread/closed" || method == "error" || len(frame.Error) > 0 {
+	if resumedThread || method == "turn/completed" || method == "thread/closed" || method == "error" || method == "serverRequest/resolved" || len(frame.Error) > 0 {
 		defer func() { go b.releaseIdleThreadSubscriptions() }()
 	}
 	if method == "" && frame.ID != nil {

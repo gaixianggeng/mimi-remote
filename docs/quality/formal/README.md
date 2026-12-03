@@ -21,7 +21,14 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | --- | --- | --- | ---: |
 | [BrokerRetirement](BrokerRetirement.tla) | Codex broker 的 `attach`、`detach` 和 `sweep`。观察接管与退休的锁内边界。 | 三个连接代次，活跃工作简化为布尔值，TTL 简化为到期事件。过时回收决策不能关闭已接管的连接。 | 41 |
 | [BrokerQueueReservation](BrokerQueueReservation.tla) | `trackQueuedTurn/observeQueuedResponse/observeQueuedTurn` 分别跟踪逻辑消息与 RPC 尝试。 | 一个会话、两个逻辑消息标识、两个 RPC ID、三个尝试、容量为二。验证失败和回滚的归属、RPC ID 复用、已接受任务的订阅保留和有界性。 | 43,058 |
+| [BrokerSubscription](BrokerSubscription.tla) | 审批解决、回合结束、延期退订扫描、逐条登记和恢复页面。 | 两个会话，各有审批和回合两类保活原因。空闲退订必须被调度。扫描后新出现的保活原因阻止登记退订。已登记的退订需要 ACK 才能恢复页面。 | 1,106 |
 | [ThreadGoalHost](ThreadGoalHost.tla) | iOS 的 `refreshSelectedThreadGoal`、`clearSelectedThreadGoal`、`setThreadGoal` 及主机设置提交。 | 两个主机、两个会话、两个并行请求槽、两次代次变更及一次同代重置。验证结果与错误来源、注册表、忙碌状态及公平调度下的请求结束。 | 105,408 |
+| [RuntimeCapabilityProbe](RuntimeCapabilityProbe.tla) | iOS 的 `refreshRuntimeChannelCapabilities/retryRuntimeAvailability`，按通道和字段接纳明确观察。 | 一个通道、健康和两项代表性能力、两个请求、一次退役。明确撤回更新投影，未知维持已有证据，旧观察和旧主机的成功结果不覆盖当前结论。 | 14,066 |
+| [AggregateModelRefresh](AggregateModelRefresh.tla) | iOS 的 `refreshAppServerModelOptions`、设置提交和目录等待共享刷新租约。 | 两个请求、两次退役。加载状态归当前租约所有，旧结束回调不能结算替代请求或提交旧目录。 | 120 |
+| [HarnessInteraction](HarnessInteraction.tla) | `handleRespond/confirmClaim/settle`、上游取消及终态过期。 | 一个事件、两个投递代次、一个串行应答处理器。提交前已取消的请求归为已结算，旧回执不得结算重投。 | 95 |
+| [HarnessRelay](HarnessRelay.tla) | `relay/handleCancel/writeCarrierForStream` 的流实例与写入顺序。 | 一个可复用流 ID、三个流代次。旧流完成过滤后不能越过退订结束帧向新流写入。 | 40 |
+| [ClaudeOwnershipObservation](ClaudeOwnershipObservation.tla) | `OwnershipWatcher.scan` 和持有方复查、通知回调。 | 一个会话与三种登记状态。处理成功后才能记录去重键。在登记稳定且读取与交付能成功的公平性假设下，最终发布持有方。 | 27 |
+| [AgyReplayCapture](AgyReplayCapture.tla) | `AcpClient.sessionLoadWithReplay` 的同会话捕获、交接和连接退出。 | 一个会话、三个请求、两个参数范围。回放捕获须由未结束的请求持有，旧完成回调不能恢复已退役捕获。 | 128 |
 | [ActivityDelivery](ActivityDelivery.tla) | `LiveActivityEngine.emitLocked/complete/RemoveDevice`，一份设备身份上的不同登记对象。 | 一个设备、三个登记代次、每代最多两个在途 Provider 调用。验证注册归属、投递串行和失败退避的归属。 | 36 |
 | [ActivityTurnIdentity](ActivityTurnIdentity.tla) | `observeLiveActivityNotification` 将回合标识传给 `activityTracker.TurnStarted/TurnEnded`。 | 一个运行时、一个会话、三个可识别回合。已退役回合不会因迟到的启动事件重新活跃，旧终态不终止当前回合。 | 37 |
 | [ActivityTicketRotation](ActivityTicketRotation.tla) | 同一设备更新票据更换后，`complete` 对照当前票据并重新协调。 | 两个更新票据，一个在途投递。替换后的票据有自己的退避状态。 | 16 |
@@ -29,7 +36,7 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | [TailcatForwarder](TailcatForwarder.tla) | `proxy/recoverClient/rebuildClient/Close` 的旧引擎退役、新引擎发布、连接转发和停机。 | 两个 TCP 连接，三个引擎代次。已开始的流不会重新发送，迟到拨号不能发布，按关闭回调最终返回的假设验证停机。 | 455 |
 | [SetupPublication](SetupPublication.tla) | `proposal.commit` 和 `inspectPublication` 的日志、伴随文件、配置提交与恢复。 | 分别检查首次安装和已有配置，各只有一个协作写入者，崩溃点位于阶段边界。已提交配置须有相应的伴随文件，重试须保留原提案身份。 | 23 / 18 |
 
-这些配置合计检查 149,114 个不同状态，各自的待探索队列归零。共检查十个通过配置和十一个预期失败配置。TLC 使用同一版本和输入可复现状态数。不同模型之间的状态数可以相加作为本轮检查量，各模型的边界不能互换。
+这些配置合计检查 164,696 个不同状态，各自的待探索队列归零。共检查十七个通过配置和二十四个预期失败配置。TLC 使用同一版本和输入可复现状态数。不同模型之间的状态数可以相加作为本轮检查量，各模型的边界不能互换。
 
 ## 反例与实现回归
 
@@ -37,13 +44,22 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | --- | --- |
 | 连接离开后作出回收决定，替代连接先完成接管，然后被此前的决定关闭。 | 在同一把锁内判断并标记 broker 关闭，在锁外清理资源。回收跳过正在接管的连接。Go `TestCodexGatewayBrokerSweepPreservesPendingTakeover`。 |
 | 同一会话的后一次入队失败清除了前一次已接受的保活记录。 | 按逻辑消息保留订阅，按 RPC 尝试结算回执与回滚，回合开始时转交订阅。Go `TestBrokerLaterQueueRejectionKeepsEarlierAcceptedMessage` 和 `TestBrokerQueueOverflowReleasesUnforwardedRPCID`。 |
+| 最后一个审批解决后，延迟退订无人接手。扫描先选中空闲会话后，新的保活又可能挡不到退订登记。 | 补审批结算唤醒。每条退订登记按当前保活重新判断。Go `TestBrokerResolvedApprovalReleasesDeferredSubscription`、`TestBrokerReleaseReservationRechecksNewWorkAfterScan`。 |
+| iOS 单通道重试保留明确撤回的能力。较早的聚合探测也可能覆盖较新的结果，或让已换主机的重试切换页面筛选。 | 每项明确观察按请求顺序提交。未知结果保留当前值，重试成功必须归当前主机。iOS `RuntimeCatalogRefreshTests`。 |
+| 同设置重提后，旧的聚合目录刷新可能让新目录一直处于加载中。同作用域重置后，旧回执可以覆盖替代请求。 | 目录更新及完成检查同一刷新租约。iOS `testIdenticalConnectionRecommitReleasesAggregateModelRefresh`、`testSameHostResetPreventsOldAggregateResultFromCompletingReplacement`。 |
+| Harness 应答等待授权期间已取消，晚到的旧应答仍会提交或结算重投后的事件。控制流过滤器也可能向复用 ID 的新流写入旧结果。 | 提交前核对事件认领和事件流身份。旧流数据写入和退订结束共用写锁及流实例检查。Go `TestHarnessNativeRespondSettledWhileAuthorizingDoesNotSend`、`TestHarnessNativeOldClaimCannotSettleReplayedInteraction`、`TestHarnessNativeRetiredControlDoesNotWriteToReusedStreamID`。 |
+| Claude 持有方复核未完成时提前缓存去重键，后续观察同一状态会跳过。Antigravity 两次并行加载同一会话后，已结束的回放捕获可能吞掉实时事件。 | Claude 只记住已处理成功的持有方观察。Antigravity 同范围加载合并，不同范围按会话串行，临时会话关闭也在同一轮内。Bun `ownership.test.ts`、`replayCapture.test.ts`。 |
 | 主机切换、同代重置、相同设置重提交之后旧目标请求仍可回写或影响加载指示。并行请求之一完成也可能提前清掉加载指示。 | 请求 UUID 与 HostScope 共同确认完成归属，重置退役所有旧请求。iOS `ThreadGoalCapabilityTests` 覆盖旧成功、旧失败、切回旧主机、同代重置、重复提交及并行等待。 |
 | 一个设备重新登记，原投递的回执改动了新登记的在途状态。旧更新票据失败还会让其替代票据退避。 | 回执先检查登记对象，更新和结束投递还检查票据归属。Go `TestLiveActivityOldDeliveryDoesNotReleaseNewRegistration`、`TestLiveActivityOldTicketFailureDoesNotBackoffReplacement`。 |
 | 上一轮迟到的回合事件使已完成的轮次重新活跃，或提前结束当前轮次。 | 同一运行时与会话保留最近 16 个退役回合标识。明确携带回合标识的事件需要匹配当前回合或满足新回合规则。Go `TestLiveActivityKeepsTurnIdentityAcrossConnections`。 |
 | 锁屏审批完成通知绕过排空，关闭后仍可收尾。 | 所有审批完成广播进入统一投递队列并由关闭等待。Go `TestManagerCloseDrainsResolvedApprovalDelivery`。 |
 
-Tailcat 活性检查假设底层关闭完成回调最终返回。目标请求活性检查采用弱公平性，假设一直可完成的请求最终返回。TLC 在其余模型中检查安全性。业务层的重试时钟、文件系统语义、APNs 实际交付、第三方 Runtime 以及不同模型间的交错仍需独立验证。
+Tailcat 活性检查假设底层关闭完成回调最终返回。目标请求活性检查采用弱公平性，假设一直可完成的请求最终返回。退订的活性检查依赖工作协程运行和上游回应。Claude 持有方的活性检查依赖继续轮询以及回调最终成功。业务层的重试时钟、文件系统语义、APNs 实际交付、第三方 Runtime 以及不同模型间的交错仍需独立验证。
 
 生产网关沿用每个 broker 256 的预算，分别约束等待开始的逻辑消息和等待回复的 RPC 尝试。达到上限时，新提交在写入上游前收到普通 JSON-RPC 错误。已开始后再次使用同一消息 ID 时，上游决定去重，broker 保守保留新登记。网络写入失败仍需要客户端查询队列与历史以确认结果。队列模型中的回收只表示空闲回收，另外存在 TTL 和容量驱逐策略。
 
 锁屏回合模型只比较可识别的回合标识。没有标识的线程状态和审批通知仍使用原逻辑。首次观测到的回合没有可供比较的顺序，缓存回收与进程重启也会结束本地去重范围。
+
+Harness 交互模型的提交点是网关向上游发出应答前的最后一次认领检查。之后到达的取消无法撤回已经发出的 RPC。断开时的上游提交结果、完整会话名额账本及自发 EOF 的 ID 复用时序需要单独验证。
+
+ACP 会话回放模型覆盖已登记的捕获、等待、合并与退出。上游在活动 RPC 超时后还可能继续发送历史帧。帧只带会话标识时，超时后的归属需要单独验证。iOS 能力模型也未覆盖诊断字典的失败语义及原生事件观察者的全生命周期。
