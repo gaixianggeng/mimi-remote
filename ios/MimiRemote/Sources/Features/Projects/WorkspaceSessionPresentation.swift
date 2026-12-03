@@ -147,11 +147,21 @@ enum WorkspaceSessionRowMetrics {
 enum WorkspaceSessionFabMetrics {
     static let diameter: CGFloat = 54
     // 回到筛选行里的形态不再单独定尺寸：它与会话 tab 顶栏的新建按钮同为 44pt 磨砂圆（#563）。
-    /// 距屏幕右下两条边的留白，两个方向取同一个值，按钮才落在视觉上的角上。
     static let edgeInset: CGFloat = 20
+
+    /// 紧凑 iPad 的新建按钮与原生底栏并排，右侧仍沿用页面边距。
+    static func overlayInsets(tabletTabBarDrop: CGFloat?) -> EdgeInsets {
+        let bottom = tabletTabBarDrop.map { 12 - $0 } ?? edgeInset
+        return EdgeInsets(top: 0, leading: 0, bottom: bottom, trailing: edgeInset)
+    }
+
     /// 列表底部要额外让出的高度，保证最后一行能滚到浮起按钮**之上**被读到，
     /// 而不是永远压在按钮底下。柔化边缘只负责让它淡出，让不让得开是另一回事。
     static var contentBottomAllowance: CGFloat { diameter + edgeInset * 2 }
+}
+
+extension EnvironmentValues {
+    @Entry var workspaceSessionFabInsets = WorkspaceSessionFabMetrics.overlayInsets(tabletTabBarDrop: nil)
 }
 
 /// 会话按「现在要不要你」分三段。三段共用标题与留白节奏，状态差异由

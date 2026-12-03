@@ -22,6 +22,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @Environment(\.timeZone) private var timeZone
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
@@ -97,16 +98,13 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             .workbenchClearBottomScrollEdge()
             // 叠在 ScrollView 之外，否则会跟着内容一起滚走。
             // 新建会话是本页最高频的动作，右上角在竖屏是最难够的位置；下沉到拇指区。
-            // 底部已经站着一条浮动 Tab 栏时不再浮第二层——那会在同一个角上叠两层浮动材质。
-            // 这种布局下新建按钮回到筛选行右端（见 `recentSessionsHeader`），一点高度都不多花。
+            // 使用系统底栏时，新建入口在筛选行右端（见 recentSessionsHeader）。
             //
-            // 只给两条边留同样的 20pt。浮动 Tab 栏的避让已经由容器的 safe area 给过一次，
-            // 这里再叠 `bottomChromeClearance` 会重复计算，把按钮顶到半空
-            // （实测 iPhone 上多抬了 84pt）。那个常量是给滚动内容做 inset 的，不是浮层的位移量。
+            // 容器提供底部安全区；浮层边距与会话页共用，滚动内容另外留位。
             .overlay(alignment: .bottomTrailing) {
                 if !hasBottomTabBar {
                     newSessionButton(tokens: tokens)
-                        .padding(WorkspaceSessionFabMetrics.edgeInset)
+                        .padding(fabInsets)
                 }
             }
         }

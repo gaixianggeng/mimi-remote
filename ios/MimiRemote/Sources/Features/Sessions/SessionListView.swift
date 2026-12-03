@@ -183,6 +183,7 @@ struct SessionListView: View {
     @ScaledMetric(relativeTo: .subheadline) private var searchFieldTextSize: CGFloat = 15
     @ScaledMetric(relativeTo: .subheadline) private var searchFieldGlyphSize: CGFloat = 14
     /// 底部浮着 Tab 栏时新建留在顶栏，否则改用右下角浮起按钮。
+    @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @AppStorage(WorkspaceSessionRuntimeChoice.preferenceKey)
     private var preferredRuntimeRawValue = WorkspaceSessionRuntimeChoice.codex.rawValue
@@ -397,12 +398,11 @@ struct SessionListView: View {
             guard newWidth > 0 else { return }
             measuredContentWidth = newWidth
         }
-        // 与工作区页同一枚按钮。两条边同样只留 20pt——浮动 Tab 栏的避让由容器 safe area 负责，
-        // `bottomContentMargin` 是滚动内容的 inset，叠进浮层会重复计算。
+        // 与工作区页共用浮层边距；bottomContentMargin 仅给可滚动内容留位。
         .overlay(alignment: .bottomTrailing) {
             if showsSessionChrome && !hasBottomTabBar {
                 newSessionFab(tokens: tokens)
-                    .padding(WorkspaceSessionFabMetrics.edgeInset)
+                    .padding(fabInsets)
             }
         }
         .navigationTitle("")
