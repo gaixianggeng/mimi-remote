@@ -94,6 +94,46 @@ func probeClientWithRetry(ctx context.Context, client *forwarderClient, timeout 
 	return result, err
 }
 
+// 首个探测在整个拨号探测窗口内都能接收慢响应。若它提前失败或半程仍未响应，
+// 在同一窗口补发一次；任一探测成功即可保留现有连接。
+func confirmClientAlive(ctx context.Context, client *forwarderClient) error {
+	ctx, cancel := context.WithTimeout(ctx, forwarderAttemptTimeout)
+	defer cancel()
+	results := make(chan error, 2)
+	probe := func() {
+		_, err := client.transport.DiscoPing(ctx)
+		results <- err
+	}
+	go probe()
+	retryTimer := time.NewTimer(forwarderAttemptTimeout / 2)
+	defer retryTimer.Stop()
+	remaining := 2
+	select {
+	case err := <-results:
+		if err == nil {
+			return nil
+		}
+		remaining--
+	case <-retryTimer.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+
+	go probe()
+	var err error
+	for range remaining {
+		select {
+		case err = <-results:
+			if err == nil {
+				return nil
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return err
+}
+
 func (f *Forwarder) clientForRequest(ctx context.Context) (*forwarderClient, error) {
 	f.mu.Lock()
 	if err := ctx.Err(); err != nil {

@@ -220,9 +220,8 @@ func (f *Forwarder) proxy(localConn net.Conn, remotePort uint16) {
 		tunnelConn, err := client.transport.DialTCPPort(attemptContext, remotePort)
 		stopAttempt()
 		if err != nil && dialContext.Err() == nil {
-			// TCP 目标短暂不可达不代表 Tailcat 引擎已经失效。只有同一引擎的
-			// 两次限时探测均失败，才进入会关闭活动流的恢复流程。两次共享原有探测预算。
-			if _, probeErr := probeClientWithRetry(dialContext, client, forwarderAttemptTimeout/2); probeErr != nil {
+			// TCP 目标短暂不可达时，先确认隧道确实失效，再关闭其他活动流。
+			if probeErr := confirmClientAlive(dialContext, client); probeErr != nil {
 				client, err = f.recoverClient(dialContext, client)
 			} else {
 				err = nil
