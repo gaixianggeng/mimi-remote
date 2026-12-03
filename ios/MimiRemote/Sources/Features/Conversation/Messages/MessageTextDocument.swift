@@ -10,12 +10,15 @@ extension NSAttributedString.Key {
 enum MessageTextContent: Equatable {
     case plain(String)
     case markdown([MarkdownBlock])
+    case provisionalStreamingParagraph(String)
     case attributed(NSAttributedString)
 
     func document(style: MessageTextStyle) -> MessageTextDocument {
         switch self {
         case let .plain(text): return .plain(text, style: style)
         case let .markdown(blocks): return .markdown(blocks, style: style)
+        case let .provisionalStreamingParagraph(text):
+            return MessageTextDocument(text: style.unformattedMarkdownParagraph(text), codeBlocks: [])
         case let .attributed(text): return MessageTextDocument(text: text, codeBlocks: [])
         }
     }
@@ -139,6 +142,10 @@ struct MessageTextStyle: Equatable {
             result.append(NSAttributedString(string: String(inline.attributed[run.range].characters), attributes: attributes))
         }
         return result
+    }
+
+    func unformattedMarkdownParagraph(_ text: String) -> NSAttributedString {
+        inline(MarkdownInlineText(attributed: AttributedString(text), plain: text, hasFormatting: false))
     }
 }
 
