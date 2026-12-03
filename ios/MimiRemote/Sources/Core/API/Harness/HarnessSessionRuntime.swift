@@ -234,6 +234,12 @@ actor HarnessSessionRuntime {
         await teardown(recordReason: nil)
     }
 
+    /// 宿主事件流只允许绑定一个载体连接。流结束后即使还未读到 Socket EOF，
+    /// 下一次订阅也必须建立新连接。迟到的旧流回调不能关闭已重连的载体。
+    func retireHostEventsConnection(expectedGeneration: UInt64) async {
+        await teardownIfCurrent(generation: expectedGeneration, recordReason: nil)
+    }
+
     private func teardown(recordReason: HarnessTransportError?) async {
         // 代次先自增：任何仍在途的旧帧从这一刻起就失去归属。
         // 在途建连也据此判断自己已失效（见 `connect`）。
@@ -341,11 +347,18 @@ actor HarnessSessionRuntime {
     // MARK: - 订阅
 
     /// 声明一条订阅。`args` 用原生形参对象（follow 用 `HarnessFollowTarget.argsValue`）。
-    func openStream(streamID: String, endpoint: String, args: HarnessJSONValue? = nil) async throws {
+    func openStream(
+        streamID: String,
+        endpoint: String,
+        args: HarnessJSONValue? = nil,
+        expectedGeneration: UInt64? = nil
+    ) async throws {
         guard subscriptions[streamID] == nil else {
             throw HarnessTransportError.rejected(status: 0, message: "streamId is already in use")
         }
-        if !isConnected {
+        if let expectedGeneration {
+            guard isCurrent(generation: expectedGeneration) else { throw HarnessTransportError.closed }
+        } else if !isConnected {
             try await connect()
         }
         subscriptions[streamID] = Subscription(

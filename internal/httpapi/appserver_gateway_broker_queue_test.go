@@ -53,7 +53,7 @@ func TestBrokerQueueAckKeepsLogicalMessageSeparateFromRPCID(t *testing.T) {
 }
 
 func TestBrokerQueueConcurrentAttemptsAndEarlyTurnEvent(t *testing.T) {
-	b := &codexGatewayBroker{activeTurns: map[string]struct{}{}}
+	b := &codexGatewayBroker{activeTurns: map[brokerTurnKey]struct{}{}}
 	rollback := trackQueueForTest(t, b, 1, "same")
 	trackQueueForTest(t, b, 2, "same")
 	rollback()
@@ -61,7 +61,7 @@ func TestBrokerQueueConcurrentAttemptsAndEarlyTurnEvent(t *testing.T) {
 		t.Fatalf("queued messages=%d pending attempts=%d", len(b.queuedTurns), len(b.queuedAttempts))
 	}
 	b.observeLifecycle(websocket.TextMessage, []byte(`{"method":"item/started","params":{"threadId":"thread-1","item":{"type":"userMessage","clientId":"same"}}}`))
-	if _, active := b.activeTurns["thread-1"]; !active || len(b.queuedTurns) != 0 {
+	if active := b.threadHasActiveTurnLocked("thread-1"); !active || len(b.queuedTurns) != 0 {
 		t.Fatal("starting the logical message must transfer its hold into active work")
 	}
 	trackQueueForTest(t, b, 3, "same")
@@ -73,7 +73,7 @@ func TestBrokerQueueConcurrentAttemptsAndEarlyTurnEvent(t *testing.T) {
 }
 
 func TestBrokerQueueTrackingRejectsOverflowWithoutDroppingAcceptedMessages(t *testing.T) {
-	b := &codexGatewayBroker{activeTurns: map[string]struct{}{}}
+	b := &codexGatewayBroker{activeTurns: map[brokerTurnKey]struct{}{}}
 	for id := 1; id <= appServerGatewayPendingClientRequestMax; id++ {
 		trackQueueForTest(t, b, id, fmt.Sprintf("message-%d", id))
 		b.observeQueuedResponse(websocket.TextMessage, []byte(fmt.Sprintf(`{"id":%d,"result":{}}`, id)))

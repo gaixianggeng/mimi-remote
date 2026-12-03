@@ -167,3 +167,73 @@ test("a turn joining a history load keeps the loaded session open", async () => 
     await client.close();
   }
 });
+
+test("the owner timeout quarantines late history on this ACP transport", async () => {
+  const wire = transport();
+  const live: string[] = [];
+  const client = new AcpClient(wire, { clientInfo: { name: "test", version: "1" }, replaySettleMs: 0 });
+  client.onSession("thread", (event) => live.push(messageText(event) ?? ""));
+  client.onSession("other-thread", (event) => live.push(messageText(event) ?? ""));
+  try {
+    await expect(client.sessionLoadWithReplay("thread", "/project", [], 10)).rejects.toThrow("timed out");
+    const old = wire.calls[0]!;
+    wire.update("thread", "abandoned replay before response");
+    wire.reply(old);
+    wire.update("thread", "abandoned replay after response");
+    wire.update("other-thread", "healthy live update");
+    await settle();
+    expect(live).toEqual(["healthy live update"]);
+
+    await expect(client.sessionLoadWithReplay("thread", "/project")).rejects.toThrow("reconnect");
+    await expect(client.sessionPrompt("thread", [])).rejects.toThrow("reconnect");
+    expect(wire.calls).toHaveLength(1);
+    expect(client.hasPendingWork).toBe(false);
+
+    const healthy = client.sessionLoadWithReplay("other-thread", "/project");
+    await settle();
+    wire.update("other-thread", "healthy replay");
+    wire.reply(wire.calls[1]!);
+    expect((await healthy).updates.map(messageText)).toEqual(["healthy replay"]);
+  } finally {
+    await client.close();
+  }
+});
+
+test("a prompt waits for replay quiescence and keeps history out of live updates", async () => {
+  const wire = transport();
+  const live: string[] = [];
+  const client = new AcpClient(wire, { clientInfo: { name: "test", version: "1" }, replaySettleMs: 10 });
+  client.onSession("thread", (event) => live.push(messageText(event) ?? ""));
+  try {
+    const history = client.sessionLoadWithReplay("thread", "/project");
+    const prompt = client.sessionPrompt("thread", []);
+    await settle();
+    expect(wire.calls.map((call) => call.method)).toEqual(["session/load"]);
+    wire.reply(wire.calls[0]!);
+    wire.update("thread", "trailing history");
+    expect((await history).updates.map(messageText)).toEqual(["trailing history"]);
+    await settle();
+    expect(wire.calls.map((call) => call.method)).toEqual(["session/load", "session/prompt"]);
+    await expect(client.sessionLoadWithReplay("thread", "/project")).rejects.toThrow("already prompting");
+    wire.update("thread", "live");
+    wire.reply(wire.calls[1]!);
+    await prompt;
+    expect(live).toEqual(["live"]);
+  } finally {
+    await client.close();
+  }
+});
+
+test("a prompt waiting on a timed-out load rejects without writing to ACP", async () => {
+  const wire = transport();
+  const client = new AcpClient(wire, { clientInfo: { name: "test", version: "1" }, replaySettleMs: 0 });
+  try {
+    const history = client.sessionLoadWithReplay("thread", "/project", [], 10);
+    const prompt = client.sessionPrompt("thread", []);
+    const outcomes = await Promise.allSettled([history, prompt]);
+    expect(outcomes.map(({ status }) => status)).toEqual(["rejected", "rejected"]);
+    expect(wire.calls.map((call) => call.method)).toEqual(["session/load"]);
+  } finally {
+    await client.close();
+  }
+});

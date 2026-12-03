@@ -308,17 +308,13 @@ func (c *harnessNativeStreamConn) shutdown() {
 		streams = append(streams, stream)
 	}
 	c.streams = map[string]*harnessNativeWSStream{}
-	// 整条连接退役也必须归还会话名额：漏了这条，断线重连就会一直撞全局上限。
-	for _, stream := range streams {
-		c.releaseSessionSlotLocked(stream)
-	}
 	c.mu.Unlock()
 
 	// 先关信号再等协程：顺序反了会死等还在 select 上的 relay。
 	close(c.closedCh)
 	c.stop()
 	for _, stream := range streams {
-		stream.close()
+		c.closeRetiredStream(stream)
 	}
 	c.wg.Wait()
 }
@@ -474,7 +470,7 @@ func (c *harnessNativeStreamConn) forwardFrame(
 		return false
 	}
 	if frame.IsCarrierEnd() {
-		c.writeCarrierForStream(stream, harnessNativeStreamEndPayload(stream.streamID), false)
+		c.endStream(stream)
 		return false
 	}
 
@@ -701,28 +697,11 @@ func (c *harnessNativeStreamConn) handleCancel(frame harnessNativeWSClientFrame)
 		return
 	}
 	c.mu.Lock()
-	stream, ok := c.streams[streamID]
-	if ok {
-		delete(c.streams, streamID)
-		c.releaseSessionSlotLocked(stream)
-		if stream.endpoint == harnessclient.EndpointEvents {
-			c.clientID = ""
-			c.eventsStreamID = ""
-		}
-	}
+	stream := c.streams[streamID]
 	c.mu.Unlock()
-	if !ok {
-		// 退订一条不存在或已结束的订阅是空操作，不是错误：客户端与中继对
-		// "谁先发现流已结束"本来就有竞态。
-		return
-	}
-	// follow 是观察租约，不是交互授权。页面离开不得删除有效 pending。
-	stream.close()
-	c.writeEnd(streamID)
-	if stream.endpoint == harnessclient.EndpointEvents {
-		// 不在同一移动连接上复用旧 clientId 或旧 pending。结束帧必须先于关闭
-		// 写出：倒过来移动端只会收到 1006，无法区分正常退役与链路故障。
-		_ = c.conn.Close()
+	if stream != nil {
+		// follow 是观察租约，不是交互授权。退订不会删除待应答交互。
+		c.endStream(stream)
 	}
 }
 
@@ -906,27 +885,32 @@ func (c *harnessNativeStreamConn) writeRespondFrame(stream *harnessNativeWSStrea
 	c.writeItem(stream, raw)
 }
 
-// finishStream 在一条订阅结束时把它从表里摘掉并释放上游。
-//
-// 关闭移动端连接这件事只能由"摘除者"做一次。本地退订已经在 handleCancel 里
-// 摘掉了条目，它紧接着要写一帧 CarrierEnd 再关连接；如果这里也照关一次，两次
-// Close 就会和那次 writeEnd 抢同一连接（writeMu 只护写、不护关），移动端会
-// 只看到 1006 异常关闭而拿不到结束帧，看不出这是一次正常退役。
-func (c *harnessNativeStreamConn) finishStream(stream *harnessNativeWSStream) {
+// retireStream 摘除仍归这条流所有的登记。上游连接关闭后再归还全局名额。
+func (c *harnessNativeStreamConn) retireStream(stream *harnessNativeWSStream) bool {
 	c.mu.Lock()
-	retired := false
-	if current, ok := c.streams[stream.streamID]; ok && current == stream {
-		delete(c.streams, stream.streamID)
-		c.releaseSessionSlotLocked(stream)
-		retired = true
-		if stream.endpoint == harnessclient.EndpointEvents {
-			c.clientID = ""
-			c.eventsStreamID = ""
-		}
+	if c.streams[stream.streamID] != stream {
+		c.mu.Unlock()
+		return false
+	}
+	delete(c.streams, stream.streamID)
+	if stream.endpoint == harnessclient.EndpointEvents {
+		c.clientID = ""
+		c.eventsStreamID = ""
 	}
 	c.mu.Unlock()
+	c.closeRetiredStream(stream)
+	return true
+}
+
+func (c *harnessNativeStreamConn) closeRetiredStream(stream *harnessNativeWSStream) {
 	stream.close()
-	if retired && stream.endpoint == harnessclient.EndpointEvents {
+	c.mu.Lock()
+	c.releaseSessionSlotLocked(stream)
+	c.mu.Unlock()
+}
+
+func (c *harnessNativeStreamConn) finishStream(stream *harnessNativeWSStream) {
+	if c.retireStream(stream) && stream.endpoint == harnessclient.EndpointEvents {
 		_ = c.conn.Close()
 	}
 }
@@ -966,15 +950,21 @@ func (c *harnessNativeStreamConn) writeBoundStreamError(stream *harnessNativeWSS
 	c.writeCarrierForStream(stream, harnessNativeStreamErrorPayload(stream.streamID, remoteErr), false)
 }
 
-func harnessNativeStreamEndPayload(streamID string) map[string]any {
-	return map[string]any{
+// endStream 在发送终帧前摘除原流和归还名额。移动端收到 End 后可以立即复用
+// streamId。持有写锁到终帧发出，确保同 ID 的替代流也在终帧后开始写数据。
+func (c *harnessNativeStreamConn) endStream(stream *harnessNativeWSStream) {
+	raw, err := json.Marshal(map[string]string{
 		"type":     harnessclient.CarrierEnd,
-		"streamId": streamID,
+		"streamId": stream.streamID,
+	})
+	if err != nil {
+		return
 	}
-}
-
-func (c *harnessNativeStreamConn) writeEnd(streamID string) {
-	c.writeCarrierForStream(nil, harnessNativeStreamEndPayload(streamID), false)
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.retireStream(stream) {
+		c.writeRawCarrierLocked(raw, stream.endpoint == harnessclient.EndpointEvents)
+	}
 }
 
 // writeCarrierForStream 在同一写锁内核对流归属并发送。若旧流已经被摘除，即使
@@ -990,6 +980,10 @@ func (c *harnessNativeStreamConn) writeCarrierForStream(stream *harnessNativeWSS
 	if stream != nil && !c.isCurrentStream(stream) {
 		return
 	}
+	c.writeRawCarrierLocked(raw, closeTransport)
+}
+
+func (c *harnessNativeStreamConn) writeRawCarrierLocked(raw []byte, closeTransport bool) {
 	_ = c.conn.SetWriteDeadline(time.Now().Add(harnessNativeWSWriteWait))
 	if err := c.conn.WriteMessage(websocket.TextMessage, raw); err != nil || closeTransport {
 		_ = c.conn.Close()

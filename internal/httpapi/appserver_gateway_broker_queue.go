@@ -135,8 +135,10 @@ func (b *codexGatewayBroker) observeQueuedTurn(frame *appServerGatewayFrame) {
 	}
 	var params struct {
 		ThreadID string   `json:"threadId"`
+		TurnID   string   `json:"turnId"`
 		Item     userItem `json:"item"`
 		Turn     struct {
+			ID    string     `json:"id"`
 			Items []userItem `json:"items"`
 		} `json:"turn"`
 	}
@@ -172,7 +174,11 @@ func (b *codexGatewayBroker) observeQueuedTurn(frame *appServerGatewayFrame) {
 		}
 		// 在同一临界区把订阅交给活跃回合，覆盖匹配事件早于排队回执的情况。
 		if method != "turn/completed" {
-			b.activeTurns[key.threadID] = struct{}{}
+			turnID := params.TurnID
+			if turnID == "" {
+				turnID = params.Turn.ID
+			}
+			b.activateTurnLocked(key.threadID, turnID)
 		}
 		delete(b.queuedTurns, key)
 	}

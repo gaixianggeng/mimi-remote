@@ -1117,8 +1117,7 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
     }
 
     func shutdownForHostSwitch() async {
-        // 先退订宿主级 `$events`：中继在它退役时会关闭整条连接，
-        // 顺序反过来会留下一条"已关连接上还挂着订阅"的状态。
+        // 先退休宿主观察者和它所属的连接，再清理运行时的其余状态。
         await stopHostEvents()
         await runtime.shutdown()
         await MainActor.run {

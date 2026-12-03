@@ -163,3 +163,54 @@ test("stdout EOF retires the current ACP once and waits for its process to exit"
     await shared.close();
   }
 });
+
+test("a quarantined replay waits for independent ACP users and actual process exit before reconnecting", async () => {
+  const world = new FakeAgyWorld();
+  let firstExit: ReturnType<typeof delayExit> | undefined;
+  const shared = new SharedReadonlyAcp(() => "fake-agy", (opts) => {
+    const inner = world.spawnTransport(opts);
+    if (world.spawns.length > 1) return inner;
+    const stdin = new PassThrough();
+    stdin.on("data", (line) => {
+      // The first transport never acknowledges the synthetic load.
+      if (JSON.parse(String(line)).method !== "session/load") inner.stdin.write(line);
+    });
+    firstExit = delayExit(async () => { stdin.end(); await inner.close(); });
+    return { ...inner, stdin, close: firstExit.close };
+  });
+  const borrowed = gate();
+  const returnBorrow = gate();
+  try {
+    const active = await shared.acquire({ trackTurn: true });
+    await expect(active.sessionLoadWithReplay("old-thread", "/project", [], 10)).rejects.toThrow("timed out");
+    await expect(shared.acquire({ replaySessionId: "old-thread" })).rejects.toThrow("reconnect");
+    expect(world.spawns).toHaveLength(1);
+
+    const work = shared.use(async (client) => {
+      expect(client).toBe(active);
+      borrowed.open();
+      await returnBorrow.wait;
+      return client.sessionList();
+    });
+    await borrowed.wait;
+    shared.release(active);
+    await expect(shared.acquire({ replaySessionId: "old-thread" })).rejects.toThrow("reconnect");
+    expect(world.spawns).toHaveLength(1);
+    returnBorrow.open();
+    expect(await work).toEqual([]);
+
+    const replacement = shared.acquire({ replaySessionId: "old-thread" });
+    await firstExit!.closing;
+    expect(world.spawns).toHaveLength(1);
+    firstExit!.release();
+    const next = await replacement;
+    expect(next).not.toBe(active);
+    expect(world.spawns).toHaveLength(2);
+    expect(next.hasAbandonedReplay("old-thread")).toBe(false);
+    expect(await next.sessionList()).toEqual([]);
+  } finally {
+    returnBorrow.open();
+    firstExit?.release();
+    await shared.close();
+  }
+});

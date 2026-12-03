@@ -14,42 +14,15 @@ type brokerSubscriptionRelease struct {
 	done chan struct{}
 }
 
-// App 可能在任务已开始后才连接。resume 的权威状态补齐 turn/started 的缺席，
-// 请求发出到响应返回之间则复用 startingTurns 保活，防止再次提前关闭连接。
-func (b *codexGatewayBroker) observeResumedThread(frame *appServerGatewayFrame) bool {
-	if frame.ID == nil || frame.Method != "" || len(frame.Error) > 0 {
-		return false
-	}
-	var result struct {
-		Thread struct {
-			ID     string `json:"id"`
-			Status struct {
-				Type string `json:"type"`
-			} `json:"status"`
-		} `json:"thread"`
-	}
-	if json.Unmarshal(frame.Result, &result) != nil || result.Thread.ID == "" {
-		return false
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.startingTurns[result.Thread.ID] != gatewayRequestIDKey(frame.ID) {
-		return false
-	}
-	delete(b.startingTurns, result.Thread.ID)
-	if result.Thread.Status.Type == "active" {
-		b.activeTurns[result.Thread.ID] = struct{}{}
-	}
-	return true
-}
-
 // 调用方持有 b.mu。只读取任务标识，不缓存对话内容。
 func (b *codexGatewayBroker) threadNeedsSubscriptionLocked(threadID string) bool {
-	if _, ok := b.activeTurns[threadID]; ok {
+	if b.threadHasActiveTurnLocked(threadID) {
 		return true
 	}
-	if _, ok := b.startingTurns[threadID]; ok {
-		return true
+	for _, attempt := range b.startingTurns {
+		if attempt.threadID == threadID {
+			return true
+		}
 	}
 	for key := range b.queuedTurns {
 		if key.threadID == threadID {

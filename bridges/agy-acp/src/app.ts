@@ -159,7 +159,7 @@ export function createApp(options: AppOptions): App {
   const sharedAcpFor = (appDataDirName?: string) =>
     otherSuspension !== cliSuspension && originFor(appDataDirName) === "other" ? otherSharedAcp : cliSharedAcp;
   const manager = new ThreadManager({
-    acquireClient: (appDataDirName) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true }),
+    acquireClient: (appDataDirName, replaySessionId) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true, replaySessionId }),
     releaseClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).release(client),
     retireClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).retire(client),
     ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),

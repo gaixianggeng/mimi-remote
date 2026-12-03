@@ -685,7 +685,7 @@ func TestCodexGatewayBrokerDetachDuringTakeoverKeepsSession(t *testing.T) {
 	newSink := &codexGatewaySink{done: make(chan string, 1)}
 	broker := &codexGatewayBroker{
 		sink:             oldSink,
-		activeTurns:      map[string]struct{}{"thread-1": {}},
+		activeTurns:      map[brokerTurnKey]struct{}{{threadID: "thread-1"}: {}},
 		pending:          map[string][]byte{},
 		pendingDelivered: map[string]*codexGatewaySink{},
 	}
@@ -786,7 +786,7 @@ func newOrderingTestBroker(t *testing.T) (*codexGatewayBroker, *slowCloseConn) {
 	conn, slow := slowClosingWebSocket(t)
 	broker := &codexGatewayBroker{
 		sink:             &codexGatewaySink{conn: conn, done: make(chan string, 1)},
-		activeTurns:      map[string]struct{}{"thread-1": {}},
+		activeTurns:      map[brokerTurnKey]struct{}{{threadID: "thread-1"}: {}},
 		pending:          map[string][]byte{},
 		pendingDelivered: map[string]*codexGatewaySink{},
 	}

@@ -61,7 +61,7 @@ const INTERRUPT_GRACE_MS = 3_000;
 export interface RuntimeHost {
   publish(threadId: string, method: string, params: Record<string, unknown>): void;
   request(threadId: string, method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
-  acquireClient(appDataDirName?: string): Promise<AcpClient>;
+  acquireClient(appDataDirName?: string, replaySessionId?: string): Promise<AcpClient>;
   releaseClient?(client: AcpClient, appDataDirName?: string): void;
   retireClient?(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs: number;
@@ -280,7 +280,7 @@ export class ThreadRuntime {
       const { blocks, preview, promptHash, promptTruncated } = await toAcpPromptBlocks(req.input);
 
       // 缓存客户端也要重新登记，避免回合加入正在回收的进程。
-      client = await this.host.acquireClient(this.appDataDirName);
+      client = await this.host.acquireClient(this.appDataDirName, this.threadId);
       if (client !== this.client) {
         this.detachSessionHandlers();
         const { result, updates } = await client.sessionLoadWithReplay(this.threadId, this.cwd);

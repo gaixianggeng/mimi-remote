@@ -99,7 +99,7 @@ func waitForDetachedBroker(t *testing.T, broker *codexGatewayBroker) {
 
 func TestBrokerQueueKeepsNextMessageAcrossPreviousCompletion(t *testing.T) {
 	_, router := brokerTestServer(t, "ws://unused", true)
-	b := &codexGatewayBroker{router: router, policy: newAppServerGatewayPolicy(router, "codex"), activeTurns: map[string]struct{}{}, startingTurns: map[string]string{}}
+	b := &codexGatewayBroker{router: router, policy: newAppServerGatewayPolicy(router, "codex"), activeTurns: map[brokerTurnKey]struct{}{}, startingTurns: map[string]*brokerStartingTurn{}}
 	b.observeLifecycle(websocket.TextMessage, []byte(brokerTurnStartedFrame))
 	rollback, policyErr := b.trackClientFrameForward(websocket.TextMessage, []byte(`{"id":1,"method":"thread/queue/add","params":{"threadId":"thread-1","clientUserMessageId":"next"}}`))
 	if policyErr != nil {
@@ -127,7 +127,7 @@ func TestBrokerQueueKeepsNextMessageAcrossPreviousCompletion(t *testing.T) {
 
 func TestBrokerRejectedQueueReleasesReservation(t *testing.T) {
 	_, router := brokerTestServer(t, "ws://unused", true)
-	b := &codexGatewayBroker{router: router, policy: newAppServerGatewayPolicy(router, "codex"), activeTurns: map[string]struct{}{}, startingTurns: map[string]string{}}
+	b := &codexGatewayBroker{router: router, policy: newAppServerGatewayPolicy(router, "codex"), activeTurns: map[brokerTurnKey]struct{}{}, startingTurns: map[string]*brokerStartingTurn{}}
 	request := []byte(`{"id":1,"method":"thread/queue/add","params":{"threadId":"thread-1","clientUserMessageId":"next"}}`)
 	rollback, policyErr := b.trackClientFrameForward(websocket.TextMessage, request)
 	if policyErr != nil {
@@ -148,16 +148,16 @@ func TestBrokerResumeKeepsAlreadyRunningTaskWithoutNewStartedEvent(t *testing.T)
 	for _, status := range []string{"active", "idle"} {
 		t.Run(status, func(t *testing.T) {
 			_, router := brokerTestServer(t, "ws://unused", true)
-			b := &codexGatewayBroker{router: router, policy: newAppServerGatewayPolicy(router, "codex"), activeTurns: map[string]struct{}{}, startingTurns: map[string]string{}}
+			b := &codexGatewayBroker{router: router, policy: newAppServerGatewayPolicy(router, "codex"), activeTurns: map[brokerTurnKey]struct{}{}, startingTurns: map[string]*brokerStartingTurn{}}
 			b.trackClientFrameForward(websocket.TextMessage, []byte(`{"id":1,"method":"thread/resume","params":{"threadId":"thread-1"}}`))
 			if reason := b.sweepCloseReason(time.Now()); reason != "" {
 				t.Fatalf("resume in flight was retired: %s", reason)
 			}
-			b.observeLifecycle(websocket.TextMessage, []byte(fmt.Sprintf(`{"id":1,"result":{"thread":{"id":"thread-1","status":{"type":%q}}}}`, status)))
+			b.observeTurnResponse(websocket.TextMessage, []byte(fmt.Sprintf(`{"id":1,"result":{"thread":{"id":"thread-1","status":{"type":%q}}}}`, status)))
 			if len(b.startingTurns) != 0 {
 				t.Fatal("resume receipt retained starting reservation")
 			}
-			_, active := b.activeTurns["thread-1"]
+			active := b.threadHasActiveTurnLocked("thread-1")
 			if active != (status == "active") {
 				t.Fatalf("active state=%v for %s", active, status)
 			}
@@ -250,20 +250,20 @@ func TestBrokerResolvedApprovalReleasesDeferredSubscription(t *testing.T) {
 func TestBrokerReleaseReservationRechecksNewWorkAfterScan(t *testing.T) {
 	const threadID = "thread-1"
 	broker := &codexGatewayBroker{
-		activeTurns:          map[string]struct{}{},
+		activeTurns:          map[brokerTurnKey]struct{}{},
 		deferredUnsubscribes: map[string]struct{}{threadID: {}},
 	}
 	if broker.threadNeedsSubscriptionLocked(threadID) {
 		t.Fatal("fixture must be eligible during the candidate scan")
 	}
-	broker.activeTurns[threadID] = struct{}{}
+	broker.activateTurnLocked(threadID, "")
 	if release := broker.reserveDeferredSubscriptionRelease(threadID); release != nil {
 		t.Fatal("newly active work lost its subscription")
 	}
 	if _, ok := broker.deferredUnsubscribes[threadID]; !ok {
 		t.Fatal("deferred unsubscribe was lost")
 	}
-	delete(broker.activeTurns, threadID)
+	broker.retireActiveTurnsLocked(threadID, "")
 	if release := broker.reserveDeferredSubscriptionRelease(threadID); release == nil {
 		t.Fatal("idle thread should now release its subscription")
 	}

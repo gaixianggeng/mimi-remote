@@ -135,11 +135,11 @@ type codexGatewayBroker struct {
 	detachedAt  time.Time
 	// activeTurns 记录仍在跑的 turn。客户端离线且没有活跃 turn、也没有待审批
 	// 请求时，继续持有上游连接没有意义，立即回收。
-	activeTurns map[string]struct{}
+	activeTurns map[brokerTurnKey]struct{}
 	// startingTurns 覆盖 turn/start 或 thread/resume 已写入上游、运行状态尚未返回的窗口。
 	// iPad 可能恰好在这里锁屏；只看 activeTurns 会误判为空闲并中断任务。
-	// value 是请求 id，用于在上游明确拒绝 turn/start 时撤销占位。
-	startingTurns map[string]string
+	// 每个请求独立持有占位，上一轮结束和其他请求的回执不能撤销它。
+	startingTurns map[string]*brokerStartingTurn
 	// 上游提交回执只结束 RPC，在匹配的 userMessage 开始前仍需保留订阅。
 	queuedTurns    map[brokerQueuedMessageKey]*brokerQueuedMessage
 	queuedAttempts map[string]*brokerQueuedAttempt
@@ -252,8 +252,8 @@ func (r *Router) registerCodexGatewayBrokerWithEvictionHook(
 			cancel:           cancel,
 			createdAt:        time.Now(),
 			sink:             sink,
-			activeTurns:      map[string]struct{}{},
-			startingTurns:    map[string]string{},
+			activeTurns:      map[brokerTurnKey]struct{}{},
+			startingTurns:    map[string]*brokerStartingTurn{},
 			pending:          map[string][]byte{},
 			pendingDelivered: map[string]*codexGatewaySink{},
 		}
@@ -670,10 +670,11 @@ func (b *codexGatewayBroker) pumpUpstream(ctx context.Context) {
 func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte) bool {
 	// 回执可能超过客户端等待时间。先处理上游回执，再由 policy 决定是否下发。
 	queueRejected := b.observeQueuedResponse(messageType, payload)
+	turnSettled := b.observeTurnResponse(messageType, payload)
 	policyStart := time.Now()
 	decision := b.policy.observeUpstreamFrameDecision(messageType, payload)
-	if queueRejected && (!decision.forward || decision.policyErr != nil) {
-		// 已转发的错误在 observeLifecycle 中触发退订检查。
+	if queueRejected || turnSettled {
+		// 即使客户端已离开或回执被下行策略丢弃，也要重新核对退订。
 		go b.releaseIdleThreadSubscriptions()
 	}
 	policyDuration := time.Since(policyStart)
@@ -824,17 +825,9 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 	}
 	method := strings.TrimSpace(frame.Method)
 	b.observeQueuedTurn(&frame)
-	resumedThread := b.observeResumedThread(&frame)
 	// 收尾独立于上游 reader。新页面等待退订 ACK 时，reader 仍须能消费该 ACK。
-	if resumedThread || method == "turn/completed" || method == "thread/closed" || method == "error" || method == "serverRequest/resolved" || len(frame.Error) > 0 {
+	if method == "turn/completed" || method == "thread/closed" || method == "error" || method == "serverRequest/resolved" {
 		defer func() { go b.releaseIdleThreadSubscriptions() }()
-	}
-	if method == "" && frame.ID != nil {
-		// initialize 结果供重连握手复用；turn/start 明确失败则撤销启动占位。
-		if len(frame.Error) > 0 {
-			b.forgetStartingTurnByRequest(frame.ID)
-		}
-		return
 	}
 	if method != "" && frame.ID != nil {
 		created := b.rememberServerRequestFrame(frame.ID, payload)
@@ -848,38 +841,40 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 	if method == "" {
 		return
 	}
-	threadID, _, _ := appServerGatewayServerRequestScope(frame.Params)
+	threadID, turnID, _ := appServerGatewayServerRequestScope(frame.Params)
 	switch method {
 	case "turn/started":
 		if threadID != "" {
 			b.mu.Lock()
-			delete(b.startingTurns, threadID)
-			b.activeTurns[threadID] = struct{}{}
+			if !b.closed {
+				b.observeTurnEventLocked(threadID, turnID, false)
+				b.activateTurnLocked(threadID, turnID)
+			}
 			b.mu.Unlock()
 		}
 	case "turn/completed", "thread/closed", "error":
 		if gatewayErrorWillRetry(&frame) {
 			return
 		}
-		// turn 结束后该 thread 的旧审批不可能再被应答，锁屏卡片必须撤掉。
-		// 只按 thread 作废：同一个 gateway 会话下还有别的 thread 在跑。
 		b.mu.Lock()
 		if b.closed {
 			b.mu.Unlock()
 			return
 		}
-		if threadID != "" {
-			delete(b.startingTurns, threadID)
-			delete(b.activeTurns, threadID)
-		} else if method == "error" {
-			// 无 thread 归属的错误无法定位到某个 turn；保守清空，让 broker 靠
-			// 待审批请求而不是过期的活跃标记决定是否继续存活。
-			b.startingTurns = map[string]string{}
-			b.activeTurns = map[string]struct{}{}
+		if method == "thread/closed" {
+			turnID = ""
 		}
-		b.prunePendingLocked()
-		// 移除 pending 与撤销句柄都在锁内完成，避免旧 broker 撤销同名新会话的句柄。
-		b.router.resolveApprovalNotificationsForThread("codex", b.key, threadID)
+		b.observeTurnEventLocked(threadID, turnID, true)
+		b.retireActiveTurnsLocked(threadID, turnID)
+		pruned := b.prunePendingLocked()
+		// 单一回合结束后，新回合的审批仍可能在等待。
+		if b.threadHasActiveTurnLocked(threadID) {
+			for _, requestID := range pruned {
+				b.router.resolveApprovalNotifications("codex", b.key, requestID)
+			}
+		} else {
+			b.router.resolveApprovalNotificationsForThread("codex", b.key, threadID)
+		}
 		b.mu.Unlock()
 	case "serverRequest/resolved":
 		b.mu.Lock()
@@ -931,49 +926,10 @@ func (b *codexGatewayBroker) trackClientFrameForward(messageType int, payload []
 			b.mu.Unlock()
 		}, nil
 	}
-	if (method != "turn/start" && method != "thread/resume") || frame.ID == nil {
-		return nil, nil
+	if method == "turn/start" || method == "thread/resume" {
+		return b.trackTurnRequest(&frame, method)
 	}
-	params, err := decodeGatewayParams(frame.Params)
-	if err != nil {
-		return nil, nil
-	}
-	threadID, ok := gatewayStringParam(params, "threadId")
-	requestID := gatewayRequestIDKey(frame.ID)
-	if !ok || requestID == "" {
-		return nil, nil
-	}
-	b.mu.Lock()
-	previousID, hadPrevious := b.startingTurns[threadID]
-	b.startingTurns[threadID] = requestID
-	b.mu.Unlock()
-	return func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.startingTurns[threadID] != requestID {
-			return
-		}
-		if hadPrevious {
-			b.startingTurns[threadID] = previousID
-		} else {
-			delete(b.startingTurns, threadID)
-		}
-	}, nil
-}
-
-func (b *codexGatewayBroker) forgetStartingTurnByRequest(id *json.RawMessage) {
-	requestID := gatewayRequestIDKey(id)
-	if b == nil || requestID == "" {
-		return
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for threadID, candidate := range b.startingTurns {
-		if candidate == requestID {
-			delete(b.startingTurns, threadID)
-			return
-		}
-	}
+	return nil, nil
 }
 
 // 返回 true 表示这是一条新的待审批请求，值得提醒用户。
@@ -1041,20 +997,20 @@ func serverRequestFrameKey(payload []byte) string {
 }
 
 // prunePendingLocked 以 policy 的待处理表为准，丢掉已经被上游解决或过期的帧。
-func (b *codexGatewayBroker) prunePendingLocked() {
-	if len(b.pendingOrder) == 0 {
-		return
-	}
+func (b *codexGatewayBroker) prunePendingLocked() []string {
+	var removed []string
 	kept := b.pendingOrder[:0]
 	for _, key := range b.pendingOrder {
 		id := json.RawMessage(key)
 		if _, stillPending := b.policy.pendingServerRequest(&id); !stillPending {
 			b.removePendingLocked(key)
+			removed = append(removed, key)
 			continue
 		}
 		kept = append(kept, key)
 	}
 	b.pendingOrder = kept
+	return removed
 }
 
 func newCodexGatewaySink(conn *websocket.Conn, writeMu *sync.Mutex, monitor *relayGatewayConnMonitor) *codexGatewaySink {

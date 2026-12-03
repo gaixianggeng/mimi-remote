@@ -367,7 +367,7 @@ export function createAcpSessionBackend(
           sessionId, effectiveCwd, undefined, undefined, () => !hasLiveSession?.(sessionId),
         );
         return updates;
-      });
+      }, { replaySessionId: sessionId });
     },
 
     resolveSessionOrigin(sessionId: string) {

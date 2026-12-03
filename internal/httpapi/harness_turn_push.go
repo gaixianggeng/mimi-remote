@@ -47,10 +47,16 @@ type harnessTurnPushWatchers struct {
 type harnessTurnPushWatcher struct {
 	sessionID string
 	cancel    context.CancelFunc
-	// pending 是已登记、还没在 durable 日志里出现 user/message 的 requestId。
-	pending map[string]struct{}
+	// pending 是已登记、还没在 durable 日志里出现 user/message 的逻辑提交。
+	pending map[string]*harnessTurnPushSubmission
 	// armed 表示当前回合含有经 Mimi 提交的消息，回合结束时需要提醒。
 	armed bool
+}
+
+// harnessTurnPushSubmission 合并同一 requestId 的提交尝试。明确拒绝仅撤回本次尝试。
+type harnessTurnPushSubmission struct {
+	unsettledAttempts int
+	mayBeAccepted     bool
 }
 
 // harnessTurnPushRecord 是 durable 记录的外壳。data 保持原样，只对 user/message 与
@@ -138,7 +144,7 @@ func (r *Router) beginHarnessTurnPush(sessionID string, requestID string) func(a
 			return noop
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), harnessTurnPushMaxLifetime)
-		watcher = &harnessTurnPushWatcher{sessionID: sessionID, cancel: cancel, pending: map[string]struct{}{}}
+		watcher = &harnessTurnPushWatcher{sessionID: sessionID, cancel: cancel, pending: map[string]*harnessTurnPushSubmission{}}
 		if watchers.watchers == nil {
 			watchers.watchers = map[string]*harnessTurnPushWatcher{}
 		}
@@ -151,25 +157,43 @@ func (r *Router) beginHarnessTurnPush(sessionID string, requestID string) func(a
 			r.runHarnessTurnPushWatcher(ctx, watcher)
 		}()
 	}
-	watcher.pending[requestID] = struct{}{}
-	return func(accepted bool) {
-		if !accepted {
-			watchers.withdraw(watcher, requestID)
-		}
+	submission := watcher.pending[requestID]
+	if submission == nil {
+		submission = &harnessTurnPushSubmission{}
+		watcher.pending[requestID] = submission
+	}
+	submission.unsettledAttempts++
+	var once sync.Once
+	return func(mayBeAccepted bool) {
+		once.Do(func() {
+			watchers.finishSubmission(watcher, requestID, submission, mayBeAccepted)
+		})
 	}
 }
 
-// withdraw 撤回一次被上游明确拒绝的提交；订阅上再没有要等的回合时立即退订。
-func (watchers *harnessTurnPushWatchers) withdraw(watcher *harnessTurnPushWatcher, requestID string) {
+// finishSubmission 结算单次尝试。尚在等待回执的尝试或可能已接受的提交仍需观察。
+func (watchers *harnessTurnPushWatchers) finishSubmission(
+	watcher *harnessTurnPushWatcher,
+	requestID string,
+	submission *harnessTurnPushSubmission,
+	mayBeAccepted bool,
+) {
 	watchers.mu.Lock()
 	defer watchers.mu.Unlock()
+	if watchers.watchers[watcher.sessionID] != watcher || watcher.pending[requestID] != submission {
+		// Durable 记录可能早于 HTTP 回执，后到的回执不能影响新的登记。
+		return
+	}
+	submission.unsettledAttempts--
+	submission.mayBeAccepted = submission.mayBeAccepted || mayBeAccepted
+	if submission.mayBeAccepted || submission.unsettledAttempts > 0 {
+		return
+	}
 	delete(watcher.pending, requestID)
 	if watcher.armed || len(watcher.pending) > 0 {
 		return
 	}
-	if watchers.watchers[watcher.sessionID] == watcher {
-		delete(watchers.watchers, watcher.sessionID)
-	}
+	delete(watchers.watchers, watcher.sessionID)
 	watcher.cancel()
 }
 
@@ -219,24 +243,25 @@ func (watchers *harnessTurnPushWatchers) observe(
 		}
 		return pushbridge.Message{}, false, false
 	case "turn/end":
-		if !watcher.armed || messageID == "" {
-			// 不含 Mimi 提交的回合（例如提交之前电脑端正在跑的那一轮）不提醒。
+		if !watcher.armed {
+			// 不含 Mimi 提交的回合不提醒。
 			return pushbridge.Message{}, false, false
 		}
+		// 结束标记总会消耗本轮观察。即使缺少去重身份，也不能把下一轮当作本轮完成。
 		watcher.armed = false
-		message = pushbridge.Message{
+		done := len(watcher.pending) == 0
+		if done && watchers.watchers[watcher.sessionID] == watcher {
+			delete(watchers.watchers, watcher.sessionID)
+		}
+		if messageID == "" {
+			return pushbridge.Message{}, false, done
+		}
+		return pushbridge.Message{
 			Runtime:   pushbridge.RuntimeDeepSeek,
 			ThreadID:  watcher.sessionID,
 			MessageID: messageID,
 			Event:     event,
-		}
-		if len(watcher.pending) == 0 {
-			if watchers.watchers[watcher.sessionID] == watcher {
-				delete(watchers.watchers, watcher.sessionID)
-			}
-			return message, true, true
-		}
-		return message, true, false
+		}, true, done
 	}
 	return pushbridge.Message{}, false, false
 }
