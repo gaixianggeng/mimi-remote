@@ -523,6 +523,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     var createSessionResults: [Result<CreateSessionResponse, Error>]
     /// 结束会话的结果；nil 时保持历史行为（抛 unimplemented），只有显式设置时才返回成功或指定错误。
     var stopSessionResult: Result<Void, Error>?
+    var stopSessionHandler: ((String) async throws -> Void)?
     var runtimeChannelDiagnosticsHandler: (() async -> [String: RuntimeChannelDiagnostic])?
     let sessionArchiveResults: [String: Result<Void, Error>]
     let sessionArchiveHandler: ((String, Bool) async throws -> Void)?
@@ -1342,6 +1343,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func stopSession(id: String) async throws {
+        if let stopSessionHandler {
+            return try await stopSessionHandler(id)
+        }
         guard let stopSessionResult else {
             throw MockError.unimplemented
         }

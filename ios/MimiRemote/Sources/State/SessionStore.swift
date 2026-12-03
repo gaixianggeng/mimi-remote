@@ -1074,7 +1074,14 @@ final class SessionStore: ObservableObject {
         sessionID: SessionID,
         historyMessages: [CodexHistoryMessage]
     ) {
-        let startedClientMessageIDs = Set(historyMessages.compactMap { message -> ClientMessageID? in
+        reconcilePendingPermissionTurnBoundaries(
+            sessionID: sessionID,
+            startedClientMessageIDs: Self.permissionStartClientMessageIDs(in: historyMessages)
+        )
+    }
+
+    static func permissionStartClientMessageIDs(in historyMessages: [CodexHistoryMessage]) -> Set<ClientMessageID> {
+        Set(historyMessages.compactMap { message -> ClientMessageID? in
             guard let clientMessageID = message.clientMessageID,
                   let turnID = message.turnID?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !turnID.isEmpty
@@ -1083,7 +1090,12 @@ final class SessionStore: ObservableObject {
             }
             return clientMessageID
         })
+    }
 
+    func reconcilePendingPermissionTurnBoundaries(
+        sessionID: SessionID,
+        startedClientMessageIDs: Set<ClientMessageID>
+    ) {
         // App 可能在服务端 started 后、实时事件落地前退出。权威历史只能按 FIFO 头部
         // 解除边界，避免较新的历史消息越过尚未证明开始的权限提交。
         var didAdvanceBoundary = false

@@ -375,6 +375,7 @@ export class SharedReadonlyAcp {
       {
         onAccountSuspended,
         assertAccountAvailable: () => this.accountSuspension?.assertAvailable(generation),
+        canPublishAccountMetadata: () => this.accountSuspension?.isAvailable(generation) ?? true,
         onSessionUpdate: (sessionId, update) => {
           for (const listener of this.updateListeners) {
             listener(sessionId, update);

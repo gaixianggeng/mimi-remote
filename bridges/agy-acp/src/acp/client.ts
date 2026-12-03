@@ -30,6 +30,7 @@ export interface AcpClientOptions {
   onClose?: (error?: Error) => void;
   onAccountSuspended?: () => void;
   assertAccountAvailable?: () => void;
+  canPublishAccountMetadata?: () => boolean;
   log?: (message: string) => void;
   /** `session/load` 响应返回后等待尾部异步历史回放静默的窗口（毫秒），默认 200ms。 */
   replaySettleMs?: number;
@@ -159,6 +160,10 @@ export class AcpClient {
   async sessionList(timeoutMs = 15_000, signal?: AbortSignal): Promise<AcpSessionSummary[]> {
     const res = (await this.call("session/list", {}, timeoutMs, signal)) as { sessions?: AcpSessionSummary[] } | null;
     return Array.isArray(res?.sessions) ? res.sessions : [];
+  }
+
+  get canPublishAccountMetadata(): boolean {
+    return this.options.canPublishAccountMetadata?.() ?? true;
   }
 
   async sessionNew(cwd: string, mcpServers: unknown[] = [], timeoutMs = 20_000): Promise<AcpSessionOpenResult> {

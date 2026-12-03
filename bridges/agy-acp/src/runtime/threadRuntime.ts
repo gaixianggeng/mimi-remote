@@ -238,7 +238,8 @@ export class ThreadRuntime {
       this.threadId = open.sessionId;
       this.attachClient(client, this.threadId);
       this.historyTurns = [];
-      this.recordSessionMeta(open, true);
+      // 已创建的会话照常保留，旧代次的结果不能刷新账户级模型与额度信息。
+      this.recordSessionMeta(open, client.canPublishAccountMetadata);
       await this.applySessionControls(client, this.settings);
       this.scheduleIdleClose();
       return this.threadId;

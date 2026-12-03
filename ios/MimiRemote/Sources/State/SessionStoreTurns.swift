@@ -1896,11 +1896,14 @@ extension SessionStore {
             setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please"))
             return
         }
+        let hostScope = appStore.activeHostScope
         do {
             let client = try clientFactory()
             try await client.stopSession(id: session.id)
+            guard appStore.activeHostScope == hostScope else { return }
             applyStoppedSessionState(sessionID: session.id)
         } catch {
+            guard appStore.activeHostScope == hostScope else { return }
             // 远端已经不认识这个 thread / turn 时重试不会成功。本地必须按「已停止」收敛，
             // 否则会话会永久停在执行中并保留停止控件（gh-509）。
             guard ControlCommandFailure.classify(error).isStaleTarget else {
@@ -1920,9 +1923,13 @@ extension SessionStore {
         }
         clearForegroundActivity(sessionID: sessionID)
         clearRuntimeActivity(sessionID: sessionID)
-        cancelQueuedRunningTurns(sessionID: sessionID, markMessagesFailed: true)
+        let didCancelQueue = cancelQueuedRunningTurns(sessionID: sessionID, markMessagesFailed: true)
         conversationStore.appendSystem(L10n.text("ui.the_session_has_been_stopped"), sessionID: sessionID)
-        disconnectWebSocket()
-        setStatusMessage(L10n.text("ui.session_stopped"))
+        if connectedSessionID == sessionID || (connectedSessionID == nil && selectedSessionID == sessionID) {
+            disconnectWebSocket()
+        }
+        if didCancelQueue {
+            setStatusMessage(L10n.text("ui.session_stopped"))
+        }
     }
 }

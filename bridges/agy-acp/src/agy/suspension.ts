@@ -106,8 +106,12 @@ export class AgyAccountSuspension {
     this.source = undefined;
   }
 
+  isAvailable(generation = this.generation): boolean {
+    return !this.suspended && generation >= this.validFromGeneration;
+  }
+
   assertAvailable(generation = this.generation): void {
-    if (this.suspended || generation < this.validFromGeneration) {
+    if (!this.isAvailable(generation)) {
       throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp has been closed");
     }
   }
