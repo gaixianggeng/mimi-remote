@@ -1,5 +1,6 @@
 import os from "node:os";
 import path from "node:path";
+import { createHistoryHandlers } from "@mimi/appserver-kit/server/history.ts";
 import type { InitializeResponse } from "@mimi/appserver-kit/protocol/codex/InitializeResponse.ts";
 import { Router, type Handler, type Logger } from "@mimi/appserver-kit/server/router.ts";
 import {
@@ -14,13 +15,13 @@ import { AgyCatalog, AgyHistoryStore, createAcpSessionBackend, type AgySessionBa
 import { acpCommandDiscovery, CommandCatalog, type DiscoverAgyCommands } from "./agy/commands.ts";
 import { appDataDirForOrigin, defaultAgyExecutable } from "./agy/env.ts";
 import { GitRepoIndex } from "./agy/git.ts";
+import { summarizeTurn } from "./agy/history.ts";
 import { acpModelDiscovery, ModelCatalog, type DiscoverAgyModels } from "./agy/models.ts";
 import { AgyOverlay } from "./agy/overlay.ts";
 import { AgyRateLimitCatalog, createCliRateLimitsFetcher, type FetchAgyRateLimits } from "./agy/rateLimits.ts";
 import { AGY_ACCOUNT_PROBE_METHOD, AgyAccountSuspension } from "./agy/suspension.ts";
 import { createAccountHandlers } from "./handlers/account.ts";
 import { createCommandHandlers } from "./handlers/commands.ts";
-import { createHistoryHandlers } from "./handlers/history.ts";
 import { createThreadHandlers } from "./handlers/threads.ts";
 import { createTurnHandlers } from "./handlers/turns.ts";
 import { ThreadManager } from "./runtime/manager.ts";
@@ -212,6 +213,7 @@ export function createApp(options: AppOptions): App {
   });
   const historyHandlers = createHistoryHandlers(
     history,
+    summarizeTurn,
     (threadId) => activeTurnId(threadId) !== undefined,
     async (threadId) => Boolean((await catalog.externalActivity(threadId))?.externallyBusy),
   );

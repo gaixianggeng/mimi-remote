@@ -1,8 +1,10 @@
 import os from "node:os";
 import path from "node:path";
+import { createHistoryHandlers } from "@mimi/appserver-kit/server/history.ts";
 import { Catalog, HistoryStore } from "./claude/catalog.ts";
 import { ClaudeCodeVersionGate, type ClaudeCodeProbe } from "./claude/claudeCode.ts";
 import { DesktopSpawnIndex } from "./claude/desktopSpawns.ts";
+import { summarizeTurn } from "./claude/history.ts";
 import { legacyIndexPath, migrateLegacyNames, readLegacyIndex } from "./claude/legacy.ts";
 import { Overlay } from "./claude/overlay.ts";
 import { sdkSessions, type ClaudeSessions } from "./claude/sdk.ts";
@@ -11,7 +13,6 @@ import { CommandCatalog, sdkCommandDiscovery, type DiscoverCommands } from "./cl
 import { ModelCatalog, sdkModelDiscovery, type DiscoverModels } from "./claude/models.ts";
 import { createAccountHandlers } from "./handlers/account.ts";
 import { createCommandHandlers } from "./handlers/commands.ts";
-import { createHistoryHandlers } from "./handlers/history.ts";
 import { createThreadHandlers } from "./handlers/threads.ts";
 import { createTurnHandlers } from "./handlers/turns.ts";
 import { isHolderWorking } from "./runtime/holders.ts";
@@ -140,6 +141,7 @@ export function createApp(options: AppOptions): App {
   });
   const historyHandlers = createHistoryHandlers(
     history,
+    summarizeTurn,
     (threadId) => activeTurnId(threadId) !== undefined,
     async (threadId) => isHolderWorking((await holders()).get(threadId)),
   );
