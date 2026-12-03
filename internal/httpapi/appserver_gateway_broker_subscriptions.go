@@ -9,11 +9,6 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-type brokerQueuedTurn struct {
-	clientID  string
-	requestID string
-}
-
 type brokerSubscriptionRelease struct {
 	id   string
 	done chan struct{}
@@ -48,87 +43,6 @@ func (b *codexGatewayBroker) observeResumedThread(frame *appServerGatewayFrame) 
 	return true
 }
 
-func (b *codexGatewayBroker) trackQueuedTurn(frame *appServerGatewayFrame) func() {
-	var params struct {
-		ThreadID string `json:"threadId"`
-		ClientID string `json:"clientUserMessageId"`
-	}
-	if json.Unmarshal(frame.Params, &params) != nil || params.ThreadID == "" || params.ClientID == "" || frame.ID == nil {
-		return nil
-	}
-	entry := brokerQueuedTurn{clientID: params.ClientID, requestID: gatewayRequestIDKey(frame.ID)}
-	b.mu.Lock()
-	if b.queuedTurns == nil {
-		b.queuedTurns = map[string]brokerQueuedTurn{}
-	}
-	previous, existed := b.queuedTurns[params.ThreadID]
-	b.queuedTurns[params.ThreadID] = entry
-	b.mu.Unlock()
-	return func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.queuedTurns[params.ThreadID] != entry {
-			return
-		}
-		if existed {
-			b.queuedTurns[params.ThreadID] = previous
-		} else {
-			delete(b.queuedTurns, params.ThreadID)
-		}
-	}
-}
-
-func (b *codexGatewayBroker) observeQueuedTurn(frame *appServerGatewayFrame) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if frame.ID != nil {
-		if frame.Method == "" && len(frame.Error) > 0 {
-			for threadID, queued := range b.queuedTurns {
-				if queued.requestID == gatewayRequestIDKey(frame.ID) {
-					delete(b.queuedTurns, threadID)
-				}
-			}
-		}
-		return
-	}
-	var params struct {
-		ThreadID string `json:"threadId"`
-		Item     struct {
-			Type     string `json:"type"`
-			ClientID string `json:"clientId"`
-		} `json:"item"`
-		Turn struct {
-			Items []struct {
-				Type     string `json:"type"`
-				ClientID string `json:"clientId"`
-			} `json:"items"`
-		} `json:"turn"`
-	}
-	if json.Unmarshal(frame.Params, &params) != nil {
-		return
-	}
-	if frame.Method == "thread/closed" {
-		delete(b.queuedTurns, params.ThreadID)
-		return
-	}
-	queued, ok := b.queuedTurns[params.ThreadID]
-	if !ok {
-		return
-	}
-	// 入队 ACK 和上一轮的终态均不代表本条消息已开始；只有对应 userMessage
-	// 进入 turn 才能撤掉保活占位，避免连续两轮之间回收上游。
-	if (frame.Method == "item/started" || frame.Method == "item/completed") && params.Item.Type == "userMessage" && params.Item.ClientID == queued.clientID {
-		delete(b.queuedTurns, params.ThreadID)
-	}
-	if frame.Method == "turn/started" || frame.Method == "turn/completed" {
-		for _, item := range params.Turn.Items {
-			if item.Type == "userMessage" && item.ClientID == queued.clientID {
-				delete(b.queuedTurns, params.ThreadID)
-			}
-		}
-	}
-}
-
 // 调用方持有 b.mu。只读取任务标识，不缓存对话内容。
 func (b *codexGatewayBroker) threadNeedsSubscriptionLocked(threadID string) bool {
 	if _, ok := b.activeTurns[threadID]; ok {
@@ -137,8 +51,10 @@ func (b *codexGatewayBroker) threadNeedsSubscriptionLocked(threadID string) bool
 	if _, ok := b.startingTurns[threadID]; ok {
 		return true
 	}
-	if _, ok := b.queuedTurns[threadID]; ok {
-		return true
+	for key := range b.queuedTurns {
+		if key.threadID == threadID {
+			return true
+		}
 	}
 	for _, payload := range b.pending {
 		var frame appServerGatewayFrame

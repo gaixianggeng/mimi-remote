@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# -ne 1 || ! -f $1 ]]; then
+  printf 'Usage: %s <tla2tools.jar>\n' "$0" >&2
+  exit 2
+fi
+
+jar="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+java_bin="${TLC_JAVA:-java}"
+export LC_ALL=C
+cd "$(dirname "$0")"
+
+check() {
+  local module="$1" config="$2" expected_violation="${3:-}"
+  local output="$scratch/$config.log" status=0
+  local violation_kind="${4:-Invariant}" expected_status=12
+  if [[ "$violation_kind" == 'Action property' ]]; then
+    expected_status=13
+  fi
+  "$java_bin" -XX:+UseParallelGC -Xmx1g -cp "$jar" tlc2.TLC \
+    -workers 1 -metadir "$scratch/$config" -config "$config.cfg" "$module" \
+    >"$output" 2>&1 || status=$?
+
+  if [[ -z "$expected_violation" ]]; then
+    if [[ $status -eq 0 ]] && grep -Fq 'Model checking completed. No error has been found.' "$output"; then
+      printf '\n%s\n' "$config"
+      grep -E '^[0-9]+ states generated,.*distinct states found|depth of the complete state graph' "$output"
+      return
+    fi
+  elif [[ $status -eq $expected_status ]] && grep -Fq "$violation_kind $expected_violation is violated." "$output"; then
+    printf '%s found expected counterexample: %s\n' "$config" "$expected_violation"
+    if [[ "${TLC_SHOW_COUNTEREXAMPLES:-0}" == 1 ]]; then
+      cat "$output"
+    fi
+    return
+  fi
+
+  printf 'Unexpected TLC result for %s (exit %s)\n' "$config" "$status" >&2
+  cat "$output" >&2
+  exit 1
+}
+
+check BrokerRetirement BrokerRetirement
+check BrokerRetirement BrokerRetirementLegacy NoStaleRetirement
+check BrokerQueueReservation BrokerQueueReservation
+check BrokerQueueReservation BrokerQueueReservationLegacy NoUnobservedAcceptedWork
+check ThreadGoalHost ThreadGoalHost
+check ThreadGoalHost ThreadGoalHostLegacy NoForeignGoal
+check ThreadGoalHost ThreadGoalHostNoRegistry NoRetiredGoal
+check ThreadGoalHost ThreadGoalHostUncounted BusyTracksCurrentWork
+check ThreadGoalHost ThreadGoalHostRecommitLeaks RegistryMatchesCurrentOperations
+check ActivityDelivery ActivityDelivery
+check ActivityDelivery ActivityDeliveryPrevious CurrentDeliveryIsSerialized
+check ActivityTurnIdentity ActivityTurnIdentity
+check ActivityTurnIdentity ActivityTurnIdentityPrevious RetiredTurnNeverRestarts
+check ActivityTurnIdentity ActivityTurnIdentityPreviousCompletion OtherTurnCannotEndActiveTurn 'Action property'
+check ActivityTicketRotation ActivityTicketRotation
+check ActivityTicketRotation ActivityTicketRotationPrevious ReplacementKeepsItsOwnRetrySchedule
+check PushDrain PushDrain
+check PushDrain PushDrainLegacy QuiescentAfterClose
+check TailcatForwarder TailcatForwarder
+check SetupPublication SetupPublication
+check SetupPublication SetupPublicationExisting

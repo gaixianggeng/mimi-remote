@@ -474,6 +474,28 @@ func TestCodexGatewayBrokerSerializesSinkReplacementWithClientFrame(t *testing.T
 	}
 }
 
+func (b *codexGatewayBroker) sweepCloseReason(now time.Time) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sweepCloseReasonLocked(now)
+}
+
+func TestCodexGatewayBrokerSweepPreservesPendingTakeover(t *testing.T) {
+	now := time.Now()
+	b := &codexGatewayBroker{
+		attachSeq:  2,
+		sinkSeq:    1,
+		detachedAt: now.Add(-2 * codexGatewayBrokerDetachTTL),
+	}
+	if reason := b.sweepCloseReason(now); reason != "" {
+		t.Fatalf("sweep retired broker during a pending takeover: %s", reason)
+	}
+	b.sinkSeq = b.attachSeq
+	if reason := b.sweepCloseReason(now); reason != "broker_detach_ttl" {
+		t.Fatalf("detached broker should expire once no takeover is pending: %s", reason)
+	}
+}
+
 func TestCodexGatewayBrokerSweepDecisionAlwaysReleasesLock(t *testing.T) {
 	attached := &codexGatewayBroker{sink: &codexGatewaySink{}}
 	if reason := attached.sweepCloseReason(time.Now()); reason != "" {
@@ -664,7 +686,10 @@ func TestCodexGatewayBrokerForwardsFirstInitializedOnly(t *testing.T) {
 	if handled, _ := broker.interceptClientFrame(initialized); handled {
 		t.Fatal("首次 initialized 是上游握手的一部分，不能被 broker 吞掉")
 	}
-	rollback := broker.trackClientFrameForward(websocket.TextMessage, initialized)
+	rollback, policyErr := broker.trackClientFrameForward(websocket.TextMessage, initialized)
+	if policyErr != nil {
+		t.Fatal(policyErr.message)
+	}
 	if rollback == nil {
 		t.Fatal("首次 initialized 写入前必须登记握手状态")
 	}

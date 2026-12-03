@@ -281,7 +281,9 @@ func (m *Manager) Decide(
 	m.actions.Settle(actionID, decision)
 	settled, _ := m.actions.Get(actionID)
 	// 其余设备上的旧通知必须被撤下：审批已经不可再操作。
-	go m.fanoutResolved(context.WithoutCancel(ctx), settled, deviceID)
+	m.Dispatch(func(deliveryCtx context.Context) {
+		m.fanoutResolved(deliveryCtx, settled, deviceID)
+	}, PushDispatchTimeout)
 	return settled, OutcomeProceed, nil
 }
 

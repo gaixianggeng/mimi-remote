@@ -101,7 +101,10 @@ func TestBrokerQueueKeepsNextMessageAcrossPreviousCompletion(t *testing.T) {
 	_, router := brokerTestServer(t, "ws://unused", true)
 	b := &codexGatewayBroker{router: router, policy: newAppServerGatewayPolicy(router, "codex"), activeTurns: map[string]struct{}{}, startingTurns: map[string]string{}}
 	b.observeLifecycle(websocket.TextMessage, []byte(brokerTurnStartedFrame))
-	rollback := b.trackClientFrameForward(websocket.TextMessage, []byte(`{"id":1,"method":"thread/queue/add","params":{"threadId":"thread-1","clientUserMessageId":"next"}}`))
+	rollback, policyErr := b.trackClientFrameForward(websocket.TextMessage, []byte(`{"id":1,"method":"thread/queue/add","params":{"threadId":"thread-1","clientUserMessageId":"next"}}`))
+	if policyErr != nil {
+		t.Fatal(policyErr.message)
+	}
 	b.observeLifecycle(websocket.TextMessage, []byte(brokerTurnDoneFrame))
 	if reason := b.sweepCloseReason(time.Now()); reason != "" {
 		t.Fatalf("previous completion lost the next message: %s", reason)
@@ -126,13 +129,16 @@ func TestBrokerRejectedQueueReleasesReservation(t *testing.T) {
 	_, router := brokerTestServer(t, "ws://unused", true)
 	b := &codexGatewayBroker{router: router, policy: newAppServerGatewayPolicy(router, "codex"), activeTurns: map[string]struct{}{}, startingTurns: map[string]string{}}
 	request := []byte(`{"id":1,"method":"thread/queue/add","params":{"threadId":"thread-1","clientUserMessageId":"next"}}`)
-	rollback := b.trackClientFrameForward(websocket.TextMessage, request)
+	rollback, policyErr := b.trackClientFrameForward(websocket.TextMessage, request)
+	if policyErr != nil {
+		t.Fatal(policyErr.message)
+	}
 	rollback()
 	if len(b.queuedTurns) != 0 {
 		t.Fatal("write failure retained queue reservation")
 	}
 	b.trackClientFrameForward(websocket.TextMessage, request)
-	b.observeLifecycle(websocket.TextMessage, []byte(`{"id":1,"error":{"code":-1,"message":"rejected"}}`))
+	b.observeQueuedResponse(websocket.TextMessage, []byte(`{"id":1,"error":{"code":-1,"message":"rejected"}}`))
 	if len(b.queuedTurns) != 0 {
 		t.Fatal("rejected queue retained reservation")
 	}

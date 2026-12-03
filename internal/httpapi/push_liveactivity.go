@@ -56,8 +56,10 @@ func (p *appServerGatewayPolicy) observeLiveActivityNotification(frame *appServe
 	}
 	var params struct {
 		ThreadID  string `json:"threadId"`
+		TurnID    string `json:"turnId"`
 		WillRetry bool   `json:"willRetry"`
 		Turn      struct {
+			ID     string `json:"id"`
 			Status string `json:"status"`
 		} `json:"turn"`
 		Status json.RawMessage `json:"status"`
@@ -78,17 +80,17 @@ func (p *appServerGatewayPolicy) observeLiveActivityNotification(frame *appServe
 	}
 	switch method {
 	case "turn/started":
-		engine.TurnStarted(runtime, threadID)
+		engine.TurnStarted(runtime, threadID, params.Turn.ID)
 	case "turn/completed":
 		status := pushbridge.LiveActivityStatusCompleted
 		if strings.EqualFold(params.Turn.Status, "failed") {
 			status = pushbridge.LiveActivityStatusFailed
 		}
 		// 用户中断也算结束而不是失败：锁屏上不该把主动停止显示成出错。
-		engine.TurnEnded(runtime, threadID, status)
+		engine.TurnEnded(runtime, threadID, params.Turn.ID, status)
 	case "error":
 		if !params.WillRetry {
-			engine.TurnEnded(runtime, threadID, pushbridge.LiveActivityStatusFailed)
+			engine.TurnEnded(runtime, threadID, params.TurnID, pushbridge.LiveActivityStatusFailed)
 		}
 	case "thread/closed":
 		engine.ThreadClosed(runtime, threadID)

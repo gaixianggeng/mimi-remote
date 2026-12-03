@@ -140,9 +140,9 @@ type codexGatewayBroker struct {
 	// iPad 可能恰好在这里锁屏；只看 activeTurns 会误判为空闲并中断任务。
 	// value 是请求 id，用于在上游明确拒绝 turn/start 时撤销占位。
 	startingTurns map[string]string
-	// 普通消息走共享队列。每个 thread 最多有一条 Mimi 尚未开始的提交；
-	// 前一轮完成不能清掉后一条仍在排队的消息。
-	queuedTurns map[string]brokerQueuedTurn
+	// 上游提交回执只结束 RPC，在匹配的 userMessage 开始前仍需保留订阅。
+	queuedTurns    map[brokerQueuedMessageKey]*brokerQueuedMessage
+	queuedAttempts map[string]*brokerQueuedAttempt
 	// 页面退订只释放客户端观察意图；Mac 保留任务所需的上游订阅。
 	deferredUnsubscribes map[string]struct{}
 	subscriptionReleases map[string]*brokerSubscriptionRelease
@@ -504,8 +504,8 @@ func (b *codexGatewayBroker) detach(sink *codexGatewaySink) {
 		return
 	}
 	b.mu.Lock()
-	if b.sink != sink || b.attachSeq != b.sinkSeq {
-		// 已经或正在被新连接接管，旧 handler 退出不影响 broker。
+	if b.closed || b.sink != sink || b.attachSeq != b.sinkSeq {
+		// 已经关闭、接管或正在接管时，旧 handler 退出不影响 broker。
 		b.mu.Unlock()
 		return
 	}
@@ -515,12 +515,15 @@ func (b *codexGatewayBroker) detach(sink *codexGatewaySink) {
 	}
 	b.detachedAt = time.Now()
 	keepAlive := len(b.startingTurns) > 0 || len(b.queuedTurns) > 0 || len(b.activeTurns) > 0 || len(b.pendingOrder) > 0
-	b.mu.Unlock()
-
 	if !keepAlive {
-		b.close("broker_idle_detached")
+		const reason = "broker_idle_detached"
+		sinkToClose := b.beginCloseLocked(reason)
+		b.mu.Unlock()
+		b.finishClose(sinkToClose, reason)
 		return
 	}
+	b.mu.Unlock()
+
 	log.Printf("codex gateway broker detached session=%s pending=%d", sanitizeGatewayDiagnostic(b.key), b.pendingCount())
 	// 审批「到达时用户在看」不等于「用户一直会看」。带着未应答的审批走开是这个
 	// 需求要解决的核心场景，所以客户端离开时必须为仍然挂着的审批补一条提醒。
@@ -665,8 +668,14 @@ func (b *codexGatewayBroker) pumpUpstream(ctx context.Context) {
 }
 
 func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte) bool {
+	// 回执可能超过客户端等待时间。先处理上游回执，再由 policy 决定是否下发。
+	queueRejected := b.observeQueuedResponse(messageType, payload)
 	policyStart := time.Now()
 	decision := b.policy.observeUpstreamFrameDecision(messageType, payload)
+	if queueRejected && (!decision.forward || decision.policyErr != nil) {
+		// 已转发的错误在 observeLifecycle 中触发退订检查。
+		go b.releaseIdleThreadSubscriptions()
+	}
 	policyDuration := time.Since(policyStart)
 	pinGrace := time.Duration(0)
 	defer func() {
@@ -777,22 +786,21 @@ func (b *codexGatewayBroker) sweep(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			if reason := b.sweepCloseReason(now); reason != "" {
-				// close() 会再次获取 b.mu，必须在 sweepCloseReason 释放锁后调用。
-				b.close(reason)
+			b.mu.Lock()
+			reason := b.sweepCloseReasonLocked(now)
+			if reason != "" {
+				sink := b.beginCloseLocked(reason)
+				b.mu.Unlock()
+				b.finishClose(sink, reason)
 				return
 			}
+			b.mu.Unlock()
 		}
 	}
 }
 
-func (b *codexGatewayBroker) sweepCloseReason(now time.Time) string {
-	if b == nil {
-		return ""
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.closed || b.sink != nil {
+func (b *codexGatewayBroker) sweepCloseReasonLocked(now time.Time) string {
+	if !b.evictableLocked() {
 		return ""
 	}
 	if !b.detachedAt.IsZero() && now.Sub(b.detachedAt) > codexGatewayBrokerDetachTTL {
@@ -890,13 +898,13 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 
 // trackClientFrameForward 在 turn/start 写入上游前登记启动占位。客户端断线与
 // 上游首个 turn/started 的先后顺序不再影响 broker 是否继续泵上游。
-func (b *codexGatewayBroker) trackClientFrameForward(messageType int, payload []byte) func() {
+func (b *codexGatewayBroker) trackClientFrameForward(messageType int, payload []byte) (func(), *appServerGatewayPolicyError) {
 	if b == nil || messageType != websocket.TextMessage {
-		return nil
+		return nil, nil
 	}
 	var frame appServerGatewayFrame
 	if json.Unmarshal(payload, &frame) != nil {
-		return nil
+		return nil, nil
 	}
 	method := strings.TrimSpace(frame.Method)
 	if method == "thread/resume" {
@@ -912,7 +920,7 @@ func (b *codexGatewayBroker) trackClientFrameForward(messageType int, payload []
 		b.mu.Lock()
 		if b.initializeRequestID == "" {
 			b.mu.Unlock()
-			return nil
+			return nil, nil
 		}
 		previous := b.initializedForwarded
 		b.initializedForwarded = true
@@ -921,19 +929,19 @@ func (b *codexGatewayBroker) trackClientFrameForward(messageType int, payload []
 			b.mu.Lock()
 			b.initializedForwarded = previous
 			b.mu.Unlock()
-		}
+		}, nil
 	}
 	if (method != "turn/start" && method != "thread/resume") || frame.ID == nil {
-		return nil
+		return nil, nil
 	}
 	params, err := decodeGatewayParams(frame.Params)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	threadID, ok := gatewayStringParam(params, "threadId")
 	requestID := gatewayRequestIDKey(frame.ID)
 	if !ok || requestID == "" {
-		return nil
+		return nil, nil
 	}
 	b.mu.Lock()
 	previousID, hadPrevious := b.startingTurns[threadID]
@@ -950,7 +958,7 @@ func (b *codexGatewayBroker) trackClientFrameForward(messageType int, payload []
 		} else {
 			delete(b.startingTurns, threadID)
 		}
-	}
+	}, nil
 }
 
 func (b *codexGatewayBroker) forgetStartingTurnByRequest(id *json.RawMessage) {
