@@ -178,13 +178,26 @@ export class AgyOverlay {
   private mutationChain: Promise<void> = Promise.resolve();
   private writeChain: Promise<void> = Promise.resolve();
   private tmpSeq = 0;
+  private loading: Promise<void> | undefined;
 
-  constructor(private readonly filePath: string) {}
+  constructor(
+    private readonly filePath: string,
+    private readonly readText: (filePath: string) => Promise<string> = (target) => readFile(target, "utf8"),
+  ) {}
 
-  async load(): Promise<void> {
-    if (this.loaded) return;
+  /**
+   * 列表、打开会话与回合预留可能同时冷加载。并发调用共享同一次读取：
+   * 晚到的旧文件镜像不能覆盖已经确认的回合预留（TLA+ AgyOverlayColdLoad）。
+   */
+  load(): Promise<void> {
+    if (this.loaded) return Promise.resolve();
+    this.loading ??= this.readInitial();
+    return this.loading;
+  }
+
+  private async readInitial(): Promise<void> {
     try {
-      const raw = await readFile(this.filePath, "utf8");
+      const raw = await this.readText(this.filePath);
       const parsed = JSON.parse(raw) as Partial<OverlayData>;
       if (parsed && typeof parsed === "object" && parsed.sessions && typeof parsed.sessions === "object") {
         this.data = { version: 1, sessions: { ...parsed.sessions } };
