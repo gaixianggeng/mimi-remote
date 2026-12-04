@@ -1,11 +1,13 @@
 import { execFile } from "node:child_process";
 import { open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { promisify } from "node:util";
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
+import { normalizePromptForIdentity, PROMPT_PREVIEW_MAX_CHARS } from "../runtime/userInput.ts";
 import { resolveAgyDataPaths, type AgySessionOrigin } from "./env.ts";
 import { ProcessSnapshotCache, type SystemProcess } from "./processSnapshot.ts";
 import { acpToolToThreadItem, stableToolItemId, type AcpToolState } from "./tools.ts";
@@ -19,6 +21,8 @@ const POST_CANCEL_FLUSH_GRACE_MS = 5_000;
 const MAX_MEDIA_BYTES = 4 * 1024 * 1024;
 const TAIL_READ_BYTES = 64 * 1024;
 const LARGE_TAIL_READ_BYTES = 256 * 1024;
+export const PREVIEW_HEAD_CHUNK_BYTES = 16 * 1024;
+export const PREVIEW_HEAD_MAX_BYTES = 256 * 1024;
 
 interface TranscriptToolCall {
   id?: string;
@@ -786,6 +790,94 @@ export function formatTranscriptUserText(rawContent: string): string {
   }
   if (quoteBlocks.length === 0) return body;
   return body ? `${quoteBlocks.join("\n\n")}\n\n${body}` : quoteBlocks.join("\n\n");
+}
+
+function extractUserPreviewFromLine(rawLine: string): string | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return null;
+  }
+  const step = parsed as TranscriptStep;
+  if (step.type !== "USER_INPUT" || typeof step.content !== "string") {
+    return null;
+  }
+  const normalized = normalizePromptForIdentity(formatTranscriptUserText(step.content));
+  if (!normalized) return null;
+  if (normalized.length <= PROMPT_PREVIEW_MAX_CHARS) return normalized;
+  const cut = normalized.slice(0, PROMPT_PREVIEW_MAX_CHARS);
+  const lastCode = cut.charCodeAt(cut.length - 1);
+  return lastCode >= 0xd800 && lastCode <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
+/**
+ * 以有界分块方式仅读取原生 transcript 头部，提取最早的一条非空文本 `USER_INPUT` 作为列表预览。
+ * 读取失败、非普通文件、内容损坏或超出头部字节上限时静默返回 null。
+ */
+export async function readTranscriptFirstUserPreview(
+  transcriptPath: string,
+  options?: { maxBytes?: number; chunkBytes?: number },
+): Promise<string | null> {
+  const maxBytes = Math.max(1, options?.maxBytes ?? PREVIEW_HEAD_MAX_BYTES);
+  const chunkBytes = Math.max(1, Math.min(options?.chunkBytes ?? PREVIEW_HEAD_CHUNK_BYTES, maxBytes));
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(transcriptPath, "r");
+    const info = await handle.stat();
+    if (!info.isFile() || info.size <= 0) {
+      return null;
+    }
+    const buffer = Buffer.allocUnsafe(chunkBytes);
+    const decoder = new StringDecoder("utf8");
+    let totalRead = 0;
+    let remainder = "";
+    let reachedEof = false;
+
+    while (totalRead < maxBytes) {
+      const toRead = Math.min(chunkBytes, maxBytes - totalRead);
+      const { bytesRead } = await handle.read(buffer, 0, toRead, totalRead);
+      if (bytesRead <= 0) {
+        reachedEof = true;
+        break;
+      }
+      totalRead += bytesRead;
+      remainder += decoder.write(buffer.subarray(0, bytesRead));
+
+      let lineStart = 0;
+      let newlineIdx = remainder.indexOf("\n", lineStart);
+      while (newlineIdx >= 0) {
+        const line = remainder.slice(lineStart, newlineIdx);
+        lineStart = newlineIdx + 1;
+        const preview = extractUserPreviewFromLine(line);
+        if (preview) {
+          return preview;
+        }
+        newlineIdx = remainder.indexOf("\n", lineStart);
+      }
+      if (lineStart > 0) {
+        remainder = remainder.slice(lineStart);
+      }
+    }
+
+    const tail = remainder + decoder.end();
+    if (tail && (reachedEof || totalRead >= maxBytes)) {
+      const preview = extractUserPreviewFromLine(tail);
+      if (preview) {
+        return preview;
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
 }
 
 function inferImageMime(uri: string, declared?: string): string {

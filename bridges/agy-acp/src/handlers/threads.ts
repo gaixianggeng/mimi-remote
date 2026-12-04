@@ -169,8 +169,11 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
 
       const data = await Promise.all(
         page.map(async (record) => {
-          const { live } = await liveStateOf(record.id);
-          return toThread(record, [], live);
+          const [{ live }, preview] = await Promise.all([
+            liveStateOf(record.id),
+            catalog.resolveListPreview(record),
+          ]);
+          return toThread(preview === record.preview ? record : { ...record, preview }, [], live);
         }),
       );
 
