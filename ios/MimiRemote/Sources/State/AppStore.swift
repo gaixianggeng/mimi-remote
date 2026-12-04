@@ -361,16 +361,16 @@ final class AppStore: ObservableObject {
 
     /// SessionStore 恢复任何 REST/WS 之前先取回当前 Profile Token，避免后台清理后
     /// 使用空凭据触发一次无意义的 401 或创建半初始化 Runtime。
-    func restoreCredentialsForForeground() async throws {
+    func restoreCredentialsForForeground(expectedLifecycleGeneration: UInt64? = nil) async throws {
 #if DEBUG
         if debugLaunchConfiguration.restoreStoreScreenshotCredentials(token: &token, isCredentialMemorySuspended: &isCredentialMemorySuspended, connectionStatus: &connectionStatus, lastError: &lastError) { return }
 #endif
-        let lifecycleGeneration = credentialLifecycleGeneration
+        try Task.checkCancellation()
+        let lifecycleGeneration = expectedLifecycleGeneration ?? credentialLifecycleGeneration
+        guard credentialLifecycleGeneration == lifecycleGeneration else { throw CancellationError() }
         let suspensionTask = credentialSuspensionTask
         await suspensionTask?.value
-        guard credentialLifecycleGeneration == lifecycleGeneration else {
-            throw CancellationError()
-        }
+        guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration else { throw CancellationError() }
         credentialSuspensionTask = nil
         guard let profileID = activeConnectionProfileID,
               connectionProfiles.contains(where: { $0.id == profileID }) else {
@@ -380,7 +380,7 @@ final class AppStore: ObservableObject {
             }
             do {
                 let restoredLegacyToken = try await credentialVault.legacyToken()
-                guard credentialLifecycleGeneration == lifecycleGeneration,
+                guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration,
                       connectionProfiles.isEmpty else {
                     throw CancellationError()
                 }
@@ -392,7 +392,7 @@ final class AppStore: ObservableObject {
                 hasPendingKeychainRecovery = false
                 isCredentialMemorySuspended = false
             } catch {
-                if credentialLifecycleGeneration == lifecycleGeneration {
+                if !(error is CancellationError), credentialLifecycleGeneration == lifecycleGeneration {
                     isCredentialMemorySuspended = false
                     if (error as? TokenStoreError)?.isMissingEntitlement == true {
                         hasPendingKeychainRecovery = false
@@ -407,8 +407,8 @@ final class AppStore: ObservableObject {
             guard !restoredToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw ConnectionProfileError.missingToken
             }
-            // await 期间若再次进入后台或切换连接，旧 Token 不得重新出现在内存中。
-            guard credentialLifecycleGeneration == lifecycleGeneration,
+            // await 期间若再次进入后台、取消恢复或切换连接，旧 Token 不得重新出现在内存中。
+            guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration,
                   activeConnectionProfileID == profileID else {
                 throw CancellationError()
             }
@@ -416,11 +416,10 @@ final class AppStore: ObservableObject {
             hasPendingKeychainRecovery = false
             isCredentialMemorySuspended = false
         } catch {
-            // 真正的凭据读取失败仍应退出工作台；新的后台代次则继续保留挂起状态。
-            if credentialLifecycleGeneration == lifecycleGeneration {
+            // 真正的凭据读取失败仍应退出工作台；取消或新的后台代次继续保留挂起状态。
+            if !(error is CancellationError), credentialLifecycleGeneration == lifecycleGeneration {
                 isCredentialMemorySuspended = false
-                if !(error is CancellationError),
-                   (error as? TokenStoreError)?.isMissingEntitlement != true {
+                if (error as? TokenStoreError)?.isMissingEntitlement != true {
                     hasPendingKeychainRecovery = true
                 }
             }
