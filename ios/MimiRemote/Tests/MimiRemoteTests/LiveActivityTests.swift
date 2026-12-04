@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -1209,6 +1210,101 @@ final class LiveActivityBackgroundRegistrationTests: XCTestCase {
             $0.outcome == "update_skipped" && $0.reason == "host_unsupported"
         })
     }
+
+    func testRePairingSameProfileDuringTicketIssuanceRevokesTicketWithoutRegisteringOnNewHost() async throws {
+        let tickets = LiveActivityTicketStore(keychain: TestKeychainOperations())
+        let client = agentdClient
+        var makeClientCalls = 0
+        var profileRevision: UInt64 = 1
+        let coordinator = try makeCoordinator(tickets: tickets) { _ in
+            makeClientCalls += 1
+            return client
+        }
+        coordinator.profileRevisionForProfile = { _ in profileRevision }
+        await coordinator.waitForPendingOperations()
+
+        let ticketArrived = expectation(description: "provider issueTicket arrived")
+        let finishHolder = SendableClosureBox()
+        RegistrationStubURLProtocol.setInterceptor { path, finish in
+            guard path == "/v1/ticket" else { return false }
+            finishHolder.set(finish)
+            ticketArrived.fulfill()
+            return true
+        }
+
+        coordinator.didReceiveUpdateToken("ab12", activityID: "A", hostTag: hostTag)
+        await fulfillment(of: [ticketArrived], timeout: 3)
+
+        // Same profileID is re-paired to a new host revision while provider.issueTicket is in flight.
+        profileRevision = 2
+        RegistrationStubURLProtocol.setInterceptor(nil)
+        finishHolder.invoke()
+        await coordinator.waitForPendingOperations()
+
+        XCTAssertEqual(makeClientCalls, 0, "retired binding must not resolve the re-paired host client")
+        XCTAssertTrue(RegistrationStubURLProtocol.requests(path: "/api/push/live-activities").isEmpty)
+        XCTAssertEqual(RegistrationStubURLProtocol.requests(path: "/v1/ticket/revoke").count, 1)
+        XCTAssertNil(tickets.load())
+    }
+
+    func testToggleOffDuringStartTokenRegistrationNeverPublishesReady() async throws {
+        let tickets = LiveActivityTicketStore(keychain: TestKeychainOperations())
+        let client = agentdClient
+        let coordinator = try makeCoordinator(tickets: tickets) { _ in client }
+        coordinator.synchronize(client: client, profileID: "mac-a")
+        await coordinator.waitForPendingOperations()
+        RegistrationStubURLProtocol.reset()
+
+        var observedAvailabilities: [LiveActivityCoordinator.Availability] = []
+        let cancellable = coordinator.$availability.sink { observedAvailabilities.append($0) }
+        defer { cancellable.cancel() }
+
+        let registerArrived = expectation(description: "agentd registerLiveActivity arrived")
+        let finishHolder = SendableClosureBox()
+        RegistrationStubURLProtocol.setInterceptor { path, finish in
+            guard path == "/api/push/live-activities" else { return false }
+            finishHolder.set(finish)
+            registerArrived.fulfill()
+            return true
+        }
+
+        coordinator.didReceiveStartToken("deadbeef")
+        await fulfillment(of: [registerArrived], timeout: 3)
+
+        // Toggle turns off while registerLiveActivity is still in flight; teardown queues behind it.
+        coordinator.setToggle(false)
+        XCTAssertEqual(coordinator.availability, .off)
+
+        RegistrationStubURLProtocol.setInterceptor(nil)
+        finishHolder.invoke()
+        await coordinator.waitForPendingOperations()
+
+        XCTAssertFalse(
+            observedAvailabilities.contains(.ready),
+            "in-flight registration must never publish .ready after toggle was turned off"
+        )
+        XCTAssertEqual(coordinator.availability, .off)
+        XCTAssertNil(tickets.load())
+        XCTAssertGreaterThanOrEqual(RegistrationStubURLProtocol.requests(path: "/v1/ticket/revoke").count, 1)
+    }
+}
+
+private final class SendableClosureBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var closure: (@Sendable () -> Void)?
+
+    func set(_ value: @escaping @Sendable () -> Void) {
+        lock.withLock { closure = value }
+    }
+
+    func invoke() {
+        let fn = lock.withLock { () -> (@Sendable () -> Void)? in
+            let current = closure
+            closure = nil
+            return current
+        }
+        fn?()
+    }
 }
 
 /// 记录后台执行时间申请；请求发出时据此判断是否处在申请期内。
@@ -1248,6 +1344,11 @@ private final class RegistrationStubURLProtocol: URLProtocol {
     private static var supported = true
     private static var failTicket = false
     private static var openExecutions: (() -> Int)?
+    private static var interceptor: ((String, @escaping @Sendable () -> Void) -> Bool)?
+
+    static func setInterceptor(_ handler: ((String, @escaping @Sendable () -> Void) -> Bool)?) {
+        lock.withLock { interceptor = handler }
+    }
 
     static var liveActivitySupported: Bool {
         get { lock.withLock { supported } }
@@ -1271,6 +1372,7 @@ private final class RegistrationStubURLProtocol: URLProtocol {
             supported = true
             failTicket = false
             openExecutions = nil
+            interceptor = nil
         }
     }
 
@@ -1321,10 +1423,16 @@ private final class RegistrationStubURLProtocol: URLProtocol {
         default:
             response = "{}"
         }
-        let http = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
-        client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(response.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        let finish: @Sendable () -> Void = {
+            let http = HTTPURLResponse(url: self.request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            self.client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: Data(response.utf8))
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        if let handler = Self.lock.withLock({ Self.interceptor }), handler(path, finish) {
+            return
+        }
+        finish()
     }
 
     override func stopLoading() {}
