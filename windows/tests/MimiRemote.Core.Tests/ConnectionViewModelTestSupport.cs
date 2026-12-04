@@ -1,3 +1,4 @@
+using MimiRemote.App.ViewModels;
 using MimiRemote.Core;
 
 // Only platform/context boundaries are replaced. The view models themselves are linked unchanged.
@@ -32,11 +33,24 @@ namespace MimiRemote.App
 
     public sealed class ClientContext
     {
+        internal const string TestInstallDirectory = @"C:\Users\tester\AppData\Local\Programs\Mimi Remote";
+        private readonly string? installDirectory;
+        private readonly ClientGateRefresh gateRefresh = new();
         private OnboardingGateState gateState;
+
+        public ClientContext(string? installDirectory = TestInstallDirectory)
+        {
+            this.installDirectory = installDirectory;
+            Agent = new PollingTestAgent(MaintenanceRejectionLatch);
+        }
 
         public bool Preview { get; set; }
         public bool HasAgent { get; set; } = true;
-        public PollingTestAgent Agent { get; } = new();
+        public MaintenanceRejectionLatch MaintenanceRejectionLatch { get; } = new();
+        public bool IsMaintenanceIdentityRejected => MaintenanceRejectionLatch.IsRejected;
+        public bool IsMaintenanceRunning => gateRefresh.IsMaintenanceRunning;
+        internal bool CanRefreshAutomatically => gateRefresh.CanRefreshAutomatically(MaintenanceRejectionLatch);
+        public PollingTestAgent Agent { get; }
         public HostStatus Status { get; set; } = new() { ServiceOk = false };
         public OnboardingPreflightReport? LastPreflight { get; private set; }
         public OnboardingResolvedDiagnostic? LastPreflightError { get; private set; }
@@ -54,7 +68,48 @@ namespace MimiRemote.App
         public Action<string> OpenUrl { get; set; } = _ => { };
         public Action<string> OpenSettings { get; set; } = _ => { };
         public Func<string, bool> CopyToClipboard { get; set; } = _ => true;
-        public Func<CancellationToken, Task<bool>>? RunLanFirewallMaintenance { get; init; }
+        public Func<MaintenancePurpose, CancellationToken, Task<MaintenanceRunResult>>? RunInstallerMaintenance { get; set; }
+
+        public async Task<MaintenanceRunResult> RunMaintenanceAsync(MaintenancePurpose purpose, CancellationToken token = default)
+        {
+            gateRefresh.BeginMaintenance();
+            MaintenanceRunResult? accepted = null;
+            try
+            {
+                var startedAt = MaintenanceRejectionLatch.RejectionVersion;
+                var result = RunInstallerMaintenance is { } run
+                    ? await run(purpose, token)
+                    : MaintenanceRunResult.Failure(MaintenanceFailureKind.UnsignedBuild);
+                // 页面测试的可信夹具默认模拟当前安装目标，显式指定的目录仍参与校验。
+                if (result.BrokerVerified && result.VerifiedInstallDirectory is null)
+                {
+                    result = result with { VerifiedInstallDirectory = installDirectory };
+                }
+                accepted = RecordMaintenanceResult(result, startedAt, purpose);
+                return accepted;
+            }
+            finally
+            {
+                gateRefresh.EndMaintenance(accepted?.PostRunPreflight is not null);
+            }
+        }
+
+        private MaintenanceRunResult RecordMaintenanceResult(MaintenanceRunResult result, long startedAt, MaintenancePurpose purpose)
+        {
+            if (!MaintenanceRejectionLatch.ApplyResult(result, startedAt, installDirectory, purpose))
+            {
+                return result.DiscardReadback();
+            }
+            if (result.PostRunStatus is { } refreshed)
+            {
+                Status = refreshed;
+            }
+            if (result.PostRunPreflight is { } verifiedPreflight)
+            {
+                UpdateGateFromPreflight(verifiedPreflight);
+            }
+            return result;
+        }
 
         public void SetVerifiedCapability(string? capability)
         {
@@ -73,41 +128,45 @@ namespace MimiRemote.App
             }
         }
 
-        public async Task<OnboardingPreflightReport> ReadPreflightAsync(OnboardingPreflightOptions options,
-            Action<OnboardingCheck>? onProgress, CancellationToken cancellationToken)
-        {
-            try
-            {
-                var report = await Agent.PreflightAsync(options, onProgress, "windows", cancellationToken);
-                UpdateGateFromPreflight(report);
-                return report;
-            }
-            catch (InvalidOperationException error)
-            {
-                UpdateGateFromPreflight(null, (error as OnboardingCliException)?.Diagnostic);
-                throw;
-            }
-        }
+        public Task<OnboardingPreflightReport> ReadPreflightAsync(OnboardingPreflightOptions options,
+            Action<OnboardingCheck>? onProgress, CancellationToken cancellationToken) =>
+            gateRefresh.ReadAsync(() => Agent.PreflightAsync(options, onProgress, "windows", cancellationToken),
+                UpdateGateFromPreflight, MaintenanceRejectionLatch, cancellationToken);
 
-        public Task<HostStatus> ReadStatusAsync(bool runtime = false, bool force = false, CancellationToken token = default) =>
-            Task.FromResult(Status);
+        internal Task<string> ResolveActivationRouteAsync(bool pairRequested) =>
+            gateRefresh.ResolveActivationRouteAsync(pairRequested, MaintenanceRejectionLatch, () => GateState, async () =>
+            {
+                await ReadPreflightAsync(new OnboardingPreflightOptions { Stage = "setup" }, null, CancellationToken.None);
+                return GateState;
+            });
+
+        public Task<HostStatus> ReadStatusAsync(bool runtime = false, bool force = false, CancellationToken token = default)
+        {
+            MaintenanceRejectionLatch.ThrowIfRejected();
+            return Task.FromResult(Status);
+        }
 
         public async Task ChangeAsync(Func<Task> action)
         {
             await action();
             StatusChanged?.Invoke(this, EventArgs.Empty);
         }
+
+        public void RaiseStatusChanged() => StatusChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    public sealed class PollingTestAgent : IAgentCommand
+    public sealed class PollingTestAgent(MaintenanceRejectionLatch? rejectionLatch = null) : IAgentCommand
     {
         public List<string[]> Calls { get; } = [];
         public Func<CancellationToken, Task<TailcatStatus>> ReadTailcat { get; set; } = _ => Task.FromResult(new TailcatStatus());
         public Func<string[], CancellationToken, Task<string>>? RunHandler { get; set; }
         public Func<OnboardingPreflightOptions, Action<OnboardingCheck>?, CancellationToken, Task<OnboardingPreflightReport>>? PreflightHandler { get; set; }
 
-        public async Task<T> ReadAsync<T>(string[] arguments, CancellationToken token = default) =>
-            (T)(object)await ReadTailcat(token);
+        public async Task<T> ReadAsync<T>(string[] arguments, CancellationToken token = default)
+        {
+            rejectionLatch?.ThrowIfRejected();
+            return (T)(object)await ReadTailcat(token);
+        }
 
         public async Task<OnboardingPreflightReport> PreflightAsync(
             OnboardingPreflightOptions options,
@@ -115,6 +174,7 @@ namespace MimiRemote.App
             string platform = "windows",
             CancellationToken cancellationToken = default)
         {
+            rejectionLatch?.ThrowIfRejected();
             Calls.Add(AgentClient.PreflightArguments(options));
             if (PreflightHandler is not null)
             {
@@ -172,12 +232,14 @@ namespace MimiRemote.App
 
         public Task<string> RunAsync(string[] arguments, bool allowFailure, CancellationToken cancellationToken = default)
         {
+            rejectionLatch?.ThrowIfRejected();
             Calls.Add(arguments);
             return RunHandler is not null ? RunHandler(arguments, cancellationToken) : Task.FromResult("{}");
         }
 
         public Task<string> RunWithInputAsync(string[] arguments, string input, CancellationToken cancellationToken = default)
         {
+            rejectionLatch?.ThrowIfRejected();
             Calls.Add(arguments);
             return RunHandler is not null ? RunHandler(arguments, cancellationToken) : Task.FromResult("{}");
         }

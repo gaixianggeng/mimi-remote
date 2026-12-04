@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/gaixianggeng/mimi-remote/internal/config"
@@ -102,6 +103,65 @@ func TestInstallerCannotReplaceMissingIdentity(t *testing.T) {
 	}
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("unexpected config publication")
+	}
+}
+
+func TestInstallerReadLANChoiceUsesSavedConfigWithoutTask(t *testing.T) {
+	const validCurrent = `{"auth":{"token":"synthetic-fixture-value"},"network":{"allow_lan":false}}`
+	const validLegacy = `{"auth":{"token":"synthetic-fixture-value"},"network":{"allow_lan":true}}`
+	for _, tc := range []struct {
+		name, current, want string
+		recovery            bool
+	}{
+		{name: "valid current with missing task", current: validCurrent, want: "false\n"},
+		{name: "valid legacy only", want: "true\n"},
+		{name: "invalid current blocks valid legacy", current: "{"},
+		{name: "missing current with diagnostic blocks valid legacy", recovery: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateOnboardingCommandEnv(t)
+			previousPlatform, previousLookup := managedServicePlatform, windowsLookPath
+			t.Cleanup(func() { managedServicePlatform, windowsLookPath = previousPlatform, previousLookup })
+			managedServicePlatform = "windows"
+			windowsLookPath = func(name string) (string, error) {
+				t.Errorf("read-lan-choice attempted task access through %q", name)
+				return "", errors.New("fixture task missing")
+			}
+			current, legacy := config.PlatformDefaultPath(), config.LegacyDefaultPath()
+			if err := os.MkdirAll(filepath.Dir(legacy), 0700); err != nil {
+				t.Fatal(err)
+			}
+			configtest.CreatePrivateFile(t, legacy, []byte(validLegacy))
+			if tc.current != "" || tc.recovery {
+				if err := os.MkdirAll(filepath.Dir(current), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.current != "" {
+				configtest.CreatePrivateFile(t, current, []byte(tc.current))
+			}
+			if tc.recovery {
+				configtest.CreatePrivateFile(t, config.SetupJournalPath(current)+".recovery", []byte("pending recovery"))
+			}
+
+			stdout, stderr, err := captureMainCommandOutput(t, func() error {
+				if runtime.GOOS == "windows" {
+					return run([]string{"agentd", "installer-maintenance", "read-lan-choice"})
+				}
+				return writeInstallerLANChoice(current, legacy, os.Stdout)
+			})
+			if stdout != tc.want || stderr != "" || (err != nil) != (tc.want == "") {
+				t.Fatalf("read-lan-choice stdout=%q stderr=%q err=%v, want stdout=%q", stdout, stderr, err, tc.want)
+			}
+			if raw, err := os.ReadFile(legacy); err != nil || string(raw) != validLegacy {
+				t.Fatal("read-lan-choice changed legacy config")
+			}
+			if tc.current == "" {
+				assertPathDoesNotExist(t, current, "read-lan-choice created current config")
+			} else if raw, err := os.ReadFile(current); err != nil || string(raw) != tc.current {
+				t.Fatal("read-lan-choice changed current config")
+			}
+		})
 	}
 }
 

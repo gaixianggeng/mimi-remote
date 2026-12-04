@@ -1,4 +1,5 @@
 using System.Reflection;
+using MimiRemote.App.ViewModels;
 using MimiRemote.Core;
 
 namespace MimiRemote.App;
@@ -7,6 +8,7 @@ namespace MimiRemote.App;
 public sealed class ClientContext : IDisposable
 {
     private readonly AgentClient? agent;
+    private readonly string? installDirectory;
     private Task<HostStatus>? statusRequest;
     private int requestRevision;
     private HostStatus? cached;
@@ -16,9 +18,13 @@ public sealed class ClientContext : IDisposable
     private readonly SemaphoreSlim changes = new(1, 1);
     private OnboardingGateState gateState;
     private bool gateInitialized;
+    private readonly ClientGateRefresh gateRefresh = new();
 
     public bool Preview { get; }
-    private long gateRequest;
+    public bool IsMaintenanceRunning => gateRefresh.IsMaintenanceRunning;
+    internal bool CanRefreshAutomatically => gateRefresh.CanRefreshAutomatically(MaintenanceRejectionLatch);
+    public MaintenanceRejectionLatch MaintenanceRejectionLatch { get; } = new();
+    public bool IsMaintenanceIdentityRejected => MaintenanceRejectionLatch.IsRejected;
     internal DesktopPreferences Preferences { get; } = DesktopPreferences.Load();
     public Action Quit { get; set; } = () => { };
     public ClientBuild Build { get; } = ClientBuild.Parse(typeof(App).Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion);
@@ -30,8 +36,7 @@ public sealed class ClientContext : IDisposable
     public Action<string> OpenUrl { get; set; } = _ => { };
     public Action<string> OpenSettings { get; set; } = _ => { };
     public Func<string, bool> CopyToClipboard { get; set; } = _ => false;
-    // A verified, restricted installer maintenance entry point is required before LAN elevation is available.
-    public Func<CancellationToken, Task<bool>>? RunLanFirewallMaintenance { get; init; }
+    public Func<MaintenancePurpose, CancellationToken, Task<MaintenanceRunResult>>? RunInstallerMaintenance { get; init; }
     public Action<string, string> Notify { get; set; } = (_, _) => { };
     public HostStatus? LastStatus => cached;
     public OnboardingPreflightReport? LastPreflight { get; private set; }
@@ -50,14 +55,75 @@ public sealed class ClientContext : IDisposable
         gateInitialized = preview;
         if (!preview)
         {
-            try
+            RunInstallerMaintenance = RunTrustedInstallerMaintenanceAsync;
+            // 普通命令和可信维护共用启动时选定的安装目标，避免后续安装位置变化切换代理。
+            installDirectory = WindowsMaintenanceNative.ResolveCandidateInstallDirectory();
+            if (installDirectory is not null)
             {
-                agent = new AgentClient(AgentClient.FindExecutable());
-            }
-            catch (FileNotFoundException)
-            {
+                var executable = Path.Combine(installDirectory, WindowsMaintenanceClient.BrokerRole);
+                if (File.Exists(executable))
+                {
+                    agent = new AgentClient(executable, MaintenanceRejectionLatch);
+                }
             }
         }
+    }
+
+    public async Task<MaintenanceRunResult> RunMaintenanceAsync(MaintenancePurpose purpose, CancellationToken token = default)
+    {
+        gateRefresh.BeginMaintenance();
+        MaintenanceRunResult? accepted = null;
+        try
+        {
+            var startedAt = MaintenanceRejectionLatch.RejectionVersion;
+            var result = RunInstallerMaintenance is { } run
+                ? await run(purpose, token)
+                : MaintenanceRunResult.Failure(MaintenanceFailureKind.UnsignedBuild);
+            accepted = RecordMaintenanceResult(result, startedAt, purpose);
+            return accepted;
+        }
+        finally
+        {
+            gateRefresh.EndMaintenance(accepted?.PostRunPreflight is not null);
+        }
+    }
+
+    private MaintenanceRunResult RecordMaintenanceResult(MaintenanceRunResult result, long startedAt, MaintenancePurpose purpose)
+    {
+        if (!MaintenanceRejectionLatch.ApplyResult(result, startedAt, installDirectory, purpose))
+        {
+            return result.DiscardReadback();
+        }
+        if (result.PostRunStatus is null && result.PostRunPreflight is null)
+        {
+            return result;
+        }
+        Invalidate();
+        if (result.PostRunStatus is { } refreshed)
+        {
+            cached = refreshed;
+            hasRuntime = true;
+            statusAt = DateTimeOffset.UtcNow;
+        }
+        if (result.PostRunPreflight is { } verifiedPreflight)
+        {
+            UpdateGateFromPreflight(verifiedPreflight);
+        }
+        return result;
+    }
+
+    private Task<MaintenanceRunResult> RunTrustedInstallerMaintenanceAsync(MaintenancePurpose purpose, CancellationToken token)
+    {
+        var native = new WindowsMaintenanceNative();
+        var client = new WindowsMaintenanceClient(
+            () => installDirectory,
+            () => WindowsMaintenanceNative.ResolveExpectedVersion(Build),
+            () => WindowsMaintenanceNative.ResolvePreTrustedPublisherSha256(Build, typeof(App).Assembly),
+            native);
+        var preflightStage = purpose == MaintenancePurpose.ConfirmWorkspace ? "setup" : "pair";
+        return Task.Run(
+            () => client.RunModifyAsync(purpose, preflightStage, VerifiedCapability, token),
+            token);
     }
 
     public AgentClient Agent => agent ?? throw new InvalidOperationException(Preview
@@ -83,36 +149,21 @@ public sealed class ClientContext : IDisposable
         VerifiedCapability = capability == OnboardingSchema.DoctorFixCapability ? capability : null;
     }
 
-    public async Task<OnboardingPreflightReport> ReadPreflightAsync(OnboardingPreflightOptions options,
-        Action<OnboardingCheck>? onProgress, CancellationToken cancellationToken)
-    {
-        var request = ++gateRequest;
-        try
-        {
-            var report = await Agent.PreflightAsync(options, onProgress, "windows", cancellationToken);
-            cancellationToken.ThrowIfCancellationRequested();
-            if (request != gateRequest)
-            {
-                throw new OperationCanceledException("已有更新的预检结果。", cancellationToken);
-            }
-            UpdateGateFromPreflight(report);
-            return report;
-        }
-        catch (Exception error) when (error is InvalidOperationException or InvalidDataException or IOException
-            or TimeoutException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (request != gateRequest)
-            {
-                throw new OperationCanceledException("已有更新的预检结果。", error, cancellationToken);
-            }
-            UpdateGateFromPreflight(null, (error as OnboardingCliException)?.Diagnostic);
-            throw;
-        }
-    }
+    public Task<OnboardingPreflightReport> ReadPreflightAsync(OnboardingPreflightOptions options,
+        Action<OnboardingCheck>? onProgress, CancellationToken cancellationToken) =>
+        gateRefresh.ReadAsync(() => Agent.PreflightAsync(options, onProgress, "windows", cancellationToken),
+            UpdateGateFromPreflight, MaintenanceRejectionLatch, cancellationToken);
+
+    internal Task<string> ResolveActivationRouteAsync(bool pairRequested, CancellationToken token) =>
+        gateRefresh.ResolveActivationRouteAsync(pairRequested, MaintenanceRejectionLatch,
+            () => GateState, () => RefreshGateAsync(token));
 
     public async Task<OnboardingGateState> RefreshGateAsync(CancellationToken token = default)
     {
+        if (IsMaintenanceRunning || IsMaintenanceIdentityRejected)
+        {
+            return gateState;
+        }
         if (Preview)
         {
             UpdateGateFromPreflight(null, null);
@@ -142,12 +193,14 @@ public sealed class ClientContext : IDisposable
 
     public async Task<HostStatus> ReadStatusAsync(bool runtime = false, bool force = false, CancellationToken token = default)
     {
+        MaintenanceRejectionLatch.ThrowIfRejected();
         if (cached is not null && !force && (!runtime || hasRuntime) && DateTimeOffset.UtcNow - statusAt < TimeSpan.FromSeconds(15))
         {
             return cached;
         }
         while (true)
         {
+            MaintenanceRejectionLatch.ThrowIfRejected();
             if (statusRequest is null || statusRequest.IsCompleted || requestRevision != revision)
             {
                 requestRevision = revision;
@@ -155,6 +208,7 @@ public sealed class ClientContext : IDisposable
             }
             var expected = requestRevision;
             var pending = await statusRequest.WaitAsync(token);
+            MaintenanceRejectionLatch.ThrowIfRejected();
             if (expected != revision)
             {
                 continue;
@@ -177,7 +231,9 @@ public sealed class ClientContext : IDisposable
             return cached;
         }
 #endif
+        MaintenanceRejectionLatch.ThrowIfRejected();
         var status = await Agent.ReadAsync<HostStatus>(runtime ? ["status", "--json", "--runtime"] : ["status", "--json"]);
+        MaintenanceRejectionLatch.ThrowIfRejected();
         if (expected == revision)
         {
             cached = status;
