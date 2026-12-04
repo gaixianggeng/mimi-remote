@@ -68,6 +68,9 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | [TailcatPairingCancellationRecovery](TailcatPairingCancellationRecovery.tla) | `tailcatSidecarSupervisor.Pair` 与 `reclaimTimedOutPair` 在调用方取消时的待取回状态保留。 | 一次配对节点构建、调用方取消与后续重试。取消首次 `/pair` 或取消 `/status` 取回时均保留待取回标记，不拆掉已建或在建节点。 | 4 |
 | [ApprovalNotificationOrder](ApprovalNotificationOrder.tla) | `Manager.PreparePending`、`PrepareResolve`、`PrepareResolveThread` 与 `fanoutResolved` 的按动作投递序。 | 单动作的 pending 与 resolved 异步闭包交错。`resolved` 等待在途 `pending` 结束；`resolved` 开始后迟到的 `pending` 自动跳过。 | 11 |
 | [LiveActivityStartRetryBudget](LiveActivityStartRetryBudget.tla) | `LiveActivityEngine.reconcileLocked/complete` 的 start 票据轮换隔离与按活跃期重置尝试计数。 | 两张 start 票据、两个活跃期与成功/瞬时失败。旧 start 票据失败不触发新票据退避或耗尽预算；旧 start 票据成功仍记入本轮 `startedPeriod` 防止重复拉起；新活跃期保留完整重试预算。 | 50 |
+| [LANGateProbeAdmission](LANGateProbeAdmission.tla) | `LANGate.Confirm/Invalidate/admit` 与 `watchLANPolicy`、配对/状态确认路径。 | 两个并发调用方、单探测槽、一次 OS 变更通知与单条活跃 LAN 连接。调用方取消只对自己 fail-closed，不推进全局代次、不撤销健康连接，也不作废在途探测。 | 860 |
+| [FileUploadAttemptSettlement](FileUploadAttemptSettlement.tla) | iOS `FileUploadStore.start/run/perform/retry/cancel` 与异步 `@MainActor` 进度回调。 | 一个上传任务、两次尝试与排队进度消息。已失败或已重试的旧尝试进度不得把任务写回 `.uploading` 或覆盖新尝试进度。 | 164 |
+| [TailcatSavedRouteSettlement](TailcatSavedRouteSettlement.tla) | iOS `TailcatExperimentController.setEnabled/useSavedRouteOnce/retryManagedConnection` 的 `runtime.stop` 与 `preflightConnection` 挂起点。 | 两个主机档案、禁用与备用线路回退、新启用与切主机交错。过时停止或预检不得清空较新线路或向替代档案发布状态。 | 334 |
 
 ## 反例与实现回归
 
@@ -111,6 +114,9 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | Tailcat 短期配对在调用方取消 `/pair` 时未置待取回标记，或取消 `/status` 取回时清掉标记并落入 `/pair` 路径，导致后续重试重发 `/pair` 拆掉辅助程序刚建好的节点。 | `Pair` 与 `reclaimTimedOutPair` 在 `context.Canceled` 下均保留 `pairTimedOut` 并直接返回错误，不重发 `/pair`。Go `TestTailcatSupervisorPairReclaimsNodeFinishedAfterCallerCancellation`、`TestTailcatSupervisorCancelledReclaimPreservesPendingNodeWithoutReissuingPair`。 |
 | 锁屏审批的 `pending` 与 `resolved` 投递在独立 goroutine 中并发，`resolved` 可先于在途 `pending` 抵达或先于迟到 `pending` 发出，锁屏残留不可操作卡片。 | 按动作跟踪在途 `pending` 与已发起 `resolved`：`resolved` 等待在途 `pending` 结束（等待期间 `ctx` 取消则放弃提前投递），`resolved` 发起后迟到的 `pending` 直接跳过。Go `TestPreparePendingSkipsFanoutAfterActionAlreadyResolved`、`TestResolveWaitsForInFlightPendingApprovalDelivery`、`TestResolveCanceledWhileWaitingDoesNotSendResolvedBeforePending`。 |
 | Live Activity `start` 票据轮换后，旧 `start` 失败仍写入退避并消耗新票据预算，旧 `start` 成功若被忽略又会用新票据重复拉起同一活跃期；且 `startAttempts` 跨活跃期累积，新活跃期被提前放弃。 | `complete` 核对当前 `start` 票据归属：旧票据失败忽略、旧票据成功仍记 `startedPeriod`；轮换时清空旧退避与计数，并按 `startAttemptPeriod` 隔离每轮活跃期预算。Go `TestLiveActivityStaleStartFailureDoesNotBackoffOrSpendReplacementBudget`、`TestLiveActivityStaleStartSuccessPreventsDuplicateStartOnReplacementTicket`、`TestLiveActivityStartAttemptsResetAcrossActivePeriods`。 |
+| 等待 `LANGate` 探测槽的单个请求取消后调用 `deny()`，递增全局代次并关闭健康 LAN 连接，还让在途正常探测的成功结果被丢弃。持槽调用方取消同样会覆盖健康状态。 | 调用方上下文取消只对当前调用返回 `probe_timeout`，不修改共享状态或活跃连接；真正探测超时和 OS `Invalidate` 仍立即撤销。Go `TestLANGateWaiterCancelPreservesLiveSocketsAndActiveProbe`、`TestLANGateOwnerCancelFailsClosedWithoutRevokingHealthyGate`。 |
+| 上传失败移除活动 `Task` 并标记 `.failed` 后，已排队的 `@MainActor` 进度任务把任务重新写成 `.uploading`，导致原地重试被拒；重开后旧尝试进度也会覆盖新尝试。 | 为每次尝试分配递增 `attemptID`，进度回调与终态结算核对 `ownsAttempt` 且进度更新要求处于 `.uploading`。iOS `testLateProgressCallbackDoesNotResurrectFailedJobOrCorruptRetry`。 |
+| `setEnabled(false)` 或 `useSavedRouteOnce` 在 `runtime.stop()` / `preflightConnection` 挂起后未复核代次与主机档案，迟到恢复会清空较新启用线路或向替代主机写入 `.failed`。 | 挂起点后统一用 `ownsRouteOperation` 校验取消状态、控制器代次、活动档案 ID 与 `HostScope`。iOS `testDelayedDisableDoesNotClearNewerEnabledRoute`、`testDelayedSavedRouteFallbackStopDoesNotClearNewerEnabledRoute`、`testDelayedSavedRoutePreflightDoesNotOverwriteReplacementProfileState`。 |
 
 Tailcat 活性检查假设底层关闭完成回调最终返回。目标请求活性检查采用弱公平性，假设一直可完成的请求最终返回。退订的活性检查依赖工作协程运行和上游回应。Claude 持有方的活性检查依赖继续轮询以及回调最终成功。业务层的重试时钟、文件系统语义、APNs 实际交付、第三方 Runtime 以及不同模型间的交错仍需独立验证。
 
