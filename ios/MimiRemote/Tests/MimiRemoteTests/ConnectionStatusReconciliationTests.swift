@@ -467,6 +467,98 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         )
     }
 
+    func testStaleSocketStatusAfterFlushSuspensionCannotInvalidateReplacementHostOrClearSocket() async throws {
+        let project = makeProject(id: "proj_stale_ws_status")
+        let running = makeSession(
+            id: "shared-session-id",
+            projectID: project.id,
+            title: "Shared",
+            status: "running",
+            source: "codex"
+        )
+        let suiteName = "ConnectionStatusReconciliationTests.StaleWS.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        let appStore = AppStore(
+            defaults: defaults,
+            tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false,
+            routeProbe: { _, _, _ in }
+        )
+        let client = MockSessionStoreClient(projects: [project], sessions: [running], messagesResult: [])
+        var sockets: [MockWebSocketClient] = []
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            webSocketFactory: {
+                let socket = MockWebSocketClient()
+                sockets.append(socket)
+                return socket
+            },
+            webSocketReconnectDelayNanoseconds: { _ in 1_000_000_000 }
+        )
+
+        _ = try await store.applyPairingURL(Self.tokenLink)
+        store.selectedProjectID = project.id
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(running)
+        await store.selectSession(running)
+        let firstSocket = try XCTUnwrap(sockets.first)
+        firstSocket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: store)
+
+        // 先往旧连接投递多条事件，让 onStatus 在 await flushRuntimeEvents(lease:) 处发生 actor 挂起。
+        for index in 0..<24 {
+            firstSocket.emitEvent(.sessionStatus(
+                "running",
+                AgentEventMetadata(
+                    seq: Int64(index + 1),
+                    sessionID: running.id,
+                    turnID: nil,
+                    itemID: nil,
+                    messageID: nil,
+                    clientMessageID: nil,
+                    revision: nil,
+                    createdAt: nil
+                )
+            ))
+        }
+        firstSocket.emitStatus(.terminated(.credentialsInvalid))
+        // 让旧连接的 onStatus Task 进入 flushRuntimeEvents 并挂起到 eventReducer。
+        await Task.yield()
+
+        // 挂起期间切换到新主机 B 并建立替代连接。
+        _ = try await store.addConnectionProfile(pairingURL: Self.secondComputerLink, displayName: "Host B")
+        store.selectedProjectID = project.id
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(running)
+        await store.selectSession(running)
+        let replacementSocket = try XCTUnwrap(sockets.last)
+        XCTAssertFalse(replacementSocket === firstSocket)
+        replacementSocket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: store)
+
+        // 给旧连接挂起恢复后的收尾留出调度时间。
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertNil(appStore.connectionTermination, "旧主机 A 的迟到 credentialsInvalid 不得终止主机 B 的凭据")
+        XCTAssertNil(store.connectionTermination)
+        XCTAssertEqual(store.webSocketStatus, .connected, "旧连接排空后的终态不得清掉替代连接")
+
+        // 同主机同会话的直接指纹核对：显式传入旧凭据指纹的终态拒绝也不得终止当前凭据。
+        store.applyWebSocketStatus(
+            .terminated(.credentialsInvalid),
+            sessionID: running.id,
+            credentialFingerprint: "stale-host-a-fingerprint"
+        )
+        XCTAssertNil(appStore.connectionTermination, "凭据指纹不匹配时不得把当前主机标为凭据失效")
+    }
+
     private func makeDiagnostic(
         path: String,
         latencyMillis: Int? = nil,
