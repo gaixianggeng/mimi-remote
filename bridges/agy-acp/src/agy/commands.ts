@@ -87,15 +87,24 @@ export interface CommandCatalogOptions {
   log?: (message: string) => void;
 }
 
+interface CommandCacheEntry {
+  commands: AcpAvailableCommand[];
+  fetchedAt: number;
+  revision: number;
+  inflight?: Promise<AcpAvailableCommand[]>;
+}
+
 export class CommandCatalog {
-  private readonly cache = new Map<string, { commands: AcpAvailableCommand[]; fetchedAt: number; inflight?: Promise<AcpAvailableCommand[]> }>();
+  private readonly cache = new Map<string, CommandCacheEntry>();
+  private nextRevision = 0;
 
   constructor(private readonly options: CommandCatalogOptions) {}
 
   observeLiveCommands(cwd: string, commands: AcpAvailableCommand[]): void {
-    const entry = { commands, fetchedAt: Date.now() };
-    this.cache.set(`full:${cwd}`, entry);
-    this.cache.set(`sandbox:${cwd}`, entry);
+    const revision = ++this.nextRevision;
+    const fetchedAt = Date.now();
+    this.cache.set(`full:${cwd}`, { commands, fetchedAt, revision });
+    this.cache.set(`sandbox:${cwd}`, { commands, fetchedAt, revision });
   }
 
   async list(cwd: string, sandbox: boolean, forceReload = false): Promise<CommandEntry[]> {
@@ -112,23 +121,48 @@ export class CommandCatalog {
     if (!forceReload && existing && now - existing.fetchedAt < ttlMs && existing.commands.length > 0) {
       return catalogAgyCommands(existing.commands);
     }
-    if (existing?.inflight) {
+    if (!forceReload && existing?.inflight) {
       return catalogAgyCommands(await existing.inflight);
     }
-    const inflight = this.options
-      .discover(cwd, sandbox)
+    const flightRevision = ++this.nextRevision;
+    const fallbackCommands = existing?.commands ?? [];
+    const entry: CommandCacheEntry = {
+      commands: fallbackCommands,
+      fetchedAt: existing?.fetchedAt ?? 0,
+      revision: flightRevision,
+    };
+    let discovery: Promise<AcpAvailableCommand[]>;
+    try {
+      discovery = Promise.resolve(this.options.discover(cwd, sandbox));
+    } catch (error) {
+      discovery = Promise.reject(error);
+    }
+    const inflight = discovery
       .then((commands) => {
-        this.cache.set(key, { commands, fetchedAt: Date.now() });
-        return commands;
+        const current = this.cache.get(key);
+        if (current?.revision === flightRevision) {
+          this.cache.set(key, { commands, fetchedAt: Date.now(), revision: flightRevision });
+          return commands;
+        }
+        return current?.commands ?? commands;
       })
       .catch((error) => {
         if (!isAgySuspension(error)) {
           logger.debug("agy.commands.failed", { error: errorText(error) });
           this.options.log?.(`agy command discovery failed: ${errorText(error)}`);
         }
-        return existing?.commands ?? [];
+        const current = this.cache.get(key);
+        if (current?.revision === flightRevision && current.inflight === inflight) {
+          this.cache.set(key, {
+            commands: current.commands,
+            fetchedAt: current.fetchedAt,
+            revision: flightRevision,
+          });
+        }
+        return current && current.revision > flightRevision ? current.commands : fallbackCommands;
       });
-    this.cache.set(key, { commands: existing?.commands ?? [], fetchedAt: existing?.fetchedAt ?? 0, inflight });
+    entry.inflight = inflight;
+    this.cache.set(key, entry);
     return catalogAgyCommands(await inflight);
   }
 }
