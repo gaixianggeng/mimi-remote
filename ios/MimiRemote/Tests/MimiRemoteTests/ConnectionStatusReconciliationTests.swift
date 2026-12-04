@@ -9,7 +9,10 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         let suite = "DeviceConnectionPresentation.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
-        let profile = ConnectionProfile(id: "test-mac", displayName: "Mac", endpoint: "http://100.64.0.10:8787", lastSuccessfulAt: nil)
+        let profile = ConnectionProfile(
+            id: "test-mac", displayName: "Mac", endpoint: "http://100.64.0.10:8787",
+            lastSuccessfulAt: nil, connectionRoute: .customTailcat
+        )
         defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
         defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
         let vault = TokenStore(keychain: TestKeychainOperations())
@@ -41,10 +44,12 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
 
         store.networkReachabilityStatus = .unsatisfied
         XCTAssertEqual(card(.startup).title, L10n.text("ui.offline"))
-        XCTAssertEqual(card(.restoringRoute).terminalExplanation, L10n.text("ui.error_offline"))
+        XCTAssertEqual(card(.restoringRoute).terminalExplanation, L10n.text("ui.connection_diagnosis_no_network"))
+        XCTAssertEqual(card(.restoringRoute).blockingDiagnosis?.steps.map(\.status), [.failed, .unknown, .unknown])
         app.markCredentialsInvalid()
         XCTAssertEqual(card(.startup).title, ConnectionTerminationStatus.credentialsInvalid.title)
         XCTAssertEqual(card(.startup).terminalExplanation, ConnectionTerminationStatus.credentialsInvalid.message)
+        XCTAssertEqual(card(.startup).blockingDiagnosis?.steps, [])
     }
 
     func testLiveConnectionCannotOverrideFailedInstallationVerification() async throws {
@@ -595,6 +600,29 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         ]))
     }
 
+    func testTransportTimeoutRequiresPeerEvidenceToBlameHostService() {
+        let timeout = URLError(.timedOut)
+        for stage in [TailcatConnectionFailure.Stage.preflight, .requestProbe] {
+            XCTAssertEqual(
+                TailcatConnectionFailure.Cause(stage: stage, reason: .timeout, network: .wifi, error: timeout),
+                .unknown
+            )
+        }
+        XCTAssertEqual(
+            TailcatConnectionFailure.Cause(
+                stage: .requestProbe, reason: .timeout, network: .wifi, error: timeout, peerReached: true
+            ),
+            .hostServiceUnavailable
+        )
+        XCTAssertEqual(
+            TailcatConnectionFailure.Cause(
+                stage: .requestProbe, reason: .unknown, network: .wifi,
+                error: AgentAPIError.server(status: 503, message: "unavailable")
+            ),
+            .hostServiceUnavailable
+        )
+    }
+
     func testRouteRefreshWithReconnectRebuildsFailedTunnelAndUpdatesCause() async throws {
         URLProtocol.registerClass(StubHealthURLProtocol.self)
         defer { URLProtocol.unregisterClass(StubHealthURLProtocol.self) }
@@ -661,26 +689,74 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(controller.activeFailure(for: profile.id)?.vpnOrProxyActive, true)
 
         // 第一次点刷新：重建仍失败，但归因更新为 peer_unreachable，不被 route_probe 覆盖。
-        let failedRefresh = await controller.refreshPathDiagnostic(
-            appStore: store,
-            reconnectIfNeeded: true
-        )
-        XCTAssertEqual(failedRefresh?.succeeded, false)
+        let draft = ConnectionSettingsDraft()
+        func refresh() async {
+            await draft.runRouteProbe(appStore: store, manual: true) {
+                await controller.refreshPathDiagnostic(appStore: store, reconnectIfNeeded: true)
+                    .map(DeviceRouteMeasurement.tailcat)
+            }
+        }
+        await refresh()
+        XCTAssertEqual(draft.tailcatRouteProbe?.succeeded, false)
         XCTAssertEqual(
             controller.activeFailure(for: profile.id)?.resolvedCause,
             TailcatConnectionFailure.Cause.peerUnreachable
         )
 
         // 第二次点刷新：重建成功，discoPing 与 health 通过并清除活跃失败记录、恢复连接状态。
-        let recoveredRefresh = await controller.refreshPathDiagnostic(
-            appStore: store,
-            reconnectIfNeeded: true
-        )
-        XCTAssertEqual(recoveredRefresh?.succeeded, true)
-        XCTAssertEqual(recoveredRefresh?.requestSucceeded, true)
+        // 即使会话先发布「已连接」，新端点仍需验证当前安装身份。
+        store.markLiveConnectionEstablished()
+        await refresh()
+        XCTAssertEqual(draft.tailcatRouteProbe?.succeeded, true)
+        XCTAssertEqual(draft.tailcatRouteProbe?.requestSucceeded, true)
+        XCTAssertEqual(draft.routeProbeProfileID, profile.id)
+        XCTAssertEqual(draft.measuredRouteGeneration, store.connectionGeneration)
         XCTAssertEqual(store.tailcatExperimentEndpoint, "http://127.0.0.1:49152")
         XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertTrue(store.hasVerifiedActiveTailcatRoute)
         XCTAssertNil(controller.activeFailure(for: profile.id))
+
+        // 已有隧道时也要恢复设备状态，避免线路已经探通但卡片还停在失败。
+        store.connectionStatus = .failed("previous health check failed")
+        store.lastError = "previous health check failed"
+        await refresh()
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertNil(store.lastError)
+        let starts = await runtime.startCallCount()
+        XCTAssertEqual(starts, 3)
+    }
+
+    func testAutomaticRouteProbeDoesNotReplaceManualRefreshAfterEndpointChange() async {
+        let draft = ConnectionSettingsDraft()
+        let store = makeIsolatedAppStore()
+        let gate = TailcatLocalProbeGate()
+        let result = makeDiagnostic(path: "direct")
+        let manual = Task {
+            await draft.runRouteProbe(appStore: store, manual: true) {
+                store.setTailcatExperimentEndpoint("http://127.0.0.1:49152")
+                _ = await gate.probe()
+                return .tailcat(TailcatPathMeasurement(
+                    diagnostic: result,
+                    scope: ConnectionProbeScope(store),
+                    statusRevision: store.connectionStatusRevision
+                ))
+            }
+        }
+        await gate.waitForProbe()
+        let automaticFinished = expectation(description: "自动探测立即让位给手动探测")
+        let automatic = Task {
+            await draft.runRouteProbe(appStore: store) {
+                XCTFail("自动探测不得取消同一主机正在重建线路的手动探测")
+                return nil
+            }
+            automaticFinished.fulfill()
+        }
+        await fulfillment(of: [automaticFinished], timeout: 2)
+        await gate.finish(true)
+        await manual.value
+        await automatic.value
+        XCTAssertEqual(draft.tailcatRouteProbe, result)
+        XCTAssertEqual(draft.measuredRouteGeneration, store.connectionGeneration)
     }
 
     func testLoopbackOnlyTailcatProfileDoesNotDegradeToLANOnToggle() async throws {

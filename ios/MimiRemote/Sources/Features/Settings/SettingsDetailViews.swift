@@ -1523,7 +1523,7 @@ struct TailcatExperimentSettingsView: View {
                         ?? L10n.text("ui.route_not_probed"),
                     isFailed: controller.lastDiagnostic.map(ConnectionRouteFormatting.isFailure) ?? false,
                     isBusy: isRefreshingRoute,
-                    isEnabled: controller.isEnabled,
+                    isEnabled: appStore.isTailcatExperimentModeEnabled,
                     refreshAccessibilityIdentifier: "settings.experimentalFeatures.refreshPath"
                 ) {
                     Task {

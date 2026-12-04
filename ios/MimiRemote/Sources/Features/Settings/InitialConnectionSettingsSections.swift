@@ -390,7 +390,7 @@ struct InitialConnectionSettingsSections: View {
         // 新鲜度按电脑判断：上一台电脑 10 秒前测过，不等于这一台不用测。
         guard !automaticRouteProbeState.waitsForConnection else { return }
         if routeProbeBelongsToActiveProfile && !(appStore.connectionStatus.isConnected && routeProbeFailed) {
-            let lastCheckedAt = tailcatController.isEnabled
+            let lastCheckedAt = appStore.isTailcatExperimentModeEnabled
                 ? draft.tailcatRouteProbe?.checkedAt
                 : draft.fallbackRouteProbe?.checkedAt
             if let lastCheckedAt, Date().timeIntervalSince(lastCheckedAt) < 30 {
@@ -512,7 +512,7 @@ struct InitialConnectionSettingsSections: View {
     }
 
     private var measuredRouteFailed: Bool {
-        if tailcatController.isEnabled {
+        if appStore.isTailcatExperimentModeEnabled {
             return draft.tailcatRouteProbe.map(ConnectionRouteFormatting.isFailure) ?? false
         }
         return draft.fallbackRouteProbe.map { !$0.succeeded } ?? false
@@ -523,7 +523,7 @@ struct InitialConnectionSettingsSections: View {
         guard routeProbeBelongsToActiveProfile else {
             return L10n.text("ui.route_not_probed")
         }
-        if tailcatController.isEnabled {
+        if appStore.isTailcatExperimentModeEnabled {
             guard let diagnostic = draft.tailcatRouteProbe else {
                 return L10n.text("ui.route_not_probed")
             }
@@ -538,8 +538,8 @@ struct InitialConnectionSettingsSections: View {
     /// Tailcat 走 disco-ping + health 计时（controller 持久化历史）；
     /// 回退线路走 tailscaleNetworkPath + 同样的 health 计时，两边口径一致。
     private func refreshRouteProbe(reconnectIfNeeded: Bool = false) async {
-        await draft.runRouteProbe(appStore: appStore) {
-            if tailcatController.isEnabled {
+        await draft.runRouteProbe(appStore: appStore, manual: reconnectIfNeeded) {
+            if appStore.isTailcatExperimentModeEnabled {
                 return await tailcatController.refreshPathDiagnostic(
                     appStore: appStore,
                     reconnectIfNeeded: reconnectIfNeeded
@@ -1454,8 +1454,8 @@ struct InitialConnectionSettingsSections: View {
 
     private var displayErrorDiagnosis: ConnectionFailureDiagnosis? {
         if localError == nil {
-            if let terminal = devicePresentation.terminalExplanation {
-                return ConnectionFailureDiagnosis(summary: terminal, steps: [])
+            if let diagnosis = devicePresentation.blockingDiagnosis {
+                return diagnosis
             }
             if devicePresentation.isConnecting { return nil }
         }

@@ -525,19 +525,19 @@ struct ConnectionFailureDiagnosisView: View {
                             .foregroundStyle(tokens.secondaryText)
                             .accessibilityHidden(true)
                     }
-                    stepLabel(step)
+                    stepLabel(step, singleLine: true)
                 }
             }
         } else {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(diagnosis.steps) { step in
-                    stepLabel(step)
+                    stepLabel(step, singleLine: false)
                 }
             }
         }
     }
 
-    private func stepLabel(_ step: ConnectionFailureCheckStep) -> some View {
+    private func stepLabel(_ step: ConnectionFailureCheckStep, singleLine: Bool) -> some View {
         HStack(spacing: 4) {
             Image(systemName: iconName(for: step.status))
                 .font(.caption2.weight(.semibold))
@@ -546,7 +546,8 @@ struct ConnectionFailureDiagnosisView: View {
             Text("\(step.label)·\(step.detail)")
                 .font(themeStore.uiFont(.caption))
                 .foregroundStyle(step.status == .failed ? tokens.warning : tokens.secondaryText)
-                .lineLimit(1)
+                .lineLimit(singleLine ? 1 : nil)
+                .fixedSize(horizontal: singleLine, vertical: true)
         }
     }
 

@@ -50,7 +50,8 @@ struct TailcatConnectionFailure: Codable, Equatable, Identifiable {
             stage: Stage,
             reason: Reason,
             network: NetworkKind,
-            error: Error?
+            error: Error?,
+            peerReached: Bool = false
         ) {
             if network == .none {
                 self = .noNetwork
@@ -80,7 +81,7 @@ struct TailcatConnectionFailure: Codable, Equatable, Identifiable {
                     self = .hostServiceUnavailable
                     return
                 }
-                if reason == .timeout || reason == .network {
+                if peerReached && (reason == .timeout || reason == .network) {
                     self = .hostServiceUnavailable
                     return
                 }
