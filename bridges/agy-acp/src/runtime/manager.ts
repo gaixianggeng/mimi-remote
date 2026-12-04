@@ -21,7 +21,7 @@ interface PendingRequest {
 }
 
 export interface ManagerOptions {
-  acquireClient(appDataDirName?: string): Promise<AcpClient>;
+  acquireClient(appDataDirName?: string, replaySessionId?: string): Promise<AcpClient>;
   releaseClient(client: AcpClient, appDataDirName?: string): void;
   retireClient(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs?: number;

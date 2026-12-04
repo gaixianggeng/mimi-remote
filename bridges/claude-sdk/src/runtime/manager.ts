@@ -275,7 +275,7 @@ export class ThreadManager {
    * 可写状态与持有方摘要推给全部连接（没有广播通道时只推给订阅者）。字段与 Thread 上的扩展
    * 字段同名，客户端按同一套解析；`status` 与 thread/list 同源，持有方正在执行就是 active。
    */
-  private async ownershipChanged(threadId: string, holder: SessionHolder | undefined, freshSince: number): Promise<void> {
+  private async ownershipChanged(threadId: string, holder: SessionHolder | undefined, freshSince: number): Promise<false | void> {
     const runtime = this.runtimes.get(threadId);
     logger.debug("ownership.changed", {
       thread: threadId,
@@ -291,8 +291,7 @@ export class ThreadManager {
       const current = (await this.holders()).get(threadId);
       if (!current || current.pid !== holder.pid || current.startedAt !== holder.startedAt) {
         logger.debug("ownership.stale", { thread: threadId, holder: holder.pid, current: current?.pid ?? null });
-        void this.ownership.scanNow();
-        return;
+        return false;
       }
       // 让出的细节（会话 ID、pid）由 claude.yield 在 debug 级别记录，只在诊断窗口内落盘。
       await runtime.yieldToHolder();

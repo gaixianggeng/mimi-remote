@@ -135,10 +135,17 @@ actor HarnessSessionRuntime {
 
     private var readerTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
-    /// 在途建连。合并在途请求，避免同一连接出现两个 reader 与两个心跳。
-    private var connectTask: Task<UInt64, Error>?
-    /// 在途建连的序号，用于"只清自己那一次"。
-    private var connectSequence: UInt64 = 0
+    /// 同一个传输最多有一次在途建连。换宿主可以使用另一个传输，回切则仍须等旧尝试清理。
+    private struct ConnectionAttempt {
+        let lifecycle: UInt64
+        let task: Task<UInt64, Error>
+    }
+    private var connectAttempts: [ObjectIdentifier: ConnectionAttempt] = [:]
+    private struct TransportRetirement {
+        let generation: UInt64
+        let task: Task<Void, Never>
+    }
+    private var transportRetirement: TransportRetirement?
     private var rpcSequence: UInt64 = 0
     private var streamSequence: UInt64 = 0
 
@@ -167,46 +174,59 @@ actor HarnessSessionRuntime {
     /// 不一致就丢弃结果并释放资源，不发布在线状态。
     @discardableResult
     func connect() async throws -> UInt64 {
+        // 代次先退休，物理关闭随后完成。恢复必须等到传输不再持有旧 Socket。
+        while let retirement = transportRetirement {
+            await waitForTransportRetirement(retirement)
+            try Task.checkCancellation()
+        }
         if isConnected { return connectionGeneration }
 
         // 已有一次建连在途：等它，并返回**它产生的代次**。
         // 返回自己当时读到的 `connectionGeneration` 是错的——那时它还没被推进，
         // 调用方会拿到一个不属于任何连接的旧值。
-        if let inFlight = connectTask {
-            return try await inFlight.value
+        let transport = streamTransport
+        let transportID = ObjectIdentifier(transport)
+        if let inFlight = connectAttempts[transportID] {
+            guard inFlight.lifecycle == connectionGeneration else { throw HarnessTransportError.closed }
+            let generation = try await inFlight.task.value
+            guard isCurrent(generation: generation) else { throw HarnessTransportError.closed }
+            return generation
         }
 
         // 生命周期标识：任何退役都会推进它，用来判断"这次建连还算不算数"。
         let lifecycle = connectionGeneration
-        connectSequence &+= 1
-        let sequence = connectSequence
         let task = Task { [weak self] () throws -> UInt64 in
             guard let self else { throw HarnessTransportError.cancelled }
-            return try await self.performConnect(lifecycle: lifecycle)
+            return try await self.performConnect(lifecycle: lifecycle, transport: transport)
         }
-        connectTask = task
-        defer {
-            // 只清自己那一次：期间可能有新调用已经登记了新的在途任务。
-            if connectSequence == sequence { connectTask = nil }
-        }
-        return try await task.value
+        connectAttempts[transportID] = ConnectionAttempt(lifecycle: lifecycle, task: task)
+        defer { connectAttempts.removeValue(forKey: transportID) }
+        let generation = try await task.value
+        guard isCurrent(generation: generation) else { throw HarnessTransportError.closed }
+        return generation
     }
 
     /// 真正执行一次建连。抽出来是为了让"在途任务返回它产生的代次"成为可能——
     /// 合并在途请求时，等待者必须拿到同一个结果，而不是各自再算一遍。
-    private func performConnect(lifecycle: UInt64) async throws -> UInt64 {
+    private func performConnect(lifecycle: UInt64, transport: HarnessStreamTransport) async throws -> UInt64 {
         do {
-            try await streamTransport.connect()
-        } catch let error as HarnessTransportError {
-            record(.transport(error))
-            recoveryAction = Self.action(for: error)
+            try await transport.connect()
+        } catch {
+            guard connectionGeneration == lifecycle else {
+                await transport.close()
+                throw HarnessTransportError.closed
+            }
+            if let error = error as? HarnessTransportError {
+                record(.transport(error))
+                recoveryAction = Self.action(for: error)
+            }
             throw error
         }
 
         // 等待期间发生过退役（切 host / 断连）：这次建连属于上一代，丢弃。
         // 不能写 isConnected——那会让旧调用的迟到结果复活已退役的状态。
         guard connectionGeneration == lifecycle else {
-            await streamTransport.close()
+            await transport.close()
             throw HarnessTransportError.closed
         }
 
@@ -223,10 +243,7 @@ actor HarnessSessionRuntime {
     /// 先拆旧连接再换配置：顺序反过来会出现"配置已是新 host、连接还是旧 host"的窗口，
     /// 这个窗口里发出的请求会带着新 token 打到旧 host 上。
     func switchHost(to configuration: Configuration, transports: TransportPair) async {
-        await teardown(recordReason: nil)
-        self.configuration = configuration
-        self.rpcTransport = transports.rpc
-        self.streamTransport = transports.stream
+        await teardown(recordReason: nil, replacement: (configuration, transports))
     }
 
     /// 幂等关闭。
@@ -234,11 +251,21 @@ actor HarnessSessionRuntime {
         await teardown(recordReason: nil)
     }
 
-    private func teardown(recordReason: HarnessTransportError?) async {
+    /// 宿主事件流只允许绑定一个载体连接。流结束后即使还未读到 Socket EOF，
+    /// 下一次订阅也必须建立新连接。迟到的旧流回调不能关闭已重连的载体。
+    func retireHostEventsConnection(expectedGeneration: UInt64) async {
+        await teardownIfCurrent(generation: expectedGeneration, recordReason: nil)
+    }
+
+    private func teardown(
+        recordReason: HarnessTransportError?,
+        replacement: (Configuration, TransportPair)? = nil
+    ) async {
         // 代次先自增：任何仍在途的旧帧从这一刻起就失去归属。
         // 在途建连也据此判断自己已失效（见 `connect`）。
         connectionGeneration &+= 1
         isConnected = false
+        connectAttempts[ObjectIdentifier(streamTransport)]?.task.cancel()
         readyGeneration = nil
         readerTask?.cancel()
         readerTask = nil
@@ -251,7 +278,30 @@ actor HarnessSessionRuntime {
         }
         subscriptions.removeAll()
         inFlightRPCIDs.removeAll()
+        let generation = connectionGeneration
+        let prior = transportRetirement?.task
+        let task = Task { [weak self] in
+            await prior?.value
+            guard let self else { return }
+            await self.closeAndReplaceTransport(replacement)
+        }
+        let retirement = TransportRetirement(generation: generation, task: task)
+        transportRetirement = retirement
+        await waitForTransportRetirement(retirement)
+    }
+
+    private func closeAndReplaceTransport(_ replacement: (Configuration, TransportPair)?) async {
         await streamTransport.close()
+        if let (configuration, transports) = replacement {
+            self.configuration = configuration
+            self.rpcTransport = transports.rpc
+            self.streamTransport = transports.stream
+        }
+    }
+
+    private func waitForTransportRetirement(_ retirement: TransportRetirement) async {
+        await retirement.task.value
+        if transportRetirement?.generation == retirement.generation { transportRetirement = nil }
     }
 
     private func startReader(generation: UInt64) {
@@ -341,11 +391,18 @@ actor HarnessSessionRuntime {
     // MARK: - 订阅
 
     /// 声明一条订阅。`args` 用原生形参对象（follow 用 `HarnessFollowTarget.argsValue`）。
-    func openStream(streamID: String, endpoint: String, args: HarnessJSONValue? = nil) async throws {
+    func openStream(
+        streamID: String,
+        endpoint: String,
+        args: HarnessJSONValue? = nil,
+        expectedGeneration: UInt64? = nil
+    ) async throws {
         guard subscriptions[streamID] == nil else {
             throw HarnessTransportError.rejected(status: 0, message: "streamId is already in use")
         }
-        if !isConnected {
+        if let expectedGeneration {
+            guard isCurrent(generation: expectedGeneration) else { throw HarnessTransportError.closed }
+        } else if !isConnected {
             try await connect()
         }
         subscriptions[streamID] = Subscription(

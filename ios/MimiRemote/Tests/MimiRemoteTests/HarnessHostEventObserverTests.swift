@@ -140,6 +140,93 @@ final class HarnessHostEventObserverTests: XCTestCase {
         await observer.stop()
     }
 
+    func testCarrierEndReconnectsOnFreshTransportBeforeSocketEOF() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeRuntime(stream: stream)
+        let observer = HarnessHostEventObserver(
+            runtime: runtime,
+            interactionStore: HarnessInteractionStore(),
+            recovery: HarnessRecoveryCoordinator(random: { 0 }, sleep: { _ in })
+        )
+        var readyCount = 0
+        observer.onStatus = { status in
+            if case .connected = status { readyCount += 1 }
+        }
+        observer.start()
+        let first = try await waitForOpenStream(endpoint: HarnessWireEndpoint.events, stream: stream)
+        stream.push(carrierValue(streamID: first, value: .object(["type": .string(HarnessWireFrame.ready)])))
+        await waitFor { readyCount == 1 }
+        XCTAssertEqual(readyCount, 1)
+        let firstGeneration = await runtime.connectionGeneration
+
+        let firstFrameCount = stream.sentFrames.count
+        // 中继先交付流结束，Socket EOF 仍未到达。替身不主动关闭传输。
+        stream.push(HarnessCarrierFrame(type: HarnessWireCarrier.end, streamId: first, value: nil, error: nil))
+        let second = try await waitForOpenStream(
+            endpoint: HarnessWireEndpoint.events, stream: stream, after: firstFrameCount
+        )
+
+        let secondGeneration = await runtime.connectionGeneration
+        XCTAssertNotEqual(first, second)
+        XCTAssertGreaterThan(secondGeneration, firstGeneration)
+        XCTAssertEqual(stream.connectCount, 2)
+        XCTAssertEqual(stream.closeCount, 1)
+        stream.push(carrierValue(streamID: second, value: .object(["type": .string(HarnessWireFrame.ready)])))
+        await waitFor { readyCount == 2 }
+        XCTAssertEqual(readyCount, 2)
+
+        await observer.stop()
+        await runtime.shutdown()
+    }
+
+    func testRetiringAnOldHostEventsGenerationCannotCloseItsReplacement() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeRuntime(stream: stream)
+        let oldGeneration = try await runtime.connect()
+        await runtime.retireHostEventsConnection(expectedGeneration: oldGeneration)
+        let newGeneration = try await runtime.connect()
+
+        await runtime.retireHostEventsConnection(expectedGeneration: oldGeneration)
+
+        let remainsCurrent = await runtime.isConnectionCurrent(newGeneration)
+        XCTAssertTrue(remainsCurrent)
+        XCTAssertEqual(stream.connectCount, 2)
+        XCTAssertEqual(stream.closeCount, 1)
+
+        await runtime.shutdown()
+    }
+
+    func testStopThenStartReopensEventsOnANewCarrierWithoutWaitingForPeerEOF() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeRuntime(stream: stream)
+        let observer = HarnessHostEventObserver(
+            runtime: runtime,
+            interactionStore: HarnessInteractionStore(),
+            recovery: HarnessRecoveryCoordinator(random: { 0 }, sleep: { _ in })
+        )
+        observer.start()
+        let first = try await waitForOpenStream(endpoint: HarnessWireEndpoint.events, stream: stream)
+        let beforeStop = await runtime.connectionGeneration
+        let previousFrameCount = stream.sentFrames.count
+
+        await observer.stop()
+        XCTAssertEqual(stream.closeCount, 1)
+        // 替身不会把 cancel 写出自动转成外层 EOF。立即恢复也必须换一条载体。
+        observer.start()
+        let next = try await waitForOpenStream(
+            endpoint: HarnessWireEndpoint.events, stream: stream, after: previousFrameCount
+        )
+
+        let afterRestart = await runtime.connectionGeneration
+        XCTAssertNotEqual(first, next)
+        XCTAssertGreaterThan(afterRestart, beforeStop)
+        XCTAssertEqual(stream.connectCount, 2)
+        XCTAssertNotNil(observer.eventsStreamID)
+
+        await observer.stop()
+        await runtime.shutdown()
+    }
+
     /// 宿主观察者**不**开 follow：它只订宿主通道。
     func testHostObserverDoesNotOpenSessionFollow() async throws {
         let stream = FakeHarnessStreamTransport()

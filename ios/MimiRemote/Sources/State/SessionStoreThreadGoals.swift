@@ -1,5 +1,50 @@
 import Foundation
 
+enum RuntimeCapabilityField: Hashable {
+    case availability
+    case goals
+    case permissionInheritance
+    case steer
+}
+
+struct RuntimeCapabilityProbeHistory {
+    private var latestRevision: UInt64 = 0
+    private var retiredThrough: UInt64 = 0
+    private var lastKnownByProvider: [String: [RuntimeCapabilityField: UInt64]] = [:]
+    private var lastDiagnosticsRevision: UInt64 = 0
+
+    mutating func begin() -> UInt64 {
+        latestRevision += 1
+        return latestRevision
+    }
+
+    mutating func retire() {
+        retiredThrough = latestRevision
+        lastKnownByProvider.removeAll()
+        lastDiagnosticsRevision = 0
+    }
+
+    func isActive(_ revision: UInt64) -> Bool {
+        revision > retiredThrough
+    }
+
+    mutating func accept(_ revision: UInt64, for field: RuntimeCapabilityField, provider: String) -> Bool {
+        guard revision > (lastKnownByProvider[provider]?[field] ?? 0) else { return false }
+        lastKnownByProvider[provider, default: [:]][field] = revision
+        return true
+    }
+
+    func isLatestAvailability(_ revision: UInt64, for provider: String) -> Bool {
+        lastKnownByProvider[provider]?[.availability] == revision
+    }
+
+    mutating func acceptDiagnostics(_ revision: UInt64) -> Bool {
+        guard revision > lastDiagnosticsRevision else { return false }
+        lastDiagnosticsRevision = revision
+        return true
+    }
+}
+
 // 线程目标（thread/goal/*）：按通道声明的能力判断入口，并读写选中会话的目标（#791）。
 extension SessionStore {
     func supportsThreadGoals(runtimeProvider: String?) -> Bool {
@@ -17,71 +62,121 @@ extension SessionStore {
         RuntimeFeatureSupport.supportsTurnSteer(for: runtimeProvider ?? "codex", declaredBy: turnSteerRuntimeProviders)
     }
 
-    /// 探测各 Runtime 通道的可用性与目标/权限继承/引导能力声明（#791 / #1172 / #1177）。
+    private struct RuntimeCapabilityProbe {
+        let hostScope: HostScope
+        let revision: UInt64
+    }
+
+    /// 聚合刷新与单通道重试共用同一套判定。未知探测不覆盖已知结果。
     func refreshRuntimeChannelCapabilities(
         using client: any SessionStoreAPIClient,
         hostScope: HostScope
     ) async -> Bool {
-        var available: Set<String> = []
-        var unprobed: Set<String> = []
-        var goals: Set<String> = []
-        var unprobedGoals: Set<String> = []
-        var preservePerm: Set<String> = []
-        var unprobedPreservePerm: Set<String> = []
-        var steer: Set<String> = []
-        var unprobedSteer: Set<String> = []
+        let probe = beginRuntimeCapabilityProbe(hostScope: hostScope)
+        var observations: [String: [RuntimeCapabilityField: Bool]] = [:]
         for provider in RuntimeFeatureSupport.runtimeProviders {
-            guard !Task.isCancelled, appStore.activeHostScope == hostScope else { return false }
-            do {
-                if try await client.runtimeChannelAvailable(runtimeProvider: provider) {
-                    guard !Task.isCancelled, appStore.activeHostScope == hostScope else { return false }
-                    available.insert(provider)
-                    do {
-                        if try await client.runtimeSupportsThreadGoals(runtimeProvider: provider) { goals.insert(provider) }
-                    } catch { unprobedGoals.insert(provider) }
-                    do {
-                        if try await client.runtimeSupportsPreserveThreadPermissions(runtimeProvider: provider) {
-                            preservePerm.insert(provider)
-                        }
-                    } catch { unprobedPreservePerm.insert(provider) }
-                    do {
-                        if try await client.runtimeSupportsTurnSteer(runtimeProvider: provider) { steer.insert(provider) }
-                    } catch { unprobedSteer.insert(provider) }
-                }
-            } catch {
-                unprobed.insert(provider)
-            }
+            guard isCurrentRuntimeCapabilityProbe(probe) else { return false }
+            observations[provider] = await observeRuntimeCapabilities(provider, using: client, probe: probe)
         }
-        guard !Task.isCancelled, appStore.activeHostScope == hostScope else { return false }
-        available.formUnion(availableRuntimeProviders.intersection(unprobed))
-        goals.formUnion(threadGoalRuntimeProviders.intersection(unprobed.union(unprobedGoals)))
-        preservePerm.formUnion(preserveThreadPermissionRuntimeProviders.intersection(unprobed.union(unprobedPreservePerm)))
-        steer.formUnion(turnSteerRuntimeProviders.intersection(unprobed.union(unprobedSteer)))
+        guard isCurrentRuntimeCapabilityProbe(probe) else { return false }
         let diagnostics = await client.runtimeChannelDiagnostics()
-        guard !Task.isCancelled, appStore.activeHostScope == hostScope else { return false }
-        availableRuntimeProviders = available
-        runtimeChannelDiagnosticsByProvider = diagnostics
-        threadGoalRuntimeProviders = goals
-        preserveThreadPermissionRuntimeProviders = preservePerm
-        turnSteerRuntimeProviders = steer
+        guard isCurrentRuntimeCapabilityProbe(probe) else { return false }
+        applyRuntimeCapabilityObservations(observations, diagnostics: diagnostics, probe: probe)
         return true
     }
 
-    func refreshSingleRuntimeCapabilities(
-        provider: String,
-        hostScope: HostScope
-    ) async {
-        if (try? await clientFactory().runtimeSupportsThreadGoals(runtimeProvider: provider)) == true,
-           appStore.activeHostScope == hostScope {
-            threadGoalRuntimeProviders.insert(provider)
+    /// 用户重试单个通道时先重读配置。后续只用发起时捕获的客户端。
+    func retryRuntimeAvailability(_ runtimeProvider: String) async -> Bool {
+        let provider = Self.normalizedRuntimeProvider(runtimeProvider)
+        guard RuntimeFeatureSupport.runtimeProviders.contains(provider), !Task.isCancelled else { return false }
+        let probe = beginRuntimeCapabilityProbe(hostScope: appStore.activeHostScope)
+        guard let client = try? clientFactory() else { return false }
+        let bundle = appStore.activeRuntimeBundle
+        _ = try? await bundle?.refreshConfiguration()
+        guard isCurrentRuntimeCapabilityProbe(probe) else { return false }
+        let observation = await observeRuntimeCapabilities(provider, using: client, probe: probe)
+        guard isCurrentRuntimeCapabilityProbe(probe), let available = observation[.availability] else { return false }
+        let diagnostics = await client.runtimeChannelDiagnostics()
+        guard isCurrentRuntimeCapabilityProbe(probe) else { return false }
+        applyRuntimeCapabilityObservations([provider: observation], diagnostics: diagnostics, probe: probe)
+        // 一个过时的重试不能借用较新请求的成功来切换页面筛选。
+        guard runtimeCapabilityProbeHistory.isLatestAvailability(probe.revision, for: provider) else { return false }
+        if provider == Self.nativeHarnessRuntimeProvider {
+            if available {
+                installNativeHarnessHostEvents()
+            } else {
+                stopNativeHarnessHostEvents(onlyIfUnavailable: true)
+                stopNativeHarnessDirectory()
+            }
         }
-        if let supportsPreserve = try? await clientFactory().runtimeSupportsPreserveThreadPermissions(runtimeProvider: provider),
-           appStore.activeHostScope == hostScope {
-            if supportsPreserve { preserveThreadPermissionRuntimeProviders.insert(provider) } else { preserveThreadPermissionRuntimeProviders.remove(provider) }
+        return available
+    }
+
+    private func beginRuntimeCapabilityProbe(hostScope: HostScope) -> RuntimeCapabilityProbe {
+        RuntimeCapabilityProbe(hostScope: hostScope, revision: runtimeCapabilityProbeHistory.begin())
+    }
+
+    private func isCurrentRuntimeCapabilityProbe(_ probe: RuntimeCapabilityProbe) -> Bool {
+        !Task.isCancelled
+            && appStore.activeHostScope == probe.hostScope
+            && runtimeCapabilityProbeHistory.isActive(probe.revision)
+    }
+
+    private func observeRuntimeCapabilities(
+        _ provider: String,
+        using client: any SessionStoreAPIClient,
+        probe: RuntimeCapabilityProbe
+    ) async -> [RuntimeCapabilityField: Bool] {
+        guard let available = try? await client.runtimeChannelAvailable(runtimeProvider: provider),
+              isCurrentRuntimeCapabilityProbe(probe) else { return [:] }
+        guard available else {
+            return [.availability: false, .goals: false, .permissionInheritance: false, .steer: false]
         }
-        if let supportsSteer = try? await clientFactory().runtimeSupportsTurnSteer(runtimeProvider: provider),
-           appStore.activeHostScope == hostScope {
-            if supportsSteer { turnSteerRuntimeProviders.insert(provider) } else { turnSteerRuntimeProviders.remove(provider) }
+        var decisions: [RuntimeCapabilityField: Bool] = [.availability: true]
+        decisions[.goals] = try? await client.runtimeSupportsThreadGoals(runtimeProvider: provider)
+        guard isCurrentRuntimeCapabilityProbe(probe) else { return [:] }
+        decisions[.permissionInheritance] = try? await client.runtimeSupportsPreserveThreadPermissions(runtimeProvider: provider)
+        guard isCurrentRuntimeCapabilityProbe(probe) else { return [:] }
+        decisions[.steer] = try? await client.runtimeSupportsTurnSteer(runtimeProvider: provider)
+        return decisions
+    }
+
+    private func applyRuntimeCapabilityObservations(
+        _ observations: [String: [RuntimeCapabilityField: Bool]],
+        diagnostics: [String: RuntimeChannelDiagnostic],
+        probe: RuntimeCapabilityProbe
+    ) {
+        var projections: [RuntimeCapabilityField: Set<String>] = [
+            .availability: availableRuntimeProviders,
+            .goals: threadGoalRuntimeProviders,
+            .permissionInheritance: preserveThreadPermissionRuntimeProviders,
+            .steer: turnSteerRuntimeProviders,
+        ]
+        for (provider, decisions) in observations {
+            for (field, supported) in decisions
+            where runtimeCapabilityProbeHistory.accept(probe.revision, for: field, provider: provider) {
+                if supported {
+                    projections[field, default: []].insert(provider)
+                } else {
+                    projections[field]?.remove(provider)
+                }
+            }
+        }
+        if let providers = projections[.availability], availableRuntimeProviders != providers {
+            availableRuntimeProviders = providers
+        }
+        if let providers = projections[.goals], threadGoalRuntimeProviders != providers {
+            threadGoalRuntimeProviders = providers
+        }
+        if let providers = projections[.permissionInheritance], preserveThreadPermissionRuntimeProviders != providers {
+            preserveThreadPermissionRuntimeProviders = providers
+        }
+        if let providers = projections[.steer], turnSteerRuntimeProviders != providers {
+            turnSteerRuntimeProviders = providers
+        }
+        if runtimeCapabilityProbeHistory.acceptDiagnostics(probe.revision),
+           runtimeChannelDiagnosticsByProvider != diagnostics {
+            runtimeChannelDiagnosticsByProvider = diagnostics
         }
     }
 
@@ -89,17 +184,19 @@ extension SessionStore {
         guard let sessionID = selectedSessionID else {
             return
         }
-        isUpdatingThreadGoal = true
-        threadGoalErrorMessage = nil
-        defer { isUpdatingThreadGoal = false }
+        let hostScope = appStore.activeHostScope
+        let operationID = beginThreadGoalOperation()
+        defer { finishThreadGoalOperation(operationID, in: hostScope) }
         do {
             let goal = try await clientFactory().threadGoal(threadID: sessionID)
+            guard acceptsThreadGoalResult(operationID, in: hostScope) else { return }
             if let goal {
                 applyThreadGoal(goal, fallbackSessionID: sessionID)
             } else {
                 clearThreadGoal(sessionID: sessionID)
             }
         } catch {
+            guard acceptsThreadGoalResult(operationID, in: hostScope) else { return }
             threadGoalErrorMessage = error.localizedDescription
         }
     }
@@ -128,11 +225,8 @@ extension SessionStore {
             threadGoalErrorMessage = L10n.text("ui.token_budget_must_be_greater_than_0")
             return false
         }
-        isUpdatingThreadGoal = true
-        threadGoalErrorMessage = nil
-        defer {
-            if appStore.activeHostScope == hostScope { isUpdatingThreadGoal = false }
-        }
+        let operationID = beginThreadGoalOperation()
+        defer { finishThreadGoalOperation(operationID, in: hostScope) }
         do {
             let goal = try await clientFactory().setThreadGoal(
                 threadID: threadID,
@@ -140,7 +234,7 @@ extension SessionStore {
                 status: status,
                 tokenBudget: tokenBudget
             )
-            guard appStore.activeHostScope == hostScope else { return false }
+            guard acceptsThreadGoalResult(operationID, in: hostScope) else { return false }
             if let status, status != .complete {
                 clearLocalCompletedGoalMark(goal, sessionID: threadID)
             }
@@ -148,7 +242,7 @@ extension SessionStore {
             setStatusMessage(L10n.text("ui.goal_updated"))
             return true
         } catch {
-            guard appStore.activeHostScope == hostScope else { return false }
+            guard acceptsThreadGoalResult(operationID, in: hostScope) else { return false }
             threadGoalErrorMessage = error.localizedDescription
             setErrorMessage(for: error)
             return false
@@ -171,16 +265,42 @@ extension SessionStore {
             threadGoalErrorMessage = L10n.text("ui.read_only")
             return
         }
-        isUpdatingThreadGoal = true
-        threadGoalErrorMessage = nil
-        defer { isUpdatingThreadGoal = false }
+        let hostScope = appStore.activeHostScope
+        let operationID = beginThreadGoalOperation()
+        defer { finishThreadGoalOperation(operationID, in: hostScope) }
         do {
             try await clientFactory().clearThreadGoal(threadID: sessionID)
+            guard acceptsThreadGoalResult(operationID, in: hostScope) else { return }
             clearThreadGoal(sessionID: sessionID)
             setStatusMessage(L10n.text("ui.target_cleared"))
         } catch {
+            guard acceptsThreadGoalResult(operationID, in: hostScope) else { return }
             threadGoalErrorMessage = error.localizedDescription
             setErrorMessage(for: error)
         }
+    }
+
+    func resetThreadGoalOperations() {
+        threadGoalErrorMessage = nil
+        threadGoalOperationIDs.removeAll()
+        isUpdatingThreadGoal = false
+    }
+
+    private func beginThreadGoalOperation() -> UUID {
+        let operationID = UUID()
+        threadGoalOperationIDs.insert(operationID)
+        isUpdatingThreadGoal = true
+        threadGoalErrorMessage = nil
+        return operationID
+    }
+
+    private func acceptsThreadGoalResult(_ operationID: UUID, in hostScope: HostScope) -> Bool {
+        appStore.activeHostScope == hostScope && threadGoalOperationIDs.contains(operationID)
+    }
+
+    private func finishThreadGoalOperation(_ operationID: UUID, in hostScope: HostScope) {
+        guard acceptsThreadGoalResult(operationID, in: hostScope) else { return }
+        threadGoalOperationIDs.remove(operationID)
+        isUpdatingThreadGoal = !threadGoalOperationIDs.isEmpty
     }
 }

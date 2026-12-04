@@ -51,25 +51,38 @@ func (r *Router) tailcatActivationRollbackHandler(w http.ResponseWriter, req *ht
 		writeError(w, http.StatusServiceUnavailable, "Mimi 中转尚未初始化")
 		return
 	}
-	current := r.tailcat.Status(req.Context())
-	// 后来的配对或电脑上的手动切换不属于本次失败，迟到的回滚不能覆盖它们。
-	if current.Mode == config.TailcatModeManaged &&
-		(current.PublicKey != activated.PublicKey || current.PairPublicKey != activated.PairPublicKey) {
+	current := r.tailcatActivationStatus(req.Context())
+	// 手动切换为免费线路也会改变归属。只有仍与本次操作读回的连接设置匹配才恢复。
+	if current.Mode != activated.Mode || current.Enabled != activated.Enabled ||
+		current.DERPMapURL != activated.DERPMapURL || current.FreeDERPMapURL != activated.FreeDERPMapURL ||
+		current.PublicKey != activated.PublicKey || current.PairPublicKey != activated.PairPublicKey {
 		writeJSON(w, http.StatusConflict, map[string]string{"code": "tailcat_operation_superseded", "error": "电脑的连接设置已变化"})
 		return
 	}
 	err := r.restoreTailcatActivation(req.Context(), previous)
-	s.mu.Lock()
-	if err == nil {
-		op.rolledBack = true
-		op.result.State, op.result.Code, op.result.Message = "failed", "tailcat_activation_rolled_back", "未启用中转，已恢复原连接"
+	code, message := "tailcat_activation_rolled_back", "未启用中转，已恢复原连接"
+	if err != nil {
+		code, message = "tailcat_activation_rollback_failed", "恢复原连接设置失败，请在电脑上检查"
+		// 部分回滚留下的状态仍由本次操作负责。控制锁内读回，允许下次继续恢复。
+		activated = r.tailcatActivationStatus(req.Context())
 	}
+	s.mu.Lock()
+	op.activated = activated
+	op.rolledBack = err == nil
+	op.result.State, op.result.Code, op.result.Message = "failed", code, message
+	op.result.Result = nil
 	s.mu.Unlock()
 	if err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "tailcat_activation_rollback_failed", "error": "恢复原连接设置失败，请在电脑上检查"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"code": code, "error": message})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"state": "rolled_back"})
+}
+
+func (r *Router) tailcatActivationStatus(ctx context.Context) tailcatStatus {
+	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	return r.tailcat.Status(check)
 }
 
 func (r *Router) restoreTailcatActivation(ctx context.Context, previous tailcatStatus) error {

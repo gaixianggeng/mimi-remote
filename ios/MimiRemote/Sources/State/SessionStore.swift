@@ -26,6 +26,11 @@ struct SessionArchiveMutation: Equatable {
     let target: SessionArchivePreferenceState
 }
 
+struct AppServerModelRefreshLease: Equatable {
+    let id = UUID()
+    let hostScope: HostScope
+}
+
 struct TurnCompletionReconciliationJob {
     let generation: UInt64
     let expectedTurnID: TurnID
@@ -169,6 +174,7 @@ final class SessionStore: ObservableObject {
     @Published var errorMessageOrigin: SessionErrorOrigin = .userAction
     @Published var isRefreshingSelectedSession = false
     @Published var isUpdatingThreadGoal = false
+    var threadGoalOperationIDs: Set<UUID> = []
     @Published var threadGoalErrorMessage: String?
     @Published var appServerModelOptions: [CodexAppServerModelOption] = []
     @Published var appServerPermissionProfiles: [CodexAppServerPermissionProfileSummary] = []
@@ -181,6 +187,7 @@ final class SessionStore: ObservableObject {
     /// 其余 provider 由 config.channels 的真实可用性决定；新增 Runtime 只扩这个集合，
     /// 不再为每个 provider 各开一个 Bool。
     @Published var availableRuntimeProviders: Set<String> = ["codex"]
+    var runtimeCapabilityProbeHistory = RuntimeCapabilityProbeHistory()
     @Published var runtimeChannelDiagnosticsByProvider: [String: RuntimeChannelDiagnostic] = [:]
     var isCodexRuntimeChannelAvailable: Bool { availableRuntimeProviders.contains("codex") }
     var isClaudeRuntimeChannelAvailable: Bool { availableRuntimeProviders.contains("claude") }
@@ -215,7 +222,8 @@ final class SessionStore: ObservableObject {
     // 视图只观察自己的 provider，避免 Claude loading 禁用其他按钮，也避免
     // 页面关闭后由未结构化 Task 回写已销毁的局部 @State。
     @Published var refreshingUsageRuntimeProviders: Set<String> = []
-    @Published var isRefreshingAppServerModels = false
+    @Published var appServerModelRefreshLease: AppServerModelRefreshLease?
+    var isRefreshingAppServerModels: Bool { appServerModelRefreshLease?.hostScope == appStore.activeHostScope }
     @Published var capabilityList: CapabilityListResponse?
     @Published var isRefreshingCapabilities = false
     @Published var capabilityErrorMessage: String?
@@ -1066,7 +1074,14 @@ final class SessionStore: ObservableObject {
         sessionID: SessionID,
         historyMessages: [CodexHistoryMessage]
     ) {
-        let startedClientMessageIDs = Set(historyMessages.compactMap { message -> ClientMessageID? in
+        reconcilePendingPermissionTurnBoundaries(
+            sessionID: sessionID,
+            startedClientMessageIDs: Self.permissionStartClientMessageIDs(in: historyMessages)
+        )
+    }
+
+    static func permissionStartClientMessageIDs(in historyMessages: [CodexHistoryMessage]) -> Set<ClientMessageID> {
+        Set(historyMessages.compactMap { message -> ClientMessageID? in
             guard let clientMessageID = message.clientMessageID,
                   let turnID = message.turnID?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !turnID.isEmpty
@@ -1075,7 +1090,12 @@ final class SessionStore: ObservableObject {
             }
             return clientMessageID
         })
+    }
 
+    func reconcilePendingPermissionTurnBoundaries(
+        sessionID: SessionID,
+        startedClientMessageIDs: Set<ClientMessageID>
+    ) {
         // App 可能在服务端 started 后、实时事件落地前退出。权威历史只能按 FIFO 头部
         // 解除边界，避免较新的历史消息越过尚未证明开始的权限提交。
         var didAdvanceBoundary = false

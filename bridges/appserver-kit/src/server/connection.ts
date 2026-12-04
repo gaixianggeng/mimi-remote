@@ -110,14 +110,22 @@ export async function serveConnection(input: Readable, output: Writable, deps: C
   const generation = outcome.generation;
   const inflight = new Set<Promise<void>>();
   const handle = (value: unknown) => {
+    // An old input iterator may still have frames buffered after a handoff.
+    // Keep work already admitted, but do not dispatch newly dequeued frames.
+    if (!active.isCurrent(generation)) return;
     const classified = classifyFrame(value);
     switch (classified.kind) {
       case "request": {
+        const finishRequest = active.beginClientRequest();
         const task = deps.router
           .dispatch(classified.frame, { session: active, generation })
           .then((response) => active.respond(response, generation));
         inflight.add(task);
-        void task.finally(() => inflight.delete(task));
+        const settled = () => {
+          inflight.delete(task);
+          finishRequest();
+        };
+        void task.then(settled, settled);
         return;
       }
       case "response":
@@ -149,6 +157,11 @@ export async function serveConnection(input: Readable, output: Writable, deps: C
   } finally {
     deps.structuredLogger?.debug("connection.end", { session: active.key, inflight: inflight.size });
     active.detach(generation);
-    if (anonymous) deps.onAnonymousSessionEnd?.(active);
+    if (anonymous) {
+      // A read error bypasses the orderly EOF drain. A handler can still
+      // subscribe before it settles, so final cleanup must follow the drain.
+      await Promise.allSettled([...inflight]);
+      deps.onAnonymousSessionEnd?.(active);
+    }
   }
 }

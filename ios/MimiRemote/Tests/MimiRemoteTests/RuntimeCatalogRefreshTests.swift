@@ -45,6 +45,172 @@ final class RuntimeCatalogRefreshTests: XCTestCase {
         XCTAssertEqual(store.availableRuntimeProviders, ["codex", "claude", "deepseek"])
     }
 
+    func testTargetedReprobeRevokesExplicitlyUnsupportedGoals() async {
+        let client = MockSessionStoreClient(
+            projects: [], sessions: [], runtimeChannelAvailability: ["codex": true, "claude": true]
+        )
+        client.runtimeThreadGoalSupport["claude"] = true
+        let store = makeStore(client: client)
+        await store.refreshAppServerModelOptions()
+        XCTAssertTrue(store.supportsThreadGoals(runtimeProvider: "claude"))
+
+        client.runtimeThreadGoalSupport["claude"] = false
+        let recovered = await store.retryRuntimeAvailability("claude")
+
+        XCTAssertTrue(recovered)
+        XCTAssertTrue(store.isRuntimeAvailable("claude"))
+        XCTAssertFalse(store.supportsThreadGoals(runtimeProvider: "claude"))
+    }
+
+    func testTargetedReprobeDistinguishesUnknownAndExplicitlyUnavailable() async {
+        let client = MockSessionStoreClient(
+            projects: [], sessions: [], runtimeChannelAvailability: ["codex": true, "claude": true]
+        )
+        client.runtimeThreadGoalSupport["claude"] = true
+        let store = makeStore(client: client)
+        await store.refreshAppServerModelOptions()
+
+        client.runtimeChannelErrors = ["claude"]
+        let unknown = await store.retryRuntimeAvailability("claude")
+        XCTAssertFalse(unknown)
+        XCTAssertTrue(store.isRuntimeAvailable("claude"))
+        XCTAssertTrue(store.supportsThreadGoals(runtimeProvider: "claude"))
+
+        client.runtimeChannelErrors = []
+        client.runtimeChannelAvailability["claude"] = false
+        let unavailable = await store.retryRuntimeAvailability("claude")
+        XCTAssertFalse(unavailable)
+        XCTAssertFalse(store.isRuntimeAvailable("claude"))
+        XCTAssertFalse(store.supportsThreadGoals(runtimeProvider: "claude"))
+    }
+
+    func testAggregateUnknownCannotDiscardNewerTargetedRecovery() async {
+        await assertTargetedRecoverySurvivesOlderAggregate(olderProbeWasUnknown: true)
+    }
+
+    func testAggregateExplicitResultCannotOverwriteNewerTargetedRecovery() async {
+        await assertTargetedRecoverySurvivesOlderAggregate(olderProbeWasUnknown: false)
+    }
+
+    private func assertTargetedRecoverySurvivesOlderAggregate(olderProbeWasUnknown: Bool) async {
+        let diagnostics = PreparedConnectionGate()
+        defer { Task { await diagnostics.release() } }
+        let client = MockSessionStoreClient(
+            projects: [], sessions: [], runtimeChannelAvailability: ["codex": true, "claude": false]
+        )
+        if olderProbeWasUnknown { client.runtimeChannelErrors = ["claude"] }
+        let store = makeStore(client: client)
+        client.runtimeChannelDiagnosticsHandler = {
+            await diagnostics.wait()
+            return [:]
+        }
+        let aggregate = Task { await store.refreshAppServerModelOptions() }
+        await diagnostics.waitUntilStarted()
+
+        client.runtimeChannelDiagnosticsHandler = nil
+        client.runtimeChannelErrors = []
+        client.runtimeChannelAvailability["claude"] = true
+        client.runtimeThreadGoalSupport["claude"] = true
+        let recovered = await store.retryRuntimeAvailability("claude")
+        XCTAssertTrue(recovered)
+
+        await diagnostics.release()
+        await aggregate.value
+        XCTAssertTrue(store.isRuntimeAvailable("claude"))
+        XCTAssertTrue(store.supportsThreadGoals(runtimeProvider: "claude"))
+    }
+
+    func testRuntimeRetryCannotReportRecoveryAfterHostChangesDuringFeaturesProbe() async throws {
+        let features = PreparedConnectionGate()
+        defer { Task { await features.release() } }
+        let client = MockSessionStoreClient(
+            projects: [], sessions: [], runtimeChannelAvailability: ["codex": true, "claude": true]
+        )
+        client.runtimeThreadGoalSupportHandler = { provider in
+            if provider == "claude" { await features.wait() }
+            return true
+        }
+        let store = makeStore(client: client)
+        let retry = Task { await store.retryRuntimeAvailability("claude") }
+        await features.waitUntilStarted()
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://100.64.0.20:8787", token: "test-token",
+            profileTarget: .newProfile(id: "mac-b", displayName: "Mac B"),
+            installationID: "installation-b"
+        ))
+
+        await features.release()
+        let recovered = await retry.value
+        XCTAssertFalse(recovered)
+        XCTAssertFalse(store.isRuntimeAvailable("claude"))
+        XCTAssertFalse(store.supportsThreadGoals(runtimeProvider: "claude"))
+    }
+
+    func testIdenticalConnectionRecommitReleasesAggregateModelRefresh() async throws {
+        try await assertRetiredAggregateDoesNotOwnNextRefresh { store in
+            let oldScope = store.appStore.activeHostScope
+            let changed = try await store.commitPreparedConnection(PreparedConnectionSettings(
+                endpoint: "http://100.64.0.20:8787", token: "test-token",
+                profileTarget: .existingProfile(id: "mac-a"), installationID: "installation-a"
+            ))
+            XCTAssertFalse(changed)
+            XCTAssertNotEqual(store.appStore.activeHostScope.generation, oldScope.generation)
+        }
+    }
+
+    func testSameHostResetPreventsOldAggregateResultFromCompletingReplacement() async throws {
+        try await assertRetiredAggregateDoesNotOwnNextRefresh { store in
+            let oldScope = store.appStore.activeHostScope
+            store.resetConnectionForSettingsChange(clearData: true)
+            XCTAssertEqual(store.appStore.activeHostScope, oldScope)
+        }
+    }
+
+    private func assertRetiredAggregateDoesNotOwnNextRefresh(
+        retire: @MainActor (SessionStore) async throws -> Void
+    ) async throws {
+        let oldGate = PreparedConnectionGate()
+        let newGate = PreparedConnectionGate()
+        defer {
+            Task { await oldGate.release() }
+            Task { await newGate.release() }
+        }
+        let client = MockSessionStoreClient(projects: [], sessions: [], modelOptions: [Self.codexOption])
+        let store = makeStore(client: client)
+        _ = try await store.commitPreparedConnection(PreparedConnectionSettings(
+            endpoint: "http://100.64.0.20:8787", token: "test-token",
+            profileTarget: .newProfile(id: "mac-a", displayName: "Mac A"),
+            installationID: "installation-a"
+        ))
+        client.modelOptionsGate = oldGate
+        let old = Task { await store.refreshAppServerModelOptions(force: true) }
+        await oldGate.waitUntilStarted()
+        XCTAssertTrue(store.isRefreshingAppServerModels)
+
+        try await retire(store)
+        guard !store.isRefreshingAppServerModels else {
+            XCTFail("旧刷新不能继续占用新连接的模型目录")
+            await oldGate.release()
+            await old.value
+            return
+        }
+
+        client.modelOptionsGate = newGate
+        let replacement = Task { await store.refreshAppServerModelOptions(force: true) }
+        await newGate.waitUntilStarted()
+
+        await oldGate.release()
+        await old.value
+        XCTAssertTrue(store.isRefreshingAppServerModels)
+        XCTAssertTrue(store.appServerModelOptions.isEmpty)
+
+        client.modelOptionsResult = [Self.claudeOption]
+        await newGate.release()
+        await replacement.value
+        XCTAssertFalse(store.isRefreshingAppServerModels)
+        XCTAssertEqual(store.appServerModelOptions, [Self.claudeOption])
+    }
+
     func testRecheckOnlyProbesUnavailableRuntimes() async {
         var probed: [WorkspaceSessionRuntimeChoice] = []
         await WorkspaceSessionRuntimeChoice.recheckUnavailable(in: ["codex", "claude"]) {

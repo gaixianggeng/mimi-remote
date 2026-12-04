@@ -49,6 +49,11 @@ final class HarnessHostEventObserver {
     private(set) var eventsStreamID: String?
     private var consumeTask: Task<Void, Never>?
     private var runtimeGeneration: UInt64?
+    private struct CarrierRetirement {
+        let generation: UInt64
+        let task: Task<Void, Never>
+    }
+    private var carrierRetirement: CarrierRetirement?
     /// 宿主代次。start/stop 各推进一次，用于拒绝迟到回调。
     private var generation: UInt64 = 0
 
@@ -72,7 +77,9 @@ final class HarnessHostEventObserver {
         guard consumeTask == nil else { return }
         generation &+= 1
         let lease = generation
+        let retirement = carrierRetirement?.task
         consumeTask = Task { [weak self] in
+            await retirement?.value
             await self?.observe(lease: lease)
             // 按自身租约清理：只有这个任务仍是当前任务时才清。
             // 无条件清会踩掉 `start()` 刚建的新任务，让新订阅再也无人管理。
@@ -96,19 +103,38 @@ final class HarnessHostEventObserver {
         generation &+= 1
         consumeTask?.cancel()
         consumeTask = nil
-        let streamID = eventsStreamID
+        let connection = eventsStreamID == nil ? nil : runtimeGeneration
         eventsStreamID = nil
         runtimeGeneration = nil
-        if let streamID {
-            await runtime.cancelStream(streamID: streamID)
+        await waitForCarrierRetirement(beginCarrierRetirement(connection))
+    }
+
+    private func beginCarrierRetirement(_ connection: UInt64?) -> CarrierRetirement? {
+        if let retirement = carrierRetirement, connection == nil || connection == retirement.generation {
+            return retirement
         }
+        guard let connection else { return nil }
+        let previousRetirement = carrierRetirement?.task
+        let task = Task { [runtime] in
+            await previousRetirement?.value
+            await runtime.retireHostEventsConnection(expectedGeneration: connection)
+        }
+        let retirement = CarrierRetirement(generation: connection, task: task)
+        carrierRetirement = retirement
+        return retirement
+    }
+
+    private func waitForCarrierRetirement(_ retirement: CarrierRetirement?) async {
+        guard let retirement else { return }
+        await retirement.task.value
+        if carrierRetirement?.generation == retirement.generation { carrierRetirement = nil }
     }
 
     // MARK: - 观察循环
 
     private func observe(lease: UInt64) async {
         while isCurrent(lease: lease), !Task.isCancelled {
-            var openedStreamID: String?
+            var attemptedConnectionGeneration: UInt64?
             do {
                 let connectionGeneration = try await runtime.connect()
                 guard isCurrent(lease: lease) else { return }
@@ -117,17 +143,20 @@ final class HarnessHostEventObserver {
                 interactionStore.dropStaleGeneration(connectionGeneration)
 
                 let streamID = await runtime.nextStreamID()
-                openedStreamID = streamID
+                try checkObservationCurrent(lease)
+                attemptedConnectionGeneration = connectionGeneration
                 eventsStreamID = streamID
                 try await runtime.openStream(
                     streamID: streamID,
-                    endpoint: HarnessWireEndpoint.events
+                    endpoint: HarnessWireEndpoint.events,
+                    expectedGeneration: connectionGeneration
                 )
                 try await waitForReady(
                     streamID: streamID,
                     runtimeGeneration: connectionGeneration,
                     lease: lease
                 )
+                try checkObservationCurrent(lease)
                 recovery.recordSuccess()
                 onStatus?(.connected)
 
@@ -139,7 +168,8 @@ final class HarnessHostEventObserver {
             } catch is CancellationError {
                 return
             } catch {
-                await closeStream(openedStreamID)
+                guard isCurrent(lease: lease), !Task.isCancelled else { return }
+                await waitForCarrierRetirement(beginCarrierRetirement(attemptedConnectionGeneration))
                 guard isCurrent(lease: lease), !Task.isCancelled else { return }
                 let transport = error as? HarnessTransportError ?? .closed
                 switch recovery.decide(for: transport) {
@@ -168,6 +198,7 @@ final class HarnessHostEventObserver {
                 runtimeGeneration: runtimeGeneration,
                 lease: lease
             )
+            try checkObservationCurrent(lease)
             switch frame {
             case .value(let value) where value.type == HarnessWireFrame.ready:
                 return
@@ -192,6 +223,7 @@ final class HarnessHostEventObserver {
                 runtimeGeneration: runtimeGeneration,
                 lease: lease
             )
+            try checkObservationCurrent(lease)
             switch frame {
             case .value(let value):
                 try apply(value)
@@ -237,9 +269,8 @@ final class HarnessHostEventObserver {
         generation == lease
     }
 
-    private func closeStream(_ streamID: String?) async {
-        guard let streamID else { return }
-        await runtime.cancelStream(streamID: streamID)
+    private func checkObservationCurrent(_ lease: UInt64) throws {
+        guard isCurrent(lease: lease), !Task.isCancelled else { throw CancellationError() }
     }
 
     // MARK: - 帧处理

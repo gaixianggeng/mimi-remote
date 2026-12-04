@@ -131,7 +131,7 @@ public sealed class LocalSessionSource : IDesktopSessionSource, IDisposable
 
     public void Dispose()
     {
-        credential = null;
+        Volatile.Write(ref credential, null);
         if (ownsHttp) { http.Dispose(); }
         // In-flight reads are cancelled by the store before its source is retired.
     }
@@ -141,13 +141,15 @@ public sealed class LocalSessionSource : IDesktopSessionSource, IDisposable
         await claimLock.WaitAsync(token).ConfigureAwait(false);
         try
         {
-            if (credential is not null) { return credential; }
+            var current = Volatile.Read(ref credential);
+            if (current is not null) { return current; }
             using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(endpoint, "/api/pair/local"));
             request.Headers.Add("X-Mimi-Local-Pairing", "1");
-            using var document = await FetchAsync(request, token).ConfigureAwait(false);
-            credential = DesktopSessionParsing.ReadText(document.RootElement, "token");
-            if (credential.Length == 0) { credential = null; throw new InvalidDataException("本机服务没有提供连接凭据。"); }
-            return credential;
+            using var document = await FetchAsync(request, null, token).ConfigureAwait(false);
+            var claimed = DesktopSessionParsing.ReadText(document.RootElement, "token");
+            if (claimed.Length == 0) { throw new InvalidDataException("本机服务没有提供连接凭据。"); }
+            Volatile.Write(ref credential, claimed);
+            return claimed;
         }
         finally { claimLock.Release(); }
     }
@@ -158,22 +160,22 @@ public sealed class LocalSessionSource : IDesktopSessionSource, IDisposable
         using var request = new HttpRequestMessage(method, new Uri(endpoint, path));
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", value);
         if (body is not null) { request.Content = JsonContent.Create(body); }
-        return await FetchAsync(request, token).ConfigureAwait(false);
+        return await FetchAsync(request, value, token).ConfigureAwait(false);
     }
 
-    private async Task<JsonDocument> FetchAsync(HttpRequestMessage request, CancellationToken token)
+    private async Task<JsonDocument> FetchAsync(HttpRequestMessage request, string? usedCredential, CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         try
         {
-            using var response = await SendAsync(request, timeout.Token).ConfigureAwait(false);
+            using var response = await SendAsync(request, usedCredential, timeout.Token).ConfigureAwait(false);
             return await ReadDocumentAsync(response, timeout.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { throw new TimeoutException("本机服务响应超时。"); }
     }
 
-    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+    private async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, string? usedCredential, CancellationToken token)
     {
         HttpResponseMessage response;
         try { response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token).ConfigureAwait(false); }
@@ -181,7 +183,10 @@ public sealed class LocalSessionSource : IDesktopSessionSource, IDisposable
         if (response.IsSuccessStatusCode) { return response; }
         var status = response.StatusCode;
         response.Dispose();
-        if (status == HttpStatusCode.Unauthorized) { credential = null; }
+        if (status == HttpStatusCode.Unauthorized && usedCredential is not null)
+        {
+            Interlocked.CompareExchange(ref credential, null, usedCredential);
+        }
         throw new HttpRequestException(status switch
         {
             HttpStatusCode.Unauthorized => "本机连接凭据已失效，请刷新重试。",

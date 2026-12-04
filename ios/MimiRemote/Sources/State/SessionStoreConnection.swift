@@ -3033,8 +3033,7 @@ extension SessionStore {
         pendingUserInputRequestsBySessionID = [:]
         pendingUserInputFormStateCache.resetForSessionChange()
         deliveredRuntimeNotificationIDs = []
-        threadGoalErrorMessage = nil
-        isUpdatingThreadGoal = false
+        resetThreadGoalOperations()
         appServerModelOptions = []
         appServerModelOptionsLastRefresh = nil
         turnModelTasksByRuntime.values.forEach { $0.task.cancel() }
@@ -3048,6 +3047,7 @@ extension SessionStore {
         permissionProfilesRefreshGeneration += 1
         permissionProfilesRefreshRequestedCWD = nil
         isRefreshingPermissionProfiles = false
+        runtimeCapabilityProbeHistory.retire()
         availableRuntimeProviders = ["codex"]
         runtimeChannelDiagnosticsByProvider = [:]
         threadGoalRuntimeProviders = ["codex"]
@@ -3059,7 +3059,7 @@ extension SessionStore {
         isRefreshingAccountTokenActivity = false
         accountTokenUsageRefreshHostScope = nil
         refreshingUsageRuntimeProviders = []
-        isRefreshingAppServerModels = false
+        appServerModelRefreshLease = nil
         capabilityList = nil
         capabilityErrorMessage = nil
         isRefreshingCapabilities = false

@@ -70,6 +70,7 @@ func (d *liveActivityDevice) resetActivity() {
 }
 
 type liveActivityJob struct {
+	owner        *liveActivityDevice
 	deviceID     string
 	kind         string
 	ticket       string
@@ -113,12 +114,12 @@ func newLiveActivityEngine(tickets *ActivityTicketStore, hostTag string) *LiveAc
 
 // MARK: - runtime 事件
 
-func (e *LiveActivityEngine) TurnStarted(runtime, threadID string) {
-	e.observe(func(now time.Time) bool { return e.tracker.TurnStarted(runtime, threadID, now) })
+func (e *LiveActivityEngine) TurnStarted(runtime, threadID, turnID string) {
+	e.observe(func(now time.Time) bool { return e.tracker.TurnStarted(runtime, threadID, turnID, now) })
 }
 
-func (e *LiveActivityEngine) TurnEnded(runtime, threadID, status string) {
-	e.observe(func(now time.Time) bool { return e.tracker.TurnEnded(runtime, threadID, status, now) })
+func (e *LiveActivityEngine) TurnEnded(runtime, threadID, turnID, status string) {
+	e.observe(func(now time.Time) bool { return e.tracker.TurnEnded(runtime, threadID, turnID, status, now) })
 }
 
 func (e *LiveActivityEngine) ApprovalPending(runtime, threadID, requestID string) {
@@ -487,6 +488,7 @@ func (e *LiveActivityEngine) updateLocked(
 }
 
 func (e *LiveActivityEngine) emitLocked(device *liveActivityDevice, job liveActivityJob) []liveActivityJob {
+	job.owner = device
 	device.inFlight = true
 	if device.timer != nil {
 		device.timer.Stop()
@@ -568,8 +570,9 @@ func (e *LiveActivityEngine) dispatchJobs(jobs []liveActivityJob) {
 // 都不触碰通知 Ticket 与设备注册。
 func (e *LiveActivityEngine) complete(job liveActivityJob, err error) {
 	e.mu.Lock()
-	device, ok := e.devices[job.deviceID]
-	if !ok {
+	// 注销后可能以同一设备 ID 重新注册。投递结果只属于启动它的注册。
+	device := e.devices[job.deviceID]
+	if device == nil || device != job.owner {
 		e.mu.Unlock()
 		return
 	}
@@ -577,6 +580,8 @@ func (e *LiveActivityEngine) complete(job liveActivityJob, err error) {
 	now := e.now()
 	event := job.notification.Event
 	switch {
+	case job.kind == ActivityTicketUpdate && !e.currentUpdateTicket(job):
+		// 旧更新票据的回执仍需释放投递槽，但不应修改新票据的退避或活动状态。
 	case err == nil:
 		device.failures, device.retryAt = 0, time.Time{}
 		switch event {
@@ -613,4 +618,10 @@ func (e *LiveActivityEngine) complete(job liveActivityJob, err error) {
 	jobs := e.reconcileLocked(job.deviceID, now)
 	e.mu.Unlock()
 	e.dispatchJobs(jobs)
+}
+
+// Register 可能先保存新票据，再更新内存设备快照，因此以票据存储为准。
+func (e *LiveActivityEngine) currentUpdateTicket(job liveActivityJob) bool {
+	_, update := e.tickets.Get(job.deviceID)
+	return update != nil && update.Ticket == job.ticket
 }

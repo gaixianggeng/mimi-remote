@@ -717,6 +717,12 @@ extension SessionStore {
                 HostSwitchSignpost.event("warm_snapshot_visible")
             }
             reloadQueuedTurns()
+        } else if appStore.activeHostScope != previousHostScope {
+            // 相同设置重新提交也会发布新的 Host 代次。
+            resetThreadGoalOperations()
+            if appServerModelRefreshLease?.hostScope == previousHostScope {
+                appServerModelRefreshLease = nil
+            }
         }
         setErrorMessage(nil)
         setStatusMessage(nil)

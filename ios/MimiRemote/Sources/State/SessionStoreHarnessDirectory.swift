@@ -70,10 +70,15 @@ extension SessionStore {
         client.startHostEvents()
     }
 
-    /// 宿主退役时停止观察。**页面切换不调用它。**
-    func stopNativeHarnessHostEvents() {
+    /// 宿主退役或通道变为不可用时停止观察。页面切换保留宿主级订阅。
+    func stopNativeHarnessHostEvents(onlyIfUnavailable: Bool = false) {
         guard let client = appStore.activeRuntimeBundle?.harness else { return }
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            if onlyIfUnavailable,
+               let self, self.appStore.activeRuntimeBundle?.harness === client,
+               self.isNativeHarnessDirectoryEnabled {
+                return
+            }
             await client.stopHostEvents()
         }
     }

@@ -28,6 +28,7 @@ export class Session {
   private generation = 0;
   private detachedAt: number | undefined;
   private lastAttemptedSeq = 0;
+  private activeClientRequests = 0;
   /** 已发出、客户端尚未答复的服务端请求（审批、提问）。重连时由 serverRequest/replay 一次性补发。 */
   private readonly outstanding = new Map<string, { method: string; params: unknown }>();
   private busyCheck: (() => boolean) | undefined;
@@ -110,9 +111,15 @@ export class Session {
     this.sink(entry.frame);
   }
 
-  /** 会话是否还有进行中的工作（订阅的 turn 在运行或有待答复的请求），有就不回收。 */
+  /** 客户端请求可能在断开后才完成，期间保留会话，防止回收旧的重放和订阅状态。 */
+  beginClientRequest(): () => void {
+    this.activeClientRequests += 1;
+    return () => { this.activeClientRequests -= 1; };
+  }
+
+  /** 请求、订阅的 turn 或待答复的请求尚未完成时，保持会话。 */
   isBusy(): boolean {
-    return this.outstanding.size > 0 || (this.busyCheck?.() ?? false);
+    return this.activeClientRequests > 0 || this.outstanding.size > 0 || (this.busyCheck?.() ?? false);
   }
 
   setBusyCheck(check: () => boolean): void {

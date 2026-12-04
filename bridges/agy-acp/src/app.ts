@@ -105,6 +105,7 @@ export function createApp(options: AppOptions): App {
   const spawnTransport = options.spawnTransport ?? defaultSpawnAgyTransport;
   const agyGate = new AgyVersionGate(agyExecutable, options.probeAgy ?? defaultProbeAgy, env);
   const overlay = new AgyOverlay(path.join(stateDir, "overlay.json"));
+  let closed = false;
   const git = new GitRepoIndex();
   const cliAppDataDir = appDataDirForOrigin("cli", env());
   const cliSuspension = new AgyAccountSuspension((generation) => {
@@ -132,7 +133,10 @@ export function createApp(options: AppOptions): App {
       cliSharedAcp,
       otherSharedAcp,
       env,
-      (sessionId) => managerRef?.get(sessionId)?.hasLiveProcess() ?? false,
+      (sessionId) => {
+        const runtime = managerRef?.get(sessionId);
+        return runtime?.isBusy() === true || runtime?.hasLiveProcess() === true;
+      },
       options.onOtherListDiagnostic,
     );
 
@@ -156,7 +160,7 @@ export function createApp(options: AppOptions): App {
   const sharedAcpFor = (appDataDirName?: string) =>
     otherSuspension !== cliSuspension && originFor(appDataDirName) === "other" ? otherSharedAcp : cliSharedAcp;
   const manager = new ThreadManager({
-    acquireClient: (appDataDirName) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true }),
+    acquireClient: (appDataDirName, replaySessionId) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true, replaySessionId }),
     releaseClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).release(client),
     retireClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).retire(client),
     ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
@@ -168,12 +172,15 @@ export function createApp(options: AppOptions): App {
     onAvailableCommands: (cwd, cmds) => commands.observeLiveCommands(cwd, cmds),
     onOwnTurnWatermark: (threadId, watermark) => overlay.setEphemeralOwnTurnWatermark(threadId, watermark),
     onTurnPersisted: (threadId, patch) => {
+      if (closed) return;
       catalogRef?.invalidate();
       historyRef?.invalidate(threadId);
       if (patch.turnAttemptUpdate || patch.turnOutcome) {
         rateLimits.invalidateAfterTurn();
       }
-      void overlay.recordSession(threadId, patch);
+      void overlay.recordSession(threadId, patch).catch((err) => {
+        options.log(`overlay.recordSession failed thread=${threadId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
     },
     reserveTurnAttempt: (threadId, info) => overlay.reserveTurnAttempt(threadId, info),
     existingTurnCount: (threadId, cwd, appDataDirName) =>
@@ -301,6 +308,7 @@ export function createApp(options: AppOptions): App {
     rateLimits,
     async close() {
       await Promise.allSettled([manager.closeAll(), cliSharedAcp.close(), otherSharedAcp.close()]);
+      closed = true;
       await overlay.flush().catch(() => {});
     },
   };

@@ -12,11 +12,11 @@ type trackerStep struct {
 }
 
 func started(runtime, thread string) func(*activityTracker, time.Time) {
-	return func(t *activityTracker, now time.Time) { t.TurnStarted(runtime, thread, now) }
+	return func(t *activityTracker, now time.Time) { t.TurnStarted(runtime, thread, "", now) }
 }
 
 func ended(runtime, thread, status string) func(*activityTracker, time.Time) {
-	return func(t *activityTracker, now time.Time) { t.TurnEnded(runtime, thread, status, now) }
+	return func(t *activityTracker, now time.Time) { t.TurnEnded(runtime, thread, "", status, now) }
 }
 
 func pending(runtime, thread, request string) func(*activityTracker, time.Time) {
@@ -246,18 +246,18 @@ func TestActivityTrackerSummary(t *testing.T) {
 func TestActivityTrackerActivePeriod(t *testing.T) {
 	base := time.Unix(1_800_000_000, 0)
 	tracker := newActivityTracker()
-	tracker.TurnStarted("codex", "t1", base)
+	tracker.TurnStarted("codex", "t1", "", base)
 	first := tracker.Summary(base).ActiveSince
-	tracker.TurnStarted("codex", "t2", base.Add(time.Minute))
+	tracker.TurnStarted("codex", "t2", "", base.Add(time.Minute))
 	if got := tracker.Summary(base.Add(time.Minute)).ActiveSince; !got.Equal(first) {
 		t.Fatalf("新增会话不应开启新一轮：%v != %v", got, first)
 	}
-	tracker.TurnEnded("codex", "t1", LiveActivityStatusCompleted, base.Add(2*time.Minute))
-	tracker.TurnEnded("codex", "t2", LiveActivityStatusCompleted, base.Add(2*time.Minute))
+	tracker.TurnEnded("codex", "t1", "", LiveActivityStatusCompleted, base.Add(2*time.Minute))
+	tracker.TurnEnded("codex", "t2", "", LiveActivityStatusCompleted, base.Add(2*time.Minute))
 	if summary := tracker.Summary(base.Add(2 * time.Minute)); summary.Active || !summary.ActiveSince.IsZero() {
 		t.Fatalf("全部结束后这一轮应结束：%+v", summary)
 	}
-	tracker.TurnStarted("codex", "t1", base.Add(3*time.Minute))
+	tracker.TurnStarted("codex", "t1", "", base.Add(3*time.Minute))
 	if got := tracker.Summary(base.Add(3 * time.Minute)).ActiveSince; !got.Equal(base.Add(3 * time.Minute)) {
 		t.Fatalf("再次开始应是新一轮：%v", got)
 	}
@@ -270,10 +270,10 @@ func TestActivityTrackerEventsAreIdempotent(t *testing.T) {
 		name  string
 		apply func(*activityTracker) bool
 	}{
-		{"turn started", func(tr *activityTracker) bool { return tr.TurnStarted("codex", "t1", now) }},
+		{"turn started", func(tr *activityTracker) bool { return tr.TurnStarted("codex", "t1", "", now) }},
 		{"approval pending", func(tr *activityTracker) bool { return tr.ApprovalPending("codex", "t1", "r1", now) }},
 		{"turn ended", func(tr *activityTracker) bool {
-			return tr.TurnEnded("codex", "t1", LiveActivityStatusCompleted, now)
+			return tr.TurnEnded("codex", "t1", "", LiveActivityStatusCompleted, now)
 		}},
 		{"waiting status", func(tr *activityTracker) bool { return tr.ThreadStatus("claude", "t1", "active", true, now) }},
 	}
