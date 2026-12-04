@@ -63,6 +63,17 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
         let session: ManagedConnectionManagementSession
         let transactionID: UInt64
         let productID: String
+        let entitlementID: String?
+        let redemptionCode: String?
+    }
+
+    private struct ManagementLeaseScope: Equatable {
+        let entitlementID: String?
+        let redemptionCode: String?
+    }
+
+    private enum ManagementLeaseError: Error {
+        case entitlementChanged
     }
 
     private let entitlementStore: ManagedConnectionEntitlementStore
@@ -106,14 +117,23 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
         guard !isRefreshing else { return }
         isRefreshing = true
         defer { isRefreshing = false }
+        let originalScope = currentManagementScope()
+        let observedDeviceIDBeforeRefresh = currentDeviceID
         do {
-            let refreshedDevices = try await withRefreshedManagementToken { token in
+            let refreshedDevices = try await withRefreshedManagementToken(scope: originalScope) { token in
                 try await api.listDevices(managementToken: token)
             }
                 .sorted { $0.createdAt > $1.createdAt }
+            // 列表在途期间切换了权益时，旧权益的设备列表不能覆盖当前视图，更不能撤销新权益的本机登记。
+            guard currentManagementScope() == originalScope else { return }
             devices = refreshedDevices
-            try reconcileCurrentDeviceAfterRemoteRevocation(refreshedDevices)
+            try reconcileCurrentDeviceAfterRemoteRevocation(
+                refreshedDevices,
+                observedDeviceIDBeforeRefresh: observedDeviceIDBeforeRefresh
+            )
             errorMessage = nil
+        } catch ManagementLeaseError.entitlementChanged {
+            return
         } catch {
             errorMessage = userFacingMessage(for: error)
         }
@@ -123,21 +143,25 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
         guard removingDeviceID == nil else { return }
         removingDeviceID = device.id
         defer { removingDeviceID = nil }
+        let originalScope = currentManagementScope()
         do {
             do {
-                try await withRefreshedManagementToken { token in
+                try await withRefreshedManagementToken(scope: originalScope) { token in
                     try await api.removeDevice(id: device.id, managementToken: token)
                 }
             } catch let error as ManagedConnectionDeviceAPIError
                 where error.rejectionCode == "device_not_found" {
                 // 服务端删除已完成但客户端未收到响应时，重试仍要完成本地凭证轮换。
             }
+            guard currentManagementScope() == originalScope else { return }
             try identityStore.rotateCredentialAfterRevocation(deviceID: device.id)
             if currentDeviceID == nil {
                 pendingPairing = nil
             }
             devices.removeAll { $0.id == device.id }
             errorMessage = nil
+        } catch ManagementLeaseError.entitlementChanged {
+            return
         } catch {
             errorMessage = userFacingMessage(for: error)
         }
@@ -269,23 +293,53 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
         throw ManagedConnectionDeviceStoreError.subscriptionRequired
     }
 
-    private func validManagementToken() async throws -> String {
+    private func currentManagementScope() -> ManagementLeaseScope {
+        ManagementLeaseScope(
+            entitlementID: entitlementStore.currentGrant?.entitlement.id,
+            redemptionCode: entitlementStore.managementRedemptionCode
+        )
+    }
+
+    private func validManagementToken(for expectedScope: ManagementLeaseScope) async throws -> String {
         if let id = entitlementStore.currentGrant?.entitlement.id { reconcileEntitlement(id) }
-        if let redemptionCode = entitlementStore.managementRedemptionCode {
+        guard currentManagementScope() == expectedScope else {
+            throw ManagementLeaseError.entitlementChanged
+        }
+        if let redemptionCode = expectedScope.redemptionCode {
             let productID = ManagedConnectionProductID.betaRedemption
-            if let managementSession, managementSession.productID == productID,
+            if let managementSession,
+               managementSession.productID == productID,
+               managementSession.entitlementID == expectedScope.entitlementID,
+               managementSession.redemptionCode == redemptionCode,
                managementSession.session.expiresAt.timeIntervalSince(now()) > 5
             {
                 return managementSession.session.token
             }
             let session = try await api.createManagementSession(redemptionCode: redemptionCode)
-            managementSession = CachedManagementSession(session: session, transactionID: 0, productID: productID)
+            if let id = entitlementStore.currentGrant?.entitlement.id { reconcileEntitlement(id) }
+            // 签发管理会话的 await 期间若已换码或切换权益，不能把旧权益的 token 写回缓存或继续发请求。
+            guard currentManagementScope() == expectedScope else {
+                throw ManagementLeaseError.entitlementChanged
+            }
+            managementSession = CachedManagementSession(
+                session: session,
+                transactionID: 0,
+                productID: productID,
+                entitlementID: expectedScope.entitlementID,
+                redemptionCode: redemptionCode
+            )
             return session.token
         }
         let evidence = try await entitlementStore.managementPurchaseEvidence()
+        if let id = entitlementStore.currentGrant?.entitlement.id { reconcileEntitlement(id) }
+        guard currentManagementScope() == expectedScope else {
+            throw ManagementLeaseError.entitlementChanged
+        }
         if let managementSession,
            managementSession.transactionID == evidence.transactionID,
            managementSession.productID == evidence.productID,
+           managementSession.entitlementID == expectedScope.entitlementID,
+           managementSession.redemptionCode == nil,
            managementSession.session.expiresAt.timeIntervalSince(now()) > 5
         {
             return managementSession.session.token
@@ -294,25 +348,36 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
             signedAppTransaction: evidence.signedAppTransaction,
             signedTransaction: evidence.signedTransaction
         )
+        if let id = entitlementStore.currentGrant?.entitlement.id { reconcileEntitlement(id) }
+        guard currentManagementScope() == expectedScope else {
+            throw ManagementLeaseError.entitlementChanged
+        }
         managementSession = CachedManagementSession(
             session: session,
             transactionID: evidence.transactionID,
-            productID: evidence.productID
+            productID: evidence.productID,
+            entitlementID: expectedScope.entitlementID,
+            redemptionCode: nil
         )
         return session.token
     }
 
     private func withRefreshedManagementToken<Result>(
+        scope expectedScope: ManagementLeaseScope,
         _ request: (String) async throws -> Result
     ) async throws -> Result {
-        let token = try await validManagementToken()
+        let token = try await validManagementToken(for: expectedScope)
         do {
             return try await request(token)
         } catch let error as ManagedConnectionDeviceAPIError where error.rejectionCode == "unauthorized" {
             invalidateManagementSession(matching: token)
+            // 收到 401 时若已切到新权益，不能拿新权益的 token 重试旧权益发起的请求。
+            guard currentManagementScope() == expectedScope else {
+                throw ManagementLeaseError.entitlementChanged
+            }
         }
 
-        let refreshedToken = try await validManagementToken()
+        let refreshedToken = try await validManagementToken(for: expectedScope)
         do {
             return try await request(refreshedToken)
         } catch {
@@ -361,9 +426,14 @@ final class ManagedConnectionDeviceStore: ObservableObject, ManagedConnectionPai
     }
 
     private func reconcileCurrentDeviceAfterRemoteRevocation(
-        _ refreshedDevices: [ManagedConnectionDevice]
+        _ refreshedDevices: [ManagedConnectionDevice],
+        observedDeviceIDBeforeRefresh: String?
     ) throws {
-        guard let currentDeviceID,
+        // 列表请求发出时尚未登记、或请求在途期间本机已轮换并重新登记为新设备时，
+        // 旧列表快照不含该设备并不代表新登记已被远端撤销。
+        guard let observedDeviceIDBeforeRefresh,
+              let currentDeviceID,
+              currentDeviceID == observedDeviceIDBeforeRefresh,
               !refreshedDevices.contains(where: { $0.id == currentDeviceID }) else {
             return
         }

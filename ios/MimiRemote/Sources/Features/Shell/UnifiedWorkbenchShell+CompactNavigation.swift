@@ -282,6 +282,16 @@ private struct CompactTabletTopBarHider: UIViewControllerRepresentable {
             hideTopBar()
         }
 
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            hideTopBar()
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            hideTopBar()
+        }
+
         func hideTopBar() {
             guard let tabs = tabBarController, !tabs.isTabBarHidden else { return }
             tabs.setTabBarHidden(true, animated: false)
@@ -291,13 +301,14 @@ private struct CompactTabletTopBarHider: UIViewControllerRepresentable {
 
 private extension View {
     func hidesSystemWorkbenchTabBar(_ hidesTabBar: Bool) -> some View {
-        background {
-            if hidesTabBar {
-                CompactTabletTopBarHider()
-                    .frame(width: 0, height: 0)
-                    .accessibilityHidden(true)
+        toolbar(hidesTabBar ? .hidden : .automatic, for: .tabBar)
+            .background {
+                if hidesTabBar {
+                    CompactTabletTopBarHider()
+                        .frame(width: 0, height: 0)
+                        .accessibilityHidden(true)
+                }
             }
-        }
     }
 
     @ViewBuilder

@@ -38,6 +38,12 @@ type Manager struct {
 	// 退役按设备 ID 依次删除登记、句柄和活动票据，中间不能插入同 ID 的新登记，
 	// 否则旧退役会删掉新登记的活动票据（TLA+ PushDeviceRetirementOwnership）。
 	deviceLifecycle sync.Mutex
+	// approvalDeliveryMu 协调同一审批动作的 pending 与 resolved 异步投递顺序，
+	// 保证 resolved 不会先于在途 pending 抵达 Provider，且 resolved 开始后迟到的 pending 不再发出。
+	approvalDeliveryMu sync.Mutex
+	pendingInFlight    map[string]chan struct{}
+	resolvedDispatched map[string]struct{}
+	resolvedOrder      []string
 }
 
 type Options struct {
@@ -243,6 +249,11 @@ func (m *Manager) PreparePending(request ApprovalRequest) (Action, PreparedDeliv
 	return action, func(ctx context.Context) {
 		// 与消息一致：定位记录在投递 goroutine 中落盘，审批 broker 的锁内不做磁盘写入。
 		m.routes.Flush()
+		done := m.enterPendingApprovalDelivery(action.ID)
+		if done == nil {
+			return
+		}
+		defer m.leavePendingApprovalDelivery(action.ID, done)
 		m.fanout(ctx, action, EventApprovalPending, devices)
 	}, true
 }
@@ -267,6 +278,9 @@ func (m *Manager) PrepareResolve(runtime string, sessionKey string, requestID st
 	return func(ctx context.Context) {
 		devices := m.devices.Active()
 		for _, action := range revoked {
+			if !m.waitPendingApprovalDelivery(ctx, action.ID) {
+				continue
+			}
 			m.fanout(ctx, action, EventApprovalResolved, devices)
 		}
 	}
@@ -298,6 +312,9 @@ func (m *Manager) PrepareResolveThread(runtime string, sessionKey string, thread
 	return func(ctx context.Context) {
 		devices := m.devices.Active()
 		for _, action := range revoked {
+			if !m.waitPendingApprovalDelivery(ctx, action.ID) {
+				continue
+			}
 			m.fanout(ctx, action, EventApprovalResolved, devices)
 		}
 	}
@@ -340,6 +357,9 @@ func (m *Manager) Decide(
 }
 
 func (m *Manager) fanoutResolved(ctx context.Context, action Action, excludeDeviceID string) {
+	if !m.waitPendingApprovalDelivery(ctx, action.ID) {
+		return
+	}
 	devices := m.devices.Active()
 	filtered := make([]Device, 0, len(devices))
 	for _, device := range devices {
@@ -349,6 +369,58 @@ func (m *Manager) fanoutResolved(ctx context.Context, action Action, excludeDevi
 		filtered = append(filtered, device)
 	}
 	m.fanout(ctx, action, EventApprovalResolved, filtered)
+}
+
+func (m *Manager) enterPendingApprovalDelivery(actionID string) chan struct{} {
+	m.approvalDeliveryMu.Lock()
+	defer m.approvalDeliveryMu.Unlock()
+	if _, alreadyResolved := m.resolvedDispatched[actionID]; alreadyResolved {
+		return nil
+	}
+	done := make(chan struct{})
+	if m.pendingInFlight == nil {
+		m.pendingInFlight = map[string]chan struct{}{}
+	}
+	m.pendingInFlight[actionID] = done
+	return done
+}
+
+func (m *Manager) leavePendingApprovalDelivery(actionID string, done chan struct{}) {
+	m.approvalDeliveryMu.Lock()
+	if m.pendingInFlight[actionID] == done {
+		delete(m.pendingInFlight, actionID)
+	}
+	m.approvalDeliveryMu.Unlock()
+	close(done)
+}
+
+func (m *Manager) waitPendingApprovalDelivery(ctx context.Context, actionID string) bool {
+	m.approvalDeliveryMu.Lock()
+	if m.resolvedDispatched == nil {
+		m.resolvedDispatched = map[string]struct{}{}
+	}
+	if _, exists := m.resolvedDispatched[actionID]; !exists {
+		m.resolvedDispatched[actionID] = struct{}{}
+		m.resolvedOrder = append(m.resolvedOrder, actionID)
+		if len(m.resolvedOrder) > maxActions*2 {
+			evict := m.resolvedOrder[0]
+			copy(m.resolvedOrder, m.resolvedOrder[1:])
+			m.resolvedOrder[len(m.resolvedOrder)-1] = ""
+			m.resolvedOrder = m.resolvedOrder[:len(m.resolvedOrder)-1]
+			delete(m.resolvedDispatched, evict)
+		}
+	}
+	done := m.pendingInFlight[actionID]
+	m.approvalDeliveryMu.Unlock()
+	if done == nil {
+		return ctx.Err() == nil
+	}
+	select {
+	case <-done:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // fanout 并行投递最多 8 台已注册设备。每台设备从同一时刻取得独立超时预算，
