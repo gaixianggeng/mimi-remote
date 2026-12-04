@@ -567,14 +567,21 @@ func (s *tailcatSidecarSupervisor) rollbackDERPMap(
 	s.mu.Lock()
 	s.config = previousConfig
 	s.mu.Unlock()
+	restartFailed := false
 	if restoreError == nil && wasRunning {
 		// 新中继的就绪等待可能已经耗尽原请求 deadline。恢复必须使用独立
 		// 的短期上下文，否则会留下 enabled 但未运行的旧配置。
 		restoreCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		restoreError = s.start(restoreCtx)
 		cancel()
+		restartFailed = restoreError != nil
 	}
 	if restoreError != nil {
+		if restartFailed {
+			// 身份和原配置已恢复且仍为开启，只是这一次拉起失败（例如网络暂时不可达）。
+			// start 失败时 reap 不会接手，这里交给退避重启，否则要等重启 agentd 才恢复。
+			s.ensureRestartLoop()
+		}
 		return s.Status(ctx), fmt.Errorf("应用 Tailcat 中继失败：%v；恢复原中继也失败：%w", applyError, restoreError)
 	}
 	return s.Status(ctx), fmt.Errorf("应用 Tailcat 中继失败，已恢复原配置：%w", applyError)

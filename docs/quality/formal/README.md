@@ -59,6 +59,9 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | [SetupPublication](SetupPublication.tla) | `proposal.commit` 和 `inspectPublication` 的日志、伴随文件、配置提交与恢复。 | 分别检查首次安装和已有配置，各只有一个协作写入者，崩溃点位于阶段边界。已提交配置须有相应的伴随文件，重试须保留原提案身份。 | 23 / 18 |
 
 三十八个模型的三十九个通过配置共检查 177,035 个不同状态，各自的待探索队列归零。另有六十八个历史与变异配置触发预期反例。TLC 使用同一版本和输入可复现状态数。
+| [TailcatReconfigurationRecovery](TailcatReconfigurationRecovery.tla) | `reconfigure/rollbackDERPMap/start/finishStart/reap` 与 `scheduleRestartLocked/ensureRestartLoop/restartLoop/settleRestartLoop`。 | 一次改配置，最多三次启动、两次瞬时失败。开启且没有进程时必须有退避重启负责，网络恢复后最终重新运行。 | 36 |
+| [AgyOverlayColdLoad](AgyOverlayColdLoad.tla) | agy-acp `AgyOverlay.load/readInitial/reserveTurnAttempt/enqueueMutation` 与列表、打开会话的冷加载。 | 两个读取方、两次回合预留。已确认的预留不被晚到的旧文件镜像抹掉，回合 ID 不被复用，排空后的磁盘包含已确认的尝试。 | 36 |
+| [PushDeviceRetirementOwnership](PushDeviceRetirementOwnership.tla) | `Manager.RegisterDevice/RetireDevice/retireDeviceIfTicket` 与 `LiveActivityEngine.registerTicket`，以及 `ActionStore.RevokeDevice`、`ActivityTicketStore.RemoveDevice`。 | 一个设备 ID 的原登记与替代登记，一次显式注销或 Provider 失效回报。旧退役不能删除替代登记的活动票据，也不能撤销替代登记的句柄。 | 52 / 132 |
 
 ## 反例与实现回归
 
@@ -93,6 +96,9 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | 设备注销修改了已交给调用者的动作快照。上游撤销先于本地结算时，锁屏客户端仍收到成功状态。 | 返回独立快照，在同一个锁内提交并读取结算结果，已撤销或过期时返回 `gone`。Go `TestActionDeviceRevocationDoesNotMutateReturnedSnapshot`、`TestDecisionReportsRevokedWhenResolutionWinsBeforeLocalSettle`。 |
 | 推送提供方取出旧更新后还在准备，紧急结束抢先投递，旧更新随后到达本地 Push。 | 同一票据串行执行已获准的 Push，在真正获准前复核紧急事件代次。Go `TestActivityCoalescerUrgentEventSupersedesDequeuedUpdate` 使用替身 HTTP 传输记录顺序。 |
 | 用户改变 Tailcat 线路后，旧激活的回滚会关闭较新的连接。回滚中及部分失败后仍可能读到旧链接。 | 按线路和配对身份核对归属。回滚中查询返回等待，部分失败撤下旧链接并记录可重试状态。Go `TestTailcatActivationRollbackCannotDisableNewLocalRelayChoice`、`TestTailcatActivationRollbackRetriesOwnedPartialStateWithoutOldLink`、`TestTailcatActivationPollingHidesLinkDuringRunningRollback`。 |
+| 改配置时候选中继启动失败，回滚原中继的那次启动也失败。原配置仍为开启，但 `start` 失败时 `reap` 不接手，没有任何重启循环，要重启 agentd 才恢复。 | 回滚启动失败后登记退避重启，网络恢复后自动拉起原中继和原身份。Go `TestTailcatSidecarRecoversAfterFailedRelayRollback`。 |
+| 列表与回合预留同时冷加载 overlay。预留先完成并返回回合 ID，列表那次读到的旧文件镜像随后覆盖内存，下一次预留复用同一回合 ID。 | 并发冷加载共享同一次读取。TS `overlayColdLoad.test.ts`。 |
+| 显式注销或 Provider 失效回报先删除设备登记，同 ID 的替代登记及其活动票据随后完成，旧注销按设备 ID 继续删除活动票据，替代登记失去 Live Activity。 | 设备登记、活动票据登记和设备退役共用一把生命周期锁，退役的三步在同一临界区内完成。Go `TestRetireDeviceCannotDeleteReplacementActivityTicket`。 |
 
 Tailcat 活性检查假设底层关闭完成回调最终返回。目标请求活性检查采用弱公平性，假设一直可完成的请求最终返回。退订的活性检查依赖工作协程运行和上游回应。Claude 持有方的活性检查依赖继续轮询以及回调最终成功。业务层的重试时钟、文件系统语义、APNs 实际交付、第三方 Runtime 以及不同模型间的交错仍需独立验证。
 

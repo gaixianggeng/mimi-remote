@@ -91,6 +91,22 @@
 | Windows 会话列表与范围 | 每个工作区有一份目录，切范围撤销旧读请求。刷新按运行时并发，保留部分失败的旧快照，并根据前缀与已有行的位置推断是否还有缺口。加载更多增加分页预算。 | `windows/src/MimiRemote.Core/{SessionsStore,LocalSessionSource}.cs` 的 `SetScopeAsync`、`LoadAsync`、`ListAsync` |
 | Windows/Linux Go 托盘 | 服务状态与忙碌门控控制菜单和命令。Tailcat 启停、改中转均读回核对。短期配对链接按渠道与代次存取，等待过期、切换或关闭后清理。Linux D-Bus 菜单维护递增修订。 | `cmd/mimi-remote-tray/{controller_windows,controller_linux,tailcat_windows,tailcat_panel_windows,relay_panel_windows,menu_linux,pair_link_vault}.go` |
 
+## 第二轮审计补充
+
+基线 `02a10d86`。以下生命周期在上表之外，或上表已有但模型漏掉了真实交错。已建模并修复的见 [模型说明](README.md)。
+
+| 流程 | 状态与风险 | 源码锚点 |
+| --- | --- | --- |
+| Tailcat 改配置回滚后的恢复 | 候选与回滚启动都失败后，开启状态没有重启负责方。已修复。 | `internal/httpapi/tailcat_sidecar.go:rollbackDERPMap`，`tailcat_sidecar_restart.go:ensureRestartLoop` |
+| Agy overlay 冷加载与回合预留 | 并发冷加载的旧镜像覆盖已确认的预留。已修复。 | `bridges/agy-acp/src/agy/overlay.ts:load/reserveTurnAttempt` |
+| 推送设备退役与同 ID 重新登记 | 旧退役删除替代登记的活动票据或句柄。已修复。 | `internal/pushbridge/manager.go:RetireDevice/RegisterDevice`，`liveactivity.go:registerTicket` |
+| Claude 冷启动与外部持有方 | 冷启动期间出现的桌面持有方被缓存为已知，本地查询启动后不再复核，可能同时写入。待处理。 | `bridges/claude-sdk/src/runtime/{manager,ownership,threadRuntime}.ts` |
+| Agy 外部写入冲突后的取消 | ACP 不响应取消且保持输出时，回合与租约没有超时结算。待处理。 | `bridges/agy-acp/src/runtime/threadRuntime.ts` 的外部写入失败路径 |
+| iOS 可重试错误的回合归属 | 带重试标记的错误可能清除当前回合的审批并标记失败，上游仍在运行。待处理。 | `ios/MimiRemote/Sources/State/EventReducer.swift`，`SessionStoreConnection.swift` |
+| 共享历史游标与修订后的历史 | 失败尝试结算后序号重排，续页可能跳过或重复一条。待处理。 | `bridges/appserver-kit/src/server/history.ts`，`bridges/agy-acp/src/agy/catalog.ts` |
+
+待处理项涉及正在修改的文件或需要确认交互语义，模型草稿未入库。其余候选按风险排在之后，包括 Windows 状态轮询与读回、Windows 会话前缀缓存、Tailcat 临时配对节点、审批提醒投递顺序、Live Activity 启动票据重试预算、上传进度回调、目录冷却与首页请求、Codex 分叉超时对账等。
+
 ## 下一层覆盖
 
 - 每个源码入口的所有 guard 和错误返回尚未展开。R3、R4、R5、R7、R10 的现有场景与测试入口见 [关键链路回归表](../../critical-user-journey-regressions.md)。
