@@ -466,6 +466,146 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
         XCTAssertEqual(conversationStore.timelineSource(for: sessionID).revision, afterSource.revision)
     }
 
+    @MainActor
+    func testComputerRunningDefaultsToCollapsedProcessWhileExposingCommentaryAndLivePhase() throws {
+        let conversationStore = ConversationStore()
+        conversationStore.activate(profileID: "profile-1")
+        let sessionID = "computer-running-collapsed"
+        let now = Date(timeIntervalSince1970: 3_000)
+
+        var session = makeSession(
+            id: sessionID,
+            projectID: "proj-1",
+            title: "Codex Running",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        session.writerHeldElsewhere = true
+        session.externalSyncState = ExternalSessionSyncState(
+            activity: .busy,
+            transcriptRevision: "v1:800:3000000",
+            transcriptUpdatedAt: now,
+            lastSyncReason: .transcriptGrowth
+        )
+
+        let user = CodexHistoryMessage(
+            id: "u1", role: "user", content: "排查并修复构建问题",
+            createdAt: Date(timeIntervalSince1970: 2_900), turnID: "turn-1", itemID: "u1"
+        )
+        let cmd = CodexHistoryMessage(
+            id: "cmd1", role: "system", kind: .commandSummary, content: "swift test",
+            activityPayload: ConversationActivityPayload(
+                category: .runCommand, displayTitle: "运行 swift test", status: "completed"
+            ),
+            createdAt: Date(timeIntervalSince1970: 2_910), turnID: "turn-1", itemID: "cmd-1",
+            turnLifecycle: .inProgress
+        )
+        let commentary = CodexHistoryMessage(
+            id: "c1", role: "assistant", kind: .commentary, content: "已定位到编译错误，正在修改对应文件。",
+            createdAt: Date(timeIntervalSince1970: 2_920), turnID: "turn-1", itemID: "commentary-1",
+            turnLifecycle: .inProgress
+        )
+        let edit = CodexHistoryMessage(
+            id: "edit1", role: "system", kind: .fileChangeSummary, content: "patch",
+            activityPayload: ConversationActivityPayload(
+                category: .editFile, displayTitle: "修改 App.swift", status: "inProgress"
+            ),
+            createdAt: Date(timeIntervalSince1970: 2_930), turnID: "turn-1", itemID: "edit-1",
+            turnLifecycle: .inProgress
+        )
+        let intermediateReport = CodexHistoryMessage(
+            id: "m1", role: "assistant", kind: .message, content: "阶段汇报：核心修复已写入，准备重跑验证。",
+            createdAt: Date(timeIntervalSince1970: 2_940), turnID: "turn-1", itemID: "msg-1",
+            turnLifecycle: .inProgress
+        )
+
+        conversationStore.replaceHistorySnapshot([user, cmd, commentary, edit, intermediateReport], sessionID: sessionID)
+        let rawMessages = conversationStore.messages(for: sessionID)
+        let editUUID = try XCTUnwrap(rawMessages.first { $0.itemID == "edit-1" }?.id)
+
+        // 1) 电脑端进行中默认收起过程组，关键阶段文字（commentary 与 message）直接显示在主时间线，文件入口保留在尾部。
+        let collapsed = ConversationTimelineItemBuilder.items(
+            from: rawMessages,
+            provider: .codex,
+            activeTurn: ConversationTimelineActiveTurn(id: nil)
+        )
+        XCTAssertEqual(collapsed.count, 6)
+        guard case .message(let rUser) = collapsed[0],
+              case .processGroup(let beforeGroup) = collapsed[1],
+              case .message(let rCommentary) = collapsed[2],
+              case .processGroup(let afterGroup) = collapsed[3],
+              case .message(let rReport) = collapsed[4],
+              case .fileChanges(let fileChanges) = collapsed[5] else {
+            return XCTFail("进行中会话应默认收起命令与文件改动，同时直接展示 commentary、阶段汇报文字与文件结果入口")
+        }
+        XCTAssertEqual(fileChanges.messageIDs, [editUUID])
+        XCTAssertEqual(rUser.content, "排查并修复构建问题")
+        XCTAssertFalse(beforeGroup.isExpanded)
+        XCTAssertEqual(rCommentary.kind, .commentary)
+        XCTAssertEqual(rCommentary.content, "已定位到编译错误，正在修改对应文件。")
+        XCTAssertFalse(afterGroup.isExpanded)
+        XCTAssertEqual(rReport.content, "阶段汇报：核心修复已写入，准备重跑验证。")
+
+        // 2) UI 折叠过程组不影响底部 ConversationLiveStatusRow 动画与最新工具阶段推导。
+        let liveStatus = try XCTUnwrap(ConversationLiveStatus.make(
+            session: session,
+            messages: rawMessages,
+            foregroundActivity: nil,
+            runtimeActivity: nil,
+            tokenCounter: nil,
+            readiness: .observingComputerRunning
+        ))
+        XCTAssertTrue(liveStatus.animates)
+        XCTAssertEqual(liveStatus.phase, .editingFiles)
+        XCTAssertEqual(
+            liveStatus.text(at: now),
+            "\(L10n.text("ui.live_status_computer_running_auto_sync")) · \(L10n.text("ui.live_status_editing_files"))"
+        )
+
+        // 3) 用户手动展开后，增量同步合并新步骤不会重置展开态。
+        let nextCmd = CodexHistoryMessage(
+            id: "cmd2", role: "system", kind: .commandSummary, content: "swift test --filter Live",
+            activityPayload: ConversationActivityPayload(
+                category: .runCommand, displayTitle: "重跑验证", status: "inProgress"
+            ),
+            createdAt: Date(timeIntervalSince1970: 2_950), turnID: "turn-1", itemID: "cmd-2",
+            turnLifecycle: .inProgress
+        )
+        let didMerge = conversationStore.mergeExternalLiveTurnSnapshot(
+            [user, cmd, commentary, edit, nextCmd, intermediateReport],
+            sessionID: sessionID
+        )
+        XCTAssertTrue(didMerge)
+        let manuallyExpanded = ConversationTimelineItemBuilder.items(
+            from: conversationStore.messages(for: sessionID),
+            provider: .codex,
+            expandedProcessMessageIDs: [editUUID],
+            activeTurn: ConversationTimelineActiveTurn(id: nil)
+        )
+        let expandedGroups = manuallyExpanded.compactMap { item -> ConversationProcessGroup? in
+            if case .processGroup(let group) = item { return group }
+            return nil
+        }
+        XCTAssertEqual(expandedGroups.count, 2)
+        XCTAssertFalse(expandedGroups[0].isExpanded)
+        XCTAssertTrue(expandedGroups[1].isExpanded, "手动展开后的过程组在增量同步追加新步骤后仍保持展开")
+
+        // 4) 开启 showsDetailedTranscript 时全部过程组仍正常展开。
+        let detailed = ConversationTimelineItemBuilder.items(
+            from: conversationStore.messages(for: sessionID),
+            provider: .codex,
+            showsDetailedTranscript: true,
+            activeTurn: ConversationTimelineActiveTurn(id: nil)
+        )
+        let detailedGroups = detailed.compactMap { item -> ConversationProcessGroup? in
+            if case .processGroup(let group) = item { return group }
+            return nil
+        }
+        XCTAssertEqual(detailedGroups.count, 2)
+        XCTAssertTrue(detailedGroups.allSatisfy(\.isExpanded))
+    }
+
     // MARK: - 预算滑窗、事件触发与单飞合并
 
     @MainActor

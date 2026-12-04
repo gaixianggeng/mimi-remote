@@ -10,8 +10,6 @@ struct ConversationTimelineItemBuilder {
         activeTurn: ConversationTimelineActiveTurn? = nil
     ) -> [ConversationTimelineItem] {
         let lifecycles = effectiveTurnLifecycles(in: messages)
-        let latestUserIndex = messages.lastIndex { $0.role == .user } ?? messages.startIndex
-        let completedTurnIDs = Set(messages.filter { $0.turnLifecycle == .completed }.compactMap(\.turnID))
         var result: [ConversationTimelineItem] = []
         var pendingFileIDs: [UUID] = []
         var pendingFileTurnID: TurnID?
@@ -61,7 +59,6 @@ struct ConversationTimelineItemBuilder {
                 continue
             }
 
-            let processStartIndex = index
             var children: [ConversationMessage] = []
             while index < messages.endIndex, isProcessMessage(messages[index]),
                   messages[index].turnID == message.turnID {
@@ -70,20 +67,11 @@ struct ConversationTimelineItemBuilder {
             }
             let lifecycle = message.turnID.flatMap { lifecycles[$0] }
                 ?? fallbackTurnLifecycle(for: children, nextIndex: index, messages: messages)
-            // 用原始消息记录手动展开意图：历史前插改变首项和派生组 ID 时，原有展开仍有效。
-            // 自动展开只属于当前轮，不写入手动意图；收到完成状态后自然恢复折叠。
-            // final 文本可能先于 turn 完成到达，不能仅因答复已确认而提前收起。
-            let automaticallyExpanded = activeTurn.map { turn in
-                processStartIndex >= latestUserIndex
-                    && (turn.id == nil || message.turnID == nil || message.turnID == turn.id)
-                    // 旧过程事件可缺失轮次 ID；借用当前轮次时也必须尊重它的完成状态。
-                    && !completedTurnIDs.contains(message.turnID ?? turn.id ?? "")
-                    && !children.contains { $0.turnLifecycle == .completed }
-                    && lifecycle != .failed && lifecycle != .interrupted
-            } ?? false
+            // 所有进行中与已完成的轮次一律默认收起过程步骤（命令行、查看/修改文件、思考等）；
+            // 仅用户手动点击「查看过程」展开或开启完整记录时展开，按原始消息 ID 记录，
+            // 后续流式/增量更新与历史前插均不重置用户手动展开状态。
             let expanded = showsDetailedTranscript
                 || children.contains { expandedProcessMessageIDs.contains($0.id) }
-                || (automaticallyExpanded && !children.contains { collapsedProcessMessageIDs.contains($0.id) })
             let group = ConversationProcessGroup(messages: children, lifecycle: lifecycle, isExpanded: expanded)
             result.append(.processGroup(group))
             if expanded {
@@ -108,12 +96,13 @@ struct ConversationTimelineItemBuilder {
         case .plan:
             // turn/plan/updated 是执行步骤；独立 plan item 是交给用户阅读的完整计划。
             return message.itemID == "turn-plan"
-        case .commentary, .reasoningSummary, .commandSummary, .fileChangeSummary, .context:
+        case .reasoningSummary, .commandSummary, .fileChangeSummary, .context:
             return true
         case .approval, .userInput:
             return isResolvedInteractionMessage(message)
-        case .message, .questionReply, .warning, .error:
-            // 普通答复和未知消息绝不根据位置猜成过程；异常与待处理交互始终在主视图可见。
+        case .commentary, .message, .questionReply, .warning, .error:
+            // 阶段性文字汇报（commentary）、普通答复、异常与待处理交互始终留在主时间线可见；
+            // 仅命令行、查看/修改文件、思考与已决交互收进「查看过程」。
             return false
         }
     }
