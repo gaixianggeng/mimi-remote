@@ -184,10 +184,22 @@ extension SessionStore {
                 switch status {
                 case .failed, .disconnected, .terminated:
                     await self?.flushRuntimeEvents(lease: eventLease)
+                    // 排空遗留事件期间可能已经切换主机或替换为新连接，必须重新核对所有权。
+                    guard self?.isCurrentWebSocketConnection(
+                        sessionID: session.id,
+                        generation: connectionGeneration,
+                        hostScope: hostScope
+                    ) == true else {
+                        return
+                    }
                 default:
                     break
                 }
-                self?.applyWebSocketStatus(status, sessionID: session.id)
+                self?.applyWebSocketStatus(
+                    status,
+                    sessionID: session.id,
+                    credentialFingerprint: credentialFingerprint
+                )
             }
         }
         let terminalStreamStore = terminalStreamStore
@@ -500,7 +512,11 @@ extension SessionStore {
         return webSocket
     }
 
-    func applyWebSocketStatus(_ status: WebSocketStatus, sessionID: String) {
+    func applyWebSocketStatus(
+        _ status: WebSocketStatus,
+        sessionID: String,
+        credentialFingerprint: String? = nil
+    ) {
         let correlation = diagnosticCorrelation(sessionID: sessionID)
         switch status {
         case .connected:
@@ -592,7 +608,7 @@ extension SessionStore {
             )
             setActiveWriterConflict(false, sessionID: sessionID)
             if reason == .credentialsInvalid,
-               !appStore.isCurrentCredentialFingerprint(connectedCredentialFingerprint) {
+               !appStore.isCurrentCredentialFingerprint(credentialFingerprint ?? connectedCredentialFingerprint) {
                 // 旧 Runtime/空 Token 的迟到拒绝不是当前凭据结论；按普通断线交给现有恢复链路。
                 if connectedSessionID == sessionID {
                     connectedSessionID = nil

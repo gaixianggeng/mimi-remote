@@ -75,7 +75,7 @@ func recoverRejectedDeepSeek(
 	if err := probeAndRecheckDeepSeek(ctx, candidate, true, dependencies); err != nil {
 		return false, err
 	}
-	return storeDeepSeekConnection(ctx, document, candidate, true, true)
+	return storeDeepSeekConnection(ctx, document, candidate, true, true, dependencies)
 }
 
 // refreshManualDeepSeek 处理手动连接的重新检测。手动连接默认不跟随发现的服务；

@@ -62,6 +62,9 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | [TailcatReconfigurationRecovery](TailcatReconfigurationRecovery.tla) | `reconfigure/rollbackDERPMap/start/finishStart/reap` 与 `scheduleRestartLocked/ensureRestartLoop/restartLoop/settleRestartLoop`。 | 一次改配置，最多三次启动、两次瞬时失败。开启且没有进程时必须有退避重启负责，网络恢复后最终重新运行。 | 36 |
 | [AgyOverlayColdLoad](AgyOverlayColdLoad.tla) | agy-acp `AgyOverlay.load/readInitial/reserveTurnAttempt/enqueueMutation` 与列表、打开会话的冷加载。 | 两个读取方、两次回合预留。已确认的预留不被晚到的旧文件镜像抹掉，回合 ID 不被复用，排空后的磁盘包含已确认的尝试。 | 36 |
 | [PushDeviceRetirementOwnership](PushDeviceRetirementOwnership.tla) | `Manager.RegisterDevice/RetireDevice/retireDeviceIfTicket` 与 `LiveActivityEngine.registerTicket`，以及 `ActionStore.RevokeDevice`、`ActivityTicketStore.RemoveDevice`。 | 一个设备 ID 的原登记与替代登记，一次显式注销或 Provider 失效回报。旧退役不能删除替代登记的活动票据，也不能撤销替代登记的句柄。 | 52 / 132 |
+| [DeepSeekCredentialPublication](DeepSeekCredentialPublication.tla) | `Router.renewRejectedDeepSeekCredential` 与 `setup.storeDeepSeekConnection` 的锁内 PID 复核与取消冷却边界。 | Router 与 CLI 两个生产者、三次 Harness 重启与一个门外健康等待者。旧代次不得覆盖已提交的新凭据，调用方主动取消不得把健康等待者送入共享冷却。 | 1,044 |
+| [IOSWebSocketStatusSettlement](IOSWebSocketStatusSettlement.tla) | `SessionStoreConnection.connectWebSocket` 的 `onStatus` 排空挂起、`isCurrentWebSocketConnection` 复核与 `applyWebSocketStatus` 凭据指纹核对。 | 一个复用会话 ID、两个 Socket 实例与两个 HostScope。排空遗留事件后必须重新核对连接所有权与报告 Socket 的凭据指纹，旧终态不得清掉替代连接或使新主机凭据失效。 | 63 |
+| [ManagedDeviceEntitlementLease](ManagedDeviceEntitlementLease.tla) | `ManagedConnectionDeviceStore` 的 `validManagementToken`、`withRefreshedManagementToken`、`refreshDevices` 与 `reconcileCurrentDeviceAfterRemoteRevocation`。 | 两次权益兑换、两张管理票据、两台设备、列表与删除并发。管理会话缓存与 401 重试绑定原权益，旧列表快照不得撤销并发新登记的本机凭证。 | 12,752 |
 
 ## 反例与实现回归
 
@@ -99,6 +102,9 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | 改配置时候选中继启动失败，回滚原中继的那次启动也失败。原配置仍为开启，但 `start` 失败时 `reap` 不接手，没有任何重启循环，要重启 agentd 才恢复。 | 回滚启动失败后登记退避重启，网络恢复后自动拉起原中继和原身份。Go `TestTailcatSidecarRecoversAfterFailedRelayRollback`。 |
 | 列表与回合预留同时冷加载 overlay。预留先完成并返回回合 ID，列表那次读到的旧文件镜像随后覆盖内存，下一次预留复用同一回合 ID。 | 并发冷加载共享同一次读取。TS `overlayColdLoad.test.ts`。 |
 | 显式注销或 Provider 失效回报先删除设备登记，同 ID 的替代登记及其活动票据随后完成，旧注销按设备 ID 继续删除活动票据，替代登记失去 Live Activity。 | 设备登记、活动票据登记和设备退役共用一把生命周期锁，退役的三步在同一临界区内完成。Go `TestRetireDeviceCannotDeleteReplacementActivityTicket`。 |
+| DeepSeek 自动恢复期间调用方取消自身上下文仍写入共享冷却，阻塞后续健康请求；或旧代次在 `config.json` 字节未变时通过提交锁覆盖已落盘的新凭据。 | 仅在调用方 `ctx.Err() == nil` 时写入共享冷却；`storeDeepSeekConnection` 在提交锁内复核当前 Harness PID。Go `TestDeepSeekCancelledRenewalDoesNotPoisonHealthyWaiter`、`TestRotateDeepSeekCredentialDoesNotOverwriteNewerCommittedGeneration`。 |
+| iOS `socket.onStatus` 在 `await flushRuntimeEvents` 挂起期间切换主机或替换连接，恢复后直接调用 `applyWebSocketStatus` 并读取当前 `connectedCredentialFingerprint`，清掉新连接甚至把新主机标为凭据失效。 | 在 `await flushRuntimeEvents` 之后重新核对 `isCurrentWebSocketConnection`，并把报告 Socket 捕获的 `credentialFingerprint` 显式传入 `applyWebSocketStatus`。iOS `ConnectionStatusReconciliationTests.testStaleSocketStatusAfterFlushSuspensionCannotInvalidateReplacementHostOrClearSocket`。 |
+| iOS 托管设备管理会话在 `await createManagementSession` 或 401 重试期间换码/切权益，旧管理票据污染缓存或跨权益重试删除；或 `refreshDevices` 在途期间新登记的本机设备被旧空列表误撤销。 | 缓存与请求按 `(entitlementID, redemptionCode)` 租约核对并在切换权益时中止；`refreshDevices` 仅在刷新前后本机设备 ID 未变化时执行远端撤销轮换。iOS `ManagedConnectionDeviceStoreTests` 中的三项租约与并发登记回归。 |
 
 Tailcat 活性检查假设底层关闭完成回调最终返回。目标请求活性检查采用弱公平性，假设一直可完成的请求最终返回。退订的活性检查依赖工作协程运行和上游回应。Claude 持有方的活性检查依赖继续轮询以及回调最终成功。业务层的重试时钟、文件系统语义、APNs 实际交付、第三方 Runtime 以及不同模型间的交错仍需独立验证。
 
