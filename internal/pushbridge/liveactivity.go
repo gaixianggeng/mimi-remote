@@ -610,6 +610,10 @@ func (e *LiveActivityEngine) complete(job liveActivityJob, err error) {
 		// 旧更新票据的回执仍需释放投递槽，但不应修改新票据的退避或活动状态。
 	case job.kind == ActivityTicketStart && !e.currentStartTicket(job):
 		// 旧启动票据的回执仍需释放投递槽，但不应消耗新启动票据的重试预算或写入退避。
+		// 若旧启动票据已成功送达，仍须记录本轮活跃期已启动，避免新票据对同一活跃期重复 push-to-start。
+		if err == nil && event == LiveActivityEventStart && !device.startedPeriod.After(job.period) {
+			device.startedPeriod = job.period
+		}
 	case err == nil:
 		device.failures, device.retryAt = 0, time.Time{}
 		switch event {

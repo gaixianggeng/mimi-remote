@@ -1,18 +1,21 @@
 -------------------- MODULE LiveActivityStartRetryBudget --------------------
 EXTENDS Naturals
 
-CONSTANTS MaxAttempts, GuardStartTicket, ScopeAttemptsToPeriod
+CONSTANTS MaxAttempts, GuardStartTicket, ScopeAttemptsToPeriod, RecordStaleStartSuccess
 ASSUME /\ MaxAttempts = 2
        /\ GuardStartTicket \in BOOLEAN
        /\ ScopeAttemptsToPeriod \in BOOLEAN
+       /\ RecordStaleStartSuccess \in BOOLEAN
 
 Tickets == 1..2
 Periods == 1..2
 
 VARIABLES activePeriod, currentStartTicket, observedStartTicket, inFlightTicket, inFlightPeriod,
-          attempts, attemptPeriod, startedPeriod, backedOffForNewTicket, prematureSuppression
+          attempts, attemptPeriod, startedPeriod, succeededPeriod,
+          backedOffForNewTicket, prematureSuppression, duplicateStartInPeriod
 vars == <<activePeriod, currentStartTicket, observedStartTicket, inFlightTicket, inFlightPeriod,
-          attempts, attemptPeriod, startedPeriod, backedOffForNewTicket, prematureSuppression>>
+          attempts, attemptPeriod, startedPeriod, succeededPeriod,
+          backedOffForNewTicket, prematureSuppression, duplicateStartInPeriod>>
 
 \* internal/pushbridge/liveactivity.go:reconcileLocked/complete
 Init ==
@@ -24,8 +27,10 @@ Init ==
     /\ attempts = 0
     /\ attemptPeriod = 0
     /\ startedPeriod = 0
+    /\ succeededPeriod = 0
     /\ backedOffForNewTicket = FALSE
     /\ prematureSuppression = FALSE
+    /\ duplicateStartInPeriod = FALSE
 
 \* 设备轮换 push-to-start 票据。
 RotateStartTicket ==
@@ -37,8 +42,8 @@ RotateStartTicket ==
            /\ attemptPeriod' = 0
        ELSE
            UNCHANGED <<observedStartTicket, attempts, attemptPeriod>>
-    /\ UNCHANGED <<activePeriod, inFlightTicket, inFlightPeriod, startedPeriod,
-                   backedOffForNewTicket, prematureSuppression>>
+    /\ UNCHANGED <<activePeriod, inFlightTicket, inFlightPeriod, startedPeriod, succeededPeriod,
+                   backedOffForNewTicket, prematureSuppression, duplicateStartInPeriod>>
 
 \* 旧活跃期结束、进入新活跃期。
 AdvancePeriod ==
@@ -46,7 +51,8 @@ AdvancePeriod ==
     /\ inFlightTicket = 0
     /\ activePeriod' = 2
     /\ UNCHANGED <<currentStartTicket, observedStartTicket, inFlightTicket, inFlightPeriod,
-                   attempts, attemptPeriod, startedPeriod, backedOffForNewTicket, prematureSuppression>>
+                   attempts, attemptPeriod, startedPeriod, succeededPeriod,
+                   backedOffForNewTicket, prematureSuppression, duplicateStartInPeriod>>
 
 \* 发起当前活跃期的一次 start 投递。
 EmitStart ==
@@ -54,8 +60,26 @@ EmitStart ==
     /\ startedPeriod # activePeriod
     /\ inFlightTicket' = currentStartTicket
     /\ inFlightPeriod' = activePeriod
+    /\ duplicateStartInPeriod' = (duplicateStartInPeriod \/ succeededPeriod = activePeriod)
     /\ UNCHANGED <<activePeriod, currentStartTicket, observedStartTicket, attempts,
-                   attemptPeriod, startedPeriod, backedOffForNewTicket, prematureSuppression>>
+                   attemptPeriod, startedPeriod, succeededPeriod,
+                   backedOffForNewTicket, prematureSuppression>>
+
+\* 投递成功：若在途期间票据已轮换，仍须记下本轮活跃期已启动，避免新票据重复 push-to-start。
+SucceedStart ==
+    /\ inFlightTicket # 0
+    /\ inFlightTicket' = 0
+    /\ inFlightPeriod' = 0
+    /\ succeededPeriod' = inFlightPeriod
+    /\ IF GuardStartTicket /\ inFlightTicket # currentStartTicket THEN
+           /\ startedPeriod' = IF RecordStaleStartSuccess THEN inFlightPeriod ELSE startedPeriod
+           /\ UNCHANGED <<attempts, attemptPeriod>>
+       ELSE
+           /\ startedPeriod' = inFlightPeriod
+           /\ attempts' = 0
+           /\ attemptPeriod' = 0
+    /\ UNCHANGED <<activePeriod, currentStartTicket, observedStartTicket,
+                   backedOffForNewTicket, prematureSuppression, duplicateStartInPeriod>>
 
 \* 投递发生瞬时失败。
 FailStart ==
@@ -78,12 +102,14 @@ FailStart ==
               /\ backedOffForNewTicket' = (backedOffForNewTicket \/ wrongTicket)
               /\ prematureSuppression' = (prematureSuppression \/ crossPeriodShortBudget
                     \/ (suppress /\ wrongTicket))
-    /\ UNCHANGED <<activePeriod, currentStartTicket, observedStartTicket>>
+    /\ UNCHANGED <<activePeriod, currentStartTicket, observedStartTicket,
+                   succeededPeriod, duplicateStartInPeriod>>
 
 Next ==
     \/ RotateStartTicket
     \/ AdvancePeriod
     \/ EmitStart
+    \/ SucceedStart
     \/ FailStart
 
 Spec == Init /\ [][Next]_vars
@@ -97,9 +123,12 @@ TypeOK ==
     /\ attempts \in 0..MaxAttempts
     /\ attemptPeriod \in {0} \cup Periods
     /\ startedPeriod \in {0} \cup Periods
+    /\ succeededPeriod \in {0} \cup Periods
     /\ backedOffForNewTicket \in BOOLEAN
     /\ prematureSuppression \in BOOLEAN
+    /\ duplicateStartInPeriod \in BOOLEAN
 
 StaleStartFailurePreservesReplacement == ~backedOffForNewTicket
 EachPeriodKeepsFullRetryBudget == ~prematureSuppression
+NoDuplicateStartInSamePeriod == ~duplicateStartInPeriod
 =============================================================================

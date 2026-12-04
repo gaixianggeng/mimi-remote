@@ -79,3 +79,41 @@ func TestLiveActivityStartAttemptsResetAcrossActivePeriods(t *testing.T) {
 		t.Fatalf("period 2 满 %d 次失败后应停止重试，实际总投递=%d", liveActivityMaxStartAttempts, len(queued))
 	}
 }
+
+func TestLiveActivityStaleStartSuccessPreventsDuplicateStartOnReplacementTicket(t *testing.T) {
+	h := newLAHarness(t, "device-1")
+	var queued []func(context.Context)
+	h.engine.dispatch = func(delivery func(context.Context)) { queued = append(queued, delivery) }
+
+	h.register("device-1", ActivityTicketStart, "start-old", "")
+	h.engine.TurnStarted("codex", "thread-1", "turn-1")
+	h.clock.advance(liveActivityStartGrace + time.Second)
+	if len(queued) != 1 {
+		t.Fatalf("首张 start 票据应触发一次投递，got %d", len(queued))
+	}
+
+	// 旧 start 投递在途期间，设备轮换登记了新的 start 票据。
+	h.register("device-1", ActivityTicketStart, "start-new", "")
+
+	// 旧 start 票据成功返回：本轮活跃期已由旧票据拉起，绝不能立刻再用新票据对同一活跃期重复 push-to-start。
+	queued[0](context.Background())
+	if len(queued) != 1 {
+		t.Fatalf("旧 start 成功后同一活跃期不应再用新票据重复 start，实际总投递=%d", len(queued))
+	}
+	if n := h.last(); n.Ticket != "start-old" || n.Event != LiveActivityEventStart {
+		t.Fatalf("期望已送达的是旧 start 票据，got %+v", n)
+	}
+
+	// 下一轮新活跃期仍应使用新 start 票据正常拉起。
+	h.engine.TurnEnded("codex", "thread-1", "turn-1", "completed")
+	h.clock.advance(time.Second)
+	h.engine.TurnStarted("codex", "thread-1", "turn-2")
+	h.clock.advance(liveActivityStartGrace + time.Second)
+	if len(queued) != 2 {
+		t.Fatalf("下一轮活跃期应使用新 start 票据发起投递，实际总投递=%d", len(queued))
+	}
+	queued[1](context.Background())
+	if n := h.last(); n.Ticket != "start-new" || n.Event != LiveActivityEventStart {
+		t.Fatalf("期望下一轮使用新 start 票据成功投递，got %+v", n)
+	}
+}
