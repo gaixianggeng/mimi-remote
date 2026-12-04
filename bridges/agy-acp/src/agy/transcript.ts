@@ -792,6 +792,41 @@ export function formatTranscriptUserText(rawContent: string): string {
   return body ? `${quoteBlocks.join("\n\n")}\n\n${body}` : quoteBlocks.join("\n\n");
 }
 
+const PREVIEW_METADATA_BLOCK_REGEX =
+  /<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>[\s\S]*?<\/\1>/gi;
+
+/**
+ * 仅提取用户自身编写的正文用于会话列表预览：
+ * - 存在 `<USER_REQUEST>` 时只取其内部文本，并仅剥除前导 Quote 占位符（不展开引用块）；
+ * - 不存在 `<USER_REQUEST>` 时先移除 `<ADDITIONAL_METADATA>` 等元数据块再取剩余正文。
+ * 保持 `formatTranscriptUserText` 在历史/回合展示中的既有引用展开行为不变。
+ */
+export function extractTranscriptUserPreviewText(rawContent: string): string {
+  const reqMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(rawContent);
+  if (reqMatch) {
+    let body = reqMatch[1]!.trim();
+    if (!body) return "";
+    const metaMatch = /<ADDITIONAL_METADATA>\s*([\s\S]*?)\s*<\/ADDITIONAL_METADATA>/i.exec(rawContent);
+    const mentions = metaMatch ? parseMentionBlocks(metaMatch[1]!) : [];
+    for (const mention of mentions) {
+      const isQuote = mention.label.toLowerCase() === "quote" || mention.kind.toLowerCase() === "text block";
+      if (!isQuote) continue;
+      const token = `@[${mention.label}]`;
+      if (body.startsWith(token)) {
+        body = body.slice(token.length).trim();
+      }
+    }
+    return body;
+  }
+  return rawContent.replace(PREVIEW_METADATA_BLOCK_REGEX, "").trim();
+}
+
+export type TranscriptFirstUserPreviewResult =
+  | { readonly kind: "found"; readonly preview: string }
+  | { readonly kind: "empty" }
+  | { readonly kind: "missing" }
+  | { readonly kind: "error"; readonly error: string };
+
 function extractUserPreviewFromLine(rawLine: string): string | null {
   const trimmed = rawLine.trim();
   if (!trimmed) return null;
@@ -808,7 +843,7 @@ function extractUserPreviewFromLine(rawLine: string): string | null {
   if (step.type !== "USER_INPUT" || typeof step.content !== "string") {
     return null;
   }
-  const normalized = normalizePromptForIdentity(formatTranscriptUserText(step.content));
+  const normalized = normalizePromptForIdentity(extractTranscriptUserPreviewText(step.content));
   if (!normalized) return null;
   if (normalized.length <= PROMPT_PREVIEW_MAX_CHARS) return normalized;
   const cut = normalized.slice(0, PROMPT_PREVIEW_MAX_CHARS);
@@ -817,21 +852,22 @@ function extractUserPreviewFromLine(rawLine: string): string | null {
 }
 
 /**
- * 以有界分块方式仅读取原生 transcript 头部，提取最早的一条非空文本 `USER_INPUT` 作为列表预览。
- * 读取失败、非普通文件、内容损坏或超出头部字节上限时静默返回 null。
+ * 以有界分块方式仅读取原生 transcript 头部，提取最早的一条非空用户正文 `USER_INPUT` 作为列表预览。
+ * 返回可判别结果以区分「找到正文 / 确认无正文 / 文件不存在」与「读取过程 I/O 出错」。
  */
 export async function readTranscriptFirstUserPreview(
   transcriptPath: string,
-  options?: { maxBytes?: number; chunkBytes?: number },
-): Promise<string | null> {
+  options?: { maxBytes?: number; chunkBytes?: number; openFile?: typeof open },
+): Promise<TranscriptFirstUserPreviewResult> {
   const maxBytes = Math.max(1, options?.maxBytes ?? PREVIEW_HEAD_MAX_BYTES);
   const chunkBytes = Math.max(1, Math.min(options?.chunkBytes ?? PREVIEW_HEAD_CHUNK_BYTES, maxBytes));
+  const openFile = options?.openFile ?? open;
   let handle: Awaited<ReturnType<typeof open>> | undefined;
   try {
-    handle = await open(transcriptPath, "r");
+    handle = await openFile(transcriptPath, "r");
     const info = await handle.stat();
     if (!info.isFile() || info.size <= 0) {
-      return null;
+      return { kind: "empty" };
     }
     const buffer = Buffer.allocUnsafe(chunkBytes);
     const decoder = new StringDecoder("utf8");
@@ -856,7 +892,7 @@ export async function readTranscriptFirstUserPreview(
         lineStart = newlineIdx + 1;
         const preview = extractUserPreviewFromLine(line);
         if (preview) {
-          return preview;
+          return { kind: "found", preview };
         }
         newlineIdx = remainder.indexOf("\n", lineStart);
       }
@@ -869,12 +905,21 @@ export async function readTranscriptFirstUserPreview(
     if (tail && (reachedEof || totalRead >= maxBytes)) {
       const preview = extractUserPreviewFromLine(tail);
       if (preview) {
-        return preview;
+        return { kind: "found", preview };
       }
     }
-    return null;
-  } catch {
-    return null;
+    return { kind: "empty" };
+  } catch (error) {
+    if (isNotExistError(error)) {
+      return { kind: "missing" };
+    }
+    if ((error as { code?: unknown } | null)?.code === "EISDIR") {
+      return { kind: "empty" };
+    }
+    return {
+      kind: "error",
+      error: error instanceof Error ? error.message : String(error),
+    };
   } finally {
     await handle?.close().catch(() => {});
   }

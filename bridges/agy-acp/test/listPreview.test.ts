@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, open, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AcpSessionSummary } from "../src/acp/types.ts";
@@ -13,7 +13,7 @@ import {
 } from "../src/agy/catalog.ts";
 import { GitRepoIndex } from "../src/agy/git.ts";
 import { AgyOverlay } from "../src/agy/overlay.ts";
-import { readTranscriptFirstUserPreview } from "../src/agy/transcript.ts";
+import { formatTranscriptUserText, readTranscriptFirstUserPreview } from "../src/agy/transcript.ts";
 import { createThreadHandlers } from "../src/handlers/threads.ts";
 import { PROMPT_PREVIEW_MAX_CHARS } from "../src/runtime/userInput.ts";
 import { FakeAgyWorld, type FakeStoredSession } from "./support/fake-agy.ts";
@@ -83,7 +83,10 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         ].join("\n") + "\n",
         "utf8",
       );
-      expect(await readTranscriptFirstUserPreview(normalPath)).toBe("帮我排查 iPad 工作区 Antigravity 预览缺失问题");
+      expect(await readTranscriptFirstUserPreview(normalPath)).toEqual({
+        kind: "found",
+        preview: "帮我排查 iPad 工作区 Antigravity 预览缺失问题",
+      });
 
       // 2) 多字节 UTF-8 跨分块边界、无末尾换行也能正确解码。
       const chunkBoundaryPath = path.join(tmp, "utf8-boundary.jsonl");
@@ -97,9 +100,10 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         }),
         "utf8",
       );
-      expect(await readTranscriptFirstUserPreview(chunkBoundaryPath, { chunkBytes: 17, maxBytes: 4096 })).toBe(
-        chinesePrompt,
-      );
+      expect(await readTranscriptFirstUserPreview(chunkBoundaryPath, { chunkBytes: 17, maxBytes: 4096 })).toEqual({
+        kind: "found",
+        preview: chinesePrompt,
+      });
 
       // 3) 超长首条消息按 PROMPT_PREVIEW_MAX_CHARS 截断，且不劈断代理对。
       const longPath = path.join(tmp, "long.jsonl");
@@ -110,9 +114,12 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         "utf8",
       );
       const truncated = await readTranscriptFirstUserPreview(longPath);
-      expect(truncated).toBe("a".repeat(PROMPT_PREVIEW_MAX_CHARS - 1));
+      expect(truncated).toEqual({
+        kind: "found",
+        preview: "a".repeat(PROMPT_PREVIEW_MAX_CHARS - 1),
+      });
 
-      // 4) 超出有界头部字节上限时停止读取并返回 null（不读整个文件）。
+      // 4) 超出有界头部字节上限时停止读取并返回 empty（不读整个文件）。
       const beyondLimitPath = path.join(tmp, "beyond-limit.jsonl");
       await writeFile(
         beyondLimitPath,
@@ -122,14 +129,16 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         ].join("\n") + "\n",
         "utf8",
       );
-      expect(await readTranscriptFirstUserPreview(beyondLimitPath, { maxBytes: 512, chunkBytes: 128 })).toBeNull();
+      expect(await readTranscriptFirstUserPreview(beyondLimitPath, { maxBytes: 512, chunkBytes: 128 })).toEqual({
+        kind: "empty",
+      });
 
-      // 5) 损坏内容、缺失文件、目录均静默返回 null。
+      // 5) 损坏内容/目录返回 empty，缺失文件返回 missing。
       const corruptPath = path.join(tmp, "corrupt.jsonl");
       await writeFile(corruptPath, "{not-valid-json\n[1,2,3]\n{\"type\":\"PLANNER_RESPONSE\"}\n", "utf8");
-      expect(await readTranscriptFirstUserPreview(corruptPath)).toBeNull();
-      expect(await readTranscriptFirstUserPreview(path.join(tmp, "does-not-exist.jsonl"))).toBeNull();
-      expect(await readTranscriptFirstUserPreview(tmp)).toBeNull();
+      expect(await readTranscriptFirstUserPreview(corruptPath)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(path.join(tmp, "does-not-exist.jsonl"))).toEqual({ kind: "missing" });
+      expect(await readTranscriptFirstUserPreview(tmp)).toEqual({ kind: "empty" });
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
@@ -458,6 +467,337 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         await Promise.allSettled([cliAcp.close(), otherAcp.close()]);
       }
     } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("list preview extracts only user body for long quotes/items and skips metadata-only USER_INPUT records", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-quote-meta-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      await mkdir(ws, { recursive: true });
+
+      const longQuote = "引".repeat(PROMPT_PREVIEW_MAX_CHARS + 60);
+      const quoteRaw = [
+        "<USER_REQUEST>",
+        "@[Quote] 请只提取用户自己写的正文",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T18:00:00+08:00.",
+        "",
+        "The user has mentioned some items in the form @[ITEM]. Here is extra information about the items that were mentioned by the user, in the order that they appear:",
+        "",
+        "@[Quote] is a [Text Block]:",
+        longQuote,
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+      // 保持历史/回合展示用 formatTranscriptUserText 的既有引用展开行为不变。
+      expect(formatTranscriptUserText(quoteRaw)).toBe(`> ${longQuote}\n\n请只提取用户自己写的正文`);
+
+      const longItem = "x".repeat(PROMPT_PREVIEW_MAX_CHARS + 60);
+      const itemRaw = [
+        "<USER_REQUEST>",
+        "帮我检查 @[catalog.ts] 里的缓存逻辑",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "The user has mentioned some items in the form @[ITEM]. Here is extra information about the items that were mentioned by the user, in the order that they appear:",
+        "",
+        "@[catalog.ts] is a [File]:",
+        longItem,
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      const tLongQuote = path.join(tmp, "s-long-quote.jsonl");
+      await writeFile(
+        tLongQuote,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: quoteRaw })}\n`,
+        "utf8",
+      );
+      await utimes(tLongQuote, new Date("2026-12-04T10:00:04Z"), new Date("2026-12-04T10:00:04Z"));
+
+      const tLongItem = path.join(tmp, "s-long-item.jsonl");
+      await writeFile(
+        tLongItem,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: itemRaw })}\n`,
+        "utf8",
+      );
+      await utimes(tLongItem, new Date("2026-12-04T10:00:03Z"), new Date("2026-12-04T10:00:03Z"));
+
+      const tMetaThenBody = path.join(tmp, "s-meta-then-body.jsonl");
+      await writeFile(
+        tMetaThenBody,
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            content:
+              "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T18:00:00+08:00.\n</ADDITIONAL_METADATA>",
+          }),
+          JSON.stringify({
+            step_index: 1,
+            type: "USER_INPUT",
+            content: [
+              "<USER_REQUEST>",
+              "@[Quote]",
+              "</USER_REQUEST>",
+              "<ADDITIONAL_METADATA>",
+              "The user has mentioned some items in the form @[ITEM]. Here is extra information about the items that were mentioned by the user, in the order that they appear:",
+              "",
+              "@[Quote] is a [Text Block]:",
+              "仅引用无正文",
+              "</ADDITIONAL_METADATA>",
+            ].join("\n"),
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: "USER_INPUT",
+            content: "<USER_REQUEST>\n紧随纯元数据之后的真正用户提问\n</USER_REQUEST>",
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await utimes(tMetaThenBody, new Date("2026-12-04T10:00:02Z"), new Date("2026-12-04T10:00:02Z"));
+
+      const tMetaOnly = path.join(tmp, "s-meta-only.jsonl");
+      await writeFile(
+        tMetaOnly,
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            content:
+              "<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04T18:00:00+08:00.\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nModel changed\n</USER_SETTINGS_CHANGE>",
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await utimes(tMetaOnly, new Date("2026-12-04T10:00:01Z"), new Date("2026-12-04T10:00:01Z"));
+
+      expect(await readTranscriptFirstUserPreview(tLongQuote)).toEqual({
+        kind: "found",
+        preview: "请只提取用户自己写的正文",
+      });
+      expect(await readTranscriptFirstUserPreview(tLongItem)).toEqual({
+        kind: "found",
+        preview: "帮我检查 @[catalog.ts] 里的缓存逻辑",
+      });
+      expect(await readTranscriptFirstUserPreview(tMetaThenBody)).toEqual({
+        kind: "found",
+        preview: "紧随纯元数据之后的真正用户提问",
+      });
+      expect(await readTranscriptFirstUserPreview(tMetaOnly)).toEqual({ kind: "empty" });
+
+      const transcriptPaths = new Map<string, string>([
+        ["s-long-quote", tLongQuote],
+        ["s-long-item", tLongItem],
+        ["s-meta-then-body", tMetaThenBody],
+        ["s-meta-only", tMetaOnly],
+      ]);
+      const summaries: AcpSessionSummary[] = [
+        { sessionId: "s-long-quote", cwd: ws, title: "长引用标题", updatedAt: "2026-12-04T10:00:04Z" },
+        { sessionId: "s-long-item", cwd: ws, title: "长文件引用标题", updatedAt: "2026-12-04T10:00:03Z" },
+        { sessionId: "s-meta-then-body", cwd: ws, title: "元数据后有正文标题", updatedAt: "2026-12-04T10:00:02Z" },
+        { sessionId: "s-meta-only", cwd: ws, title: "纯元数据回退标题", updatedAt: "2026-12-04T10:00:01Z" },
+      ];
+      const backend: AgySessionBackend = {
+        async listSummaries() {
+          return { summaries, listMeta: { schemaVersion: 1, complete: true, sources: ["cli"] } };
+        },
+        async loadReplay() {
+          throw new Error("thread/list must not trigger loadReplay");
+        },
+        async resolveSessionOrigin() {
+          return "cli";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision(sessionId) {
+          const p = transcriptPaths.get(sessionId);
+          if (!p) return undefined;
+          const info = await stat(p);
+          return {
+            signature: `t:${p}:${info.size}:${Math.floor(info.mtimeMs)}`,
+            mtimeMs: info.mtimeMs,
+            transcriptPath: p,
+          };
+        },
+        readTranscriptFirstUserPreview(transcriptPath) {
+          return readTranscriptFirstUserPreview(transcriptPath);
+        },
+      };
+
+      const overlay = new AgyOverlay(path.join(tmp, "overlay.json"));
+      const catalog = new AgyCatalog({ backend, git: new GitRepoIndex(), overlay }, 0);
+      const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
+      const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
+      expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
+        { id: "s-long-quote", preview: "请只提取用户自己写的正文" },
+        { id: "s-long-item", preview: "帮我检查 @[catalog.ts] 里的缓存逻辑" },
+        { id: "s-meta-then-body", preview: "紧随纯元数据之后的真正用户提问" },
+        { id: "s-meta-only", preview: "纯元数据回退标题" },
+      ]);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("transient I/O errors are not cached for the same revision and recover on refresh while empty results remain cached", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-io-retry-"));
+    const tChmod = path.join(tmp, "s-chmod.jsonl");
+    try {
+      const ws = path.join(tmp, "ws");
+      await mkdir(ws, { recursive: true });
+
+      const tTransient = path.join(tmp, "s-transient.jsonl");
+      await writeFile(
+        tTransient,
+        `${JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          content: "<USER_REQUEST>\n临时 IO 失败恢复后的原生首条正文\n</USER_REQUEST>",
+        })}\n`,
+        "utf8",
+      );
+      await utimes(tTransient, new Date("2026-12-04T12:00:03Z"), new Date("2026-12-04T12:00:03Z"));
+
+      const tEmpty = path.join(tmp, "s-empty.jsonl");
+      await writeFile(
+        tEmpty,
+        `${JSON.stringify({ step_index: 0, type: "PLANNER_RESPONSE", content: "assistant only" })}\n`,
+        "utf8",
+      );
+      await utimes(tEmpty, new Date("2026-12-04T12:00:02Z"), new Date("2026-12-04T12:00:02Z"));
+
+      await writeFile(
+        tChmod,
+        `${JSON.stringify({
+          step_index: 0,
+          type: "USER_INPUT",
+          content: "<USER_REQUEST>\nchmod EACCES 恢复后的原生正文\n</USER_REQUEST>",
+        })}\n`,
+        "utf8",
+      );
+      await utimes(tChmod, new Date("2026-12-04T12:00:01Z"), new Date("2026-12-04T12:00:01Z"));
+
+      // 1) 验证 handle.read 阶段抛 EIO 时返回 error 且必定关闭文件句柄。
+      let closedAfterReadError = false;
+      const readErrorResult = await readTranscriptFirstUserPreview(tTransient, {
+        openFile: (async () => ({
+          async stat() {
+            return { isFile: () => true, size: 128 };
+          },
+          async read() {
+            const err = Object.assign(new Error("simulated EIO"), { code: "EIO" });
+            throw err;
+          },
+          async close() {
+            closedAfterReadError = true;
+          },
+        })) as unknown as typeof open,
+      });
+      expect(readErrorResult.kind).toBe("error");
+      expect(closedAfterReadError).toBe(true);
+
+      // 2) 通过真实 readTranscriptFirstUserPreview 路径验证：首次 EMFILE 失败不写入缓存，同 revision 二次刷新立即恢复；
+      //    同时验证成功读取但无正文（s-empty）在同 revision 下仍命中缓存不再重读。
+      let failTransientOnce = true;
+      const readCalls: string[] = [];
+      const transcriptPaths = new Map<string, string>([
+        ["s-transient", tTransient],
+        ["s-empty", tEmpty],
+        ["s-chmod", tChmod],
+      ]);
+      const summaries: AcpSessionSummary[] = [
+        { sessionId: "s-transient", cwd: ws, title: "EMFILE 回退标题", updatedAt: "2026-12-04T12:00:03Z" },
+        { sessionId: "s-empty", cwd: ws, title: "无正文回退标题", updatedAt: "2026-12-04T12:00:02Z" },
+        { sessionId: "s-chmod", cwd: ws, title: "EACCES 回退标题", updatedAt: "2026-12-04T12:00:01Z" },
+      ];
+      const backend: AgySessionBackend = {
+        async listSummaries() {
+          return { summaries, listMeta: { schemaVersion: 1, complete: true, sources: ["cli"] } };
+        },
+        async loadReplay() {
+          throw new Error("thread/list must not trigger loadReplay");
+        },
+        async resolveSessionOrigin() {
+          return "cli";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision(sessionId) {
+          const p = transcriptPaths.get(sessionId);
+          if (!p) return undefined;
+          const info = await stat(p);
+          return {
+            signature: `t:${p}:${info.size}:${Math.floor(info.mtimeMs)}`,
+            mtimeMs: info.mtimeMs,
+            transcriptPath: p,
+          };
+        },
+        async readTranscriptFirstUserPreview(transcriptPath) {
+          readCalls.push(transcriptPath);
+          if (transcriptPath === tTransient && failTransientOnce) {
+            failTransientOnce = false;
+            return readTranscriptFirstUserPreview(transcriptPath, {
+              openFile: (async () => {
+                throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+              }) as unknown as typeof open,
+            });
+          }
+          return readTranscriptFirstUserPreview(transcriptPath);
+        },
+      };
+
+      const overlay = new AgyOverlay(path.join(tmp, "overlay.json"));
+      const catalog = new AgyCatalog({ backend, git: new GitRepoIndex(), overlay }, 0);
+      const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
+
+      const canTestChmodEacces = process.platform !== "win32" && (typeof process.getuid !== "function" || process.getuid() !== 0);
+      const revBeforeChmod = await backend.diskRevision?.("s-chmod", "cli");
+      if (canTestChmodEacces) {
+        await chmod(tChmod, 0o000);
+      }
+
+      const first = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
+      expect(first.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
+        { id: "s-transient", preview: "EMFILE 回退标题" },
+        { id: "s-empty", preview: "无正文回退标题" },
+        {
+          id: "s-chmod",
+          preview: canTestChmodEacces ? "EACCES 回退标题" : "chmod EACCES 恢复后的原生正文",
+        },
+      ]);
+      expect(readCalls).toEqual([tTransient, tEmpty, tChmod]);
+
+      if (canTestChmodEacces) {
+        await chmod(tChmod, 0o644);
+        const revAfterChmod = await backend.diskRevision?.("s-chmod", "cli");
+        expect(revAfterChmod?.signature).toBe(revBeforeChmod?.signature);
+      }
+
+      // 第二次列表（同一 revision）：s-transient（以及 s-chmod）重新尝试并恢复原生正文；s-empty 命中缓存不重读。
+      readCalls.length = 0;
+      const second = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
+      expect(second.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
+        { id: "s-transient", preview: "临时 IO 失败恢复后的原生首条正文" },
+        { id: "s-empty", preview: "无正文回退标题" },
+        { id: "s-chmod", preview: "chmod EACCES 恢复后的原生正文" },
+      ]);
+      expect(readCalls).toEqual(canTestChmodEacces ? [tTransient, tChmod] : [tTransient]);
+
+      // 第三次列表（同一 revision）：全部成功结果已缓存，不再触发任何读取。
+      readCalls.length = 0;
+      const third = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
+      expect(third.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
+        { id: "s-transient", preview: "临时 IO 失败恢复后的原生首条正文" },
+        { id: "s-empty", preview: "无正文回退标题" },
+        { id: "s-chmod", preview: "chmod EACCES 恢复后的原生正文" },
+      ]);
+      expect(readCalls).toEqual([]);
+    } finally {
+      await chmod(tChmod, 0o644).catch(() => {});
       await rm(tmp, { recursive: true, force: true });
     }
   });

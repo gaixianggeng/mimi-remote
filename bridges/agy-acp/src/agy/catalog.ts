@@ -30,6 +30,7 @@ import {
   snapshotTranscriptStateDetailed,
   type OwnTurnTranscriptWatermark,
   type TranscriptActivityInfo,
+  type TranscriptFirstUserPreviewResult,
   type TranscriptSnapshotResult,
   type TranscriptTurnSnapshot,
 } from "./transcript.ts";
@@ -127,7 +128,7 @@ export interface AgySessionBackend {
     running: boolean,
     holderActive: boolean,
   ): Promise<Turn[]>;
-  readTranscriptFirstUserPreview?(transcriptPath: string): Promise<string | null>;
+  readTranscriptFirstUserPreview?(transcriptPath: string): Promise<TranscriptFirstUserPreviewResult>;
 }
 
 async function statSizeAndMtime(targetPath: string | undefined): Promise<{ size: number; mtimeMs: number } | undefined> {
@@ -507,13 +508,16 @@ export class AgyCatalog {
     if (!reader) {
       return record.preview;
     }
-    let extracted: string | null = null;
+    let result: TranscriptFirstUserPreviewResult;
     try {
-      const raw = await reader(meta.transcriptPath);
-      extracted = raw?.trim() || null;
+      result = await reader(meta.transcriptPath);
     } catch {
       return record.preview;
     }
+    if (result.kind === "error") {
+      return record.preview;
+    }
+    const extracted = result.kind === "found" ? result.preview.trim() || null : null;
     this.previewCache.delete(record.id);
     if (this.previewCache.size >= TRANSCRIPT_PREVIEW_CACHE_LIMIT) {
       const oldestKey = this.previewCache.keys().next().value;
