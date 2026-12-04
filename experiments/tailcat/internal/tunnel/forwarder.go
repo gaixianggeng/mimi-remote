@@ -58,15 +58,18 @@ func StartForwarder(ctx context.Context, config ForwarderConfig) (*Forwarder, er
 	if err != nil {
 		return nil, err
 	}
+	observer := &startupProbeObserver{}
 	newClient := func() tunnelClient {
 		return &tailcat.Client{Server: tailcat.Addr(config.Address), Key: privateKey, Logf: logger.Discard}
 	}
-	client := newClient()
+	client := &tailcat.Client{Server: tailcat.Addr(config.Address), Key: privateKey, Logf: observer.logf}
 	pingContext, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if _, err := client.Ping(pingContext); err != nil {
+	_, pingErr := client.Ping(pingContext)
+	observer.stop()
+	if pingErr != nil {
 		client.Close()
-		return nil, fmt.Errorf("连接 Tailcat 服务端：%w", err)
+		return nil, observer.classify(pingErr)
 	}
 
 	listener, err := net.Listen("tcp", config.ListenAddr)

@@ -467,6 +467,299 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         )
     }
 
+    func testConnectionFailureDiagnosisDistinguishesDeviceVPNRelayAndComputer() {
+        let savedNotice = L10n.text("ui.the_connection_credentials_have_been_saved_safely_but")
+
+        let relayWithVPN = TailcatConnectionFailure(
+            id: UUID(),
+            occurredAt: Date(),
+            stage: .tunnelStart,
+            reason: .timeout,
+            network: .wifi,
+            cause: .relayUnreachable,
+            vpnOrProxyActive: true
+        )
+        let vpnDiagnosis = ConnectionFailureGuidance.diagnosis(
+            from: savedNotice,
+            route: .customTailcat,
+            tailcatExperimentEnabled: true,
+            latestTailcatFailure: relayWithVPN,
+            networkEnvironment: TailcatNetworkEnvironment(kind: .wifi, vpnOrProxyActive: true)
+        )
+        XCTAssertEqual(
+            vpnDiagnosis.summary,
+            L10n.text("ui.connection_diagnosis_relay_unreachable_vpn_proxy")
+        )
+        XCTAssertEqual(vpnDiagnosis.steps.map(\.status), [.warning, .failed, .unknown])
+        XCTAssertTrue(relayWithVPN.redactedLine.contains("cause=relay_unreachable"))
+        XCTAssertTrue(relayWithVPN.redactedLine.contains("vpn_proxy=true"))
+
+        let relayWithoutVPN = TailcatConnectionFailure(
+            id: UUID(),
+            occurredAt: Date(),
+            stage: .tunnelStart,
+            reason: .timeout,
+            network: .wifi,
+            cause: .relayUnreachable,
+            vpnOrProxyActive: false
+        )
+        let noVPNDiagnosis = ConnectionFailureGuidance.diagnosis(
+            from: savedNotice,
+            route: .customTailcat,
+            tailcatExperimentEnabled: true,
+            latestTailcatFailure: relayWithoutVPN,
+            networkEnvironment: TailcatNetworkEnvironment(kind: .wifi, vpnOrProxyActive: false)
+        )
+        XCTAssertEqual(
+            noVPNDiagnosis.summary,
+            L10n.text("ui.connection_diagnosis_relay_unreachable")
+        )
+        XCTAssertEqual(noVPNDiagnosis.steps.map(\.status), [.ok, .failed, .unknown])
+
+        let peerFailure = TailcatConnectionFailure(
+            id: UUID(),
+            occurredAt: Date(),
+            stage: .tunnelStart,
+            reason: .timeout,
+            network: .wifi,
+            cause: .peerUnreachable,
+            vpnOrProxyActive: false
+        )
+        let peerDiagnosis = ConnectionFailureGuidance.diagnosis(
+            from: savedNotice,
+            route: .customTailcat,
+            tailcatExperimentEnabled: true,
+            latestTailcatFailure: peerFailure
+        )
+        XCTAssertEqual(
+            peerDiagnosis.summary,
+            L10n.text("ui.connection_diagnosis_peer_unreachable")
+        )
+        XCTAssertEqual(peerDiagnosis.steps.map(\.status), [.ok, .ok, .failed])
+
+        let serviceFailure = TailcatConnectionFailure(
+            id: UUID(),
+            occurredAt: Date(),
+            stage: .preflight,
+            reason: .network,
+            network: .wifi,
+            cause: .hostServiceUnavailable,
+            vpnOrProxyActive: false
+        )
+        let serviceDiagnosis = ConnectionFailureGuidance.diagnosis(
+            from: savedNotice,
+            route: .customTailcat,
+            tailcatExperimentEnabled: true,
+            latestTailcatFailure: serviceFailure
+        )
+        XCTAssertEqual(
+            serviceDiagnosis.summary,
+            L10n.text("ui.connection_diagnosis_host_service_unavailable")
+        )
+        XCTAssertEqual(serviceDiagnosis.steps.map(\.status), [.ok, .ok, .failed])
+
+        let offlineDiagnosis = ConnectionFailureGuidance.diagnosis(
+            from: savedNotice,
+            route: .customTailcat,
+            tailcatExperimentEnabled: true,
+            networkEnvironment: TailcatNetworkEnvironment(kind: .none, vpnOrProxyActive: false)
+        )
+        XCTAssertEqual(
+            offlineDiagnosis.summary,
+            L10n.text("ui.connection_diagnosis_no_network")
+        )
+        XCTAssertEqual(offlineDiagnosis.steps.map(\.status), [.failed, .unknown, .unknown])
+
+        let terminalDiagnosis = ConnectionFailureGuidance.diagnosis(
+            from: savedNotice,
+            route: .customTailcat,
+            activeTermination: .credentialsInvalid,
+            tailcatExperimentEnabled: true,
+            latestTailcatFailure: relayWithVPN
+        )
+        XCTAssertEqual(terminalDiagnosis.summary, ConnectionTerminationStatus.credentialsInvalid.message)
+        XCTAssertTrue(terminalDiagnosis.steps.isEmpty)
+    }
+
+    func testSystemProxyAndTunnelDetectionHelper() {
+        XCTAssertFalse(TailcatNetworkKindReader.hasActiveSystemProxyOrTunnel(settings: nil))
+        XCTAssertFalse(TailcatNetworkKindReader.hasActiveSystemProxyOrTunnel(settings: [
+            "HTTPEnable": NSNumber(value: 0),
+            "__SCOPED__": ["en0": [:]],
+        ]))
+        XCTAssertTrue(TailcatNetworkKindReader.hasActiveSystemProxyOrTunnel(settings: [
+            "HTTPSEnable": NSNumber(value: 1),
+        ]))
+        XCTAssertTrue(TailcatNetworkKindReader.hasActiveSystemProxyOrTunnel(settings: [
+            "__SCOPED__": ["en0": [:], "utun9": [:]],
+        ]))
+    }
+
+    func testRouteRefreshWithReconnectRebuildsFailedTunnelAndUpdatesCause() async throws {
+        URLProtocol.registerClass(StubHealthURLProtocol.self)
+        defer { URLProtocol.unregisterClass(StubHealthURLProtocol.self) }
+
+        let suiteName = "ConnectionStatusReconciliationTests.Reconnect.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profile = ConnectionProfile(
+            id: "profile-reconnect",
+            displayName: "测试 Mac",
+            endpoint: "http://127.0.0.1:8787",
+            lastSuccessfulAt: nil,
+            installationID: "install-reconnect",
+            connectionRoute: .customTailcat
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("token-reconnect", profileID: profile.id)
+        try tokenStore.saveTailcatAddress("tailcat:free-addr", profileID: profile.id)
+        let store = AppStore(
+            defaults: defaults,
+            tokenStore: tokenStore,
+            prefersLocalConnection: false,
+            routeProbe: { _, _, _ in },
+            routeVersionProbe: { _, _, _ in
+                VersionResponse(
+                    name: "agentd",
+                    version: "0.1.0",
+                    installationID: "install-reconnect",
+                    deviceName: "测试 Mac"
+                )
+            }
+        )
+
+        let runtime = TailcatExperimentRuntimeStub(startResults: [
+            .failure(.relayUnreachable),
+            .failure(.peerUnreachable),
+            .success("http://127.0.0.1:49152"),
+        ])
+        let controller = TailcatExperimentController(
+            appStore: store,
+            defaults: defaults,
+            tokenStore: tokenStore,
+            runtime: runtime,
+            bridge: TailcatExperimentBridgeAdapter(
+                isAvailable: true,
+                generatePrivateKey: { "privkey:stub" },
+                publicKey: { _ in "nodekey:stub" }
+            ),
+            networkEnvironment: {
+                TailcatNetworkEnvironment(kind: .wifi, vpnOrProxyActive: true)
+            }
+        )
+
+        let initialReady = await controller.prepareRoute(appStore: store)
+        XCTAssertFalse(initialReady)
+        XCTAssertEqual(
+            controller.activeFailure(for: profile.id)?.resolvedCause,
+            TailcatConnectionFailure.Cause.relayUnreachable
+        )
+        XCTAssertEqual(controller.activeFailure(for: profile.id)?.vpnOrProxyActive, true)
+
+        // 第一次点刷新：重建仍失败，但归因更新为 peer_unreachable，不被 route_probe 覆盖。
+        let failedRefresh = await controller.refreshPathDiagnostic(
+            appStore: store,
+            reconnectIfNeeded: true
+        )
+        XCTAssertEqual(failedRefresh?.succeeded, false)
+        XCTAssertEqual(
+            controller.activeFailure(for: profile.id)?.resolvedCause,
+            TailcatConnectionFailure.Cause.peerUnreachable
+        )
+
+        // 第二次点刷新：重建成功，discoPing 与 health 通过并清除活跃失败记录、恢复连接状态。
+        let recoveredRefresh = await controller.refreshPathDiagnostic(
+            appStore: store,
+            reconnectIfNeeded: true
+        )
+        XCTAssertEqual(recoveredRefresh?.succeeded, true)
+        XCTAssertEqual(recoveredRefresh?.requestSucceeded, true)
+        XCTAssertEqual(store.tailcatExperimentEndpoint, "http://127.0.0.1:49152")
+        XCTAssertTrue(store.connectionStatus.isConnected)
+        XCTAssertNil(controller.activeFailure(for: profile.id))
+    }
+
+    func testLoopbackOnlyTailcatProfileDoesNotDegradeToLANOnToggle() async throws {
+        let suiteName = "ConnectionStatusReconciliationTests.LoopbackRoute.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profile = ConnectionProfile(
+            id: "profile-loopback",
+            displayName: "测试 Mac",
+            endpoint: "http://127.0.0.1:8787",
+            hostDeviceName: "测试 Mac",
+            lastSuccessfulAt: nil,
+            installationID: "install-loopback",
+            connectionRoute: .customTailcat
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("token-loopback", profileID: profile.id)
+        try tokenStore.saveTailcatAddress("tailcat:loopback-addr", profileID: profile.id)
+        let store = AppStore(defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: false)
+
+        let runtime = TailcatExperimentRuntimeStub(startResults: [.failure(.relayUnreachable)])
+        let controller = TailcatExperimentController(
+            appStore: store,
+            defaults: defaults,
+            tokenStore: tokenStore,
+            runtime: runtime,
+            bridge: TailcatExperimentBridgeAdapter(
+                isAvailable: true,
+                generatePrivateKey: { "privkey:stub" },
+                publicKey: { _ in "nodekey:stub" }
+            )
+        )
+
+        _ = await controller.setEnabled(false, appStore: store)
+        XCTAssertEqual(store.activeConnectionProfile?.connectionRoute, .customTailcat)
+        XCTAssertEqual(store.activeConnectionProfile?.displayName, "测试 Mac")
+
+        // 模拟历史版本已误落盘为 lan 的回环档案：重新开启即使建连失败也应立即修复为 customTailcat。
+        try store.setActiveConnectionProfileRoute(.lan)
+        XCTAssertEqual(store.activeConnectionProfile?.connectionRoute, .lan)
+        let enabled = await controller.setEnabled(true, appStore: store)
+        XCTAssertFalse(enabled)
+        XCTAssertEqual(store.activeConnectionProfile?.connectionRoute, .customTailcat)
+    }
+
+    func testConnectionDiagnosisLocalizationKeysExistInBothLanguages() {
+        let keys = [
+            "ui.tailcat_failure_cause_no_network",
+            "ui.tailcat_failure_cause_relay_unreachable",
+            "ui.tailcat_failure_cause_peer_unreachable",
+            "ui.tailcat_failure_cause_host_service_unavailable",
+            "ui.tailcat_failure_vpn_proxy_badge",
+            "ui.connection_diagnosis_no_network",
+            "ui.connection_diagnosis_relay_unreachable_vpn_proxy",
+            "ui.connection_diagnosis_relay_unreachable",
+            "ui.connection_diagnosis_peer_unreachable",
+            "ui.connection_diagnosis_host_service_unavailable",
+            "ui.connection_check_step_device_network",
+            "ui.connection_check_step_relay_service",
+            "ui.connection_check_step_computer",
+            "ui.connection_check_detail_online",
+            "ui.connection_check_detail_offline",
+            "ui.connection_check_detail_vpn_proxy",
+            "ui.connection_check_detail_connected",
+            "ui.connection_check_detail_unreachable",
+            "ui.connection_check_detail_unresponsive",
+            "ui.connection_check_detail_service_error",
+            "ui.connection_check_detail_not_reached",
+        ]
+        for key in keys {
+            XCTAssertNotEqual(L10n.text(key, language: .english), key)
+            XCTAssertNotEqual(L10n.text(key, language: .simplifiedChinese), key)
+        }
+    }
+
     private func makeDiagnostic(
         path: String,
         latencyMillis: Int? = nil,
@@ -499,4 +792,26 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
     }
+}
+
+private final class StubHealthURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.path == "/healthz"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let response = HTTPURLResponse(
+            url: request.url!,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(#"{"ok":true,"version":"0.1.0"}"#.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

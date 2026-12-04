@@ -296,6 +296,8 @@ final class TailcatExperimentController: ObservableObject {
     @Published private(set) var state: TailcatExperimentState
     @Published private(set) var diagnostics: [TailcatPathDiagnostic]
     @Published private(set) var connectionFailures: [TailcatConnectionFailure]
+    @Published private(set) var activeSessionFailure: TailcatConnectionFailure?
+    private var activeSessionFailureProfileID: String?
 
     private struct PendingPairing {
         let generation: UInt64
@@ -359,7 +361,7 @@ final class TailcatExperimentController: ObservableObject {
     private let managedConnectionEventReporter: (any ManagedConnectionEventReporting)?
     private let now: () -> Date
     private let appVersion: () -> String
-    private let networkKind: () -> TailcatConnectionFailure.NetworkKind
+    private let networkEnvironment: () -> TailcatNetworkEnvironment
     private var generation: UInt64 = 0
     private var preparationTask: RoutePreparation?
 #if DEBUG
@@ -383,7 +385,8 @@ final class TailcatExperimentController: ObservableObject {
             Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
                 ?? "unknown"
         },
-        networkKind: (() -> TailcatConnectionFailure.NetworkKind)? = nil
+        networkKind: (() -> TailcatConnectionFailure.NetworkKind)? = nil,
+        networkEnvironment: (() -> TailcatNetworkEnvironment)? = nil
     ) {
         let available = bridge.isAvailable
         let savedEnabled = defaults.bool(forKey: Self.enabledKey)
@@ -440,12 +443,16 @@ final class TailcatExperimentController: ObservableObject {
         self.managedConnectionEventReporter = managedConnectionEventReporter
         self.now = now
         self.appVersion = appVersion
-        if let networkKind {
-            self.networkKind = networkKind
+        if let networkEnvironment {
+            self.networkEnvironment = networkEnvironment
+        } else if let networkKind {
+            self.networkEnvironment = {
+                TailcatNetworkEnvironment(kind: networkKind(), vpnOrProxyActive: false)
+            }
         } else {
             // 在这里就启动监听：路径回调是异步的，等到第一次失败才启动，那条记录只能是 unknown。
             let reader = TailcatNetworkKindReader.shared
-            self.networkKind = { reader.current }
+            self.networkEnvironment = { reader.currentEnvironment }
         }
         address = savedAddress
         diagnostics = Self.loadDiagnostics(defaults: defaults)
@@ -471,6 +478,17 @@ final class TailcatExperimentController: ObservableObject {
 
     var isAvailable: Bool { bridge.isAvailable }
     var lastDiagnostic: TailcatPathDiagnostic? { diagnostics.first }
+    var currentNetworkEnvironment: TailcatNetworkEnvironment { networkEnvironment() }
+
+    func activeFailure(for profileID: String?) -> TailcatConnectionFailure? {
+        guard activeSessionFailureProfileID == profileID else { return nil }
+        return activeSessionFailure
+    }
+
+    func clearActiveSessionFailure() {
+        activeSessionFailure = nil
+        activeSessionFailureProfileID = nil
+    }
 
     // 兼容早期实验数据和测试入口。正式产品配对只从二维码写入地址。
     func setAddress(_ value: String) {
@@ -496,17 +514,14 @@ final class TailcatExperimentController: ObservableObject {
         generation &+= 1
         if !enabled {
             isEnabled = false
+            clearActiveSessionFailure()
             if appStore.activeConnectionProfileID == nil {
                 defaults.set(false, forKey: Self.enabledKey)
             } else {
                 defaults.removeObject(forKey: Self.enabledKey)
-                if let profile = appStore.activeConnectionProfile {
-                    try? appStore.setActiveConnectionProfileRoute(
-                        .configuredValue(
-                            endpoint: profile.endpoint,
-                            tailscaleDNSName: profile.tailscaleDNSName
-                        )
-                    )
+                // 回环占位地址（127.0.0.1）不是有效局域网线路；只有真实保存过回退线路时才改写档案。
+                if let fallbackRoute = appStore.savedFallbackConnectionRoute {
+                    try? appStore.setActiveConnectionProfileRoute(fallbackRoute)
                 }
             }
             pendingPairing = nil
@@ -535,6 +550,11 @@ final class TailcatExperimentController: ObservableObject {
         isEnabled = true
         if appStore.activeConnectionProfileID == nil {
             defaults.set(true, forKey: Self.enabledKey)
+        } else if let profile = appStore.activeConnectionProfile,
+                  !profile.connectionRoute.usesTailcat,
+                  HostConnectionEndpointPolicy.isLoopbackEndpoint(profile.endpoint) {
+            // 历史上误落盘为 lan 的回环档案应立即修复回内置连接，避免建连失败后重启继续误连本机 127.0.0.1。
+            try? appStore.setActiveConnectionProfileRoute(.customTailcat)
         }
         let ready = await prepareRoute(appStore: appStore)
         if ready {
@@ -796,6 +816,7 @@ final class TailcatExperimentController: ObservableObject {
                 }
                 appStore.setTailcatExperimentEndpoint(endpoint)
                 state = .connected(endpoint: endpoint)
+                clearActiveSessionFailure()
                 if refreshPathDiagnosticAfterPreparation {
                     Task {
                         await refreshPathDiagnostic(
@@ -1340,6 +1361,7 @@ final class TailcatExperimentController: ObservableObject {
         appStore.setTailcatExperimentEndpoint(pendingPairing.localEndpoint)
         appStore.setTailcatExperimentModeEnabled(true)
         state = .connected(endpoint: pendingPairing.localEndpoint)
+        clearActiveSessionFailure()
         Task {
             await refreshPathDiagnostic(
                 appStore: appStore,
@@ -1514,13 +1536,53 @@ final class TailcatExperimentController: ObservableObject {
     func refreshPathDiagnostic(
         appStore: AppStore? = nil,
         reportManagedConnectionEvent: Bool = false,
-        connectionStartedAt: Date? = nil
+        connectionStartedAt: Date? = nil,
+        reconnectIfNeeded: Bool = false
     ) async -> TailcatPathDiagnostic? {
         guard isEnabled else { return nil }
         let capturedGeneration = generation
-        let scope = appStore.map(ConnectionProbeScope.init)
+        let initialHostScope = appStore?.activeHostScope
+        var scope = appStore.map(ConnectionProbeScope.init)
         func isCurrent() -> Bool {
             !Task.isCancelled && generation == capturedGeneration && appStore.map(ConnectionProbeScope.init) == scope
+        }
+        var rebuiltRoute = false
+        if reconnectIfNeeded, let appStore, await runtime.currentEndpoint() == nil {
+            rebuiltRoute = await prepareRoute(
+                appStore: appStore,
+                forceRestart: false,
+                refreshPathDiagnosticAfterPreparation: false
+            )
+            // 重建成功后会发布新本地端点并推进 connectionGeneration，只要仍属同一台电脑与同一代次，
+            // 就需要采用新 scope 继续后续 discoPing 与 health 探测。
+            guard !Task.isCancelled,
+                  generation == capturedGeneration,
+                  appStore.activeHostScope == initialHostScope else {
+                return nil
+            }
+            scope = ConnectionProbeScope(appStore)
+            if !rebuiltRoute {
+                let diagnostic = TailcatPathDiagnostic(
+                    id: UUID(),
+                    checkedAt: now(),
+                    path: "failed",
+                    latencyMillis: nil,
+                    derpRegionCode: nil,
+                    succeeded: false,
+                    requestLatencyMillis: nil,
+                    requestSucceeded: false
+                )
+                diagnostics.insert(diagnostic, at: 0)
+                diagnostics = Array(diagnostics.prefix(10))
+                if let encoded = try? JSONEncoder().encode(diagnostics) {
+                    defaults.set(encoded, forKey: Self.diagnosticsKey)
+                }
+                if case .failed(let failureMessage) = state {
+                    appStore.connectionStatus = .failed(failureMessage)
+                    appStore.lastError = failureMessage
+                }
+                return diagnostic
+            }
         }
         var path = "failed"
         var latencyMillis: Int?
@@ -1559,6 +1621,12 @@ final class TailcatExperimentController: ObservableObject {
             }
         }
         guard isCurrent() else { return nil }
+        if pathSucceeded && requestSucceeded != false {
+            clearActiveSessionFailure()
+            if rebuiltRoute, let appStore, !appStore.connectionStatus.isConnected {
+                _ = await appStore.preflightConnection(force: true)
+            }
+        }
         let diagnostic = TailcatPathDiagnostic(
             id: UUID(),
             checkedAt: Date(),
@@ -1600,13 +1668,33 @@ final class TailcatExperimentController: ObservableObject {
     /// 失败记录是旁路诊断：不改变连接状态，也不上报到任何服务。
     func recordConnectionFailure(stage: TailcatConnectionFailure.Stage, error: Error?) {
         guard !Task.isCancelled, TailcatConnectionFailure.shouldRecord(error) else { return }
+        let environment = networkEnvironment()
+        let reason = TailcatConnectionFailure.Reason(error: error)
+        let cause = TailcatConnectionFailure.Cause(
+            stage: stage,
+            reason: reason,
+            network: environment.kind,
+            error: error
+        )
         let failure = TailcatConnectionFailure(
             id: UUID(),
             occurredAt: now(),
             stage: stage,
-            reason: TailcatConnectionFailure.Reason(error: error),
-            network: networkKind()
+            reason: reason,
+            network: environment.kind,
+            cause: cause,
+            vpnOrProxyActive: environment.vpnOrProxyActive
         )
+        let currentProfileID = appStore?.activeConnectionProfileID
+        let shouldPreserveEarlierTunnelFailure =
+            (stage == .routeProbe || stage == .requestProbe)
+            && cause == .unknown
+            && activeSessionFailureProfileID == currentProfileID
+            && activeSessionFailure?.stage == .tunnelStart
+        if !shouldPreserveEarlierTunnelFailure {
+            activeSessionFailure = failure
+            activeSessionFailureProfileID = currentProfileID
+        }
         connectionFailures = Array(([failure] + connectionFailures).prefix(TailcatConnectionFailureLog.capacity))
         TailcatConnectionFailureLog.save(connectionFailures, defaults: defaults)
     }

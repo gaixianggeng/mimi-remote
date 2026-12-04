@@ -8814,6 +8814,193 @@
         }
       }
     },
+    "ui.connection_check_detail_connected": {
+      "comment": "Short step status detail when relay is reachable.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已连通"
+          }
+        }
+      }
+    },
+    "ui.connection_check_detail_not_reached": {
+      "comment": "Short step status detail when check stopped before this stage.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not reached"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未到达"
+          }
+        }
+      }
+    },
+    "ui.connection_check_detail_offline": {
+      "comment": "Short step status detail when device is offline.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Offline"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未联网"
+          }
+        }
+      }
+    },
+    "ui.connection_check_detail_online": {
+      "comment": "Short step status detail when device network is healthy.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OK"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正常"
+          }
+        }
+      }
+    },
+    "ui.connection_check_detail_service_error": {
+      "comment": "Short step status detail when computer service returned an error.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Service error"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务异常"
+          }
+        }
+      }
+    },
+    "ui.connection_check_detail_unreachable": {
+      "comment": "Short step status detail when relay is unreachable.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unreachable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不可达"
+          }
+        }
+      }
+    },
+    "ui.connection_check_detail_unresponsive": {
+      "comment": "Short step status detail when computer did not respond.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No response"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未响应"
+          }
+        }
+      }
+    },
+    "ui.connection_check_detail_vpn_proxy": {
+      "comment": "Short step status detail when VPN or proxy is active.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VPN/Proxy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开 VPN/代理"
+          }
+        }
+      }
+    },
+    "ui.connection_check_step_computer": {
+      "comment": "Step label in connection failure diagnosis strip.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑端"
+          }
+        }
+      }
+    },
+    "ui.connection_check_step_device_network": {
+      "comment": "Step label in connection failure diagnosis strip.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Device"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机网络"
+          }
+        }
+      }
+    },
+    "ui.connection_check_step_relay_service": {
+      "comment": "Step label in connection failure diagnosis strip.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中转服务"
+          }
+        }
+      }
+    },
     "ui.connection_conditional_tailscale_guidance": {
       "comment": "Conditional connection failure guidance when the connection route is unknown.",
       "localizations": {
@@ -8878,6 +9065,91 @@
           "stringUnit": {
             "state": "translated",
             "value": "连接凭据已安全保存，但暂时无法加载项目和会话。请确认电脑上的 Mimi Remote 正在运行且两端网络连接正常后重试，无需重新扫码。"
+          }
+        }
+      }
+    },
+    "ui.connection_diagnosis_host_service_unavailable": {
+      "comment": "Actionable guidance when the tunnel reaches the computer but agentd fails health or preflight requests.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reached your computer, but the Mimi Remote service is temporarily unavailable. Check its status or restart it from your computer's menu bar, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已连上电脑，但电脑端 Mimi Remote 服务暂时不可用。请在电脑菜单栏检查服务状态或重启后重试。"
+          }
+        }
+      }
+    },
+    "ui.connection_diagnosis_no_network": {
+      "comment": "Actionable guidance when the iOS device has no network connection.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This device is offline. Check your Wi-Fi or cellular connection and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前设备未连接网络，请检查 Wi-Fi 或蜂窝网络后重试。"
+          }
+        }
+      }
+    },
+    "ui.connection_diagnosis_peer_unreachable": {
+      "comment": "Actionable guidance when the relay is reachable but the computer does not reply.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your device reached the relay service, but the computer did not respond. Confirm the computer is awake, online, and running Mimi Remote."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机与中转服务连接正常，但未收到电脑回应。请确认电脑未休眠、网络连接正常，且电脑上的 Mimi Remote 正在运行。"
+          }
+        }
+      }
+    },
+    "ui.connection_diagnosis_relay_unreachable": {
+      "comment": "Actionable guidance when the relay server is unreachable without an active VPN or proxy.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot reach the relay service from this device. Check your local network or switch relay services, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机暂时无法连上中转服务，请检查当前设备网络环境或切换中转服务后重试。"
+          }
+        }
+      }
+    },
+    "ui.connection_diagnosis_relay_unreachable_vpn_proxy": {
+      "comment": "Actionable guidance when the relay server is unreachable while a VPN or proxy is active.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cannot reach the relay service from this device. A VPN or network proxy is active—try disabling it or routing the relay domain directly, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本机暂时无法连上中转服务。检测到当前开启了 VPN 或网络代理，建议尝试关闭代理（或将中转域名设为直连）后重试。"
           }
         }
       }
@@ -14506,6 +14778,23 @@
         }
       }
     },
+    "ui.file_preview_agy_styles_unavailable": {
+      "comment": "Shown above an interactive agy HTML artifact when its stylesheet runtime could not load.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview styles couldn’t load. The preview may look different."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览样式加载失败，页面显示可能与原样式不同。"
+          }
+        }
+      }
+    },
     "ui.file_preview_allow_desktop_on_mac": {
       "comment": "File preview error shown when macOS blocks Desktop access for agentd.",
       "localizations": {
@@ -14638,23 +14927,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "该文件已不存在或已移动。请刷新后重试。"
-          }
-        }
-      }
-    },
-    "ui.file_preview_agy_styles_unavailable": {
-      "comment": "Shown above an interactive agy HTML artifact when its stylesheet runtime could not load.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Preview styles couldn’t load. The preview may look different."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "预览样式加载失败，页面显示可能与原样式不同。"
           }
         }
       }
@@ -16863,85 +17135,205 @@
     "ui.host_switch_a11y_before": {
       "comment": "VoiceOver segment describing the previous computer and its connection method without visual middle dots.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Before, %1$@, %2$@." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "之前，%1$@，%2$@。" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Before, %1$@, %2$@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "之前，%1$@，%2$@。"
+          }
+        }
       }
     },
     "ui.host_switch_a11y_before_still_connected": {
       "comment": "VoiceOver segment describing the previous computer, its connection method, and that it is still connected.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Before, %1$@, %2$@, still connected." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "之前，%1$@，%2$@，仍在使用。" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Before, %1$@, %2$@, still connected."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "之前，%1$@，%2$@，仍在使用。"
+          }
+        }
       }
     },
     "ui.host_switch_a11y_pair": {
       "comment": "Joins the this-time and before VoiceOver segments in language-appropriate spacing.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "%1$@ %2$@" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%1$@%2$@" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@ %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@%2$@"
+          }
+        }
       }
     },
     "ui.host_switch_a11y_this_time": {
       "comment": "VoiceOver segment describing the connection method used this time.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "This time, %@." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "这次，%@。" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This time, %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这次，%@。"
+          }
+        }
       }
     },
     "ui.host_switch_a11y_this_time_failed": {
       "comment": "VoiceOver segment describing a failed reachability connection attempt this time.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "This time, %@, didn't connect." } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "这次，%@，没连上。" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This time, %@, didn't connect."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这次，%@，没连上。"
+          }
+        }
       }
     },
     "ui.host_switch_attempt_failed": {
       "comment": "Line showing the connection method tried this time when a reachability failure occurred.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "This time: %@, didn't connect" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "这次：%@，没连上" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This time: %@, didn't connect"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这次：%@，没连上"
+          }
+        }
       }
     },
     "ui.host_switch_before": {
       "comment": "Line showing the previous computer name and its connection method.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Before: %1$@ · %2$@" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "之前：%1$@ · %2$@" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Before: %1$@ · %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "之前：%1$@ · %2$@"
+          }
+        }
       }
     },
     "ui.host_switch_before_still_connected": {
       "comment": "Line showing the previous computer name, its connection method, and that its connection is verified still active.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Before: %1$@ · %2$@, still connected" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "之前：%1$@ · %2$@，仍在使用" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Before: %1$@ · %2$@, still connected"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "之前：%1$@ · %2$@，仍在使用"
+          }
+        }
       }
     },
     "ui.host_switch_completed": {
       "comment": "Confirms selection of the target computer after the connection switch is committed.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Switched to %@" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已切换到 %@" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switched to %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已切换到 %@"
+          }
+        }
       }
     },
     "ui.host_switch_failed_title": {
       "comment": "Title when switching to the target computer fails.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Couldn't switch to %@" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "没能切换到 %@" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't switch to %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没能切换到 %@"
+          }
+        }
       }
     },
     "ui.host_switch_method_not_recorded": {
       "comment": "Fallback label when a computer's connection method is not recorded.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Method not recorded" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "方式未记录" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Method not recorded"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "方式未记录"
+          }
+        }
       }
     },
     "ui.host_switch_this_time": {
       "comment": "Line showing the connection method used or attempted this time.",
       "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "This time: %@" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "这次：%@" } }
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This time: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这次：%@"
+          }
+        }
       }
     },
     "ui.hosting_service": {
@@ -39701,6 +40093,74 @@
         }
       }
     },
+    "ui.tailcat_failure_cause_host_service_unavailable": {
+      "comment": "Connection failure cause when the tunnel is up but the computer service fails requests.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer service error"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑服务异常"
+          }
+        }
+      }
+    },
+    "ui.tailcat_failure_cause_no_network": {
+      "comment": "Connection failure cause when the device is offline.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No network"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未联网"
+          }
+        }
+      }
+    },
+    "ui.tailcat_failure_cause_peer_unreachable": {
+      "comment": "Connection failure cause when the relay is reachable but the computer does not respond.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Computer unresponsive"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑未响应"
+          }
+        }
+      }
+    },
+    "ui.tailcat_failure_cause_relay_unreachable": {
+      "comment": "Connection failure cause when the device cannot reach the relay server.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relay unreachable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中转不可达"
+          }
+        }
+      }
+    },
     "ui.tailcat_failure_network_cellular": {
       "comment": "Device network type when the connection failed.",
       "localizations": {
@@ -39969,6 +40429,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "建立隧道"
+          }
+        }
+      }
+    },
+    "ui.tailcat_failure_vpn_proxy_badge": {
+      "comment": "Badge indicating a VPN or network proxy was active when a connection failed.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "VPN/Proxy"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开 VPN/代理"
           }
         }
       }

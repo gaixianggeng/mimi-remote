@@ -1529,7 +1529,10 @@ struct TailcatExperimentSettingsView: View {
                     Task {
                         isRefreshingRoute = true
                         defer { isRefreshingRoute = false }
-                        _ = await controller.refreshPathDiagnostic(appStore: appStore)
+                        _ = await controller.refreshPathDiagnostic(
+                            appStore: appStore,
+                            reconnectIfNeeded: true
+                        )
                     }
                 }
                 .settingsRow()
