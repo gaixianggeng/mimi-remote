@@ -11,9 +11,12 @@ export type AdapterThread = Thread & {
   canAcceptDirectInput: boolean;
   cwdMissing?: boolean;
   claudeOwner?: Record<string, unknown>;
+  /** 仅用于 Go 网关全局搜索与适配器本地过滤对齐的内部字段，不透传给客户端。 */
+  searchPreview?: string;
 };
 
-export type AgyThreadListResponse = ThreadListResponse & {
+export type AgyThreadListResponse = Omit<ThreadListResponse, "data"> & {
+  data: AdapterThread[];
   listMeta: AgyThreadListMeta;
 };
 
@@ -39,6 +42,7 @@ export function toThread(
   record: SessionRecord,
   turns: Turn[] = [],
   live: LiveState = { canAcceptDirectInput: true },
+  searchPreview?: string,
 ): AdapterThread {
   return {
     id: record.id,
@@ -72,6 +76,7 @@ export function toThread(
     canAcceptDirectInput: record.cwdMissing ? false : live.canAcceptDirectInput,
     cwdMissing: Boolean(record.cwdMissing || live.cwdMissing),
     ...(live.claudeOwner ? { claudeOwner: live.claudeOwner } : {}),
+    ...(searchPreview !== undefined ? { searchPreview } : {}),
   };
 }
 
@@ -173,7 +178,12 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
             liveStateOf(record.id),
             catalog.resolveListPreview(record),
           ]);
-          return toThread(preview === record.preview ? record : { ...record, preview }, [], live);
+          return toThread(
+            preview === record.preview ? record : { ...record, preview },
+            [],
+            live,
+            record.preview,
+          );
         }),
       );
 

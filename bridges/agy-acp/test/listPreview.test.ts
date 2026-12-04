@@ -895,9 +895,7 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       expect(extractTranscriptUserPreviewText(unclosedSettingsWithSample)).toBe("");
       expect(extractTranscriptUserPreviewText(unwrappedBeforeUnclosedMeta)).toBe("");
       expect(extractTranscriptUserPreviewText(metaBeforeTopLevelRequest)).toBe("");
-      expect(extractTranscriptUserPreviewText(topLevelRequestMentioningMetaTag)).toBe(
-        "请修复 <ADDITIONAL_METADATA> 里的标签解析",
-      );
+      expect(extractTranscriptUserPreviewText(topLevelRequestMentioningMetaTag)).toBe("");
 
       // 1) 无包装真实正文 + 元数据内含 <USER_REQUEST> 示例 → 预览为真实正文。
       const tUnwrapped = path.join(tmp, "s-unwrapped-meta-sample.jsonl");
@@ -1911,8 +1909,8 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       expect(extractTranscriptUserPreviewText(plainWithIndentedBacktickFence)).toBe("");
       expect(extractTranscriptUserPreviewText(plainWithTildeFence)).toBe("");
 
-      // 读取器只看最早一条 content 为字符串的 USER_INPUT：跳过非 USER_INPUT 与非字符串 content，
-      // 但遇到歧义首条 USER_INPUT 后立刻返回 empty，不继续向后取第二条 USER_INPUT。
+      // 读取器只看最早一条 USER_INPUT：跳过非 USER_INPUT（如 CHECKPOINT），
+      // 遇到首条 USER_INPUT 即停止——content 缺失/非字符串或歧义结构一律返回 empty 回退标题，不继续向后扫描。
       const tSolR5Case1 = path.join(tmp, "s-solr5-1.jsonl");
       await writeFile(
         tSolR5Case1,
@@ -1955,10 +1953,7 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
 
       expect(await readTranscriptFirstUserPreview(tSolR5Case1)).toEqual({ kind: "empty" });
       expect(await readTranscriptFirstUserPreview(tSolR5Case2)).toEqual({ kind: "empty" });
-      expect(await readTranscriptFirstUserPreview(tCleanWrapped)).toEqual({
-        kind: "found",
-        preview: "帮我修 bug",
-      });
+      expect(await readTranscriptFirstUserPreview(tCleanWrapped)).toEqual({ kind: "empty" });
       expect(await readTranscriptFirstUserPreview(tCleanPlain)).toEqual({
         kind: "found",
         preview: "就是一句普通的话",
@@ -2011,13 +2006,245 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
         { id: "s-solr5-1", preview: "附件嵌套示例回退标题" },
         { id: "s-solr5-2", preview: "缩进围栏回退标题" },
-        { id: "s-clean-wrapped", preview: "帮我修 bug" },
+        { id: "s-clean-wrapped", preview: "干净包装标题" },
         { id: "s-clean-plain", preview: "就是一句普通的话" },
       ]);
       expect((await handlers.read({ threadId: "s-solr5-1" })).thread.preview).toBe("附件嵌套示例回退标题");
       expect((await handlers.read({ threadId: "s-solr5-2" })).thread.preview).toBe("缩进围栏回退标题");
-      expect((await handlers.read({ threadId: "s-clean-wrapped" })).thread.preview).toBe("帮我修 bug");
+      expect((await handlers.read({ threadId: "s-clean-wrapped" })).thread.preview).toBe("干净包装标题");
       expect((await handlers.read({ threadId: "s-clean-plain" })).thread.preview).toBe("就是一句普通的话");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("round 7 fixes: wrapped body ambiguity, stop on non-string first USER_INPUT, and unified searchPreview scope", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-round7-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      await mkdir(ws, { recursive: true });
+
+      // 1) 结构 A（<USER_REQUEST>...</USER_REQUEST>）正文内含保留标签、代码围栏行（含缩进/未闭合）或 @[Quote] 均回退标题。
+      const wrappedNestedMeta = [
+        "<USER_REQUEST>",
+        "正文开头",
+        "<ADDITIONAL_METADATA>",
+        "注入的元数据文本",
+        "</ADDITIONAL_METADATA>",
+        "</USER_REQUEST>",
+      ].join("\n");
+      const wrappedNestedSettings = "<USER_REQUEST>\n正文\n<user_settings_change>\nmodel\n</user_settings_change>\n</USER_REQUEST>";
+      const wrappedNestedCloseOnly = "<USER_REQUEST>\n正文\n</ADDITIONAL_METADATA>\n</USER_REQUEST>";
+      const wrappedIndentedUnclosedFence = [
+        "<USER_REQUEST>",
+        "正文开头",
+        "    ```xml",
+        "    <tag/>",
+        "</USER_REQUEST>",
+      ].join("\n");
+      const wrappedClosedBacktickFence = "<USER_REQUEST>\n正文\n```ts\nconst a = 1;\n```\n</USER_REQUEST>";
+      const wrappedIndentedTildeFence = "<USER_REQUEST>\n正文\n\t~~~sh\necho hi\n</USER_REQUEST>";
+      const wrappedQuotePlaceholder = "<USER_REQUEST>\n@[Quote] 帮我看这段\n</USER_REQUEST>";
+      const cleanWrapped =
+        "<USER_REQUEST>\n帮我修 `foo` 的 bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x\n</ADDITIONAL_METADATA>";
+
+      expect(extractTranscriptUserPreviewText(wrappedNestedMeta)).toBe("");
+      expect(extractTranscriptUserPreviewText(wrappedNestedSettings)).toBe("");
+      expect(extractTranscriptUserPreviewText(wrappedNestedCloseOnly)).toBe("");
+      expect(extractTranscriptUserPreviewText(wrappedIndentedUnclosedFence)).toBe("");
+      expect(extractTranscriptUserPreviewText(wrappedClosedBacktickFence)).toBe("");
+      expect(extractTranscriptUserPreviewText(wrappedIndentedTildeFence)).toBe("");
+      expect(extractTranscriptUserPreviewText(wrappedQuotePlaceholder)).toBe("");
+      expect(extractTranscriptUserPreviewText(cleanWrapped)).toBe("帮我修 `foo` 的 bug");
+
+      // 2) 首条 USER_INPUT 的 content 缺失或非字符串（null / object / number）立即返回 empty，不再向后取后续轮次；
+      //    非 USER_INPUT 步骤（如 CHECKPOINT / PLANNER_RESPONSE）照常跳过。
+      const tNestedMeta = path.join(tmp, "s-wrapped-nested-meta.jsonl");
+      await writeFile(
+        tNestedMeta,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: wrappedNestedMeta })}\n`,
+        "utf8",
+      );
+      const tIndentedFence = path.join(tmp, "s-wrapped-fence.jsonl");
+      await writeFile(
+        tIndentedFence,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: wrappedIndentedUnclosedFence })}\n`,
+        "utf8",
+      );
+      const tNullContent = path.join(tmp, "s-null-content.jsonl");
+      await writeFile(
+        tNullContent,
+        [
+          JSON.stringify({ step_index: 0, type: "CHECKPOINT", status: "DONE" }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: null }),
+          JSON.stringify({ step_index: 2, type: "USER_INPUT", content: cleanWrapped }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const tObjectContent = path.join(tmp, "s-object-content.jsonl");
+      await writeFile(
+        tObjectContent,
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", content: { text: "obj" } }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "第二条不应被误取" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const tNumberContent = path.join(tmp, "s-number-content.jsonl");
+      await writeFile(
+        tNumberContent,
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", content: 42 }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "第二条不应被误取" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const tSkipNonUser = path.join(tmp, "s-skip-non-user.jsonl");
+      await writeFile(
+        tSkipNonUser,
+        [
+          JSON.stringify({ step_index: 0, type: "CHECKPOINT", status: "DONE" }),
+          JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", content: "system" }),
+          JSON.stringify({ step_index: 2, type: "USER_INPUT", content: cleanWrapped }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+
+      expect(await readTranscriptFirstUserPreview(tNestedMeta)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tIndentedFence)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tNullContent)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tObjectContent)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tNumberContent)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tSkipNonUser)).toEqual({
+        kind: "found",
+        preview: "帮我修 `foo` 的 bug",
+      });
+
+      // 3) 跨范围搜索字段统一：
+      //    - 仅出现在原生首条正文中的词：全局与指定目录搜索都不命中（且不为此读取 transcript）；
+      //    - 出现在标题或 overlay preview 中的词：两者都命中；
+      //    - thread/list 返回 searchPreview（值为补充原生正文前的 record.preview，含空串），thread/read 不带该内部字段。
+      const tNativeOnly = path.join(tmp, "s-native-only.jsonl");
+      await writeFile(
+        tNativeOnly,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n仅原生首条正文词 UNIQUE_NATIVE_TOKEN\n</USER_REQUEST>" })}\n`,
+        "utf8",
+      );
+      const tEmptyBaseNative = path.join(tmp, "s-empty-base-native.jsonl");
+      await writeFile(
+        tEmptyBaseNative,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n空基线原生词 EMPTY_BASE_NATIVE_TOKEN\n</USER_REQUEST>" })}\n`,
+        "utf8",
+      );
+      const tTitleMatch = path.join(tmp, "s-title-match.jsonl");
+      await writeFile(
+        tTitleMatch,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n标题命中会话的原生正文\n</USER_REQUEST>" })}\n`,
+        "utf8",
+      );
+      const tOverlayMatch = path.join(tmp, "s-overlay-match.jsonl");
+      await writeFile(
+        tOverlayMatch,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n覆盖预览会话的原生正文\n</USER_REQUEST>" })}\n`,
+        "utf8",
+      );
+
+      const transcriptPaths = new Map<string, string>([
+        ["s-wrapped-nested-meta", tNestedMeta],
+        ["s-wrapped-fence", tIndentedFence],
+        ["s-null-content", tNullContent],
+        ["s-skip-non-user", tSkipNonUser],
+        ["s-native-only", tNativeOnly],
+        ["s-empty-base-native", tEmptyBaseNative],
+        ["s-title-match", tTitleMatch],
+        ["s-overlay-match", tOverlayMatch],
+      ]);
+      const summaries: AcpSessionSummary[] = [
+        { sessionId: "s-wrapped-nested-meta", cwd: ws, title: "包装嵌套元数据回退标题", updatedAt: "2026-12-04T20:00:08Z" },
+        { sessionId: "s-wrapped-fence", cwd: ws, title: "包装缩进围栏回退标题", updatedAt: "2026-12-04T20:00:07Z" },
+        { sessionId: "s-null-content", cwd: ws, title: "首条非字符串回退标题", updatedAt: "2026-12-04T20:00:06Z" },
+        { sessionId: "s-skip-non-user", cwd: ws, title: "跳过非用户步骤标题", updatedAt: "2026-12-04T20:00:05Z" },
+        { sessionId: "s-native-only", cwd: ws, title: "原生正文会话标题", updatedAt: "2026-12-04T20:00:04Z" },
+        { sessionId: "s-empty-base-native", cwd: ws, title: "", updatedAt: "2026-12-04T20:00:03Z" },
+        { sessionId: "s-title-match", cwd: ws, title: "标题命中词 MATCH_TITLE_TOKEN", updatedAt: "2026-12-04T20:00:02Z" },
+        { sessionId: "s-overlay-match", cwd: ws, title: "普通标题", updatedAt: "2026-12-04T20:00:01Z" },
+      ];
+      let readPreviewCalls = 0;
+      const backend: AgySessionBackend = {
+        async listSummaries() {
+          return { summaries, listMeta: { schemaVersion: 1, complete: true, sources: ["cli"] } };
+        },
+        async loadReplay() {
+          throw new Error("must not trigger loadReplay");
+        },
+        async resolveSessionOrigin() {
+          return "cli";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision(sessionId) {
+          const p = transcriptPaths.get(sessionId);
+          if (!p) return undefined;
+          const info = await stat(p);
+          return {
+            signature: `t:${p}:${info.size}:${Math.floor(info.mtimeMs)}`,
+            mtimeMs: info.mtimeMs,
+            transcriptPath: p,
+          };
+        },
+        readTranscriptFirstUserPreview(p) {
+          readPreviewCalls += 1;
+          return readTranscriptFirstUserPreview(p);
+        },
+      };
+
+      const overlay = new AgyOverlay(path.join(tmp, "overlay.json"));
+      await overlay.recordSession("s-overlay-match", { preview: "覆盖预览命中词 MATCH_OVERLAY_TOKEN" });
+
+      const catalog = new AgyCatalog({ backend, git: new GitRepoIndex(), overlay }, 0);
+      const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
+
+      // 先验证搜索原生正文独有词时不命中，且不触发 transcript 读取。
+      const scopedNativeSearch = await handlers.list({ cwd: ws, searchTerm: "UNIQUE_NATIVE_TOKEN", limit: 20 });
+      const globalNativeSearch = await handlers.list({ searchTerm: "UNIQUE_NATIVE_TOKEN", limit: 20 });
+      const scopedEmptyBaseSearch = await handlers.list({ cwd: ws, searchTerm: "EMPTY_BASE_NATIVE_TOKEN", limit: 20 });
+      expect(scopedNativeSearch.data).toEqual([]);
+      expect(globalNativeSearch.data).toEqual([]);
+      expect(scopedEmptyBaseSearch.data).toEqual([]);
+      expect(readPreviewCalls).toBe(0);
+
+      // 标题词与 overlay preview 词在指定目录与全局搜索下均命中。
+      const scopedTitleSearch = await handlers.list({ cwd: ws, searchTerm: "MATCH_TITLE_TOKEN", limit: 20 });
+      const globalTitleSearch = await handlers.list({ searchTerm: "MATCH_TITLE_TOKEN", limit: 20 });
+      expect(scopedTitleSearch.data.map((t) => t.id)).toEqual(["s-title-match"]);
+      expect(globalTitleSearch.data.map((t) => t.id)).toEqual(["s-title-match"]);
+
+      const scopedOverlaySearch = await handlers.list({ cwd: ws, searchTerm: "MATCH_OVERLAY_TOKEN", limit: 20 });
+      const globalOverlaySearch = await handlers.list({ searchTerm: "MATCH_OVERLAY_TOKEN", limit: 20 });
+      expect(scopedOverlaySearch.data.map((t) => t.id)).toEqual(["s-overlay-match"]);
+      expect(globalOverlaySearch.data.map((t) => t.id)).toEqual(["s-overlay-match"]);
+
+      // 全量列表返回 preview 与 searchPreview（补充原生正文之前的值），供 Go 网关全局搜索对齐。
+      const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 20 });
+      const byId = new Map(listed.data.map((t) => [t.id, t]));
+      expect(byId.get("s-wrapped-nested-meta")?.preview).toBe("包装嵌套元数据回退标题");
+      expect(byId.get("s-wrapped-fence")?.preview).toBe("包装缩进围栏回退标题");
+      expect(byId.get("s-null-content")?.preview).toBe("首条非字符串回退标题");
+      expect(byId.get("s-skip-non-user")?.preview).toBe("帮我修 `foo` 的 bug");
+      expect(byId.get("s-native-only")?.preview).toBe("仅原生首条正文词 UNIQUE_NATIVE_TOKEN");
+      expect(byId.get("s-native-only")?.searchPreview).toBe("原生正文会话标题");
+      expect(byId.get("s-empty-base-native")?.preview).toBe("空基线原生词 EMPTY_BASE_NATIVE_TOKEN");
+      expect(byId.get("s-empty-base-native")?.searchPreview).toBe("");
+      expect(byId.get("s-title-match")?.preview).toBe("标题命中会话的原生正文");
+      expect(byId.get("s-title-match")?.searchPreview).toBe("标题命中词 MATCH_TITLE_TOKEN");
+      expect(byId.get("s-overlay-match")?.preview).toBe("覆盖预览命中词 MATCH_OVERLAY_TOKEN");
+      expect(byId.get("s-overlay-match")?.searchPreview).toBe("覆盖预览命中词 MATCH_OVERLAY_TOKEN");
+
+      // thread/read 不附加内部字段 searchPreview。
+      const readNative = await handlers.read({ threadId: "s-native-only" });
+      expect(readNative.thread.preview).toBe("仅原生首条正文词 UNIQUE_NATIVE_TOKEN");
+      expect("searchPreview" in readNative.thread).toBe(false);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }

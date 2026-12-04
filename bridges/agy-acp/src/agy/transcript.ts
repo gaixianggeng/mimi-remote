@@ -794,19 +794,27 @@ export function formatTranscriptUserText(rawContent: string): string {
 
 const LEADING_USER_REQUEST_OPEN_RE = /^\s*<USER_REQUEST>/i;
 const USER_REQUEST_CLOSE_RE = /<\/USER_REQUEST>/gi;
-const USER_REQUEST_ANY_TAG_RE = /<\/?USER_REQUEST/i;
 const PREVIEW_ANY_TAG_RE = /<\/?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)/i;
 const LEADING_SINGLE_META_OPEN_RE = /^<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/i;
 const PREVIEW_CODE_FENCE_LINE_RE = /(?:^|[\r\n])[ \t]*(?:`{3,}|~{3,})/;
 const PREVIEW_QUOTE_PLACEHOLDER_RE = /@\[quote(?:\s[^\]]*)?\]/i;
 const PREVIEW_TEXT_BLOCK_META_RE = /^@\[[^\]]+\]\s+is\s+a\s+\[Text Block\]:\s*$/im;
 
+function hasAmbiguousPreviewBody(text: string): boolean {
+  return (
+    PREVIEW_ANY_TAG_RE.test(text)
+    || PREVIEW_CODE_FENCE_LINE_RE.test(text)
+    || PREVIEW_QUOTE_PLACEHOLDER_RE.test(text)
+  );
+}
+
 /**
  * 仅接受两种无歧义的「干净」结构提取用户正文用于会话列表预览，其余任何歧义结构一律返回空串回退标题：
  * - 结构 A：以（允许前导空白）`<USER_REQUEST>` 开头，恰好一个 `</USER_REQUEST>` 闭合；
- *   正文不含 `USER_REQUEST` 标签和 `@[Quote]` 引用占位符；闭合后只能是空白，或恰好一个以内容结尾且内部不含任何
- *   `<USER_REQUEST` / `</USER_REQUEST` / `<ADDITIONAL_METADATA` / `</ADDITIONAL_METADATA` /
- *   `<USER_SETTINGS_CHANGE` / `</USER_SETTINGS_CHANGE`（且不含 `[Text Block]` 引用声明）的尾部元数据块。
+ *   正文完全不含保留标签（`<USER_REQUEST` / `</USER_REQUEST` / `<ADDITIONAL_METADATA` / `</ADDITIONAL_METADATA` /
+ *   `<USER_SETTINGS_CHANGE` / `</USER_SETTINGS_CHANGE`）、不含 Markdown 代码围栏行（含缩进）、不含 `@[Quote]`
+ *   引用占位符；闭合后只能是空白，或恰好一个以内容结尾且内部不含上述保留标签（且不含 `[Text Block]` 引用声明）
+ *   的尾部元数据块。
  * - 结构 B：无包装正文，完全不含上述任何标签、不含 Markdown 代码围栏行（含缩进）、不含 `@[Quote]` 引用占位符。
  * 保持 `formatTranscriptUserText` 在历史/回合展示中的既有引用展开行为不变。
  */
@@ -821,7 +829,7 @@ export function extractTranscriptUserPreviewText(rawContent: string): string {
     if (closeIndex < 0) return "";
 
     const body = afterOpen.slice(0, closeIndex);
-    if (USER_REQUEST_ANY_TAG_RE.test(body) || PREVIEW_QUOTE_PLACEHOLDER_RE.test(body)) {
+    if (hasAmbiguousPreviewBody(body)) {
       return "";
     }
 
@@ -849,11 +857,7 @@ export function extractTranscriptUserPreviewText(rawContent: string): string {
     return body.trim();
   }
 
-  if (
-    PREVIEW_ANY_TAG_RE.test(rawContent)
-    || PREVIEW_CODE_FENCE_LINE_RE.test(rawContent)
-    || PREVIEW_QUOTE_PLACEHOLDER_RE.test(rawContent)
-  ) {
+  if (hasAmbiguousPreviewBody(rawContent)) {
     return "";
   }
   return rawContent.trim();
@@ -867,9 +871,9 @@ export type TranscriptFirstUserPreviewResult =
 
 /**
  * 检查单行 transcript 记录：
- * - 非 `USER_INPUT` 或 `content` 不是字符串 → 返回 `null`（跳过，继续向后找最早的一条）；
- * - 遇到最早的一条 `USER_INPUT`（字符串 `content`）→ 提取出非空正文返回 `found`，
- *   否则（歧义结构或空正文）直接返回 `empty`，不再继续扫描后续 `USER_INPUT`。
+ * - 非 `USER_INPUT`（如 `CHECKPOINT`）或非合法 JSON 对象 → 返回 `null`（跳过，继续向后找最早的一条）；
+ * - 遇到最早的一条 `USER_INPUT` → 若 `content` 缺失或非字符串直接返回 `empty`；若 `content` 为字符串，
+ *   按收窄规则提取出非空正文返回 `found`，否则（歧义结构或空正文）直接返回 `empty`，不再继续扫描后续 `USER_INPUT`。
  */
 function inspectFirstUserPreviewLine(
   rawLine: string,
@@ -886,8 +890,11 @@ function inspectFirstUserPreviewLine(
     return null;
   }
   const step = parsed as TranscriptStep;
-  if (step.type !== "USER_INPUT" || typeof step.content !== "string") {
+  if (step.type !== "USER_INPUT") {
     return null;
+  }
+  if (typeof step.content !== "string") {
+    return { kind: "empty" };
   }
   const normalized = normalizePromptForIdentity(extractTranscriptUserPreviewText(step.content));
   if (!normalized) {
@@ -905,8 +912,9 @@ function inspectFirstUserPreviewLine(
 }
 
 /**
- * 以有界分块方式仅读取原生 transcript 头部，只检查最早的一条 `USER_INPUT`（字符串 `content`）作为列表预览：
- * 若能按干净结构提取非空正文返回 `found`，否则直接返回 `empty` 回退标题，不向后回退到后续轮次。
+ * 以有界分块方式仅读取原生 transcript 头部，只检查最早的一条 `USER_INPUT` 作为列表预览：
+ * 若 `content` 为字符串且能按干净结构提取非空正文返回 `found`，否则（`content` 缺失/非字符串、歧义结构或空正文）
+ * 直接返回 `empty` 回退标题，不向后回退到后续轮次。
  * 返回可判别结果以区分「找到正文 / 确认无正文 / 文件不存在」与「读取过程 I/O 出错」。
  */
 export async function readTranscriptFirstUserPreview(
