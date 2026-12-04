@@ -1287,6 +1287,59 @@ final class LiveActivityBackgroundRegistrationTests: XCTestCase {
         XCTAssertNil(tickets.load())
         XCTAssertGreaterThanOrEqual(RegistrationStubURLProtocol.requests(path: "/v1/ticket/revoke").count, 1)
     }
+
+    func testToggleOffCleanupFailurePersistsBacklogAndShowsDisablePending() async throws {
+        let tickets = LiveActivityTicketStore(keychain: TestKeychainOperations())
+        let client = agentdClient
+        let coordinator = try makeCoordinator(tickets: tickets) { _ in client }
+        coordinator.profileExists = { _ in true }
+        coordinator.synchronize(client: client, profileID: "mac-a")
+        await coordinator.waitForPendingOperations()
+        RegistrationStubURLProtocol.reset()
+
+        var observedAvailabilities: [LiveActivityCoordinator.Availability] = []
+        let cancellable = coordinator.$availability.sink { observedAvailabilities.append($0) }
+        defer { cancellable.cancel() }
+
+        let registerArrived = expectation(description: "agentd registerLiveActivity arrived")
+        let finishHolder = SendableClosureBox()
+        RegistrationStubURLProtocol.setInterceptor { path, finish in
+            guard path == "/api/push/live-activities" else { return false }
+            finishHolder.set(finish)
+            registerArrived.fulfill()
+            return true
+        }
+
+        coordinator.didReceiveStartToken("deadbeef")
+        await fulfillment(of: [registerArrived], timeout: 3)
+
+        // Toggle turns off while registerLiveActivity is in flight, and network drops for cleanup.
+        coordinator.setToggle(false)
+        RegistrationStubURLProtocol.failRevokeAndUnregister = true
+        RegistrationStubURLProtocol.setInterceptor(nil)
+        finishHolder.invoke()
+        await coordinator.waitForPendingOperations()
+
+        XCTAssertFalse(
+            observedAvailabilities.contains(.ready),
+            "in-flight registration must never publish .ready after toggle was turned off"
+        )
+        XCTAssertEqual(
+            coordinator.availability,
+            .disablePending,
+            "failed immediate unregister/revoke must settle to .disablePending instead of .off"
+        )
+        let backlog = try XCTUnwrap(tickets.loadBacklog())
+        XCTAssertEqual(backlog.unregisterProfileID, "mac-a")
+        XCTAssertEqual(backlog.tickets.map(\.ticket), ["mpt1.1.t1"])
+
+        // When connectivity recovers, the next synchronize/reconcile drains backlog to .off.
+        RegistrationStubURLProtocol.failRevokeAndUnregister = false
+        coordinator.synchronize(client: client, profileID: "mac-a")
+        await coordinator.waitForPendingOperations()
+        XCTAssertNil(tickets.loadBacklog())
+        XCTAssertEqual(coordinator.availability, .off)
+    }
 }
 
 private final class SendableClosureBox: @unchecked Sendable {
@@ -1343,8 +1396,14 @@ private final class RegistrationStubURLProtocol: URLProtocol {
     private static var recorded: [Recorded] = []
     private static var supported = true
     private static var failTicket = false
+    private static var failCleanup = false
     private static var openExecutions: (() -> Int)?
     private static var interceptor: ((String, @escaping @Sendable () -> Void) -> Bool)?
+
+    static var failRevokeAndUnregister: Bool {
+        get { lock.withLock { failCleanup } }
+        set { lock.withLock { failCleanup = newValue } }
+    }
 
     static func setInterceptor(_ handler: ((String, @escaping @Sendable () -> Void) -> Bool)?) {
         lock.withLock { interceptor = handler }
@@ -1371,6 +1430,7 @@ private final class RegistrationStubURLProtocol: URLProtocol {
             recorded.removeAll()
             supported = true
             failTicket = false
+            failCleanup = false
             openExecutions = nil
             interceptor = nil
         }
@@ -1409,6 +1469,11 @@ private final class RegistrationStubURLProtocol: URLProtocol {
         }
         if path == "/v1/ticket", Self.failTicketIssue {
             client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+            return
+        }
+        if Self.failRevokeAndUnregister,
+           path == "/v1/ticket/revoke" || (path == "/api/push/live-activities" && request.httpMethod == "DELETE") {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
             return
         }
         let response: String

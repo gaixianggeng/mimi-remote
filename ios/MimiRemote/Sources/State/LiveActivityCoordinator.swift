@@ -499,7 +499,12 @@ final class LiveActivityCoordinator: ObservableObject {
                 kind: .start, token: token, activityID: nil, binding: binding, provider: provider
             )
             guard isBindingCurrent(binding) else {
-                try? await provider.revokeTicket(entry.ticket)
+                await cleanupRetiredTicket(
+                    ticket: entry.ticket,
+                    expiresAt: entry.expiresAt,
+                    binding: binding,
+                    provider: provider
+                )
                 return
             }
             let previous = record.start
@@ -556,7 +561,16 @@ final class LiveActivityCoordinator: ObservableObject {
                 kind: .update, token: latest.token, activityID: activityID, binding: binding, provider: provider
             )
             guard isBindingCurrent(binding), system.isActivityAlive(activityID) else {
-                try? await provider.revokeTicket(entry.ticket)
+                let registeredClient = try? await makeClient?(binding.profileID)
+                await cleanupRetiredTicket(
+                    ticket: entry.ticket,
+                    expiresAt: entry.expiresAt,
+                    binding: binding,
+                    provider: provider,
+                    registeredClient: registeredClient,
+                    kind: .update,
+                    activityID: activityID
+                )
                 return false
             }
             let previous = record.updates[activityID]
@@ -600,7 +614,12 @@ final class LiveActivityCoordinator: ObservableObject {
             throw LiveActivityRegistrationFailure(step: .provider, underlying: error)
         }
         guard isBindingCurrent(binding) else {
-            try? await provider.revokeTicket(ticket.value)
+            await cleanupRetiredTicket(
+                ticket: ticket.value,
+                expiresAt: ticket.expiresAt,
+                binding: binding,
+                provider: provider
+            )
             throw CancellationError()
         }
         let client: AgentAPIClient
@@ -611,7 +630,12 @@ final class LiveActivityCoordinator: ObservableObject {
             throw LiveActivityRegistrationFailure(step: .agentd, underlying: error)
         }
         guard isBindingCurrent(binding) else {
-            try? await provider.revokeTicket(ticket.value)
+            await cleanupRetiredTicket(
+                ticket: ticket.value,
+                expiresAt: ticket.expiresAt,
+                binding: binding,
+                provider: provider
+            )
             throw CancellationError()
         }
         do {
@@ -627,12 +651,15 @@ final class LiveActivityCoordinator: ObservableObject {
             throw LiveActivityRegistrationFailure(step: .agentd, underlying: error)
         }
         guard isBindingCurrent(binding) else {
-            try? await client.unregisterLiveActivity(
-                deviceID: binding.deviceID,
+            await cleanupRetiredTicket(
+                ticket: ticket.value,
+                expiresAt: ticket.expiresAt,
+                binding: binding,
+                provider: provider,
+                registeredClient: client,
                 kind: kind,
                 activityID: activityID
             )
-            try? await provider.revokeTicket(ticket.value)
             throw CancellationError()
         }
         return LiveActivityTicketRecord.Entry(
@@ -640,6 +667,54 @@ final class LiveActivityCoordinator: ObservableObject {
             expiresAt: ticket.expiresAt,
             tokenFingerprint: connectionCredentialFingerprint(token)
         )
+    }
+
+    /// 退役绑定或已关闭活动留下的票据立即尽力清理；失败的部分落盘进待撤销队列，
+    /// 供紧随其后的 teardown 或下次前台同步继续重试，避免网络抖动时悄悄遗漏。
+    private func cleanupRetiredTicket(
+        ticket: String,
+        expiresAt: Date,
+        binding: Binding,
+        provider: PushProviderClient,
+        registeredClient: AgentAPIClient? = nil,
+        kind: LiveActivityTicketKind? = nil,
+        activityID: String? = nil
+    ) async {
+        var needsRemoteUnregister = false
+        if let registeredClient, let kind {
+            do {
+                try await registeredClient.unregisterLiveActivity(
+                    deviceID: binding.deviceID,
+                    kind: kind,
+                    activityID: activityID
+                )
+            } catch {
+                let profileStillExists = profileExists?(binding.profileID) ?? true
+                if !isToggleOn, profileStillExists, !LiveActivityTicketRevocation.isHostGone(error) {
+                    needsRemoteUnregister = true
+                }
+            }
+        }
+        var needsTicketRevoke = false
+        do {
+            try await provider.revokeTicket(ticket)
+        } catch {
+            needsTicketRevoke = true
+        }
+        guard needsRemoteUnregister || needsTicketRevoke else { return }
+        var backlog = ticketStore.loadBacklog() ?? LiveActivityRevocationBacklog()
+        if needsTicketRevoke, !backlog.tickets.contains(where: { $0.ticket == ticket }) {
+            backlog.tickets.append(
+                .init(providerURL: binding.providerURL, ticket: ticket, expiresAt: expiresAt)
+            )
+        }
+        if needsRemoteUnregister {
+            backlog.unregisterProfileID = binding.profileID
+        }
+        ticketStore.saveBacklog(backlog)
+        if !(isToggleOn && LiveActivityPreferences.isEffective(in: defaults)) {
+            availability = .disablePending
+        }
     }
 
     /// 活动被用户划掉或系统回收：注销它的更新票据（按 activity_id，不误删新活动的）并撤销。
