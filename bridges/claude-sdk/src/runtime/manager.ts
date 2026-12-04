@@ -7,7 +7,7 @@ import type { RateLimitSnapshot } from "@mimi/appserver-kit/protocol/codex/v2/Ra
 import { notificationFrame, type OutboundFrame } from "../rpc/frames.ts";
 import type { Session } from "../session/session.ts";
 import { errorText, logger } from "../util/logging.ts";
-import { holdersOf, liveThreadStatus, ownerSummary, readHolders, sessionsDir, type OwnProcesses, type SessionHolder } from "./holders.ts";
+import { externalActivityOf, holdersOf, liveThreadStatus, ownerSummary, readHolders, sessionsDir, type OwnProcesses, type SessionHolder } from "./holders.ts";
 import { OwnershipWatcher } from "./ownership.ts";
 import { mergeObservedRateLimits } from "./rateLimits.ts";
 import type { RunSettings } from "./settings.ts";
@@ -21,6 +21,7 @@ import {
 } from "./takeover.ts";
 import type { SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import { ThreadRuntime, type RuntimeHost } from "./threadRuntime.ts";
+import { TranscriptGrowthWatcher, transcriptRevisionOf, type TranscriptFileMeta, type TranscriptGrowthEvent } from "./transcriptWatcher.ts";
 import type { MimiTaskProposalStore } from "./turnHints.ts";
 
 interface PendingRequest {
@@ -39,6 +40,12 @@ export interface ManagerOptions {
   startQuery?: RuntimeHost["startQuery"];
   /** 占用登记的兜底轮询间隔（目录事件之外）。 */
   ownershipPollMs?: number;
+  /** 已订阅外部持有会话的 transcript 兜底 stat 轮询间隔（毫秒）。 */
+  transcriptPollMs?: number;
+  /** transcript_growth 通知节流间隔（毫秒）。 */
+  transcriptGrowthThrottleMs?: number;
+  /** transcript fs.watch 事件防抖窗口（毫秒）。 */
+  transcriptWatchDebounceMs?: number;
   takeoverTimeouts?: TakeoverTimeouts;
   /** 测试可替换进程核对与信号。 */
   takeoverDeps?: Partial<TakeoverDeps>;
@@ -59,6 +66,19 @@ export interface ManagerOptions {
    * 结果必须反映 `freshSince` 之后的 transcript（见 OwnershipWatcherOptions.onChange）。
    */
   readActivity?: (threadId: string, freshSince: number) => Promise<number | undefined>;
+  /**
+   * 读取会话 transcript 文件元数据及可选的活动时间（秒）。提供时复用于 `ownershipChanged`
+   * 与 `TranscriptGrowthWatcher`，避免重复目录扫描。
+   */
+  readTranscriptInfo?: (
+    threadId: string,
+    freshSince?: number,
+    forceRefresh?: boolean,
+  ) => Promise<(TranscriptFileMeta & { updatedAt?: number }) | undefined>;
+  /**
+   * transcript 文件增长后刷新单文件索引并计算最新对话活动时间（Unix 秒）。
+   */
+  observeTranscriptFile?: (threadId: string, filePath: string, size: number, mtimeMs: number) => Promise<number | undefined>;
   turnHints?: {
     store: MimiTaskProposalStore & { isTaskProposal(parentThreadId: string, proposalId: string): boolean };
   };
@@ -91,6 +111,8 @@ export class ThreadManager {
   };
   private readonly host: RuntimeHost;
   private readonly ownership: OwnershipWatcher;
+  private readonly transcriptWatcher: TranscriptGrowthWatcher;
+  private readonly externalHolders = new Map<string, SessionHolder>();
   private readonly takeoverDeps: TakeoverDeps;
   private readonly takeoverTimeouts: TakeoverTimeouts;
 
@@ -118,6 +140,14 @@ export class ThreadManager {
       onChange: (threadId, holder, freshSince) => this.ownershipChanged(threadId, holder, freshSince),
       log: options.log,
       ...(options.ownershipPollMs !== undefined ? { pollMs: options.ownershipPollMs } : {}),
+    });
+    this.transcriptWatcher = new TranscriptGrowthWatcher({
+      resolveFile: (threadId, forceRefresh) => this.options.readTranscriptInfo?.(threadId, undefined, forceRefresh) ?? Promise.resolve(undefined),
+      onGrowth: (event) => this.handleTranscriptGrowth(event),
+      log: options.log,
+      ...(options.transcriptPollMs !== undefined ? { pollMs: options.transcriptPollMs } : {}),
+      ...(options.transcriptGrowthThrottleMs !== undefined ? { throttleMs: options.transcriptGrowthThrottleMs } : {}),
+      ...(options.transcriptWatchDebounceMs !== undefined ? { debounceMs: options.transcriptWatchDebounceMs } : {}),
     });
     this.takeoverDeps = { ...systemTakeoverDeps((threadId) => holdersOf(threadId, this.own)), ...options.takeoverDeps };
     this.takeoverTimeouts = options.takeoverTimeouts ?? DEFAULT_TAKEOVER_TIMEOUTS;
@@ -212,6 +242,22 @@ export class ThreadManager {
         session.publishRequest(id, request.method, request.params);
       }
     }
+    this.syncTranscriptWatch(threadId);
+  }
+
+  /** 在 thread/resume 等路径读到最新外部持有态后同步到管理器，确保已持有会话立刻挂上增长监听。 */
+  noteExternalHolder(threadId: string, holder: SessionHolder | undefined): void {
+    if (holder) this.externalHolders.set(threadId, holder);
+    else this.externalHolders.delete(threadId);
+    this.syncTranscriptWatch(threadId);
+  }
+
+  transcriptWatcherStats(): { watchedThreads: number; activeFileWatchers: number; activePollTimers: number } {
+    return this.transcriptWatcher.stats();
+  }
+
+  checkTranscriptGrowthNow(threadId?: string): Promise<void> {
+    return this.transcriptWatcher.checkNow(threadId);
   }
 
   unsubscribeSession(session: Session): void {
@@ -219,7 +265,10 @@ export class ThreadManager {
     for (const threadId of this.subscriptions.get(session) ?? []) {
       this.subscribers.get(threadId)?.delete(session);
       this.suggestionRecipients.get(threadId)?.sessions.delete(session);
-      if (!this.subscribers.get(threadId)?.size) this.scheduleReclaim(threadId);
+      if (!this.subscribers.get(threadId)?.size) {
+        this.transcriptWatcher.unwatch(threadId);
+        this.scheduleReclaim(threadId);
+      }
     }
     this.subscriptions.delete(session);
   }
@@ -249,6 +298,7 @@ export class ThreadManager {
 
   private reclaimIfIdle(threadId: string): void {
     if (this.subscribers.get(threadId)?.size) return;
+    this.transcriptWatcher.unwatch(threadId);
     this.subscribers.delete(threadId);
     const runtime = this.runtimes.get(threadId);
     if (runtime && !runtime.persisted) return;
@@ -296,22 +346,91 @@ export class ThreadManager {
       // 让出的细节（会话 ID、pid）由 claude.yield 在 debug 级别记录，只在诊断窗口内落盘。
       await runtime.yieldToHolder();
     }
+    if (holder) this.externalHolders.set(threadId, holder);
+    else this.externalHolders.delete(threadId);
+
     const status = liveThreadStatus({
       ownTurnActive: runtime?.activeTurnId !== undefined,
       ownProcessLive: runtime?.hasLiveProcess() ?? false,
       holder,
     });
-    const updatedAt = await this.options.readActivity?.(threadId, freshSince).catch(() => undefined);
+    const transcriptInfo = this.options.readTranscriptInfo
+      ? await this.options.readTranscriptInfo(threadId, freshSince).catch(() => undefined)
+      : undefined;
+    const updatedAt = transcriptInfo?.updatedAt !== undefined
+      ? transcriptInfo.updatedAt
+      : await this.options.readActivity?.(threadId, freshSince).catch(() => undefined);
+    const hasFile = Boolean(transcriptInfo && transcriptInfo.size > 0);
+    const mtimeMs = hasFile && Number.isFinite(transcriptInfo!.mtimeMs) && transcriptInfo!.mtimeMs > 0
+      ? Math.floor(transcriptInfo!.mtimeMs)
+      : 0;
+    const revision = hasFile ? transcriptRevisionOf(transcriptInfo!.size, mtimeMs) : undefined;
     const frame = notificationFrame("thread/status/changed", {
       threadId,
       status,
       canAcceptDirectInput: !holder,
       claudeOwner: holder ? ownerSummary(holder) : null,
+      externalActivity: externalActivityOf(holder),
+      externalSyncReason: holder ? "ownership" : "released",
+      ...(revision ? { transcriptRevision: revision } : {}),
+      ...(mtimeMs > 0 ? { transcriptUpdatedAt: mtimeMs } : {}),
       ...(updatedAt !== undefined ? { updatedAt } : {}),
     });
     const subscribers = this.subscribers.get(threadId) ?? new Set<Session>();
     if (this.options.broadcast) this.options.broadcast(frame, subscribers);
     else for (const session of subscribers) session.publish(frame);
+    this.syncTranscriptWatch(threadId, transcriptInfo);
+  }
+
+  private syncTranscriptWatch(threadId: string, baseline?: TranscriptFileMeta): void {
+    if (!this.options.readTranscriptInfo) return;
+    const hasSubscribers = (this.subscribers.get(threadId)?.size ?? 0) > 0;
+    const holder = this.externalHolders.get(threadId);
+    const ownTurnActive = this.runtimes.get(threadId)?.activeTurnId !== undefined;
+    if (hasSubscribers && holder && !ownTurnActive) {
+      this.transcriptWatcher.watch(threadId, baseline);
+    } else {
+      this.transcriptWatcher.unwatch(threadId);
+    }
+  }
+
+  private async handleTranscriptGrowth(event: TranscriptGrowthEvent): Promise<void> {
+    const subscribers = this.subscribers.get(event.threadId);
+    const holder = this.externalHolders.get(event.threadId);
+    const runtime = this.runtimes.get(event.threadId);
+    if (!subscribers?.size || !holder || runtime?.activeTurnId !== undefined) {
+      this.transcriptWatcher.unwatch(event.threadId);
+      return;
+    }
+    const updatedAt = await this.options.observeTranscriptFile
+      ?.(event.threadId, event.path, event.size, event.mtimeMs)
+      .catch(() => undefined);
+    // 异步刷新后再次核对订阅与外部持有态，避免退订或释放竞态发错帧。
+    const currentSubscribers = this.subscribers.get(event.threadId);
+    const currentHolder = this.externalHolders.get(event.threadId);
+    const currentRuntime = this.runtimes.get(event.threadId);
+    if (!currentSubscribers?.size || !currentHolder || currentRuntime?.activeTurnId !== undefined) {
+      this.transcriptWatcher.unwatch(event.threadId);
+      return;
+    }
+    const status = liveThreadStatus({
+      ownTurnActive: false,
+      ownProcessLive: currentRuntime?.hasLiveProcess() ?? false,
+      holder: currentHolder,
+    });
+    const frame = notificationFrame("thread/status/changed", {
+      threadId: event.threadId,
+      status,
+      canAcceptDirectInput: false,
+      // 保持 holder.statusUpdatedAt 原值不变，避免误触发等待推送或重置计时。
+      claudeOwner: ownerSummary(currentHolder),
+      externalActivity: externalActivityOf(currentHolder),
+      externalSyncReason: "transcript_growth",
+      transcriptRevision: event.transcriptRevision,
+      transcriptUpdatedAt: event.transcriptUpdatedAt,
+      ...(updatedAt !== undefined ? { updatedAt } : {}),
+    });
+    for (const session of currentSubscribers) session.publish(frame);
   }
 
   /** 标题变了（agentd 改名、CLI /rename 或 Claude Code 的 AI 标题）：推给订阅者。 */
@@ -368,7 +487,10 @@ export class ThreadManager {
       }
       return;
     }
-    if (method === "turn/started") this.suggestionRecipients.delete(threadId);
+    if (method === "turn/started") {
+      this.suggestionRecipients.delete(threadId);
+      this.transcriptWatcher.unwatch(threadId);
+    }
     if (method === "turn/completed") {
       const turn = params.turn as { id?: string; status?: string } | undefined;
       this.suggestionRecipients.delete(threadId);
@@ -426,6 +548,8 @@ export class ThreadManager {
 
   async closeAll(): Promise<void> {
     this.ownership.stop();
+    this.transcriptWatcher.stopAll();
+    this.externalHolders.clear();
     for (const timer of this.reclaimTimers.values()) clearTimeout(timer);
     this.reclaimTimers.clear();
     await Promise.all([...this.runtimes.values()].map((runtime) => runtime.close()));

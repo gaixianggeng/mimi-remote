@@ -7,6 +7,8 @@ enum ConversationReadiness: Equatable {
     case connecting
     case live
     case observing
+    case observingComputerRunning
+    case observingComputerWaiting(ClaudeSessionOwner.WaitingKind)
     case reconnecting
     case disconnected
     case failed
@@ -14,18 +16,18 @@ enum ConversationReadiness: Equatable {
 
     var isWarning: Bool {
         switch self {
-        case .reconnecting, .disconnected, .failed, .unavailable:
+        case .observingComputerWaiting, .reconnecting, .disconnected, .failed, .unavailable:
             return true
-        case .sending, .loadingHistory, .connecting, .live, .observing:
+        case .sending, .loadingHistory, .connecting, .live, .observing, .observingComputerRunning:
             return false
         }
     }
 
     var animates: Bool {
         switch self {
-        case .sending, .loadingHistory, .connecting, .live:
+        case .sending, .loadingHistory, .connecting, .live, .observingComputerRunning:
             return true
-        case .observing, .reconnecting, .disconnected, .failed, .unavailable:
+        case .observing, .observingComputerWaiting, .reconnecting, .disconnected, .failed, .unavailable:
             return false
         }
     }
@@ -37,6 +39,8 @@ enum ConversationReadiness: Equatable {
         case .connecting: return L10n.text("ui.connecting")
         case .live: return nil
         case .observing: return L10n.text("ui.read_only")
+        case .observingComputerRunning: return nil
+        case .observingComputerWaiting(let reason): return reason.title
         case .reconnecting: return L10n.text("ui.live_status_reconnecting")
         case .disconnected: return L10n.text("ui.live_status_disconnected")
         case .failed: return L10n.text("ui.connection_failed")
@@ -80,6 +84,26 @@ extension SessionStore {
 
         let ownsSocket = connectedSessionID == session.id && connectedHostScope == appStore.activeHostScope
         let ownsStatus = webSocketStatusLease == HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id)
+        if ownsStatus, case .terminated(let reason) = webSocketStatus {
+            return .unavailable(reason)
+        }
+        // 电脑端持有/占用的会话走旁观态分层：
+        // - AGY / Claude 外部持有即使保留只读订阅 Socket 接收 `transcript_growth`，也必须显示旁观态分层而非 `.live`；
+        // - Codex 非共享模式即使曾因单 writer 冲突把 socket 标成 failed，也不能误报“连接失败”。
+        let hasLiveSocket = ownsSocket && webSocketStatus == .connected
+        if session.isHeldOnComputer || (session.isWriterHeldElsewhere && !hasLiveSocket) {
+            if historyLoadJobsBySessionID[session.id] != nil,
+               !conversationStore.hasLoadedHistory(sessionID: session.id) {
+                return .loadingHistory
+            }
+            if let waitingReason = session.externalWaitingReason {
+                return .observingComputerWaiting(waitingReason)
+            }
+            if session.isExternallyRunningOnComputer {
+                return .observingComputerRunning
+            }
+            return .observing
+        }
         if ownsStatus {
             switch webSocketStatus {
             case .failed: return .failed

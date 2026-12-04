@@ -92,6 +92,7 @@ func holderWaitingMessageFromFrame(frame *appServerGatewayFrame) (pushbridge.Mes
 	var params struct {
 		ThreadID             string `json:"threadId"`
 		CanAcceptDirectInput *bool  `json:"canAcceptDirectInput"`
+		ExternalSyncReason   string `json:"externalSyncReason"`
 		Status               struct {
 			Type        string   `json:"type"`
 			ActiveFlags []string `json:"activeFlags"`
@@ -104,6 +105,7 @@ func holderWaitingMessageFromFrame(frame *appServerGatewayFrame) (pushbridge.Mes
 		} `json:"claudeOwner"`
 	}
 	if json.Unmarshal(frame.Params, &params) != nil || strings.TrimSpace(params.ThreadID) == "" ||
+		strings.TrimSpace(params.ExternalSyncReason) == "transcript_growth" ||
 		params.CanAcceptDirectInput == nil || *params.CanAcceptDirectInput || params.Status.Type != "active" ||
 		params.ClaudeOwner.PID <= 0 || params.ClaudeOwner.StatusUpdatedAt <= 0 || params.ClaudeOwner.Status != "waiting" {
 		return pushbridge.Message{}, false

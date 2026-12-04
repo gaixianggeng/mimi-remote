@@ -271,8 +271,22 @@ extension CodexAppServerSessionRuntime {
             // 扩展字段，输入框据此立即变为只读或恢复，列表据此切换进行中 / 空闲，不必等下一次 thread/read。
             // `updatedAt` 与 thread/list 同源：持有方跑完后列表时间和未读水位能立刻前移。
             let canAcceptDirectInput = params["canAcceptDirectInput"]?.boolValue
+            let writerHeldElsewhere = params["writerHeldElsewhere"]?.boolValue
             let updatedAt = date(from: params["updatedAt"])
             let owner = claudeSessionOwner(from: params["claudeOwner"])
+            let derivedOwnerActivity: ExternalSessionActivity? = {
+                guard canAcceptDirectInput == false, let owner else { return nil }
+                if owner.waitingReason != nil { return .waiting }
+                if owner.isBusy { return .busy }
+                return .idle
+            }()
+            let externalActivity = params["externalActivity"]?.stringValue
+                .flatMap(ExternalSessionActivity.init(rawValue:))
+                ?? derivedOwnerActivity
+            let transcriptRevision = nonEmpty(params["transcriptRevision"]?.stringValue)
+            let transcriptUpdatedAt = epochMillisecondsOrDate(from: params["transcriptUpdatedAt"])
+            let externalSyncReason = params["externalSyncReason"]?.stringValue
+                .flatMap(ExternalSessionSyncReason.init(rawValue:))
             let cached = contextsBySessionID[threadID]?.session
             let keepsTerminal = status == SessionStatus.history.rawValue
                 && cached.map { isTerminalSessionStatus($0.status) && $0.activeTurnID == nil } == true
@@ -292,6 +306,19 @@ extension CodexAppServerSessionRuntime {
                     item.canAcceptDirectInput = canAcceptDirectInput
                     item.claudeOwner = canAcceptDirectInput ? nil : owner
                 }
+                if let writerHeldElsewhere {
+                    item.writerHeldElsewhere = writerHeldElsewhere
+                }
+                item.externalSyncState = mergedExternalSyncState(
+                    previous: item.externalSyncState,
+                    activity: externalActivity,
+                    transcriptRevision: transcriptRevision,
+                    transcriptUpdatedAt: transcriptUpdatedAt,
+                    reason: externalSyncReason,
+                    isReleased: externalSyncReason == .released
+                        || canAcceptDirectInput == true
+                        || writerHeldElsewhere == false
+                )
                 if let updatedAt, updatedAt > (item.updatedAt ?? .distantPast) {
                     item.updatedAt = updatedAt
                 }
@@ -784,6 +811,7 @@ extension CodexAppServerSessionRuntime {
             canAcceptDirectInput: thread["canAcceptDirectInput"]?.boolValue,
             claudeOwner: claudeSessionOwner(from: thread["claudeOwner"]),
             writerHeldElsewhere: writerHeldElsewhere(from: thread, cached: cached?.writerHeldElsewhere),
+            externalSyncState: externalSyncState(from: thread, cached: cached?.externalSyncState),
             // 派生来源只在 thread/list 上出现；状态推送与历史分页的 thread 不带它，沿用已知值。
             spawnedFromThreadID: nonEmpty(thread["spawnedFromThreadId"]?.stringValue) ?? cached?.spawnedFromThreadID,
             sessionOrigin: antigravitySessionOrigin(from: thread, cached: cached?.sessionOrigin),
@@ -829,14 +857,13 @@ extension CodexAppServerSessionRuntime {
         return rawStatus == nil || rawStatus == "notLoaded" ? cached : false
     }
 
-    /// bridge 只在会话被 Mac 上其他 Claude 进程持有时附带 `claudeOwner`。
+    /// bridge 只在会话被 Mac 上其他 Claude / AGY 进程持有时附带 `claudeOwner`。
+    /// `statusUpdatedAt` 新协议统一为 epoch 毫秒整数，同时兼容旧 AGY 主机的 ISO-8601 字符串。
     private func claudeSessionOwner(from value: CodexAppServerJSONValue?) -> ClaudeSessionOwner? {
         guard let object = value?.objectValue else {
             return nil
         }
-        // statusUpdatedAt 是 Claude Code 登记里的毫秒时间戳。
-        let statusUpdatedAt = object["statusUpdatedAt"]?.intValue
-            .flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1_000) : nil }
+        let statusUpdatedAt = epochMillisecondsOrDate(from: object["statusUpdatedAt"])
         return ClaudeSessionOwner(
             entrypoint: object["entrypoint"]?.stringValue,
             kind: object["kind"]?.stringValue,
@@ -845,6 +872,86 @@ extension CodexAppServerSessionRuntime {
             statusUpdatedAt: statusUpdatedAt,
             waitingKind: object["waitingKind"]?.stringValue.flatMap(ClaudeSessionOwner.WaitingKind.init(rawValue:))
         )
+    }
+
+    private func externalSyncState(
+        from thread: [String: CodexAppServerJSONValue],
+        cached: ExternalSessionSyncState?
+    ) -> ExternalSessionSyncState? {
+        let activity = thread["externalActivity"]?.stringValue
+            .flatMap(ExternalSessionActivity.init(rawValue:))
+        let transcriptRevision = nonEmpty(thread["transcriptRevision"]?.stringValue)
+        let transcriptUpdatedAt = epochMillisecondsOrDate(from: thread["transcriptUpdatedAt"])
+        let reason = thread["externalSyncReason"]?.stringValue
+            .flatMap(ExternalSessionSyncReason.init(rawValue:))
+        let resolvedWriterHeld = writerHeldElsewhere(from: thread, cached: nil)
+        let isReleased = reason == .released
+            || thread["canAcceptDirectInput"]?.boolValue == true
+            || resolvedWriterHeld == false
+        return mergedExternalSyncState(
+            previous: cached,
+            activity: activity,
+            transcriptRevision: transcriptRevision,
+            transcriptUpdatedAt: transcriptUpdatedAt,
+            reason: reason,
+            isReleased: isReleased
+        )
+    }
+
+    private func mergedExternalSyncState(
+        previous: ExternalSessionSyncState?,
+        activity: ExternalSessionActivity?,
+        transcriptRevision: String?,
+        transcriptUpdatedAt: Date?,
+        reason: ExternalSessionSyncReason?,
+        isReleased: Bool
+    ) -> ExternalSessionSyncState? {
+        let mergedUpdatedAt: Date?
+        switch (previous?.transcriptUpdatedAt, transcriptUpdatedAt) {
+        case let (lhs?, rhs?):
+            mergedUpdatedAt = max(lhs, rhs)
+        case let (lhs?, nil):
+            mergedUpdatedAt = lhs
+        case let (nil, rhs?):
+            mergedUpdatedAt = rhs
+        case (nil, nil):
+            mergedUpdatedAt = nil
+        }
+        if isReleased {
+            guard reason != nil || previous != nil || transcriptRevision != nil || mergedUpdatedAt != nil else {
+                return nil
+            }
+            return ExternalSessionSyncState(
+                activity: .idle,
+                transcriptRevision: transcriptRevision ?? previous?.transcriptRevision,
+                transcriptUpdatedAt: mergedUpdatedAt,
+                lastSyncReason: reason ?? (previous != nil ? .released : nil)
+            )
+        }
+        let next = ExternalSessionSyncState(
+            activity: activity ?? previous?.activity,
+            transcriptRevision: transcriptRevision ?? previous?.transcriptRevision,
+            transcriptUpdatedAt: mergedUpdatedAt,
+            lastSyncReason: reason
+        )
+        return next.isEmpty ? nil : next
+    }
+
+    /// 毫秒整数优先按 epoch ms 解析；兼容旧 AGY 主机的 ISO-8601 字符串。
+    private func epochMillisecondsOrDate(from value: CodexAppServerJSONValue?) -> Date? {
+        guard let value else {
+            return nil
+        }
+        switch value {
+        case .int(let int):
+            return int > 0 ? Date(timeIntervalSince1970: Double(int) / 1_000) : nil
+        case .double(let double):
+            return double.isFinite && double > 0 ? Date(timeIntervalSince1970: double / 1_000) : nil
+        case .string(let raw):
+            return Self.date(from: raw)
+        default:
+            return nil
+        }
     }
 
     func sessionContext(

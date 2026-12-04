@@ -509,6 +509,8 @@ final class SessionStore: ObservableObject {
     var queuedTurnActiveTurnProbesBySessionID: [SessionID: QueuedTurnActiveTurnProbe] = [:]
     /// 一次历史读取可补齐多个 turn；缺口只有在正文落地后才移除。
     var missingAssistantReplyBackfillJobsBySessionID: [SessionID: MissingAssistantReplyBackfillJob] = [:]
+    /// 旁观态电脑端会话的增量同步协调状态（节流、15s 滑窗预算、退避与单飞任务）。
+    var externalLiveSyncState = ExternalSessionLiveSyncRuntimeState()
     // 最终回答通常紧跟 turn/completed。仅在通知缺失时按有限退避读取最新完整 Turn，
     // 避免健康 WebSocket 下等待 60 秒列表轮询仍无法释放本地队列。
     var turnCompletionReconciliationDelaysNanoseconds: [UInt64] = [

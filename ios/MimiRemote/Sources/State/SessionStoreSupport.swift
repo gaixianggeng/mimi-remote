@@ -1879,6 +1879,19 @@ extension SessionStore {
         if incoming.writerHeldElsewhere == nil, hasActiveWriterConflict(sessionID: incoming.id) {
             incoming.writerHeldElsewhere = true
         }
+        if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {
+            incoming.externalSyncState = nil
+        } else if incoming.externalSyncState == nil,
+                  incoming.isExternallyHeldOnComputer,
+                  let existingSync = sessionsByID[incoming.id]?.externalSyncState {
+            // 常规 thread/list 刷新不携带外部同步进度字段；保留已有活跃态与 revision，但清除瞬时 reason。
+            incoming.externalSyncState = ExternalSessionSyncState(
+                activity: existingSync.activity,
+                transcriptRevision: existingSync.transcriptRevision,
+                transcriptUpdatedAt: existingSync.transcriptUpdatedAt,
+                lastSyncReason: nil
+            )
+        }
         let ownershipPreserved = sessionPreservingSubagentOwnership(incoming)
         let preserved = sessionPreservingLocalCompletedGoal(
             sessionPreservingLocalCompletedStatus(sessionPreservingActiveApproval(ownershipPreserved))

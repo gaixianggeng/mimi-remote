@@ -17,6 +17,14 @@ func (r *Router) proxyAppServerGateway(ctx context.Context, client *websocket.Co
 	configureGatewayReadConn(client)
 	configureGatewayReadConn(upstream)
 	policy := newAppServerGatewayPolicy(r, "codex")
+	if r != nil && r.codexWriterLocks != nil {
+		policy.attachCodexExternalWatcher(ctx, r.codexWriterLocks, func(payload []byte) {
+			if ctx.Err() != nil {
+				return
+			}
+			_ = writeWebSocketFrame(client, &clientWriteMu, websocket.TextMessage, payload)
+		})
+	}
 	defer policy.close()
 
 	go func() {

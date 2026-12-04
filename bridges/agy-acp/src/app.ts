@@ -2,7 +2,9 @@ import os from "node:os";
 import path from "node:path";
 import { createHistoryHandlers } from "@mimi/appserver-kit/server/history.ts";
 import type { InitializeResponse } from "@mimi/appserver-kit/protocol/codex/InitializeResponse.ts";
+import type { OutboundFrame } from "@mimi/appserver-kit/rpc/frames.ts";
 import { Router, type Handler, type Logger } from "@mimi/appserver-kit/server/router.ts";
+import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import {
   AgyVersionGate,
   defaultProbeAgy,
@@ -74,6 +76,10 @@ export interface AppOptions {
   env?: () => NodeJS.ProcessEnv;
   idleCloseMs?: number;
   externalWritePollMs?: number;
+  externalActivityPollMs?: number;
+  transcriptGrowthThrottleMs?: number;
+  transcriptWatchDebounceMs?: number;
+  broadcast?: (frame: OutboundFrame, subscribers: Iterable<Session>) => void;
   onOtherListDiagnostic?: (diag: OtherListDiagnostic) => void;
   onAccountSuspended?: (generation: number) => void;
   startupAccountGeneration?: number;
@@ -165,6 +171,11 @@ export function createApp(options: AppOptions): App {
     retireClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).retire(client),
     ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
     ...(options.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
+    ...(options.externalActivityPollMs !== undefined ? { externalActivityPollMs: options.externalActivityPollMs } : {}),
+    ...(options.transcriptGrowthThrottleMs !== undefined ? { transcriptGrowthThrottleMs: options.transcriptGrowthThrottleMs } : {}),
+    ...(options.transcriptWatchDebounceMs !== undefined ? { transcriptWatchDebounceMs: options.transcriptWatchDebounceMs } : {}),
+    ...(options.broadcast ? { broadcast: options.broadcast } : {}),
+    log: options.log,
     onSessionOpen: (open) => {
       models.observeSessionOpen(open);
       rateLimits.observePlanType(tierNameFromSessionMeta(open._meta));
@@ -217,6 +228,7 @@ export function createApp(options: AppOptions): App {
     activeTurnId,
     hasLiveProcess: (threadId) => manager.get(threadId)?.hasLiveProcess() ?? false,
     loadedThreadIds: () => manager.loadedThreadIds(),
+    onExternalActivity: (threadId, info) => manager.observeExternalActivity(threadId, info),
   });
   const historyHandlers = createHistoryHandlers(
     history,
