@@ -6,13 +6,12 @@ import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadIte
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
-import { resolveAgyDataPaths, type AgySessionOrigin } from "./env.ts";
+import { isSafeSessionId, resolveAgyDataPaths, type AgySessionOrigin } from "./env.ts";
 import { ProcessSnapshotCache, type SystemProcess } from "./processSnapshot.ts";
 import { acpToolToThreadItem, stableToolItemId, type AcpToolState } from "./tools.ts";
 
 const execFileAsync = promisify(execFile);
 
-const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/;
 const EXTERNAL_BUSY_WINDOW_MS = 90_000;
 const EXTERNAL_RUNNING_TOOL_WINDOW_MS = 10 * 60_000;
 const POST_CANCEL_FLUSH_GRACE_MS = 5_000;
@@ -181,7 +180,7 @@ async function resolveTranscriptPathDetailed(
   origin: AgySessionOrigin,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<TranscriptPathLookupResult> {
-  if (!SAFE_SESSION_ID.test(sessionId)) {
+  if (!isSafeSessionId(sessionId)) {
     return { kind: "error", reason: "invalid_session_id" };
   }
   const logsDir = path.join(brainDirForOrigin(origin, env), sessionId, ".system_generated", "logs");
@@ -372,7 +371,7 @@ export async function findExternalAgyHolderPid(
   ownPids: ReadonlySet<number> = new Set(),
   options?: { bypassCache?: boolean },
 ): Promise<number | null> {
-  if (process.platform === "win32" || !SAFE_SESSION_ID.test(sessionId) || sessionId.length < 4) return null;
+  if (process.platform === "win32" || !isSafeSessionId(sessionId) || sessionId.length < 4) return null;
   const procs = await processSnapshots.read(options?.bypassCache);
   for (const proc of procs) {
     if (proc.pid === process.pid || ownPids.has(proc.pid)) continue;
