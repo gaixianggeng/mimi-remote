@@ -196,9 +196,12 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
         throw RpcError.invalidParams(`找不到 Antigravity 会话 ${threadId}`);
       }
       const running = liveSource?.activeTurnId(threadId) !== undefined;
-      const { live, holderActive } = await liveStateOf(threadId);
+      const [{ live, holderActive }, preview] = await Promise.all([
+        liveStateOf(threadId),
+        catalog.resolveListPreview(record),
+      ]);
       const turns = params.includeTurns === true ? await history.turns(threadId, running, holderActive) : [];
-      return { thread: toThread(record, turns, live) };
+      return { thread: toThread(preview === record.preview ? record : { ...record, preview }, turns, live) };
     },
 
     loaded(): ThreadLoadedListResponse {

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, open, rm, stat, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { Session } from "@mimi/appserver-kit/session/session.ts";
 import type { AcpSessionSummary } from "../src/acp/types.ts";
 import { SharedReadonlyAcp } from "../src/agy/binary.ts";
 import {
@@ -18,7 +19,8 @@ import {
   formatTranscriptUserText,
   readTranscriptFirstUserPreview,
 } from "../src/agy/transcript.ts";
-import { createThreadHandlers } from "../src/handlers/threads.ts";
+import { createApp } from "../src/app.ts";
+import { createThreadHandlers, type AdapterThread, type AgyThreadListResponse } from "../src/handlers/threads.ts";
 import { PROMPT_PREVIEW_MAX_CHARS } from "../src/runtime/userInput.ts";
 import { FakeAgyWorld, type FakeStoredSession } from "./support/fake-agy.ts";
 
@@ -338,11 +340,13 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       expect(page1Updated.data[0]?.preview).toBe("更新后的首条原生用户提问内容");
       expect(readCalls).toEqual([tNative]);
 
-      // 7) thread/read 对外行为保持不变（不改写 thread/read 逻辑）。
+      // 7) 先 thread/list 后 thread/read：同一会话返回一致的原生首条正文预览，且命中 revision 缓存不重复读。
+      readCalls.length = 0;
       const readRes = await handlers.read({ threadId: "s-native" });
       expect(readRes.thread.id).toBe("s-native");
       expect(readRes.thread.name).toBe("桌面端自动标题");
-      expect(readRes.thread.preview).toBe("桌面端自动标题");
+      expect(readRes.thread.preview).toBe("更新后的首条原生用户提问内容");
+      expect(readCalls).toEqual([]);
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
@@ -873,7 +877,8 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       expect(extractTranscriptUserPreviewText(unclosedMetaOnlyWithSample)).toBe("");
       expect(extractTranscriptUserPreviewText(unclosedSettingsWithSample)).toBe("");
       expect(extractTranscriptUserPreviewText(unwrappedBeforeUnclosedMeta)).toBe("未闭合元数据之前的真实正文");
-      expect(extractTranscriptUserPreviewText(metaBeforeTopLevelRequest)).toBe("元数据之后的顶层真实请求");
+      // 不以 <USER_REQUEST> 开头且 </ADDITIONAL_METADATA> 不在末尾：按原生结构边界无法判定，宁可返回空回退标题。
+      expect(extractTranscriptUserPreviewText(metaBeforeTopLevelRequest)).toBe("");
       expect(extractTranscriptUserPreviewText(topLevelRequestMentioningMetaTag)).toBe(
         "请修复 <ADDITIONAL_METADATA> 里的标签解析",
       );
@@ -999,6 +1004,501 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         { id: "s-meta-sample-only", preview: "纯元数据含示例回退标题" },
         { id: "s-unclosed-meta-only", preview: "未闭合元数据回退标题" },
         { id: "s-unwrapped-before-unclosed", preview: "未闭合元数据之前的真实正文" },
+      ]);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("thread/list, thread/read, and thread/resume return consistent native preview without full transcript read or session/load", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-list-read-resume-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      const stateDir = path.join(tmp, "state");
+      await mkdir(ws, { recursive: true });
+      await mkdir(stateDir, { recursive: true });
+      const env = envForHome(tmp);
+
+      const hugeTail = JSON.stringify({
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        content: "z".repeat(400 * 1024),
+      });
+      await writeSyntheticTranscript(
+        tmp,
+        "other",
+        "desktop-read-1",
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            content: "<USER_REQUEST>\n桌面端原生首条正文，打开详情后不应被标题覆盖\n</USER_REQUEST>",
+          }),
+          hugeTail,
+        ],
+        "transcript_full.jsonl",
+      );
+      await writeSyntheticTranscript(
+        tmp,
+        "cli",
+        "cli-read-1",
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            content: "<USER_REQUEST>\nCLI 原生首条正文，冷读也应一致\n</USER_REQUEST>",
+          }),
+          hugeTail,
+        ],
+        "transcript.jsonl",
+      );
+
+      const sessions: FakeStoredSession[] = [
+        {
+          sessionId: "desktop-read-1",
+          cwd: ws,
+          title: "桌面端自动标题",
+          updatedAt: "2026-12-04T14:00:02Z",
+          modeId: "default",
+          model: "gemini-4-carbon",
+          thoughtLevel: "medium",
+          replayUpdates: [],
+          appDataDirName: "antigravity",
+        },
+        {
+          sessionId: "cli-read-1",
+          cwd: ws,
+          title: "CLI 自动标题",
+          updatedAt: "2026-12-04T14:00:01Z",
+          modeId: "default",
+          model: "gemini-4-carbon",
+          thoughtLevel: "medium",
+          replayUpdates: [],
+          appDataDirName: "antigravity-cli",
+        },
+      ];
+
+      const world = new FakeAgyWorld({ sessions });
+      const sentAcpMethods: string[] = [];
+      const trackingSpawnTransport: typeof world.spawnTransport = (options) => {
+        const transport = world.spawnTransport(options);
+        let buf = "";
+        transport.stdin.on("data", (chunk: Buffer | string) => {
+          buf += typeof chunk === "string" ? chunk : chunk.toString("utf8");
+          let nl = buf.indexOf("\n");
+          while (nl >= 0) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            nl = buf.indexOf("\n");
+            if (!line) continue;
+            try {
+              const msg = JSON.parse(line) as { method?: unknown };
+              if (typeof msg.method === "string") {
+                sentAcpMethods.push(msg.method);
+              }
+            } catch {
+              // ignore non-json
+            }
+          }
+        });
+        return transport;
+      };
+
+      const app = createApp({
+        stateDir,
+        log: () => {},
+        agyExecutable: () => "fake-agy",
+        probeAgy: async () => ({ version: "1.5.14" }),
+        spawnTransport: trackingSpawnTransport,
+        env: () => env,
+      });
+      const ctx = { session: new Session("ios-preview-consistency"), generation: 1 };
+      const call = async <T>(id: number, method: string, params: Record<string, unknown>): Promise<T> => {
+        const frame = await app.router.dispatch({ id, method, params }, ctx);
+        if ("error" in frame) {
+          throw new Error(`RPC ${method} failed: ${JSON.stringify(frame.error)}`);
+        }
+        return frame.result as T;
+      };
+
+      try {
+        // 1) 先 thread/list 再 thread/read 再 thread/resume：preview 完全一致且为原生首条正文。
+        const listed = await call<AgyThreadListResponse>(1, "thread/list", {
+          sortKey: "updated_at",
+          sortDirection: "desc",
+          limit: 1,
+        });
+        expect(listed.data).toHaveLength(1);
+        const listedDesktop = listed.data[0]!;
+        expect(listedDesktop.id).toBe("desktop-read-1");
+        expect(listedDesktop.name).toBe("桌面端自动标题");
+        expect(listedDesktop.preview).toBe("桌面端原生首条正文，打开详情后不应被标题覆盖");
+
+        const readAfterList = await call<{ thread: AdapterThread }>(2, "thread/read", { threadId: "desktop-read-1" });
+        expect(readAfterList.thread.name).toBe("桌面端自动标题");
+        expect(readAfterList.thread.preview).toBe(listedDesktop.preview);
+
+        const resumedAfterList = await call<{ thread: AdapterThread }>(3, "thread/resume", {
+          threadId: "desktop-read-1",
+          cwd: ws,
+        });
+        expect(resumedAfterList.thread.name).toBe("桌面端自动标题");
+        expect(resumedAfterList.thread.preview).toBe(listedDesktop.preview);
+
+        // 2) 未在第一页 list 里出现的会话，直接 thread/read / thread/resume 同样返回原生首条正文。
+        const coldRead = await call<{ thread: AdapterThread }>(4, "thread/read", { threadId: "cli-read-1" });
+        expect(coldRead.thread.name).toBe("CLI 自动标题");
+        expect(coldRead.thread.preview).toBe("CLI 原生首条正文，冷读也应一致");
+
+        const resumedCold = await call<{ thread: AdapterThread }>(5, "thread/resume", {
+          threadId: "cli-read-1",
+          cwd: ws,
+        });
+        expect(resumedCold.thread.preview).toBe("CLI 原生首条正文，冷读也应一致");
+
+        // 3) 整个过程绝不触发 session/load。
+        expect(sentAcpMethods).toContain("session/list");
+        expect(sentAcpMethods).not.toContain("session/load");
+      } finally {
+        await app.close();
+      }
+
+      // 4) 用自定义 backend 断言 thread/read（includeTurns=false）绝不调用 loadTranscriptTurns 或 loadReplay，且先 list 后 read 命中缓存只读一次头部。
+      const transcriptPath = path.join(tmp, "bounded-only.jsonl");
+      await writeFile(
+        transcriptPath,
+        [
+          JSON.stringify({
+            step_index: 0,
+            type: "USER_INPUT",
+            content: "<USER_REQUEST>\n只读头部的首条正文\n</USER_REQUEST>",
+          }),
+          hugeTail,
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const boundedPreviewReads: string[] = [];
+      const strictBackend: AgySessionBackend = {
+        async listSummaries() {
+          return {
+            summaries: [{ sessionId: "s-bounded", cwd: ws, title: "回退标题", updatedAt: "2026-12-04T14:05:00Z" }],
+            listMeta: { schemaVersion: 1, complete: true, sources: ["cli"] },
+          };
+        },
+        async loadReplay() {
+          throw new Error("thread/read without turns must not trigger session/load");
+        },
+        async loadTranscriptTurns() {
+          throw new Error("thread/read without includeTurns must not read full transcript");
+        },
+        async resolveSessionOrigin() {
+          return "cli";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision() {
+          const info = await stat(transcriptPath);
+          return {
+            signature: `t:${transcriptPath}:${info.size}:${Math.floor(info.mtimeMs)}`,
+            mtimeMs: info.mtimeMs,
+            transcriptPath,
+          };
+        },
+        async readTranscriptFirstUserPreview(p) {
+          boundedPreviewReads.push(p);
+          return readTranscriptFirstUserPreview(p);
+        },
+      };
+      const overlay = new AgyOverlay(path.join(tmp, "strict-overlay.json"));
+      const catalog = new AgyCatalog({ backend: strictBackend, git: new GitRepoIndex(), overlay }, 0);
+      const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, strictBackend));
+      const strictList = await handlers.list({ limit: 10 });
+      const strictRead = await handlers.read({ threadId: "s-bounded" });
+      expect(strictList.data[0]?.preview).toBe("只读头部的首条正文");
+      expect(strictRead.thread.preview).toBe("只读头部的首条正文");
+      expect(boundedPreviewReads).toEqual([transcriptPath]);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("unwrapped quote-only USER_INPUT strips metadata-confirmed placeholder and skips to next real body or falls back to title", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-unwrapped-quote-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      await mkdir(ws, { recursive: true });
+
+      const unwrappedQuoteOnly = [
+        "@[Quote]",
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T18:00:00+08:00.",
+        "",
+        "The user has mentioned some items in the form @[ITEM]. Here is extra information about the items that were mentioned by the user, in the order that they appear:",
+        "",
+        "@[Quote] is a [Text Block]:",
+        "被引用的一整段上下文内容，不应作为用户正文",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      const unwrappedQuoteWithBody = [
+        "@[Quote] 请解释上面这段报错原因",
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T18:00:00+08:00.",
+        "",
+        "The user has mentioned some items in the form @[ITEM]. Here is extra information about the items that were mentioned by the user, in the order that they appear:",
+        "",
+        "@[Quote] is a [Text Block]:",
+        "ReferenceError: foo is not defined",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      expect(extractTranscriptUserPreviewText(unwrappedQuoteOnly)).toBe("");
+      expect(extractTranscriptUserPreviewText(unwrappedQuoteWithBody)).toBe("请解释上面这段报错原因");
+      // 没有元数据确认时，字面量 @[Quote] 视为用户自己输入的正文。
+      expect(extractTranscriptUserPreviewText("@[Quote]")).toBe("@[Quote]");
+
+      const tQuoteThenReal = path.join(tmp, "s-unwrapped-quote-then-real.jsonl");
+      await writeFile(
+        tQuoteThenReal,
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", content: unwrappedQuoteOnly }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "第二条真正手写的用户正文" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await utimes(tQuoteThenReal, new Date("2026-12-04T15:00:02Z"), new Date("2026-12-04T15:00:02Z"));
+
+      const tQuoteOnly = path.join(tmp, "s-unwrapped-quote-only.jsonl");
+      await writeFile(
+        tQuoteOnly,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: unwrappedQuoteOnly })}\n`,
+        "utf8",
+      );
+      await utimes(tQuoteOnly, new Date("2026-12-04T15:00:01Z"), new Date("2026-12-04T15:00:01Z"));
+
+      expect(await readTranscriptFirstUserPreview(tQuoteThenReal)).toEqual({
+        kind: "found",
+        preview: "第二条真正手写的用户正文",
+      });
+      expect(await readTranscriptFirstUserPreview(tQuoteOnly)).toEqual({ kind: "empty" });
+
+      const transcriptPaths = new Map<string, string>([
+        ["s-quote-then-real", tQuoteThenReal],
+        ["s-quote-only", tQuoteOnly],
+      ]);
+      const summaries: AcpSessionSummary[] = [
+        { sessionId: "s-quote-then-real", cwd: ws, title: "纯引用后有正文标题", updatedAt: "2026-12-04T15:00:02Z" },
+        { sessionId: "s-quote-only", cwd: ws, title: "无包装纯引用回退标题", updatedAt: "2026-12-04T15:00:01Z" },
+      ];
+      const backend: AgySessionBackend = {
+        async listSummaries() {
+          return { summaries, listMeta: { schemaVersion: 1, complete: true, sources: ["cli"] } };
+        },
+        async loadReplay() {
+          throw new Error("must not trigger loadReplay");
+        },
+        async resolveSessionOrigin() {
+          return "cli";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision(sessionId) {
+          const p = transcriptPaths.get(sessionId);
+          if (!p) return undefined;
+          const info = await stat(p);
+          return {
+            signature: `t:${p}:${info.size}:${Math.floor(info.mtimeMs)}`,
+            mtimeMs: info.mtimeMs,
+            transcriptPath: p,
+          };
+        },
+        readTranscriptFirstUserPreview(p) {
+          return readTranscriptFirstUserPreview(p);
+        },
+      };
+      const overlay = new AgyOverlay(path.join(tmp, "overlay.json"));
+      const catalog = new AgyCatalog({ backend, git: new GitRepoIndex(), overlay }, 0);
+      const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
+
+      const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
+      expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
+        { id: "s-quote-then-real", preview: "第二条真正手写的用户正文" },
+        { id: "s-quote-only", preview: "无包装纯引用回退标题" },
+      ]);
+      expect((await handlers.read({ threadId: "s-quote-then-real" })).thread.preview).toBe("第二条真正手写的用户正文");
+      expect((await handlers.read({ threadId: "s-quote-only" })).thread.preview).toBe("无包装纯引用回退标题");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves literal tags in user body and ignores closing metadata tags inside attachments", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-literal-tags-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      await mkdir(ws, { recursive: true });
+
+      // (a) 无包装正文中出现 <USER_REQUEST>示例</USER_REQUEST> 字样：保留原正文，绝不摘取“示例”。
+      const unwrappedWithLiteralUserRequest = "帮我修复解析里 <USER_REQUEST>示例</USER_REQUEST> 被误提取的问题";
+      const unwrappedLiteralWithTrailingMeta = [
+        "帮我修复解析里 <USER_REQUEST>示例</USER_REQUEST> 被误提取的问题",
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T18:00:00+08:00.",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      // 包装正文内含字面量 </USER_REQUEST>：取匹配原生尾部结构的闭合标签，不截断正文。
+      const wrappedWithLiteralCloseTag = [
+        "<USER_REQUEST>",
+        "请处理正文里出现的 </USER_REQUEST> 字样不要截断",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T18:00:00+08:00.",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      // (b) 附件内容含字面量 </ADDITIONAL_METADATA> 且之后紧跟示例文本：不得提前结束元数据块。
+      const metaOnlyAttachmentClosingTag = [
+        "<ADDITIONAL_METADATA>",
+        "The user has mentioned some items in the form @[ITEM]. Here is extra information about the items that were mentioned by the user, in the order that they appear:",
+        "",
+        "@[doc.md] is a [File]:",
+        "文档演示闭合标签：</ADDITIONAL_METADATA>",
+        "紧随字面量闭合标签后的附件示例文本，绝不能成为预览",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      const metaOnlyAttachmentClosingThenSettings = [
+        "<ADDITIONAL_METADATA>",
+        "@[doc.md] is a [File]:",
+        "文档演示闭合标签：</ADDITIONAL_METADATA>",
+        "附件里的后续示例文本",
+        "</ADDITIONAL_METADATA>",
+        "<USER_SETTINGS_CHANGE>",
+        "Model changed",
+        "</USER_SETTINGS_CHANGE>",
+      ].join("\n");
+
+      const unclosedMetaAttachmentClosingTag = [
+        "<ADDITIONAL_METADATA>",
+        "@[doc.md] is a [File]:",
+        "未闭合元数据里的字面量 </ADDITIONAL_METADATA>",
+        "紧随其后的附件示例文本不应泄露",
+      ].join("\n");
+
+      const unwrappedWithAttachmentClosingTag = [
+        "无包装真实正文，附件里有闭合标签",
+        "<ADDITIONAL_METADATA>",
+        "@[doc.md] is a [File]:",
+        "文档演示闭合标签：</ADDITIONAL_METADATA>",
+        "紧随字面量闭合标签后的附件示例文本",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      const wrappedWithAttachmentClosingTag = [
+        "<USER_REQUEST>",
+        "包装真实正文，附件里有闭合标签",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "@[doc.md] is a [File]:",
+        "文档演示闭合标签：</ADDITIONAL_METADATA>",
+        "紧随字面量闭合标签后的附件示例文本",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      // 未闭合 <USER_REQUEST> 结构不明确：宁可返回空回退标题。
+      const unclosedUserRequest = "<USER_REQUEST>\n没有闭合的请求体";
+
+      expect(extractTranscriptUserPreviewText(unwrappedWithLiteralUserRequest)).toBe(unwrappedWithLiteralUserRequest);
+      expect(extractTranscriptUserPreviewText(unwrappedLiteralWithTrailingMeta)).toBe(unwrappedWithLiteralUserRequest);
+      expect(extractTranscriptUserPreviewText(wrappedWithLiteralCloseTag)).toBe(
+        "请处理正文里出现的 </USER_REQUEST> 字样不要截断",
+      );
+      expect(extractTranscriptUserPreviewText(metaOnlyAttachmentClosingTag)).toBe("");
+      expect(extractTranscriptUserPreviewText(metaOnlyAttachmentClosingThenSettings)).toBe("");
+      expect(extractTranscriptUserPreviewText(unclosedMetaAttachmentClosingTag)).toBe("");
+      expect(extractTranscriptUserPreviewText(unwrappedWithAttachmentClosingTag)).toBe(
+        "无包装真实正文，附件里有闭合标签",
+      );
+      expect(extractTranscriptUserPreviewText(wrappedWithAttachmentClosingTag)).toBe("包装真实正文，附件里有闭合标签");
+      expect(extractTranscriptUserPreviewText(unclosedUserRequest)).toBe("");
+
+      const tUnwrappedLiteral = path.join(tmp, "s-unwrapped-literal.jsonl");
+      await writeFile(
+        tUnwrappedLiteral,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: unwrappedLiteralWithTrailingMeta })}\n`,
+        "utf8",
+      );
+      await utimes(tUnwrappedLiteral, new Date("2026-12-04T16:00:03Z"), new Date("2026-12-04T16:00:03Z"));
+
+      const tAttachmentCloseOnly = path.join(tmp, "s-attachment-close-only.jsonl");
+      await writeFile(
+        tAttachmentCloseOnly,
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", content: metaOnlyAttachmentClosingTag }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: unclosedMetaAttachmentClosingTag }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await utimes(tAttachmentCloseOnly, new Date("2026-12-04T16:00:02Z"), new Date("2026-12-04T16:00:02Z"));
+
+      const tAttachmentCloseBody = path.join(tmp, "s-attachment-close-body.jsonl");
+      await writeFile(
+        tAttachmentCloseBody,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: unwrappedWithAttachmentClosingTag })}\n`,
+        "utf8",
+      );
+      await utimes(tAttachmentCloseBody, new Date("2026-12-04T16:00:01Z"), new Date("2026-12-04T16:00:01Z"));
+
+      const transcriptPaths = new Map<string, string>([
+        ["s-unwrapped-literal", tUnwrappedLiteral],
+        ["s-attachment-close-only", tAttachmentCloseOnly],
+        ["s-attachment-close-body", tAttachmentCloseBody],
+      ]);
+      const summaries: AcpSessionSummary[] = [
+        { sessionId: "s-unwrapped-literal", cwd: ws, title: "字面标签标题", updatedAt: "2026-12-04T16:00:03Z" },
+        { sessionId: "s-attachment-close-only", cwd: ws, title: "附件闭合标签回退标题", updatedAt: "2026-12-04T16:00:02Z" },
+        { sessionId: "s-attachment-close-body", cwd: ws, title: "附件闭合有正文标题", updatedAt: "2026-12-04T16:00:01Z" },
+      ];
+      const backend: AgySessionBackend = {
+        async listSummaries() {
+          return { summaries, listMeta: { schemaVersion: 1, complete: true, sources: ["cli"] } };
+        },
+        async loadReplay() {
+          throw new Error("must not trigger loadReplay");
+        },
+        async resolveSessionOrigin() {
+          return "cli";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision(sessionId) {
+          const p = transcriptPaths.get(sessionId);
+          if (!p) return undefined;
+          const info = await stat(p);
+          return {
+            signature: `t:${p}:${info.size}:${Math.floor(info.mtimeMs)}`,
+            mtimeMs: info.mtimeMs,
+            transcriptPath: p,
+          };
+        },
+        readTranscriptFirstUserPreview(p) {
+          return readTranscriptFirstUserPreview(p);
+        },
+      };
+      const overlay = new AgyOverlay(path.join(tmp, "overlay.json"));
+      const catalog = new AgyCatalog({ backend, git: new GitRepoIndex(), overlay }, 0);
+      const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
+
+      const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
+      expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
+        { id: "s-unwrapped-literal", preview: unwrappedWithLiteralUserRequest },
+        { id: "s-attachment-close-only", preview: "附件闭合标签回退标题" },
+        { id: "s-attachment-close-body", preview: "无包装真实正文，附件里有闭合标签" },
       ]);
     } finally {
       await rm(tmp, { recursive: true, force: true });

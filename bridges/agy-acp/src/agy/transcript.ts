@@ -792,18 +792,139 @@ export function formatTranscriptUserText(rawContent: string): string {
   return body ? `${quoteBlocks.join("\n\n")}\n\n${body}` : quoteBlocks.join("\n\n");
 }
 
-type PreviewTagName = "ADDITIONAL_METADATA" | "USER_SETTINGS_CHANGE" | "USER_REQUEST";
+type MetadataTagName = "ADDITIONAL_METADATA" | "USER_SETTINGS_CHANGE";
+type PreviewTagName = MetadataTagName | "USER_REQUEST";
 
-function findPreviewClosingTag(
+const LEADING_USER_REQUEST_OPEN = /^\s*<USER_REQUEST(?:\s[^>]*)?>/i;
+const LEADING_META_OPEN = /^\s*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)(?:\s[^>]*)?>/i;
+const MAX_TRAILING_META_BLOCKS = 16;
+
+function findAllPreviewClosingTags(
   text: string,
   tagName: PreviewTagName,
   fromIndex: number,
-): { start: number; end: number } | null {
+): Array<{ start: number; end: number }> {
   const closeRegex = new RegExp(`</${tagName}\\s*>`, "gi");
   closeRegex.lastIndex = fromIndex;
-  const match = closeRegex.exec(text);
-  if (!match) return null;
-  return { start: match.index, end: match.index + match[0].length };
+  const matches: Array<{ start: number; end: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = closeRegex.exec(text)) !== null) {
+    matches.push({ start: match.index, end: match.index + match[0].length });
+  }
+  return matches;
+}
+
+type TrailingMetadataResult =
+  | { readonly ok: true; readonly metadataSections: string[]; readonly allClosed: boolean }
+  | { readonly ok: false };
+
+/**
+ * 解析必须完全由 0 个或多个尾部原生元数据块（`<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`）构成的后缀：
+ * - 优先从最后一个候选闭合标签往前匹配，只有位于末尾（允许尾随空白）或衔接闭合后续元数据块的闭合标签才算块结束，
+ *   避免附件正文中的字面量 `</ADDITIONAL_METADATA>` 提前截断元数据块；
+ * - 若不存在完整闭合到末尾的候选，则把当前元数据块视为未闭合块直达结尾。
+ */
+function parseTrailingMetadataSequence(
+  text: string,
+  startIndex: number,
+  memo: Map<number, TrailingMetadataResult>,
+  depth = 0,
+): TrailingMetadataResult {
+  const cached = memo.get(startIndex);
+  if (cached) return cached;
+  if (depth > MAX_TRAILING_META_BLOCKS) {
+    return { ok: false };
+  }
+
+  const slice = text.slice(startIndex);
+  if (slice.trim().length === 0) {
+    const empty: TrailingMetadataResult = { ok: true, metadataSections: [], allClosed: true };
+    memo.set(startIndex, empty);
+    return empty;
+  }
+
+  const openMatch = LEADING_META_OPEN.exec(slice);
+  if (!openMatch) {
+    const failed: TrailingMetadataResult = { ok: false };
+    memo.set(startIndex, failed);
+    return failed;
+  }
+
+  const tagName = openMatch[1]!.toUpperCase() as MetadataTagName;
+  const openEnd = startIndex + openMatch[0].length;
+  const closings = findAllPreviewClosingTags(text, tagName, openEnd);
+
+  for (let i = closings.length - 1; i >= 0; i -= 1) {
+    const closing = closings[i]!;
+    const tail = parseTrailingMetadataSequence(text, closing.end, memo, depth + 1);
+    if (tail.ok && tail.allClosed) {
+      const metadataSections =
+        tagName === "ADDITIONAL_METADATA"
+          ? [text.slice(openEnd, closing.start), ...tail.metadataSections]
+          : [...tail.metadataSections];
+      const result: TrailingMetadataResult = { ok: true, metadataSections, allClosed: true };
+      memo.set(startIndex, result);
+      return result;
+    }
+  }
+
+  if (tagName === "USER_SETTINGS_CHANGE") {
+    for (let i = closings.length - 1; i >= 0; i -= 1) {
+      const closing = closings[i]!;
+      const tail = parseTrailingMetadataSequence(text, closing.end, memo, depth + 1);
+      if (tail.ok) {
+        const result: TrailingMetadataResult = {
+          ok: true,
+          metadataSections: [...tail.metadataSections],
+          allClosed: false,
+        };
+        memo.set(startIndex, result);
+        return result;
+      }
+    }
+  }
+
+  const unclosed: TrailingMetadataResult = {
+    ok: true,
+    metadataSections: tagName === "ADDITIONAL_METADATA" ? [text.slice(openEnd)] : [],
+    allClosed: false,
+  };
+  memo.set(startIndex, unclosed);
+  return unclosed;
+}
+
+function findTrailingMetadataStartInUnwrapped(rawContent: string): {
+  start: number;
+  metadataSections: string[];
+} | null {
+  const openRegex = /<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)(?:\s[^>]*)?>/gi;
+  const memo = new Map<number, TrailingMetadataResult>();
+  let match: RegExpExecArray | null;
+  while ((match = openRegex.exec(rawContent)) !== null) {
+    const start = match.index;
+    const openEnd = start + match[0].length;
+    const prevSlice = rawContent.slice(0, start);
+    const lastNewline = prevSlice.lastIndexOf("\n");
+    const atLineStart = lastNewline >= 0 && prevSlice.slice(lastNewline + 1).trim().length === 0;
+    const followedByNewline =
+      rawContent[openEnd] === "\n" || (rawContent[openEnd] === "\r" && rawContent[openEnd + 1] === "\n");
+
+    if (atLineStart) {
+      const parsed = parseTrailingMetadataSequence(rawContent, start, memo);
+      if (parsed.ok) {
+        return { start, metadataSections: parsed.metadataSections };
+      }
+      continue;
+    }
+
+    if (followedByNewline) {
+      const parsed = parseTrailingMetadataSequence(rawContent, start, memo);
+      if (parsed.ok && parsed.allClosed) {
+        return { start, metadataSections: parsed.metadataSections };
+      }
+    }
+  }
+  return null;
 }
 
 function stripLeadingQuotePlaceholders(body: string, metadataSections: readonly string[]): string {
@@ -824,86 +945,36 @@ function stripLeadingQuotePlaceholders(body: string, metadataSections: readonly 
 
 /**
  * 仅提取用户自身编写的正文用于会话列表预览：
- * - 先在顶层定位并剥离 `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`（含未闭合块），避免元数据内示例代码覆盖正文；
- * - 仅在元数据块之外识别顶层 `<USER_REQUEST>`，存在时取其内部文本并仅剥除前导 Quote 占位符（不展开引用块）；
- * - 不存在顶层 `<USER_REQUEST>` 时回退取元数据块之外的剩余正文；只剩元数据则返回空串。
+ * - 只有以（允许前导空白）`<USER_REQUEST>` 开头时才视为顶层请求包装，匹配后续仅剩合法尾部元数据块（或空白）的闭合标签；
+ *   结构不明确（未闭合或闭合后含无法判定的杂项）返回空串回退标题；
+ * - 以 `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` 开头时视作无前置正文的元数据记录，返回空串；
+ * - 其余情况视为无包装正文，不在正文中间搜索 `<USER_REQUEST>`，剥离尾部元数据块后同样移除元数据确认的前导引用占位符。
  * 保持 `formatTranscriptUserText` 在历史/回合展示中的既有引用展开行为不变。
  */
 export function extractTranscriptUserPreviewText(rawContent: string): string {
-  const openTagRegex = /<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|USER_REQUEST)(?:\s[^>]*)?>/gi;
-  const outsideParts: string[] = [];
-  const metadataSections: string[] = [];
-  let topLevelUserRequest: string | null = null;
-  let hasOutsideText = false;
-  let cursor = 0;
-
-  while (cursor < rawContent.length) {
-    openTagRegex.lastIndex = cursor;
-    const match = openTagRegex.exec(rawContent);
-    if (!match) {
-      outsideParts.push(rawContent.slice(cursor));
-      break;
+  const leadingReq = LEADING_USER_REQUEST_OPEN.exec(rawContent);
+  if (leadingReq) {
+    const openEnd = leadingReq[0].length;
+    const closings = findAllPreviewClosingTags(rawContent, "USER_REQUEST", openEnd);
+    const memo = new Map<number, TrailingMetadataResult>();
+    for (const closing of closings) {
+      const trailing = parseTrailingMetadataSequence(rawContent, closing.end, memo);
+      if (!trailing.ok) continue;
+      const body = rawContent.slice(openEnd, closing.start).trim();
+      if (!body) return "";
+      return stripLeadingQuotePlaceholders(body, trailing.metadataSections);
     }
-
-    const tagName = match[1]!.toUpperCase() as PreviewTagName;
-    const openEnd = match.index + match[0].length;
-    const before = rawContent.slice(cursor, match.index);
-
-    if (tagName === "ADDITIONAL_METADATA" || tagName === "USER_SETTINGS_CHANGE") {
-      if (before) {
-        outsideParts.push(before);
-        if (!hasOutsideText && before.trim().length > 0) {
-          hasOutsideText = true;
-        }
-      }
-      const closing = findPreviewClosingTag(rawContent, tagName, openEnd);
-      if (closing) {
-        if (tagName === "ADDITIONAL_METADATA") {
-          metadataSections.push(rawContent.slice(openEnd, closing.start));
-        }
-        cursor = closing.end;
-      } else {
-        if (tagName === "ADDITIONAL_METADATA") {
-          metadataSections.push(rawContent.slice(openEnd));
-        }
-        cursor = rawContent.length;
-        break;
-      }
-      continue;
-    }
-
-    // tagName === "USER_REQUEST"
-    if (topLevelUserRequest === null && !hasOutsideText && before.trim().length === 0) {
-      const closing = findPreviewClosingTag(rawContent, "USER_REQUEST", openEnd);
-      if (closing) {
-        topLevelUserRequest = rawContent.slice(openEnd, closing.start);
-        cursor = closing.end;
-        continue;
-      }
-    }
-
-    const chunk = rawContent.slice(cursor, openEnd);
-    outsideParts.push(chunk);
-    if (!hasOutsideText && chunk.trim().length > 0) {
-      hasOutsideText = true;
-    }
-    cursor = openEnd;
+    return "";
   }
 
-  if (topLevelUserRequest !== null) {
-    const body = topLevelUserRequest.trim();
-    if (!body) return "";
-    return stripLeadingQuotePlaceholders(body, metadataSections);
+  if (LEADING_META_OPEN.test(rawContent)) {
+    return "";
   }
 
-  const outsideText = outsideParts.join("");
-  const reqMatch = /<USER_REQUEST(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/USER_REQUEST\s*>/i.exec(outsideText);
-  if (reqMatch) {
-    const body = reqMatch[1]!.trim();
-    if (!body) return "";
-    return stripLeadingQuotePlaceholders(body, metadataSections);
-  }
-  return outsideText.trim();
+  const trailingMeta = findTrailingMetadataStartInUnwrapped(rawContent);
+  const body = (trailingMeta ? rawContent.slice(0, trailingMeta.start) : rawContent).trim();
+  if (!body) return "";
+  return trailingMeta ? stripLeadingQuotePlaceholders(body, trailingMeta.metadataSections) : body;
 }
 
 export type TranscriptFirstUserPreviewResult =
