@@ -16,8 +16,9 @@ extension EnvironmentValues {
 struct DeviceConnectionPresentation {
     let status: ConnectionStatus
     let title: String
-    let terminalExplanation: String?
+    let blockingDiagnosis: ConnectionFailureDiagnosis?
 
+    var terminalExplanation: String? { blockingDiagnosis?.summary }
     var isConnecting: Bool { status == .testing }
     var pendingRouteTitle: String? { isConnecting ? L10n.text("ui.waiting") : nil }
 
@@ -26,14 +27,19 @@ struct DeviceConnectionPresentation {
         if let termination = appStore.connectionTermination ?? sessionStore.connectionTermination {
             status = .failed(termination.message)
             title = termination.title
-            terminalExplanation = termination.message
+            blockingDiagnosis = ConnectionFailureDiagnosis(summary: termination.message, steps: [])
         } else if sessionStore.isNetworkUnavailable {
-            let message = L10n.text("ui.error_offline")
-            status = .failed(message)
+            let diagnosis = ConnectionFailureGuidance.diagnosis(
+                from: L10n.text("ui.error_offline"),
+                route: appStore.activeConnectionProfile?.connectionRoute,
+                tailcatExperimentEnabled: appStore.isTailcatExperimentModeEnabled,
+                networkEnvironment: TailcatNetworkEnvironment(kind: .none, vpnOrProxyActive: false)
+            )
+            status = .failed(diagnosis.summary)
             title = L10n.text("ui.offline")
-            terminalExplanation = message
+            blockingDiagnosis = diagnosis
         } else {
-            terminalExplanation = nil
+            blockingDiagnosis = nil
             let hasSavedHost = appStore.activeConnectionProfile != nil
             if hasSavedHost && phase == .restoringRoute {
                 // 后台之前的 .connected 对本次恢复还不是证据。
@@ -231,6 +237,7 @@ final class ConnectionSettingsDraft: ObservableObject {
     @Published private(set) var activeRouteProbeID: UUID?
     var isProbingRoute: Bool { activeRouteProbeID != nil }
     private var routeProbeTask: Task<Void, Never>?
+    private var manualRouteProbeScope: ConnectionProbeScope?
     var measuredRouteGeneration: Int?
     var measuredStatusRevision: UInt64?
     @Published var tailcatRouteProbe: TailcatPathDiagnostic?
@@ -247,9 +254,12 @@ final class ConnectionSettingsDraft: ObservableObject {
     /// 新请求排在旧操作后；被更近请求取代的等待者不会再发起测量。
     func runRouteProbe(
         appStore: AppStore,
+        manual: Bool = false,
         measure: @escaping @MainActor () async -> DeviceRouteMeasurement?
     ) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, manual || manualRouteProbeScope?.canVerifyAfterRouteChange(appStore) != true else {
+            return
+        }
         let scope = ConnectionProbeScope(appStore)
         let id = UUID()
         let previous = routeProbeTask
@@ -258,17 +268,27 @@ final class ConnectionSettingsDraft: ObservableObject {
             await previous?.value
             guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return }
             let revision = appStore.connectionStatusRevision
-            guard let measurement = await measure(), !Task.isCancelled,
-                  scope == ConnectionProbeScope(appStore) else { return }
+            guard let measurement = await measure(), !Task.isCancelled else { return }
+            let measuredScope: ConnectionProbeScope
+            let measuredRevision: UInt64
             switch measurement {
-            case .tailcat(let result): tailcatRouteProbe = result
-            case .fallback(let result): fallbackRouteProbe = result
+            case .tailcat(let result):
+                guard let resultScope = result.scope, resultScope == ConnectionProbeScope(appStore) else { return }
+                measuredScope = resultScope
+                measuredRevision = result.statusRevision ?? revision
+                tailcatRouteProbe = result.diagnostic
+            case .fallback(let result):
+                guard scope == ConnectionProbeScope(appStore) else { return }
+                measuredScope = scope
+                measuredRevision = revision
+                fallbackRouteProbe = result
             }
             routeProbeProfileID = appStore.activeConnectionProfileID
-            measuredRouteGeneration = scope.routeGeneration
-            measuredStatusRevision = revision
+            measuredRouteGeneration = measuredScope.routeGeneration
+            measuredStatusRevision = measuredRevision
         }
         routeProbeTask = task
+        manualRouteProbeScope = manual ? scope : nil
         activeRouteProbeID = id
         await withTaskCancellationHandler {
             await task.value
@@ -277,6 +297,7 @@ final class ConnectionSettingsDraft: ObservableObject {
         }
         if activeRouteProbeID == id {
             routeProbeTask = nil
+            manualRouteProbeScope = nil
             activeRouteProbeID = nil
         }
     }
@@ -488,6 +509,6 @@ struct WorkbenchSettingsPage: View {
 }
 
 enum DeviceRouteMeasurement {
-    case tailcat(TailcatPathDiagnostic)
+    case tailcat(TailcatPathMeasurement)
     case fallback(FallbackRouteProbe)
 }
