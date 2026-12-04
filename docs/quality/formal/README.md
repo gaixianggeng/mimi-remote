@@ -71,6 +71,9 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | [LANGateProbeAdmission](LANGateProbeAdmission.tla) | `LANGate.Confirm/Invalidate/admit` 与 `watchLANPolicy`、配对/状态确认路径。 | 两个并发调用方、单探测槽、一次 OS 变更通知与单条活跃 LAN 连接。调用方取消只对自己 fail-closed，不推进全局代次、不撤销健康连接，也不作废在途探测。 | 860 |
 | [FileUploadAttemptSettlement](FileUploadAttemptSettlement.tla) | iOS `FileUploadStore.start/run/perform/retry/cancel` 与异步 `@MainActor` 进度回调。 | 一个上传任务、两次尝试与排队进度消息。已失败或已重试的旧尝试进度不得把任务写回 `.uploading` 或覆盖新尝试进度。 | 164 |
 | [TailcatSavedRouteSettlement](TailcatSavedRouteSettlement.tla) | iOS `TailcatExperimentController.setEnabled/useSavedRouteOnce/retryManagedConnection` 的 `runtime.stop` 与 `preflightConnection` 挂起点。 | 两个主机档案、禁用与备用线路回退、新启用与切主机交错。过时停止或预检不得清空较新线路或向替代档案发布状态。 | 334 |
+| [ForegroundCredentialRestore](ForegroundCredentialRestore.tla) | iOS `RootView` 前台恢复（`ForegroundResumeLifecycleAction.restoreForegroundCredentials`）与 `AppStore.suspendCredentialsForBackground/restoreCredentialsForForeground`。 | 两个前台恢复任务、通知对账挂起点、退后台清空与任务取消。已退后台或被取消的旧恢复任务不得重新把凭据写回内存。 | 223 |
+| [AgyCommandCatalogRecovery](AgyCommandCatalogRecovery.tla) | agy-acp `CommandCatalog.list/observeLiveCommands` 的在途查询槽与修订号门控。 | 两次发现飞行与一次实时命令观察。失败结算后释放 `inflight` 槽位，过时发现不得覆盖较新的实时命令。 | 51 |
+| [LiveActivityBindingOwnership](LiveActivityBindingOwnership.tla) | iOS `LiveActivityCoordinator.registerStartTokenIfNeeded/registerUpdateTokenIfNeeded/issueAndRegister` 与开关关闭、同档案重配。 | 两次档案绑定修订、一次开关关闭与签发/登记/发布阶段。旧绑定不得向重配后的主机登记票据，关闭开关后不得发布 `.ready`，中止时撤销已签发票据。 | 36 |
 
 ## 反例与实现回归
 
@@ -117,6 +120,9 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | 等待 `LANGate` 探测槽的单个请求取消后调用 `deny()`，递增全局代次并关闭健康 LAN 连接，还让在途正常探测的成功结果被丢弃。持槽调用方取消同样会覆盖健康状态。 | 调用方上下文取消只对当前调用返回 `probe_timeout`，不修改共享状态或活跃连接；真正探测超时和 OS `Invalidate` 仍立即撤销。Go `TestLANGateWaiterCancelPreservesLiveSocketsAndActiveProbe`、`TestLANGateOwnerCancelFailsClosedWithoutRevokingHealthyGate`。 |
 | 上传失败移除活动 `Task` 并标记 `.failed` 后，已排队的 `@MainActor` 进度任务把任务重新写成 `.uploading`，导致原地重试被拒；重开后旧尝试进度也会覆盖新尝试。 | 为每次尝试分配递增 `attemptID`，进度回调与终态结算核对 `ownsAttempt` 且进度更新要求处于 `.uploading`。iOS `testLateProgressCallbackDoesNotResurrectFailedJobOrCorruptRetry`。 |
 | `setEnabled(false)` 或 `useSavedRouteOnce` 在 `runtime.stop()` / `preflightConnection` 挂起后未复核代次与主机档案，迟到恢复会清空较新启用线路或向替代主机写入 `.failed`。 | 挂起点后统一用 `ownsRouteOperation` 校验取消状态、控制器代次、活动档案 ID 与 `HostScope`。iOS `testDelayedDisableDoesNotClearNewerEnabledRoute`、`testDelayedSavedRouteFallbackStopDoesNotClearNewerEnabledRoute`、`testDelayedSavedRoutePreflightDoesNotOverwriteReplacementProfileState`。 |
+| 旧前台恢复任务在通知对账期间应用退后台并清空内存凭据，对账返回后仍读取最新代次并从 Keychain 重新加载 Token，或被取消后仍发布凭据。 | 前台恢复开始时捕获 `credentialLifecycleGeneration`，对账返回前及 `restoreCredentialsForForeground` 入口与每个 `await` 后核对任务取消与原代次。iOS `NotificationRoutingGateTests` 中的两项前台凭据恢复回归。 |
+| `CommandCatalog.list` 发现失败后 `.catch` 未清除 `inflight`，后续查询与强制刷新永久复用失败结果；慢速发现完成还会覆盖更新的 `observeLiveCommands`。 | 为缓存项维护递增修订号，失败时清理当前修订的 `inflight`，成功提交核对修订号，强制刷新开启新修订。Bun `modelsAndCommands.test.ts` 中的两项 `CommandCatalog` 回归。 |
+| Live Activity 换票据或向 agentd 登记期间关闭开关或同 `profileID` 重新配对，迟到回调仍按新客户端登记旧绑定票据或把状态改回 `.ready`。 | 绑定快照纳入 `profileRevision`，在签发后、解析客户端后与登记后统一核对 `isBindingCurrent`，失效即注销并撤销票据。iOS `LiveActivityBackgroundRegistrationTests` 中的两项重配与关开关回归。 |
 
 Tailcat 活性检查假设底层关闭完成回调最终返回。目标请求活性检查采用弱公平性，假设一直可完成的请求最终返回。退订的活性检查依赖工作协程运行和上游回应。Claude 持有方的活性检查依赖继续轮询以及回调最终成功。业务层的重试时钟、文件系统语义、APNs 实际交付、第三方 Runtime 以及不同模型间的交错仍需独立验证。
 
