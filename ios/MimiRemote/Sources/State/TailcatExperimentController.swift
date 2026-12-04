@@ -114,7 +114,7 @@ protocol TailcatExperimentRuntimeProtocol: Actor {
     func hasPrepared(endpoint: String) async -> Bool
     func currentEndpoint() async -> String?
     func discoPing() throws -> TailcatDiscoPingPayload
-    func stop() throws
+    func stop() async throws
     func stop(ifCurrentEndpoint endpoint: String) throws
 }
 
@@ -493,7 +493,10 @@ final class TailcatExperimentController: ObservableObject {
 
     @discardableResult
     func setEnabled(_ enabled: Bool, appStore: AppStore) async -> Bool {
+        let scope = appStore.activeHostScope
+        let activeProfileID = appStore.activeConnectionProfileID
         generation &+= 1
+        let operationGeneration = generation
         if !enabled {
             isEnabled = false
             if appStore.activeConnectionProfileID == nil {
@@ -512,7 +515,17 @@ final class TailcatExperimentController: ObservableObject {
             pendingPairing = nil
             preparationTask?.task.cancel()
             preparationTask = nil
+            appStore.setTailcatExperimentEndpoint(nil)
+            appStore.setTailcatExperimentModeEnabled(false)
             try? await runtime.stop()
+            guard ownsRouteOperation(
+                generation: operationGeneration,
+                activeProfileID: activeProfileID,
+                scope: scope,
+                appStore: appStore
+            ) else {
+                return false
+            }
             appStore.setTailcatExperimentEndpoint(nil)
             appStore.setTailcatExperimentModeEnabled(false)
             state = isAvailable ? .disabled : .unavailable
@@ -537,10 +550,17 @@ final class TailcatExperimentController: ObservableObject {
             defaults.set(true, forKey: Self.enabledKey)
         }
         let ready = await prepareRoute(appStore: appStore)
-        if ready {
-            try? appStore.setActiveConnectionProfileRoute(.customTailcat)
+        guard ready,
+              ownsRouteOperation(
+                  generation: operationGeneration,
+                  activeProfileID: activeProfileID,
+                  scope: scope,
+                  appStore: appStore
+              ) else {
+            return false
         }
-        return ready
+        try? appStore.setActiveConnectionProfileRoute(.customTailcat)
+        return true
     }
 
     /// 用户明确选择后只修改本次进程内的活动线路。Profile 的托管默认值保持不变，
@@ -555,17 +575,36 @@ final class TailcatExperimentController: ObservableObject {
               appStore.canUseSavedFallback(route) else {
             return false
         }
+        let scope = appStore.activeHostScope
+        let activeProfileID = appStore.activeConnectionProfileID
         generation &+= 1
+        let operationGeneration = generation
         preparationTask?.task.cancel()
         preparationTask = nil
         pendingPairing = nil
-        try? await runtime.stop()
         appStore.setTailcatExperimentEndpoint(nil)
         appStore.setTailcatExperimentModeEnabled(false)
+        try? await runtime.stop()
+        guard ownsRouteOperation(
+            generation: operationGeneration,
+            activeProfileID: activeProfileID,
+            scope: scope,
+            appStore: appStore
+        ) else {
+            return false
+        }
         let connected = await appStore.preflightConnection(
             force: true,
             preferredProfileRoute: route
         )
+        guard ownsRouteOperation(
+            generation: operationGeneration,
+            activeProfileID: activeProfileID,
+            scope: scope,
+            appStore: appStore
+        ) else {
+            return false
+        }
         state = connected
             ? .usingTemporaryRoute(route)
             : .failed(message: appStore.lastError ?? URLError(.cannotConnectToHost).localizedDescription)
@@ -577,6 +616,8 @@ final class TailcatExperimentController: ObservableObject {
         guard !appStore.requiresRePairing, appStore.activeConnectionProfile?.connectionRoute.isManaged == true else {
             return false
         }
+        let scope = appStore.activeHostScope
+        let activeProfileID = appStore.activeConnectionProfileID
         if let profileID = appStore.activeConnectionProfileID {
             address = (try? tokenStore.loadTailcatAddress(profileID: profileID)) ?? address
         }
@@ -592,7 +633,24 @@ final class TailcatExperimentController: ObservableObject {
             routeReady = await prepareRoute(appStore: appStore)
         }
         guard routeReady else { return false }
+        let postRouteGeneration = generation
+        guard ownsRouteOperation(
+            generation: postRouteGeneration,
+            activeProfileID: activeProfileID,
+            scope: scope,
+            appStore: appStore
+        ) else {
+            return false
+        }
         let connected = await appStore.preflightConnection(force: true)
+        guard ownsRouteOperation(
+            generation: postRouteGeneration,
+            activeProfileID: activeProfileID,
+            scope: scope,
+            appStore: appStore
+        ) else {
+            return false
+        }
         if !connected {
             state = .failed(
                 message: appStore.lastError ?? URLError(.cannotConnectToHost).localizedDescription
@@ -1283,9 +1341,20 @@ final class TailcatExperimentController: ObservableObject {
 
     func commitPreparedRouteIfNeeded(_ prepared: PreparedConnectionSettings, appStore: AppStore) async {
         guard prepared.route.usesTailcat else {
+            let scope = appStore.activeHostScope
+            let activeProfileID = appStore.activeConnectionProfileID
             pendingPairing = nil
             generation &+= 1
+            let operationGeneration = generation
             try? await runtime.stop()
+            guard ownsRouteOperation(
+                generation: operationGeneration,
+                activeProfileID: activeProfileID,
+                scope: scope,
+                appStore: appStore
+            ) else {
+                return
+            }
             isEnabled = false
             defaults.removeObject(forKey: Self.enabledKey)
             if let profileID = appStore.activeConnectionProfileID {
@@ -1661,6 +1730,17 @@ final class TailcatExperimentController: ObservableObject {
         appStore: AppStore
     ) -> Bool {
         generation == self.generation && activeProfileID == appStore.activeConnectionProfileID
+    }
+
+    private func ownsRouteOperation(
+        generation: UInt64,
+        activeProfileID: String?,
+        scope: HostScope,
+        appStore: AppStore
+    ) -> Bool {
+        !Task.isCancelled
+            && ownsOperation(generation: generation, activeProfileID: activeProfileID, appStore: appStore)
+            && appStore.activeHostScope == scope
     }
 
     private func ownsPendingPairing(

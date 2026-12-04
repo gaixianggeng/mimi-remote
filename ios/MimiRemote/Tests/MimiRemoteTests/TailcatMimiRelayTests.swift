@@ -850,4 +850,163 @@ extension TailcatExperimentRoutingTests {
         await firstTask.value
     }
 
+    func testDelayedDisableDoesNotClearNewerEnabledRoute() async throws {
+        let fixture = try makeControllerFixture(
+            startResults: [
+                .success("http://127.0.0.1:49152"),
+                .success("http://127.0.0.1:49153"),
+            ],
+            managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+
+        let initialReady = await fixture.controller.prepareRoute(appStore: fixture.store)
+        XCTAssertTrue(initialReady)
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49152"))
+
+        await fixture.runtime.blockNextStop()
+        let disableTask = Task {
+            await fixture.controller.setEnabled(false, appStore: fixture.store)
+        }
+        await fixture.runtime.waitForBlockedStop()
+
+        // While the earlier disable awaits runtime.stop(), a newer enable completes.
+        let reEnabled = await fixture.controller.setEnabled(true, appStore: fixture.store)
+        XCTAssertTrue(reEnabled)
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, "http://127.0.0.1:49153")
+        XCTAssertTrue(fixture.store.isTailcatExperimentModeEnabled)
+
+        await fixture.runtime.releaseBlockedStop()
+        let disableSettled = await disableTask.value
+        XCTAssertFalse(disableSettled)
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, "http://127.0.0.1:49153")
+        XCTAssertTrue(fixture.store.isTailcatExperimentModeEnabled)
+    }
+
+    func testDelayedSavedRouteFallbackStopDoesNotClearNewerEnabledRoute() async throws {
+        let probedEndpoints = TailcatRouteRecorder()
+        let fixture = try makeControllerFixture(
+            startResults: [
+                .success("http://127.0.0.1:49152"),
+                .success("http://127.0.0.1:49153"),
+            ],
+            managedProfile: true,
+            routeProbe: { endpoint, _, _ in
+                await probedEndpoints.record(endpoint)
+            }
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+
+        let initialReady = await fixture.controller.prepareRoute(appStore: fixture.store)
+        XCTAssertTrue(initialReady)
+        XCTAssertTrue(fixture.store.canUseSavedFallback(.tailscale))
+
+        await fixture.runtime.blockNextStop()
+        let fallbackTask = Task {
+            await fixture.controller.useSavedRouteOnce(.tailscale, appStore: fixture.store)
+        }
+        await fixture.runtime.waitForBlockedStop()
+
+        let reEnabled = await fixture.controller.setEnabled(true, appStore: fixture.store)
+        XCTAssertTrue(reEnabled)
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+
+        await fixture.runtime.releaseBlockedStop()
+        let fallbackConnected = await fallbackTask.value
+        XCTAssertFalse(fallbackConnected)
+        XCTAssertEqual(fixture.controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, "http://127.0.0.1:49153")
+        XCTAssertTrue(fixture.store.isTailcatExperimentModeEnabled)
+        let recorded = await probedEndpoints.endpoints
+        XCTAssertTrue(recorded.isEmpty, "retired fallback stop must not start preflight")
+    }
+
+    func testDelayedSavedRoutePreflightDoesNotOverwriteReplacementProfileState() async throws {
+        let suiteName = "TailcatExperimentRoutingTests.FallbackSwitch.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profiles = [
+            ConnectionProfile(
+                id: "mac-a",
+                displayName: "Mac A",
+                endpoint: "http://100.64.0.10:8787",
+                lastSuccessfulAt: nil,
+                connectionRoute: .managedTailcat
+            ),
+            ConnectionProfile(
+                id: "mac-b",
+                displayName: "Mac B",
+                endpoint: "http://100.64.0.20:8787",
+                lastSuccessfulAt: nil,
+                connectionRoute: .managedTailcat
+            ),
+        ]
+        defaults.set(try JSONEncoder().encode(profiles), forKey: "agentd.connectionProfiles.v2")
+        defaults.set("mac-a", forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        for profile in profiles {
+            try tokenStore.save("token-\(profile.id)", profileID: profile.id)
+            try tokenStore.saveTailcatAddress("tailcat:\(profile.id)", profileID: profile.id)
+        }
+
+        let probeGate = TailcatLocalProbeGate()
+        let store = AppStore(
+            defaults: defaults,
+            tokenStore: tokenStore,
+            prefersLocalConnection: false,
+            routeProbe: { endpoint, _, _ in
+                if endpoint == "http://100.64.0.10:8787" {
+                    let allowed = await probeGate.probe()
+                    if !allowed {
+                        throw URLError(.cannotConnectToHost)
+                    }
+                }
+            }
+        )
+        let runtime = TailcatExperimentRuntimeStub(startResults: [
+            .success("http://127.0.0.1:49152"),
+            .success("http://127.0.0.1:49153"),
+        ])
+        let controller = TailcatExperimentController(
+            appStore: store,
+            defaults: defaults,
+            tokenStore: tokenStore,
+            runtime: runtime,
+            bridge: .init(
+                isAvailable: true,
+                generatePrivateKey: { "private-key" },
+                publicKey: { _ in "nodekey:public-key" }
+            )
+        )
+
+        let macAReady = await controller.prepareRoute(appStore: store)
+        XCTAssertTrue(macAReady)
+        XCTAssertTrue(store.canUseSavedFallback(.tailscale))
+
+        let fallbackTask = Task {
+            await controller.useSavedRouteOnce(.tailscale, appStore: store)
+        }
+        await probeGate.waitForProbe()
+
+        // Switch active profile to Mac B while Mac A's saved-route preflight is still suspended.
+        let preparedB = try await controller.prepareConnectionProfileSwitch(id: "mac-b", appStore: store)
+        try await controller.stagePreparedRouteIfNeeded(preparedB, appStore: store)
+        _ = try await store.commitConnectionSettings(preparedB)
+        await controller.commitPreparedRouteIfNeeded(preparedB, appStore: store)
+        XCTAssertEqual(store.activeConnectionProfileID, "mac-b")
+        XCTAssertEqual(controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+
+        await probeGate.finish(false)
+        let fallbackConnected = await fallbackTask.value
+        XCTAssertFalse(fallbackConnected)
+        XCTAssertEqual(store.activeConnectionProfileID, "mac-b")
+        XCTAssertEqual(controller.state, .connected(endpoint: "http://127.0.0.1:49153"))
+        XCTAssertEqual(store.tailcatExperimentEndpoint, "http://127.0.0.1:49153")
+        XCTAssertTrue(store.isTailcatExperimentModeEnabled)
+    }
+
 }
