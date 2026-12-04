@@ -109,6 +109,120 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(result.ambiguousAliasCount, 0)
     }
 
+    func testCodexImageHistoryBeforeLiveEchoKeepsOneConfirmedMessage() throws {
+        let store = ConversationStore()
+        let payload = CodexAppServerTurnPayload(input: [.text("看看图片"), .image(url: "data:image/png;base64,AA==")])
+        let thread = "thread"
+        store.appendLocalUser(payload.previewText, sessionID: thread, clientMessageID: "client", sendStatus: .sending, turnPayload: payload)
+        XCTAssertTrue(store.updateSendStatus(clientMessageID: "client", sessionID: thread, status: .sent))
+        let originalID = try XCTUnwrap(store.messages(for: thread).first?.id)
+        let history = CodexHistoryMessage(
+            id: "appserver:turn:user", role: "user", content: payload.textPrompt, turnPayload: payload,
+            createdAt: Date(timeIntervalSince1970: 1), updatedAt: Date(timeIntervalSince1970: 1),
+            clientMessageID: "client", turnID: "turn", itemID: "user"
+        )
+        store.replaceHistorySnapshot([history], sessionID: thread)
+        XCTAssertEqual(store.messages(for: thread).map(\.id), [originalID])
+        XCTAssertEqual(store.messages(for: thread).first?.sendStatus, .confirmed)
+
+        let event = try decodeAppServerNotification(#"{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":{"type":"userMessage","id":"user","clientId":"client","content":[{"type":"text","text":"看看图片"},{"type":"image","url":"data:image/png;base64,AA=="}]}}}"#)
+        var projector = CodexAppServerEventProjector()
+        guard case .messageCompleted(let message, let metadata) = try XCTUnwrap(projector.project(event)) else {
+            return XCTFail("Expected a completed user message")
+        }
+        store.completeMessage(message, metadata: metadata, fallbackSessionID: thread)
+        store.setHistory([history], sessionID: thread, timelineMutationKind: .enrichment)
+        XCTAssertEqual(store.messages(for: thread).map(\.id), [originalID])
+        XCTAssertEqual(store.messages(for: thread).first?.turnPayload, payload)
+        XCTAssertEqual(store.messages(for: thread).first?.turnID, "turn")
+    }
+
+    func testHistoryRefreshRepairsAnExistingDuplicateLocalEcho() throws {
+        let payload = CodexAppServerTurnPayload(input: [.text("看看图片"), .image(url: "data:image/png;base64,AA==")])
+        let local = ConversationMessage(
+            stableID: "client", clientMessageID: "client", role: .user,
+            content: payload.previewText, sendStatus: .sent, turnPayload: payload
+        )
+        let confirmed = ConversationMessage(
+            stableID: "appserver:turn:user", clientMessageID: "client", turnID: "turn", itemID: "user",
+            role: .user, content: payload.textPrompt, sendStatus: .confirmed
+        )
+        let result = ConversationTimelineReducer().rebase(snapshot: [confirmed], current: [local, confirmed])
+        XCTAssertEqual(result.messages.count, 1)
+        let retained = try XCTUnwrap(result.messages.first)
+        XCTAssertEqual(retained.sendStatus, .confirmed)
+        XCTAssertEqual(retained.turnPayload, payload)
+        XCTAssertEqual(retained.itemID, "user")
+        XCTAssertEqual(result.stableIDAliases["appserver:turn:user"], retained.id)
+    }
+
+    func testConfirmedImageMessageSurvivesLateDraftMigrationAndQueueEcho() throws {
+        let store = ConversationStore()
+        let payload = CodexAppServerTurnPayload(input: [.text("看看图片"), .image(url: "data:image/png;base64,AA==")])
+        store.appendLocalUser(payload.previewText, sessionID: "draft", clientMessageID: "client", turnPayload: payload)
+        let history = CodexHistoryMessage(
+            role: "user", content: payload.textPrompt, createdAt: Date(),
+            clientMessageID: "client", turnID: "turn", itemID: "user"
+        )
+        store.replaceHistorySnapshot([history], sessionID: "thread")
+        let originalID = try XCTUnwrap(store.messages(for: "thread").first?.id)
+        store.moveLocalEcho(clientMessageID: "client", from: "draft", to: "thread")
+        store.appendLocalUser(payload.previewText, sessionID: "thread", clientMessageID: "client", turnPayload: payload)
+        let messages = store.messages(for: "thread")
+        XCTAssertEqual(messages.map(\.id), [originalID])
+        XCTAssertEqual(messages.first?.content, payload.textPrompt)
+        XCTAssertEqual(messages.first?.sendStatus, .confirmed)
+        XCTAssertEqual(messages.first?.turnPayload, payload)
+        XCTAssertTrue(store.messages(for: "draft").isEmpty)
+    }
+
+    func testUnboundLocalEchoIsPreservedWhenTwoTurnsClaimItsClientID() {
+        let local = ConversationMessage(stableID: "client", clientMessageID: "client", role: .user, content: "继续")
+        let first = ConversationMessage(
+            clientMessageID: "client", turnID: "first", itemID: "one", role: .user, content: local.content, sendStatus: .confirmed
+        )
+        let second = ConversationMessage(
+            clientMessageID: "client", turnID: "second", itemID: "two", role: .user, content: local.content, sendStatus: .confirmed
+        )
+        let result = ConversationTimelineReducer().rebase(snapshot: [second], current: [local, first])
+        XCTAssertEqual(Set(result.messages.map(\.id)), Set([local.id, first.id, second.id]))
+        XCTAssertNil(result.messages.first { $0.id == local.id }?.turnID)
+    }
+
+    func testBoundDuplicateIsRepairedWithinItsOwnTurn() {
+        let local = ConversationMessage(stableID: "client", clientMessageID: "client", turnID: "first", role: .user, content: "继续")
+        let first = ConversationMessage(
+            clientMessageID: "client", turnID: "first", itemID: "one", role: .user, content: local.content, sendStatus: .confirmed
+        )
+        let second = ConversationMessage(
+            clientMessageID: "client", turnID: "second", itemID: "two", role: .user, content: local.content, sendStatus: .confirmed
+        )
+        let result = ConversationTimelineReducer().rebase(snapshot: [first], current: [local, first, second])
+        XCTAssertEqual(result.messages.map(\.id), [local.id, second.id])
+        XCTAssertEqual(result.messages.map(\.itemID), ["one", "two"])
+    }
+
+    func testHistoryKeepsAnotherSubmissionWithIdenticalText() {
+        let store = ConversationStore()
+        store.appendLocalUser("同一段内容", sessionID: "thread", clientMessageID: "second", sendStatus: .sent)
+        let image = CodexAppServerTurnPayload(input: [.text("同一段内容"), .image(url: "data:image/png;base64,AA==")])
+        let first = CodexHistoryMessage(
+            role: "user", content: image.textPrompt, turnPayload: image, createdAt: Date(),
+            clientMessageID: "first", turnID: "turn-one", itemID: "one"
+        )
+        store.replaceHistorySnapshot([first], sessionID: "thread")
+        XCTAssertEqual(Set(store.messages(for: "thread").compactMap(\.clientMessageID)), ["first", "second"])
+        let second = CodexHistoryMessage(
+            role: "user", content: image.textPrompt, turnPayload: image, createdAt: Date(),
+            clientMessageID: "second", turnID: "turn-two", itemID: "two"
+        )
+        store.replaceHistorySnapshot([first, second], sessionID: "thread")
+        let messages = store.messages(for: "thread")
+        XCTAssertEqual(messages.map(\.clientMessageID), ["first", "second"])
+        XCTAssertEqual(messages.map(\.sendStatus), [.confirmed, .confirmed])
+        XCTAssertEqual(messages.map(\.turnPayload), [image, image])
+    }
+
     func testCompletedUserProjectionBindsLocalEchoToAuthoritativeTurn() throws {
         var projector = CodexAppServerEventProjector()
         let completedUser = try decodeAppServerNotification(#"{"method":"item/completed","params":{"threadId":"thr_demo","turnId":"turn_demo","item":{"type":"userMessage","id":"user_1","clientId":"client_1","content":[{"type":"text","text":"继续原请求","text_elements":[]}]}}}"#)

@@ -359,6 +359,13 @@ final class ConversationStore: ObservableObject {
         if let clientMessageID,
            var list = messagesByScopedSessionID[scopedSessionID],
            let index = messageIndex(clientMessageID: clientMessageID, sessionID: sessionID) {
+            if list[index].sendStatus == .confirmed {
+                // 队列回显可能晚于服务端用户消息，只补回本地独有的附件。
+                guard list[index].turnPayload == nil, let retained = turnPayload?.retainedAfterAcceptedSend() else { return }
+                list[index].turnPayload = retained
+                replaceMessagesWithoutEquivalenceCheck(list, sessionID: sessionID, rebuildIndexes: false)
+                return
+            }
             let didChange = list[index].content != displayText ||
                 list[index].sendStatus != sendStatus ||
                 (turnPayload != nil && list[index].turnPayload != turnPayload)
@@ -506,9 +513,13 @@ final class ConversationStore: ObservableObject {
 
         var target = messagesByScopedSessionID[scopedTargetSessionID] ?? []
         if let targetIndex = messageIndex(clientMessageID: clientMessageID, sessionID: targetSessionID) {
-            target[targetIndex].content = message.content
-            target[targetIndex].sendStatus = message.sendStatus
-            target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload
+            if target[targetIndex].sendStatus == .confirmed {
+                target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload?.retainedAfterAcceptedSend()
+            } else {
+                target[targetIndex].content = message.content
+                target[targetIndex].sendStatus = message.sendStatus
+                target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload
+            }
             replaceMessagesWithoutEquivalenceCheck(
                 target,
                 sessionID: targetSessionID,
