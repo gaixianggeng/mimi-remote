@@ -45,17 +45,19 @@ var ErrLiveActivityDeviceUnknown = errors.New("设备未登记消息提醒")
 type liveActivityTimer interface{ Stop() bool }
 
 type liveActivityDevice struct {
-	updateTicket  string
-	lastSent      *LiveActivityContentState
-	lastSentAt    time.Time
-	idleSince     time.Time
-	startedPeriod time.Time
-	startAttempts int
-	inFlight      bool
-	retryAt       time.Time
-	failures      int
-	timer         liveActivityTimer
-	wakeAt        time.Time
+	startTicket        string
+	updateTicket       string
+	lastSent           *LiveActivityContentState
+	lastSentAt         time.Time
+	idleSince          time.Time
+	startedPeriod      time.Time
+	startAttemptPeriod time.Time
+	startAttempts      int
+	inFlight           bool
+	retryAt            time.Time
+	failures           int
+	timer              liveActivityTimer
+	wakeAt             time.Time
 	// discarded 是已经结束或已失效、但从磁盘删除失败的票据。投递决策不再使用它们，
 	// 否则每次成功的 end 都会因票据还在而立即重发一遍。
 	discarded map[string]struct{}
@@ -333,6 +335,20 @@ func (e *LiveActivityEngine) reconcileLocked(deviceID string, now time.Time) []l
 	start, update = e.usableTicketsLocked(deviceID, device, start, update)
 	// 先求汇总：下面判断「这一轮」时要用最新的 activeSince。
 	summary := e.tracker.Summary(now)
+	currentStart := ""
+	if start != nil {
+		currentStart = start.Ticket
+	}
+	if currentStart != device.startTicket {
+		// 换了 push-to-start 票据：旧票据的连续失败次数和退避不继承给新票据。
+		device.startTicket = currentStart
+		device.startAttemptPeriod = time.Time{}
+		device.startAttempts = 0
+		if update == nil {
+			device.failures = 0
+			device.retryAt = time.Time{}
+		}
+	}
 	currentUpdate := ""
 	if update != nil {
 		currentUpdate = update.Ticket
@@ -592,11 +608,17 @@ func (e *LiveActivityEngine) complete(job liveActivityJob, err error) {
 	switch {
 	case job.kind == ActivityTicketUpdate && !e.currentUpdateTicket(job):
 		// 旧更新票据的回执仍需释放投递槽，但不应修改新票据的退避或活动状态。
+	case job.kind == ActivityTicketStart && !e.currentStartTicket(job):
+		// 旧启动票据的回执仍需释放投递槽，但不应消耗新启动票据的重试预算或写入退避。
+		// 若旧启动票据已成功送达，仍须记录本轮活跃期已启动，避免新票据对同一活跃期重复 push-to-start。
+		if err == nil && event == LiveActivityEventStart && !device.startedPeriod.After(job.period) {
+			device.startedPeriod = job.period
+		}
 	case err == nil:
 		device.failures, device.retryAt = 0, time.Time{}
 		switch event {
 		case LiveActivityEventStart:
-			device.startedPeriod, device.startAttempts = job.period, 0
+			device.startedPeriod, device.startAttemptPeriod, device.startAttempts = job.period, time.Time{}, 0
 		case LiveActivityEventUpdate:
 			if device.updateTicket == job.ticket {
 				state := job.notification.ContentState
@@ -618,9 +640,13 @@ func (e *LiveActivityEngine) complete(job liveActivityJob, err error) {
 		backoff := liveActivityMinInterval << min(device.failures-1, 8)
 		device.retryAt = now.Add(min(backoff, liveActivityMaxBackoff))
 		if event == LiveActivityEventStart {
+			if !device.startAttemptPeriod.Equal(job.period) {
+				device.startAttemptPeriod = job.period
+				device.startAttempts = 0
+			}
 			device.startAttempts++
 			if device.startAttempts >= liveActivityMaxStartAttempts {
-				device.startedPeriod, device.startAttempts = job.period, 0
+				device.startedPeriod, device.startAttemptPeriod, device.startAttempts = job.period, time.Time{}, 0
 			}
 		}
 		log.Printf("push bridge Live Activity 投递失败 event=%s err=%v", event, err)
@@ -634,4 +660,9 @@ func (e *LiveActivityEngine) complete(job liveActivityJob, err error) {
 func (e *LiveActivityEngine) currentUpdateTicket(job liveActivityJob) bool {
 	_, update := e.tickets.Get(job.deviceID)
 	return update != nil && update.Ticket == job.ticket
+}
+
+func (e *LiveActivityEngine) currentStartTicket(job liveActivityJob) bool {
+	start, _ := e.tickets.Get(job.deviceID)
+	return start != nil && start.Ticket == job.ticket
 }

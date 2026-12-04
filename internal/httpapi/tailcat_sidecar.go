@@ -453,6 +453,11 @@ func (s *tailcatSidecarSupervisor) Pair(ctx context.Context) (tailcatStatus, err
 			return status, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		var status tailcatStatus
+		s.applyConfigurationToStatus(&status)
+		return status, err
+	}
 	var status tailcatStatus
 	started := time.Now()
 	err := s.call(ctx, timeout, http.MethodPost, "/pair", nil, &status)
@@ -466,6 +471,10 @@ func (s *tailcatSidecarSupervisor) Pair(ctx context.Context) (tailcatStatus, err
 		log.Printf("tailcat pair: 辅助程序 %s 内未返回配对结果", elapsed)
 		s.pairTimedOut = true
 		err = tailcatPairPendingError(timeout)
+	case errors.Is(err, context.Canceled):
+		// 调用方取消后辅助程序同样会继续把配对节点建完；保留待取回标记，避免下次重试直接拆掉重建。
+		log.Printf("tailcat pair: 调用方在 %s 后取消等待，保留待取回标记", elapsed)
+		s.pairTimedOut = true
 	default:
 		log.Printf("tailcat pair: 辅助程序返回失败（耗时 %s）：%v", elapsed, err)
 	}
@@ -486,6 +495,10 @@ func (s *tailcatSidecarSupervisor) reclaimTimedOutPair(
 	if errors.Is(err, context.DeadlineExceeded) {
 		log.Printf("tailcat pair: 上一次的配对节点仍未建好")
 		return status, false, tailcatPairPendingError(timeout)
+	}
+	if errors.Is(err, context.Canceled) {
+		log.Printf("tailcat pair: 调用方取消取回，保留待取回标记")
+		return status, false, err
 	}
 	s.pairTimedOut = false
 	if err != nil || strings.TrimSpace(status.PairAddress) == "" {

@@ -107,8 +107,11 @@
 | Agy 外部写入冲突后的取消 | ACP 不响应取消且保持输出时，回合与租约没有超时结算。待处理。 | `bridges/agy-acp/src/runtime/threadRuntime.ts` 的外部写入失败路径 |
 | iOS 可重试错误的回合归属 | 带重试标记的错误可能清除当前回合的审批并标记失败，上游仍在运行。待处理。 | `ios/MimiRemote/Sources/State/EventReducer.swift`，`SessionStoreConnection.swift` |
 | 共享历史游标与修订后的历史 | 失败尝试结算后序号重排，续页可能跳过或重复一条。待处理。 | `bridges/appserver-kit/src/server/history.ts`，`bridges/agy-acp/src/agy/catalog.ts` |
+| Tailcat 临时配对节点取消后取回 | 调用方取消 `/pair` 或取消 `/status` 取回后丢失待取回标记或误重发 `/pair`。已修复。 | `internal/httpapi/tailcat_sidecar.go:Pair/reclaimTimedOutPair` |
+| 锁屏审批 pending 与 resolved 投递顺序 | 独立 goroutine 并发导致迟到 `pending` 在 `resolved` 之后送达。已修复。 | `internal/pushbridge/manager.go:PreparePending/PrepareResolve/fanoutResolved` |
+| Live Activity 启动票据轮换与重试预算 | 旧 start 票据失败阻塞新票据，且 `startAttempts` 跨活跃期累积。已修复。 | `internal/pushbridge/liveactivity.go:reconcileLocked/complete` |
 
-待处理项涉及正在修改的文件或需要确认交互语义，模型草稿未入库。其余候选按风险排在之后，包括 Windows 状态轮询与读回、Windows 会话前缀缓存、Tailcat 临时配对节点、审批提醒投递顺序、Live Activity 启动票据重试预算、上传进度回调、目录冷却与首页请求、Codex 分叉超时对账等。
+待处理项涉及正在修改的文件或需要确认交互语义，模型草稿未入库。其余候选按风险排在之后，包括 Windows 状态轮询与读回、Windows 会话前缀缓存、上传进度回调、目录冷却与首页请求、Codex 分叉超时对账等。
 
 ## 下一层覆盖
 
