@@ -877,8 +877,7 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       expect(extractTranscriptUserPreviewText(unclosedMetaOnlyWithSample)).toBe("");
       expect(extractTranscriptUserPreviewText(unclosedSettingsWithSample)).toBe("");
       expect(extractTranscriptUserPreviewText(unwrappedBeforeUnclosedMeta)).toBe("未闭合元数据之前的真实正文");
-      // 不以 <USER_REQUEST> 开头且 </ADDITIONAL_METADATA> 不在末尾：按原生结构边界无法判定，宁可返回空回退标题。
-      expect(extractTranscriptUserPreviewText(metaBeforeTopLevelRequest)).toBe("");
+      expect(extractTranscriptUserPreviewText(metaBeforeTopLevelRequest)).toBe("元数据之后的顶层真实请求");
       expect(extractTranscriptUserPreviewText(topLevelRequestMentioningMetaTag)).toBe(
         "请修复 <ADDITIONAL_METADATA> 里的标签解析",
       );
@@ -1500,6 +1499,355 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         { id: "s-attachment-close-only", preview: "附件闭合标签回退标题" },
         { id: "s-attachment-close-body", preview: "无包装真实正文，附件里有闭合标签" },
       ]);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("extracts top-level USER_REQUEST after closed leading metadata blocks in preview and thread/list", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-leading-meta-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      await mkdir(ws, { recursive: true });
+
+      const singleLeadingMetaThenRequest = [
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T19:00:00+08:00.",
+        "<USER_REQUEST>前置元数据里的示例不应被提取</USER_REQUEST>",
+        "</ADDITIONAL_METADATA>",
+        "<USER_REQUEST>",
+        "前置闭合元数据之后的首条顶层真实请求",
+        "</USER_REQUEST>",
+      ].join("\n");
+
+      const multiLeadingMetaWithQuote = [
+        "<USER_SETTINGS_CHANGE>",
+        "Model changed",
+        "</USER_SETTINGS_CHANGE>",
+        "<ADDITIONAL_METADATA>",
+        "<USER_REQUEST>连续前置元数据里的示例</USER_REQUEST>",
+        "</ADDITIONAL_METADATA>",
+        "<USER_REQUEST>",
+        "@[Quote] 连续前置元数据且带引用后的顶层正文",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "The user has mentioned some items in the form @[ITEM]. Here is extra information about the items that were mentioned by the user, in the order that they appear:",
+        "",
+        "@[Quote] is a [Text Block]:",
+        "被引用的上下文，不应作为预览正文",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      const leadingMetaWithLiteralCloseBeforeRequest = [
+        "<ADDITIONAL_METADATA>",
+        "@[doc.md] is a [File]:",
+        "字面量闭合示例：</ADDITIONAL_METADATA>",
+        "<USER_REQUEST>附件内的伪请求示例</USER_REQUEST>",
+        "</ADDITIONAL_METADATA>",
+        "<USER_REQUEST>",
+        "含字面闭合前置元数据后的真实顶层请求",
+        "</USER_REQUEST>",
+      ].join("\n");
+
+      const metaOnlyWithLiteralCloseAndFakeRequest = [
+        "<ADDITIONAL_METADATA>",
+        "@[doc.md] is a [File]:",
+        "字面量闭合示例：</ADDITIONAL_METADATA>",
+        "<USER_REQUEST>纯元数据附件内的伪请求示例</USER_REQUEST>",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      const closedMetaFollowedByPlainText = [
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T19:00:00+08:00.",
+        "</ADDITIONAL_METADATA>",
+        "闭合元数据后不是顶层 USER_REQUEST 包装的普通文本",
+      ].join("\n");
+
+      const unclosedLeadingMetaWithRequest = [
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T19:00:00+08:00.",
+        "<USER_REQUEST>",
+        "未闭合前置元数据内部的请求示例",
+        "</USER_REQUEST>",
+      ].join("\n");
+
+      expect(extractTranscriptUserPreviewText(singleLeadingMetaThenRequest)).toBe(
+        "前置闭合元数据之后的首条顶层真实请求",
+      );
+      expect(extractTranscriptUserPreviewText(multiLeadingMetaWithQuote)).toBe(
+        "连续前置元数据且带引用后的顶层正文",
+      );
+      expect(extractTranscriptUserPreviewText(leadingMetaWithLiteralCloseBeforeRequest)).toBe(
+        "含字面闭合前置元数据后的真实顶层请求",
+      );
+      expect(extractTranscriptUserPreviewText(metaOnlyWithLiteralCloseAndFakeRequest)).toBe("");
+      expect(extractTranscriptUserPreviewText(closedMetaFollowedByPlainText)).toBe("");
+      expect(extractTranscriptUserPreviewText(unclosedLeadingMetaWithRequest)).toBe("");
+
+      // 首条 USER_INPUT 是「闭合前置元数据 + 顶层 USER_REQUEST」，后面还有第二条 USER_INPUT → 必须取首条正文。
+      const tLeadingMetaFirst = path.join(tmp, "s-leading-meta-first.jsonl");
+      await writeFile(
+        tLeadingMetaFirst,
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", content: singleLeadingMetaThenRequest }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "<USER_REQUEST>\n第二条用户提问\n</USER_REQUEST>" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await utimes(tLeadingMetaFirst, new Date("2026-12-04T17:00:04Z"), new Date("2026-12-04T17:00:04Z"));
+
+      // 连续多个闭合前置元数据 + 带 @[Quote] 顶层 USER_REQUEST + 第二条提问 → 取首条剥除引用后的正文。
+      const tMultiLeadingMeta = path.join(tmp, "s-multi-leading-meta.jsonl");
+      await writeFile(
+        tMultiLeadingMeta,
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", content: multiLeadingMetaWithQuote }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "第二条不应被误取的正文" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await utimes(tMultiLeadingMeta, new Date("2026-12-04T17:00:03Z"), new Date("2026-12-04T17:00:03Z"));
+
+      // 未闭合前置元数据 + 第二条真实正文 → 保持现有行为，跳过首条未闭合元数据，取第二条。
+      const tUnclosedThenSecond = path.join(tmp, "s-unclosed-leading-then-second.jsonl");
+      await writeFile(
+        tUnclosedThenSecond,
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", content: unclosedLeadingMetaWithRequest }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "<USER_REQUEST>\n未闭合首条后的第二条真实正文\n</USER_REQUEST>" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await utimes(tUnclosedThenSecond, new Date("2026-12-04T17:00:02Z"), new Date("2026-12-04T17:00:02Z"));
+
+      // 只有未闭合前置元数据 → 保持现有行为，返回 empty 并回退标题。
+      const tUnclosedOnly = path.join(tmp, "s-unclosed-leading-only.jsonl");
+      await writeFile(
+        tUnclosedOnly,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: unclosedLeadingMetaWithRequest })}\n`,
+        "utf8",
+      );
+      await utimes(tUnclosedOnly, new Date("2026-12-04T17:00:01Z"), new Date("2026-12-04T17:00:01Z"));
+
+      expect(await readTranscriptFirstUserPreview(tLeadingMetaFirst)).toEqual({
+        kind: "found",
+        preview: "前置闭合元数据之后的首条顶层真实请求",
+      });
+      expect(await readTranscriptFirstUserPreview(tMultiLeadingMeta)).toEqual({
+        kind: "found",
+        preview: "连续前置元数据且带引用后的顶层正文",
+      });
+      expect(await readTranscriptFirstUserPreview(tUnclosedThenSecond)).toEqual({
+        kind: "found",
+        preview: "未闭合首条后的第二条真实正文",
+      });
+      expect(await readTranscriptFirstUserPreview(tUnclosedOnly)).toEqual({ kind: "empty" });
+
+      const transcriptPaths = new Map<string, string>([
+        ["s-leading-meta-first", tLeadingMetaFirst],
+        ["s-multi-leading-meta", tMultiLeadingMeta],
+        ["s-unclosed-leading-then-second", tUnclosedThenSecond],
+        ["s-unclosed-leading-only", tUnclosedOnly],
+      ]);
+      const summaries: AcpSessionSummary[] = [
+        { sessionId: "s-leading-meta-first", cwd: ws, title: "首条闭合前置元数据标题", updatedAt: "2026-12-04T17:00:04Z" },
+        { sessionId: "s-multi-leading-meta", cwd: ws, title: "连续前置元数据标题", updatedAt: "2026-12-04T17:00:03Z" },
+        { sessionId: "s-unclosed-leading-then-second", cwd: ws, title: "未闭合首条有后续标题", updatedAt: "2026-12-04T17:00:02Z" },
+        { sessionId: "s-unclosed-leading-only", cwd: ws, title: "未闭合前置元数据回退标题", updatedAt: "2026-12-04T17:00:01Z" },
+      ];
+      const backend: AgySessionBackend = {
+        async listSummaries() {
+          return { summaries, listMeta: { schemaVersion: 1, complete: true, sources: ["cli"] } };
+        },
+        async loadReplay() {
+          throw new Error("must not trigger loadReplay");
+        },
+        async resolveSessionOrigin() {
+          return "cli";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision(sessionId) {
+          const p = transcriptPaths.get(sessionId);
+          if (!p) return undefined;
+          const info = await stat(p);
+          return {
+            signature: `t:${p}:${info.size}:${Math.floor(info.mtimeMs)}`,
+            mtimeMs: info.mtimeMs,
+            transcriptPath: p,
+          };
+        },
+        readTranscriptFirstUserPreview(p) {
+          return readTranscriptFirstUserPreview(p);
+        },
+      };
+      const overlay = new AgyOverlay(path.join(tmp, "overlay.json"));
+      const catalog = new AgyCatalog({ backend, git: new GitRepoIndex(), overlay }, 0);
+      const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
+
+      const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
+      expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
+        { id: "s-leading-meta-first", preview: "前置闭合元数据之后的首条顶层真实请求" },
+        { id: "s-multi-leading-meta", preview: "连续前置元数据且带引用后的顶层正文" },
+        { id: "s-unclosed-leading-then-second", preview: "未闭合首条后的第二条真实正文" },
+        { id: "s-unclosed-leading-only", preview: "未闭合前置元数据回退标题" },
+      ]);
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("preserves literal metadata tags inside markdown code fences in unwrapped body while stripping trailing native metadata", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-code-fence-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      await mkdir(ws, { recursive: true });
+
+      const backtickBodyExpected = [
+        "请帮我排查下面日志里的解析问题：",
+        "```xml",
+        "<ADDITIONAL_METADATA>",
+        "示例字段：foo",
+        "```",
+        "为什么这里会被提前截断？",
+      ].join("\n");
+      const backtickWithTrailingMeta = [
+        backtickBodyExpected,
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T19:30:00+08:00.",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      const tildeBodyExpected = [
+        "请对比这个波浪线代码块：",
+        "  ~~~~xml",
+        "~~~",
+        "```",
+        "<ADDITIONAL_METADATA>",
+        "波浪线围栏内部字面标签",
+        "</ADDITIONAL_METADATA>",
+        "  ~~~~",
+        "围栏之后的真实问题文字在这里。",
+      ].join("\n");
+      const tildeWithTrailingMeta = [
+        tildeBodyExpected,
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T19:31:00+08:00.",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      const settingsInFenceExpected = [
+        "设置变更标签示例：",
+        "```",
+        "<USER_SETTINGS_CHANGE>",
+        "Model changed",
+        "```",
+        "这段文字在围栏之后也要保留。",
+      ].join("\n");
+      const settingsInFenceWithTrailingMeta = [
+        settingsInFenceExpected,
+        "<USER_SETTINGS_CHANGE>",
+        "Real trailing settings change",
+        "</USER_SETTINGS_CHANGE>",
+      ].join("\n");
+
+      const unclosedFenceWithMetaTag = [
+        "未闭合代码块示例：",
+        "```",
+        "<ADDITIONAL_METADATA>",
+        "未闭合围栏中的内容不应被截断",
+      ].join("\n");
+
+      expect(extractTranscriptUserPreviewText(backtickWithTrailingMeta)).toBe(backtickBodyExpected);
+      expect(extractTranscriptUserPreviewText(tildeWithTrailingMeta)).toBe(tildeBodyExpected);
+      expect(extractTranscriptUserPreviewText(settingsInFenceWithTrailingMeta)).toBe(settingsInFenceExpected);
+      expect(extractTranscriptUserPreviewText(unclosedFenceWithMetaTag)).toBe(unclosedFenceWithMetaTag);
+
+      const tBacktick = path.join(tmp, "s-fence-backtick.jsonl");
+      await writeFile(
+        tBacktick,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: backtickWithTrailingMeta })}\n`,
+        "utf8",
+      );
+      await utimes(tBacktick, new Date("2026-12-04T18:00:03Z"), new Date("2026-12-04T18:00:03Z"));
+
+      const tTilde = path.join(tmp, "s-fence-tilde.jsonl");
+      await writeFile(
+        tTilde,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: tildeWithTrailingMeta })}\n`,
+        "utf8",
+      );
+      await utimes(tTilde, new Date("2026-12-04T18:00:02Z"), new Date("2026-12-04T18:00:02Z"));
+
+      const tUnclosedFence = path.join(tmp, "s-fence-unclosed.jsonl");
+      await writeFile(
+        tUnclosedFence,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: unclosedFenceWithMetaTag })}\n`,
+        "utf8",
+      );
+      await utimes(tUnclosedFence, new Date("2026-12-04T18:00:01Z"), new Date("2026-12-04T18:00:01Z"));
+
+      const transcriptPaths = new Map<string, string>([
+        ["s-fence-backtick", tBacktick],
+        ["s-fence-tilde", tTilde],
+        ["s-fence-unclosed", tUnclosedFence],
+      ]);
+      const summaries: AcpSessionSummary[] = [
+        { sessionId: "s-fence-backtick", cwd: ws, title: "反引号围栏标题", updatedAt: "2026-12-04T18:00:03Z" },
+        { sessionId: "s-fence-tilde", cwd: ws, title: "波浪线围栏标题", updatedAt: "2026-12-04T18:00:02Z" },
+        { sessionId: "s-fence-unclosed", cwd: ws, title: "未闭合围栏标题", updatedAt: "2026-12-04T18:00:01Z" },
+      ];
+      const backend: AgySessionBackend = {
+        async listSummaries() {
+          return { summaries, listMeta: { schemaVersion: 1, complete: true, sources: ["cli"] } };
+        },
+        async loadReplay() {
+          throw new Error("must not trigger loadReplay");
+        },
+        async resolveSessionOrigin() {
+          return "cli";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision(sessionId) {
+          const p = transcriptPaths.get(sessionId);
+          if (!p) return undefined;
+          const info = await stat(p);
+          return {
+            signature: `t:${p}:${info.size}:${Math.floor(info.mtimeMs)}`,
+            mtimeMs: info.mtimeMs,
+            transcriptPath: p,
+          };
+        },
+        readTranscriptFirstUserPreview(p) {
+          return readTranscriptFirstUserPreview(p);
+        },
+      };
+      const overlay = new AgyOverlay(path.join(tmp, "overlay.json"));
+      const catalog = new AgyCatalog({ backend, git: new GitRepoIndex(), overlay }, 0);
+      const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
+
+      const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
+      const byId = new Map(listed.data.map((t) => [t.id, t.preview]));
+
+      const backtickPreview = byId.get("s-fence-backtick") ?? "";
+      expect(backtickPreview).toContain("```xml");
+      expect(backtickPreview).toContain("<ADDITIONAL_METADATA>");
+      expect(backtickPreview).toContain("为什么这里会被提前截断？");
+      expect(backtickPreview).not.toContain("2026-12-04T19:30:00+08:00");
+
+      const tildePreview = byId.get("s-fence-tilde") ?? "";
+      expect(tildePreview).toContain("~~~~xml");
+      expect(tildePreview).toContain("波浪线围栏内部字面标签");
+      expect(tildePreview).toContain("围栏之后的真实问题文字在这里。");
+      expect(tildePreview).not.toContain("2026-12-04T19:31:00+08:00");
+
+      const unclosedPreview = byId.get("s-fence-unclosed") ?? "";
+      expect(unclosedPreview).toContain("```");
+      expect(unclosedPreview).toContain("未闭合围栏中的内容不应被截断");
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
