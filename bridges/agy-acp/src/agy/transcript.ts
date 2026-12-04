@@ -792,33 +792,118 @@ export function formatTranscriptUserText(rawContent: string): string {
   return body ? `${quoteBlocks.join("\n\n")}\n\n${body}` : quoteBlocks.join("\n\n");
 }
 
-const PREVIEW_METADATA_BLOCK_REGEX =
-  /<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>[\s\S]*?<\/\1>/gi;
+type PreviewTagName = "ADDITIONAL_METADATA" | "USER_SETTINGS_CHANGE" | "USER_REQUEST";
 
-/**
- * 仅提取用户自身编写的正文用于会话列表预览：
- * - 存在 `<USER_REQUEST>` 时只取其内部文本，并仅剥除前导 Quote 占位符（不展开引用块）；
- * - 不存在 `<USER_REQUEST>` 时先移除 `<ADDITIONAL_METADATA>` 等元数据块再取剩余正文。
- * 保持 `formatTranscriptUserText` 在历史/回合展示中的既有引用展开行为不变。
- */
-export function extractTranscriptUserPreviewText(rawContent: string): string {
-  const reqMatch = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/i.exec(rawContent);
-  if (reqMatch) {
-    let body = reqMatch[1]!.trim();
-    if (!body) return "";
-    const metaMatch = /<ADDITIONAL_METADATA>\s*([\s\S]*?)\s*<\/ADDITIONAL_METADATA>/i.exec(rawContent);
-    const mentions = metaMatch ? parseMentionBlocks(metaMatch[1]!) : [];
+function findPreviewClosingTag(
+  text: string,
+  tagName: PreviewTagName,
+  fromIndex: number,
+): { start: number; end: number } | null {
+  const closeRegex = new RegExp(`</${tagName}\\s*>`, "gi");
+  closeRegex.lastIndex = fromIndex;
+  const match = closeRegex.exec(text);
+  if (!match) return null;
+  return { start: match.index, end: match.index + match[0].length };
+}
+
+function stripLeadingQuotePlaceholders(body: string, metadataSections: readonly string[]): string {
+  let result = body;
+  for (const section of metadataSections) {
+    const mentions = parseMentionBlocks(section);
     for (const mention of mentions) {
       const isQuote = mention.label.toLowerCase() === "quote" || mention.kind.toLowerCase() === "text block";
       if (!isQuote) continue;
       const token = `@[${mention.label}]`;
-      if (body.startsWith(token)) {
-        body = body.slice(token.length).trim();
+      if (result.startsWith(token)) {
+        result = result.slice(token.length).trim();
       }
     }
-    return body;
   }
-  return rawContent.replace(PREVIEW_METADATA_BLOCK_REGEX, "").trim();
+  return result;
+}
+
+/**
+ * 仅提取用户自身编写的正文用于会话列表预览：
+ * - 先在顶层定位并剥离 `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`（含未闭合块），避免元数据内示例代码覆盖正文；
+ * - 仅在元数据块之外识别顶层 `<USER_REQUEST>`，存在时取其内部文本并仅剥除前导 Quote 占位符（不展开引用块）；
+ * - 不存在顶层 `<USER_REQUEST>` 时回退取元数据块之外的剩余正文；只剩元数据则返回空串。
+ * 保持 `formatTranscriptUserText` 在历史/回合展示中的既有引用展开行为不变。
+ */
+export function extractTranscriptUserPreviewText(rawContent: string): string {
+  const openTagRegex = /<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|USER_REQUEST)(?:\s[^>]*)?>/gi;
+  const outsideParts: string[] = [];
+  const metadataSections: string[] = [];
+  let topLevelUserRequest: string | null = null;
+  let hasOutsideText = false;
+  let cursor = 0;
+
+  while (cursor < rawContent.length) {
+    openTagRegex.lastIndex = cursor;
+    const match = openTagRegex.exec(rawContent);
+    if (!match) {
+      outsideParts.push(rawContent.slice(cursor));
+      break;
+    }
+
+    const tagName = match[1]!.toUpperCase() as PreviewTagName;
+    const openEnd = match.index + match[0].length;
+    const before = rawContent.slice(cursor, match.index);
+
+    if (tagName === "ADDITIONAL_METADATA" || tagName === "USER_SETTINGS_CHANGE") {
+      if (before) {
+        outsideParts.push(before);
+        if (!hasOutsideText && before.trim().length > 0) {
+          hasOutsideText = true;
+        }
+      }
+      const closing = findPreviewClosingTag(rawContent, tagName, openEnd);
+      if (closing) {
+        if (tagName === "ADDITIONAL_METADATA") {
+          metadataSections.push(rawContent.slice(openEnd, closing.start));
+        }
+        cursor = closing.end;
+      } else {
+        if (tagName === "ADDITIONAL_METADATA") {
+          metadataSections.push(rawContent.slice(openEnd));
+        }
+        cursor = rawContent.length;
+        break;
+      }
+      continue;
+    }
+
+    // tagName === "USER_REQUEST"
+    if (topLevelUserRequest === null && !hasOutsideText && before.trim().length === 0) {
+      const closing = findPreviewClosingTag(rawContent, "USER_REQUEST", openEnd);
+      if (closing) {
+        topLevelUserRequest = rawContent.slice(openEnd, closing.start);
+        cursor = closing.end;
+        continue;
+      }
+    }
+
+    const chunk = rawContent.slice(cursor, openEnd);
+    outsideParts.push(chunk);
+    if (!hasOutsideText && chunk.trim().length > 0) {
+      hasOutsideText = true;
+    }
+    cursor = openEnd;
+  }
+
+  if (topLevelUserRequest !== null) {
+    const body = topLevelUserRequest.trim();
+    if (!body) return "";
+    return stripLeadingQuotePlaceholders(body, metadataSections);
+  }
+
+  const outsideText = outsideParts.join("");
+  const reqMatch = /<USER_REQUEST(?:\s[^>]*)?>\s*([\s\S]*?)\s*<\/USER_REQUEST\s*>/i.exec(outsideText);
+  if (reqMatch) {
+    const body = reqMatch[1]!.trim();
+    if (!body) return "";
+    return stripLeadingQuotePlaceholders(body, metadataSections);
+  }
+  return outsideText.trim();
 }
 
 export type TranscriptFirstUserPreviewResult =

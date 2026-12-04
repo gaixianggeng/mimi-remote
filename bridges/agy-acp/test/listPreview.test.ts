@@ -13,7 +13,11 @@ import {
 } from "../src/agy/catalog.ts";
 import { GitRepoIndex } from "../src/agy/git.ts";
 import { AgyOverlay } from "../src/agy/overlay.ts";
-import { formatTranscriptUserText, readTranscriptFirstUserPreview } from "../src/agy/transcript.ts";
+import {
+  extractTranscriptUserPreviewText,
+  formatTranscriptUserText,
+  readTranscriptFirstUserPreview,
+} from "../src/agy/transcript.ts";
 import { createThreadHandlers } from "../src/handlers/threads.ts";
 import { PROMPT_PREVIEW_MAX_CHARS } from "../src/runtime/userInput.ts";
 import { FakeAgyWorld, type FakeStoredSession } from "./support/fake-agy.ts";
@@ -798,6 +802,205 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       expect(readCalls).toEqual([]);
     } finally {
       await chmod(tChmod, 0o644).catch(() => {});
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("ignores USER_REQUEST examples inside closed or unclosed metadata blocks while preserving unwrapped and top-level user body", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-meta-tags-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      await mkdir(ws, { recursive: true });
+
+      const unwrappedWithMetaSample = [
+        "这是无包装的真实用户正文",
+        "<ADDITIONAL_METADATA>",
+        "The user has mentioned some items in the form @[ITEM]. Here is extra information about the items that were mentioned by the user, in the order that they appear:",
+        "",
+        "@[doc.md] is a [File]:",
+        "示例片段：<USER_REQUEST>示例里的内容</USER_REQUEST>",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      const metaOnlyWithSample = [
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T18:00:00+08:00.",
+        "附带文件里的示例：<USER_REQUEST>元数据里的示例</USER_REQUEST>",
+        "</ADDITIONAL_METADATA>",
+        "<USER_SETTINGS_CHANGE>",
+        "<USER_REQUEST>设置变更里的示例</USER_REQUEST>",
+        "</USER_SETTINGS_CHANGE>",
+      ].join("\n");
+
+      const unclosedMetaOnlyWithSample = [
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T18:00:00+08:00.",
+        "<USER_REQUEST>未闭合元数据里的示例</USER_REQUEST>",
+      ].join("\n");
+
+      const unclosedSettingsWithSample = [
+        "<USER_SETTINGS_CHANGE>",
+        "Model changed",
+        "<USER_REQUEST>未闭合设置块里的示例</USER_REQUEST>",
+      ].join("\n");
+
+      const unwrappedBeforeUnclosedMeta = [
+        "未闭合元数据之前的真实正文",
+        "<ADDITIONAL_METADATA>",
+        "<USER_REQUEST>未闭合元数据里的示例</USER_REQUEST>",
+      ].join("\n");
+
+      const metaBeforeTopLevelRequest = [
+        "<ADDITIONAL_METADATA>",
+        "<USER_REQUEST>前置元数据里的示例</USER_REQUEST>",
+        "</ADDITIONAL_METADATA>",
+        "<USER_REQUEST>",
+        "元数据之后的顶层真实请求",
+        "</USER_REQUEST>",
+      ].join("\n");
+
+      const topLevelRequestMentioningMetaTag = [
+        "<USER_REQUEST>",
+        "请修复 <ADDITIONAL_METADATA> 里的标签解析",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "The current local time is: 2026-12-04T18:00:00+08:00.",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      expect(extractTranscriptUserPreviewText(unwrappedWithMetaSample)).toBe("这是无包装的真实用户正文");
+      expect(extractTranscriptUserPreviewText(metaOnlyWithSample)).toBe("");
+      expect(extractTranscriptUserPreviewText(unclosedMetaOnlyWithSample)).toBe("");
+      expect(extractTranscriptUserPreviewText(unclosedSettingsWithSample)).toBe("");
+      expect(extractTranscriptUserPreviewText(unwrappedBeforeUnclosedMeta)).toBe("未闭合元数据之前的真实正文");
+      expect(extractTranscriptUserPreviewText(metaBeforeTopLevelRequest)).toBe("元数据之后的顶层真实请求");
+      expect(extractTranscriptUserPreviewText(topLevelRequestMentioningMetaTag)).toBe(
+        "请修复 <ADDITIONAL_METADATA> 里的标签解析",
+      );
+
+      // 1) 无包装真实正文 + 元数据内含 <USER_REQUEST> 示例 → 预览为真实正文。
+      const tUnwrapped = path.join(tmp, "s-unwrapped-meta-sample.jsonl");
+      await writeFile(
+        tUnwrapped,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: unwrappedWithMetaSample })}\n`,
+        "utf8",
+      );
+      await utimes(tUnwrapped, new Date("2026-12-04T13:00:05Z"), new Date("2026-12-04T13:00:05Z"));
+
+      // 2) 纯元数据（含 <USER_REQUEST> 示例）后跟一条有正文的 USER_INPUT → 跳过纯元数据，取后者正文。
+      const tMetaSampleThenBody = path.join(tmp, "s-meta-sample-then-body.jsonl");
+      await writeFile(
+        tMetaSampleThenBody,
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", content: metaOnlyWithSample }),
+          JSON.stringify({
+            step_index: 1,
+            type: "USER_INPUT",
+            content: "<USER_REQUEST>\n跳过含示例元数据后的真实提问\n</USER_REQUEST>",
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await utimes(tMetaSampleThenBody, new Date("2026-12-04T13:00:04Z"), new Date("2026-12-04T13:00:04Z"));
+
+      // 3) 只有纯元数据（内含 <USER_REQUEST> 示例）→ 返回 empty，thread/list 回退标题。
+      const tMetaSampleOnly = path.join(tmp, "s-meta-sample-only.jsonl");
+      await writeFile(
+        tMetaSampleOnly,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: metaOnlyWithSample })}\n`,
+        "utf8",
+      );
+      await utimes(tMetaSampleOnly, new Date("2026-12-04T13:00:03Z"), new Date("2026-12-04T13:00:03Z"));
+
+      // 4) 未闭合元数据块内含 <USER_REQUEST> 示例 → 不当作正文，跳过并取下一条或回退标题。
+      const tUnclosedMetaOnly = path.join(tmp, "s-unclosed-meta-only.jsonl");
+      await writeFile(
+        tUnclosedMetaOnly,
+        [
+          JSON.stringify({ step_index: 0, type: "USER_INPUT", content: unclosedMetaOnlyWithSample }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: unclosedSettingsWithSample }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await utimes(tUnclosedMetaOnly, new Date("2026-12-04T13:00:02Z"), new Date("2026-12-04T13:00:02Z"));
+
+      const tUnwrappedBeforeUnclosed = path.join(tmp, "s-unwrapped-before-unclosed.jsonl");
+      await writeFile(
+        tUnwrappedBeforeUnclosed,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: unwrappedBeforeUnclosedMeta })}\n`,
+        "utf8",
+      );
+      await utimes(tUnwrappedBeforeUnclosed, new Date("2026-12-04T13:00:01Z"), new Date("2026-12-04T13:00:01Z"));
+
+      expect(await readTranscriptFirstUserPreview(tUnwrapped)).toEqual({
+        kind: "found",
+        preview: "这是无包装的真实用户正文",
+      });
+      expect(await readTranscriptFirstUserPreview(tMetaSampleThenBody)).toEqual({
+        kind: "found",
+        preview: "跳过含示例元数据后的真实提问",
+      });
+      expect(await readTranscriptFirstUserPreview(tMetaSampleOnly)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tUnclosedMetaOnly)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tUnwrappedBeforeUnclosed)).toEqual({
+        kind: "found",
+        preview: "未闭合元数据之前的真实正文",
+      });
+
+      const transcriptPaths = new Map<string, string>([
+        ["s-unwrapped-meta-sample", tUnwrapped],
+        ["s-meta-sample-then-body", tMetaSampleThenBody],
+        ["s-meta-sample-only", tMetaSampleOnly],
+        ["s-unclosed-meta-only", tUnclosedMetaOnly],
+        ["s-unwrapped-before-unclosed", tUnwrappedBeforeUnclosed],
+      ]);
+      const summaries: AcpSessionSummary[] = [
+        { sessionId: "s-unwrapped-meta-sample", cwd: ws, title: "无包装含示例标题", updatedAt: "2026-12-04T13:00:05Z" },
+        { sessionId: "s-meta-sample-then-body", cwd: ws, title: "元数据示例后有正文标题", updatedAt: "2026-12-04T13:00:04Z" },
+        { sessionId: "s-meta-sample-only", cwd: ws, title: "纯元数据含示例回退标题", updatedAt: "2026-12-04T13:00:03Z" },
+        { sessionId: "s-unclosed-meta-only", cwd: ws, title: "未闭合元数据回退标题", updatedAt: "2026-12-04T13:00:02Z" },
+        { sessionId: "s-unwrapped-before-unclosed", cwd: ws, title: "未闭合前正文标题", updatedAt: "2026-12-04T13:00:01Z" },
+      ];
+      const backend: AgySessionBackend = {
+        async listSummaries() {
+          return { summaries, listMeta: { schemaVersion: 1, complete: true, sources: ["cli"] } };
+        },
+        async loadReplay() {
+          throw new Error("thread/list must not trigger loadReplay");
+        },
+        async resolveSessionOrigin() {
+          return "cli";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision(sessionId) {
+          const p = transcriptPaths.get(sessionId);
+          if (!p) return undefined;
+          const info = await stat(p);
+          return {
+            signature: `t:${p}:${info.size}:${Math.floor(info.mtimeMs)}`,
+            mtimeMs: info.mtimeMs,
+            transcriptPath: p,
+          };
+        },
+        readTranscriptFirstUserPreview(transcriptPath) {
+          return readTranscriptFirstUserPreview(transcriptPath);
+        },
+      };
+
+      const overlay = new AgyOverlay(path.join(tmp, "overlay.json"));
+      const catalog = new AgyCatalog({ backend, git: new GitRepoIndex(), overlay }, 0);
+      const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
+      const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
+      expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
+        { id: "s-unwrapped-meta-sample", preview: "这是无包装的真实用户正文" },
+        { id: "s-meta-sample-then-body", preview: "跳过含示例元数据后的真实提问" },
+        { id: "s-meta-sample-only", preview: "纯元数据含示例回退标题" },
+        { id: "s-unclosed-meta-only", preview: "未闭合元数据回退标题" },
+        { id: "s-unwrapped-before-unclosed", preview: "未闭合元数据之前的真实正文" },
+      ]);
+    } finally {
       await rm(tmp, { recursive: true, force: true });
     }
   });
