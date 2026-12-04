@@ -120,7 +120,11 @@ func (r *Router) renewRejectedDeepSeekCredential(ctx context.Context, rejected s
 	renewCtx, cancel := context.WithTimeout(ctx, deepSeekCredentialRenewalTimeout)
 	defer cancel()
 	if err := r.renewDeepSeekCredential(renewCtx); err != nil {
-		renewal.failedAt = time.Now()
+		// 调用方主动取消（或自带更短 deadline 提前到期）不是系统探测失败，
+		// 不能写入共享冷却时间去阻塞仍在门外等待的健康调用方。
+		if ctx.Err() == nil {
+			renewal.failedAt = time.Now()
+		}
 		log.Printf("DeepSeek 启动凭据未能自动更新 err=%s", sanitizeGatewayDiagnostic(err.Error()))
 		return false
 	}
