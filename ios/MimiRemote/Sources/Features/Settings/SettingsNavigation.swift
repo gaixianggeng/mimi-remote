@@ -366,15 +366,9 @@ struct SettingsDestinationView: View {
     @AppStorage(VoiceInputProvider.storageKey) private var voiceInputProviderRawValue = VoiceInputProvider.resolved(rawValue: nil).rawValue
     @AppStorage(ComposerPermissionMode.defaultStorageKey) private var defaultPermissionModeID = ComposerPermissionMode.defaultMode.rawValue
 
-    /// 顶部 Tab 条只在 Tab 根页出现，push 出来的详情页藏掉它。
-    ///
-    /// 不藏的话，详情页顶部同时存在 Tab 条和导航栏，两者是否共用同一条 54pt 中心线
-    /// 由系统在 TabView 首次布局时定下：冷启动是共用的，一旦经历「紧凑 → 宽屏 → 紧凑」
-    /// 就会改成上下叠放，导航栏整体下移一整条 Tab 条的高度（实测 64pt）且不再复位，
-    /// 看起来像返回键和标题自己往下掉。详情页本来也不需要就地切 Tab。
-    ///
-    /// 只针对顶部 Tab（iPad 紧凑宽度）。iPhone 的底部 Tab 条不参与顶部布局，
-    /// 没有这个问题，继续保留；宽屏没有 TabView，这个修饰符本身是空操作。
+    /// 紧凑 iPad 使用底部独立 Tab 栏时，系统顶部 Tab 栏在根页与二级页都保持隐藏；
+    /// 否则从二级页 pop 回根页时，UIKit 会按根页默认的 `.automatic` 重新把系统顶栏显出来。
+    /// iPhone 与使用系统底栏的旧版 iPadOS 紧凑宽度继续保持 `.automatic`；宽屏无 TabView，空操作。
     private var hidesTopTabBar: Bool {
         hasCompactTabBar && !hasBottomTabBar
     }
@@ -446,12 +440,18 @@ struct SettingsDestinationView: View {
 
 /// Tab 与宽屏详情共享同一份设置路径和扫码状态，页面只根据入口调整标题和返回行为。
 struct WorkbenchSettingsPage: View {
+    @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @ObservedObject var navigation: SettingsNavigationState
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
     let tab: CompactWorkbenchTab
     let usesCompactNavigation: Bool
     let onOpenDevices: () -> Void
     let onReturnToMe: () -> Void
+
+    private var hidesTopTabBar: Bool {
+        hasCompactTabBar && !hasBottomTabBar
+    }
 
     var body: some View {
         Group {
@@ -462,6 +462,7 @@ struct WorkbenchSettingsPage: View {
                         navigation: navigation,
                         isDevicesTab: true
                     )
+                    .toolbar(hidesTopTabBar ? .hidden : .automatic, for: .tabBar)
                     .navigationDestination(for: SettingsDestination.self) { destination in
                         SettingsDestinationView(
                             navigation: navigation, qrScannerPresentation: qrScannerPresentation,
