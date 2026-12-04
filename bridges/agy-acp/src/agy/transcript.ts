@@ -792,341 +792,71 @@ export function formatTranscriptUserText(rawContent: string): string {
   return body ? `${quoteBlocks.join("\n\n")}\n\n${body}` : quoteBlocks.join("\n\n");
 }
 
-type MetadataTagName = "ADDITIONAL_METADATA" | "USER_SETTINGS_CHANGE";
-type PreviewTagName = MetadataTagName | "USER_REQUEST";
-
-const LEADING_USER_REQUEST_OPEN = /^\s*<USER_REQUEST(?:\s[^>]*)?>/i;
-const LEADING_META_OPEN = /^\s*<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)(?:\s[^>]*)?>/i;
-const MAX_TRAILING_META_BLOCKS = 16;
-
-function findAllPreviewClosingTags(
-  text: string,
-  tagName: PreviewTagName,
-  fromIndex: number,
-): Array<{ start: number; end: number }> {
-  const closeRegex = new RegExp(`</${tagName}\\s*>`, "gi");
-  closeRegex.lastIndex = fromIndex;
-  const matches: Array<{ start: number; end: number }> = [];
-  let match: RegExpExecArray | null;
-  while ((match = closeRegex.exec(text)) !== null) {
-    matches.push({ start: match.index, end: match.index + match[0].length });
-  }
-  return matches;
-}
-
-type TrailingMetadataResult =
-  | { readonly ok: true; readonly metadataSections: string[]; readonly allClosed: boolean }
-  | { readonly ok: false };
+const LEADING_USER_REQUEST_OPEN_RE = /^\s*<USER_REQUEST>/i;
+const USER_REQUEST_CLOSE_RE = /<\/USER_REQUEST>/gi;
+const USER_REQUEST_ANY_TAG_RE = /<\/?USER_REQUEST/i;
+const PREVIEW_ANY_TAG_RE = /<\/?(?:USER_REQUEST|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)/i;
+const LEADING_SINGLE_META_OPEN_RE = /^<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>/i;
+const PREVIEW_CODE_FENCE_LINE_RE = /(?:^|[\r\n])[ \t]*(?:`{3,}|~{3,})/;
+const PREVIEW_QUOTE_PLACEHOLDER_RE = /@\[quote(?:\s[^\]]*)?\]/i;
+const PREVIEW_TEXT_BLOCK_META_RE = /^@\[[^\]]+\]\s+is\s+a\s+\[Text Block\]:\s*$/im;
 
 /**
- * 解析必须完全由 0 个或多个尾部原生元数据块（`<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`）构成的后缀：
- * - 优先从最后一个候选闭合标签往前匹配，只有位于末尾（允许尾随空白）或衔接闭合后续元数据块的闭合标签才算块结束，
- *   避免附件正文中的字面量 `</ADDITIONAL_METADATA>` 提前截断元数据块；
- * - 若不存在完整闭合到末尾的候选，则把当前元数据块视为未闭合块直达结尾。
- */
-function parseTrailingMetadataSequence(
-  text: string,
-  startIndex: number,
-  memo: Map<number, TrailingMetadataResult>,
-  depth = 0,
-): TrailingMetadataResult {
-  const cached = memo.get(startIndex);
-  if (cached) return cached;
-  if (depth > MAX_TRAILING_META_BLOCKS) {
-    return { ok: false };
-  }
-
-  const slice = text.slice(startIndex);
-  if (slice.trim().length === 0) {
-    const empty: TrailingMetadataResult = { ok: true, metadataSections: [], allClosed: true };
-    memo.set(startIndex, empty);
-    return empty;
-  }
-
-  const openMatch = LEADING_META_OPEN.exec(slice);
-  if (!openMatch) {
-    const failed: TrailingMetadataResult = { ok: false };
-    memo.set(startIndex, failed);
-    return failed;
-  }
-
-  const tagName = openMatch[1]!.toUpperCase() as MetadataTagName;
-  const openEnd = startIndex + openMatch[0].length;
-  const closings = findAllPreviewClosingTags(text, tagName, openEnd);
-
-  for (let i = closings.length - 1; i >= 0; i -= 1) {
-    const closing = closings[i]!;
-    const tail = parseTrailingMetadataSequence(text, closing.end, memo, depth + 1);
-    if (tail.ok && tail.allClosed) {
-      const metadataSections =
-        tagName === "ADDITIONAL_METADATA"
-          ? [text.slice(openEnd, closing.start), ...tail.metadataSections]
-          : [...tail.metadataSections];
-      const result: TrailingMetadataResult = { ok: true, metadataSections, allClosed: true };
-      memo.set(startIndex, result);
-      return result;
-    }
-  }
-
-  if (tagName === "USER_SETTINGS_CHANGE") {
-    for (let i = closings.length - 1; i >= 0; i -= 1) {
-      const closing = closings[i]!;
-      const tail = parseTrailingMetadataSequence(text, closing.end, memo, depth + 1);
-      if (tail.ok) {
-        const result: TrailingMetadataResult = {
-          ok: true,
-          metadataSections: [...tail.metadataSections],
-          allClosed: false,
-        };
-        memo.set(startIndex, result);
-        return result;
-      }
-    }
-  }
-
-  const unclosed: TrailingMetadataResult = {
-    ok: true,
-    metadataSections: tagName === "ADDITIONAL_METADATA" ? [text.slice(openEnd)] : [],
-    allClosed: false,
-  };
-  memo.set(startIndex, unclosed);
-  return unclosed;
-}
-
-interface MarkdownCodeFence {
-  readonly char: "`" | "~";
-  readonly length: number;
-}
-
-const CODE_FENCE_OPEN_RE = /^[ \t]*(`{3,}|~{3,})(.*)$/;
-const CODE_FENCE_CLOSE_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
-
-function matchCodeFenceOpen(line: string): MarkdownCodeFence | null {
-  const match = CODE_FENCE_OPEN_RE.exec(line);
-  if (!match) return null;
-  const marker = match[1]!;
-  const char = marker[0] as "`" | "~";
-  const info = match[2] ?? "";
-  // 反引号围栏的 info string 不能包含反引号，避免把单行内联代码（如 ```code```）误判为开启围栏。
-  if (char === "`" && info.includes("`")) {
-    return null;
-  }
-  return { char, length: marker.length };
-}
-
-function isCodeFenceClose(line: string, activeFence: MarkdownCodeFence): boolean {
-  const match = CODE_FENCE_CLOSE_RE.exec(line);
-  if (!match) return false;
-  const marker = match[1]!;
-  return marker[0] === activeFence.char && marker.length >= activeFence.length;
-}
-
-function findTrailingMetadataStartInUnwrapped(rawContent: string): {
-  start: number;
-  metadataSections: string[];
-} | null {
-  const openRegex = /<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)(?:\s[^>]*)?>/gi;
-  const memo = new Map<number, TrailingMetadataResult>();
-  let activeFence: MarkdownCodeFence | null = null;
-  let lineStart = 0;
-
-  while (lineStart <= rawContent.length) {
-    const nextNewline = rawContent.indexOf("\n", lineStart);
-    const lineEndWithCr = nextNewline >= 0 ? nextNewline : rawContent.length;
-    const lineEnd =
-      lineEndWithCr > lineStart && rawContent[lineEndWithCr - 1] === "\r"
-        ? lineEndWithCr - 1
-        : lineEndWithCr;
-    const line = rawContent.slice(lineStart, lineEnd);
-
-    if (activeFence) {
-      if (isCodeFenceClose(line, activeFence)) {
-        activeFence = null;
-      }
-    } else {
-      const openedFence = matchCodeFenceOpen(line);
-      if (openedFence) {
-        activeFence = openedFence;
-      } else {
-        openRegex.lastIndex = 0;
-        let match: RegExpExecArray | null;
-        while ((match = openRegex.exec(line)) !== null) {
-          const start = lineStart + match.index;
-          const openEnd = start + match[0].length;
-          const atLineStart = lineStart > 0 && line.slice(0, match.index).trim().length === 0;
-          const followedByNewline =
-            rawContent[openEnd] === "\n" || (rawContent[openEnd] === "\r" && rawContent[openEnd + 1] === "\n");
-
-          if (atLineStart) {
-            const parsed = parseTrailingMetadataSequence(rawContent, start, memo);
-            if (parsed.ok) {
-              return { start, metadataSections: parsed.metadataSections };
-            }
-            continue;
-          }
-
-          if (followedByNewline) {
-            const parsed = parseTrailingMetadataSequence(rawContent, start, memo);
-            if (parsed.ok && parsed.allClosed) {
-              return { start, metadataSections: parsed.metadataSections };
-            }
-          }
-        }
-      }
-    }
-
-    if (nextNewline < 0) break;
-    lineStart = nextNewline + 1;
-  }
-  return null;
-}
-
-type LeadingMetadataBeforeRequestResult =
-  | {
-      readonly ok: true;
-      readonly body: string;
-      readonly metadataSections: string[];
-    }
-  | { readonly ok: false };
-
-function extractWrappedUserRequestBody(
-  rawContent: string,
-  startIndex: number,
-  trailingMemo: Map<number, TrailingMetadataResult>,
-): { body: string; metadataSections: string[] } | null {
-  const leadingReq = LEADING_USER_REQUEST_OPEN.exec(rawContent.slice(startIndex));
-  if (!leadingReq) return null;
-  const openEnd = startIndex + leadingReq[0].length;
-  const closings = findAllPreviewClosingTags(rawContent, "USER_REQUEST", openEnd);
-  for (const closing of closings) {
-    const trailing = parseTrailingMetadataSequence(rawContent, closing.end, trailingMemo);
-    if (!trailing.ok) continue;
-    return {
-      body: rawContent.slice(openEnd, closing.start).trim(),
-      metadataSections: trailing.metadataSections,
-    };
-  }
-  return null;
-}
-
-/**
- * 解析 1 个或多个完整闭合的前置原生元数据块，且其后必须紧跟（允许空白）可完整解析到结尾的顶层 `<USER_REQUEST>`：
- * - 从最后一个候选闭合标签往前匹配，只有闭合后紧跟下一前置元数据块或顶层 `<USER_REQUEST>`（并合法闭合至末尾）的标签才算块结束，
- *   避免前置元数据内部的字面量闭合标签或 `<USER_REQUEST>` 示例提前截断。
- */
-function parseLeadingMetadataBeforeUserRequest(
-  rawContent: string,
-  startIndex: number,
-  leadingMemo: Map<number, LeadingMetadataBeforeRequestResult>,
-  trailingMemo: Map<number, TrailingMetadataResult>,
-  depth = 0,
-): LeadingMetadataBeforeRequestResult {
-  const cached = leadingMemo.get(startIndex);
-  if (cached) return cached;
-  if (depth > MAX_TRAILING_META_BLOCKS) {
-    return { ok: false };
-  }
-
-  const slice = rawContent.slice(startIndex);
-  const openMatch = LEADING_META_OPEN.exec(slice);
-  if (!openMatch) {
-    const failed: LeadingMetadataBeforeRequestResult = { ok: false };
-    leadingMemo.set(startIndex, failed);
-    return failed;
-  }
-
-  const tagName = openMatch[1]!.toUpperCase() as MetadataTagName;
-  const openEnd = startIndex + openMatch[0].length;
-  const closings = findAllPreviewClosingTags(rawContent, tagName, openEnd);
-
-  for (let i = closings.length - 1; i >= 0; i -= 1) {
-    const closing = closings[i]!;
-    const wrapped = extractWrappedUserRequestBody(rawContent, closing.end, trailingMemo);
-    if (wrapped) {
-      const metadataSections =
-        tagName === "ADDITIONAL_METADATA"
-          ? [rawContent.slice(openEnd, closing.start), ...wrapped.metadataSections]
-          : [...wrapped.metadataSections];
-      const result: LeadingMetadataBeforeRequestResult = {
-        ok: true,
-        body: wrapped.body,
-        metadataSections,
-      };
-      leadingMemo.set(startIndex, result);
-      return result;
-    }
-
-    const nextMeta = parseLeadingMetadataBeforeUserRequest(
-      rawContent,
-      closing.end,
-      leadingMemo,
-      trailingMemo,
-      depth + 1,
-    );
-    if (nextMeta.ok) {
-      const metadataSections =
-        tagName === "ADDITIONAL_METADATA"
-          ? [rawContent.slice(openEnd, closing.start), ...nextMeta.metadataSections]
-          : [...nextMeta.metadataSections];
-      const result: LeadingMetadataBeforeRequestResult = {
-        ok: true,
-        body: nextMeta.body,
-        metadataSections,
-      };
-      leadingMemo.set(startIndex, result);
-      return result;
-    }
-  }
-
-  const failed: LeadingMetadataBeforeRequestResult = { ok: false };
-  leadingMemo.set(startIndex, failed);
-  return failed;
-}
-
-function stripLeadingQuotePlaceholders(body: string, metadataSections: readonly string[]): string {
-  let result = body;
-  for (const section of metadataSections) {
-    const mentions = parseMentionBlocks(section);
-    for (const mention of mentions) {
-      const isQuote = mention.label.toLowerCase() === "quote" || mention.kind.toLowerCase() === "text block";
-      if (!isQuote) continue;
-      const token = `@[${mention.label}]`;
-      if (result.startsWith(token)) {
-        result = result.slice(token.length).trim();
-      }
-    }
-  }
-  return result;
-}
-
-/**
- * 仅提取用户自身编写的正文用于会话列表预览：
- * - 只有以（允许前导空白）`<USER_REQUEST>` 开头，或以 1 个及以上完整闭合前置元数据块紧跟顶层 `<USER_REQUEST>` 时，
- *   才视为顶层请求包装，匹配后续仅剩合法尾部元数据块（或空白）的闭合标签；结构不明确返回空串回退标题；
- * - 其余以 `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` 开头（未闭合或后续非顶层 `<USER_REQUEST>`）视作纯元数据记录，返回空串；
- * - 其余情况视为无包装正文，不在正文中间搜索 `<USER_REQUEST>`，跟踪 Markdown 代码围栏跳过围栏内字面标签，
- *   剥离围栏外尾部元数据块后同样移除元数据确认的前导引用占位符。
+ * 仅接受两种无歧义的「干净」结构提取用户正文用于会话列表预览，其余任何歧义结构一律返回空串回退标题：
+ * - 结构 A：以（允许前导空白）`<USER_REQUEST>` 开头，恰好一个 `</USER_REQUEST>` 闭合；
+ *   正文不含 `USER_REQUEST` 标签和 `@[Quote]` 引用占位符；闭合后只能是空白，或恰好一个以内容结尾且内部不含任何
+ *   `<USER_REQUEST` / `</USER_REQUEST` / `<ADDITIONAL_METADATA` / `</ADDITIONAL_METADATA` /
+ *   `<USER_SETTINGS_CHANGE` / `</USER_SETTINGS_CHANGE`（且不含 `[Text Block]` 引用声明）的尾部元数据块。
+ * - 结构 B：无包装正文，完全不含上述任何标签、不含 Markdown 代码围栏行（含缩进）、不含 `@[Quote]` 引用占位符。
  * 保持 `formatTranscriptUserText` 在历史/回合展示中的既有引用展开行为不变。
  */
 export function extractTranscriptUserPreviewText(rawContent: string): string {
-  const trailingMemo = new Map<number, TrailingMetadataResult>();
-  if (LEADING_USER_REQUEST_OPEN.test(rawContent)) {
-    const wrapped = extractWrappedUserRequestBody(rawContent, 0, trailingMemo);
-    if (!wrapped || !wrapped.body) return "";
-    return stripLeadingQuotePlaceholders(wrapped.body, wrapped.metadataSections);
+  const openMatch = LEADING_USER_REQUEST_OPEN_RE.exec(rawContent);
+  if (openMatch) {
+    const afterOpen = rawContent.slice(openMatch[0].length);
+    const closeMatches = Array.from(afterOpen.matchAll(USER_REQUEST_CLOSE_RE));
+    if (closeMatches.length !== 1) return "";
+    const closeMatch = closeMatches[0]!;
+    const closeIndex = closeMatch.index ?? -1;
+    if (closeIndex < 0) return "";
+
+    const body = afterOpen.slice(0, closeIndex);
+    if (USER_REQUEST_ANY_TAG_RE.test(body) || PREVIEW_QUOTE_PLACEHOLDER_RE.test(body)) {
+      return "";
+    }
+
+    const trimmedTail = afterOpen.slice(closeIndex + closeMatch[0].length).trim();
+    if (trimmedTail.length > 0) {
+      const metaOpen = LEADING_SINGLE_META_OPEN_RE.exec(trimmedTail);
+      if (!metaOpen) return "";
+      const tagName = metaOpen[1]!.toUpperCase();
+      const closeTag = `</${tagName}>`;
+      if (
+        trimmedTail.length < metaOpen[0].length + closeTag.length
+        || trimmedTail.slice(-closeTag.length).toUpperCase() !== closeTag
+      ) {
+        return "";
+      }
+      const metaInner = trimmedTail.slice(metaOpen[0].length, trimmedTail.length - closeTag.length);
+      if (PREVIEW_ANY_TAG_RE.test(metaInner)) {
+        return "";
+      }
+      if (tagName === "ADDITIONAL_METADATA" && PREVIEW_TEXT_BLOCK_META_RE.test(metaInner)) {
+        return "";
+      }
+    }
+
+    return body.trim();
   }
 
-  if (LEADING_META_OPEN.test(rawContent)) {
-    const leadingMemo = new Map<number, LeadingMetadataBeforeRequestResult>();
-    const afterLeadingMeta = parseLeadingMetadataBeforeUserRequest(rawContent, 0, leadingMemo, trailingMemo);
-    if (!afterLeadingMeta.ok || !afterLeadingMeta.body) return "";
-    return stripLeadingQuotePlaceholders(afterLeadingMeta.body, afterLeadingMeta.metadataSections);
+  if (
+    PREVIEW_ANY_TAG_RE.test(rawContent)
+    || PREVIEW_CODE_FENCE_LINE_RE.test(rawContent)
+    || PREVIEW_QUOTE_PLACEHOLDER_RE.test(rawContent)
+  ) {
+    return "";
   }
-
-  const trailingMeta = findTrailingMetadataStartInUnwrapped(rawContent);
-  const body = (trailingMeta ? rawContent.slice(0, trailingMeta.start) : rawContent).trim();
-  if (!body) return "";
-  return trailingMeta ? stripLeadingQuotePlaceholders(body, trailingMeta.metadataSections) : body;
+  return rawContent.trim();
 }
 
 export type TranscriptFirstUserPreviewResult =
@@ -1135,7 +865,15 @@ export type TranscriptFirstUserPreviewResult =
   | { readonly kind: "missing" }
   | { readonly kind: "error"; readonly error: string };
 
-function extractUserPreviewFromLine(rawLine: string): string | null {
+/**
+ * 检查单行 transcript 记录：
+ * - 非 `USER_INPUT` 或 `content` 不是字符串 → 返回 `null`（跳过，继续向后找最早的一条）；
+ * - 遇到最早的一条 `USER_INPUT`（字符串 `content`）→ 提取出非空正文返回 `found`，
+ *   否则（歧义结构或空正文）直接返回 `empty`，不再继续扫描后续 `USER_INPUT`。
+ */
+function inspectFirstUserPreviewLine(
+  rawLine: string,
+): Extract<TranscriptFirstUserPreviewResult, { kind: "found" | "empty" }> | null {
   const trimmed = rawLine.trim();
   if (!trimmed) return null;
   let parsed: unknown;
@@ -1152,15 +890,23 @@ function extractUserPreviewFromLine(rawLine: string): string | null {
     return null;
   }
   const normalized = normalizePromptForIdentity(extractTranscriptUserPreviewText(step.content));
-  if (!normalized) return null;
-  if (normalized.length <= PROMPT_PREVIEW_MAX_CHARS) return normalized;
+  if (!normalized) {
+    return { kind: "empty" };
+  }
+  if (normalized.length <= PROMPT_PREVIEW_MAX_CHARS) {
+    return { kind: "found", preview: normalized };
+  }
   const cut = normalized.slice(0, PROMPT_PREVIEW_MAX_CHARS);
   const lastCode = cut.charCodeAt(cut.length - 1);
-  return lastCode >= 0xd800 && lastCode <= 0xdbff ? cut.slice(0, -1) : cut;
+  return {
+    kind: "found",
+    preview: lastCode >= 0xd800 && lastCode <= 0xdbff ? cut.slice(0, -1) : cut,
+  };
 }
 
 /**
- * 以有界分块方式仅读取原生 transcript 头部，提取最早的一条非空用户正文 `USER_INPUT` 作为列表预览。
+ * 以有界分块方式仅读取原生 transcript 头部，只检查最早的一条 `USER_INPUT`（字符串 `content`）作为列表预览：
+ * 若能按干净结构提取非空正文返回 `found`，否则直接返回 `empty` 回退标题，不向后回退到后续轮次。
  * 返回可判别结果以区分「找到正文 / 确认无正文 / 文件不存在」与「读取过程 I/O 出错」。
  */
 export async function readTranscriptFirstUserPreview(
@@ -1198,9 +944,9 @@ export async function readTranscriptFirstUserPreview(
       while (newlineIdx >= 0) {
         const line = remainder.slice(lineStart, newlineIdx);
         lineStart = newlineIdx + 1;
-        const preview = extractUserPreviewFromLine(line);
-        if (preview) {
-          return { kind: "found", preview };
+        const result = inspectFirstUserPreviewLine(line);
+        if (result) {
+          return result;
         }
         newlineIdx = remainder.indexOf("\n", lineStart);
       }
@@ -1211,9 +957,9 @@ export async function readTranscriptFirstUserPreview(
 
     const tail = remainder + decoder.end();
     if (tail && (reachedEof || totalRead >= maxBytes)) {
-      const preview = extractUserPreviewFromLine(tail);
-      if (preview) {
-        return { kind: "found", preview };
+      const result = inspectFirstUserPreviewLine(tail);
+      if (result) {
+        return result;
       }
     }
     return { kind: "empty" };

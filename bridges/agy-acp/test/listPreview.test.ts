@@ -56,7 +56,7 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
   test("readTranscriptFirstUserPreview extracts earliest cleaned USER_INPUT with bounded chunked reads", async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-reader-"));
     try {
-      // 1) 跳过前置 CHECKPOINT / 空文本 USER_INPUT，提取最早非空文本并清洗包装标签，忽略后续轮次。
+      // 1a) 首条 USER_INPUT 正文为空白时直接返回 empty，不再向后回退到后续 USER_INPUT。
       const normalPath = path.join(tmp, "normal.jsonl");
       const hugeTail = JSON.stringify({
         step_index: 5,
@@ -89,7 +89,30 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         ].join("\n") + "\n",
         "utf8",
       );
-      expect(await readTranscriptFirstUserPreview(normalPath)).toEqual({
+      expect(await readTranscriptFirstUserPreview(normalPath)).toEqual({ kind: "empty" });
+
+      // 1b) 跳过前置 CHECKPOINT，提取最早一条干净 USER_INPUT 并清洗包装标签，忽略后续轮次与大尾部。
+      const checkpointFirstValidPath = path.join(tmp, "checkpoint-first-valid.jsonl");
+      await writeFile(
+        checkpointFirstValidPath,
+        [
+          JSON.stringify({ step_index: 0, type: "CHECKPOINT", status: "DONE" }),
+          JSON.stringify({
+            step_index: 1,
+            type: "USER_INPUT",
+            content:
+              "<USER_REQUEST>\n  帮我排查   iPad 工作区\nAntigravity 预览缺失问题  \n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-04\n</ADDITIONAL_METADATA>",
+          }),
+          JSON.stringify({
+            step_index: 2,
+            type: "USER_INPUT",
+            content: "<USER_REQUEST>\n第二条用户消息不应覆盖首条\n</USER_REQUEST>",
+          }),
+          hugeTail,
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      expect(await readTranscriptFirstUserPreview(checkpointFirstValidPath)).toEqual({
         kind: "found",
         preview: "帮我排查 iPad 工作区 Antigravity 预览缺失问题",
       });
@@ -581,18 +604,12 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       );
       await utimes(tMetaOnly, new Date("2026-12-04T10:00:01Z"), new Date("2026-12-04T10:00:01Z"));
 
-      expect(await readTranscriptFirstUserPreview(tLongQuote)).toEqual({
-        kind: "found",
-        preview: "请只提取用户自己写的正文",
-      });
+      expect(await readTranscriptFirstUserPreview(tLongQuote)).toEqual({ kind: "empty" });
       expect(await readTranscriptFirstUserPreview(tLongItem)).toEqual({
         kind: "found",
         preview: "帮我检查 @[catalog.ts] 里的缓存逻辑",
       });
-      expect(await readTranscriptFirstUserPreview(tMetaThenBody)).toEqual({
-        kind: "found",
-        preview: "紧随纯元数据之后的真正用户提问",
-      });
+      expect(await readTranscriptFirstUserPreview(tMetaThenBody)).toEqual({ kind: "empty" });
       expect(await readTranscriptFirstUserPreview(tMetaOnly)).toEqual({ kind: "empty" });
 
       const transcriptPaths = new Map<string, string>([
@@ -640,9 +657,9 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
       const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
       expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
-        { id: "s-long-quote", preview: "请只提取用户自己写的正文" },
+        { id: "s-long-quote", preview: "长引用标题" },
         { id: "s-long-item", preview: "帮我检查 @[catalog.ts] 里的缓存逻辑" },
-        { id: "s-meta-then-body", preview: "紧随纯元数据之后的真正用户提问" },
+        { id: "s-meta-then-body", preview: "元数据后有正文标题" },
         { id: "s-meta-only", preview: "纯元数据回退标题" },
       ]);
     } finally {
@@ -872,12 +889,12 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         "</ADDITIONAL_METADATA>",
       ].join("\n");
 
-      expect(extractTranscriptUserPreviewText(unwrappedWithMetaSample)).toBe("这是无包装的真实用户正文");
+      expect(extractTranscriptUserPreviewText(unwrappedWithMetaSample)).toBe("");
       expect(extractTranscriptUserPreviewText(metaOnlyWithSample)).toBe("");
       expect(extractTranscriptUserPreviewText(unclosedMetaOnlyWithSample)).toBe("");
       expect(extractTranscriptUserPreviewText(unclosedSettingsWithSample)).toBe("");
-      expect(extractTranscriptUserPreviewText(unwrappedBeforeUnclosedMeta)).toBe("未闭合元数据之前的真实正文");
-      expect(extractTranscriptUserPreviewText(metaBeforeTopLevelRequest)).toBe("元数据之后的顶层真实请求");
+      expect(extractTranscriptUserPreviewText(unwrappedBeforeUnclosedMeta)).toBe("");
+      expect(extractTranscriptUserPreviewText(metaBeforeTopLevelRequest)).toBe("");
       expect(extractTranscriptUserPreviewText(topLevelRequestMentioningMetaTag)).toBe(
         "请修复 <ADDITIONAL_METADATA> 里的标签解析",
       );
@@ -936,20 +953,11 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       );
       await utimes(tUnwrappedBeforeUnclosed, new Date("2026-12-04T13:00:01Z"), new Date("2026-12-04T13:00:01Z"));
 
-      expect(await readTranscriptFirstUserPreview(tUnwrapped)).toEqual({
-        kind: "found",
-        preview: "这是无包装的真实用户正文",
-      });
-      expect(await readTranscriptFirstUserPreview(tMetaSampleThenBody)).toEqual({
-        kind: "found",
-        preview: "跳过含示例元数据后的真实提问",
-      });
+      expect(await readTranscriptFirstUserPreview(tUnwrapped)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tMetaSampleThenBody)).toEqual({ kind: "empty" });
       expect(await readTranscriptFirstUserPreview(tMetaSampleOnly)).toEqual({ kind: "empty" });
       expect(await readTranscriptFirstUserPreview(tUnclosedMetaOnly)).toEqual({ kind: "empty" });
-      expect(await readTranscriptFirstUserPreview(tUnwrappedBeforeUnclosed)).toEqual({
-        kind: "found",
-        preview: "未闭合元数据之前的真实正文",
-      });
+      expect(await readTranscriptFirstUserPreview(tUnwrappedBeforeUnclosed)).toEqual({ kind: "empty" });
 
       const transcriptPaths = new Map<string, string>([
         ["s-unwrapped-meta-sample", tUnwrapped],
@@ -998,11 +1006,11 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
       const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
       expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
-        { id: "s-unwrapped-meta-sample", preview: "这是无包装的真实用户正文" },
-        { id: "s-meta-sample-then-body", preview: "跳过含示例元数据后的真实提问" },
+        { id: "s-unwrapped-meta-sample", preview: "无包装含示例标题" },
+        { id: "s-meta-sample-then-body", preview: "元数据示例后有正文标题" },
         { id: "s-meta-sample-only", preview: "纯元数据含示例回退标题" },
         { id: "s-unclosed-meta-only", preview: "未闭合元数据回退标题" },
-        { id: "s-unwrapped-before-unclosed", preview: "未闭合元数据之前的真实正文" },
+        { id: "s-unwrapped-before-unclosed", preview: "未闭合前正文标题" },
       ]);
     } finally {
       await rm(tmp, { recursive: true, force: true });
@@ -1254,9 +1262,9 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       ].join("\n");
 
       expect(extractTranscriptUserPreviewText(unwrappedQuoteOnly)).toBe("");
-      expect(extractTranscriptUserPreviewText(unwrappedQuoteWithBody)).toBe("请解释上面这段报错原因");
-      // 没有元数据确认时，字面量 @[Quote] 视为用户自己输入的正文。
-      expect(extractTranscriptUserPreviewText("@[Quote]")).toBe("@[Quote]");
+      expect(extractTranscriptUserPreviewText(unwrappedQuoteWithBody)).toBe("");
+      // 按收窄规则，无包装正文含 @[Quote] 引用占位符时同样返回空串回退标题。
+      expect(extractTranscriptUserPreviewText("@[Quote]")).toBe("");
 
       const tQuoteThenReal = path.join(tmp, "s-unwrapped-quote-then-real.jsonl");
       await writeFile(
@@ -1277,10 +1285,7 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       );
       await utimes(tQuoteOnly, new Date("2026-12-04T15:00:01Z"), new Date("2026-12-04T15:00:01Z"));
 
-      expect(await readTranscriptFirstUserPreview(tQuoteThenReal)).toEqual({
-        kind: "found",
-        preview: "第二条真正手写的用户正文",
-      });
+      expect(await readTranscriptFirstUserPreview(tQuoteThenReal)).toEqual({ kind: "empty" });
       expect(await readTranscriptFirstUserPreview(tQuoteOnly)).toEqual({ kind: "empty" });
 
       const transcriptPaths = new Map<string, string>([
@@ -1324,10 +1329,10 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
 
       const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
       expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
-        { id: "s-quote-then-real", preview: "第二条真正手写的用户正文" },
+        { id: "s-quote-then-real", preview: "纯引用后有正文标题" },
         { id: "s-quote-only", preview: "无包装纯引用回退标题" },
       ]);
-      expect((await handlers.read({ threadId: "s-quote-then-real" })).thread.preview).toBe("第二条真正手写的用户正文");
+      expect((await handlers.read({ threadId: "s-quote-then-real" })).thread.preview).toBe("纯引用后有正文标题");
       expect((await handlers.read({ threadId: "s-quote-only" })).thread.preview).toBe("无包装纯引用回退标题");
     } finally {
       await rm(tmp, { recursive: true, force: true });
@@ -1411,18 +1416,14 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       // 未闭合 <USER_REQUEST> 结构不明确：宁可返回空回退标题。
       const unclosedUserRequest = "<USER_REQUEST>\n没有闭合的请求体";
 
-      expect(extractTranscriptUserPreviewText(unwrappedWithLiteralUserRequest)).toBe(unwrappedWithLiteralUserRequest);
-      expect(extractTranscriptUserPreviewText(unwrappedLiteralWithTrailingMeta)).toBe(unwrappedWithLiteralUserRequest);
-      expect(extractTranscriptUserPreviewText(wrappedWithLiteralCloseTag)).toBe(
-        "请处理正文里出现的 </USER_REQUEST> 字样不要截断",
-      );
+      expect(extractTranscriptUserPreviewText(unwrappedWithLiteralUserRequest)).toBe("");
+      expect(extractTranscriptUserPreviewText(unwrappedLiteralWithTrailingMeta)).toBe("");
+      expect(extractTranscriptUserPreviewText(wrappedWithLiteralCloseTag)).toBe("");
       expect(extractTranscriptUserPreviewText(metaOnlyAttachmentClosingTag)).toBe("");
       expect(extractTranscriptUserPreviewText(metaOnlyAttachmentClosingThenSettings)).toBe("");
       expect(extractTranscriptUserPreviewText(unclosedMetaAttachmentClosingTag)).toBe("");
-      expect(extractTranscriptUserPreviewText(unwrappedWithAttachmentClosingTag)).toBe(
-        "无包装真实正文，附件里有闭合标签",
-      );
-      expect(extractTranscriptUserPreviewText(wrappedWithAttachmentClosingTag)).toBe("包装真实正文，附件里有闭合标签");
+      expect(extractTranscriptUserPreviewText(unwrappedWithAttachmentClosingTag)).toBe("");
+      expect(extractTranscriptUserPreviewText(wrappedWithAttachmentClosingTag)).toBe("");
       expect(extractTranscriptUserPreviewText(unclosedUserRequest)).toBe("");
 
       const tUnwrappedLiteral = path.join(tmp, "s-unwrapped-literal.jsonl");
@@ -1495,9 +1496,9 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
 
       const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
       expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
-        { id: "s-unwrapped-literal", preview: unwrappedWithLiteralUserRequest },
+        { id: "s-unwrapped-literal", preview: "字面标签标题" },
         { id: "s-attachment-close-only", preview: "附件闭合标签回退标题" },
-        { id: "s-attachment-close-body", preview: "无包装真实正文，附件里有闭合标签" },
+        { id: "s-attachment-close-body", preview: "附件闭合有正文标题" },
       ]);
     } finally {
       await rm(tmp, { recursive: true, force: true });
@@ -1572,15 +1573,9 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         "</USER_REQUEST>",
       ].join("\n");
 
-      expect(extractTranscriptUserPreviewText(singleLeadingMetaThenRequest)).toBe(
-        "前置闭合元数据之后的首条顶层真实请求",
-      );
-      expect(extractTranscriptUserPreviewText(multiLeadingMetaWithQuote)).toBe(
-        "连续前置元数据且带引用后的顶层正文",
-      );
-      expect(extractTranscriptUserPreviewText(leadingMetaWithLiteralCloseBeforeRequest)).toBe(
-        "含字面闭合前置元数据后的真实顶层请求",
-      );
+      expect(extractTranscriptUserPreviewText(singleLeadingMetaThenRequest)).toBe("");
+      expect(extractTranscriptUserPreviewText(multiLeadingMetaWithQuote)).toBe("");
+      expect(extractTranscriptUserPreviewText(leadingMetaWithLiteralCloseBeforeRequest)).toBe("");
       expect(extractTranscriptUserPreviewText(metaOnlyWithLiteralCloseAndFakeRequest)).toBe("");
       expect(extractTranscriptUserPreviewText(closedMetaFollowedByPlainText)).toBe("");
       expect(extractTranscriptUserPreviewText(unclosedLeadingMetaWithRequest)).toBe("");
@@ -1630,18 +1625,9 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       );
       await utimes(tUnclosedOnly, new Date("2026-12-04T17:00:01Z"), new Date("2026-12-04T17:00:01Z"));
 
-      expect(await readTranscriptFirstUserPreview(tLeadingMetaFirst)).toEqual({
-        kind: "found",
-        preview: "前置闭合元数据之后的首条顶层真实请求",
-      });
-      expect(await readTranscriptFirstUserPreview(tMultiLeadingMeta)).toEqual({
-        kind: "found",
-        preview: "连续前置元数据且带引用后的顶层正文",
-      });
-      expect(await readTranscriptFirstUserPreview(tUnclosedThenSecond)).toEqual({
-        kind: "found",
-        preview: "未闭合首条后的第二条真实正文",
-      });
+      expect(await readTranscriptFirstUserPreview(tLeadingMetaFirst)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tMultiLeadingMeta)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tUnclosedThenSecond)).toEqual({ kind: "empty" });
       expect(await readTranscriptFirstUserPreview(tUnclosedOnly)).toEqual({ kind: "empty" });
 
       const transcriptPaths = new Map<string, string>([
@@ -1689,9 +1675,9 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
 
       const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
       expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
-        { id: "s-leading-meta-first", preview: "前置闭合元数据之后的首条顶层真实请求" },
-        { id: "s-multi-leading-meta", preview: "连续前置元数据且带引用后的顶层正文" },
-        { id: "s-unclosed-leading-then-second", preview: "未闭合首条后的第二条真实正文" },
+        { id: "s-leading-meta-first", preview: "首条闭合前置元数据标题" },
+        { id: "s-multi-leading-meta", preview: "连续前置元数据标题" },
+        { id: "s-unclosed-leading-then-second", preview: "未闭合首条有后续标题" },
         { id: "s-unclosed-leading-only", preview: "未闭合前置元数据回退标题" },
       ]);
     } finally {
@@ -1760,10 +1746,10 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
         "未闭合围栏中的内容不应被截断",
       ].join("\n");
 
-      expect(extractTranscriptUserPreviewText(backtickWithTrailingMeta)).toBe(backtickBodyExpected);
-      expect(extractTranscriptUserPreviewText(tildeWithTrailingMeta)).toBe(tildeBodyExpected);
-      expect(extractTranscriptUserPreviewText(settingsInFenceWithTrailingMeta)).toBe(settingsInFenceExpected);
-      expect(extractTranscriptUserPreviewText(unclosedFenceWithMetaTag)).toBe(unclosedFenceWithMetaTag);
+      expect(extractTranscriptUserPreviewText(backtickWithTrailingMeta)).toBe("");
+      expect(extractTranscriptUserPreviewText(tildeWithTrailingMeta)).toBe("");
+      expect(extractTranscriptUserPreviewText(settingsInFenceWithTrailingMeta)).toBe("");
+      expect(extractTranscriptUserPreviewText(unclosedFenceWithMetaTag)).toBe("");
 
       const tBacktick = path.join(tmp, "s-fence-backtick.jsonl");
       await writeFile(
@@ -1833,21 +1819,205 @@ describe("issue #1242: Antigravity thread/list first user message preview", () =
       const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
       const byId = new Map(listed.data.map((t) => [t.id, t.preview]));
 
-      const backtickPreview = byId.get("s-fence-backtick") ?? "";
-      expect(backtickPreview).toContain("```xml");
-      expect(backtickPreview).toContain("<ADDITIONAL_METADATA>");
-      expect(backtickPreview).toContain("为什么这里会被提前截断？");
-      expect(backtickPreview).not.toContain("2026-12-04T19:30:00+08:00");
+      expect(byId.get("s-fence-backtick")).toBe("反引号围栏标题");
+      expect(byId.get("s-fence-tilde")).toBe("波浪线围栏标题");
+      expect(byId.get("s-fence-unclosed")).toBe("未闭合围栏标题");
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
 
-      const tildePreview = byId.get("s-fence-tilde") ?? "";
-      expect(tildePreview).toContain("~~~~xml");
-      expect(tildePreview).toContain("波浪线围栏内部字面标签");
-      expect(tildePreview).toContain("围栏之后的真实问题文字在这里。");
-      expect(tildePreview).not.toContain("2026-12-04T19:31:00+08:00");
+  test("round 6 narrowed parser: falls back to title on sol r5 regressions and ambiguous structures while keeping clean cases", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-round6-narrowed-"));
+    try {
+      const ws = path.join(tmp, "ws");
+      await mkdir(ws, { recursive: true });
 
-      const unclosedPreview = byId.get("s-fence-unclosed") ?? "";
-      expect(unclosedPreview).toContain("```");
-      expect(unclosedPreview).toContain("未闭合围栏中的内容不应被截断");
+      // sol r5 复现 1：纯元数据记录附件里带前后均有元数据块的完整 <USER_REQUEST> 示例 → 必须返回空串回退标题。
+      const solR5NestedAttachmentSample = [
+        "<ADDITIONAL_METADATA>",
+        "@[doc.md] is a [file]:",
+        "<ADDITIONAL_METADATA>",
+        "x",
+        "</ADDITIONAL_METADATA>",
+        "<USER_REQUEST>",
+        "附件里的完整示例",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "y",
+        "</ADDITIONAL_METADATA>",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      // sol r5 复现 2：无包装正文里四空格缩进的字面 ```xml 行 + 真实尾部 <ADDITIONAL_METADATA> → 必须返回空串回退标题。
+      const solR5IndentedFenceWithTrailingMeta = [
+        "真实正文",
+        "    ```xml",
+        "    code",
+        "",
+        "<ADDITIONAL_METADATA>",
+        "native injected",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+
+      expect(extractTranscriptUserPreviewText(solR5NestedAttachmentSample)).toBe("");
+      expect(extractTranscriptUserPreviewText(solR5IndentedFenceWithTrailingMeta)).toBe("");
+
+      // 干净用例：规则 A（单包装 + 可选单个干净尾部元数据块）与规则 B（纯普通话）。
+      const cleanWrappedWithMeta =
+        "<USER_REQUEST>\n帮我修 bug\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: x\n</ADDITIONAL_METADATA>";
+      const cleanWrappedWithSettings =
+        "  \n<USER_REQUEST>\n帮我切模型\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nModel changed\n</USER_SETTINGS_CHANGE>\n";
+      const cleanPlainText = "就是一句普通的话";
+      const cleanPlainInlineCode = "帮我看下 `foo` 和 <div> 的渲染";
+
+      expect(extractTranscriptUserPreviewText(cleanWrappedWithMeta)).toBe("帮我修 bug");
+      expect(extractTranscriptUserPreviewText(cleanWrappedWithSettings)).toBe("帮我切模型");
+      expect(extractTranscriptUserPreviewText(cleanPlainText)).toBe("就是一句普通的话");
+      expect(extractTranscriptUserPreviewText(cleanPlainInlineCode)).toBe(cleanPlainInlineCode);
+
+      // 其他歧义结构：多尾部元数据块、嵌套开标签、闭合后多余文本、尾部未闭合、自定义 Text Block、无标签缩进/波浪线围栏行。
+      const multiTrailingMeta = [
+        "<USER_REQUEST>",
+        "正文",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "time",
+        "</ADDITIONAL_METADATA>",
+        "<USER_SETTINGS_CHANGE>",
+        "model",
+        "</USER_SETTINGS_CHANGE>",
+      ].join("\n");
+      const nestedOpenUserRequest = "<USER_REQUEST>\n外层\n<USER_REQUEST>\n内层\n</USER_REQUEST>";
+      const trailingPlainAfterClose = "<USER_REQUEST>\n正文\n</USER_REQUEST>\n多余尾随文本";
+      const unclosedTrailingMeta = "<USER_REQUEST>\n正文\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n未闭合";
+      const customTextBlockQuote = [
+        "<USER_REQUEST>",
+        "@[Snippet]",
+        "</USER_REQUEST>",
+        "<ADDITIONAL_METADATA>",
+        "@[Snippet] is a [Text Block]:",
+        "自定义标签的引用正文",
+        "</ADDITIONAL_METADATA>",
+      ].join("\n");
+      const plainWithIndentedBacktickFence = "普通正文\n    ```ts\n    const x = 1;\n    ```";
+      const plainWithTildeFence = "普通正文\n\t~~~sh\necho hi\n~~~";
+
+      expect(extractTranscriptUserPreviewText(multiTrailingMeta)).toBe("");
+      expect(extractTranscriptUserPreviewText(nestedOpenUserRequest)).toBe("");
+      expect(extractTranscriptUserPreviewText(trailingPlainAfterClose)).toBe("");
+      expect(extractTranscriptUserPreviewText(unclosedTrailingMeta)).toBe("");
+      expect(extractTranscriptUserPreviewText(customTextBlockQuote)).toBe("");
+      expect(extractTranscriptUserPreviewText(plainWithIndentedBacktickFence)).toBe("");
+      expect(extractTranscriptUserPreviewText(plainWithTildeFence)).toBe("");
+
+      // 读取器只看最早一条 content 为字符串的 USER_INPUT：跳过非 USER_INPUT 与非字符串 content，
+      // 但遇到歧义首条 USER_INPUT 后立刻返回 empty，不继续向后取第二条 USER_INPUT。
+      const tSolR5Case1 = path.join(tmp, "s-solr5-1.jsonl");
+      await writeFile(
+        tSolR5Case1,
+        [
+          JSON.stringify({ step_index: 0, type: "CHECKPOINT", status: "DONE" }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT", content: solR5NestedAttachmentSample }),
+          JSON.stringify({ step_index: 2, type: "USER_INPUT", content: "<USER_REQUEST>\n第二条不应被误取\n</USER_REQUEST>" }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await utimes(tSolR5Case1, new Date("2026-12-04T19:00:05Z"), new Date("2026-12-04T19:00:05Z"));
+
+      const tSolR5Case2 = path.join(tmp, "s-solr5-2.jsonl");
+      await writeFile(
+        tSolR5Case2,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: solR5IndentedFenceWithTrailingMeta })}\n`,
+        "utf8",
+      );
+      await utimes(tSolR5Case2, new Date("2026-12-04T19:00:04Z"), new Date("2026-12-04T19:00:04Z"));
+
+      const tCleanWrapped = path.join(tmp, "s-clean-wrapped.jsonl");
+      await writeFile(
+        tCleanWrapped,
+        [
+          JSON.stringify({ step_index: 0, type: "CHECKPOINT", status: "DONE" }),
+          JSON.stringify({ step_index: 1, type: "USER_INPUT" }),
+          JSON.stringify({ step_index: 2, type: "USER_INPUT", content: cleanWrappedWithMeta }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      await utimes(tCleanWrapped, new Date("2026-12-04T19:00:03Z"), new Date("2026-12-04T19:00:03Z"));
+
+      const tCleanPlain = path.join(tmp, "s-clean-plain.jsonl");
+      await writeFile(
+        tCleanPlain,
+        `${JSON.stringify({ step_index: 0, type: "USER_INPUT", content: cleanPlainText })}\n`,
+        "utf8",
+      );
+      await utimes(tCleanPlain, new Date("2026-12-04T19:00:02Z"), new Date("2026-12-04T19:00:02Z"));
+
+      expect(await readTranscriptFirstUserPreview(tSolR5Case1)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tSolR5Case2)).toEqual({ kind: "empty" });
+      expect(await readTranscriptFirstUserPreview(tCleanWrapped)).toEqual({
+        kind: "found",
+        preview: "帮我修 bug",
+      });
+      expect(await readTranscriptFirstUserPreview(tCleanPlain)).toEqual({
+        kind: "found",
+        preview: "就是一句普通的话",
+      });
+
+      const transcriptPaths = new Map<string, string>([
+        ["s-solr5-1", tSolR5Case1],
+        ["s-solr5-2", tSolR5Case2],
+        ["s-clean-wrapped", tCleanWrapped],
+        ["s-clean-plain", tCleanPlain],
+      ]);
+      const summaries: AcpSessionSummary[] = [
+        { sessionId: "s-solr5-1", cwd: ws, title: "附件嵌套示例回退标题", updatedAt: "2026-12-04T19:00:05Z" },
+        { sessionId: "s-solr5-2", cwd: ws, title: "缩进围栏回退标题", updatedAt: "2026-12-04T19:00:04Z" },
+        { sessionId: "s-clean-wrapped", cwd: ws, title: "干净包装标题", updatedAt: "2026-12-04T19:00:03Z" },
+        { sessionId: "s-clean-plain", cwd: ws, title: "干净普通话标题", updatedAt: "2026-12-04T19:00:02Z" },
+      ];
+      const backend: AgySessionBackend = {
+        async listSummaries() {
+          return { summaries, listMeta: { schemaVersion: 1, complete: true, sources: ["cli"] } };
+        },
+        async loadReplay() {
+          throw new Error("must not trigger loadReplay");
+        },
+        async resolveSessionOrigin() {
+          return "cli";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision(sessionId) {
+          const p = transcriptPaths.get(sessionId);
+          if (!p) return undefined;
+          const info = await stat(p);
+          return {
+            signature: `t:${p}:${info.size}:${Math.floor(info.mtimeMs)}`,
+            mtimeMs: info.mtimeMs,
+            transcriptPath: p,
+          };
+        },
+        readTranscriptFirstUserPreview(p) {
+          return readTranscriptFirstUserPreview(p);
+        },
+      };
+      const overlay = new AgyOverlay(path.join(tmp, "overlay.json"));
+      const catalog = new AgyCatalog({ backend, git: new GitRepoIndex(), overlay }, 0);
+      const handlers = createThreadHandlers(catalog, new AgyHistoryStore(catalog, backend));
+
+      const listed = await handlers.list({ sortKey: "updated_at", sortDirection: "desc", limit: 10 });
+      expect(listed.data.map((t) => ({ id: t.id, preview: t.preview }))).toEqual([
+        { id: "s-solr5-1", preview: "附件嵌套示例回退标题" },
+        { id: "s-solr5-2", preview: "缩进围栏回退标题" },
+        { id: "s-clean-wrapped", preview: "帮我修 bug" },
+        { id: "s-clean-plain", preview: "就是一句普通的话" },
+      ]);
+      expect((await handlers.read({ threadId: "s-solr5-1" })).thread.preview).toBe("附件嵌套示例回退标题");
+      expect((await handlers.read({ threadId: "s-solr5-2" })).thread.preview).toBe("缩进围栏回退标题");
+      expect((await handlers.read({ threadId: "s-clean-wrapped" })).thread.preview).toBe("帮我修 bug");
+      expect((await handlers.read({ threadId: "s-clean-plain" })).thread.preview).toBe("就是一句普通的话");
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
