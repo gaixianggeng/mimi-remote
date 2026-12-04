@@ -34,6 +34,10 @@ type Manager struct {
 	// liveActivities 是锁屏 / 灵动岛活动（#830）。它与审批、回复提醒共用设备注册与
 	// 在途投递计数，但失败互不影响。
 	liveActivities *LiveActivityEngine
+	// deviceLifecycle 串行同一主机上的设备登记、活动票据登记和设备退役。
+	// 退役按设备 ID 依次删除登记、句柄和活动票据，中间不能插入同 ID 的新登记，
+	// 否则旧退役会删掉新登记的活动票据（TLA+ PushDeviceRetirementOwnership）。
+	deviceLifecycle sync.Mutex
 }
 
 type Options struct {
@@ -78,6 +82,7 @@ func NewManager(options Options) *Manager {
 	engine.dispatch = func(delivery func(context.Context)) { manager.Dispatch(delivery, PushDispatchTimeout) }
 	engine.deviceActive = manager.deviceActive
 	engine.enabled = manager.Enabled
+	engine.lifecycle = &manager.deviceLifecycle
 	manager.liveActivities = engine
 	return manager
 }
@@ -104,6 +109,46 @@ func (m *Manager) Client() *Client        { return m.client }
 func (m *Manager) ProfileID() string      { return m.profile }
 func (m *Manager) InstallationID() string { return m.install }
 func (m *Manager) HostTag() string        { return m.hostTag }
+
+// retireDeviceAfterRemove 只供测试在退役的中间步骤插入并发登记。
+var retireDeviceAfterRemove func()
+
+// RegisterDevice 登记设备，与 RetireDevice 串行。
+func (m *Manager) RegisterDevice(device Device) (Device, error) {
+	m.deviceLifecycle.Lock()
+	defer m.deviceLifecycle.Unlock()
+	return m.devices.Register(device)
+}
+
+// RetireDevice 注销设备并撤销它的句柄和活动票据。三步在同一临界区内完成。
+func (m *Manager) RetireDevice(deviceID string) error {
+	m.deviceLifecycle.Lock()
+	defer m.deviceLifecycle.Unlock()
+	_, removed, err := m.devices.Remove(deviceID)
+	if err != nil {
+		return err
+	}
+	if retireDeviceAfterRemove != nil {
+		retireDeviceAfterRemove()
+	}
+	if removed {
+		m.actions.RevokeDevice(deviceID)
+	}
+	m.liveActivities.RemoveDevice(deviceID)
+	return nil
+}
+
+// retireDeviceIfTicket 只在本地登记仍是投递所用票据时退役设备。
+func (m *Manager) retireDeviceIfTicket(deviceID string, ticket string) {
+	m.deviceLifecycle.Lock()
+	defer m.deviceLifecycle.Unlock()
+	if _, removed, err := m.devices.RemoveIfTicket(deviceID, ticket); err != nil {
+		log.Printf("push bridge 删除失效设备失败 err=%v", err)
+	} else if removed {
+		m.actions.RevokeDevice(deviceID)
+		m.liveActivities.RemoveDevice(deviceID)
+	}
+}
 
 func (m *Manager) LiveActivities() *LiveActivityEngine {
 	if m == nil {
@@ -335,12 +380,7 @@ func (m *Manager) fanout(ctx context.Context, action Action, event string, devic
 			}
 			if err := m.notifyer(deviceCtx, notification); err != nil {
 				if errors.Is(err, ErrDeviceUnregistered) {
-					if _, removed, removeErr := m.devices.RemoveIfTicket(device.ID, device.Ticket); removeErr != nil {
-						log.Printf("push bridge 删除失效设备失败 err=%v", removeErr)
-					} else if removed {
-						m.actions.RevokeDevice(device.ID)
-						m.liveActivities.RemoveDevice(device.ID)
-					}
+					m.retireDeviceIfTicket(device.ID, device.Ticket)
 					return
 				}
 				// 推送失败绝不阻塞 runtime，也不重试：前台链路仍然可用。

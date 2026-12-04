@@ -136,7 +136,7 @@ func (r *Router) pushRegisterDevice(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadRequest, "expires_at 必须是 RFC3339")
 		return
 	}
-	device, err := r.push.Devices().Register(pushbridge.Device{
+	device, err := r.push.RegisterDevice(pushbridge.Device{
 		ID:                       strings.TrimSpace(body.DeviceID),
 		Ticket:                   strings.TrimSpace(body.Ticket),
 		Platform:                 strings.TrimSpace(body.Platform),
@@ -167,15 +167,11 @@ func (r *Router) pushUnregisterDevice(w http.ResponseWriter, req *http.Request) 
 		writeError(w, http.StatusBadRequest, "device_id 必填")
 		return
 	}
-	if _, removed, err := r.push.Devices().Remove(deviceID); err != nil {
+	// 关闭提醒或删除档案时，句柄与活动票据随设备一起注销，不再启动或更新 Live Activity。
+	if err := r.push.RetireDevice(deviceID); err != nil {
 		writeError(w, http.StatusInternalServerError, "删除设备失败")
 		return
-	} else if removed {
-		r.push.Actions().RevokeDevice(deviceID)
 	}
-	// 关闭提醒或删除档案时，活动票据随设备一起注销，不再启动或更新 Live Activity。
-	r.push.LiveActivities().RemoveDevice(deviceID)
-	// 句柄绑定的设备已经消失，剩余待审批动作对它不再有效。
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true})
 }
 

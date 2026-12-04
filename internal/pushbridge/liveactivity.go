@@ -91,7 +91,9 @@ type LiveActivityEngine struct {
 	send         func(context.Context, LiveActivityNotification) error
 	dispatch     func(func(context.Context))
 	deviceActive func(string) bool
-	enabled      func() bool
+	// lifecycle 由 Manager 提供，使「设备仍在登记中」的检查与票据写入不夹入设备退役。
+	lifecycle *sync.Mutex
+	enabled   func() bool
 }
 
 func newLiveActivityEngine(tickets *ActivityTicketStore, hostTag string) *LiveActivityEngine {
@@ -171,15 +173,23 @@ func (e *LiveActivityEngine) observe(apply func(time.Time) bool) {
 // MARK: - 票据登记
 
 func (e *LiveActivityEngine) Register(deviceID string, kind string, ticket ActivityTicket) (ActivityTicket, error) {
-	if !e.deviceActive(deviceID) {
-		return ActivityTicket{}, ErrLiveActivityDeviceUnknown
-	}
-	registered, err := e.tickets.Register(deviceID, kind, ticket)
+	registered, err := e.registerTicket(deviceID, kind, ticket)
 	if err != nil {
 		return ActivityTicket{}, err
 	}
 	e.Reconcile(deviceID)
 	return registered, nil
+}
+
+func (e *LiveActivityEngine) registerTicket(deviceID string, kind string, ticket ActivityTicket) (ActivityTicket, error) {
+	if e.lifecycle != nil {
+		e.lifecycle.Lock()
+		defer e.lifecycle.Unlock()
+	}
+	if !e.deviceActive(deviceID) {
+		return ActivityTicket{}, ErrLiveActivityDeviceUnknown
+	}
+	return e.tickets.Register(deviceID, kind, ticket)
 }
 
 // Unregister 的 kind 为空表示两类都注销。
