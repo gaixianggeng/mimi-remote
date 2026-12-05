@@ -23,6 +23,44 @@ struct ExternalSessionLiveSyncConfiguration: Equatable, Sendable {
     ]
     /// 服务端 `history_budget_limited` 未带 `retryAfterMs` 时的默认退避时长。
     var defaultRateLimitBackoffNanoseconds: UInt64 = 15_000_000_000
+    /// 跨轮缺口回补时单次同步最多沿 `previousCursor` 向前追补的页数（网关 continuation 不消耗非续页次数上限）。
+    var maxTurnBackfillPages: Int = 5
+    /// 跨轮回补每页请求的 turn 数量上限（`<= 10` 时服务端按精确 turn 数返回）。
+    var turnBackfillPageLimit: Int = 4
+    /// 单轮 `thread/items/list` 沿 continuation 连续拉取的最大页数（默认 50 items/页 × 20 页 = 1000 items）。
+    var maxItemContinuationPagesPerTurn: Int = 20
+
+    init(
+        minEventSyncIntervalNanoseconds: UInt64 = 4_000_000_000,
+        maxAutoSyncsPerBudgetWindow: Int = 4,
+        budgetWindowSeconds: TimeInterval = 15.0,
+        legacyBusyBackoffStepsNanoseconds: [UInt64] = [
+            4_500_000_000,
+            6_500_000_000,
+            9_000_000_000,
+            12_000_000_000,
+        ],
+        transientErrorBackoffStepsNanoseconds: [UInt64] = [
+            5_000_000_000,
+            8_000_000_000,
+            12_000_000_000,
+            15_000_000_000,
+        ],
+        defaultRateLimitBackoffNanoseconds: UInt64 = 15_000_000_000,
+        maxTurnBackfillPages: Int = 5,
+        turnBackfillPageLimit: Int = 4,
+        maxItemContinuationPagesPerTurn: Int = 20
+    ) {
+        self.minEventSyncIntervalNanoseconds = minEventSyncIntervalNanoseconds
+        self.maxAutoSyncsPerBudgetWindow = maxAutoSyncsPerBudgetWindow
+        self.budgetWindowSeconds = budgetWindowSeconds
+        self.legacyBusyBackoffStepsNanoseconds = legacyBusyBackoffStepsNanoseconds
+        self.transientErrorBackoffStepsNanoseconds = transientErrorBackoffStepsNanoseconds
+        self.defaultRateLimitBackoffNanoseconds = defaultRateLimitBackoffNanoseconds
+        self.maxTurnBackfillPages = maxTurnBackfillPages
+        self.turnBackfillPageLimit = turnBackfillPageLimit
+        self.maxItemContinuationPagesPerTurn = maxItemContinuationPagesPerTurn
+    }
 }
 
 struct ExternalSessionLiveSyncTracker {
@@ -34,6 +72,7 @@ struct ExternalSessionLiveSyncTracker {
     var hasPendingEventSync = false
     var pendingTranscriptRevision: String?
     var lastSyncedTranscriptRevision: String?
+    var lastObservedLatestTurnID: TurnID?
     var observedServerDrivenSync = false
     var autoSyncTimestamps: [Date] = []
     var backoffUntil: Date?
@@ -138,9 +177,7 @@ extension SessionStore {
         }
         var tracker = ensureExternalLiveSyncTracker(sessionID: sessionID, hostScope: hostScope)
         let incomingRevision = session.externalSyncState?.transcriptRevision
-        if incomingRevision != nil
-            || session.externalSyncState?.lastSyncReason != nil
-            || session.externalSyncState?.activity != nil {
+        if session.externalSyncState?.supportsServerDrivenSync == true {
             tracker.observedServerDrivenSync = true
         }
         externalLiveSyncState.trackersBySessionID[sessionID] = tracker
@@ -193,11 +230,9 @@ extension SessionStore {
         }
 
         var tracker = ensureExternalLiveSyncTracker(sessionID: sessionID, hostScope: hostScope)
-        let incomingRevision = syncState?.transcriptRevision ?? updated.externalSyncState?.transcriptRevision
-        let isServerDriven = syncState?.lastSyncReason != nil
-            || incomingRevision != nil
-            || syncState?.activity != nil
-        if isServerDriven {
+        let effectiveSyncState = syncState ?? updated.externalSyncState
+        let incomingRevision = effectiveSyncState?.transcriptRevision
+        if effectiveSyncState?.supportsServerDrivenSync == true {
             tracker.observedServerDrivenSync = true
         }
         externalLiveSyncState.trackersBySessionID[sessionID] = tracker
@@ -480,24 +515,72 @@ extension SessionStore {
                 hostScope: hostScope,
                 expectedGeneration: generation
             )
+            if outcome.hasUnbridgedTurnGap {
+                // 跨轮缺口超出有界回补页数：绝不吞掉 revision 或合并断层尾轮，静默回退完整历史重载以重建连续时间线。
+                guard let session = sessionsByID[sessionID] else {
+                    return
+                }
+                let didLoad = await loadHistory(
+                    for: session,
+                    quiet: true,
+                    loadMode: .full,
+                    force: true,
+                    reason: .automatic
+                )
+                guard var tracker = externalLiveSyncState.trackersBySessionID[sessionID],
+                      tracker.generation == generation
+                else {
+                    return
+                }
+                if didLoad {
+                    tracker.consecutiveFailureCount = 0
+                    tracker.consecutiveNoChangeCount = 0
+                    if let targetRevision {
+                        tracker.lastSyncedTranscriptRevision = targetRevision
+                    }
+                    if let latestTurnID = outcome.latestTurnID {
+                        tracker.lastObservedLatestTurnID = latestTurnID
+                    }
+                } else {
+                    applyExternalSyncTransientFailure(
+                        to: &tracker,
+                        rateLimitDelayNanoseconds: nil,
+                        targetRevision: targetRevision
+                    )
+                }
+                externalLiveSyncState.trackersBySessionID[sessionID] = tracker
+                return
+            }
             guard var tracker = externalLiveSyncState.trackersBySessionID[sessionID],
                   tracker.generation == generation
             else {
                 return
             }
-            tracker.consecutiveFailureCount = 0
-            if let targetRevision {
-                tracker.lastSyncedTranscriptRevision = targetRevision
+            if let latestTurnID = outcome.latestTurnID {
+                tracker.lastObservedLatestTurnID = latestTurnID
             }
-            if outcome.didMutate {
-                tracker.consecutiveNoChangeCount = 0
+            if outcome.hasRetryableItemError {
+                // 已合并正文与先前的 item 页，但剩余 item 因限流/瞬时错误未拉齐：绝不吞掉 revision，按退避稍后补齐。
+                applyExternalSyncTransientFailure(
+                    to: &tracker,
+                    rateLimitDelayNanoseconds: outcome.itemsRateLimitBackoffNanoseconds,
+                    targetRevision: targetRevision
+                )
             } else {
-                tracker.consecutiveNoChangeCount += 1
-            }
-            if let itemsBackoff = outcome.itemsRateLimitBackoffNanoseconds {
-                let backoffDate = externalLiveSyncState.nowProvider()
-                    .addingTimeInterval(Double(itemsBackoff) / 1_000_000_000)
-                tracker.backoffUntil = max(tracker.backoffUntil ?? .distantPast, backoffDate)
+                tracker.consecutiveFailureCount = 0
+                if let targetRevision {
+                    tracker.lastSyncedTranscriptRevision = targetRevision
+                }
+                if outcome.didMutate {
+                    tracker.consecutiveNoChangeCount = 0
+                } else {
+                    tracker.consecutiveNoChangeCount += 1
+                }
+                if let itemsBackoff = outcome.itemsRateLimitBackoffNanoseconds {
+                    let backoffDate = externalLiveSyncState.nowProvider()
+                        .addingTimeInterval(Double(itemsBackoff) / 1_000_000_000)
+                    tracker.backoffUntil = max(tracker.backoffUntil ?? .distantPast, backoffDate)
+                }
             }
             externalLiveSyncState.trackersBySessionID[sessionID] = tracker
         } catch is CancellationError {
@@ -518,27 +601,47 @@ extension SessionStore {
             else {
                 return
             }
-            let delayNs: UInt64
+            let rateLimitDelay: UInt64?
             if let policy = historyPolicyFailure(from: error) {
-                delayNs = policy.retryAfterNanoseconds
+                rateLimitDelay = policy.retryAfterNanoseconds
                     ?? externalLiveSyncState.configuration.defaultRateLimitBackoffNanoseconds
             } else {
-                let steps = externalLiveSyncState.configuration.transientErrorBackoffStepsNanoseconds
-                let fallback: UInt64 = 5_000_000_000
-                delayNs = steps.isEmpty
-                    ? fallback
-                    : steps[min(tracker.consecutiveFailureCount, steps.count - 1)]
-                tracker.consecutiveFailureCount += 1
+                rateLimitDelay = nil
             }
-            let backoffDate = externalLiveSyncState.nowProvider()
-                .addingTimeInterval(Double(delayNs) / 1_000_000_000)
-            tracker.backoffUntil = max(tracker.backoffUntil ?? .distantPast, backoffDate)
-            if let targetRevision {
-                // 失败后保留待同步标记，退避窗口结束后自动补齐。
-                tracker.hasPendingEventSync = true
+            applyExternalSyncTransientFailure(
+                to: &tracker,
+                rateLimitDelayNanoseconds: rateLimitDelay,
+                targetRevision: targetRevision
+            )
+            externalLiveSyncState.trackersBySessionID[sessionID] = tracker
+        }
+    }
+
+    private func applyExternalSyncTransientFailure(
+        to tracker: inout ExternalSessionLiveSyncTracker,
+        rateLimitDelayNanoseconds: UInt64?,
+        targetRevision: String?
+    ) {
+        let delayNs: UInt64
+        if let rateLimitDelayNanoseconds {
+            delayNs = rateLimitDelayNanoseconds
+        } else {
+            let steps = externalLiveSyncState.configuration.transientErrorBackoffStepsNanoseconds
+            let fallback: UInt64 = 5_000_000_000
+            delayNs = steps.isEmpty
+                ? fallback
+                : steps[min(tracker.consecutiveFailureCount, steps.count - 1)]
+            tracker.consecutiveFailureCount += 1
+        }
+        let backoffDate = externalLiveSyncState.nowProvider()
+            .addingTimeInterval(Double(delayNs) / 1_000_000_000)
+        tracker.backoffUntil = max(tracker.backoffUntil ?? .distantPast, backoffDate)
+        if let targetRevision {
+            // 失败或未拉齐后保留待同步标记，退避窗口结束后自动补齐；若在途期间已到达更新 revision 则不倒退。
+            tracker.hasPendingEventSync = true
+            if tracker.pendingTranscriptRevision == nil {
                 tracker.pendingTranscriptRevision = targetRevision
             }
-            externalLiveSyncState.trackersBySessionID[sessionID] = tracker
         }
     }
 
@@ -561,11 +664,23 @@ extension SessionStore {
 
     private func performReleaseAlignmentSync(sessionID: SessionID, hostScope: HostScope) async {
         do {
-            _ = try await fetchAndMergeLatestExternalTurn(
+            let outcome = try await fetchAndMergeLatestExternalTurn(
                 sessionID: sessionID,
                 hostScope: hostScope,
                 expectedGeneration: nil
             )
+            // 释放终态对齐若存在未补齐的跨轮缺口或非限流导致的 item 未拉齐，静默回退完整历史加载以保终态完整。
+            let shouldFallbackToFullHistory = outcome.hasUnbridgedTurnGap
+                || (outcome.hasRetryableItemError && outcome.itemsRateLimitBackoffNanoseconds == nil)
+            if shouldFallbackToFullHistory, let latest = sessionsByID[sessionID] {
+                _ = await loadHistory(
+                    for: latest,
+                    quiet: true,
+                    loadMode: .full,
+                    force: true,
+                    reason: .automatic
+                )
+            }
         } catch is CancellationError {
             return
         } catch CodexAppServerSessionRuntimeError.paginatedHistoryUnavailable(_) {
@@ -585,18 +700,17 @@ extension SessionStore {
 
     private struct ExternalTurnFetchOutcome {
         let didMutate: Bool
+        let latestTurnID: TurnID?
+        let hasUnbridgedTurnGap: Bool
+        let hasRetryableItemError: Bool
         let itemsRateLimitBackoffNanoseconds: UInt64?
     }
 
-    private func fetchAndMergeLatestExternalTurn(
+    private func validateExternalLiveSyncStillActive(
         sessionID: SessionID,
         hostScope: HostScope,
         expectedGeneration: UInt64?
-    ) async throws -> ExternalTurnFetchOutcome {
-        let client = try clientFactory()
-        guard let page = try await client.latestTurnHistoryPage(sessionID: sessionID) else {
-            return ExternalTurnFetchOutcome(didMutate: false, itemsRateLimitBackoffNanoseconds: nil)
-        }
+    ) throws {
         guard !Task.isCancelled,
               appStore.activeHostScope == hostScope,
               selectedSessionID == sessionID,
@@ -609,46 +723,281 @@ extension SessionStore {
            externalLiveSyncState.trackersBySessionID[sessionID]?.generation != expectedGeneration {
             throw CancellationError()
         }
+    }
 
-        var mergedHistory = page.messages
-        var authoritativeCompletedTurnItems = page.authoritativeCompletedTurnItems
-        var itemsRateLimitBackoff: UInt64?
+    private func externalSyncAnchorTurnID(
+        currentMessages: [ConversationMessage],
+        sessionID: SessionID,
+        expectedGeneration: UInt64?
+    ) -> TurnID? {
+        var knownTurnOrder: [TurnID] = []
+        var seenTurns: Set<TurnID> = []
+        for message in currentMessages {
+            if let turnID = message.turnID, !turnID.isEmpty, seenTurns.insert(turnID).inserted {
+                knownTurnOrder.append(turnID)
+            }
+        }
+        if expectedGeneration == nil, !knownTurnOrder.isEmpty {
+            // 释放终态对齐额外检查最近数轮中是否存在仍处于 inProgress 的未收敛前轮，确保一并回补到该边界。
+            let recentSuffix = knownTurnOrder.suffix(3)
+            if let earliestUnconverged = recentSuffix.first(where: { turnID in
+                if conversationStore.turnLifecycle(sessionID: sessionID, turnID: turnID) == .inProgress {
+                    return true
+                }
+                return currentMessages.contains {
+                    $0.turnID == turnID && ($0.turnLifecycle == .inProgress || $0.activityPayload?.status == "inProgress")
+                }
+            }) {
+                return earliestUnconverged
+            }
+        }
+        if let latestKnown = knownTurnOrder.last {
+            return latestKnown
+        }
+        if expectedGeneration != nil {
+            return externalLiveSyncState.trackersBySessionID[sessionID]?.lastObservedLatestTurnID
+        }
+        return nil
+    }
 
-        // Codex 的 turns/list(itemsView:summary) 只返回摘要，若该最新轮次需要补工具项，
-        // 顺带轻量拉取 1 页 thread/items/list（独立预算桶）；失败时静默降级保留摘要正文。
-        if let latestContinuation = page.itemContinuations.last {
-            do {
-                let itemsPage = try await client.historyTurnItemsPage(
-                    sessionID: sessionID,
-                    continuation: latestContinuation
-                )
-                guard !Task.isCancelled,
-                      appStore.activeHostScope == hostScope,
-                      selectedSessionID == sessionID
-                else {
-                    throw CancellationError()
+    private static func turnIDs(in page: HistoryMessagesPage) -> [TurnID] {
+        var result: [TurnID] = []
+        var seen: Set<TurnID> = []
+        for state in page.turnStates where !state.id.isEmpty {
+            if seen.insert(state.id).inserted {
+                result.append(state.id)
+            }
+        }
+        for message in page.messages {
+            if let turnID = message.turnID, !turnID.isEmpty, seen.insert(turnID).inserted {
+                result.append(turnID)
+            }
+        }
+        return result
+    }
+
+    private static func trimmingTurnsOlderThan(
+        _ anchorTurnID: TurnID,
+        in page: HistoryMessagesPage
+    ) -> HistoryMessagesPage {
+        let orderedTurns = turnIDs(in: page)
+        guard let anchorIndex = orderedTurns.firstIndex(of: anchorTurnID), anchorIndex > 0 else {
+            return page
+        }
+        let keptTurnIDs = Set(orderedTurns[anchorIndex...])
+        let filteredTurnStates = page.turnStates.filter { keptTurnIDs.contains($0.id) }
+        let filteredContinuations = page.itemContinuations.filter { keptTurnIDs.contains($0.turnID) }
+        let filteredAuthoritative = page.authoritativeCompletedTurnItems.filter { keptTurnIDs.contains($0.key) }
+        let filteredMessages: [CodexHistoryMessage]
+        if let firstKeptMessageIndex = page.messages.firstIndex(where: { message in
+            guard let turnID = message.turnID else { return false }
+            return keptTurnIDs.contains(turnID)
+        }) {
+            filteredMessages = page.messages[firstKeptMessageIndex...].filter { message in
+                guard let turnID = message.turnID, !turnID.isEmpty else { return true }
+                return keptTurnIDs.contains(turnID)
+            }
+        } else {
+            filteredMessages = []
+        }
+        return HistoryMessagesPage(
+            messages: filteredMessages,
+            previousCursor: page.previousCursor,
+            hasMoreBefore: page.hasMoreBefore,
+            context: page.context,
+            snapshotSeq: page.snapshotSeq,
+            loadMode: page.loadMode,
+            notice: page.notice,
+            authoritativeCompletedTurnItems: filteredAuthoritative,
+            itemContinuations: filteredContinuations,
+            latestForkableTurnID: page.latestForkableTurnID,
+            turnStates: filteredTurnStates,
+            resetsPaginationContext: page.resetsPaginationContext
+        )
+    }
+
+    private func fetchAndMergeLatestExternalTurn(
+        sessionID: SessionID,
+        hostScope: HostScope,
+        expectedGeneration: UInt64?
+    ) async throws -> ExternalTurnFetchOutcome {
+        let client = try clientFactory()
+        let currentMessages = conversationStore.messages(for: sessionID)
+        let anchorTurnID = externalSyncAnchorTurnID(
+            currentMessages: currentMessages,
+            sessionID: sessionID,
+            expectedGeneration: expectedGeneration
+        )
+        let anchorWasAlreadyTerminal: Bool = {
+            guard let anchorTurnID else { return false }
+            guard conversationStore.turnLifecycle(sessionID: sessionID, turnID: anchorTurnID)?.isTerminal == true else {
+                return false
+            }
+            return !currentMessages.contains {
+                $0.turnID == anchorTurnID
+                    && ($0.turnLifecycle == .inProgress || $0.activityPayload?.status == "inProgress")
+            }
+        }()
+
+        guard let latestPage = try await client.latestTurnHistoryPage(sessionID: sessionID) else {
+            return ExternalTurnFetchOutcome(
+                didMutate: false,
+                latestTurnID: nil,
+                hasUnbridgedTurnGap: false,
+                hasRetryableItemError: false,
+                itemsRateLimitBackoffNanoseconds: nil
+            )
+        }
+        try validateExternalLiveSyncStillActive(
+            sessionID: sessionID,
+            hostScope: hostScope,
+            expectedGeneration: expectedGeneration
+        )
+
+        let latestPageTurnIDs = Self.turnIDs(in: latestPage)
+        let latestTurnID = latestPageTurnIDs.last
+        var fetchedTurnIDs = Set(latestPageTurnIDs)
+        var backfillPages: [HistoryMessagesPage] = []
+        var nextCursor = latestPage.previousCursor
+        var seenBackfillCursors: Set<String> = []
+        var hasUnbridgedTurnGap = false
+        let maxBackfillPages = max(0, externalLiveSyncState.configuration.maxTurnBackfillPages)
+        let backfillPageLimit = max(1, externalLiveSyncState.configuration.turnBackfillPageLimit)
+
+        // 若拉回的最新 turn 与本地时间线已知边界之间出现跨轮缺口，沿 previousCursor 有界向前追补，
+        // 直到回到上次已见轮次（收敛其终态与所有中间轮次）；网关 continuation 分页不计入非续页次数上限。
+        while let anchorTurnID,
+              !fetchedTurnIDs.contains(anchorTurnID),
+              let cursor = nextCursor {
+            guard backfillPages.count < maxBackfillPages,
+                  !cursor.isEmpty,
+                  seenBackfillCursors.insert(cursor).inserted
+            else {
+                hasUnbridgedTurnGap = true
+                break
+            }
+            let olderPage = try await client.messagesPage(
+                sessionID: sessionID,
+                before: cursor,
+                limit: backfillPageLimit,
+                loadMode: .full
+            )
+            try validateExternalLiveSyncStillActive(
+                sessionID: sessionID,
+                hostScope: hostScope,
+                expectedGeneration: expectedGeneration
+            )
+            backfillPages.append(olderPage)
+            fetchedTurnIDs.formUnion(Self.turnIDs(in: olderPage))
+            nextCursor = olderPage.previousCursor
+        }
+
+        if hasUnbridgedTurnGap {
+            return ExternalTurnFetchOutcome(
+                didMutate: false,
+                latestTurnID: latestTurnID,
+                hasUnbridgedTurnGap: true,
+                hasRetryableItemError: false,
+                itemsRateLimitBackoffNanoseconds: nil
+            )
+        }
+
+        let didBackfill = !backfillPages.isEmpty
+        var orderedPages = Array(backfillPages.reversed())
+        orderedPages.append(latestPage)
+        if let anchorTurnID, let firstAnchorPageIndex = orderedPages.firstIndex(where: {
+            Self.turnIDs(in: $0).contains(anchorTurnID)
+        }) {
+            orderedPages = Array(orderedPages[firstAnchorPageIndex...])
+            orderedPages[0] = Self.trimmingTurnsOlderThan(anchorTurnID, in: orderedPages[0])
+        }
+
+        var mergedHistory: [CodexHistoryMessage] = []
+        var authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:]
+        var turnLifecycleByID: [TurnID: ConversationTurnLifecycle] = [:]
+        var continuationByTurnID: [TurnID: HistoryTurnItemsContinuation] = [:]
+        var continuationTurnOrder: [TurnID] = []
+
+        for page in orderedPages {
+            mergedHistory.append(contentsOf: page.messages)
+            for (turnID, itemIDs) in page.authoritativeCompletedTurnItems {
+                authoritativeCompletedTurnItems[turnID] = itemIDs
+            }
+            for state in page.turnStates {
+                turnLifecycleByID[state.id] = state.lifecycle
+            }
+            for continuation in page.itemContinuations {
+                if didBackfill, continuation.turnID == anchorTurnID, anchorWasAlreadyTerminal {
+                    continue
                 }
-                if let expectedGeneration,
-                   externalLiveSyncState.trackersBySessionID[sessionID]?.generation != expectedGeneration {
-                    throw CancellationError()
+                if continuationByTurnID[continuation.turnID] == nil {
+                    continuationTurnOrder.append(continuation.turnID)
                 }
-                mergedHistory.append(contentsOf: itemsPage.messages)
-                if itemsPage.continuation == nil,
-                   page.turnStates.last?.id == latestContinuation.turnID,
-                   page.turnStates.last?.lifecycle.isTerminal == true {
-                    authoritativeCompletedTurnItems[latestContinuation.turnID] = itemsPage.itemIDs
-                }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                if let policy = historyPolicyFailure(from: error) {
-                    itemsRateLimitBackoff = policy.retryAfterNanoseconds
-                        ?? externalLiveSyncState.configuration.defaultRateLimitBackoffNanoseconds
-                }
+                continuationByTurnID[continuation.turnID] = continuation
             }
         }
 
-        ingestHistoryContext(page.context, fallbackSessionID: sessionID)
+        var itemsRateLimitBackoff: UInt64?
+        var hasRetryableItemError = false
+        let maxItemPages = max(1, externalLiveSyncState.configuration.maxItemContinuationPagesPerTurn)
+
+        // Codex 的 turns/list(itemsView:summary) 只返回摘要；对每个需要补齐工具项的轮次，
+        // 沿 `itemsPage.continuation` 有界分页拉齐超过 50 项的剩余工具步骤（续页受网关 continuation 放行）。
+        hydrateTurnsLoop: for turnID in continuationTurnOrder {
+            guard let initialContinuation = continuationByTurnID[turnID] else { continue }
+            var nextContinuation: HistoryTurnItemsContinuation? = initialContinuation
+            var seenItemCursors: Set<String> = []
+            var accumulatedItemIDs: Set<AgentItemID> = []
+            var pagesFetched = 0
+            var exhaustedAllPages = false
+
+            while let currentContinuation = nextContinuation {
+                guard pagesFetched < maxItemPages else {
+                    break
+                }
+                if let cursor = currentContinuation.cursor {
+                    guard !cursor.isEmpty, seenItemCursors.insert(cursor).inserted else {
+                        break
+                    }
+                }
+                do {
+                    let itemsPage = try await client.historyTurnItemsPage(
+                        sessionID: sessionID,
+                        continuation: currentContinuation
+                    )
+                    try validateExternalLiveSyncStillActive(
+                        sessionID: sessionID,
+                        hostScope: hostScope,
+                        expectedGeneration: expectedGeneration
+                    )
+                    pagesFetched += 1
+                    mergedHistory.append(contentsOf: itemsPage.messages)
+                    accumulatedItemIDs.formUnion(itemsPage.itemIDs)
+                    if let following = itemsPage.continuation {
+                        nextContinuation = following
+                    } else {
+                        nextContinuation = nil
+                        exhaustedAllPages = true
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    hasRetryableItemError = true
+                    if let policy = historyPolicyFailure(from: error) {
+                        let delay = policy.retryAfterNanoseconds
+                            ?? externalLiveSyncState.configuration.defaultRateLimitBackoffNanoseconds
+                        itemsRateLimitBackoff = max(itemsRateLimitBackoff ?? 0, delay)
+                    }
+                    break hydrateTurnsLoop
+                }
+            }
+
+            if exhaustedAllPages, turnLifecycleByID[turnID]?.isTerminal == true {
+                authoritativeCompletedTurnItems[turnID] = accumulatedItemIDs
+            }
+        }
+
+        ingestHistoryContext(latestPage.context, fallbackSessionID: sessionID)
         let didMutate = conversationStore.mergeExternalLiveTurnSnapshot(
             mergedHistory,
             sessionID: sessionID,
@@ -656,6 +1005,9 @@ extension SessionStore {
         )
         return ExternalTurnFetchOutcome(
             didMutate: didMutate,
+            latestTurnID: latestTurnID,
+            hasUnbridgedTurnGap: false,
+            hasRetryableItemError: hasRetryableItemError,
             itemsRateLimitBackoffNanoseconds: itemsRateLimitBackoff
         )
     }

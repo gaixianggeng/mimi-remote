@@ -274,15 +274,11 @@ extension CodexAppServerSessionRuntime {
             let writerHeldElsewhere = params["writerHeldElsewhere"]?.boolValue
             let updatedAt = date(from: params["updatedAt"])
             let owner = claudeSessionOwner(from: params["claudeOwner"])
-            let derivedOwnerActivity: ExternalSessionActivity? = {
-                guard canAcceptDirectInput == false, let owner else { return nil }
-                if owner.waitingReason != nil { return .waiting }
-                if owner.isBusy { return .busy }
-                return .idle
-            }()
+            // 仅接收服务端真实下发的 `externalActivity`，绝不从旧版 `claudeOwner` 本地派生：
+            // `AgentSession.effectiveExternalActivity` 已在展示与状态层兼容回退到 `claudeOwner`，
+            // 而 `externalSyncState` 必须严格区分新协议推送主机与需保留轮询的旧主机。
             let externalActivity = params["externalActivity"]?.stringValue
                 .flatMap(ExternalSessionActivity.init(rawValue:))
-                ?? derivedOwnerActivity
             let transcriptRevision = nonEmpty(params["transcriptRevision"]?.stringValue)
             let transcriptUpdatedAt = epochMillisecondsOrDate(from: params["transcriptUpdatedAt"])
             let externalSyncReason = params["externalSyncReason"]?.stringValue

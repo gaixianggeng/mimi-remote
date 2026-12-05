@@ -28,6 +28,12 @@ struct ExternalSessionSyncState: Hashable, Sendable {
             && transcriptUpdatedAt == nil
             && lastSyncReason == nil
     }
+
+    /// `ExternalSessionSyncState` 仅由服务端真实下发的新协议字段构造（绝不从旧版 `claudeOwner`
+    /// 本地派生）；存在任一新协议字段即表示主机支持事件驱动的 `transcript_growth` 推送。
+    var supportsServerDrivenSync: Bool {
+        !isEmpty
+    }
 }
 
 extension AgentSession {

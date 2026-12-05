@@ -967,10 +967,615 @@ final class ExternalComputerLiveSyncTests: XCTestCase {
         }
     }
 
+    // MARK: - P2 Review 缺陷回归（旧主机轮询、跨轮回补、Codex >50 items 续页）
+
+    @MainActor
+    func testLegacyHostStatusNotificationDoesNotDisableBusyFallbackPolling() async throws {
+        let project = AgentProject(id: "proj-legacy", name: "Legacy", path: "/workspace/legacy")
+        let transport = FakeCodexAppServerTransport()
+        let config = makeDirectAppServerConfig(project: project)
+        let runtime = CodexAppServerSessionRuntime(
+            endpoint: "http://localhost:8787",
+            token: "test-token",
+            runtimeProvider: "claude",
+            transportFactory: { transport },
+            configProvider: { config }
+        )
+        let initial = makeSession(
+            id: "legacy-claude-runtime",
+            projectID: project.id,
+            title: "Legacy Claude Runtime",
+            status: "history",
+            source: "claude",
+            runtimeProvider: "claude"
+        )
+        await runtime.rememberForkedSession(initial)
+        let observed = ObservedSessions()
+        await runtime.setSessionIndexObserver { observed.append($0) }
+
+        // 旧主机仅下发 canAcceptDirectInput + claudeOwner，不下发 externalActivity/transcriptRevision/externalSyncReason。
+        await runtime.handle(CodexAppServerNotification(method: "thread/status/changed", params: .object([
+            "threadId": .string(initial.id),
+            "status": .object(["type": .string("active")]),
+            "canAcceptDirectInput": .bool(false),
+            "claudeOwner": .object([
+                "entrypoint": .string("cli"),
+                "kind": .string("interactive"),
+                "status": .string("busy"),
+                "pid": .int(512),
+            ]),
+        ])))
+        let legacyProjected = try XCTUnwrap(observed.last)
+        XCTAssertNil(legacyProjected.externalSyncState, "旧主机绝不能本地伪造 externalSyncState 污染协议判定")
+        XCTAssertTrue(legacyProjected.isExternallyHeldOnComputer)
+        XCTAssertTrue(legacyProjected.isExternallyRunningOnComputer)
+
+        let (store, handlerBox, _) = makeTestStore()
+        store.externalLiveSyncState.configuration = ExternalSessionLiveSyncConfiguration(
+            minEventSyncIntervalNanoseconds: 20_000_000,
+            maxAutoSyncsPerBudgetWindow: 10,
+            budgetWindowSeconds: 1.0,
+            legacyBusyBackoffStepsNanoseconds: [25_000_000, 35_000_000],
+            transientErrorBackoffStepsNanoseconds: [25_000_000],
+            defaultRateLimitBackoffNanoseconds: 50_000_000
+        )
+        store.upsert(initial)
+        store.setSelectedSessionID(initial.id)
+
+        var pollCount = 0
+        handlerBox.handler = { _ in
+            pollCount += 1
+            return HistoryMessagesPage(messages: [
+                CodexHistoryMessage(
+                    id: "legacy-poll-\(pollCount)",
+                    role: "assistant",
+                    content: "旧主机进展 #\(pollCount)",
+                    createdAt: Date(timeIntervalSince1970: 500 + Double(pollCount)),
+                    turnID: "turn-1",
+                    itemID: "a-1"
+                ),
+            ])
+        }
+
+        // 将旧主机投影出的快照交由 live index 链路处理：observedServerDrivenSync 必须保持 false，轮询持续生效。
+        store.applyLiveSessionIndexUpdate(legacyProjected)
+        XCTAssertEqual(
+            store.externalLiveSyncState.trackersBySessionID[initial.id]?.observedServerDrivenSync,
+            false,
+            "旧主机 ownership/status 通知不得误关闭回退轮询"
+        )
+        try await waitUntil { pollCount >= 2 }
+
+        // 旧主机从 busy 切 waiting 再回到 busy，仍必须保持回退轮询有效。
+        await runtime.handle(CodexAppServerNotification(method: "thread/status/changed", params: .object([
+            "threadId": .string(initial.id),
+            "status": .object(["type": .string("active")]),
+            "canAcceptDirectInput": .bool(false),
+            "claudeOwner": .object([
+                "entrypoint": .string("cli"),
+                "kind": .string("interactive"),
+                "status": .string("waiting"),
+                "waitingKind": .string("permission"),
+                "pid": .int(512),
+            ]),
+        ])))
+        let legacyWaiting = try XCTUnwrap(observed.last)
+        XCTAssertNil(legacyWaiting.externalSyncState)
+        store.applyLiveSessionIndexUpdate(legacyWaiting)
+        XCTAssertEqual(
+            store.externalLiveSyncState.trackersBySessionID[initial.id]?.observedServerDrivenSync,
+            false
+        )
+
+        let beforeResumeCount = pollCount
+        await runtime.handle(CodexAppServerNotification(method: "thread/status/changed", params: .object([
+            "threadId": .string(initial.id),
+            "status": .object(["type": .string("active")]),
+            "canAcceptDirectInput": .bool(false),
+            "claudeOwner": .object([
+                "entrypoint": .string("cli"),
+                "kind": .string("interactive"),
+                "status": .string("busy"),
+                "pid": .int(512),
+            ]),
+        ])))
+        let legacyResumedBusy = try XCTUnwrap(observed.last)
+        XCTAssertNil(legacyResumedBusy.externalSyncState)
+        store.applyLiveSessionIndexUpdate(legacyResumedBusy)
+        try await waitUntil { pollCount >= beforeResumeCount + 2 }
+        XCTAssertEqual(
+            store.externalLiveSyncState.trackersBySessionID[initial.id]?.observedServerDrivenSync,
+            false
+        )
+
+        store.stopExternalLiveSync(sessionID: initial.id)
+        await runtime.shutdownForHostSwitch()
+    }
+
+    @MainActor
+    func testCrossTurnGapBackfillsInterveningTurnsAndFallsBackCleanlyWhenGapExceedsCap() async throws {
+        let (store, mock, project) = makeRichMockTestStore()
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+
+        var held = makeSession(
+            id: "codex-cross-turn",
+            projectID: project.id,
+            title: "Codex Cross Turn",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        held.writerHeldElsewhere = true
+        held.externalSyncState = ExternalSessionSyncState(
+            activity: .busy,
+            transcriptRevision: "v1:100:1000",
+            lastSyncReason: .ownership
+        )
+        store.upsert(held)
+        store.setSelectedSessionID(held.id)
+
+        // 本地时间线已知 Turn 1（完成）与 Turn 2（进行中，尚未产出最终答复）。
+        let turn1User = CodexHistoryMessage(
+            id: "t1-u", role: "user", content: "第一轮",
+            createdAt: Date(timeIntervalSince1970: 100), turnID: "turn-1", itemID: "u-1",
+            turnLifecycle: .completed
+        )
+        let turn1Reply = CodexHistoryMessage(
+            id: "t1-a", role: "assistant", content: "第一轮完成",
+            createdAt: Date(timeIntervalSince1970: 110), turnID: "turn-1", itemID: "a-1",
+            turnLifecycle: .completed
+        )
+        let turn2User = CodexHistoryMessage(
+            id: "t2-u", role: "user", content: "第二轮",
+            createdAt: Date(timeIntervalSince1970: 200), turnID: "turn-2", itemID: "u-2",
+            turnLifecycle: .inProgress
+        )
+        let turn2ToolRunning = CodexHistoryMessage(
+            id: "t2-cmd", role: "system", kind: .commandSummary, content: "running",
+            activityPayload: ConversationActivityPayload(
+                category: .runCommand, displayTitle: "swift test", status: "inProgress"
+            ),
+            createdAt: Date(timeIntervalSince1970: 205), turnID: "turn-2", itemID: "cmd-2",
+            turnLifecycle: .inProgress
+        )
+        store.conversationStore.replaceHistorySnapshot(
+            [turn1User, turn1Reply, turn2User, turn2ToolRunning],
+            sessionID: held.id
+        )
+
+        // 节流窗口期间电脑端完成了 Turn 2、跑完了 Turn 3，并启动了 Turn 4。
+        let turn2ToolDone = CodexHistoryMessage(
+            id: "t2-cmd", role: "system", kind: .commandSummary, content: "done",
+            activityPayload: ConversationActivityPayload(
+                category: .runCommand, displayTitle: "swift test", status: "completed"
+            ),
+            createdAt: Date(timeIntervalSince1970: 205), updatedAt: Date(timeIntervalSince1970: 215),
+            turnID: "turn-2", itemID: "cmd-2", turnLifecycle: .completed
+        )
+        let turn2FinalReply = CodexHistoryMessage(
+            id: "t2-a", role: "assistant", content: "第二轮最终结果",
+            createdAt: Date(timeIntervalSince1970: 220), turnID: "turn-2", itemID: "a-2",
+            turnLifecycle: .completed
+        )
+        let turn3User = CodexHistoryMessage(
+            id: "t3-u", role: "user", content: "第三轮",
+            createdAt: Date(timeIntervalSince1970: 300), turnID: "turn-3", itemID: "u-3",
+            turnLifecycle: .completed
+        )
+        let turn3Reply = CodexHistoryMessage(
+            id: "t3-a", role: "assistant", content: "第三轮中间回复",
+            createdAt: Date(timeIntervalSince1970: 310), turnID: "turn-3", itemID: "a-3",
+            turnLifecycle: .completed
+        )
+        let turn4User = CodexHistoryMessage(
+            id: "t4-u", role: "user", content: "第四轮",
+            createdAt: Date(timeIntervalSince1970: 400), turnID: "turn-4", itemID: "u-4",
+            turnLifecycle: .inProgress
+        )
+
+        mock.latestTurnHandler = { _ in
+            HistoryMessagesPage(
+                messages: [turn4User],
+                previousCursor: "turns:before-t4",
+                hasMoreBefore: true,
+                turnStates: [HistoryTurnState(id: "turn-4", lifecycle: .inProgress)]
+            )
+        }
+        mock.messagesPageHandler = { _, before, _, _ in
+            switch before {
+            case "turns:before-t4":
+                return HistoryMessagesPage(
+                    messages: [turn3User, turn3Reply],
+                    previousCursor: "turns:before-t3",
+                    hasMoreBefore: true,
+                    turnStates: [HistoryTurnState(id: "turn-3", lifecycle: .completed)]
+                )
+            case "turns:before-t3":
+                // 页中同时包含更早的 turn-1 与目标边界 turn-2：只应回补到 turn-2 即停止，不继续追 turns:before-t1。
+                return HistoryMessagesPage(
+                    messages: [turn1User, turn1Reply, turn2User, turn2ToolDone, turn2FinalReply],
+                    previousCursor: "turns:before-t1",
+                    hasMoreBefore: true,
+                    turnStates: [
+                        HistoryTurnState(id: "turn-1", lifecycle: .completed),
+                        HistoryTurnState(id: "turn-2", lifecycle: .completed),
+                    ]
+                )
+            default:
+                XCTFail("Unexpected cursor request: \(String(describing: before))")
+                return HistoryMessagesPage(messages: [])
+            }
+        }
+
+        var growth = held
+        growth.externalSyncState = ExternalSessionSyncState(
+            activity: .busy,
+            transcriptRevision: "v1:4000:4000",
+            transcriptUpdatedAt: Date(timeIntervalSince1970: 4_000),
+            lastSyncReason: .transcriptGrowth
+        )
+        store.applyLiveSessionIndexUpdate(growth)
+
+        try await waitUntil {
+            store.externalLiveSyncState.trackersBySessionID[held.id]?.lastSyncedTranscriptRevision == "v1:4000:4000"
+        }
+
+        XCTAssertEqual(mock.requestedCursors, ["turns:before-t4", "turns:before-t3"])
+        let messages = store.conversationStore.messages(for: held.id)
+        XCTAssertEqual(
+            messages.map(\.content),
+            ["第一轮", "第一轮完成", "第二轮", "done", "第二轮最终结果", "第三轮", "第三轮中间回复", "第四轮"]
+        )
+        XCTAssertEqual(messages.first { $0.itemID == "cmd-2" }?.activityPayload?.status, "completed")
+        XCTAssertNil(store.errorMessage)
+
+        // 释放终态对齐若跨轮缺口超出 maxTurnBackfillPages 上限，必须静默回退 full loadHistory 而不丢失中间轮次。
+        store.externalLiveSyncState.configuration.maxTurnBackfillPages = 1
+        var fullHistoryReloadCount = 0
+        let turn8Reply = CodexHistoryMessage(
+            id: "t8-a", role: "assistant", content: "第八轮终态结果",
+            createdAt: Date(timeIntervalSince1970: 810), turnID: "turn-8", itemID: "a-8",
+            turnLifecycle: .completed
+        )
+        mock.latestTurnHandler = { _ in
+            HistoryMessagesPage(
+                messages: [turn8Reply],
+                previousCursor: "turns:before-t8",
+                hasMoreBefore: true,
+                turnStates: [HistoryTurnState(id: "turn-8", lifecycle: .completed)]
+            )
+        }
+        mock.messagesPageHandler = { _, before, _, loadMode in
+            if before == nil {
+                fullHistoryReloadCount += 1
+                XCTAssertEqual(loadMode, .full)
+                return HistoryMessagesPage(
+                    messages: [turn4User, turn8Reply],
+                    turnStates: [
+                        HistoryTurnState(id: "turn-4", lifecycle: .completed),
+                        HistoryTurnState(id: "turn-8", lifecycle: .completed),
+                    ]
+                )
+            }
+            // 仅返回 turn-7 且仍有更早游标，使 1 页上限无法到达本地边界 turn-4。
+            return HistoryMessagesPage(
+                messages: [
+                    CodexHistoryMessage(
+                        id: "t7-a", role: "assistant", content: "第七轮",
+                        createdAt: Date(timeIntervalSince1970: 710), turnID: "turn-7", itemID: "a-7",
+                        turnLifecycle: .completed
+                    ),
+                ],
+                previousCursor: "turns:before-t7",
+                hasMoreBefore: true,
+                turnStates: [HistoryTurnState(id: "turn-7", lifecycle: .completed)]
+            )
+        }
+
+        var released = growth
+        released.writerHeldElsewhere = false
+        released.externalSyncState = ExternalSessionSyncState(
+            activity: .idle,
+            transcriptRevision: "v1:8000:8000",
+            lastSyncReason: .released
+        )
+        store.applyLiveSessionIndexUpdate(released)
+
+        try await waitUntil {
+            fullHistoryReloadCount == 1
+                && store.conversationStore.messages(for: held.id).last?.content == "第八轮终态结果"
+        }
+        XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testCodexMultiPageItemContinuationMergesItemsBeyondFirstFiftyInLiveAndReleaseSync() async throws {
+        let (store, mock, project) = makeRichMockTestStore()
+        var currentNow = Date(timeIntervalSince1970: 20_000)
+        store.externalLiveSyncState.nowProvider = { currentNow }
+        store.externalLiveSyncState.configuration = fastTestSyncConfiguration()
+
+        var held = makeSession(
+            id: "codex-many-items",
+            projectID: project.id,
+            title: "Codex Many Items",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        held.writerHeldElsewhere = true
+        held.externalSyncState = ExternalSessionSyncState(
+            activity: .busy,
+            transcriptRevision: "v1:10:20000",
+            lastSyncReason: .ownership
+        )
+        store.upsert(held)
+        store.setSelectedSessionID(held.id)
+
+        let turnID = "turn-large"
+        let baseContinuation = HistoryTurnItemsContinuation(
+            turnID: turnID,
+            turn: ["id": .string(turnID), "status": .string("inProgress")],
+            turnIndex: 0,
+            itemOffset: 0,
+            cursor: nil,
+            pageLimit: 50,
+            threadIsActive: true,
+            isLatestTurn: true,
+            hasVisibleUserMessageBefore: false
+        )
+        let summaryUser = CodexHistoryMessage(
+            id: "u-large", role: "user", content: "执行长任务",
+            createdAt: Date(timeIntervalSince1970: 1_000), turnID: turnID, itemID: "u-large",
+            turnLifecycle: .inProgress
+        )
+
+        func makeToolMessages(range: ClosedRange<Int>, lifecycle: ConversationTurnLifecycle) -> [CodexHistoryMessage] {
+            range.map { idx in
+                CodexHistoryMessage(
+                    id: "cmd-\(idx)",
+                    role: "system",
+                    kind: .commandSummary,
+                    content: "step \(idx)",
+                    activityPayload: ConversationActivityPayload(
+                        category: .runCommand,
+                        displayTitle: "step \(idx)",
+                        status: "completed"
+                    ),
+                    createdAt: Date(timeIntervalSince1970: 1_000 + Double(idx)),
+                    turnID: turnID,
+                    itemID: "item-\(idx)",
+                    timelineOrdinal: Int64(idx),
+                    turnLifecycle: lifecycle
+                )
+            }
+        }
+
+        // 1) 活跃同步：超过 50 项（3 页共 115 项）必须沿 continuation 完整拉齐并合并。
+        var turnLifecycle: ConversationTurnLifecycle = .inProgress
+        var failSecondPageOnce = false
+        mock.latestTurnHandler = { _ in
+            HistoryMessagesPage(
+                messages: [summaryUser],
+                itemContinuations: [baseContinuation],
+                turnStates: [HistoryTurnState(id: turnID, lifecycle: turnLifecycle)]
+            )
+        }
+        mock.historyTurnItemsHandler = { _, continuation in
+            switch continuation.cursor {
+            case nil:
+                let msgs = makeToolMessages(range: 1...50, lifecycle: turnLifecycle)
+                return HistoryTurnItemsPage(
+                    messages: msgs,
+                    itemIDs: Set(msgs.compactMap(\.itemID)),
+                    continuation: continuation.continuing(
+                        cursor: "items-page-2",
+                        loadedItemCount: msgs.count,
+                        hasVisibleUserMessage: true
+                    )
+                )
+            case "items-page-2":
+                if failSecondPageOnce {
+                    failSecondPageOnce = false
+                    throw CodexAppServerConnectionError.appServer(CodexAppServerError(
+                        code: -32080,
+                        message: "items budget limited",
+                        data: .object([
+                            "reason": .string("history_budget_limited"),
+                            "retryAfterMs": .int(50),
+                        ])
+                    ))
+                }
+                let msgs = makeToolMessages(range: 51...100, lifecycle: turnLifecycle)
+                return HistoryTurnItemsPage(
+                    messages: msgs,
+                    itemIDs: Set(msgs.compactMap(\.itemID)),
+                    continuation: continuation.continuing(
+                        cursor: "items-page-3",
+                        loadedItemCount: msgs.count,
+                        hasVisibleUserMessage: true
+                    )
+                )
+            case "items-page-3":
+                let msgs = makeToolMessages(range: 101...115, lifecycle: turnLifecycle)
+                return HistoryTurnItemsPage(
+                    messages: msgs,
+                    itemIDs: Set(msgs.compactMap(\.itemID)),
+                    continuation: nil
+                )
+            default:
+                XCTFail("Unexpected item cursor: \(String(describing: continuation.cursor))")
+                return HistoryTurnItemsPage(messages: [], itemIDs: [], continuation: nil)
+            }
+        }
+
+        var growth1 = held
+        growth1.externalSyncState = ExternalSessionSyncState(
+            activity: .busy,
+            transcriptRevision: "v1:5000:20010",
+            lastSyncReason: .transcriptGrowth
+        )
+        store.applyLiveSessionIndexUpdate(growth1)
+
+        try await waitUntil {
+            store.externalLiveSyncState.trackersBySessionID[held.id]?.lastSyncedTranscriptRevision == "v1:5000:20010"
+        }
+        XCTAssertEqual(mock.requestedItemCursors, [nil, "items-page-2", "items-page-3"])
+        let syncedItemIDs = Set(store.conversationStore.messages(for: held.id).compactMap(\.itemID))
+        XCTAssertTrue(syncedItemIDs.contains("item-1"))
+        XCTAssertTrue(syncedItemIDs.contains("item-51"), "超过第 50 项的工具步骤必须合并进时间线")
+        XCTAssertTrue(syncedItemIDs.contains("item-115"), "第 3 页尾部工具步骤必须完整合并进时间线")
+
+        // 2) 第 2 页限流时：不得吞掉目标 revision，保留 pending 并在退避后自动重试补齐。
+        mock.resetItemRequestLog()
+        failSecondPageOnce = true
+        currentNow = currentNow.addingTimeInterval(20)
+        var growth2 = growth1
+        growth2.externalSyncState = ExternalSessionSyncState(
+            activity: .busy,
+            transcriptRevision: "v1:6000:20030",
+            lastSyncReason: .transcriptGrowth
+        )
+        store.applyLiveSessionIndexUpdate(growth2)
+
+        try await waitUntil {
+            mock.requestedItemCursors.count >= 2
+                && store.externalLiveSyncState.trackersBySessionID[held.id]?.inFlightTask == nil
+        }
+        XCTAssertNotEqual(
+            store.externalLiveSyncState.trackersBySessionID[held.id]?.lastSyncedTranscriptRevision,
+            "v1:6000:20030",
+            "item 续页限流失败时绝不能把目标 revision 标为已同步"
+        )
+        XCTAssertEqual(store.externalLiveSyncState.trackersBySessionID[held.id]?.hasPendingEventSync, true)
+        XCTAssertNil(store.errorMessage)
+
+        // 推进时钟越过退避窗后重试并完成全部 3 页。
+        currentNow = currentNow.addingTimeInterval(1)
+        try await waitUntil {
+            store.externalLiveSyncState.trackersBySessionID[held.id]?.lastSyncedTranscriptRevision == "v1:6000:20030"
+        }
+
+        // 3) 释放终态对齐（turn completed）：3 页并集作为 authoritativeCompletedTurnItems，不能误删前 2 页 items。
+        mock.resetItemRequestLog()
+        turnLifecycle = .completed
+        var released = growth2
+        released.writerHeldElsewhere = false
+        released.externalSyncState = ExternalSessionSyncState(
+            activity: .idle,
+            transcriptRevision: "v1:7000:20040",
+            lastSyncReason: .released
+        )
+        store.applyLiveSessionIndexUpdate(released)
+
+        try await waitUntil { mock.requestedItemCursors == [nil, "items-page-2", "items-page-3"] }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        let finalMessages = store.conversationStore.messages(for: held.id)
+        let finalItemIDs = Set(finalMessages.compactMap(\.itemID))
+        XCTAssertTrue(finalItemIDs.contains("item-1"), "终态权威集合必须汇总全部续页，不得误删第 1 页 items")
+        XCTAssertTrue(finalItemIDs.contains("item-51"))
+        XCTAssertTrue(finalItemIDs.contains("item-115"))
+        XCTAssertNil(store.errorMessage)
+    }
+
     // MARK: - Helpers
 
     private final class LatestTurnHandlerBox: @unchecked Sendable {
         var handler: ((String) async throws -> HistoryMessagesPage?)?
+    }
+
+    private final class ExternalLiveSyncRichMockClient: SessionStoreAPIClient, @unchecked Sendable {
+        private let lock = NSLock()
+        private let projectsResult: [AgentProject]
+        private let sessionsResult: [AgentSession]
+        private var requestedCursorsStorage: [String?] = []
+        private var requestedItemCursorsStorage: [String?] = []
+
+        var latestTurnHandler: ((String) async throws -> HistoryMessagesPage?)?
+        var messagesPageHandler: ((String, String?, Int?, HistoryMessagesPage.LoadMode) async throws -> HistoryMessagesPage)?
+        var historyTurnItemsHandler: ((String, HistoryTurnItemsContinuation) async throws -> HistoryTurnItemsPage)?
+
+        init(projects: [AgentProject], sessions: [AgentSession] = []) {
+            self.projectsResult = projects
+            self.sessionsResult = sessions
+        }
+
+        var requestedCursors: [String?] {
+            lock.withLock { requestedCursorsStorage }
+        }
+
+        var requestedItemCursors: [String?] {
+            lock.withLock { requestedItemCursorsStorage }
+        }
+
+        func resetItemRequestLog() {
+            lock.withLock { requestedItemCursorsStorage.removeAll() }
+        }
+
+        func projects() async throws -> [AgentProject] { projectsResult }
+        func sessions(projectID: String?, cursor: String?, limit: Int?) async throws -> [AgentSession] { sessionsResult }
+        func session(id: String, afterSeq: EventSequence?) async throws -> SessionResponse {
+            throw AgentAPIError.invalidResponse
+        }
+        func createSession(_ payload: CreateSessionRequest) async throws -> CreateSessionResponse {
+            throw AgentAPIError.invalidResponse
+        }
+        func stopSession(id: String) async throws {}
+        func messages(sessionID: String, before: String?, limit: Int?) async throws -> [CodexHistoryMessage] {
+            try await messagesPage(sessionID: sessionID, before: before, limit: limit, loadMode: .full).messages
+        }
+        func messagesPage(sessionID: String, before: String?, limit: Int?) async throws -> HistoryMessagesPage {
+            try await messagesPage(sessionID: sessionID, before: before, limit: limit, loadMode: .full)
+        }
+        func messagesPage(
+            sessionID: String,
+            before: String?,
+            limit: Int?,
+            loadMode: HistoryMessagesPage.LoadMode
+        ) async throws -> HistoryMessagesPage {
+            lock.withLock { requestedCursorsStorage.append(before) }
+            if let messagesPageHandler {
+                return try await messagesPageHandler(sessionID, before, limit, loadMode)
+            }
+            return HistoryMessagesPage(messages: [])
+        }
+        func latestTurnHistoryPage(sessionID: String) async throws -> HistoryMessagesPage? {
+            if let latestTurnHandler {
+                return try await latestTurnHandler(sessionID)
+            }
+            return HistoryMessagesPage(messages: [])
+        }
+        func historyTurnItemsPage(
+            sessionID: String,
+            continuation: HistoryTurnItemsContinuation
+        ) async throws -> HistoryTurnItemsPage {
+            lock.withLock { requestedItemCursorsStorage.append(continuation.cursor) }
+            if let historyTurnItemsHandler {
+                return try await historyTurnItemsHandler(sessionID, continuation)
+            }
+            return HistoryTurnItemsPage(messages: [], itemIDs: [], continuation: nil)
+        }
+    }
+
+    @MainActor
+    private func makeRichMockTestStore(
+        sessions: [AgentSession] = []
+    ) -> (SessionStore, ExternalLiveSyncRichMockClient, AgentProject) {
+        let project = makeProject(id: "proj-1")
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        let client = ExternalLiveSyncRichMockClient(projects: [project], sessions: sessions)
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            recentWorkspaceStore: makeRecentWorkspaceStore(
+                workspaces: [AgentWorkspace(project: project)],
+                endpoint: appStore.endpoint
+            ),
+            clientFactory: { client }
+        )
+        return (store, client, project)
     }
 
     @MainActor
