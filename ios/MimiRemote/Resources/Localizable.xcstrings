@@ -43229,13 +43229,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The queued message was sent. Waiting for Codex to start the next turn."
+            "value": "The queued message was sent. Waiting for %@ to start the next turn."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "排队消息已发送，等待 Codex 开始下一回合。"
+            "value": "排队消息已发送，等待 %@ 开始下一回合。"
           }
         }
       }
