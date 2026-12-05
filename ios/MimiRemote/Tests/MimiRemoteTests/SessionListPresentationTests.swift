@@ -1641,7 +1641,7 @@ final class SessionListPresentationTests: XCTestCase {
         XCTAssertFalse(appStore.hasNoConfiguredHost)
         let probing = Task { await sessionStore.refreshAppServerModelOptions() }
         await probeGate.waitUntilStarted()
-        try await sessionStore.clearCurrentConnectionProfile()
+        try await sessionStore.clearCurrentConnectionProfile(expectedProfileID: XCTUnwrap(appStore.activeConnectionProfileID))
         XCTAssertTrue(appStore.hasNoConfiguredHost)
         client.resetCount()
         await probeGate.release()

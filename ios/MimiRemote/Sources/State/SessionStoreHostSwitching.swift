@@ -7,6 +7,11 @@ enum PairingLinkAttempt: Equatable {
     case failed(String)
 }
 
+struct ConnectionSwitchTarget: Equatable {
+    let profileID: String
+    var candidateName: String?
+}
+
 /// 换电脑请求之间的取代关系（#801）。一台电脑握手慢时，用户可以改选或取消，
 /// 不必等它的预热时限耗尽；配对、改地址等其它连接变更仍然互斥。
 struct ConnectionSwitchSupersession {
@@ -344,12 +349,17 @@ extension SessionStore {
 
     /// 当前 Mac 与非当前 Mac 共用同一条清理路径。先完成 Keychain 提交，再退役连接和清理
     /// Profile namespace，确保 Keychain 失败时旧页面、Runtime 与本地数据都保持原样。
-    func clearCurrentConnectionProfile() async throws {
-        let removedProfileID = appStore.activeHostScope.profileID
+    func clearCurrentConnectionProfile(expectedProfileID: String) async throws {
+        let generation = try beginPreparedConnectionChange()
+        defer { finishPreparedConnectionChange(generation) }
+        // 确认弹窗打开后，深链可能已经换了电脑。锁内核对 ID，并持锁到本地清理结束。
+        guard expectedProfileID == appStore.activeConnectionProfileID else {
+            throw ConnectionProfileError.currentProfileChanged
+        }
         try await appStore.clearPairing()
-        try? tailcatExperimentController?.deleteProfileRoute(profileID: removedProfileID)
+        try? tailcatExperimentController?.deleteProfileRoute(profileID: expectedProfileID)
         resetConnectionForSettingsChange(clearData: true)
-        purgeConnectionProfileData(profileID: removedProfileID)
+        purgeConnectionProfileData(profileID: expectedProfileID)
     }
 
     private func purgeConnectionProfileData(profileID: String) {
@@ -441,7 +451,7 @@ extension SessionStore {
                 let selection = ConnectionProfileSelection.pairingLink(newProfileID: newID) { id, name in
                     targetID = id
                     targetName = name
-                    self.setConnectionSwitchTargetProfileID(id)
+                    self.setConnectionSwitchTarget(ConnectionSwitchTarget(profileID: id, candidateName: name))
                 }
                 return try await self.preparePairingURL(url, selection: selection)
             }
@@ -577,7 +587,7 @@ extension SessionStore {
         pairingSwitchFailure = nil
         if let switchTargetProfileID {
             connectionSwitchTargetGeneration = operationGeneration
-            setConnectionSwitchTargetProfileID(switchTargetProfileID)
+            setConnectionSwitchTarget(ConnectionSwitchTarget(profileID: switchTargetProfileID))
         } else if hostSwitchNotice != nil {
             hostSwitchNotice = nil
         }
@@ -666,7 +676,7 @@ extension SessionStore {
         preparedConnectionTask = nil
         if connectionSwitchTargetGeneration == generation {
             connectionSwitchTargetGeneration = nil
-            setConnectionSwitchTargetProfileID(nil)
+            setConnectionSwitchTarget(nil)
         }
         inFlightConnectionChangeGeneration = nil
         connectionSwitchSupersession.inFlightIsSwitch = false

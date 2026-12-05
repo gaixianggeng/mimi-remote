@@ -130,7 +130,7 @@ extension ConversationDataFlowTests {
 
         let task = Task { await store.setSessionArchivedRemote(session, archived: true) }
         await gate.waitUntilRequested()
-        try await store.clearCurrentConnectionProfile()
+        try await store.clearCurrentConnectionProfile(expectedProfileID: "mac-delete")
         XCTAssertFalse(appStore.connectionProfiles.contains(where: { $0.id == "mac-delete" }))
 
         await gate.resolve()

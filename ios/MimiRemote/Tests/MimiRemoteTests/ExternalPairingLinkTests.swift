@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -75,7 +76,7 @@ final class ExternalPairingLinkTests: XCTestCase {
             token: "current-token",
             profileTarget: .newProfile(id: UUID().uuidString, displayName: "Current")
         ))
-        try await store.clearCurrentConnectionProfile()
+        try await store.clearCurrentConnectionProfile(expectedProfileID: XCTUnwrap(appStore.activeConnectionProfileID))
         XCTAssertNil(appStore.activeConnectionProfile)
         XCTAssertFalse(appStore.connectionProfiles.isEmpty)
 
@@ -392,6 +393,69 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(store.hostSwitchNotice?.id, noticeID)
     }
 
+    func testForgetWhileNewPairingLinkCommitsKeepsBothProfilesAndCredentials() async throws {
+        let session = makeAgentSession()
+        defer { session.invalidateAndCancel() }
+        let credentials = TestKeychainOperations()
+        let keychain = GatedKeychainOperations(wrapping: credentials)
+        defer { keychain.release() }
+        let (store, app) = makeStores(keychain: keychain, agentAPISession: session)
+        let original = try await seedCurrent(app, installationID: "installation-a")
+        try stubHost(installationID: "installation-b", name: "Office")
+
+        // 随机档案 ID 刚发布时还没有名字，在这个 ID 的首次凭据写入处暂停提交。
+        let observation = store.$connectionSwitchTarget.compactMap { $0 }.first().sink { target in
+            XCTAssertEqual(ConnectionWarmUpView.connectionHeadline(target: target, appStore: app),
+                           L10n.text("ui.connecting_to_your_mac"))
+            keychain.block(.update, profileID: target.profileID)
+        }
+        defer { observation.cancel() }
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { keychain.isBlocking }
+        let candidate = try XCTUnwrap(store.connectionSwitchTarget)
+        XCTAssertEqual(app.connectionProfiles, [original])
+        XCTAssertEqual(ConnectionWarmUpView.connectionHeadline(target: candidate, appStore: app),
+                       L10n.format("ui.connecting_to_value", "Office"))
+        await XCTAssertThrowsErrorAsync(try await store.clearCurrentConnectionProfile(expectedProfileID: original.id)) {
+            XCTAssertEqual($0 as? ConnectionProfileError, .operationInProgress)
+        }
+        keychain.release()
+        await opening.value
+
+        // B 提交之后，再确认原来针对 A 的弹窗也不能清除 B。
+        await XCTAssertThrowsErrorAsync(try await store.clearCurrentConnectionProfile(expectedProfileID: original.id)) {
+            XCTAssertEqual($0 as? ConnectionProfileError, .currentProfileChanged)
+        }
+        XCTAssertNil(store.connectionSwitchTarget)
+        XCTAssertEqual(app.activeConnectionProfileID, candidate.profileID)
+        XCTAssertEqual(app.connectionProfiles.map(\.id), [original.id, candidate.profileID])
+        XCTAssertEqual(credentials.data(account: "agentd-profile.\(original.id)"), Data("original".utf8))
+        XCTAssertEqual(credentials.data(account: "agentd-profile.\(candidate.profileID)"), Data("test-token".utf8))
+    }
+
+    func testNewPairingLinkDuringForgetLeavesNoProfileOrOrphanCredential() async throws {
+        let session = makeAgentSession()
+        defer { session.invalidateAndCancel() }
+        let credentials = TestKeychainOperations()
+        let keychain = GatedKeychainOperations(wrapping: credentials)
+        defer { keychain.release() }
+        let (store, app) = makeStores(keychain: keychain, agentAPISession: session)
+        let original = try await seedCurrent(app, installationID: "installation-a")
+        try stubHost(installationID: "installation-b", name: "Office")
+
+        keychain.block(.delete, profileID: original.id)
+        let forgetting = Task { try await store.clearCurrentConnectionProfile(expectedProfileID: original.id) }
+        try await waitUntil { keychain.isBlocking }
+        await store.openPairingLink(Self.tokenLink)
+        XCTAssertEqual(store.pairingSwitchFailure?.failure.guidance, ConnectionProfileError.operationInProgress.localizedDescription)
+        keychain.release()
+        try await forgetting.value
+
+        XCTAssertNil(app.activeConnectionProfileID)
+        XCTAssertTrue(app.connectionProfiles.isEmpty)
+        XCTAssertTrue(credentials.accounts.isEmpty)
+    }
+
     func testUnboundProfileSurvivesExternalPairingAndCandidateMustReturnIdentity() async throws {
         let session = makeAgentSession()
         defer { session.invalidateAndCancel() }
@@ -482,7 +546,7 @@ final class ExternalPairingLinkTests: XCTestCase {
 
     private func makeStores(
         routeProbe: ConnectionRouteProbe? = nil,
-        keychain: TestKeychainOperations = TestKeychainOperations(),
+        keychain: any KeychainOperating = TestKeychainOperations(),
         agentAPISession: URLSession = .shared
     ) -> (SessionStore, AppStore) {
         let suiteName = "ExternalPairingLinkTests.\(UUID().uuidString)"

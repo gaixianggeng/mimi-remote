@@ -816,12 +816,12 @@ struct InitialConnectionSettingsSections: View {
                 .accessibilityIdentifier("settings.connection.repairQRCode")
                 Divider()
                 Button(L10n.text("ui.forget_this_mac"), role: .destructive) {
-                    pendingRemovalConfirmation = .forgettingCurrent(item.profile)
+                    pendingRemovalConfirmation = ConnectionCredentialRemovalConfirmation(item: item)
                 }
                 .accessibilityIdentifier("settings.connection.forget")
             } else {
                 Button(L10n.text("ui.delete"), role: .destructive) {
-                    pendingRemovalConfirmation = .deletingSavedProfile(item.profile)
+                    pendingRemovalConfirmation = ConnectionCredentialRemovalConfirmation(item: item)
                 }
                 .accessibilityIdentifier("settings.profile.delete.\(item.id)")
             }
@@ -1717,12 +1717,7 @@ struct InitialConnectionSettingsSections: View {
         pendingRemovalConfirmation = nil
         switch confirmation.target {
         case .current(let expectedProfileID):
-            guard expectedProfileID == appStore.activeConnectionProfileID else {
-                // 弹窗展示期间连接可能被 URL Scheme 或其它入口切换；不能误删后来成为当前的档案。
-                localError = L10n.text("ui.the_current_mac_has_changed_please_try_again")
-                return
-            }
-            await clearPairing()
+            await clearPairing(expectedProfileID: expectedProfileID)
         case .savedProfile(let profileID):
             await deleteConnectionProfile(id: profileID)
         }
@@ -1956,9 +1951,9 @@ struct InitialConnectionSettingsSections: View {
         return didLoad
     }
 
-    private func clearPairing() async {
+    private func clearPairing(expectedProfileID: String) async {
         do {
-            try await sessionStore.clearCurrentConnectionProfile()
+            try await sessionStore.clearCurrentConnectionProfile(expectedProfileID: expectedProfileID)
             endpoint = appStore.endpoint
             token = appStore.token
             localError = nil

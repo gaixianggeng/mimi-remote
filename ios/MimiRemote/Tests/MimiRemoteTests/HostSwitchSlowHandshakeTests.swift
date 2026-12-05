@@ -271,12 +271,22 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         _ = try await store.switchConnectionProfile(id: first) { _ in }
         XCTAssertEqual(try toast().title, L10n.format("ui.host_switch_completed", "Studio"))
         XCTAssertTrue(try toast().accessibilityAnnouncement.contains("Studio (2)"))
-        XCTAssertEqual(app.connectionProfileSettingsModel.others.first?.displayName, "Studio (2)")
+        let saved = try XCTUnwrap(app.connectionProfileSettingsModel.others.first)
+        XCTAssertEqual(saved.displayName, "Studio (2)")
+        let deletion = ConnectionCredentialRemovalConfirmation(item: saved)
+        XCTAssertEqual(deletion.target, .savedProfile(profileID: second))
+        XCTAssertTrue(deletion.title.contains("Studio (2)"))
+        XCTAssertTrue(deletion.message.contains("Studio (2)"))
+        XCTAssertEqual(ConnectionWarmUpView.connectionHeadline(target: ConnectionSwitchTarget(profileID: second), appStore: app),
+                       L10n.format("ui.connecting_to_value", "Studio (2)"))
 
         _ = try await store.switchConnectionProfile(id: second) { _ in }
         XCTAssertEqual(try toast().title, numberedTitle)
         let current = try XCTUnwrap(app.connectionProfileSettingsModel.current)
         XCTAssertEqual(current.displayName, "Studio (2)")
+        let forgetting = ConnectionCredentialRemovalConfirmation(item: current)
+        XCTAssertEqual(forgetting.target, .current(profileID: second))
+        XCTAssertTrue(forgetting.message.contains("Studio (2)"))
         XCTAssertEqual(ConnectionProfileRenameRoute(profile: current.profile).initialDisplayName, "Studio")
         XCTAssertEqual(AppStore.loadConnectionProfiles(from: fixture.defaults).map(\.id), FakeHost.allCases.map(\.profileID))
 
@@ -1151,7 +1161,7 @@ private func makeHostSwitchFixture(
 }
 
 /// 在指定档案的一次 Keychain 操作中暂停保管库，让测试能在 MainActor 上发起竞争操作。
-private final class GatedKeychainOperations: KeychainOperating, @unchecked Sendable {
+final class GatedKeychainOperations: KeychainOperating, @unchecked Sendable {
     enum Operation { case read, update, delete }
 
     private let wrapped: TestKeychainOperations

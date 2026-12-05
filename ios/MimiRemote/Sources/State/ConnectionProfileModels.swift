@@ -606,31 +606,22 @@ struct ConnectionTransferLink: Equatable {
 /// 这里只保存目标和文案，不持有删除闭包，确保第一次点击按钮只会进入确认态。
 struct ConnectionCredentialRemovalConfirmation: Identifiable, Equatable {
     enum Target: Equatable {
-        case current(profileID: String?)
+        case current(profileID: String)
         case savedProfile(profileID: String)
     }
 
     let target: Target
-    let displayName: String?
+    let displayName: String
 
-    static func forgettingCurrent(_ profile: ConnectionProfile?) -> Self {
-        Self(
-            target: .current(profileID: profile?.id),
-            displayName: profile?.displayName
-        )
-    }
-
-    static func deletingSavedProfile(_ profile: ConnectionProfile) -> Self {
-        Self(
-            target: .savedProfile(profileID: profile.id),
-            displayName: profile.displayName
-        )
+    init(item: ConnectionProfileSettingsItem) {
+        target = item.isCurrent ? .current(profileID: item.id) : .savedProfile(profileID: item.id)
+        displayName = item.displayName
     }
 
     var id: String {
         switch target {
         case .current(let profileID):
-            return "forget-current:\(profileID ?? "legacy")"
+            return "forget-current:\(profileID)"
         case .savedProfile(let profileID):
             return "delete-profile:\(profileID)"
         }
@@ -641,18 +632,16 @@ struct ConnectionCredentialRemovalConfirmation: Identifiable, Equatable {
         case .current:
             return L10n.text("ui.forgot_your_current_mac")
         case .savedProfile:
-            return L10n.format("ui.delete_value_c193903e", displayName ?? L10n.text("ui.this_mac"))
+            return L10n.format("ui.delete_value_c193903e", displayName)
         }
     }
 
     var message: String {
         switch target {
         case .current:
-            let targetName = displayName.map { "“\($0)”" } ?? L10n.text("ui.current_mac")
-            return L10n.format("ui.this_will_delete_value_s_access_code_from", targetName)
+            return L10n.format("ui.this_will_delete_value_s_access_code_from", "“\(displayName)”")
         case .savedProfile:
-            let targetName = displayName ?? L10n.text("ui.this_mac")
-            return L10n.format("ui.this_will_delete_value_s_connection_profile_and", targetName)
+            return L10n.format("ui.this_will_delete_value_s_connection_profile_and", displayName)
         }
     }
 
@@ -676,6 +665,7 @@ enum ConnectionProfileError: LocalizedError, Equatable {
     case preparedContextConsumed
     case preparedContextMismatch
     case cannotDeleteCurrent
+    case currentProfileChanged
     case operationInProgress
     case invalidDisplayName
     case displayNameTooLong(maximum: Int)
@@ -700,6 +690,8 @@ enum ConnectionProfileError: LocalizedError, Equatable {
             return L10n.text("ui.prepared_connection_mismatch")
         case .cannotDeleteCurrent:
             return L10n.text("ui.please_switch_to_another_mac_before_deleting_this")
+        case .currentProfileChanged:
+            return L10n.text("ui.the_current_mac_has_changed_please_try_again")
         case .operationInProgress:
             return L10n.text("ui.another_mac_connection_operation_is_still_in_progress")
         case .invalidDisplayName:
@@ -718,6 +710,7 @@ enum ConnectionProfileError: LocalizedError, Equatable {
             .preparedContextConsumed,
             .preparedContextMismatch,
             .cannotDeleteCurrent,
+            .currentProfileChanged,
             .operationInProgress,
             .invalidDisplayName,
         ].compactMap(\.errorDescription)

@@ -613,19 +613,23 @@ final class ExternalPairingWorkspaceUITests: XCTestCase {
                 return !element(switchID).exists
             })
         }
-        func verifyWorkspace(_ id: String, other: String, open: Bool = false) {
+        func verifyWorkspace(_ id: String, other: String, firstVisit: Bool) {
             selectTab("workspaces", label: "工作区")
+            if firstVisit {
+                let suggestion = element("workspace.suggestion.\(id)")
+                XCTAssertTrue(suggestion.waitForExistence(timeout: 20))
+                suggestion.tap()
+            }
             let card = element("workspace.card.\(id)")
             XCTAssertTrue(card.waitForExistence(timeout: 20))
             XCTAssertFalse(element("workspace.card.\(other)").exists)
-            if open { card.tap() }
             selectTab("devices", label: "设备")
         }
 
         app.open(a)
         selectTab("devices", label: "设备")
         XCTAssertTrue(profileRows.firstMatch.waitForExistence(timeout: 20))
-        verifyWorkspace(workspaceA, other: workspaceB)
+        verifyWorkspace(workspaceA, other: workspaceB, firstVisit: true)
         let rowA = try currentProfile()
         let idA = rowA.identifier
         let name = rowA.staticTexts.firstMatch.label
@@ -646,10 +650,10 @@ final class ExternalPairingWorkspaceUITests: XCTestCase {
         XCTAssertEqual(rowB.staticTexts.firstMatch.label, methodA == methodB ? "\(name) (2)" : name)
         XCTAssertFalse(element("settings.connection.error").exists)
         XCTAssertFalse(app.alerts.firstMatch.exists)
-        verifyWorkspace(workspaceB, other: workspaceA)
+        verifyWorkspace(workspaceB, other: workspaceA, firstVisit: true)
         switchA.tap()
         XCTAssertTrue(switchA.waitForNonExistence(timeout: 20))
-        verifyWorkspace(workspaceA, other: workspaceB, open: true)
+        verifyWorkspace(workspaceA, other: workspaceB, firstVisit: false)
         app.open(b)
         XCTAssertTrue(switchA.waitForExistence(timeout: 20))
         XCTAssertEqual(try currentProfile().identifier, idB)
