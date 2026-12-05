@@ -7,18 +7,18 @@ enum RuntimeCapabilityField: Hashable {
     case steer
 }
 
-struct RuntimeCapabilityProbeHistory {
+@Observable final class RuntimeCapabilityProbeHistory {
     private var latestRevision: UInt64 = 0
     private(set) var retiredThrough: UInt64 = 0
     private var lastKnownByProvider: [String: [RuntimeCapabilityField: UInt64]] = [:]
     private var lastDiagnosticsRevision: UInt64 = 0
 
-    mutating func begin() -> UInt64 {
+    func begin() -> UInt64 {
         latestRevision += 1
         return latestRevision
     }
 
-    mutating func retire() {
+    func retire() {
         // 等待配置的请求尚无序号，也必须能识别这一轮退役。
         retiredThrough = begin()
         lastKnownByProvider.removeAll()
@@ -29,7 +29,7 @@ struct RuntimeCapabilityProbeHistory {
         revision > retiredThrough
     }
 
-    mutating func accept(_ revision: UInt64, for field: RuntimeCapabilityField, provider: String) -> Bool {
+    func accept(_ revision: UInt64, for field: RuntimeCapabilityField, provider: String) -> Bool {
         guard revision > (lastKnownByProvider[provider]?[field] ?? 0) else { return false }
         lastKnownByProvider[provider, default: [:]][field] = revision
         return true
@@ -47,7 +47,7 @@ struct RuntimeCapabilityProbeHistory {
         (lastKnownByProvider[provider]?[.availability] ?? 0) >= revision
     }
 
-    mutating func acceptDiagnostics(_ revision: UInt64) -> Bool {
+    func acceptDiagnostics(_ revision: UInt64) -> Bool {
         guard revision > lastDiagnosticsRevision else { return false }
         lastDiagnosticsRevision = revision
         return true
@@ -78,23 +78,27 @@ extension SessionStore {
 
     /// 会话列表允许部分通道探测失败，按本次或更新请求确认的通道分页。
     func availableSessionRuntimeProviders(client: any SessionStoreAPIClient) async -> [String] {
-        (try? await probeSessionRuntimeAvailability(using: client)) ?? []
+        (try? await probeSessionRuntimeAvailability(using: client).providers) ?? []
     }
 
     func refreshCreationRuntimeAvailability(enabledProviders: Set<String>) async throws -> Set<String> {
+        Set(try await probeCreationRuntimeAvailability(enabledProviders: enabledProviders).providers)
+    }
+
+    func probeCreationRuntimeAvailability(enabledProviders: Set<String>) async throws -> (revision: UInt64, providers: [String]) {
 #if DEBUG
-        if isDebugWorkbenchUISeedActive { return availableRuntimeProviders }
+        if isDebugWorkbenchUISeedActive { return (0, Array(availableRuntimeProviders)) }
 #endif
-        return Set(try await probeSessionRuntimeAvailability(
+        return try await probeSessionRuntimeAvailability(
             using: clientFactory(), enabledForCreation: enabledProviders
-        ))
+        )
     }
 
     /// 首屏、会话库与新建表单共用通道探测。只有明确的响应才能更新该主机的可用集合。
     private func probeSessionRuntimeAvailability(
         using client: any SessionStoreAPIClient,
         enabledForCreation: Set<String>? = nil
-    ) async throws -> [String] {
+    ) async throws -> (revision: UInt64, providers: [String]) {
         let probe: RuntimeCapabilityProbe
         if enabledForCreation != nil {
             probe = try await beginProbeAfterConfigurationRefresh()
@@ -132,7 +136,7 @@ extension SessionStore {
             throw error
         }
         if available.isEmpty, let error = unresolved.compactMap({ errors[$0] }).first { throw error }
-        return available
+        return (probe.revision, available)
     }
 
     func updateNativeHarnessObservation() {

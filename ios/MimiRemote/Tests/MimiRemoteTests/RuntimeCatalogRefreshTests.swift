@@ -52,6 +52,50 @@ final class RuntimeCatalogRefreshTests: XCTestCase {
         XCTAssertEqual(form.store.selectedSession?.runtimeProvider, "deepseek")
     }
 
+    func testOpenFormAdoptsNewerConfirmedRuntimeOnSameHost() async throws {
+        let form = try await makeCreationForm()
+        let request = form.request
+        let first = try await form.beginRefresh()
+        form.configuration.reply(.success(config(for: .codex)))
+        await first.value
+        XCTAssertEqual(form.options, .available([.codex]))
+
+        let update = Task { await form.store.retryRuntimeAvailability("deepseek") }
+        try await form.configuration.waitUntilRequested()
+        form.configuration.reply(.success(config(for: .deepseek)))
+        let recovered = await update.value
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(form.request, request)
+        XCTAssertEqual(form.options, .available([.deepseek]))
+        let create = try XCTUnwrap(form.createAction)
+        await create()
+        XCTAssertEqual(form.store.selectedSession?.runtimeProvider, "deepseek")
+    }
+
+    func testFormRestoresRetryOrConfirmedChoicesAfterUnderlyingCancellation() async throws {
+        let form = try await makeCreationForm()
+        let first = try await form.beginRefresh()
+        form.configuration.reply(.failure(CancellationError()))
+        await first.value
+        XCTAssertFalse(first.isCancelled)
+        XCTAssertEqual(form.options, .failed(nil))
+        XCTAssertNil(form.createAction)
+
+        form.runtimeForm.retry()
+        let retry = try await form.beginRefresh()
+        form.configuration.reply(.success(config(for: .deepseek)))
+        await retry.value
+        XCTAssertEqual(form.options, .available([.deepseek]))
+
+        let refresh = try await form.beginRefresh()
+        XCTAssertEqual(form.options, .loading)
+        form.configuration.reply(.failure(CancellationError()))
+        await refresh.value
+        XCTAssertFalse(refresh.isCancelled)
+        XCTAssertEqual(form.options, .available([.deepseek]))
+        XCTAssertNotNil(form.createAction)
+    }
+
     func testLocallyDisabledDeepSeekIsDiscoveredButCannotCreateUntilEnabled() async throws {
         let suite = "RuntimeCatalogRefreshTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -190,6 +234,70 @@ final class RuntimeCatalogRefreshTests: XCTestCase {
         let recovered = await retry.value
         XCTAssertFalse(recovered)
         XCTAssertTrue(form.store.availableRuntimeProviders.isEmpty)
+    }
+
+    func testManualWorkspaceReloadReplacesConfirmedCodexForListAndDraft() async throws {
+        let client = MockSessionStoreClient(projects: [], sessions: [], runtimeChannelAvailability: ["codex": true])
+        let form = try await makeCreationForm(sessionClient: client)
+        let project = try XCTUnwrap(form.store.sidebarProjects.first)
+        let scope = form.store.appStore.activeHostScope
+        func key(_ runtime: WorkspaceSessionRuntimeChoice) -> WorkspaceSessionPresentationKey {
+            WorkspaceSessionPresentationKey(hostScope: scope, workspaceID: project.id,
+                                            workspacePath: project.path, runtimeProvider: runtime.runtimeProvider)
+        }
+        let initial = await form.store.availableSessionRuntimeProviders(client: client)
+        XCTAssertEqual(initial, ["codex"])
+        let reload = Task { try await WorkspaceSessionPresentation.firstPage(for: key(.codex), in: form.store, restartFromFirst: true) }
+        try await form.configuration.waitUntilRequested()
+        XCTAssertTrue(client.requestedWorkspaceRuntimes.isEmpty)
+        client.runtimeChannelAvailability = ["deepseek": true]
+        form.configuration.reply(.success(config(for: .deepseek)))
+        let oldPage = try await reload.value
+        XCTAssertNil(oldPage)
+        let providers = form.store.availableRuntimeProviders
+        XCTAssertEqual(providers, ["deepseek"])
+        let enabled = form.request.enabled
+        let selected = WorkspaceRuntimeSelectionState(manualRuntime: .codex).resolvedBrowseScope(
+            preferredRuntime: .codex, defaultShowAllRuntimes: false, availableRuntimeProviders: providers, enabledRuntimes: enabled
+        )
+        let runtime = try XCTUnwrap(selected.singleRuntimeChoice)
+        let page = try await WorkspaceSessionPresentation.firstPage(for: key(runtime), in: form.store, restartFromFirst: false)
+        XCTAssertNotNil(page)
+        XCTAssertEqual(client.requestedWorkspaceRuntimes, ["deepseek"])
+        XCTAssertNil(WorkspaceSessionRuntimeChoice.codex.workspaceCreationAction(availableProviders: providers, enabledRuntimes: enabled) { _ in })
+        var tapped: WorkspaceSessionRuntimeChoice?
+        let plus = try XCTUnwrap(runtime.workspaceCreationAction(availableProviders: providers, enabledRuntimes: enabled) { tapped = $0 })
+        plus()
+        let choice = try XCTUnwrap(tapped)
+        await form.store.startNewSession(in: project, runtimeProvider: choice.runtimeProvider)
+        XCTAssertEqual(form.store.selectedSession?.isLocalDraft, true)
+        XCTAssertEqual(form.store.selectedSession?.runtimeProvider, "deepseek")
+    }
+
+    func testWorkspaceRestoresReloadOrCachedPageAfterUnderlyingCancellation() async throws {
+        let form = try await makeCreationForm()
+        let project = try XCTUnwrap(form.store.sidebarProjects.first)
+        let key = WorkspaceSessionPresentationKey(hostScope: form.store.appStore.activeHostScope, workspaceID: project.id,
+                                                  workspacePath: project.path, runtimeProvider: "codex")
+        for hasPage in [false, true] {
+            let load = Task {
+                do {
+                    _ = try await WorkspaceSessionPresentation.firstPage(for: key, in: form.store, restartFromFirst: true)
+                    XCTFail("换代后的请求不能提交旧页")
+                    return WorkspaceSessionLoadState.loaded
+                } catch {
+                    var cached = WorkspaceRuntimeSessionPageState()
+                    if hasPage { cached.replace(with: SessionsPage(sessions: []), canonicalSessionIDsBeforeLoad: []) }
+                    let state = WorkspaceSessionPresentation.stateAfterFailure(error, previous: nil, hasCachedContent: cached.hasLoadedFirstPage)
+                    return WorkspaceSessionPresentation.loadState(state, page: cached)
+                }
+            }
+            try await form.configuration.waitUntilRequested()
+            form.configuration.reply(.failure(CancellationError()))
+            let state = await load.value
+            XCTAssertFalse(load.isCancelled)
+            XCTAssertEqual(state, hasPage ? .loaded : .failed(nil))
+        }
     }
 
     func testWorkspaceUsesDiscoveredRuntimeWhenPreferredCodexIsDisabled() async throws {
@@ -852,7 +960,8 @@ private struct CreationForm {
     let runtimeForm = NewSessionRuntimeForm()
 
     var request: NewSessionRuntimeForm.Request {
-        runtimeForm.request(scope: store.appStore.activeHostScope, enabledRawValue: enabledRawValue)
+        runtimeForm.request(scope: store.appStore.activeHostScope, retiredThrough: store.runtimeCapabilityProbeHistory.retiredThrough,
+                            enabledRawValue: enabledRawValue)
     }
 
     var options: NewSessionRuntimeForm.Options {

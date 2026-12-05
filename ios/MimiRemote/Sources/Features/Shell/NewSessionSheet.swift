@@ -25,7 +25,8 @@ struct NewSessionSheet: View {
     let onOpenWorkspaces: () -> Void
 
     private var probeRequest: NewSessionRuntimeForm.Request {
-        runtimeForm.request(scope: appStore.activeHostScope, enabledRawValue: enabledRuntimesRawValue)
+        runtimeForm.request(scope: appStore.activeHostScope, retiredThrough: sessionStore.runtimeCapabilityProbeHistory.retiredThrough,
+                            enabledRawValue: enabledRuntimesRawValue)
     }
 
     private var runtimeOptions: NewSessionRuntimeForm.Options {
@@ -243,8 +244,10 @@ struct NewSessionSheet: View {
                     .accessibilityLabel(L10n.text("ui.loading"))
             case .failed(let message):
                 HStack {
-                    runtimeWarning(message, tokens: tokens)
-                        .accessibilityIdentifier("newSession.runtimeProbeError")
+                    if let message {
+                        runtimeWarning(message, tokens: tokens)
+                            .accessibilityIdentifier("newSession.runtimeProbeError")
+                    }
                     Button(L10n.text("ui.retry")) { runtimeForm.retry() }
                         .buttonStyle(.borderless)
                         .accessibilityIdentifier("newSession.retry")
@@ -436,11 +439,12 @@ struct NewSessionSheet: View {
     }
 }
 
-/// 表单只接受当前请求确认过的通道，再应用本机开关。重试期间旧结果立即失效。
+/// 表单接受本次及后续探测确认的通道，再应用本机开关。重试期间暂停创建。
 @MainActor @Observable
 final class NewSessionRuntimeForm {
     struct Request: Equatable {
         let scope: HostScope
+        let retiredThrough: UInt64
         let enabled: Set<WorkspaceSessionRuntimeChoice>
         let attempt: Int
     }
@@ -484,7 +488,7 @@ final class NewSessionRuntimeForm {
 
     enum Options: Equatable {
         case loading
-        case failed(String)
+        case failed(String?)
         case unavailable(String)
         case locallyDisabled(LocalRecovery)
         case available([WorkspaceSessionRuntimeChoice])
@@ -507,15 +511,16 @@ final class NewSessionRuntimeForm {
     }
 
     private enum ProbeResult {
-        case confirmed(Set<String>)
-        case failed(String)
+        case confirmed(since: UInt64)
+        case failed(String?)
     }
 
     private var attempt = 0
     private var result: (request: Request, providers: ProbeResult)?
 
-    func request(scope: HostScope, enabledRawValue: String) -> Request {
-        Request(scope: scope, enabled: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRawValue), attempt: attempt)
+    func request(scope: HostScope, retiredThrough: UInt64, enabledRawValue: String) -> Request {
+        Request(scope: scope, retiredThrough: retiredThrough,
+                enabled: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRawValue), attempt: attempt)
     }
 
     func retry() {
@@ -523,15 +528,28 @@ final class NewSessionRuntimeForm {
     }
 
     func refresh(_ request: Request, in store: SessionStore) async {
+        guard !Task.isCancelled else { return }
+        let previous = result
         result = nil
         let providers: ProbeResult
         do {
             let enabledProviders = Set(request.enabled.map(\.runtimeProvider))
-            providers = .confirmed(try await store.refreshCreationRuntimeAvailability(enabledProviders: enabledProviders))
+            let probe = try await store.probeCreationRuntimeAvailability(enabledProviders: enabledProviders)
+            providers = .confirmed(since: probe.revision)
+        } catch where isCancellationError(error) {
+            // 配置换代也会取消底层请求。页面还在时恢复同一表单，首次探测则保留原有重试按钮。
+            if let previous, previous.request.scope == request.scope, previous.request.retiredThrough == request.retiredThrough,
+               previous.request.enabled == request.enabled {
+                providers = previous.providers
+            } else {
+                providers = .failed(nil)
+            }
         } catch {
             providers = .failed(UserFacingError(error).message)
         }
-        guard !Task.isCancelled, request.scope == store.appStore.activeHostScope, request.attempt == attempt else { return }
+        guard !Task.isCancelled, request.scope == store.appStore.activeHostScope,
+              request.retiredThrough == store.runtimeCapabilityProbeHistory.retiredThrough,
+              request.attempt == attempt else { return }
         result = (request, providers)
     }
 
@@ -540,9 +558,11 @@ final class NewSessionRuntimeForm {
         switch result.providers {
         case .failed(let message):
             return .failed(message)
-        case .confirmed(let confirmed):
-            // 随后被其他探测撤回的通道也不能用于创建。
-            let available = confirmed.intersection(store.availableRuntimeProviders)
+        case .confirmed(let revision):
+            // 保留首次成功探测的序号。旧缓存即使还在 Store 里，也要等明确的新结果才能用于创建。
+            let available = store.availableRuntimeProviders.filter {
+                store.runtimeCapabilityProbeHistory.hasConfirmedAvailability(since: revision, for: $0)
+            }
             let choices = WorkspaceSessionRuntimeChoice.available(runtimeProviders: available, enabledRuntimes: request.enabled)
             if !choices.isEmpty { return .available(choices) }
             let disabled = WorkspaceSessionRuntimeChoice.available(runtimeProviders: available)

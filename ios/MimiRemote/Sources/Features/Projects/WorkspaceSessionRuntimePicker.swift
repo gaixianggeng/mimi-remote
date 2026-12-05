@@ -196,6 +196,14 @@ struct WorkspaceRuntimeFilterOptions {
     }
 }
 
+extension WorkspaceSessionBrowseScope {
+    /// 浏览范围可暂时指向本机首选项；两个筛选器的高亮和辅助功能选中态只认主机确认结果。
+    func selectedFilter(in availableProviders: Set<String>) -> Self? {
+        if let choice = singleRuntimeChoice, !availableProviders.contains(choice.runtimeProvider) { return nil }
+        return self
+    }
+}
+
 /// 独立子视图保持 Runtime 选择的布局、命中区和辅助功能语义稳定。
 struct WorkspaceRuntimePicker: View {
     @EnvironmentObject private var themeStore: ThemeStore
@@ -336,7 +344,8 @@ struct WorkspaceRuntimePicker: View {
         enabledSet: Set<WorkspaceSessionRuntimeChoice>,
         tokens: ThemeTokens
     ) -> some View {
-        let isAllSelected = browseScope.isAll
+        let selection = browseScope.selectedFilter(in: availableRuntimeProviders)
+        let isAllSelected = selection == .all
 
         return HStack(spacing: 0) {
             Button {
@@ -374,7 +383,7 @@ struct WorkspaceRuntimePicker: View {
             .accessibilityIdentifier("workspace.sessions.runtime.all")
 
             ForEach(choices) { choice in
-                let isSelected = browseScope == .single(choice)
+                let isSelected = selection == .single(choice)
                 let isAvailable = choice.isAvailable(
                     in: availableRuntimeProviders,
                     enabledRuntimes: enabledSet
@@ -541,6 +550,7 @@ struct WorkspaceRuntimePopoverPicker: View {
                     tokens: tokens
                 )
             } else {
+                let hasSelection = browseScope.selectedFilter(in: availableRuntimeProviders) != nil
                 Button {
                     isPresented = true
                 } label: {
@@ -553,11 +563,12 @@ struct WorkspaceRuntimePopoverPicker: View {
                                 .frame(width: 14, height: 14)
                         case let .single(choice):
                             RuntimeBrandMarkIcon(mark: choice.brandMark, size: 14)
+                                .opacity(hasSelection ? 1 : 0.5)
                         }
 
                         Text(browseScope.listTitle)
                             .font(themeStore.uiFont(.footnote, weight: .medium))
-                            .foregroundStyle(tokens.primaryText)
+                            .foregroundStyle(hasSelection ? tokens.primaryText : tokens.tertiaryText)
                             .lineLimit(1)
 
                         Image(systemName: "chevron.down")
@@ -573,7 +584,7 @@ struct WorkspaceRuntimePopoverPicker: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.text("ui.runtime_provider"))
-                .accessibilityValue(browseScope.listTitle)
+                .accessibilityValue(browseScope.listTitle, isEnabled: hasSelection)
                 .accessibilityIdentifier("workspace.sessions.runtimePicker")
                 .popover(isPresented: $isPresented, arrowEdge: .top) {
                     popoverContent(tokens: tokens, choices: choices, enabledSet: enabledSet)
@@ -702,7 +713,7 @@ struct WorkspaceRuntimePopoverPicker: View {
                     in: availableRuntimeProviders,
                     enabledRuntimes: enabledSet
                 )
-                let isSelected = browseScope == .single(choice)
+                let isSelected = browseScope.selectedFilter(in: availableRuntimeProviders) == .single(choice)
 
                 Button {
                     if isAvailable {

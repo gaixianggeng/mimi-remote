@@ -1619,12 +1619,11 @@ struct WorkspaceRootView: View {
     ) async {
         // 每个 Runtime 独立占有提交 token；切换筛选不会让旧请求覆盖当前 Runtime 的缓存。
         let invocationID = sessionLoadInvocationTokens.begin(for: presentationKey)
-        let canonicalSessionIDsBeforeLoad = Set<SessionID>(
-            sessionStore.directoryScopedSessions(
-                workspaceID: project.id,
-                runtimeProvider: presentationKey.runtimeProvider
-            ).map(\.id)
-        )
+        func currentSessions() -> [AgentSession] {
+            sessionStore.directoryScopedSessions(workspaceID: project.id, runtimeProvider: presentationKey.runtimeProvider)
+        }
+        let canonicalSessionIDsBeforeLoad = Set(currentSessions().map(\.id))
+        let previousState = sessionLoadStates[presentationKey]
         sessionLoadStates[presentationKey] = .loading
         do {
             let page = try await WorkspaceSessionPresentation.firstPage(
@@ -1658,12 +1657,11 @@ struct WorkspaceRootView: View {
             guard sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey) else {
                 return
             }
-            switch workspaceSessionLoadFailureDisposition(error) {
-            case .cancelled:
-                sessionLoadStates[presentationKey] = nil
-            case .failed(let message):
-                sessionLoadStates[presentationKey] = .failed(message)
-            }
+            sessionLoadStates[presentationKey] = WorkspaceSessionPresentation.stateAfterFailure(
+                error, previous: previousState,
+                hasCachedContent: runtimeSessionPagesByKey[presentationKey]?.hasLoadedFirstPage == true
+                    || !currentSessions().isEmpty
+            )
         }
     }
 

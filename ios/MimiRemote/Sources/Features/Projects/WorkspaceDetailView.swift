@@ -4,7 +4,7 @@ enum WorkspaceSessionLoadState: Equatable {
     case idle
     case loading
     case loaded
-    case failed(String)
+    case failed(String?)
 
     var isLoading: Bool {
         self == .loading
@@ -219,7 +219,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 ContentUnavailableView {
                     Label(L10n.text("ui.unable_to_load_session"), systemImage: "exclamationmark.triangle")
                 } description: {
-                    Text(message)
+                    if let message { Text(message) }
                 } actions: {
                     Button(L10n.text("ui.reload"), action: onRefreshSessions)
                 }

@@ -532,6 +532,58 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testUnavailableRuntimeFiltersHaveNoHighlightOrSelectedAccessibilityTrait() async throws {
+        let suite = "WorkspaceFilterTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("codex,agy", forKey: WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
+        let theme = ThemeStore(defaults: defaults)
+        func strip(_ choice: WorkspaceSessionRuntimeChoice) -> some View {
+            WorkspaceRuntimePicker(browseScope: .constant(.single(choice)), availableRuntimeProviders: ["deepseek"],
+                                   onRetryUnavailable: { _ in false })
+                .environmentObject(theme)
+                .defaultAppStorage(defaults)
+        }
+        // 两个浏览占位都不可用时，字体、颜色和选中胶囊应当完全相同。
+        let codexImage = try XCTUnwrap(ImageRenderer(content: strip(.codex)).uiImage?.pngData())
+        let agyImage = try XCTUnwrap(ImageRenderer(content: strip(.agy)).uiImage?.pngData())
+        XCTAssertEqual(codexImage, agyImage)
+
+        for popover in [false, true] {
+            let view = Group {
+                if popover {
+                    WorkspaceRuntimePopoverPicker(browseScope: .constant(.single(.codex)), availableRuntimeProviders: ["deepseek"],
+                                                  onRetryUnavailable: { _ in false })
+                } else {
+                    strip(.codex)
+                }
+            }
+            .environmentObject(theme)
+            .defaultAppStorage(defaults)
+            let host = makePhoneTestWindow(rootView: view)
+            defer { host.tearDown() }
+            if popover {
+                let opened = await waitUntil(timeout: .seconds(4)) {
+                    self.activateAccessibilityElement(identifier: "workspace.sessions.runtimePicker", in: host.window)
+                }
+                XCTAssertTrue(opened)
+            }
+            for choice in [WorkspaceSessionRuntimeChoice.codex, .agy] {
+                let id = "workspace.sessions.runtime.\(choice.rawValue)"
+                let visible = await waitUntil(timeout: .seconds(4)) {
+                    self.findAccessibilityElement(identifier: id, in: host.window) != nil
+                }
+                XCTAssertTrue(visible)
+                let item = try XCTUnwrap(findAccessibilityElement(identifier: id, in: host.window))
+                XCTAssertFalse(item.accessibilityTraits.contains(.selected))
+                XCTAssertTrue(item.accessibilityTraits.contains(.button))
+                XCTAssertFalse(item.accessibilityTraits.contains(.notEnabled))
+                XCTAssertEqual(item.accessibilityHint, L10n.text("ui.runtime_retry_hint"))
+            }
+        }
+    }
+
     // MARK: - #1107 打开文件夹手动路径草稿保留回归测试
 
     @MainActor
