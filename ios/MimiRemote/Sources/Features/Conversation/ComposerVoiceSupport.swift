@@ -526,16 +526,25 @@ struct AdvancedTurnOptionsSheet: View {
             return draft
         }
         var options = draft
-        if ComposerModelSelectionSnapshot(options: draft) == selection {
-            // 面板打开期间会话投影可能已更新；撤回编辑时保留输入框最新的模型和策略。
-            ComposerModelSelectionSnapshot(options: current).apply(to: &options)
-        } else {
+        if let edited = HarnessModelSelection(options: draft),
+           edited.provider != selection.modelProvider || edited.model != selection.model
+            || edited.reasoningEffort != selection.reasoningEffort {
             options.modelSelectionPolicy = .allowUnlisted
+        } else {
+            // 清空、填到一半或撤回编辑都沿用当前选择；面板打开期间会话投影可能已更新。
+            ComposerModelSelectionSnapshot(options: current).apply(to: &options)
         }
         return options
     }
 
     private func clearAdvancedOptions() {
+        Self.clearAdvancedOptions(&draft)
+        configText = ""
+        outputSchemaText = ""
+        errorMessage = nil
+    }
+
+    static func clearAdvancedOptions(_ draft: inout CodexAppServerTurnOptions) {
         draft.runtimeProvider = nil
         draft.modelProvider = nil
         draft.reasoningEffort = nil
@@ -547,9 +556,6 @@ struct AdvancedTurnOptionsSheet: View {
         draft.serviceName = nil
         draft.sessionStartSource = nil
         draft.threadSource = nil
-        configText = ""
-        outputSchemaText = ""
-        errorMessage = nil
     }
 
     private func parseOptionalJSON(_ text: String, requireObject: Bool, label: String) throws -> CodexAppServerJSONValue? {

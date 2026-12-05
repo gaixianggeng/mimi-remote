@@ -270,12 +270,24 @@ struct HarnessModelSelection: Hashable {
     let model: String
     let reasoningEffort: CodexAppServerReasoningEffort?
 
-    init?(_ value: HarnessJSONValue?) {
-        guard let provider = value?["provider"]?.stringValue?.trimmedNonEmpty,
-              let model = value?["model"]?.stringValue?.trimmedNonEmpty else { return nil }
+    private init?(provider: String?, model: String?, reasoningEffort: CodexAppServerReasoningEffort?) {
+        guard let provider = provider?.trimmedNonEmpty, let model = model?.trimmedNonEmpty else { return nil }
         self.provider = provider
         self.model = model
-        reasoningEffort = value?["reasoningEffort"]?.stringValue.flatMap(CodexAppServerReasoningEffort.init(rawValue:))
+        self.reasoningEffort = reasoningEffort
+    }
+
+    init?(_ value: HarnessJSONValue?) {
+        self.init(
+            provider: value?["provider"]?.stringValue,
+            model: value?["model"]?.stringValue,
+            reasoningEffort: value?["reasoningEffort"]?.stringValue.flatMap(CodexAppServerReasoningEffort.init(rawValue:))
+        )
+    }
+
+    init?(options: CodexAppServerTurnOptions) {
+        guard RuntimeFeatureSupport.isDeepSeek(options.runtimeProvider) else { return nil }
+        self.init(provider: options.modelProvider, model: options.model, reasoningEffort: options.reasoningEffort)
     }
 }
 

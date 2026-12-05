@@ -763,15 +763,13 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
                 // Harness 会话本身可继续使用；历史“继续”不能再创建一个同内容的新会话。
                 created = HarnessCreatedSession(sessionID: resumedID, agentPreset: nil)
             }
-            if let provider = payload.turnOptions.modelProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !provider.isEmpty,
-               let model = payload.turnOptions.model?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !model.isEmpty {
+            let selection = HarnessModelSelection(options: payload.turnOptions)
+            if let selection {
                 try await native.selectModel(
                     sessionID: created.sessionID,
-                    provider: provider,
-                    model: model,
-                    reasoningEffort: payload.turnOptions.reasoningEffort?.rawValue
+                    provider: selection.provider,
+                    model: selection.model,
+                    reasoningEffort: selection.reasoningEffort?.rawValue
                 )
             }
             let session = AgentSession(
@@ -783,6 +781,8 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
                 status: "running",
                 source: AppServerRuntimeBundle.nativeRuntimeProvider,
                 runtimeProvider: AppServerRuntimeBundle.nativeRuntimeProvider,
+                // 首次目录刷新前，输入框可直接展示 selectModel 已确认的选择。
+                harnessModelSelection: selection,
                 // 刚创建或续聊后的会话也必须保留原生 ID，下一轮历史输入才能继续同一个会话。
                 resumeID: created.sessionID,
                 createdAt: nil,

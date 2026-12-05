@@ -157,6 +157,52 @@ final class DeepSeekComposerPolicyTests: XCTestCase {
         }
     }
 
+    func testDraftHandoffInheritsConfirmedCreateSelectionBeforeDirectoryRefresh() async throws {
+        let project = makeProject(id: "create-handoff")
+        let local = makeSession(id: "local:draft", projectID: project.id, title: "Draft",
+                                status: "draft", source: "local", runtimeProvider: "deepseek")
+        let model = CodexAppServerModelOption(
+            id: "fixture-model", provider: "fixture", runtimeProvider: "deepseek",
+            isDefault: true, supportedReasoningEfforts: ["high"], defaultReasoningEffort: "high"
+        )
+        var options = CodexAppServerTurnOptions.default
+        DefaultModelPreferences.applyDefault(for: "deepseek", allOptions: [model], session: local, to: &options)
+        let native = FakeHarnessSessionClient()
+        let api = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: AppServerRuntimeBundle(
+            endpoint: "http://127.0.0.1:8787", token: "fixture", harnessFactory: { _, _ in native }
+        ))
+        // Harness 创建响应只返回会话身份。使用生产创建入口，避免在夹具中预填模型投影。
+        let response = try await api.createSession(.init(
+            projectID: project.id, projectPath: project.path, prompt: "first", turnOptions: options, resumeID: ""
+        ))
+        let remote = response.session
+        XCTAssertEqual(native.selectedModels, [
+            .init(sessionID: remote.id, provider: "fixture", model: "fixture-model", effort: "high")
+        ])
+
+        let store = makeStore(client: MockSessionStoreClient(projects: [project], sessions: []))
+        let remoteScope = ComposerDraftScopeKey.session(remote.id)
+        store.saveComposerModelSelection(.init(options: options), for: .session(local.id))
+        store.composerModelSelectionCache.migrateToRemoteSession(from: .session(local.id), to: remoteScope,
+                                                                 projection: remote.harnessModelSelection)
+        let restored = try XCTUnwrap(store.composerModelSelection(for: remoteScope))
+        var composer = ComposerState()
+        composer.restoreModelSelectionSnapshot(restored)
+        XCTAssertEqual(composer.turnOptions.modelSelectionPolicy, .inheritHarnessSession)
+        XCTAssertEqual(composer.turnOptions.model, "fixture-model")
+        XCTAssertEqual(composer.turnOptions.modelProvider, "fixture")
+        XCTAssertEqual(composer.turnOptions.reasoningEffort, .high)
+
+        let target = TurnSubmissionContext(
+            hostScope: store.appStore.activeHostScope, selectionLease: store.currentSelectionLease(),
+            projectID: project.id, session: remote
+        )
+        let payload = await store.payloadResolvingRequiredModel(.init(prompt: "next", options: composer.turnOptions),
+                                                                submissionContext: target)
+        let requests = try await sendThroughHarness(payload, sessionID: remote.id)
+        XCTAssertEqual(requests.map(\.method), ["session/prompt"])
+    }
+
     func testInheritedPickerRequiresMatchingProviderAndModelBeforeOfferingEfforts() throws {
         let official = CodexAppServerModelOption(id: "official-model", provider: "deepseek-official",
                                                  runtimeProvider: "deepseek", isDefault: true,
@@ -206,6 +252,12 @@ final class DeepSeekComposerPolicyTests: XCTestCase {
         draft.reasoningEffort = .high
         XCTAssertEqual(AdvancedTurnOptionsSheet.optionsForApply(draft, openedWith: opened, current: current).modelSelectionPolicy,
                        .allowUnlisted)
+        for field in [\CodexAppServerTurnOptions.runtimeProvider, \.modelProvider, \.model] {
+            var incomplete = draft
+            incomplete[keyPath: field] = " "
+            let applied = AdvancedTurnOptionsSheet.optionsForApply(incomplete, openedWith: opened, current: current)
+            XCTAssertEqual(ComposerModelSelectionSnapshot(options: applied), ComposerModelSelectionSnapshot(options: current))
+        }
         draft.model = "fixture-model"
         draft.modelProvider = "fixture"
         draft.reasoningEffort = .off
@@ -215,6 +267,39 @@ final class DeepSeekComposerPolicyTests: XCTestCase {
         XCTAssertEqual(applied.model, current.model)
         XCTAssertEqual(applied.reasoningEffort, current.reasoningEffort)
         XCTAssertEqual(applied.baseInstructions, draft.baseInstructions)
+    }
+
+    func testAdvancedOptionsClearApplyThenSendOnlyPromptsInheritedSession() async throws {
+        let project = makeProject(id: "clear-advanced")
+        var session = makeSession(id: "remote", projectID: project.id, title: "Remote",
+                                  status: "idle", source: "deepseek", runtimeProvider: "deepseek")
+        session.harnessModelSelection = try XCTUnwrap(HarnessModelSelection(.object([
+            "provider": .string("fixture"), "model": .string("fixture-model"), "reasoningEffort": .string("off")
+        ])))
+        let official = CodexAppServerModelOption(id: "official-model", provider: "deepseek-official",
+                                                 runtimeProvider: "deepseek", isDefault: true)
+        let client = MockSessionStoreClient(projects: [project], sessions: [session], modelOptions: [official])
+        let store = makeStore(client: client)
+        var current = CodexAppServerTurnOptions.default
+        DefaultModelPreferences.applyDefault(for: "deepseek", allOptions: [official], session: session, to: &current)
+        current.baseInstructions = "clear this instruction"
+        let opened = ComposerModelSelectionSnapshot(options: current)
+        var draft = current
+        AdvancedTurnOptionsSheet.clearAdvancedOptions(&draft)
+        let applied = AdvancedTurnOptionsSheet.optionsForApply(draft, openedWith: opened, current: current)
+        XCTAssertEqual(ComposerModelSelectionSnapshot(options: applied), opened)
+        XCTAssertNil(applied.baseInstructions)
+
+        let target = TurnSubmissionContext(
+            hostScope: store.appStore.activeHostScope, selectionLease: store.currentSelectionLease(),
+            projectID: project.id, session: session
+        )
+        let payload = await store.payloadResolvingRequiredModel(
+            .init(prompt: "next", options: applied), submissionContext: target
+        )
+        let requests = try await sendThroughHarness(payload, sessionID: session.id)
+        XCTAssertEqual(requests.map(\.method), ["session/prompt"])
+        XCTAssertEqual(client.modelOptionsCallCount, 0)
     }
 
     func testIncompleteHarnessModelProjectionCannotSupplyAPartialRoute() {
