@@ -460,6 +460,7 @@ submit_and_wait_for_notarization() {
   exit 1
 }
 
+# development-cache 例外：发布构建在一次性 WORK_DIR 中使用干净 DerivedData，不复用开发缓存。
 DERIVED_DATA="$WORK_DIR/DerivedData"
 echo "==> 构建 universal Mimi Remote Mac ${VERSION} (${BUILD_NUMBER})"
 xcodebuild \

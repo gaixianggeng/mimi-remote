@@ -9,6 +9,7 @@ DEVICE_NAME="${DEVICE_NAME:-iPad Pro}"
 DEVICE_ID="${DEVICE_ID:-}"
 BUNDLE_ID="${BUNDLE_ID:-com.gaixianggeng.mimi}"
 TIMEOUT_SECONDS="${TIMEOUT_SECONDS:-120}"
+# development-cache 例外：ios-dev.sh 总会传入共享缓存下的 DERIVED_DATA_PATH；默认值只出现在下方已拦截的直接调用路径。
 DERIVED_DATA_PATH="${DERIVED_DATA_PATH:-$ROOT_DIR/ios/MimiRemote/build/deploy-derived}"
 SKIP_INSTALL="${SKIP_INSTALL:-0}"
 SKIP_LAUNCH="${SKIP_LAUNCH:-0}"

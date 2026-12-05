@@ -9,5 +9,6 @@ cd "$ROOT_DIR"
 bash ./scripts/check-packaging.sh
 bash ./scripts/check-app-store-metadata.sh
 bash ./scripts/check-nightly-release.sh --check
+bash ./scripts/test-check-agent-rules.sh
 
 echo "文档静态门禁通过：安装、App Store 与 Nightly/Release 说明保持一致。"
