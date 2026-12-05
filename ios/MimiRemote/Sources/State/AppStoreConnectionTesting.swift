@@ -138,7 +138,7 @@ extension AppStore {
     /// 优先核对正在展示的端点。返回实测端点和状态版本，供线路行核对归属。
     func reconcileDeviceGateway(
         scope: ConnectionProbeScope, sessionStore: SessionStore?, probeStartedAt: ContinuousClock.Instant,
-        needsVerification: Bool
+        needsVerification: Bool, currentCredentialRejection: Error?
     ) async -> (endpoint: String, revision: UInt64)? {
         let currentEndpoint = connectionEndpoint
         guard isConfigured, connectionStatus != .testing, needsVerification || !connectionStatus.isConnected else {
@@ -148,13 +148,10 @@ extension AppStore {
         let current = (endpoint: currentEndpoint, route: activeConnectionRoute)
         let originalRouteEndpoint = activeRouteEndpoint
         var finalError: Error?
-        func routeRejected() -> Bool {
-            guard let error = finalError else { return false }
-            return acceptsCredentialInvalidation(error) || error is ConnectionProfileError || error is ProtocolCompatibilityError
-        }
+        var currentRouteRejected = currentCredentialRejection != nil
         func ownsProbe() -> Bool {
             !Task.isCancelled && scope.canVerify(self) && activeRouteEndpoint == originalRouteEndpoint
-                && (connectionStatusRevision == snapshot.revision || (connectionStatus.isConnected && routeRejected()))
+                && (connectionStatusRevision == snapshot.revision || (connectionStatus.isConnected && currentRouteRejected))
         }
 
         var candidates = [current]
@@ -175,14 +172,20 @@ extension AppStore {
                 verified = candidate
             } catch {
                 guard currentEndpoint == connectionEndpoint, !Self.isConnectionProbeCancellation(error) else { return nil }
+                var candidateError = error
+                if candidate.endpoint == currentEndpoint {
+                    candidateError = Self.preflightError(previous: currentCredentialRejection, latest: error)
+                    currentRouteRejected = currentRouteRejected || acceptsCredentialInvalidation(error)
+                        || error is ConnectionProfileError || error is ProtocolCompatibilityError
+                }
                 // 临时 loopback 的拒绝不代表已保存档案的凭据失效。
                 if candidate.route != .local || candidates.count == 1 || candidate.endpoint == endpoint {
-                    finalError = Self.preflightError(previous: finalError, latest: error)
+                    finalError = Self.preflightError(previous: finalError, latest: candidateError)
                 }
             }
             guard ownsProbe() else { return nil }
-            // 等候备用地址时，原会话仍可能收到响应。切换线路会退役它，所以在切换前再核对。
-            if verified?.endpoint != currentEndpoint, !routeRejected(), let sessionStore, let socket = sessionStore.webSocket {
+            // 备用地址的拒绝只影响该候选。切换或退役前，仍须核对当前地址在等待期间收到的响应。
+            if verified?.endpoint != currentEndpoint, !currentRouteRejected, let sessionStore, let socket = sessionStore.webSocket {
                 let receivedAt = await socket.lastPeerResponseAt
                 guard ownsProbe() else { return nil }
                 if sessionStore.webSocket === socket, sessionStore.webSocketStatus == .connected,

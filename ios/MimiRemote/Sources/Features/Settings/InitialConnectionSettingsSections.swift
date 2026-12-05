@@ -566,7 +566,6 @@ struct InitialConnectionSettingsSections: View {
             }
             guard let client = try? appStore.client() else { return nil }
             return await FallbackRouteProbe.measure(using: client, appStore: appStore)
-                .map(DeviceRouteMeasurement.fallback)
         }
     }
 

@@ -146,8 +146,12 @@ struct FallbackRouteProbe: Equatable {
     let failureMessage: String?
     var succeeded: Bool { failureMessage == nil }
 
+    static func failed(_ message: String) -> Self {
+        Self(checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: nil, failureMessage: message)
+    }
+
     @MainActor
-    static func measure(using client: AgentAPIClient, appStore: AppStore) async -> Self? {
+    static func measure(using client: AgentAPIClient, appStore: AppStore) async -> DeviceRouteMeasurement? {
         let scope = ConnectionProbeScope(appStore)
         let endpoint = appStore.connectionEndpoint
         let startedAt = Date()
@@ -155,16 +159,25 @@ struct FallbackRouteProbe: Equatable {
             _ = try await client.health(timeout: 5)
         } catch {
             guard !AppStore.isConnectionProbeCancellation(error) else { return nil }
-            return Self(checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: nil,
-                        failureMessage: error.localizedDescription)
+            return .fallback(.failed(error.localizedDescription))
         }
         let millis = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
         // health 不带凭据；查询线路前再确认一次，切换电脑后不向旧端点发送 Token。
         guard !Task.isCancelled, scope.canVerify(appStore), endpoint == appStore.connectionEndpoint else { return nil }
-        let path = try? await client.tailscaleNetworkPath(timeout: 5)
+        let path: TailscaleNetworkPathResponse?
+        do {
+            path = try await client.tailscaleNetworkPath(timeout: 5)
+        } catch {
+            guard !AppStore.isConnectionProbeCancellation(error) else { return nil }
+            // 指错主机的 DNS 也能通过公开的 health 检查。把鉴权拒绝交给候选验证，丢弃该端点的耗时。
+            if appStore.acceptsCredentialInvalidation(error) {
+                return .fallback(.failed(error.localizedDescription), credentialRejection: error)
+            }
+            path = nil
+        }
         guard !Task.isCancelled else { return nil }
-        return Self(checkedAt: Date(), pathKind: path?.kind, relayRegion: path?.relayRegion,
-                    httpMillis: millis, failureMessage: nil)
+        return .fallback(Self(checkedAt: Date(), pathKind: path?.kind, relayRegion: path?.relayRegion,
+                              httpMillis: millis, failureMessage: nil))
     }
 
     @MainActor
@@ -305,27 +318,34 @@ final class ConnectionSettingsDraft: ObservableObject {
                 measuredScope = resultScope
                 measuredRevision = result.statusRevision ?? revision
                 tailcatRouteProbe = result.diagnostic
-            case .fallback(let result):
+            case .fallback(let result, let credentialRejection):
                 guard scope.canVerify(appStore), endpoint == appStore.connectionEndpoint,
                       revision == appStore.connectionStatusRevision else { return }
-                let recoveringRoute = fallbackRouteProbe?.succeeded == false
+                let recoveringRoute = fallbackRouteProbe?.succeeded != true
                     && routeProbeProfileID == scope.host.profileID && measuredRouteGeneration == scope.routeGeneration
                 guard let verified = await appStore.reconcileDeviceGateway(
                     scope: scope, sessionStore: sessionStore, probeStartedAt: probeStartedAt,
-                    needsVerification: !result.succeeded || recoveringRoute
+                    needsVerification: !result.succeeded || recoveringRoute, currentCredentialRejection: credentialRejection
                 ) else { return }
                 @MainActor func isCurrentResult() -> Bool {
                     !Task.isCancelled && scope.canVerify(appStore) && verified.endpoint == appStore.connectionEndpoint
                         && verified.revision == appStore.connectionStatusRevision
                 }
                 guard isCurrentResult() else { return }
+                let sample: FallbackRouteProbe
                 if verified.endpoint != endpoint {
                     // 刚从 DNS 切到扫码 IP，旧地址的失败和耗时都不属于新线路。
                     fallbackRouteProbe = nil
-                    guard case let .fallback(updated)? = await measure(), isCurrentResult() else { return }
-                    fallbackRouteProbe = updated
+                    guard case let .fallback(updated, _)? = await measure(), isCurrentResult() else { return }
+                    sample = updated
                 } else {
-                    fallbackRouteProbe = result
+                    sample = result
+                }
+                // 标题和线路行采用同一次核对结论；网关或会话可用时，失败的短探测没有可展示的延迟。
+                switch appStore.connectionStatus {
+                case .connected where !sample.succeeded: fallbackRouteProbe = nil
+                case .failed(let reason): fallbackRouteProbe = .failed(reason)
+                default: fallbackRouteProbe = sample
                 }
                 measuredScope = scope
                 measuredRevision = verified.revision
@@ -557,5 +577,5 @@ struct WorkbenchSettingsPage: View {
 
 enum DeviceRouteMeasurement {
     case tailcat(TailcatPathMeasurement)
-    case fallback(FallbackRouteProbe)
+    case fallback(FallbackRouteProbe, credentialRejection: Error? = nil)
 }

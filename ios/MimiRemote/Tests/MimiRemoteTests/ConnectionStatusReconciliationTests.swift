@@ -190,7 +190,6 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
                         ))
                     }
                     return await FallbackRouteProbe.measure(using: client, appStore: store)
-                        .map(DeviceRouteMeasurement.fallback)
                 }
                 if checks == 1 {
                     XCTAssertEqual(draft.fallbackRouteProbe?.httpMillis, 17)
@@ -210,6 +209,7 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(draft.routeProbeProfileID, store.activeConnectionProfileID)
         XCTAssertEqual(ConnectionRouteFormatting.briefSummary(result), L10n.text("ui.route_probe_failed"))
         XCTAssertNil(result.httpMillis)
+        XCTAssertEqual(draft.measuredStatusRevision, store.connectionStatusRevision)
     }
 
     func testManualFallbackProbeRecoversOnlyWithVerifiedGateway() async throws {
@@ -234,6 +234,8 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(draft.fallbackRouteProbe?.succeeded, false)
         await refresh(failureMessage: nil)
         XCTAssertFalse(store.connectionStatus.isConnected, "health 成功并不能证明网关已连上")
+        XCTAssertEqual(draft.fallbackRouteProbe?.succeeded, false)
+        XCTAssertNil(draft.fallbackRouteProbe?.httpMillis)
         gatewayAvailable = true
         await refresh(failureMessage: nil)
         XCTAssertEqual(gatewayChecks, 3)
@@ -271,9 +273,13 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
             let client = AgentAPIClient(endpoint: app.connectionEndpoint, token: app.token, session: transport)
             await draft.runRouteProbe(appStore: app, sessionStore: sessions) {
                 socket.lastPeerResponseAt = .now
-                return await FallbackRouteProbe.measure(using: client, appStore: app).map(DeviceRouteMeasurement.fallback)
+                return await FallbackRouteProbe.measure(using: client, appStore: app)
             }
-            XCTAssertEqual(draft.fallbackRouteProbe?.succeeded, recovered)
+            if recovered {
+                XCTAssertNotNil(draft.fallbackRouteProbe?.httpMillis)
+            } else {
+                XCTAssertNil(draft.fallbackRouteProbe)
+            }
             XCTAssertEqual(app.connectionStatusRevision, revision)
             XCTAssertTrue(app.connectionStatus.isConnected)
             XCTAssertNil(app.lastError)
@@ -371,6 +377,124 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         }
     }
 
+    func testConnectedDNSPathRejectionRemeasuresOnlyAfterIPVerification() async throws {
+        let profile = savedDNSProfile
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [HarnessRPCStubURLProtocol.self]
+        let transport = URLSession(configuration: configuration)
+        defer {
+            transport.invalidateAndCancel()
+            HarnessRPCStubURLProtocol.reset()
+        }
+        for manual in [false, true] {
+            HarnessRPCStubURLProtocol.reset()
+            HarnessRPCStubURLProtocol.responder = { request in
+                if request.url?.path == "/healthz" {
+                    XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
+                    return (200, Data(#"{"ok":true,"version":"test"}"#.utf8))
+                }
+                XCTAssertEqual(request.url?.path, "/api/diagnostics/tailscale-path")
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer token")
+                if request.url?.host == profile.tailscaleDNSName { return (401, Data()) }
+                return (200, Data(#"{"kind":"direct","observed_at":"2026-01-01T00:00:00Z"}"#.utf8))
+            }
+            var gateways: [String] = []
+            var identities: [String] = []
+            let app = try makeDeviceStore(profile: profile, routeProbe: { endpoint, _, _ in
+                gateways.append(endpoint)
+                if endpoint == profile.preferredEndpoint {
+                    if manual { throw URLError(.timedOut) }
+                    throw AgentAPIError.credentialsInvalid(status: 401)
+                }
+            }, routeVersionProbe: { endpoint, _, _ in
+                identities.append(endpoint)
+                return VersionResponse(name: "agentd", version: "test",
+                                       installationID: endpoint == profile.endpoint ? profile.installationID : "another-mac")
+            })
+            let socket = MockWebSocketClient()
+            let sessions = SessionStore(
+                appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                webSocketFactory: { socket }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+            )
+            let running = makeSession(id: "running", projectID: "project", title: "Test", status: "running", source: "codex")
+            sessions.connectWebSocket(running)
+            socket.emitStatus(.connected)
+            try await waitForWebSocketStatus(.connected, store: sessions)
+            XCTAssertTrue(app.connectionStatus.isConnected)
+            let draft = ConnectionSettingsDraft()
+            await draft.runRouteProbe(appStore: app, sessionStore: sessions, manual: manual) {
+                if app.connectionEndpoint == profile.endpoint {
+                    XCTAssertEqual(gateways, profile.connectionCandidates)
+                    XCTAssertTrue(identities.contains(profile.endpoint))
+                    XCTAssertNil(draft.fallbackRouteProbe)
+                } else {
+                    // 旧会话仍有响应，也不能抵消这次新地址解析后的鉴权拒绝。
+                    socket.lastPeerResponseAt = .now
+                }
+                let client = AgentAPIClient(endpoint: app.connectionEndpoint, token: app.token, session: transport)
+                return await FallbackRouteProbe.measure(using: client, appStore: app)
+            }
+            let urls = HarnessRPCStubURLProtocol.recordedRequests().compactMap { $0.url?.absoluteString }
+            XCTAssertEqual(urls, profile.connectionCandidates.flatMap { [$0 + "/healthz", $0 + "/api/diagnostics/tailscale-path"] })
+            XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+            XCTAssertTrue(app.connectionStatus.isConnected)
+            XCTAssertNil(app.connectionTermination)
+            XCTAssertEqual(draft.fallbackRouteProbe?.pathKind, .direct)
+            XCTAssertNotNil(draft.fallbackRouteProbe?.httpMillis)
+            XCTAssertEqual(draft.measuredStatusRevision, app.connectionStatusRevision)
+        }
+    }
+
+    func testIPSessionResponseWhileAlternateDNSRejectsCredentialsKeepsSession() async throws {
+        let profile = savedDNSProfile
+        let dnsStarted = expectation(description: "IP 超时后开始验证备用 DNS")
+        let dnsReply = AsyncStream<Void>.makeStream()
+        var gateways: [String] = []
+        let app = try makeDeviceStore(profile: profile, routeProbe: { endpoint, _, _ in
+            gateways.append(endpoint)
+            if endpoint == profile.endpoint { throw URLError(.timedOut) }
+            dnsStarted.fulfill()
+            for await _ in dnsReply.stream { break }
+            throw AgentAPIError.credentialsInvalid(status: 401)
+        }, routeVersionProbe: { _, _, _ in
+            VersionResponse(name: "agentd", version: "test", installationID: profile.installationID)
+        })
+        app.activateConnectionRoute(.configured, endpoint: profile.endpoint)
+        let socket = MockWebSocketClient()
+        let sessions = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            webSocketFactory: { socket }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let running = makeSession(id: "running", projectID: "project", title: "Test", status: "running", source: "codex")
+        sessions.connectWebSocket(running)
+        socket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: sessions)
+        let bundle = app.runtimeBundle(endpoint: app.connectionEndpoint, token: app.token)
+        let draft = ConnectionSettingsDraft()
+        let refresh = Task {
+            await draft.runRouteProbe(appStore: app, sessionStore: sessions) {
+                .fallback(.failed(URLError(.timedOut).localizedDescription))
+            }
+        }
+        await fulfillment(of: [dnsStarted], timeout: 2)
+        XCTAssertEqual(gateways, [profile.endpoint, profile.preferredEndpoint])
+        socket.lastPeerResponseAt = .now
+        dnsReply.continuation.finish()
+        await refresh.value
+
+        XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertNil(app.connectionTermination)
+        XCTAssertNil(app.lastError)
+        XCTAssertNil(draft.fallbackRouteProbe)
+        XCTAssertEqual(draft.measuredStatusRevision, app.connectionStatusRevision)
+        XCTAssertTrue(app.activeRuntimeBundle === bundle)
+        let original = try XCTUnwrap(sessions.readyWebSocket(for: running))
+        XCTAssertTrue(original.sendInput("ping", clientMessageID: nil))
+        XCTAssertEqual(socket.sentInputs.map(\.text), ["ping"])
+        XCTAssertEqual(socket.disconnectCallCount, 0)
+    }
+
     func testDeviceRefreshRejectsWrongInstallationAndResolvesCredentialsAfterLastCandidate() async throws {
         let profile = savedDNSProfile
         for wrongInstallation in [true, false] {
@@ -402,7 +526,16 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
     func testFailedHealthCheckKeepsConnectionWhenGatewayVerifies() async throws {
         var gatewayChecks = 0
         let app = try makeConnectedLANStore { _, _, _ in gatewayChecks += 1 }
+        let sessions = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
         let draft = ConnectionSettingsDraft()
+        await draft.runRouteProbe(appStore: app) {
+            .fallback(FallbackRouteProbe(checkedAt: Date(), pathKind: .direct, relayRegion: nil,
+                                         httpMillis: 12, failureMessage: nil))
+        }
+        XCTAssertEqual(draft.fallbackRouteProbe?.httpMillis, 12)
         await draft.runRouteProbe(appStore: app) {
             .fallback(FallbackRouteProbe(
                 checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: nil,
@@ -410,9 +543,11 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
             ))
         }
         XCTAssertEqual(gatewayChecks, 1)
-        XCTAssertTrue(app.connectionStatus.isConnected)
+        let card = DeviceConnectionPresentation(appStore: app, sessionStore: sessions, phase: .settled)
+        XCTAssertEqual(card.title, L10n.text("ui.connected"))
         XCTAssertNil(app.lastError)
-        XCTAssertEqual(draft.fallbackRouteProbe?.succeeded, false)
+        XCTAssertNil(draft.fallbackRouteProbe)
+        XCTAssertEqual(draft.measuredStatusRevision, app.connectionStatusRevision)
     }
 
     func testLateFallbackFailurePreservesNewerConnectionStatus() async {
