@@ -56,7 +56,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 dnsName: "test.tail.example.ts.net", deviceName: "test", platform: .apple
             )], width: 393, height: 852, connectionStatus: .failed("HTTP 请求失败"),
             routeProbe: FallbackRouteProbe(
-                checkedAt: Date(), pathKind: .direct, relayRegion: nil, httpMillis: nil, succeeded: false
+                checkedAt: Date(), pathKind: .direct, relayRegion: nil, httpMillis: nil, failureMessage: L10n.text("ui.route_probe_failed")
             ),
             phase: .startup, named: "saved-computer-connecting"
         )
@@ -159,7 +159,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 pathKind: .derp,
                 relayRegion: nil,
                 httpMillis: 61,
-                succeeded: true
+                failureMessage: nil
             ),
             named: "connected-route-light"
         )

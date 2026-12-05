@@ -56,18 +56,9 @@ struct DeviceConnectionPresentation {
     }
 }
 
-struct DeviceRouteProbeState: Equatable {
-    let scope: ConnectionProbeScope
-    let isConnected: Bool
-    let waitsForConnection: Bool
-
-    @MainActor
-    init(appStore: AppStore, presentation: DeviceConnectionPresentation) {
-        scope = ConnectionProbeScope(appStore)
-        isConnected = presentation.status.isConnected
-        waitsForConnection = presentation.isConnecting || presentation.terminalExplanation != nil
-            || (appStore.isTailcatExperimentModeEnabled && appStore.tailcatExperimentEndpoint == nil)
-    }
+enum DeviceRouteProbeState: Equatable {
+    case fallback(ConnectionProbeScope)
+    case tailcat(ConnectionProbeScope, connected: Bool)
 }
 
 /// 设置路径放在工作台外壳中。横竖屏更换 NavigationStack 时仍能恢复同一个详情页，
@@ -152,7 +143,40 @@ struct FallbackRouteProbe: Equatable {
     let pathKind: TailscaleNetworkPathResponse.Kind?
     let relayRegion: String?
     let httpMillis: Int?
-    let succeeded: Bool
+    let failureMessage: String?
+    var succeeded: Bool { failureMessage == nil }
+
+    @MainActor
+    static func measure(using client: AgentAPIClient, appStore: AppStore) async -> Self? {
+        let scope = ConnectionProbeScope(appStore)
+        let endpoint = appStore.connectionEndpoint
+        let startedAt = Date()
+        do {
+            _ = try await client.health(timeout: 5)
+        } catch {
+            guard !AppStore.isConnectionProbeCancellation(error) else { return nil }
+            return Self(checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: nil,
+                        failureMessage: error.localizedDescription)
+        }
+        let millis = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
+        // health 不带凭据；查询线路前再确认一次，切换电脑后不向旧端点发送 Token。
+        guard !Task.isCancelled, scope.canVerify(appStore), endpoint == appStore.connectionEndpoint else { return nil }
+        let path = try? await client.tailscaleNetworkPath()
+        guard !Task.isCancelled else { return nil }
+        return Self(checkedAt: Date(), pathKind: path?.kind, relayRegion: path?.relayRegion,
+                    httpMillis: millis, failureMessage: nil)
+    }
+
+    @MainActor
+    static func pollWhileVisible(
+        interval: Duration = .seconds(30),
+        refresh: () async -> Void
+    ) async {
+        while !Task.isCancelled {
+            await refresh()
+            do { try await Task.sleep(for: interval) } catch { return }
+        }
+    }
 }
 
 /// 配对成功时若仍在全屏扫码页内展示完成态，等扫码页关闭后再执行返回或续接中转配置。
@@ -268,6 +292,7 @@ final class ConnectionSettingsDraft: ObservableObject {
             await previous?.value
             guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return }
             let revision = appStore.connectionStatusRevision
+            let endpoint = appStore.connectionEndpoint
             guard let measurement = await measure(), !Task.isCancelled else { return }
             let measuredScope: ConnectionProbeScope
             let measuredRevision: UInt64
@@ -278,9 +303,19 @@ final class ConnectionSettingsDraft: ObservableObject {
                 measuredRevision = result.statusRevision ?? revision
                 tailcatRouteProbe = result.diagnostic
             case .fallback(let result):
-                guard scope == ConnectionProbeScope(appStore) else { return }
+                guard scope.canVerify(appStore), endpoint == appStore.connectionEndpoint,
+                      revision == appStore.connectionStatusRevision else { return }
+                if let message = result.failureMessage, appStore.connectionStatus.isConnected {
+                    appStore.connectionStatus = .failed(message)
+                    appStore.lastError = message
+                } else if result.succeeded, appStore.isConfigured, !appStore.connectionStatus.isConnected,
+                          appStore.connectionStatus != .testing {
+                    // health 无需鉴权，恢复「已连接」仍要由原有的网关和主机身份校验决定。
+                    _ = await appStore.preflightConnection()
+                    guard !Task.isCancelled, scope.canVerify(appStore), endpoint == appStore.connectionEndpoint else { return }
+                }
                 measuredScope = scope
-                measuredRevision = revision
+                measuredRevision = appStore.connectionStatusRevision
                 fallbackRouteProbe = result
             }
             routeProbeProfileID = appStore.activeConnectionProfileID

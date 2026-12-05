@@ -168,7 +168,11 @@ extension AppStore {
     /// preflight 在隧道建好前留下的失败值。凭据失效等终态不能被一条迟到的连接改写。
     func markLiveConnectionEstablished() {
         guard connectionTermination == nil else { return }
-        if case .connected = connectionStatus { return }
+        if case .connected(let detail) = connectionStatus {
+            // 即使标题相同，新握手也要推进 revision，避免在途的旧探测随后发布失败。
+            connectionStatus = .connected(detail)
+            return
+        }
         connectionStatus = .connected(activeConnectionRoute.statusTitle)
         lastError = nil
     }
