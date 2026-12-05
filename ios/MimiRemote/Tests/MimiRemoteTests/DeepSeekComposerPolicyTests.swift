@@ -108,6 +108,115 @@ final class DeepSeekComposerPolicyTests: XCTestCase {
         XCTAssertEqual(overridden.options.modelProvider, official.provider)
     }
 
+    func testDraftHandoffSendsOnlyPromptUnlessUserExplicitlySelectedTheModel() async throws {
+        let project = makeProject(id: "handoff")
+        let local = makeSession(id: "local:draft", projectID: project.id, title: "Draft",
+                                status: "draft", source: "local", runtimeProvider: "deepseek")
+        var remote = makeSession(id: "remote", projectID: project.id, title: "Remote",
+                                 status: "idle", source: "deepseek", runtimeProvider: "deepseek")
+        remote.harnessModelSelection = try XCTUnwrap(HarnessModelSelection(.object([
+            "provider": .string("fixture"), "model": .string("fixture-model")
+        ])))
+        let official = CodexAppServerModelOption(id: "official-model", provider: "deepseek-official",
+                                                 runtimeProvider: "deepseek", isDefault: true)
+        let store = makeStore(client: MockSessionStoreClient(projects: [project], sessions: [remote],
+                                                              modelOptions: [official]))
+        let target = TurnSubmissionContext(
+            hostScope: store.appStore.activeHostScope, selectionLease: store.currentSelectionLease(),
+            projectID: project.id, session: remote
+        )
+        for explicitlySelected in [false, true] {
+            var options = CodexAppServerTurnOptions.default
+            DefaultModelPreferences.applyDefault(for: "deepseek", allOptions: [official], session: local, to: &options)
+            XCTAssertEqual(options.model, official.model)
+            if explicitlySelected {
+                // 即使手动点的恰好是同一个默认模型，也应保留这次选择。
+                ModelReasoningGridCatalog.applySelection(option: official, effort: nil, preservesServerDefault: false,
+                                                         fallbackRuntimeProvider: "deepseek", to: &options)
+            }
+            let localScope = ComposerDraftScopeKey.session(local.id)
+            let remoteScope = ComposerDraftScopeKey.session(remote.id)
+            store.saveComposerModelSelection(.init(options: options.sanitizedForStandardComposer()), for: localScope)
+            store.composerModelSelectionCache.migrateToRemoteSession(from: localScope, to: remoteScope,
+                                                                     projection: remote.harnessModelSelection)
+            XCTAssertNil(store.composerModelSelection(for: localScope))
+            let restored = try XCTUnwrap(store.composerModelSelection(for: remoteScope))
+            restored.apply(to: &options)
+            XCTAssertEqual(options.model, explicitlySelected ? official.model : "fixture-model")
+
+            let payload = await store.payloadResolvingRequiredModel(.init(prompt: "next", options: options),
+                                                                    submissionContext: target)
+            let requests = try await sendThroughHarness(payload, sessionID: remote.id)
+            XCTAssertEqual(requests.map(\.method), explicitlySelected
+                ? ["session/selectModel", "session/prompt"] : ["session/prompt"])
+            XCTAssertEqual(requests.last?.args?["request"]?["sessionId"]?.stringValue, remote.id)
+            if explicitlySelected {
+                XCTAssertEqual(requests.first?.args?["request"]?["provider"]?.stringValue, official.provider)
+                XCTAssertEqual(requests.first?.args?["request"]?["model"]?.stringValue, official.model)
+            }
+        }
+    }
+
+    func testInheritedPickerRequiresMatchingProviderAndModelBeforeOfferingEfforts() throws {
+        let official = CodexAppServerModelOption(id: "official-model", provider: "deepseek-official",
+                                                 runtimeProvider: "deepseek", isDefault: true,
+                                                 supportedReasoningEfforts: ["high"])
+        let fixture = CodexAppServerModelOption(id: "fixture-model", provider: "fixture",
+                                                runtimeProvider: "deepseek", supportedReasoningEfforts: ["off"])
+        let otherProvider = CodexAppServerModelOption(id: fixture.model, provider: official.provider,
+                                                      runtimeProvider: "deepseek", supportedReasoningEfforts: ["high"])
+        var options = CodexAppServerTurnOptions.default
+        options.inheritHarnessSessionModel(try XCTUnwrap(HarnessModelSelection(.object([
+            "model": .string(fixture.model), "provider": .string("fixture"), "reasoningEffort": .string("off")
+        ]))))
+        for catalog in [[official], [otherProvider]] {
+            let layout = ModelReasoningGridCatalog.layout(runtimeProvider: "deepseek", options: catalog)
+            let selected = ModelReasoningGridSelection.current(options: options, catalog: catalog, layout: layout)
+            XCTAssertNil(selected)
+            let active = layout.accessibleModel(for: selected)
+            XCTAssertNil(active)
+            XCTAssertTrue(ModelReasoningGridCatalog.visibleEfforts(for: active, layout: layout).isEmpty)
+        }
+        let catalog = [official, otherProvider, fixture]
+        let layout = ModelReasoningGridCatalog.layout(runtimeProvider: "deepseek", options: catalog)
+        let projected = try XCTUnwrap(ModelReasoningGridSelection.current(options: options, catalog: catalog, layout: layout))
+        XCTAssertEqual(layout.accessibleModel(for: projected), fixture)
+        XCTAssertFalse(projected.matches(otherProvider))
+        XCTAssertEqual(projected.effort, .off)
+
+        ModelReasoningGridCatalog.applySelection(option: official, effort: .high, preservesServerDefault: false,
+                                                 fallbackRuntimeProvider: "deepseek", to: &options)
+        let chosen = ModelReasoningGridSelection.current(options: options, catalog: catalog, layout: layout)
+        XCTAssertEqual(layout.accessibleModel(for: chosen), official)
+        XCTAssertEqual(chosen?.effort, .high)
+    }
+
+    func testAdvancedOptionsRevertedModelEditsPreserveInheritanceOnApply() throws {
+        var draft = CodexAppServerTurnOptions.default
+        draft.inheritHarnessSessionModel(try XCTUnwrap(HarnessModelSelection(.object([
+            "model": .string("fixture-model"), "provider": .string("fixture"), "reasoningEffort": .string("off")
+        ]))))
+        let opened = ComposerModelSelectionSnapshot(options: draft)
+        var current = draft
+        current.inheritHarnessSessionModel(try XCTUnwrap(HarnessModelSelection(.object([
+            "model": .string("new-model-on-mac"), "provider": .string("fixture")
+        ]))))
+        draft.model = "edited-model"
+        draft.modelProvider = "edited-provider"
+        draft.reasoningEffort = .high
+        XCTAssertEqual(AdvancedTurnOptionsSheet.optionsForApply(draft, openedWith: opened, current: current).modelSelectionPolicy,
+                       .allowUnlisted)
+        draft.model = "fixture-model"
+        draft.modelProvider = "fixture"
+        draft.reasoningEffort = .off
+        draft.baseInstructions = "keep this edit"
+        let applied = AdvancedTurnOptionsSheet.optionsForApply(draft, openedWith: opened, current: current)
+        XCTAssertEqual(applied.modelSelectionPolicy, .inheritHarnessSession)
+        XCTAssertEqual(applied.model, current.model)
+        XCTAssertEqual(applied.reasoningEffort, current.reasoningEffort)
+        XCTAssertEqual(applied.baseInstructions, draft.baseInstructions)
+    }
+
     func testIncompleteHarnessModelProjectionCannotSupplyAPartialRoute() {
         XCTAssertNil(HarnessModelSelection(nil))
         XCTAssertNil(HarnessModelSelection(.object(["model": .string("fixture-model")])))
@@ -193,6 +302,41 @@ final class DeepSeekComposerPolicyTests: XCTestCase {
         XCTAssertFalse(accepted)
         XCTAssertTrue(client.createPayloads.isEmpty)
         XCTAssertNotNil(store.errorMessage)
+    }
+
+    private func sendThroughHarness(
+        _ payload: CodexAppServerTurnPayload, sessionID: SessionID
+    ) async throws -> [HarnessRPCRequest] {
+        let rpc = FakeHarnessRPCTransport()
+        rpc.handler = { _ in .success(.object([:])) }
+        let stream = FakeHarnessStreamTransport()
+        let api = HarnessSessionAPIClient(endpoint: "http://127.0.0.1:8787", token: "fixture", rpc: rpc, stream: stream)
+        let client = try XCTUnwrap(api.makeEventClient(sessionID: sessionID) as? HarnessSessionWebSocketClient)
+        client.connect(sessionID: sessionID)
+        defer { client.disconnect() }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while stream.sentFrames.isEmpty && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .open(let streamID, HarnessWireEndpoint.sessionFollow, _)? = stream.sentFrames.first else {
+            throw HarnessTransportError.timedOut
+        }
+        stream.push(HarnessCarrierFrame(type: HarnessWireCarrier.item, streamId: streamID, value: .object([
+            "type": .string("snapshot"),
+            "header": .object(["version": .number(3), "id": .string(sessionID), "cwd": .string("/fixture"),
+                               "isSeeded": .bool(false)]),
+            "cursor": .number(0), "records": .array([]), "hasMore": .bool(false),
+            "assistantStream": .object(["revision": .number(0)])
+        ]), error: nil))
+        while client.journal?.hasOpenedSnapshot != true && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let sent = expectation(description: "Harness accepted the prompt")
+        client.onSendAccepted = { _ in sent.fulfill() }
+        XCTAssertTrue(client.sendTurn(payload, clientMessageID: "next"))
+        await fulfillment(of: [sent], timeout: 5)
+        await api.shutdownForHostSwitch()
+        return rpc.requests
     }
 
     private func makeStore(client: MockSessionStoreClient) -> SessionStore {

@@ -781,6 +781,8 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
     enum ModelSelectionPolicy: String, Codable, Hashable {
         case catalogOnly
         case allowUnlisted
+        // 草稿用本机默认值创建会话；取得远端 ID 后应改为继承。
+        case harnessDraftDefault
         case inheritHarnessSession
     }
 
@@ -955,7 +957,7 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
         sanitized.sessionStartSource = nil
         sanitized.threadSource = nil
         sanitized.collaborationMode = .default
-        if sanitized.modelSelectionPolicy != .inheritHarnessSession {
+        if sanitized.modelSelectionPolicy == .allowUnlisted {
             sanitized.modelSelectionPolicy = .catalogOnly
         }
         return sanitized

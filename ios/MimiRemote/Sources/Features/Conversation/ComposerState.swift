@@ -260,6 +260,21 @@ struct ComposerModelSelectionCache {
         snapshotsByScope[scope]
     }
 
+    mutating func migrateToRemoteSession(
+        from localScope: ComposerDraftScopeKey,
+        to remoteScope: ComposerDraftScopeKey,
+        projection: HarnessModelSelection?
+    ) {
+        guard var selection = snapshotsByScope.removeValue(forKey: localScope) else { return }
+        if selection.policy == .harnessDraftDefault {
+            // 默认模型只用于创建会话；即使远端投影尚未到达，也不能写回旧默认值。
+            var options = CodexAppServerTurnOptions.default
+            options.inheritHarnessSessionModel(projection)
+            selection = ComposerModelSelectionSnapshot(options: options)
+        }
+        snapshotsByScope[remoteScope] = selection
+    }
+
     mutating func remove(scope: ComposerDraftScopeKey) {
         snapshotsByScope.removeValue(forKey: scope)
     }
@@ -420,7 +435,11 @@ enum DefaultModelPreferences {
             options.inheritHarnessSessionModel(session.harnessModelSelection)
             return
         }
-        options.modelSelectionPolicy = .catalogOnly
+        // 找不到目录项时也记住默认值的来源，稍后的目录刷新不能算作手动选择。
+        defer {
+            options.modelSelectionPolicy = RuntimeFeatureSupport.isDeepSeek(runtimeProvider)
+                ? .harnessDraftDefault : .catalogOnly
+        }
         guard let selection = resolvedSelection(
             for: runtimeProvider,
             allOptions: allOptions,

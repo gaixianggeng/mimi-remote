@@ -111,7 +111,8 @@ struct ComposerView: View {
         // 整条链写在 body 里时，每个中间值都包着整块输入区，body 单帧在真机上约 400 KB（#869）。
         let presentedContent = composerPresentationsBox(presentedContentBox(tokens: tokens))
         let scopeObservedContent = composerScopeObserversBox(presentedContent)
-        let observedContent = composerDraftObserversBox(scopeObservedContent)
+        let draftObservedContent = composerDraftObserversBox(scopeObservedContent)
+        let observedContent = composerSessionSettingsObserversBox(draftObservedContent)
 
         return observedContent
         .onChange(of: runningTurnDeliveryContext) { _, context in
@@ -250,8 +251,10 @@ struct ComposerView: View {
             AdvancedTurnOptionsSheet(
                 options: composerState.turnOptions,
                 modelOptions: modelOptionsForMenu
-            ) { options in
-                composerState.updateTurnOptions { $0 = options }
+            ) { draft, openingSelection in
+                composerState.updateTurnOptions { current in
+                    current = AdvancedTurnOptionsSheet.optionsForApply(draft, openedWith: openingSelection, current: current)
+                }
             }
         }
         .sheet(item: $previewingAttachment) { item in
@@ -440,6 +443,11 @@ struct ComposerView: View {
             guard isPhoneDetailActive else { return }
             applyExternalDraftAppend(event)
         }
+    }
+
+    /// 单独观察会话的模型与权限，避免增加草稿修饰链的真机栈深度。
+    func composerSessionSettingsObservers(_ content: AnyView) -> some View {
+        content
         .onChange(of: selectedSessionRuntimeProviderForModelMenu) { _, _ in
             sessionStore.invalidateNativePromptSuggestion()
             // 会话 scope 的 onChange 可能稍晚到达。此时仍显示旧 Composer，不能先用新
@@ -666,10 +674,11 @@ struct ComposerView: View {
             // local:* 只是创建接口返回前的临时身份。服务端 ID 回来时迁移当前可见草稿，
             // 避免用户正在输入的追加指令和模型选择被新 scope 的默认值覆盖。
             sessionStore.saveComposerDraft(outgoingDraft, for: nextScope)
-            sessionStore.saveComposerModelSelection(outgoingModelSelection, for: nextScope)
+            sessionStore.composerModelSelectionCache.migrateToRemoteSession(
+                from: previousScope, to: nextScope, projection: sessionStore.selectedSession?.harnessModelSelection
+            )
             sessionStore.saveComposerPermissionSelection(outgoingPermissionSelection, for: nextScope)
             sessionStore.removeComposerDraft(for: previousScope)
-            sessionStore.removeComposerModelSelection(for: previousScope)
             sessionStore.removeComposerPermissionSelection(for: previousScope)
         }
         cancelVoiceInteraction(clearStatus: true)

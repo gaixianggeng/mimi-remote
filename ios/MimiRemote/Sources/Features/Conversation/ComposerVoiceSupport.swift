@@ -338,19 +338,21 @@ struct ManualSkillInputSheet: View {
 
 struct AdvancedTurnOptionsSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @State private var openingModelSelection: ComposerModelSelectionSnapshot
     @State private var draft: CodexAppServerTurnOptions
     @State private var configText: String
     @State private var outputSchemaText: String
     @State private var errorMessage: String?
 
     let modelOptions: [CodexAppServerModelOption]
-    let onSave: (CodexAppServerTurnOptions) -> Void
+    let onSave: (CodexAppServerTurnOptions, ComposerModelSelectionSnapshot) -> Void
 
     init(
         options: CodexAppServerTurnOptions,
         modelOptions: [CodexAppServerModelOption],
-        onSave: @escaping (CodexAppServerTurnOptions) -> Void
+        onSave: @escaping (CodexAppServerTurnOptions, ComposerModelSelectionSnapshot) -> Void
     ) {
+        _openingModelSelection = State(initialValue: ComposerModelSelectionSnapshot(options: options))
         _draft = State(initialValue: options)
         _configText = State(initialValue: Self.jsonText(from: options.config))
         _outputSchemaText = State(initialValue: Self.jsonText(from: options.outputSchema))
@@ -424,11 +426,6 @@ struct AdvancedTurnOptionsSheet: View {
                 }
             }
             .navigationTitle(L10n.text("ui.advanced_options"))
-            .onChange(of: ComposerModelSelectionSnapshot(options: draft)) { _, _ in
-                if draft.modelSelectionPolicy == .inheritHarnessSession {
-                    draft.modelSelectionPolicy = .allowUnlisted
-                }
-            }
             .onChange(of: draft.model) { _, _ in normalizeCatalogCapabilities() }
             .onChange(of: draft.runtimeProvider) { _, _ in normalizeCatalogCapabilities() }
             .toolbar {
@@ -513,11 +510,29 @@ struct AdvancedTurnOptionsSheet: View {
             normalizeCatalogCapabilities()
             draft.config = try parseOptionalJSON(configText, requireObject: true, label: "config")
             draft.outputSchema = try parseOptionalJSON(outputSchemaText, requireObject: false, label: "outputSchema")
-            onSave(draft)
+            onSave(draft, openingModelSelection)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    static func optionsForApply(
+        _ draft: CodexAppServerTurnOptions,
+        openedWith selection: ComposerModelSelectionSnapshot,
+        current: CodexAppServerTurnOptions
+    ) -> CodexAppServerTurnOptions {
+        guard selection.policy == .inheritHarnessSession || selection.policy == .harnessDraftDefault else {
+            return draft
+        }
+        var options = draft
+        if ComposerModelSelectionSnapshot(options: draft) == selection {
+            // 面板打开期间会话投影可能已更新；撤回编辑时保留输入框最新的模型和策略。
+            ComposerModelSelectionSnapshot(options: current).apply(to: &options)
+        } else {
+            options.modelSelectionPolicy = .allowUnlisted
+        }
+        return options
     }
 
     private func clearAdvancedOptions() {

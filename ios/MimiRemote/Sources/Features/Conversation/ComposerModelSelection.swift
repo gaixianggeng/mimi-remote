@@ -348,23 +348,11 @@ extension ComposerView {
         effectiveServiceTier.map { "\(title) · \($0.name)" } ?? title
     }
 
-    var selectedModelGridSelection: ModelReasoningGridSelection {
-        let layout = modelReasoningGridLayout
-        let selectedOption = effectiveModelID.flatMap { modelID in
-            modelOptionsForMenu.first { $0.model.caseInsensitiveCompare(modelID) == .orderedSame }
-        }
-        let option = selectedOption
-            ?? layout.model(matching: effectiveModelID)
-            ?? layout.models.first(where: \.isDefault)
-            ?? layout.models.first
-        let effort = ModelReasoningGridCatalog.normalizedVisibleEffort(
-            option: option,
-            current: composerState.turnOptions.reasoningEffort,
-            layout: layout
-        )
-        return ModelReasoningGridSelection(
-            modelID: option?.model ?? "gpt-6-astra",
-            effort: effort
+    var selectedModelGridSelection: ModelReasoningGridSelection? {
+        ModelReasoningGridSelection.current(
+            options: composerState.turnOptions,
+            catalog: modelOptionsForMenu,
+            layout: modelReasoningGridLayout
         )
     }
 
@@ -378,7 +366,7 @@ extension ComposerView {
         guard let selectedModel = effectiveModelID,
               let selectedEffort = developerModeEnabled
                   ? composerState.turnOptions.reasoningEffort
-                  : selectedModelGridSelection.effort,
+                  : selectedModelGridSelection?.effort,
               let title = ModelReasoningGridCatalog.triggerTitle(
                   for: selectedModel,
                   effort: selectedEffort,
@@ -397,7 +385,7 @@ extension ComposerView {
         guard let selectedModel = effectiveModelID,
               let selectedEffort = developerModeEnabled
                   ? composerState.turnOptions.reasoningEffort
-                  : selectedModelGridSelection.effort,
+                  : selectedModelGridSelection?.effort,
               let title = ModelReasoningGridCatalog.compactTriggerTitle(
                   for: selectedModel,
                   effort: selectedEffort,
@@ -669,6 +657,12 @@ extension ComposerView {
 
     func modelOption(matching modelID: String?) -> CodexAppServerModelOption? {
         guard let modelID else { return nil }
+        let options = composerState.turnOptions
+        if RuntimeFeatureSupport.isDeepSeek(options.runtimeProvider), let provider = options.modelProvider {
+            return modelOptionsForMenu.first {
+                $0.model.caseInsensitiveCompare(modelID) == .orderedSame && $0.provider == provider
+            }
+        }
         return modelOptionsForMenu.first {
             $0.model.caseInsensitiveCompare(modelID) == .orderedSame
         } ?? modelReasoningGridLayout.model(matching: modelID)
@@ -686,6 +680,46 @@ extension ComposerView {
     }
 }
 
+struct ModelReasoningGridSelection: Equatable {
+    let modelID: String
+    let effort: CodexAppServerReasoningEffort?
+    var provider: String? = nil
+
+    func matches(_ option: CodexAppServerModelOption) -> Bool {
+        option.model.caseInsensitiveCompare(modelID) == .orderedSame
+            && (!RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) || option.provider == provider)
+    }
+}
+
+extension ModelReasoningGridSelection {
+    init(option: CodexAppServerModelOption, effort: CodexAppServerReasoningEffort?) {
+        self.init(modelID: option.model, effort: effort,
+                  provider: RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) ? option.provider : nil)
+    }
+
+    static func current(
+        options: CodexAppServerTurnOptions,
+        catalog: [CodexAppServerModelOption],
+        layout: ModelReasoningGridLayout
+    ) -> Self? {
+        if options.modelSelectionPolicy == .inheritHarnessSession {
+            // 会话投影的 provider 和 model 一起标识路由；缺项时面板没有选中项。
+            guard let model = options.model, let provider = options.modelProvider else { return nil }
+            let projected = Self(modelID: model, effort: options.reasoningEffort, provider: provider)
+            return catalog.first(where: projected.matches).map { Self(option: $0, effort: projected.effort) }
+        }
+        let modelID = ModelReasoningGridCatalog.effectiveModelID(selectedModelID: options.model, options: catalog)
+        let option = catalog.first {
+            $0.model.caseInsensitiveCompare(modelID ?? "") == .orderedSame
+                && (layout.kind != .deepSeek || options.modelProvider == nil || $0.provider == options.modelProvider)
+        } ?? layout.model(matching: modelID) ?? layout.models.first(where: \.isDefault) ?? layout.models.first
+        guard let option else { return nil }
+        return Self(option: option, effort: ModelReasoningGridCatalog.normalizedVisibleEffort(
+            option: option, current: options.reasoningEffort, layout: layout
+        ))
+    }
+}
+
 /// 模型切换面板的展示容器：按呈现时的尺寸档位和当前输入卡形态，分别为紧凑 Sheet 和常规 iPad Popover
 /// 配置共享表面与背景承载路径，避免常规 Popover 清除自身底色后依赖宿主决定材质。
 struct ModelReasoningGridPopoverHost: View {
@@ -699,7 +733,7 @@ struct ModelReasoningGridPopoverHost: View {
 
     let options: [CodexAppServerModelOption]
     let layout: ModelReasoningGridLayout
-    let selection: ModelReasoningGridSelection
+    let selection: ModelReasoningGridSelection?
     let selectedModelID: String?
     let isRefreshing: Bool
     let selectedServiceTier: String?
