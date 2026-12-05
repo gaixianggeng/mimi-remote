@@ -24532,7 +24532,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The following assistants are available on this computer, but they’re all turned off on this device: %@."
+            "value": "The assistants on this computer are all turned off on this device: %@."
           }
         },
         "zh-Hans": {

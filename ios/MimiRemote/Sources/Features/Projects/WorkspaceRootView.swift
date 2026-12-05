@@ -174,7 +174,8 @@ enum WorkspaceSessionLoadFailureDisposition: Equatable {
 
 /// Session 首屏和 catalog/open 使用同一套明确取消分类，避免 URL transport 取消落入用户错误态。
 func workspaceSessionLoadFailureDisposition(_ error: Error) -> WorkspaceSessionLoadFailureDisposition {
-    isCancellationError(error) ? .cancelled : .failed(UserFacingError(error).message)
+    // 重试被取消后，仍在共享的请求可能以超时等传输错误收尾。
+    Task.isCancelled || isCancellationError(error) ? .cancelled : .failed(UserFacingError(error).message)
 }
 
 struct WorkspaceCatalogRefreshScope: Equatable {

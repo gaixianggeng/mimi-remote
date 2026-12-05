@@ -114,6 +114,10 @@ final class RuntimeCatalogRefreshTests: XCTestCase {
         XCTAssertEqual(recovery, .modelSettings([.claude, .deepseek]))
         let names = ["Claude Code", "DeepSeek Harness"].joined(separator: L10n.text("ui.new_session_runtime_name_separator"))
         XCTAssertEqual(recovery.message, L10n.format("ui.new_session_runtimes_disabled_locally", names))
+        XCTAssertEqual(
+            L10n.text("ui.new_session_runtimes_disabled_locally", language: .english),
+            "The assistants on this computer are all turned off on this device: %@."
+        )
         XCTAssertEqual(recovery.buttonTitle, L10n.text("ui.new_session_open_model_settings"))
         XCTAssertNil(form.createAction)
         var openedSettings = false
@@ -228,7 +232,15 @@ final class RuntimeCatalogRefreshTests: XCTestCase {
         guard case .failed = form.options else {
             return XCTFail("本机开启的 Codex 探测失败，表单应保留重试")
         }
-        XCTAssertEqual(form.store.availableRuntimeProviders, ["deepseek"])
+        XCTAssertTrue(form.options.choices.isEmpty)
+        XCTAssertNil(form.options.selection(lastRuntimeID: "codex", preferred: .codex))
+        XCTAssertNil(form.createAction)
+        let available = form.store.availableRuntimeProviders
+        XCTAssertEqual(available, ["deepseek"])
+        XCTAssertTrue(WorkspaceSessionRuntimeChoice.available(runtimeProviders: available, enabledRuntimes: form.request.enabled).isEmpty)
+        XCTAssertNil(WorkspaceSessionRuntimeChoice.codex.workspaceCreationAction(
+            availableProviders: available, enabledRuntimes: form.request.enabled
+        ) { _ in XCTFail("浏览占位不能创建 Codex 会话") })
         XCTAssertEqual(form.harness.startHostEventsCallCount, 1)
 
         client.runtimeChannelErrors = []
@@ -260,6 +272,20 @@ final class RuntimeCatalogRefreshTests: XCTestCase {
             XCTAssertEqual(workspaceSessionLoadFailureDisposition(error), .failed(UserFacingError(failure).message))
         }
         XCTAssertNil(form.store.workspaceRuntimeNotice(for: .claude))
+        XCTAssertTrue(client.requestedWorkspaceRuntimes.isEmpty)
+
+        let cancelledRetry = Task {
+            do {
+                _ = try await WorkspaceSessionPresentation.firstPage(for: key, in: form.store, restartFromFirst: true)
+                XCTFail("已取消的重试不能提交首屏")
+            } catch {
+                XCTAssertEqual(workspaceSessionLoadFailureDisposition(error), .cancelled)
+            }
+        }
+        try await form.configuration.waitUntilRequested()
+        cancelledRetry.cancel()
+        form.configuration.reply(.failure(failure))
+        await cancelledRetry.value
         XCTAssertTrue(client.requestedWorkspaceRuntimes.isEmpty)
 
         let unavailable = Task { try await WorkspaceSessionPresentation.firstPage(for: key, in: form.store, restartFromFirst: true) }
@@ -771,7 +797,7 @@ final class RuntimeCatalogRefreshTests: XCTestCase {
         let client: any SessionStoreAPIClient = sessionClient ?? CodexAppServerRuntimeRoutingSessionAPIClient(bundle: bundle)
         let store = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
                                  clientFactory: { client })
-        store.sidebarProjects = cached.projects
+        store.recentWorkspaces = cached.projects.map { AgentWorkspace(project: $0) }
         store.availableRuntimeProviders = [cachedChoice.runtimeProvider]
 
         return CreationForm(store: store, client: client, configuration: configuration, harness: harness,

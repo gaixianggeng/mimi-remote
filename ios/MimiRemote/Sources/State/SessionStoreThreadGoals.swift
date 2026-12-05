@@ -197,10 +197,23 @@ extension SessionStore {
     private func beginProbeAfterConfigurationRefresh() async throws -> RuntimeCapabilityProbe {
         let scope = appStore.activeHostScope
         let retiredThrough = runtimeCapabilityProbeHistory.retiredThrough
-        try await appStore.activeRuntimeBundle?.refreshConfiguration()
+        let config = try await appStore.activeRuntimeBundle?.readConfiguration()
         guard !Task.isCancelled, scope == appStore.activeHostScope,
               retiredThrough == runtimeCapabilityProbeHistory.retiredThrough else { throw CancellationError() }
         // 等待配置期间轮询可以提交旧快照，序号必须按实际开始读取通道的顺序分配。
+        if let config {
+            // 新配置已撤下的通道不能留给工作区「+」。即使后续健康探测抛错，
+            // 更早的轮询也不能恢复旧通道。配置与后续探测各自按取得结果的顺序生效。
+            let unavailable = RuntimeFeatureSupport.runtimeProviders.filter {
+                !AppServerRuntimeBundle.channelAvailable(runtimeProvider: $0, in: config)
+            }
+            let observations = Dictionary(uniqueKeysWithValues: unavailable.map { ($0, [RuntimeCapabilityField.availability: false]) })
+            let harnessWasAvailable = isNativeHarnessDirectoryEnabled
+            applyRuntimeCapabilityObservations(observations, probe: beginRuntimeCapabilityProbe(hostScope: scope))
+            if harnessWasAvailable != isNativeHarnessDirectoryEnabled {
+                updateNativeHarnessObservation()
+            }
+        }
         return beginRuntimeCapabilityProbe(hostScope: scope)
     }
 

@@ -594,7 +594,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 y: isFloating ? 5 : 0
             )
             .accessibilityLabel(L10n.text("ui.new_session_3da224c4"))
-            .accessibilityValue(selectedRuntime.title)
+            .accessibilityValue(selectedRuntime.title, isEnabled: create != nil)
             .accessibilityIdentifier("workspace.sessions.newSession")
 
         case .all:
