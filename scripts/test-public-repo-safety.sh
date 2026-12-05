@@ -39,6 +39,7 @@ create_repository() {
   cp scripts/check-public-repo-safety.sh "$repository/scripts/"
   chmod +x "$repository/scripts/check-public-repo-safety.sh"
   printf '#!/usr/bin/env bash\nset -euo pipefail\n' > "$repository/scripts/check-brand-identity.sh"
+  printf '#!/usr/bin/env bash\nset -euo pipefail\n' > "$repository/scripts/check-agent-rules.sh"
   printf '#!/usr/bin/env bash\nset -euo pipefail\n' > "$repository/scripts/check-pr-gate.sh"
   printf '#!/usr/bin/env bash\nset -euo pipefail\n[[ -z "${THIRD_PARTY_MARKER:-}" ]] || : > "$THIRD_PARTY_MARKER"\n' \
     > "$repository/scripts/check-third-party-notices.sh"
