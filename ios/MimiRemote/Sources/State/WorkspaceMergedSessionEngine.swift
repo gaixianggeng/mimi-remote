@@ -144,7 +144,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
     /// - 若主机探测确认某未加载流不在可用集合内且当前非加载态，标为 `.hostDisabled` 避免误报不可用横幅。
     @discardableResult
     mutating func reconcileAvailableRuntimeProviders(
-        _ availableRuntimeProviders: Set<String>
+        _ availableRuntimeProviders: Set<String>, disabled: Set<String>
     ) -> (didMutate: Bool, didReviveAnyStream: Bool) {
         guard !availableRuntimeProviders.isEmpty else {
             return (false, false)
@@ -158,7 +158,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
                 streams[runtime] = StreamState(runtime: runtime)
                 didMutate = true
                 didReviveAnyStream = true
-            } else if !isAvailable,
+            } else if disabled.contains(runtime.runtimeProvider),
                       !stream.hasLoadedAnyPage,
                       !stream.status.isHostDisabled,
                       stream.status != .loading {

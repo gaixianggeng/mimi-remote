@@ -518,6 +518,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     let workspaceSessions: [String: [AgentSession]]
     let projectPages: [String: SessionsPage]
     let workspacePages: [String: SessionsPage]
+    var workspacePageResultsByRuntime: [String: Result<SessionsPage, Error>] = [:]
     let cursorPages: [String: SessionsPage]
     let createSessionResponse: CreateSessionResponse?
     var createSessionResults: [Result<CreateSessionResponse, Error>]
@@ -1217,6 +1218,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         requestLogLock.withLock {
             requestedWorkspaceRuntimesStorage.append(runtimeProvider)
         }
+        if let result = workspacePageResultsByRuntime[runtimeProvider] { return try result.get() }
         return try await sessionsPage(workspace: workspace, cursor: cursor, limit: limit)
     }
 

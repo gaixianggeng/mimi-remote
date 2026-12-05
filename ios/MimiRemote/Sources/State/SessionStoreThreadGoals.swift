@@ -10,7 +10,7 @@ enum RuntimeCapabilityField: Hashable {
 @Observable final class RuntimeCapabilityProbeHistory {
     enum CreationProbe {
         case loading(UInt64)
-        case failed(String)
+        case failed(String?)
         case checked(since: UInt64)
     }
 
@@ -21,6 +21,7 @@ enum RuntimeCapabilityField: Hashable {
     private var lastDiagnosticsRevision: UInt64 = 0
     fileprivate var pendingConfigurationReads: Set<UInt64> = []
     fileprivate var lastConfigurationRead: UInt64 = 0
+    fileprivate var disabledByConfiguration: Set<String> = []
     fileprivate var creationResult: CreationProbe = .checked(since: 0)
 
     var creationProbe: CreationProbe {
@@ -49,6 +50,7 @@ enum RuntimeCapabilityField: Hashable {
         retiredThrough = begin()
         pendingConfigurationReads.removeAll()
         lastConfigurationRead = retiredThrough
+        disabledByConfiguration.removeAll()
         creationResult = .checked(since: 0)
         lastKnownByProvider.removeAll()
         lastAvailabilityError.removeAll()
@@ -131,17 +133,35 @@ extension SessionStore {
     }
 
     func refreshCreationRuntimeAvailability(enabledProviders: Set<String>) async throws -> Set<String> {
-        Set(try await probeCreationRuntimeAvailability(enabledProviders: enabledProviders).providers)
+        Set(try await probeConfiguredRuntimeAvailability(enabledForCreation: enabledProviders).providers)
     }
 
-    func probeCreationRuntimeAvailability(enabledProviders: Set<String>) async throws -> (revision: UInt64, providers: [String]) {
+    var confirmedDisabledListProviders: Set<String> {
+        guard case let .checked(revision) = runtimeCapabilityProbeHistory.creationProbe else { return [] }
+        return disabledListProviders(since: revision)
+    }
+
+    private func disabledListProviders(since revision: UInt64) -> Set<String> {
+        let history = runtimeCapabilityProbeHistory
+        return Set(RuntimeFeatureSupport.runtimeProviders.filter { provider in
+            !availableRuntimeProviders.contains(provider)
+                && (history.disabledByConfiguration.contains(provider) || history.hasConfirmedAvailability(since: revision, for: provider))
+        })
+    }
+
+    func refreshHostDisabledListProviders() async throws -> Set<String> {
+        let result = try await probeConfiguredRuntimeAvailability()
+        return disabledListProviders(since: result.revision)
+    }
+
+    func probeConfiguredRuntimeAvailability(enabledForCreation: Set<String>? = nil) async throws -> (revision: UInt64, providers: [String]) {
 #if DEBUG
         if isDebugWorkbenchUISeedActive { return (0, Array(availableRuntimeProviders)) }
 #endif
         let probe = try await beginProbeAfterConfigurationRefresh()
         defer { runtimeCapabilityProbeHistory.finishChannelProbe(probe.revision) }
         return try await probeSessionRuntimeAvailability(
-            using: clientFactory(), probe: probe, enabledForCreation: enabledProviders
+            using: clientFactory(), probe: probe, includeDiagnostics: true, enabledForCreation: enabledForCreation
         )
     }
 
@@ -149,6 +169,7 @@ extension SessionStore {
     private func probeSessionRuntimeAvailability(
         using client: any SessionStoreAPIClient,
         probe: RuntimeCapabilityProbe,
+        includeDiagnostics: Bool = false,
         enabledForCreation: Set<String>? = nil
     ) async throws -> (revision: UInt64, providers: [String]) {
         var observations: [String: [RuntimeCapabilityField: Bool]] = [:]
@@ -163,7 +184,7 @@ extension SessionStore {
             }
         }
         // 表单的空态沿用主机返回的登录或版本诊断。常规列表发现只读取可用性。
-        let needsDiagnostics = enabledForCreation != nil && !observations.values.contains { $0[.availability] == true }
+        let needsDiagnostics = includeDiagnostics && !observations.values.contains { $0[.availability] == true }
         let diagnostics = needsDiagnostics ? await client.runtimeChannelDiagnostics() : nil
         guard isCurrentRuntimeCapabilityProbe(probe) else { throw CancellationError() }
         let harnessWasAvailable = isNativeHarnessDirectoryEnabled
@@ -177,12 +198,12 @@ extension SessionStore {
             runtimeCapabilityProbeHistory.hasConfirmedAvailability(since: probe.revision, for: $0)
         }
         let available = confirmed.filter { availableRuntimeProviders.contains($0) }
-        let unresolved = RuntimeFeatureSupport.runtimeProviders.filter { !confirmed.contains($0) }
-        if let enabledForCreation, enabledForCreation.isDisjoint(with: available),
-           let error = unresolved.filter(enabledForCreation.contains).compactMap({ errors[$0] }).first {
-            throw error
+        if let enabledForCreation {
+            let unresolved = RuntimeFeatureSupport.runtimeProviders.filter { !confirmed.contains($0) }
+            if enabledForCreation.isDisjoint(with: available),
+               let error = unresolved.filter(enabledForCreation.contains).compactMap({ errors[$0] }).first { throw error }
+            if available.isEmpty, let error = unresolved.compactMap({ errors[$0] }).first { throw error }
         }
-        if available.isEmpty, let error = unresolved.compactMap({ errors[$0] }).first { throw error }
         return (probe.revision, available)
     }
 
@@ -261,13 +282,16 @@ extension SessionStore {
         defer { history.pendingConfigurationReads.remove(read.revision) }
         let config: CodexAppServerConfigResponse?
         do {
-            config = try await appStore.activeRuntimeBundle?.readConfiguration()
+            config = try await appStore.activeRuntimeBundle?.readConfigurationCheckingGeneration()
         } catch {
             guard isCurrentRuntimeCapabilityProbe(read) else { throw CancellationError() }
-            if !isCancellationError(error), history.lastConfigurationRead < read.revision {
+            let invalidated = error is AppServerRuntimeBundle.ConfigurationInvalidated
+            if (invalidated || !isCancellationError(error)), history.lastConfigurationRead < read.revision {
                 history.lastConfigurationRead = read.revision
-                history.creationResult = .failed(UserFacingError(error).message)
+                // 同主机连接换代时保留浏览缓存，只有下一次全量读取成功才能重新授权创建。
+                history.creationResult = .failed(invalidated ? nil : UserFacingError(error).message)
             }
+            if invalidated { throw CancellationError() }
             throw error
         }
         guard isCurrentRuntimeCapabilityProbe(read) else { throw CancellationError() }
@@ -278,12 +302,14 @@ extension SessionStore {
         }
         history.lastConfigurationRead = read.revision
         // 等待配置期间轮询可以提交旧快照，序号必须按实际开始读取通道的顺序分配。
+        history.disabledByConfiguration.removeAll()
         if let config {
             // 新配置已撤下的通道不能留给工作区「+」。即使后续健康探测抛错，
             // 更早的轮询也不能恢复旧通道。配置与后续探测各自按取得结果的顺序生效。
             let unavailable = RuntimeFeatureSupport.runtimeProviders.filter {
                 !AppServerRuntimeBundle.channelAvailable(runtimeProvider: $0, in: config)
             }
+            history.disabledByConfiguration = Set(unavailable)
             let observations = Dictionary(uniqueKeysWithValues: unavailable.map { ($0, [RuntimeCapabilityField.availability: false]) })
             let harnessWasAvailable = isNativeHarnessDirectoryEnabled
             applyRuntimeCapabilityObservations(observations, probe: beginRuntimeCapabilityProbe(hostScope: scope))

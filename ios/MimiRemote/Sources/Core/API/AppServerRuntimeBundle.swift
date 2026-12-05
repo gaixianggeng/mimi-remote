@@ -405,11 +405,17 @@ final class AppServerRuntimeBundle {
     }
 
     @discardableResult
-    func readConfiguration() async throws -> CodexAppServerConfigResponse {
-        try await refreshConfigurationSnapshot(preferCodex: false)
+    func readConfiguration(preferCodex: Bool = false) async throws -> CodexAppServerConfigResponse {
+        do {
+            return try await readConfigurationCheckingGeneration(preferCodex: preferCodex)
+        } catch is ConfigurationInvalidated {
+            throw CancellationError()
+        }
     }
 
-    private func refreshConfigurationSnapshot(preferCodex: Bool) async throws -> CodexAppServerConfigResponse {
+    struct ConfigurationInvalidated: Error {}
+
+    func readConfigurationCheckingGeneration(preferCodex: Bool = false) async throws -> CodexAppServerConfigResponse {
         let refresh = try startConfigRefresh(preferCodex: preferCodex)
         if preferCodex || !refresh.prefersCodex {
             return try await configurationResult(refresh)
@@ -453,8 +459,9 @@ final class AppServerRuntimeBundle {
     }
 
     private func checkConfigBasis(_ basis: ConfigGeneration) async throws {
-        guard await currentConfigGeneration() == basis,
-              configLock.withLock({ !isRetired }), !Task.isCancelled else { throw CancellationError() }
+        try Task.checkCancellation()
+        guard await currentConfigGeneration() == basis else { throw ConfigurationInvalidated() }
+        guard configLock.withLock({ !isRetired }), !Task.isCancelled else { throw CancellationError() }
     }
 
     private func fetchConfiguration(preferCodex: Bool) async throws -> ConfigRefreshResult {
@@ -474,7 +481,7 @@ final class AppServerRuntimeBundle {
         for provider in providers {
             guard let runtime = appServerRuntimes[provider], let generation = basis.sequences[provider],
                   await runtime.installConfigSnapshot(snapshot, ifGenerationMatches: generation) else {
-                throw CancellationError()
+                throw ConfigurationInvalidated()
             }
         }
         try await checkConfigBasis(basis)
@@ -496,7 +503,7 @@ final class AppServerRuntimeBundle {
         } else if let cached = await codex.configSnapshot(), cached.configScope == "codex" {
             config = cached
         } else {
-            config = try await refreshConfigurationSnapshot(preferCodex: true)
+            config = try await readConfiguration(preferCodex: true)
         }
         try Task.checkCancellation()
         guard configLock.withLock({ !isRetired }) else { throw CancellationError() }

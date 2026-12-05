@@ -506,7 +506,10 @@ final class NewSessionRuntimeForm {
         func createAction(in store: SessionStore, project: AgentProject?, selectedRuntimeID: String) -> (() async -> Void)? {
             guard let project,
                   let choice = choices.first(where: { $0.rawValue == selectedRuntimeID }) ?? choices.first else { return nil }
-            return { await store.startNewSession(in: project, runtimeProvider: choice.runtimeProvider) }
+            return {
+                guard store.creationRuntimeProviders.contains(choice.runtimeProvider) else { return }
+                await store.startNewSession(in: project, runtimeProvider: choice.runtimeProvider)
+            }
         }
     }
 
@@ -534,7 +537,7 @@ final class NewSessionRuntimeForm {
         let providers: ProbeResult
         do {
             let enabledProviders = Set(request.enabled.map(\.runtimeProvider))
-            let probe = try await store.probeCreationRuntimeAvailability(enabledProviders: enabledProviders)
+            let probe = try await store.probeConfiguredRuntimeAvailability(enabledForCreation: enabledProviders)
             providers = .confirmed(since: probe.revision)
         } catch where isCancellationError(error) {
             // 配置换代也会取消底层请求。页面还在时恢复同一表单，首次探测则保留原有重试按钮。
