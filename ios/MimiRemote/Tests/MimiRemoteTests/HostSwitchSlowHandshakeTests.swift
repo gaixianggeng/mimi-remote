@@ -7,6 +7,41 @@ import XCTest
 /// 用例走真实的切换预热（version + config + 网关 initialize），只把 REST 与网关传输换成假主机。
 @MainActor
 final class HostSwitchSlowHandshakeTests: XCTestCase {
+    func testExternalLinkSwitchesAwayFromRunningTurnAndRestoresOriginalWorkspace() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "RunningTurnExternalLink")
+        defer { fixture.tearDown() }
+        let store = fixture.store
+        XCTAssertEqual(store.selectedSessionID, FakeHost.a.sessionID)
+        XCTAssertTrue(FakeHost.a.session.isRunning)
+        let url = try XCTUnwrap(URL(string: "mimiremote://pair?endpoint=\(FakeHost.b.endpoint)&token=token-b"))
+        await store.openPairingLink(url)
+        XCTAssertEqual(fixture.appStore.activeConnectionProfileID, FakeHost.b.profileID)
+        XCTAssertEqual(store.projects.map(\.id), [FakeHost.b.project.id])
+        XCTAssertEqual(store.hostSwitchNotice?.previous?.profileID, FakeHost.a.profileID)
+        XCTAssertFalse(store.sessions.contains { $0.id == FakeHost.a.sessionID })
+
+        _ = try await store.switchConnectionProfile(id: FakeHost.a.profileID) { _ in }
+        _ = await store.refreshAfterConnectionCommit(maxWait: 10)
+        XCTAssertEqual(store.projects.map(\.id), [FakeHost.a.project.id])
+        XCTAssertTrue(store.sessions.contains { $0.id == FakeHost.a.sessionID && $0.isRunning })
+    }
+
+    func testLinkRejectsTargetRevisionChangedDuringGatewayWarmup() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "ExternalLinkStaleTarget")
+        defer { fixture.tearDown() }
+        fixture.gateway.setBehavior(.b, FakeHostBehavior(initializeDelay: 0.4))
+        let url = try XCTUnwrap(URL(string: "mimiremote://pair?endpoint=\(FakeHost.b.endpoint)&token=replacement"))
+        let opening = Task { await fixture.store.openPairingLink(url) }
+        try await waitUntil { fixture.gateway.connectCount(.b) > 0 }
+        _ = try fixture.appStore.renameConnectionProfile(id: FakeHost.b.profileID, displayName: "Renamed")
+        await opening.value
+        XCTAssertEqual(fixture.appStore.activeConnectionProfileID, FakeHost.a.profileID)
+        XCTAssertEqual(fixture.store.pairingSwitchFailure?.failure.targetProfileID, FakeHost.b.profileID)
+        XCTAssertEqual(fixture.appStore.connectionProfiles.first { $0.id == FakeHost.b.profileID }?.displayName, "Renamed")
+        let savedToken = try await fixture.appStore.credentialVault.token(for: FakeHost.b.profileID)
+        XCTAssertEqual(savedToken, "token-b")
+    }
+
     func testSlowHostHandshakeDoesNotBlockSwitchingToAnotherHost() async throws {
         let fixture = try await makeHostSwitchFixture(testName: "SupersedeSlowHost")
         defer { fixture.tearDown() }

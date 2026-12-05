@@ -344,6 +344,9 @@ struct InitialConnectionSettingsSections: View {
                 sessionStore.pairingLinkAttempt = .idle
             }
         }
+        .onChange(of: sessionStore.connectionSwitchTargetProfileID) { _, id in
+            if id != nil { draft.hostSwitchFailure = nil }
+        }
         .onChange(of: appStore.activeConnectionProfileID) { _, _ in
             loadInitialConnectionIfNeeded()
         }
@@ -356,7 +359,10 @@ struct InitialConnectionSettingsSections: View {
         .onDisappear {
             copyConnectionTask?.cancel()
             copyFeedbackTask?.cancel()
-            if mode == .deviceHome { draft.hostSwitchFailure = nil }
+            if mode == .deviceHome {
+                draft.hostSwitchFailure = nil
+                if sessionStore.pairingSwitchFailure?.retryURL == nil { sessionStore.pairingSwitchFailure = nil }
+            }
         }
         .task {
             // 根启动任务负责自动配对和提交；这里与它复用同一个探测 Task，只更新设置页提示，
@@ -589,12 +595,17 @@ struct InitialConnectionSettingsSections: View {
             showsDivider: !ownsPresentation
         )
 
+        let switchFailure = sessionStore.pairingSwitchFailure?.failure ?? draft.hostSwitchFailure
         let rows = Group {
             ForEach(items) { item in
                 otherComputerRow(item)
-                if let failure = draft.hostSwitchFailure, failure.targetProfileID == item.id {
+                if let failure = switchFailure, failure.targetProfileID == item.id {
                     HostSwitchFailureInlineRow(failure: failure)
                 }
+            }
+            // 新安装在提交前没有已保存行；验证失败仍用同一条设置页内联反馈。
+            if let failure = switchFailure, !items.contains(where: { $0.id == failure.targetProfileID }) {
+                HostSwitchFailureInlineRow(failure: failure)
             }
             if sessionStore.isConnectionSwitchInProgress {
                 Button {
@@ -770,10 +781,12 @@ struct InitialConnectionSettingsSections: View {
     ) -> Text {
         let tokens = themeStore.tokens(for: colorScheme)
         let stateText = Text(state).foregroundStyle(stateTint)
-        guard let platformName = item.profile.hostPlatform.displayName else {
-            return stateText
+        var details = [item.profile.hostPlatform.displayName].compactMap { $0 }
+        if appStore.connectionProfiles.contains(where: { $0.id != item.id && $0.displayName == item.profile.displayName }) {
+            details.append(HostSwitchConnectionMethod.forHostSwitch(profile: item.profile).displayTitle)
         }
-        return Text("\(platformName) · ").foregroundStyle(tokens.secondaryText) + stateText
+        guard !details.isEmpty else { return stateText }
+        return Text(details.joined(separator: " · ") + " · ").foregroundStyle(tokens.secondaryText) + stateText
     }
 
     /// 重命名、查看连接信息和移除都属于低频管理动作，收进「更多」而不是摆在行里。

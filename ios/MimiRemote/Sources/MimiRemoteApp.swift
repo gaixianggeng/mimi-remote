@@ -669,7 +669,9 @@ struct MimiRemoteApp: App {
                         return
                     }
                     Task { @MainActor in
-                        await sessionStore.openPairingLink(url)
+                        await sessionStore.openPairingLink(
+                            url, hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement
+                        )
                     }
                 }
         }

@@ -144,6 +144,10 @@ struct TailcatPairingLink: Equatable {
         managedMacInstallationID != nil && managedMacTailcatPublicKey != nil && managedPairTailcatPublicKey != nil
     }
 
+    func usesManagedAuthorization(requiresManaged: Bool) -> Bool {
+        requiresManaged || (isManagedPairing && freePairAddress == nil)
+    }
+
     @MainActor
     static func parse(_ url: URL) throws -> TailcatPairingLink? {
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -388,6 +392,92 @@ extension AppStore {
     ) async throws -> VersionResponse {
         try await AgentAPIClient(endpoint: endpoint, token: token, session: session)
             .version(timeout: min(timeout, 2))
+    }
+
+    func resolveProfileTarget(
+        _ selection: ConnectionProfileSelection, version: VersionResponse
+    ) throws -> (target: PreparedConnectionProfileTarget, installationID: String) {
+        guard let installationID = Self.normalizedInstallationID(version.installationID) else {
+            throw ConnectionProfileError.installationIdentityRequired
+        }
+        switch selection {
+        case .specified(let target):
+            try validateCandidateInstallationIdentity(installationID, target: target)
+            return (target, installationID)
+        case .pairingLink(let newID, let didResolve):
+            // 地址、名称都可能复用。未绑定身份的旧档案只能通过显式修复认领。
+            let saved = connectionProfiles.first { Self.normalizedInstallationID($0.installationID) == installationID }
+            if let saved {
+                try rejectDuplicateInstallation(installationID, excludingProfileID: saved.id)
+                didResolve(saved.id, saved.displayName)
+                return (.existingProfile(id: saved.id), installationID)
+            }
+            didResolve(newID, version.deviceName ?? version.tailscaleDeviceName)
+            return (.newProfile(id: newID, displayName: ""), installationID)
+        }
+    }
+
+    private func validateCandidateInstallationIdentity(
+        _ installationID: String,
+        target: PreparedConnectionProfileTarget
+    ) throws {
+        switch target {
+        case .existingProfile(let id):
+            guard let profile = connectionProfiles.first(where: { $0.id == id }) else {
+                throw ConnectionProfileError.notFound
+            }
+            try Self.validateInstallationIdentity(
+                actual: installationID,
+                expected: profile.installationID,
+                profileName: profile.displayName
+            )
+            try rejectDuplicateInstallation(
+                installationID,
+                excludingProfileID: profile.id
+            )
+        case .newProfile(let id, _):
+            try rejectDuplicateInstallation(installationID, excludingProfileID: id)
+        case .currentOrNew:
+            if let activeConnectionProfile {
+                try Self.validateInstallationIdentity(
+                    actual: installationID,
+                    expected: activeConnectionProfile.installationID,
+                    profileName: activeConnectionProfile.displayName
+                )
+                try rejectDuplicateInstallation(
+                    installationID,
+                    excludingProfileID: activeConnectionProfile.id
+                )
+            } else {
+                try rejectDuplicateInstallation(installationID, excludingProfileID: nil)
+            }
+        }
+    }
+
+    func rejectDuplicateInstallation(
+        _ installationID: String?,
+        excludingProfileID: String?
+    ) throws {
+        guard let installationID,
+              let duplicate = connectionProfiles.first(where: {
+                  $0.id != excludingProfileID && Self.normalizedInstallationID($0.installationID) == installationID
+              }) else {
+            return
+        }
+        throw ConnectionProfileError.duplicateInstallation(profileName: duplicate.displayName)
+    }
+
+    static func validateInstallationIdentity(
+        actual: String?,
+        expected: String?,
+        profileName: String
+    ) throws {
+        guard let expected = normalizedInstallationID(expected) else {
+            return
+        }
+        guard normalizedInstallationID(actual) == expected else {
+            throw ConnectionProfileError.installationIdentityMismatch(profileName: profileName)
+        }
     }
 
     func validateConnectionCandidateIdentityAndRefreshHostMetadata(
@@ -1212,6 +1302,18 @@ enum HostSwitchConnectionMethod: Equatable, Hashable {
             return
         }
         self.init(route: preparedRoute.profileRoute)
+    }
+
+    /// 系统链接可能是本机直连，也可能选择了以后开通 Mimi、这次先走免费隧道。
+    @MainActor
+    static func forPairingLink(_ url: URL, route: ConnectionProfileRoute?) -> (route: ConnectionProfileRoute?, method: Self) {
+        if let link = try? TailcatPairingLink.parse(url) {
+            let attempted: ConnectionProfileRoute = link.usesManagedAuthorization(requiresManaged: false) ? .managedTailcat : .customTailcat
+            return (attempted, Self(route: attempted))
+        }
+        let endpoint = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "endpoint" }?.value
+        if route == .lan, let endpoint, isDirectLoopbackEndpoint(endpoint) { return (route, .local) }
+        return (route, Self(route: route))
     }
 
     static func forHostSwitch(profile: ConnectionProfile?) -> HostSwitchConnectionMethod {

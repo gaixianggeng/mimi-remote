@@ -136,6 +136,35 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         capture("unavailable-device")
     }
 
+    func testExternalPairingFailureUsesInlineSwitchFeedbackAndKeepsCurrentComputer() throws {
+        app.open(try expiredPairingLink())
+        let row = element("settings.connection.error")
+        scrollTo(row)
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertTrue(row.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "Demo Mac Studio")).firstMatch.exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        XCTAssertTrue(element("settings.profile.switch.debug-store-secondary").exists)
+        XCTAssertFalse(element("settings.profile.switch.debug-store-primary").exists)
+        capture("external-pairing-switch-failure")
+    }
+
+    func testExternalPairingFailureUsesMenuAlertOutsideDevices() throws {
+        openMe()
+        app.open(try expiredPairingLink())
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 10))
+        XCTAssertTrue(alert.buttons["重试"].exists)
+        alert.buttons["管理连接"].tap()
+        let row = element("settings.connection.error")
+        scrollTo(row)
+        XCTAssertTrue(row.waitForExistence(timeout: 10))
+        XCTAssertTrue(element("settings.profile.debug-store-primary").exists)
+    }
+
+    private func expiredPairingLink() throws -> URL {
+        try XCTUnwrap(URL(string: "mimiremote://pair?endpoint=http%3A%2F%2F100.64.0.10%3A8787&issued_at=2020-01-01T00%3A00%3A00Z&expires_at=2020-01-01T00%3A10%3A00Z&pair_sig=fixture"))
+    }
+
     func testSwitchFailureDoesNotReplaceAddComputerFeedback() throws {
         let previousClipboardItems = UIPasteboard.general.items
         defer { UIPasteboard.general.items = previousClipboardItems }
@@ -541,5 +570,86 @@ final class DeviceSettingsNavigationUITests: XCTestCase {
         attachment.name = "gh400-\(name)"
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+}
+
+/// 两套隔离的 agentd 使用同一设备名，各自提供一个不同的工作区。测试运行器传入可重复使用的测试链接。
+@MainActor
+final class ExternalPairingWorkspaceUITests: XCTestCase {
+    func testSystemLinksSwitchSameNameComputersAndRestoreTheirWorkspaces() throws {
+        let fixture = ProcessInfo.processInfo.environment
+        guard let a = fixture["MIMI_TEST_PAIRING_URL_A"].flatMap(URL.init(string:)),
+              let b = fixture["MIMI_TEST_PAIRING_URL_B"].flatMap(URL.init(string:)),
+              let workspaceA = fixture["MIMI_TEST_WORKSPACE_ID_A"],
+              let workspaceB = fixture["MIMI_TEST_WORKSPACE_ID_B"] else {
+            throw XCTSkip("需要两台同名测试电脑的配对链接和工作区 ID")
+        }
+        XCTAssertNotEqual(workspaceA, workspaceB)
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["--debug-open-devices", "-app.language", "zh-Hans"]
+        app.launch()
+        defer { app.terminate() }
+
+        func element(_ identifier: String) -> XCUIElement {
+            app.descendants(matching: .any).matching(identifier: identifier).firstMatch
+        }
+        func selectTab(_ id: String, label: String) {
+            let sidebar = element("sidebar.\(id)")
+            let compact = element("compactTab.\(id)")
+            let buttons = [sidebar, compact, app.buttons[label].firstMatch]
+            let available = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                buttons.contains { $0.exists && $0.isHittable }
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [available], timeout: 20), .completed)
+            buttons.first { $0.exists && $0.isHittable }?.tap()
+        }
+        let profileRows = app.descendants(matching: .any).matching(
+            NSPredicate(format: "identifier MATCHES %@", "settings[.]profile[.][A-Fa-f0-9-]{36}")
+        )
+        func currentProfile() throws -> XCUIElement {
+            try XCTUnwrap(profileRows.allElementsBoundByIndex.first {
+                let switchID = $0.identifier.replacingOccurrences(of: "settings.profile.", with: "settings.profile.switch.")
+                return !element(switchID).exists
+            })
+        }
+        func verifyWorkspace(_ id: String, other: String, open: Bool = false) {
+            selectTab("workspaces", label: "工作区")
+            let card = element("workspace.card.\(id)")
+            XCTAssertTrue(card.waitForExistence(timeout: 20))
+            XCTAssertFalse(element("workspace.card.\(other)").exists)
+            if open { card.tap() }
+            selectTab("devices", label: "设备")
+        }
+
+        app.open(a)
+        selectTab("devices", label: "设备")
+        XCTAssertTrue(profileRows.firstMatch.waitForExistence(timeout: 20))
+        verifyWorkspace(workspaceA, other: workspaceB)
+        let rowA = try currentProfile()
+        let idA = rowA.identifier
+        let name = rowA.staticTexts.firstMatch.label
+        let switchA = element(idA.replacingOccurrences(of: "settings.profile.", with: "settings.profile.switch."))
+        app.open(b)
+        XCTAssertTrue(switchA.waitForExistence(timeout: 20))
+        XCTAssertEqual(profileRows.count, 2)
+        let rowB = try currentProfile()
+        let idB = rowB.identifier
+        XCTAssertNotEqual(idA, idB)
+        XCTAssertEqual(rowB.staticTexts.firstMatch.label, name)
+        XCTAssertFalse(element("settings.connection.error").exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        verifyWorkspace(workspaceB, other: workspaceA)
+        switchA.tap()
+        XCTAssertTrue(switchA.waitForNonExistence(timeout: 20))
+        verifyWorkspace(workspaceA, other: workspaceB, open: true)
+        app.open(b)
+        XCTAssertTrue(switchA.waitForExistence(timeout: 20))
+        XCTAssertEqual(try currentProfile().identifier, idB)
+        XCTAssertEqual(profileRows.count, 2)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "same-name-computers-after-reopening"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
     }
 }

@@ -715,6 +715,12 @@ enum ConnectionProfileError: LocalizedError, Equatable {
     }
 }
 
+/// 系统链接先验证安装身份，再通知切换界面目标是谁。预热和提交只接受解析后的档案目标。
+enum ConnectionProfileSelection {
+    case specified(PreparedConnectionProfileTarget)
+    case pairingLink(newProfileID: String, didResolve: (_ profileID: String, _ name: String?) -> Void)
+}
+
 enum PreparedConnectionProfileTarget: Equatable {
     case currentOrNew(displayName: String?)
     case newProfile(id: String, displayName: String)

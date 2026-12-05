@@ -135,7 +135,7 @@ final class TailscaleStableHostnameTests: XCTestCase {
             activeEndpoint: "http://127.0.0.1:28787",
             tailcatAddress: "tailcat:stable-address",
             token: "tailcat-token",
-            profileTarget: .currentOrNew(displayName: nil)
+            selection: .specified(.currentOrNew(displayName: nil))
         )
 
         let probedEndpoints = await recorder.endpoints()
@@ -347,7 +347,7 @@ final class TailscaleStableHostnameTests: XCTestCase {
         let prepared = try await store.prepareConnectionSettings(
             endpoint: "http://192.168.1.20:8787",
             token: "lan-token",
-            profileTarget: .newProfile(id: "lan-mac", displayName: ""),
+            selection: .specified(.newProfile(id: "lan-mac", displayName: "")),
             hostDeviceName: "工作室的 Mac Studio"
         )
         _ = try await store.commitConnectionSettings(prepared)
@@ -370,7 +370,7 @@ final class TailscaleStableHostnameTests: XCTestCase {
         let prepared = try await store.prepareConnectionSettings(
             endpoint: "http://192.168.1.20:8787",
             token: "lan-token",
-            profileTarget: .newProfile(id: "lan-mac", displayName: "书房电脑"),
+            selection: .specified(.newProfile(id: "lan-mac", displayName: "书房电脑")),
             hostDeviceName: "工作室的 Mac Studio"
         )
         _ = try await store.commitConnectionSettings(prepared)
@@ -394,7 +394,7 @@ final class TailscaleStableHostnameTests: XCTestCase {
         let prepared = try await store.prepareConnectionSettings(
             endpoint: "http://127.0.0.1:8787",
             token: "local-token",
-            profileTarget: .currentOrNew(displayName: L10n.text("ui.this_mac")),
+            selection: .specified(.currentOrNew(displayName: L10n.text("ui.this_mac"))),
             hostDeviceName: "工作室的 Mac Studio",
             adoptsHostDeviceName: false
         )

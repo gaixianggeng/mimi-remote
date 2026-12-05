@@ -83,21 +83,10 @@ struct HostSwitcherMenu: View {
                 hostStatusStore.refreshIfNeeded(appStore: appStore, sessionStore: sessionStore)
             }
             .accessibilityIdentifier(accessibilityIdentifier)
-            .alert(
-                switchFailure?.title ?? L10n.text("ui.switch_failed"),
-                isPresented: errorPresentation,
-                presenting: switchFailure
-            ) { failure in
-                Button(L10n.text("ui.retry")) {
-                    switchToProfile(failure.targetProfileID)
-                }
-                Button(L10n.text("ui.manage_connections")) {
-                    manageConnections()
-                }
-                Button(L10n.text("ui.got_it"), role: .cancel) {}
-            } message: { failure in
-                Text(failure.alertMessage)
-            }
+            .hostSwitchFailureAlert(
+                switchFailure, isPresented: errorPresentation,
+                retry: { switchToProfile($0.targetProfileID) }, manageConnections: manageConnections
+            )
     }
 
     @ViewBuilder
@@ -428,6 +417,56 @@ struct HostSwitcherMenu: View {
                 )
             }
         }
+    }
+}
+
+extension View {
+    func hostSwitchFailureAlert(
+        _ failure: HostSwitchFailure?, isPresented: Binding<Bool>,
+        retry: @escaping (HostSwitchFailure) -> Void, manageConnections: @escaping () -> Void
+    ) -> some View {
+        alert(
+            failure?.title ?? L10n.text("ui.switch_failed"), isPresented: isPresented, presenting: failure
+        ) { failure in
+            Button(L10n.text("ui.retry")) { retry(failure) }
+            Button(L10n.text("ui.manage_connections"), action: manageConnections)
+            Button(L10n.text("ui.got_it"), role: .cancel) {}
+        } message: { failure in
+            Text(failure.alertMessage)
+        }
+    }
+}
+
+/// URL 可以从任意页面进入。只有前台呈现宿主弹菜单的 Alert；设备首页直接显示同一份错误。
+struct PairingLinkSwitchFeedback: ViewModifier {
+    @EnvironmentObject private var sessionStore: SessionStore
+    @EnvironmentObject private var entitlementStore: ManagedConnectionEntitlementStore
+    var isActive = true
+    var showsInline = false
+    let manageConnections: () -> Void
+
+    func body(content: Content) -> some View {
+        let pending = sessionStore.pairingSwitchFailure
+        content.hostSwitchFailureAlert(
+            pending?.failure,
+            isPresented: Binding(
+                get: { isActive && !showsInline && pending?.retryURL != nil },
+                set: { if !$0 { consumeLink(pending) } }
+            ),
+            retry: { _ in
+                guard let url = pending?.retryURL else { return }
+                Task { await sessionStore.openPairingLink(url, hasActiveMimiEntitlement: entitlementStore.hasActiveEntitlement) }
+            },
+            manageConnections: manageConnections
+        )
+        .onChange(of: isActive && showsInline ? pending?.id : nil, initial: true) { _, id in
+            if id != nil { consumeLink(pending) }
+        }
+    }
+
+    private func consumeLink(_ pending: PairingSwitchFailure?) {
+        guard let pending, sessionStore.pairingSwitchFailure?.id == pending.id, pending.retryURL != nil else { return }
+        sessionStore.pairingSwitchFailure?.retryURL = nil
     }
 }
 

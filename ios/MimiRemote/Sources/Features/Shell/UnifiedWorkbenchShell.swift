@@ -114,6 +114,10 @@ struct UnifiedWorkbenchShell: View {
                         presentation: presentation,
                         layout: layout
                     )
+                    .modifier(PairingLinkSwitchFeedback {
+                        dismissSheet()
+                        openConnectionSettings(layout: layout)
+                    })
                 case .settings:
                     SettingsView(
                         isInitialSetup: false,
@@ -125,6 +129,14 @@ struct UnifiedWorkbenchShell: View {
                     )
                 }
             }
+            .modifier(PairingLinkSwitchFeedback(
+                isActive: sheetPresentationState.presentation == nil && !isSessionJumpPanelPresented,
+                showsInline: navigationState.selection == .devices && settingsNavigation.devicePath.isEmpty,
+                manageConnections: {
+                    settingsNavigation.devicePath = []
+                    openConnectionSettings(layout: layout)
+                }
+            ))
             .focusedSceneValue(\.workbenchCommands, keyboardCommandActions(layout: layout))
             .onChange(of: settingsModalIsPresented, initial: true) { _, presented in
                 // 旧版 iPadOS 会随窗口宽度更换底栏宿主，扫码或重命名期间沿用呈现时的布局。
@@ -137,6 +149,10 @@ struct UnifiedWorkbenchShell: View {
                     onOpen: { openSession($0, source: .sessions, layout: layout) }
                 )
                 .environmentObject(themeStore)
+                .modifier(PairingLinkSwitchFeedback {
+                    isSessionJumpPanelPresented = false
+                    openConnectionSettings(layout: layout)
+                })
             }
             .onAppear {
                 lastCompactNavigation = layout.usesCompactNavigation
