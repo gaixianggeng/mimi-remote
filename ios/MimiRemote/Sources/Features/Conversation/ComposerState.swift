@@ -980,6 +980,11 @@ struct ComposerState {
         applyPermissionMode(.requestApproval, sessionIsRunning: sessionIsRunning)
     }
 
+    mutating func synchronizeInheritedHarnessModel(_ selection: HarnessModelSelection?) {
+        guard turnOptions.modelSelectionPolicy == .inheritHarnessSession else { return }
+        updateTurnOptions { $0.inheritHarnessSessionModel(selection) }
+    }
+
     mutating func updateTurnOptions(_ update: (inout CodexAppServerTurnOptions) -> Void) {
         var updatedOptions = turnOptions
         update(&updatedOptions)

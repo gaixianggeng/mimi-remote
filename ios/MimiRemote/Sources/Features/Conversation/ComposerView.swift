@@ -465,10 +465,9 @@ struct ComposerView: View {
             }
             clampModelSelectionToSelectedSessionRuntime()
         }
-        .onChange(of: sessionStore.selectedSession?.harnessModelSelection) { _, _ in
-            guard activeComposerDraftScope == currentComposerDraftScope,
-                  composerState.turnOptions.modelSelectionPolicy == .inheritHarnessSession else { return }
-            clampModelSelectionToSelectedSessionRuntime()
+        .onChange(of: sessionStore.selectedSessionForComposerModel?.harnessModelSelection) { _, _ in
+            guard activeComposerDraftScope == currentComposerDraftScope else { return }
+            composerState.synchronizeInheritedHarnessModel(sessionStore.selectedSessionForComposerModel?.harnessModelSelection)
         }
         .onChange(of: sessionStore.preserveThreadPermissionRuntimeProviders) { _, _ in
             guard activeComposerDraftScope == currentComposerDraftScope else {
@@ -675,7 +674,7 @@ struct ComposerView: View {
             // 避免用户正在输入的追加指令和模型选择被新 scope 的默认值覆盖。
             sessionStore.saveComposerDraft(outgoingDraft, for: nextScope)
             sessionStore.composerModelSelectionCache.migrateToRemoteSession(
-                from: previousScope, to: nextScope, projection: sessionStore.selectedSession?.harnessModelSelection
+                from: previousScope, to: nextScope, projection: sessionStore.selectedSessionForComposerModel?.harnessModelSelection
             )
             sessionStore.saveComposerPermissionSelection(outgoingPermissionSelection, for: nextScope)
             sessionStore.removeComposerDraft(for: previousScope)

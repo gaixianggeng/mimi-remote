@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -658,6 +659,143 @@ final class HarnessHostEventObserverTests: XCTestCase {
             return false
         })
         await client.shutdownForHostSwitch()
+    }
+
+    func testComposerFollowsOpeningModelBeforeDirectoryRefreshAndFirstSendOnlyPrompts() async throws {
+        let project = makeProject(id: "models")
+        let sessionID = "model-session"
+        let appStore = makeIsolatedAppStore()
+        let mock = MockSessionStoreClient(projects: [project], sessions: [], runtimeChannelAvailability: ["deepseek": true])
+        let store = SessionStore(appStore: appStore, conversationStore: ConversationStore(),
+                                 logStore: LogStore(), clientFactory: { mock })
+        let fixture = NativeHostInteractionFixture(appStore: appStore, store: store, sessionID: sessionID)
+        let rpc = FakeHarnessRPCTransport()
+        let directory: HarnessJSONValue = .object(["items": .array([.object([
+            "sessionId": .string(sessionID), "projections": modelProjection("A", sequence: 2)
+        ])])])
+        rpc.handler = { .success($0.method == HarnessWireMethod.sessionList ? directory : .object([:])) }
+        let stream = FakeHarnessStreamTransport()
+        let api = try await installHostClient("models", client: HarnessSessionAPIClient(
+            endpoint: "https://models.example.invalid", token: "fixture-models", rpc: rpc, stream: stream
+        ), fixture: fixture)
+        let events = try await waitForOpenStream(endpoint: HarnessWireEndpoint.events, stream: stream)
+        stream.push(carrierValue(streamID: events, value: .object(["type": .string(HarnessWireFrame.ready)])))
+        let listed = try await api.controlledGlobalSessionsPage(cursor: nil, limit: nil)
+        store.sessions = store.sessions(listed.sessions, in: AgentWorkspace(project: project))
+        store.selectedSessionID = sessionID
+        let scope = ComposerDraftScopeKey.session(sessionID)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: ComposerView(availableWidth: 744)
+            .environmentObject(store).environmentObject(ThemeStore()))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        await waitFor({ store.composerModelSelection(for: scope)?.model == "A" }, iterations: 3000)
+        XCTAssertEqual(store.composerModelSelection(for: scope)?.model, "A")
+
+        let page = try XCTUnwrap(api.makeEventClient(sessionID: sessionID) as? HarnessSessionWebSocketClient)
+        page.connect(sessionID: sessionID)
+        defer { page.disconnect() }
+        let follow = try await waitForOpenStream(endpoint: HarnessWireEndpoint.sessionFollow, stream: stream)
+        var snapshot = try XCTUnwrap(snapshotValue(sessionID: sessionID, cursor: 20).objectValue)
+        snapshot["projections"] = modelProjection("B", sequence: 10)
+        stream.push(carrierValue(streamID: follow, value: .object(snapshot)))
+        await waitFor({ store.composerModelSelection(for: scope)?.model == "B" }, iterations: 3000)
+        let displayed = try XCTUnwrap(store.composerModelSelection(for: scope))
+        XCTAssertEqual(store.selectedSession?.harnessModelSelection?.model, "A")
+        XCTAssertEqual(displayed.model, "B")
+        XCTAssertEqual(displayed.modelProvider, "fixture")
+        XCTAssertEqual(displayed.reasoningEffort, .high)
+        XCTAssertEqual(displayed.policy, .inheritHarnessSession)
+
+        var options = CodexAppServerTurnOptions.default
+        displayed.apply(to: &options)
+        let payload = await store.payloadResolvingRequiredModel(.init(prompt: "first", options: options))
+        let beforeSend = rpc.requests.count
+        let accepted = expectation(description: "prompt accepted")
+        page.onSendAccepted = { _ in accepted.fulfill() }
+        XCTAssertTrue(page.sendTurn(payload, clientMessageID: "first"))
+        await fulfillment(of: [accepted], timeout: 5)
+        XCTAssertEqual(rpc.requests.dropFirst(beforeSend).map(\.method), [HarnessWireMethod.sessionPrompt])
+
+        // 只以投影的 asOfSeq 排序。有效变更可能比 snapshot.cursor 小。
+        for (model, sequence) in [("C", 12), ("late", 11)] {
+            stream.push(carrierValue(streamID: follow, value: .object([
+                "type": .string("event"), "event": .object([
+                    "type": .string("model/selection"), "seq": .number(Double(sequence)),
+                    "data": .object(["model": .string(model), "provider": .string("live")])
+                ])
+            ])))
+        }
+        await waitFor({ page.journal?.record(atSeq: 11) != nil && store.composerModelSelection(for: scope)?.model == "C" },
+                      iterations: 3000)
+        XCTAssertNotNil(page.journal?.record(atSeq: 11))
+        _ = try await api.controlledGlobalSessionsPage(cursor: nil, limit: nil)
+        XCTAssertEqual(store.selectedSessionForComposerModel?.harnessModelSelection?.model, "C")
+        let live = try XCTUnwrap(store.composerModelSelection(for: scope))
+        XCTAssertEqual(live.model, "C")
+        XCTAssertEqual(live.modelProvider, "live")
+        XCTAssertNil(live.reasoningEffort)
+
+        let cleared: HarnessJSONValue = .object(["items": .array([.object([
+            "sessionId": .string(sessionID), "projections": modelProjection(nil, sequence: 14)
+        ])])])
+        rpc.handler = { _ in .success(cleared) }
+        _ = try await api.controlledGlobalSessionsPage(cursor: nil, limit: nil)
+        await waitFor({ store.composerModelSelection(for: scope)?.model == nil }, iterations: 3000)
+        XCTAssertNil(store.composerModelSelection(for: scope)?.model)
+        XCTAssertEqual(store.composerModelSelection(for: scope)?.policy, .inheritHarnessSession)
+        await api.shutdownForHostSwitch()
+    }
+
+    func testModelProjectionIsScopedToHostAndSessionAndPreservesExplicitChoice() async throws {
+        let fixture = try makeStoreFixture()
+        func install(_ name: String) async throws -> HarnessSessionAPIClient {
+            try await installHostClient(name, client: HarnessSessionAPIClient(
+                endpoint: "https://\(name).example.invalid", token: "fixture-\(name)",
+                rpc: FakeHarnessRPCTransport(), stream: FakeHarnessStreamTransport()
+            ), fixture: fixture)
+        }
+        func change(_ model: String, seq: Int) -> HarnessDurableEvent {
+            HarnessDurableEvent(type: "model/selection", seq: seq, time: nil,
+                                data: .object(["model": .string(model), "provider": .string("fixture")]))
+        }
+        let old = try await install("old")
+        let current = try await install("current")
+        let sessionID = fixture.sessionID
+        let store = fixture.store
+        store.sessions = [makeSession(id: sessionID, projectID: "p", title: "", status: "idle",
+                                      source: "deepseek", runtimeProvider: "deepseek")]
+        store.selectedSessionID = sessionID
+        current.reconcileCommittedEvent(change("active", seq: 3), sessionID: sessionID)
+        old.reconcileCommittedEvent(change("retired", seq: 90), sessionID: sessionID)
+        current.reconcileCommittedEvent(change("other", seq: 80), sessionID: "other-session")
+        current.reconcileCommittedEvent(change("duplicate", seq: 3), sessionID: sessionID)
+        let projection = try XCTUnwrap(store.selectedSessionForComposerModel?.harnessModelSelection)
+        XCTAssertEqual(projection.model, "active")
+
+        var composer = ComposerState()
+        composer.updateTurnOptions {
+            ModelReasoningGridCatalog.applySelection(
+                option: .init(id: "chosen", provider: "manual", runtimeProvider: "deepseek"),
+                effort: nil, preservesServerDefault: false, fallbackRuntimeProvider: "deepseek", to: &$0
+            )
+        }
+        composer.synchronizeInheritedHarnessModel(projection)
+        XCTAssertEqual(composer.turnOptions.model, "chosen")
+        XCTAssertEqual(composer.turnOptions.modelProvider, "manual")
+        await current.shutdownForHostSwitch()
+    }
+
+    private func modelProjection(_ model: String?, sequence: Int) -> HarnessJSONValue {
+        let next: HarnessJSONValue = model.map {
+            .object(["model": .string($0), "provider": .string("fixture"), "reasoningEffort": .string("high")])
+        } ?? .null
+        return .object(["asOfSeq": .number(Double(sequence)),
+                        "values": .object(["modelSelection": .object(["next": next])])])
     }
 
     // MARK: - 支撑

@@ -16,7 +16,7 @@ extension ComposerView {
         // 普通发送也显式退出 Plan Mode，不能依赖 nil/absent。
         options.collaborationMode = composerState.isPlanModeSelected ? .plan : .default
         if options.modelSelectionPolicy == .inheritHarnessSession {
-            // 目录投影只用于展示。即使电脑端刚换过模型，发送也不应写回旧投影。
+            // 会话投影只用于展示。即使电脑端刚换过模型，发送也不应写回旧投影。
             options.inheritHarnessSessionModel(nil)
             return options
         }
@@ -509,9 +509,7 @@ extension ComposerView {
             normalizedRuntimeProvider(composerState.turnOptions.runtimeProvider) != runtimeProvider
         if !runtimeChanged, composerState.turnOptions.modelSelectionPolicy == .inheritHarnessSession {
             // 会话投影可能比模型目录先到，也可能指向未列出的模型。
-            composerState.updateTurnOptions {
-                $0.inheritHarnessSessionModel(sessionStore.selectedSession?.harnessModelSelection)
-            }
+            composerState.synchronizeInheritedHarnessModel(sessionStore.selectedSessionForComposerModel?.harnessModelSelection)
             return
         }
         let explicitModelID = composerState.turnOptions.model?
@@ -582,7 +580,7 @@ extension ComposerView {
         DefaultModelPreferences.applyDefault(
             for: runtimeProvider,
             allOptions: modelOptionsForMenu,
-            session: sessionStore.selectedSession,
+            session: sessionStore.selectedSessionForComposerModel,
             to: &options
         )
     }

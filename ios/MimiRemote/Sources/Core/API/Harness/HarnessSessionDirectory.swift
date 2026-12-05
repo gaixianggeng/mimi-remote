@@ -80,7 +80,8 @@ enum HarnessSessionDirectoryDecoding {
     static func sessionsPage(
         from value: HarnessJSONValue,
         runtimeProvider: String,
-        workspace: AgentWorkspace?
+        workspace: AgentWorkspace?,
+        recordModelProjection: (SessionID, HarnessModelProjection) -> Void = { _, _ in }
     ) throws -> SessionsPage {
         guard let items = value["items"]?.arrayValue else {
             throw HarnessTransportError.malformedResponse("session/list result is missing items")
@@ -89,10 +90,16 @@ enum HarnessSessionDirectoryDecoding {
         var seen: Set<SessionID> = []
         var rawSortEvidenceBySessionID: [SessionID: RawSortEvidence] = [:]
         for item in items {
-            let session = try session(from: item, runtimeProvider: runtimeProvider, workspace: workspace)
+            let projections = item["projections"]
+            let projection = HarnessModelProjection(projections: projections)
+            let session = try session(
+                from: item, runtimeProvider: runtimeProvider, workspace: workspace,
+                modelSelection: projection?.selection ?? HarnessModelSelection(projections?["values"]?["modelSelection"]?["next"])
+            )
             // 同 ID 重复出现（夹具里就有）只保留第一条：上游按 updatedAt 倒序，首条最新。
             if seen.insert(session.id).inserted {
                 sessions.append(session)
+                if let projection { recordModelProjection(session.id, projection) }
                 if let updatedAtMs = item["updatedAt"]?.intValue, updatedAtMs > 0 {
                     rawSortEvidenceBySessionID[session.id] = .epochMs(Int64(updatedAtMs))
                 }
@@ -203,7 +210,8 @@ enum HarnessSessionDirectoryDecoding {
     private static func session(
         from item: HarnessJSONValue,
         runtimeProvider: String,
-        workspace: AgentWorkspace?
+        workspace: AgentWorkspace?,
+        modelSelection: HarnessModelSelection?
     ) throws -> AgentSession {
         guard let sessionID = item["sessionId"]?.stringValue?.trimmedNonEmpty else {
             throw HarnessTransportError.malformedResponse("session/list item is missing sessionId")
@@ -223,7 +231,7 @@ enum HarnessSessionDirectoryDecoding {
             },
             runtimeProvider: runtimeProvider,
             workspace: workspace,
-            modelSelection: HarnessModelSelection(values?["modelSelection"]?["next"]),
+            modelSelection: modelSelection,
             parentSessionID: parentSessionID,
             isSubagent: isSubagent
         )
@@ -262,6 +270,31 @@ enum HarnessSessionDirectoryDecoding {
             parentThreadID: parentSessionID,
             isSubagent: isSubagent
         )
+    }
+}
+
+/// next 为 null 表示会话已清除选择；缺字段或缺序号不能覆盖已知投影。
+struct HarnessModelProjection: Equatable {
+    let sequence: Int
+    let selection: HarnessModelSelection?
+
+    init(sequence: Int, selection: HarnessModelSelection?) {
+        self.sequence = sequence
+        self.selection = selection
+    }
+
+    init?(projections: HarnessJSONValue?, snapshotCursor: Int? = nil) {
+        let sequence: Int?
+        if let asOfSeq = projections?["asOfSeq"] {
+            guard case .number(let number) = asOfSeq else { return nil }
+            sequence = Int(exactly: number)
+        } else {
+            sequence = snapshotCursor
+        }
+        guard let sequence, let next = projections?["values"]?["modelSelection"]?["next"] else { return nil }
+        let selection = HarnessModelSelection(next)
+        guard next == .null || selection != nil else { return nil }
+        self.init(sequence: sequence, selection: selection)
     }
 }
 

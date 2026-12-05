@@ -74,6 +74,9 @@ protocol HarnessSessionClient: AnyObject {
     /// 因此不再要求所有实现都是 `CodexAppServerSessionWebSocketClient`。
     func makeEventClient(sessionID: SessionID) -> any SessionWebSocketClient
 
+    @MainActor
+    func modelProjection(for sessionID: SessionID) -> HarnessModelProjection?
+
     /// 原生通道是否可用。不可用时必须抛错或返回 false，**不得**用空成功冒充。
     func channelAvailable() async throws -> Bool
 
@@ -254,7 +257,9 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
     private var cachedHostObserver: HarnessHostEventObserver?
     /// 宿主级交互事件的出口。页面未打开时也要能到达 Store。
     private var hostEventSink: (@MainActor (AgentEvent) -> Void)?
-    /// 宿主级 pending 集合变化时的通知出口。
+    // 每个客户端只属于一个宿主。相同 sessionID 在另一台电脑上有独立的序号。
+    @MainActor private var modelProjections: [SessionID: (value: HarnessModelProjection, followed: Bool)] = [:]
+    /// 宿主级展示状态变化时的通知出口。
     private var hostChangeSink: (@MainActor () -> Void)?
     /// 一次宿主级应答未以"接受"收场时的出口（会话、交互、结论、原因）。
     private var hostRejectionSink: (@MainActor (_ sessionID: String, _ eventID: String, _ outcome: String, _ message: String) -> Void)?
@@ -390,6 +395,9 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
             },
             beginSnapshotObservation: beginObservation,
             reportSnapshotCursor: reportCursor,
+            reportModelProjection: { [weak self] sessionID, projection in
+                self?.observeModelProjection(projection, for: sessionID)
+            },
             reconcileDurableEvent: { [weak self] sessionID, event in
                 self?.reconcileCommittedEvent(event, sessionID: sessionID)
                     ?? HarnessDurableReconciliation()
@@ -788,6 +796,9 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         _ event: HarnessDurableEvent,
         sessionID: SessionID
     ) -> HarnessDurableReconciliation {
+        if event.type == "model/selection", let seq = event.seq, let selection = HarnessModelSelection(event.data) {
+            observeModelProjection(.init(sequence: seq, selection: selection), for: sessionID)
+        }
         let interruptedAttempts = consumeAssistantTerminalFact(event, sessionID: sessionID)
         if event.type == HarnessWireEventType.userMessage,
            let requestID = event.data?["source"]?["rpcId"]?.stringValue?.trimmedNonEmpty {
@@ -1121,6 +1132,7 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         await stopHostEvents()
         await runtime.shutdown()
         await MainActor.run {
+            modelProjections.removeAll()
             coveredDurableSeqBySessionID.removeAll()
             unresolvedAssistantAttemptsBySessionID.removeAll()
             unresolvedAssistantSessionTouch.removeAll()
@@ -1128,6 +1140,36 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
     }
 
     // MARK: 支撑
+
+    @MainActor
+    func modelProjection(for sessionID: SessionID) -> HarnessModelProjection? {
+        // 首次 follow 前沿用会话行，保留创建时 selectModel 已确认、但目录尚未刷到的选择。
+        guard let latest = modelProjections[sessionID], latest.followed else { return nil }
+        return latest.value
+    }
+
+    @MainActor
+    private func observeModelProjection(_ projection: HarnessModelProjection, for sessionID: SessionID) {
+        if updateModelProjection(projection, for: sessionID, fromFollow: true) { hostChangeSink?() }
+    }
+
+    @MainActor
+    private func updateModelProjection(
+        _ projection: HarnessModelProjection, for sessionID: SessionID, fromFollow: Bool
+    ) -> Bool {
+        let previous = modelProjections[sessionID]
+        let followed = fromFollow || previous?.followed == true
+        let latest: HarnessModelProjection
+        if let previous, previous.value.sequence >= projection.sequence {
+            // 首个 follow 也可能迟于目录；此时展示已知的新值，不倒退到旧快照。
+            guard fromFollow && !previous.followed else { return false }
+            latest = previous.value
+        } else {
+            latest = projection
+        }
+        modelProjections[sessionID] = (latest, followed)
+        return followed && (previous?.followed != true || previous?.value.selection != latest.selection)
+    }
 
     private func listSessions(cwd: String?, workspace: AgentWorkspace?) async throws -> SessionsPage {
         let value = try await runtime.call(
@@ -1137,11 +1179,19 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
             args: .object(["_request": .object([:])]),
             cwd: cwd
         )
-        return try HarnessSessionDirectoryDecoding.sessionsPage(
-            from: value,
-            runtimeProvider: Self.runtimeProvider,
-            workspace: workspace
-        )
+        var projections: [SessionID: HarnessModelProjection] = [:]
+        let page = try HarnessSessionDirectoryDecoding.sessionsPage(
+            from: value, runtimeProvider: Self.runtimeProvider, workspace: workspace
+        ) { projections[$0] = $1 }
+        // 整页解码成功才接收目录投影。目录可能晚于 follow 返回，也可能比断线前的 follow 更新。
+        await MainActor.run { [projections] in
+            var changed = false
+            for (id, projection) in projections {
+                if updateModelProjection(projection, for: id, fromFollow: false) { changed = true }
+            }
+            if changed { hostChangeSink?() }
+        }
+        return page
     }
 
 }

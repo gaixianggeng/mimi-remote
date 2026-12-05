@@ -872,6 +872,8 @@ private final class GuidanceProbeSink {
 /// 可控的原生客户端替身：用来证明分发路径、并制造单 runtime 失败。
 @MainActor
 final class FakeHarnessSessionClient: HarnessSessionClient {
+    func modelProjection(for sessionID: SessionID) -> HarnessModelProjection? { nil }
+
     struct SelectedModel: Equatable {
         let sessionID: String
         let provider: String
