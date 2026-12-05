@@ -104,9 +104,17 @@ struct UnifiedWorkbenchShell: View {
                     )
                 }
             }
-            .sheet(
-                item: sheetPresentationBinding,
-                onDismiss: dismissSheet
+            .modifier(WorkbenchSheetHost(
+                presentation: sheetPresentationBinding,
+                dismiss: dismissSheet,
+                pairingFeedback: PairingLinkSwitchFeedback(
+                    isActive: sheetPresentationState.presentation == nil && !isSessionJumpPanelPresented,
+                    showsInline: navigationState.selection == .devices && settingsNavigation.devicePath.isEmpty,
+                    manageConnections: {
+                        settingsNavigation.devicePath = []
+                        openConnectionSettings(layout: layout)
+                    }
+                )
             ) { presentation in
                 switch presentation.destination {
                 case .newSession:
@@ -128,15 +136,7 @@ struct UnifiedWorkbenchShell: View {
                         presentedHostSwitchNoticeID: $presentedHostSwitchNoticeID
                     )
                 }
-            }
-            .modifier(PairingLinkSwitchFeedback(
-                isActive: sheetPresentationState.presentation == nil && !isSessionJumpPanelPresented,
-                showsInline: navigationState.selection == .devices && settingsNavigation.devicePath.isEmpty,
-                manageConnections: {
-                    settingsNavigation.devicePath = []
-                    openConnectionSettings(layout: layout)
-                }
-            ))
+            })
             .focusedSceneValue(\.workbenchCommands, keyboardCommandActions(layout: layout))
             .onChange(of: settingsModalIsPresented, initial: true) { _, presented in
                 // 旧版 iPadOS 会随窗口宽度更换底栏宿主，扫码或重命名期间沿用呈现时的布局。
@@ -1842,5 +1842,19 @@ struct UnifiedWorkbenchShell: View {
         case .invalidation:
             break
         }
+    }
+}
+
+/// sheet 和它下方的配对失败提示共用一个修饰器，避免在 GeometryReader 内容上逐层累加类型深度。
+private struct WorkbenchSheetHost<Sheet: View>: ViewModifier {
+    let presentation: Binding<WorkbenchSheetPresentation?>
+    let dismiss: () -> Void
+    let pairingFeedback: PairingLinkSwitchFeedback
+    @ViewBuilder let sheet: (WorkbenchSheetPresentation) -> Sheet
+
+    func body(content: Content) -> some View {
+        content
+            .sheet(item: presentation, onDismiss: dismiss, content: sheet)
+            .modifier(pairingFeedback)
     }
 }

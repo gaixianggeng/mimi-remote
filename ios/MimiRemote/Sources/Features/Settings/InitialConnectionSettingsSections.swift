@@ -595,7 +595,8 @@ struct InitialConnectionSettingsSections: View {
             showsDivider: !ownsPresentation
         )
 
-        let switchFailure = sessionStore.pairingSwitchFailure?.failure ?? draft.hostSwitchFailure
+        let switchFailure = (sessionStore.pairingSwitchFailure?.failure ?? draft.hostSwitchFailure)?
+            .resolvingDisplayNames(in: appStore.connectionProfiles)
         let rows = Group {
             ForEach(items) { item in
                 otherComputerRow(item)
@@ -767,7 +768,7 @@ struct InitialConnectionSettingsSections: View {
         _ item: ConnectionProfileSettingsItem,
         tokens: ThemeTokens
     ) -> some View {
-        Text(item.profile.displayName)
+        Text(item.displayName)
             .font(themeStore.uiFont(size: profileTitlePointSize, weight: .semibold))
             .foregroundStyle(tokens.primaryText)
             .fixedSize(horizontal: false, vertical: true)
@@ -833,7 +834,7 @@ struct InitialConnectionSettingsSections: View {
                 .contentShape(Rectangle())
         }
         .disabled(isSavingConnection || profileOperationID != nil)
-        .accessibilityLabel(L10n.format("ui.manage_value", item.profile.displayName))
+        .accessibilityLabel(L10n.format("ui.manage_value", item.displayName))
     }
 
     /// 连接方式在配对那一刻就由链接决定了（想换局域网就得用局域网链接重新配对），
@@ -1660,7 +1661,7 @@ struct InitialConnectionSettingsSections: View {
         let targetProfile = appStore.connectionProfiles.first(where: { $0.id == id })
         let targetRoute = targetProfile?.routeForHostSwitch
         let targetMethod = HostSwitchConnectionMethod.forHostSwitch(profile: targetProfile)
-        let targetName = targetProfile?.displayName ?? L10n.text("ui.this_mac")
+        let targetName = appStore.connectionProfiles.computerDisplayName(for: id) ?? L10n.text("ui.this_mac")
         setConnectionAttemptError(nil, route: nil, forAddComputer: false)
         profileOperationID = id
         // 被改选取代的旧切换会晚一步结束，不能清掉新选择的进度。

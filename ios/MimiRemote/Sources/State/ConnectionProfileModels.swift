@@ -503,9 +503,27 @@ struct ConnectionProfile: Codable, Identifiable, Equatable {
     }
 }
 
+extension Array where Element == ConnectionProfile {
+    func computerDisplayName(for profile: ConnectionProfile) -> String {
+        computerDisplayName(for: profile.id) ?? profile.displayName
+    }
+
+    /// 按存盘顺序给菜单中同名、同连接方式的电脑编号。历史档案直接沿用已有数组顺序。
+    func computerDisplayName(for profileID: String?) -> String? {
+        guard let index = firstIndex(where: { $0.id == profileID }) else { return nil }
+        let profile = self[index]
+        let method = HostSwitchConnectionMethod.forHostSwitch(profile: profile)
+        let ordinal = self[..<index].lazy.filter {
+            $0.displayName == profile.displayName && HostSwitchConnectionMethod.forHostSwitch(profile: $0) == method
+        }.count + 1
+        return ordinal == 1 ? profile.displayName : "\(profile.displayName) (\(ordinal))"
+    }
+}
+
 struct ConnectionProfileSettingsItem: Identifiable, Equatable {
     let profile: ConnectionProfile
     let isCurrent: Bool
+    let displayName: String
 
     var id: String { profile.id }
     var canSwitch: Bool { !isCurrent }
@@ -525,7 +543,13 @@ struct ConnectionProfileSettingsModel: Equatable {
                 if lhsDate != rhsDate { return lhsDate > rhsDate }
                 return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
             }
-            .map { ConnectionProfileSettingsItem(profile: $0, isCurrent: $0.id == activeProfileID) }
+            .map { profile in
+                ConnectionProfileSettingsItem(
+                    profile: profile,
+                    isCurrent: profile.id == activeProfileID,
+                    displayName: profiles.computerDisplayName(for: profile)
+                )
+            }
         current = items.first(where: \.isCurrent)
         others = items.filter { !$0.isCurrent }
         // 设置概览展示所有已保存设备；当前仍只有一个激活连接。

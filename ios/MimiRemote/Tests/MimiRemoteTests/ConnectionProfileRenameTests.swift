@@ -5,6 +5,30 @@ import XCTest
 
 @MainActor
 final class ConnectionProfileRenameTests: XCTestCase {
+    func testLegacyDuplicateNamesUseSavedOrderBeforeSortingWithoutMigration() throws {
+        let suite = "LegacyDuplicateNames.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let data = Data("""
+        [
+          {"id":"z","displayName":"Studio","endpoint":"http://192.168.1.1","lastSuccessfulAt":1},
+          {"id":"m","displayName":"Studio","endpoint":"http://127.0.0.1","lastSuccessfulAt":2},
+          {"id":"b","displayName":"Studio","endpoint":"http://192.168.1.2","lastSuccessfulAt":3},
+          {"id":"a","displayName":"Studio","endpoint":"http://192.168.1.3","lastSuccessfulAt":4}
+        ]
+        """.utf8)
+        defaults.set(data, forKey: "agentd.connectionProfiles.v1")
+        let profiles = AppStore.loadConnectionProfiles(from: defaults)
+        let model = ConnectionProfileSettingsModel(profiles: profiles, activeProfileID: "b")
+
+        XCTAssertEqual(model.current?.displayName, "Studio (2)")
+        XCTAssertEqual(model.others.map(\.id), ["a", "m", "z"])
+        XCTAssertEqual(model.others.map(\.displayName), ["Studio (3)", "Studio", "Studio"])
+        XCTAssertEqual(profiles.map(\.displayName), Array(repeating: "Studio", count: 4))
+        XCTAssertEqual(defaults.data(forKey: "agentd.connectionProfiles.v1"), data)
+        XCTAssertNil(defaults.data(forKey: "agentd.connectionProfiles.v2"))
+    }
+
     func testPresentationKeepsOneRouteUntilExplicitDismissal() {
         let first = makeProfile(id: "mac-a", displayName: "Mac A")
         let second = makeProfile(id: "mac-b", displayName: "Mac B")

@@ -209,6 +209,45 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         XCTAssertEqual(previous.method, .local)
     }
 
+    func testSameNameSwitchToastAndDeviceRowsUpdateAfterRename() async throws {
+        let fixture = try await makeHostSwitchFixture(testName: "SameNameSwitch")
+        defer { fixture.tearDown() }
+        let app = fixture.appStore
+        let store = fixture.store
+        let first = FakeHost.a.profileID
+        let second = FakeHost.b.profileID
+        try app.renameConnectionProfile(id: first, displayName: "Studio")
+        try app.renameConnectionProfile(id: second, displayName: "Studio")
+
+        func toast() throws -> InAppToast {
+            try XCTUnwrap(OperationFeedbackToastHost.visibleToast(
+                in: store, profiles: app.connectionProfiles, showsHostSwitchNotice: true, inSettingsSheet: false
+            ))
+        }
+
+        _ = try await store.switchConnectionProfile(id: second) { _ in }
+        let numberedTitle = L10n.format("ui.host_switch_completed", "Studio (2)")
+        XCTAssertEqual(try toast().title, numberedTitle)
+        XCTAssertTrue(try toast().accessibilityAnnouncement.hasPrefix(numberedTitle))
+
+        _ = try await store.switchConnectionProfile(id: first) { _ in }
+        XCTAssertEqual(try toast().title, L10n.format("ui.host_switch_completed", "Studio"))
+        XCTAssertTrue(try toast().accessibilityAnnouncement.contains("Studio (2)"))
+        XCTAssertEqual(app.connectionProfileSettingsModel.others.first?.displayName, "Studio (2)")
+
+        _ = try await store.switchConnectionProfile(id: second) { _ in }
+        XCTAssertEqual(try toast().title, numberedTitle)
+        let current = try XCTUnwrap(app.connectionProfileSettingsModel.current)
+        XCTAssertEqual(current.displayName, "Studio (2)")
+        XCTAssertEqual(ConnectionProfileRenameRoute(profile: current.profile).initialDisplayName, "Studio")
+        XCTAssertEqual(AppStore.loadConnectionProfiles(from: fixture.defaults).map(\.id), FakeHost.allCases.map(\.profileID))
+
+        try app.renameConnectionProfile(id: first, displayName: "Office")
+        XCTAssertEqual(app.connectionProfileSettingsModel.current?.displayName, "Studio")
+        XCTAssertEqual(try toast().title, L10n.format("ui.host_switch_completed", "Studio"))
+        XCTAssertFalse(try toast().accessibilityAnnouncement.contains("(2)"))
+    }
+
     func testHostSwitchToastHasOneHostAcrossSettingsSheetDismissal() async throws {
         let fixture = try await makeHostSwitchFixture(testName: "ToastHostHandoff")
         defer { fixture.tearDown() }
@@ -218,6 +257,7 @@ final class HostSwitchSlowHandshakeTests: XCTestCase {
         func visibleToast(inSettingsSheet: Bool) -> InAppToast? {
             OperationFeedbackToastHost.visibleToast(
                 in: store,
+                profiles: fixture.appStore.connectionProfiles,
                 showsHostSwitchNotice: settingsSheetIsPresented == inSettingsSheet,
                 inSettingsSheet: inSettingsSheet
             )

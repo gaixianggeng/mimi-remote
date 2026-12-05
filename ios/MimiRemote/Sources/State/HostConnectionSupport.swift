@@ -409,7 +409,7 @@ extension AppStore {
             let saved = connectionProfiles.first { Self.normalizedInstallationID($0.installationID) == installationID }
             if let saved {
                 try rejectDuplicateInstallation(installationID, excludingProfileID: saved.id)
-                didResolve(saved.id, saved.displayName)
+                didResolve(saved.id, connectionProfiles.computerDisplayName(for: saved))
                 return (.existingProfile(id: saved.id), installationID)
             }
             didResolve(newID, version.deviceName ?? version.tailscaleDeviceName)
@@ -429,7 +429,7 @@ extension AppStore {
             try Self.validateInstallationIdentity(
                 actual: installationID,
                 expected: profile.installationID,
-                profileName: profile.displayName
+                profileName: connectionProfiles.computerDisplayName(for: profile)
             )
             try rejectDuplicateInstallation(
                 installationID,
@@ -442,7 +442,7 @@ extension AppStore {
                 try Self.validateInstallationIdentity(
                     actual: installationID,
                     expected: activeConnectionProfile.installationID,
-                    profileName: activeConnectionProfile.displayName
+                    profileName: connectionProfiles.computerDisplayName(for: activeConnectionProfile)
                 )
                 try rejectDuplicateInstallation(
                     installationID,
@@ -464,19 +464,21 @@ extension AppStore {
               }) else {
             return
         }
-        throw ConnectionProfileError.duplicateInstallation(profileName: duplicate.displayName)
+        throw ConnectionProfileError.duplicateInstallation(
+            profileName: connectionProfiles.computerDisplayName(for: duplicate)
+        )
     }
 
     static func validateInstallationIdentity(
         actual: String?,
         expected: String?,
-        profileName: String
+        profileName: @autoclosure () -> String
     ) throws {
         guard let expected = normalizedInstallationID(expected) else {
             return
         }
         guard normalizedInstallationID(actual) == expected else {
-            throw ConnectionProfileError.installationIdentityMismatch(profileName: profileName)
+            throw ConnectionProfileError.installationIdentityMismatch(profileName: profileName())
         }
     }
 
@@ -487,7 +489,8 @@ extension AppStore {
             throw ConnectionProfileError.installationIdentityRequired
         }
         try Self.validateInstallationIdentity(
-            actual: actualID, expected: profile.installationID, profileName: profile.displayName
+            actual: actualID, expected: profile.installationID,
+            profileName: connectionProfiles.computerDisplayName(for: profile)
         )
         _ = refreshConnectionProfileHostMetadata(
             profileID: profile.id, expectedRevision: profile.revision, version: version
@@ -1340,13 +1343,21 @@ struct HostSwitchPreviousHost: Equatable {
     let profileID: String
     let displayName: String
     let method: HostSwitchConnectionMethod
+
+    func resolvingDisplayName(in profiles: [ConnectionProfile]) -> Self {
+        Self(
+            profileID: profileID,
+            displayName: profiles.computerDisplayName(for: profileID) ?? displayName,
+            method: method
+        )
+    }
 }
 
 /// 切换电脑「这次 / 之前」两行摘要，toast、Alert 与设置页内联错误共用。
 struct HostSwitchConnectionSummary: Equatable {
     let thisTimeMethod: HostSwitchConnectionMethod
     let thisTimeFailedToConnect: Bool
-    let previous: HostSwitchPreviousHost?
+    var previous: HostSwitchPreviousHost?
     let previousStillConnected: Bool
 
     var thisTimeLine: String {
@@ -1397,9 +1408,17 @@ struct HostSwitchConnectionSummary: Equatable {
 /// 切换电脑失败的结构化展示模型，菜单 Alert 与设备设置页内联错误共用同一套内容。
 struct HostSwitchFailure: Equatable {
     let targetProfileID: String
-    let targetName: String
-    let summary: HostSwitchConnectionSummary
+    var targetName: String
+    var summary: HostSwitchConnectionSummary
     let guidance: String
+
+    func resolvingDisplayNames(in profiles: [ConnectionProfile]) -> Self {
+        // 未保存的候选只有配对时读到的名字；已保存行则随重命名即时更新。
+        var result = self
+        result.targetName = profiles.computerDisplayName(for: targetProfileID) ?? targetName
+        result.summary.previous = summary.previous?.resolvingDisplayName(in: profiles)
+        return result
+    }
 
     var title: String {
         L10n.format("ui.host_switch_failed_title", targetName)

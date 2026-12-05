@@ -636,7 +636,14 @@ final class ExternalPairingWorkspaceUITests: XCTestCase {
         let rowB = try currentProfile()
         let idB = rowB.identifier
         XCTAssertNotEqual(idA, idB)
-        XCTAssertEqual(rowB.staticTexts.firstMatch.label, name)
+        // 同名行的副标题在状态前显示连接方式；两台测试机也可以经不同方式配对。
+        func connectionMethod(in row: XCUIElement) throws -> String {
+            let subtitle = row.staticTexts.element(boundBy: 1).label
+            return try XCTUnwrap(subtitle.components(separatedBy: " · ").dropLast().last)
+        }
+        let methodA = try connectionMethod(in: element(idA))
+        let methodB = try connectionMethod(in: rowB)
+        XCTAssertEqual(rowB.staticTexts.firstMatch.label, methodA == methodB ? "\(name) (2)" : name)
         XCTAssertFalse(element("settings.connection.error").exists)
         XCTAssertFalse(app.alerts.firstMatch.exists)
         verifyWorkspace(workspaceB, other: workspaceA)

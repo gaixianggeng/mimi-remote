@@ -84,7 +84,7 @@ struct HostSwitcherMenu: View {
             }
             .accessibilityIdentifier(accessibilityIdentifier)
             .hostSwitchFailureAlert(
-                switchFailure, isPresented: errorPresentation,
+                switchFailure?.resolvingDisplayNames(in: appStore.connectionProfiles), isPresented: errorPresentation,
                 retry: { switchToProfile($0.targetProfileID) }, manageConnections: manageConnections
             )
     }
@@ -100,12 +100,15 @@ struct HostSwitcherMenu: View {
     }
 
     private var switcherMenu: some View {
-        Menu {
-            ForEach(appStore.connectionProfiles) { profile in
+        // 菜单沿用最近切换的电脑排在末尾的顺序，显示序号始终从原保存顺序取。
+        let profiles = appStore.connectionProfiles
+        let menuProfiles = profiles.sorted { ($0.lastSuccessfulAt ?? .distantPast) < ($1.lastSuccessfulAt ?? .distantPast) }
+        return Menu {
+            ForEach(menuProfiles) { profile in
                 Button {
                     switchToProfile(profile.id)
                 } label: {
-                    Text(profile.displayName)
+                    Text(profiles.computerDisplayName(for: profile))
                     Text(HostSwitchConnectionMethod.forHostSwitch(profile: profile).displayTitle)
                     Image(systemName: menuSystemImage(for: profile))
                 }
@@ -145,7 +148,8 @@ struct HostSwitcherMenu: View {
 
     @ViewBuilder
     private var switcherLabel: some View {
-        let profileName = appStore.activeConnectionProfile?.displayName ?? L10n.text("ui.current_mac")
+        let profileName = appStore.connectionProfiles.computerDisplayName(for: appStore.activeConnectionProfileID)
+            ?? L10n.text("ui.current_mac")
         // 状态行跟随预热窗口，而不是单看 connectionStatus：冷启动的首个 preflight 在隧道
         // 建好之前几乎必然失败，让状态行先亮红点等于把过程说成结论。菜单项的禁用仍只跟
         // 真正的切换操作走，普通冷启动不该锁住换电脑入口。
@@ -390,7 +394,7 @@ struct HostSwitcherMenu: View {
         let targetProfile = appStore.connectionProfiles.first { $0.id == profileID }
         let targetRoute = targetProfile?.routeForHostSwitch
         let targetMethod = HostSwitchConnectionMethod.forHostSwitch(profile: targetProfile)
-        let targetName = targetProfile?.displayName ?? L10n.text("ui.this_mac")
+        let targetName = appStore.connectionProfiles.computerDisplayName(for: profileID) ?? L10n.text("ui.this_mac")
         Task {
             var previousHost: HostSwitchPreviousHost?
             do {
@@ -440,6 +444,7 @@ extension View {
 /// URL 可以从任意页面进入。只有前台呈现宿主弹菜单的 Alert；设备首页直接显示同一份错误。
 struct PairingLinkSwitchFeedback: ViewModifier {
     @EnvironmentObject private var sessionStore: SessionStore
+    @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var entitlementStore: ManagedConnectionEntitlementStore
     var isActive = true
     var showsInline = false
@@ -448,7 +453,7 @@ struct PairingLinkSwitchFeedback: ViewModifier {
     func body(content: Content) -> some View {
         let pending = sessionStore.pairingSwitchFailure
         content.hostSwitchFailureAlert(
-            pending?.failure,
+            pending?.failure.resolvingDisplayNames(in: appStore.connectionProfiles),
             isPresented: Binding(
                 get: { isActive && !showsInline && pending?.retryURL != nil },
                 set: { if !$0 { consumeLink(pending) } }

@@ -27,6 +27,7 @@ struct PairingSwitchFailure: Identifiable {
 
 struct HostSwitchNotice: Equatable {
     let id = UUID()
+    let targetProfileID: String
     let targetName: String
     let targetRoute: ConnectionProfileRoute?
     let thisTimeMethod: HostSwitchConnectionMethod
@@ -247,7 +248,8 @@ extension SessionStore {
         }
         if changed, onAttempt != nil, let target = appStore.activeConnectionProfile, target.id != previous?.profileID {
             hostSwitchNotice = HostSwitchNotice(
-                targetName: target.displayName,
+                targetProfileID: target.id,
+                targetName: appStore.connectionProfiles.computerDisplayName(for: target),
                 targetRoute: target.routeForHostSwitch,
                 thisTimeMethod: appStore.isUsingLocalConnection ? .local : committedMethod,
                 previous: previous,
@@ -298,7 +300,7 @@ extension SessionStore {
         }
         return HostSwitchPreviousHost(
             profileID: profile.id,
-            displayName: profile.displayName,
+            displayName: appStore.connectionProfiles.computerDisplayName(for: profile),
             method: method
         )
     }

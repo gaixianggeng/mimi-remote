@@ -682,7 +682,7 @@ final class AppStore: ObservableObject {
                 try Self.validateInstallationIdentity(
                     actual: installationID,
                     expected: current.installationID,
-                    profileName: current.displayName
+                    profileName: connectionProfiles.computerDisplayName(for: current)
                 )
                 try rejectDuplicateInstallation(
                     installationID,
@@ -764,7 +764,7 @@ final class AppStore: ObservableObject {
             try Self.validateInstallationIdentity(
                 actual: installationID,
                 expected: existing.installationID,
-                profileName: existing.displayName
+                profileName: connectionProfiles.computerDisplayName(for: existing)
             )
             try rejectDuplicateInstallation(
                 installationID,
@@ -800,10 +800,16 @@ final class AppStore: ObservableObject {
         // 否则稍后切回会把“只有内存 Token”的档案误写成可恢复的持久档案。
         let previousEphemeralProfileID = ephemeralLocalProfileID
         let profilesBeforeWrite = connectionProfiles
-        var nextProfiles = profilesBeforeWrite.filter {
-            $0.id != targetProfile.id && $0.id != previousEphemeralProfileID
+        var nextProfiles = profilesBeforeWrite
+        if let previousEphemeralProfileID, previousEphemeralProfileID != targetProfile.id {
+            nextProfiles.removeAll { $0.id == previousEphemeralProfileID }
         }
-        nextProfiles.append(targetProfile)
+        // 数组顺序记录首次保存的先后；重连或切换只更新原位，保留重名电脑的显示序号。
+        if let index = nextProfiles.firstIndex(where: { $0.id == targetProfile.id }) {
+            nextProfiles[index] = targetProfile
+        } else {
+            nextProfiles.append(targetProfile)
+        }
         let encodedProfiles = try JSONEncoder().encode(nextProfiles)
         let didChange = normalizedEndpoint != endpoint ||
             prepared.token != token ||

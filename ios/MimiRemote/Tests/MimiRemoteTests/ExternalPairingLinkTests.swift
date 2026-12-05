@@ -366,7 +366,10 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(app.connectionProfiles.count, 2)
         XCTAssertEqual(store.hostSwitchNotice?.previous?.profileID, original.id)
         XCTAssertEqual(store.hostSwitchNotice?.thisTimeMethod, .tailscale)
-        XCTAssertEqual(store.hostSwitchNotice?.targetName, b.displayName)
+        let toast = OperationFeedbackToastHost.visibleToast(
+            in: store, profiles: app.connectionProfiles, showsHostSwitchNotice: true, inSettingsSheet: false
+        )
+        XCTAssertEqual(toast?.title, L10n.format("ui.host_switch_completed", "\(original.displayName) (2)"))
         XCTAssertEqual(ExternalPairingClaimStubURLProtocol.claims, 1)
         XCTAssertEqual(app.connectionProfiles.first { $0.id == original.id }, original)
         XCTAssertEqual(keychain.data(account: "agentd-profile.\(original.id)"), Data("original".utf8))
