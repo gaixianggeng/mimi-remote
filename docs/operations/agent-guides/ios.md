@@ -1,6 +1,8 @@
 # iOS 设备与构建
 
-入口、默认目标、可选覆盖和构建证据都以 `bash ./scripts/ios-dev.sh --help` 为准；直接调用 `deploy-ipad.sh` 会被脚本拒绝，`.xcodebuildmcp/config.yaml` 和真机 UDID 由 `scripts/check-agent-rules.sh` 检查。
+入口、默认目标、可选覆盖和构建证据都以 `bash ./scripts/ios-dev.sh --help` 为准；直接调用 `deploy-ipad.sh` 会被脚本拒绝，`.xcodebuildmcp/config.yaml` 由 `scripts/check-agent-rules.sh` 检查。
+
+禁止将本机 Simulator 或真机的 UDID 提交进仓库。
 
 ### XcodeBuildMCP
 
