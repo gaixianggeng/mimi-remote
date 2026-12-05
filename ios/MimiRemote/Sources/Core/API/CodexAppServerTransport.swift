@@ -194,12 +194,14 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
         guard let task else {
             throw CodexAppServerConnectionError.disconnected
         }
+        let credentialFingerprint = self.credentialFingerprint
         do {
             try await task.send(.string(text))
         } catch {
             throw Self.mappedTaskError(
                 error,
                 response: task.response,
+                requestURL: task.originalRequest?.url,
                 credentialFingerprint: credentialFingerprint
             )
         }
@@ -209,6 +211,7 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
         guard let task else {
             throw CodexAppServerConnectionError.disconnected
         }
+        let credentialFingerprint = self.credentialFingerprint
         let message: URLSessionWebSocketTask.Message
         do {
             message = try await task.receive()
@@ -216,6 +219,7 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
             throw Self.mappedTaskError(
                 error,
                 response: task.response,
+                requestURL: task.originalRequest?.url,
                 credentialFingerprint: credentialFingerprint
             )
         }
@@ -238,15 +242,22 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
     static func mappedTaskError(
         _ error: Error,
         response: URLResponse?,
+        requestURL: URL? = nil,
         credentialFingerprint: String? = nil
     ) -> Error {
         // URLSessionWebSocketTask.resume() 不等待 HTTP Upgrade 完成；401/403 通常在首个
         // send/receive 才抛出。此时必须读取握手响应并保留类型，不能只上传输层字符串。
         if let status = (response as? HTTPURLResponse)?.statusCode,
            status == 401 || status == 403 {
+            // 握手 URL 带有会话参数，错误只保留发起握手的 HTTP 端点。
+            var route = requestURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+            route?.scheme = requestURL?.scheme == "wss" ? "https" : "http"
+            route?.path = ""
+            route?.query = nil
             return AgentAPIError.credentialsInvalid(
                 status: status,
-                credentialFingerprint: credentialFingerprint
+                credentialFingerprint: credentialFingerprint,
+                endpoint: route?.string
             )
         }
         if let http = response as? HTTPURLResponse,
@@ -286,6 +297,11 @@ enum CodexAppServerConnectionError: LocalizedError, CredentialInvalidatingError 
             return isCredentialInvalidatingError(error)
         }
         return false
+    }
+
+    var rejectedEndpoint: String? {
+        if case .transport(let error) = self { return (error as? CredentialInvalidatingError)?.rejectedEndpoint }
+        return nil
     }
 
     var rejectedCredentialFingerprint: String? {

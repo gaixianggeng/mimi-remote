@@ -1362,7 +1362,7 @@ final class AppStore: ObservableObject {
                 if candidate.route == .configured ||
                     AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
                     AgentAPIClient.normalizedEndpoint(normalizedEndpoint) {
-                    configuredRouteError = Self.preflightCandidateError(
+                    configuredRouteError = preflightCandidateError(
                         previous: configuredRouteError, latest: error,
                         isCurrentEndpoint: AgentAPIClient.normalizedEndpoint(candidate.endpoint) == currentEndpoint
                     )
@@ -1394,8 +1394,9 @@ final class AppStore: ObservableObject {
         // 暂时不可达时保留已选中的档案地址，让设备页继续从该地址重试。
         let retryActiveRoute = isTransient && activeConnectionRoute == .configured
             && configuredEndpoints.contains { AgentAPIClient.normalizedEndpoint($0) == activeRouteEndpoint }
+        let credentialsInvalid = acceptsCredentialInvalidation(finalError)
         if !usesTailcatExperiment, !retryActiveRoute { resetConnectionRoute() }
-        if !usesTailcatExperiment, acceptsCredentialInvalidation(finalError) {
+        if !usesTailcatExperiment, credentialsInvalid {
             markCredentialsInvalid()
             return false
         }

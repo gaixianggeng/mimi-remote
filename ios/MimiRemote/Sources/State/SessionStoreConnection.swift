@@ -64,6 +64,7 @@ extension SessionStore {
         stopRelatedSessionObservation()
         relatedSessionSocketGeneration &+= 1
         let generation = relatedSessionSocketGeneration
+        let requestEndpoint = appStore.connectionEndpoint
         let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id)
         let socket = sessionWebSocketFactory?(session) ?? webSocketFactory()
         socket.onStatus = { [weak self] status in
@@ -73,6 +74,10 @@ extension SessionStore {
                       self.relatedSessionSocketGeneration == generation,
                       self.relatedSessionSocketID == session.id else { return }
                 if reason == .credentialsInvalid {
+                    guard self.appStore.connectionEndpoint == requestEndpoint else {
+                        self.stopRelatedSessionObservation(sessionID: session.id)
+                        return
+                    }
                     self.terminateConnection(reason)
                 }
             }
@@ -436,7 +441,7 @@ extension SessionStore {
         webSocket = socket
         connectedSessionID = session.id
         connectedHostScope = hostScope
-        connectedCredentialFingerprint = credentialFingerprint
+        connectedCredential = (appStore.connectionEndpoint, credentialFingerprint)
         webSocketStatusLease = eventLease
         // 先同步发布建连阶段，再启动异步订阅；避免本轮身份已切换而状态还属于旧连接。
         setWebSocketStatus(.connecting)
@@ -540,7 +545,9 @@ extension SessionStore {
             setErrorMessage(nil)
             // 真实会话通道连上了，就是「已连接」的事实；用它覆盖冷启动首个 preflight 遗留的
             // 失败值，设备页不再把过程当结论。
-            appStore.markLiveConnectionEstablished()
+            if connectedCredential?.endpoint == appStore.connectionEndpoint {
+                appStore.markLiveConnectionEstablished()
+            }
             dispatchNextQueuedRunningTurnIfIdle(sessionID: sessionID)
         case .failed(let message):
             if isNetworkUnavailable {
@@ -573,7 +580,7 @@ extension SessionStore {
             if connectedSessionID == sessionID {
                 connectedSessionID = nil
                 connectedHostScope = nil
-                connectedCredentialFingerprint = nil
+                connectedCredential = nil
                 webSocket = nil
             }
             markDispatchingQueuedTurnsNeedsConfirmation(
@@ -614,12 +621,13 @@ extension SessionStore {
             )
             setActiveWriterConflict(false, sessionID: sessionID)
             if reason == .credentialsInvalid,
-               !appStore.isCurrentCredentialFingerprint(credentialFingerprint ?? connectedCredentialFingerprint) {
-                // 旧 Runtime/空 Token 的迟到拒绝不是当前凭据结论；按普通断线交给现有恢复链路。
+               connectedCredential?.endpoint != appStore.connectionEndpoint ||
+                !appStore.isCurrentCredentialFingerprint(credentialFingerprint ?? connectedCredential?.fingerprint) {
+                // 旧线路或旧凭据的迟到拒绝只退役该 socket，让它在当前线路重连。
                 if connectedSessionID == sessionID {
                     connectedSessionID = nil
                     connectedHostScope = nil
-                    connectedCredentialFingerprint = nil
+                    connectedCredential = nil
                     webSocket = nil
                 }
                 setWebSocketStatus(.disconnected)
@@ -652,7 +660,7 @@ extension SessionStore {
             if connectedSessionID == sessionID {
                 connectedSessionID = nil
                 connectedHostScope = nil
-                connectedCredentialFingerprint = nil
+                connectedCredential = nil
                 webSocket = nil
             }
             markDispatchingQueuedTurnsNeedsConfirmation(
@@ -769,7 +777,7 @@ extension SessionStore {
         webSocket = nil
         connectedSessionID = nil
         connectedHostScope = nil
-        connectedCredentialFingerprint = nil
+        connectedCredential = nil
         runtimeEventFlushTasks.values.forEach { $0.cancel() }
         runtimeEventFlushTasks.removeAll(keepingCapacity: false)
         terminalStreamStore.removeAll(profileID: appStore.activeHostScope.profileID)
@@ -809,7 +817,7 @@ extension SessionStore {
         webSocket = nil
         connectedSessionID = nil
         connectedHostScope = nil
-        connectedCredentialFingerprint = nil
+        connectedCredential = nil
         socket?.disconnect()
         if let previousSessionID {
             markDispatchingQueuedTurnsNeedsConfirmation(

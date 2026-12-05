@@ -413,7 +413,7 @@ struct InitialConnectionSettingsSections: View {
                     switch automaticRouteProbeState {
                     case .fallback:
                         sessionStore.lastPairingLinkRoute = nil
-                        await FallbackRouteProbe.pollWhileVisible {
+                        await FallbackRouteProbe.pollWhileVisible(interval: draft.fallbackRoutePollInterval) {
                             await refreshRouteProbe()
                         }
                     case .tailcat:

@@ -81,7 +81,7 @@ extension AppStore {
 
     /// 放弃失去归属的探测。新线路不能继承旧连接的成功或错误，新的状态写入同样不能被清空。
     func acceptsPreflightResult(_ scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot) -> Bool {
-        if scope.canVerify(self) { return true }
+        if scope.canVerify(self), activeRouteEndpoint == snapshot.activeRouteEndpoint { return true }
         if case .testing = connectionStatus, connectionStatusRevision == snapshot.revision &+ 1,
            connectionTermination == nil {
             connectionStatus = .idle
@@ -135,10 +135,13 @@ extension AppStore {
         return latest
     }
 
-    static func preflightCandidateError(previous: Error?, latest: Error, isCurrentEndpoint: Bool) -> Error? {
-        // 备用地址可能指向另一台 Mac，身份尚未核实的鉴权拒绝只淘汰该候选。
-        if !isCurrentEndpoint, isCredentialInvalidatingError(latest) { return previous }
-        return preflightError(previous: previous, latest: latest)
+    func preflightCandidateError(previous: Error?, latest: Error, isCurrentEndpoint: Bool) -> Error? {
+        // 已选线路有自己的探测结果。备用地址只有通过网关和身份校验才能取代它。
+        let hasSelectedConfiguredRoute = activeConnectionRoute == .configured && activeRouteEndpoint != nil
+        if !isCurrentEndpoint, hasSelectedConfiguredRoute || isCredentialInvalidatingError(latest) {
+            return previous
+        }
+        return Self.preflightError(previous: previous, latest: latest)
     }
 
     /// 优先核对正在展示的端点。返回实测端点和状态版本，供线路行核对归属。
@@ -152,11 +155,10 @@ extension AppStore {
         }
         let snapshot = captureConnectionProbeSnapshot()
         let current = (endpoint: currentEndpoint, route: activeConnectionRoute)
-        let originalRouteEndpoint = activeRouteEndpoint
         var finalError: Error?
         var currentRouteRejected = currentCredentialRejection != nil
         func ownsProbe() -> Bool {
-            !Task.isCancelled && scope.canVerify(self) && activeRouteEndpoint == originalRouteEndpoint
+            !Task.isCancelled && scope.canVerify(self) && activeRouteEndpoint == snapshot.activeRouteEndpoint
                 && (connectionStatusRevision == snapshot.revision || (connectionStatus.isConnected && currentRouteRejected))
         }
 
@@ -187,7 +189,7 @@ extension AppStore {
                 }
                 let isTemporaryLoopback = candidate.route == .local && candidates.count > 1 && candidate.endpoint != endpoint
                 if !isTemporaryLoopback {
-                    finalError = Self.preflightCandidateError(previous: finalError, latest: candidateError, isCurrentEndpoint: isCurrent)
+                    finalError = preflightCandidateError(previous: finalError, latest: candidateError, isCurrentEndpoint: isCurrent)
                 }
             }
             guard ownsProbe() else { return nil }
@@ -197,7 +199,8 @@ extension AppStore {
                 guard ownsProbe() else { return nil }
                 if sessionStore.webSocket === socket, sessionStore.webSocketStatus == .connected,
                    sessionStore.connectedHostScope == scope.host,
-                   isCurrentCredentialFingerprint(sessionStore.connectedCredentialFingerprint),
+                   sessionStore.connectedCredential?.endpoint == currentEndpoint,
+                   isCurrentCredentialFingerprint(sessionStore.connectedCredential?.fingerprint),
                    let receivedAt, receivedAt >= probeStartedAt {
                     verified = current
                 }
@@ -277,6 +280,7 @@ extension AppStore {
     /// 必须紧挨在探测把状态置为 .testing 之前调用：取消时要求期间只发生过这一次写入。
     func captureConnectionProbeSnapshot() -> ConnectionProbeSnapshot {
         ConnectionProbeSnapshot(
+            activeRouteEndpoint: activeRouteEndpoint,
             status: connectionStatus,
             lastError: lastError,
             revision: connectionStatusRevision,

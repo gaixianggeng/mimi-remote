@@ -19,8 +19,12 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         DeviceRouteURLProtocol.reset()
         URLProtocol.registerClass(DeviceRouteURLProtocol.self)
         defer { URLProtocol.unregisterClass(DeviceRouteURLProtocol.self) }
-        let fixture = makeFixture(profiles: [profile], connectionStatus: .connected("LAN"))
         let navigation = SettingsNavigationState()
+        var verifiedDuringManualRefresh = false
+        let fixture = makeFixture(profiles: [profile], connectionStatus: .connected("LAN"), routeProbe: { _, _, _ in
+            guard DeviceRouteURLProtocol.isBackOnline else { throw URLError(.cannotConnectToHost) }
+            verifiedDuringManualRefresh = navigation.connectionDraft.isManuallyProbingRoute
+        })
         let page = ConnectionSettingsView(
             qrScannerPresentation: fixture.qrScannerPresentation, navigation: navigation, isDevicesTab: true
         )
@@ -97,6 +101,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         host.rootView = root(.background)
         try await waitFor("后台取消在途轮询") { DeviceRouteURLProtocol.stopped == 4 }
         XCTAssertEqual(navigation.connectionDraft.fallbackRouteProbe?.httpMillis, latency)
+        navigation.connectionDraft.fallbackRoutePollInterval = .milliseconds(500)
         host.rootView = root(.active)
         try await waitFor("停机后回前台，标题和线路同时显示失败") {
             let title = self.accessibilityElement(in: window) {
@@ -106,6 +111,28 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         }
         XCTAssertFalse(routeText().contains(oldLatency))
         XCTAssertNil(navigation.connectionDraft.fallbackRouteProbe?.httpMillis)
+
+        let offlineRow = try XCTUnwrap(routeRefreshButton(in: window))
+        DeviceRouteURLProtocol.isBackOnline = true
+        XCTAssertTrue(offlineRow.accessibilityActivate())
+        try await waitFor("停机后点击线路刷新，标题恢复已连接并显示实测延迟") {
+            let title = self.accessibilityElement(in: window) {
+                $0.accessibilityLabel?.contains(L10n.text("ui.connected")) == true
+            }
+            guard let millis = navigation.connectionDraft.fallbackRouteProbe?.httpMillis else { return false }
+            return title != nil && routeText().contains(ConnectionRouteFormatting.latencyText(millis))
+        }
+        XCTAssertTrue(verifiedDuringManualRefresh)
+        let restoredLatency = try XCTUnwrap(navigation.connectionDraft.fallbackRouteProbe?.httpMillis)
+        DeviceRouteURLProtocol.isBackOnline = false
+        try await waitFor("持续停留在设备页，下轮自动测量清除旧延迟并更新标题") {
+            let title = self.accessibilityElement(in: window) {
+                $0.accessibilityLabel?.contains(L10n.text("ui.connection_failed")) == true
+            }
+            return title != nil && routeText().contains(L10n.text("ui.route_probe_failed"))
+        }
+        XCTAssertNil(navigation.connectionDraft.fallbackRouteProbe?.httpMillis)
+        XCTAssertFalse(routeText().contains(ConnectionRouteFormatting.latencyText(restoredLatency)))
     }
 
     private func routeRefreshButton(in root: UIView) -> NSObject? {
@@ -412,7 +439,8 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
     private func makeFixture(
         profiles: [ConnectionProfile],
-        connectionStatus: ConnectionStatus?
+        connectionStatus: ConnectionStatus?,
+        routeProbe: ConnectionRouteProbe? = nil
     ) -> Fixture {
         let suiteName = "ConnectionSettingsSnapshotTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
@@ -431,7 +459,8 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let appStore = AppStore(
             defaults: defaults,
             tokenStore: tokenStore,
-            prefersLocalConnection: false
+            prefersLocalConnection: false,
+            routeProbe: routeProbe
         )
         if let connectionStatus {
             appStore.connectionStatus = connectionStatus
@@ -508,11 +537,16 @@ private struct Fixture {
     let qrScannerPresentation: ConnectionQRCodeScannerPresentation
 }
 
-/// 第三次诊断成功，其余四次等待取消；之后健康检查和网关请求均模拟主机停机。
+/// 进入设备页的前五次诊断仅第三次成功。后续请求由主机在线状态决定。
 private final class DeviceRouteURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var timeouts: [TimeInterval] = []
     private static var cancellations = 0
+    private static var recovered = false
+    static var isBackOnline: Bool {
+        get { lock.withLock { recovered } }
+        set { lock.withLock { recovered = newValue } }
+    }
     private var waitingForCancellation = false
     static var started: Int { lock.withLock { timeouts.count } }
     static var stopped: Int { lock.withLock { cancellations } }
@@ -521,6 +555,7 @@ private final class DeviceRouteURLProtocol: URLProtocol {
         lock.withLock {
             timeouts = []
             cancellations = 0
+            recovered = false
         }
     }
 
@@ -528,7 +563,7 @@ private final class DeviceRouteURLProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
-        if Self.started >= 5 {
+        if Self.started >= 5 && !Self.isBackOnline {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
             return
         }
@@ -539,7 +574,7 @@ private final class DeviceRouteURLProtocol: URLProtocol {
         case "/api/diagnostics/tailscale-path":
             let shouldWait = Self.lock.withLock {
                 Self.timeouts.append(request.timeoutInterval)
-                waitingForCancellation = Self.timeouts.count != 3
+                waitingForCancellation = Self.timeouts.count != 3 && !Self.recovered
                 return waitingForCancellation
             }
             if shouldWait { return }

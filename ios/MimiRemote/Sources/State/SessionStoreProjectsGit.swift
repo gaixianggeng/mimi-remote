@@ -1462,7 +1462,7 @@ extension SessionStore {
         webSocket = nil
         connectedSessionID = nil
         connectedHostScope = nil
-        connectedCredentialFingerprint = nil
+        connectedCredential = nil
         socket?.disconnect()
         if let reconnectSessionID {
             markDispatchingQueuedTurnsNeedsConfirmation(

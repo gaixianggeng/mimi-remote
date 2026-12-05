@@ -182,7 +182,7 @@ struct FallbackRouteProbe: Equatable {
 
     @MainActor
     static func pollWhileVisible(
-        interval: Duration = .seconds(30),
+        interval: Duration,
         refresh: () async -> Void
     ) async {
         while !Task.isCancelled {
@@ -278,6 +278,7 @@ final class ConnectionSettingsDraft: ObservableObject {
     var measuredRouteGeneration: Int?
     var measuredStatusRevision: UInt64?
     @Published var tailcatRouteProbe: TailcatPathDiagnostic?
+    var fallbackRoutePollInterval: Duration = .seconds(30)
     @Published var fallbackRouteProbe: FallbackRouteProbe?
     @Published var routeProbeProfileID: String?
     var copyConnectionTask: Task<Void, Never>?

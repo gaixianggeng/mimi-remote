@@ -456,6 +456,7 @@ extension SessionStore {
             return
         }
 
+        let requestEndpoint = appStore.connectionEndpoint
         let generation = (queuedSessionSocketGenerationByID[sessionID] ?? 0) + 1
         queuedSessionSocketGenerationByID[sessionID] = generation
         let eventLease = HostSessionLease(
@@ -495,7 +496,7 @@ extension SessionStore {
                     _ = self.failPendingGuidanceConnection(sessionID: sessionID, message: reason.message)
                     let socketFingerprint = self.queuedSessionCredentialFingerprintByID[sessionID]
                     if reason == .credentialsInvalid,
-                       !self.appStore.isCurrentCredentialFingerprint(socketFingerprint) {
+                       requestEndpoint != self.appStore.connectionEndpoint || !self.appStore.isCurrentCredentialFingerprint(socketFingerprint) {
                         self.scheduleQueuedSessionReconnect(
                             sessionID: sessionID,
                             generation: generation,

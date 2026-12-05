@@ -1775,7 +1775,7 @@ extension SessionStore {
         webSocket = nil
         connectedSessionID = nil
         connectedHostScope = nil
-        connectedCredentialFingerprint = nil
+        connectedCredential = nil
         runtimeEventFlushTasks.values.forEach { $0.cancel() }
         runtimeEventFlushTasks.removeAll(keepingCapacity: false)
         terminalStreamStore.removeAll(profileID: appStore.activeHostScope.profileID)

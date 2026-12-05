@@ -656,6 +656,7 @@ extension SessionStore {
         defer { isLoading = false }
         let hostScope = appStore.activeHostScope
         let connectionGeneration = appStore.connectionGeneration
+        let requestEndpoint = appStore.connectionEndpoint
         var hostDidRespond = false
         defer {
             if hostDidRespond,
@@ -832,8 +833,9 @@ extension SessionStore {
         } catch {
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == connectionGeneration,
+                  appStore.connectionEndpoint == requestEndpoint,
                   !Task.isCancelled else {
-                // Host 切换后的迟到错误不得终止新连接，也不得污染新 Host 的 Widget 证据。
+                // 切换主机或线路后，旧请求的错误不能终止新连接或改写在线状态。
                 return
             }
             if let requestProjectID, let requestToken, !isCurrentSessionPageRequest(projectID: requestProjectID, token: requestToken) {

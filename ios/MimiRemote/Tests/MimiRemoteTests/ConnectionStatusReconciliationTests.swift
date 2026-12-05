@@ -496,6 +496,20 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
     }
 
     func testDevicePollRetriesTimedOutIPAfterForegroundPreflightWithUnauthorizedDNS() async throws {
+        try await checkTimedOutIPRecovery(dnsGatewayError: AgentAPIError.credentialsInvalid(status: 401))
+    }
+
+    func testDevicePollAndForegroundPreflightKeepIPWhenDNSIdentityMismatches() async throws {
+        try await checkTimedOutIPRecovery(dnsGatewayError: nil)
+    }
+
+    func testDevicePollAndForegroundPreflightKeepIPWhenDNSProtocolIsIncompatible() async throws {
+        try await checkTimedOutIPRecovery(dnsGatewayError: ProtocolCompatibilityError.serverTooOld(
+            serverRevision: 1, minimumServerRevision: 2
+        ))
+    }
+
+    private func checkTimedOutIPRecovery(dnsGatewayError: Error?) async throws {
         let profile = savedDNSProfile
         let timeout = URLError(.timedOut)
         var ipAvailable = false
@@ -503,8 +517,11 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         let app = try makeDeviceStore(profile: profile, routeProbe: { endpoint, token, _ in
             gateways.append(endpoint)
             XCTAssertEqual(token, "token")
-            if endpoint == profile.preferredEndpoint { throw AgentAPIError.credentialsInvalid(status: 401) }
-            if !ipAvailable { throw timeout }
+            if endpoint == profile.preferredEndpoint {
+                if let dnsGatewayError { throw dnsGatewayError }
+            } else if !ipAvailable {
+                throw timeout
+            }
         }, routeVersionProbe: { endpoint, _, _ in
             VersionResponse(name: "agentd", version: "test",
                             installationID: endpoint == profile.endpoint ? profile.installationID : "another-mac")
@@ -557,6 +574,86 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
         XCTAssertTrue(app.connectionStatus.isConnected)
         XCTAssertNil(app.lastError)
+
+        ipAvailable = false
+        let timedOut = await app.preflightConnection(force: true)
+        XCTAssertFalse(timedOut)
+        XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+        ipAvailable = true
+        let recovered = await app.preflightConnection()
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+        XCTAssertNil(app.lastError)
+    }
+
+    func testLateDNSWorkspaceAndSocketRejectionsKeepPollingVerifiedIP() async throws {
+        let profile = savedDNSProfile
+        let app = try makeDeviceStore(profile: profile, routeProbe: { endpoint, _, _ in
+            if endpoint == profile.preferredEndpoint { throw URLError(.timedOut) }
+        }, routeVersionProbe: { _, _, _ in
+            VersionResponse(name: "agentd", version: "test", installationID: profile.installationID)
+        })
+        let started = expectation(description: "工作区请求已发往 DNS")
+        let reply = AsyncStream<Void>.makeStream()
+        let socket = MockWebSocketClient()
+        let sessions = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: {
+                let client = try app.client()
+                return MockSessionStoreClient(projects: [], sessions: [], projectsHandler: {
+                    XCTAssertEqual(client.endpoint, profile.preferredEndpoint)
+                    started.fulfill()
+                    for await _ in reply.stream { break }
+                    throw AgentAPIError.credentialsInvalid(status: 401,
+                        credentialFingerprint: connectionCredentialFingerprint(client.token), endpoint: client.endpoint)
+                })
+            }, webSocketFactory: { socket }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let running = makeSession(id: "running", projectID: "project", title: "Test", status: "running", source: "codex")
+        sessions.connectWebSocket(running)
+        socket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: sessions)
+        let workspaceRefresh = Task { await sessions.refreshAll() }
+        await fulfillment(of: [started], timeout: 2)
+
+        let draft = ConnectionSettingsDraft()
+        var latency = 8
+        func measure() async {
+            await draft.runRouteProbe(appStore: app, sessionStore: sessions) {
+                if app.connectionEndpoint == profile.preferredEndpoint { return .fallback(.failed("timeout")) }
+                return .fallback(FallbackRouteProbe(checkedAt: Date(), pathKind: .direct, relayRegion: nil,
+                                                    httpMillis: latency, failureMessage: nil))
+            }
+        }
+        let monitor = Task {
+            await FallbackRouteProbe.pollWhileVisible(interval: .milliseconds(10)) { await measure() }
+        }
+        defer { monitor.cancel() }
+        try await waitUntil { draft.fallbackRouteProbe?.httpMillis == 8 }
+        XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+        func handshakeRejection(at endpoint: String) -> Error {
+            CodexAppServerConnectionError.transport(AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(app.token), endpoint: endpoint
+            ))
+        }
+        XCTAssertFalse(app.acceptsCredentialInvalidation(handshakeRejection(at: profile.preferredEndpoint)))
+        XCTAssertTrue(app.acceptsCredentialInvalidation(handshakeRejection(at: profile.endpoint)))
+
+        reply.continuation.finish()
+        await workspaceRefresh.value
+        XCTAssertNil(sessions.errorMessage)
+        XCTAssertNil(sessions.connectionTermination)
+        socket.emitStatus(.terminated(.credentialsInvalid))
+        try await waitUntil { sessions.webSocket == nil }
+        latency = 11
+        try await waitUntil { draft.fallbackRouteProbe?.httpMillis == 11 }
+        monitor.cancel()
+        await monitor.value
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+        XCTAssertNil(app.connectionTermination)
+        XCTAssertNil(sessions.connectionTermination)
+        XCTAssertFalse(app.requiresRePairing)
     }
 
     func testDeviceRefreshRejectsWrongInstallationAndResolvesCredentialsAfterLastCandidate() async throws {

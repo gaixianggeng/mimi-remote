@@ -197,6 +197,8 @@ extension AppStore {
               let currentFingerprint = authenticatedCredentialFingerprint else {
             return false
         }
+        if let endpoint = (error as? CredentialInvalidatingError)?.rejectedEndpoint,
+           endpoint != (try? Self.validatedEndpoint(connectionEndpoint)) { return false }
         guard let rejectedFingerprint = credentialFingerprintRejectedByError(error) else {
             // 兼容测试替身和旧的进程内错误；生产 REST/WS 传输都会携带指纹。
             return true

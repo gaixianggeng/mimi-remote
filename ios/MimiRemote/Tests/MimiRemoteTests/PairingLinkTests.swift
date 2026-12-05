@@ -1508,11 +1508,12 @@ final class PairingLinkTests: XCTestCase {
                 _ = try await client.version()
                 XCTFail("HTTP \(expectedStatus) 鉴权拒绝应进入访问码失效终态")
             } catch let error as AgentAPIError {
-                guard case .credentialsInvalid(let status, let fingerprint) = error else {
+                guard case .credentialsInvalid(let status, let fingerprint, let endpoint) = error else {
                     return XCTFail("应保留鉴权失败类型，实际为：\(error)")
                 }
                 XCTAssertEqual(status, expectedStatus)
                 XCTAssertEqual(fingerprint, connectionCredentialFingerprint(token))
+                XCTAssertEqual(endpoint, client.endpoint)
                 XCTAssertTrue(error.invalidatesCredentials)
             } catch {
                 XCTFail("应返回 AgentAPIError.credentialsInvalid，实际为：\(error)")
@@ -1560,13 +1561,15 @@ final class PairingLinkTests: XCTestCase {
             let mapped = URLSessionCodexAppServerTransport.mappedTaskError(
                 URLError(.badServerResponse),
                 response: response,
+                requestURL: url,
                 credentialFingerprint: fingerprint
             )
-            guard case AgentAPIError.credentialsInvalid(let actualStatus, let actualFingerprint) = mapped else {
+            guard case AgentAPIError.credentialsInvalid(let actualStatus, let actualFingerprint, let endpoint) = mapped else {
                 return XCTFail("WebSocket 握手 \(status) 应保留访问码失效类型：\(mapped)")
             }
             XCTAssertEqual(actualStatus, status)
             XCTAssertEqual(actualFingerprint, fingerprint)
+            XCTAssertEqual(endpoint, "http://127.0.0.1:8787")
             XCTAssertTrue(isCredentialInvalidatingError(mapped))
         }
     }

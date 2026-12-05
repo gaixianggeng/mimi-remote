@@ -5,9 +5,11 @@ protocol CredentialInvalidatingError {
     var invalidatesCredentials: Bool { get }
     /// 发出被拒请求时使用的凭据指纹；nil 仅用于无法提供上下文的旧实现或测试替身。
     var rejectedCredentialFingerprint: String? { get }
+    var rejectedEndpoint: String? { get }
 }
 
 extension CredentialInvalidatingError {
+    var rejectedEndpoint: String? { nil }
     var rejectedCredentialFingerprint: String? { nil }
 }
 
@@ -45,7 +47,7 @@ enum AgentAPIError: LocalizedError, CredentialInvalidatingError {
     case invalidEndpoint
     case insecurePublicHTTPEndpoint(host: String)
     case invalidResponse
-    case credentialsInvalid(status: Int, credentialFingerprint: String? = nil)
+    case credentialsInvalid(status: Int, credentialFingerprint: String? = nil, endpoint: String? = nil)
     case server(status: Int, message: String)
     case decoding(Error)
 
@@ -60,8 +62,13 @@ enum AgentAPIError: LocalizedError, CredentialInvalidatingError {
         }
     }
 
+    var rejectedEndpoint: String? {
+        if case .credentialsInvalid(_, _, let endpoint) = self { return endpoint }
+        return nil
+    }
+
     var rejectedCredentialFingerprint: String? {
-        if case .credentialsInvalid(_, let credentialFingerprint) = self {
+        if case .credentialsInvalid(_, let credentialFingerprint, _) = self {
             return credentialFingerprint
         }
         return nil
@@ -1073,7 +1080,8 @@ struct AgentAPIClient {
             ) {
                 throw AgentAPIError.credentialsInvalid(
                     status: http.statusCode,
-                    credentialFingerprint: connectionCredentialFingerprint(token)
+                    credentialFingerprint: connectionCredentialFingerprint(token),
+                    endpoint: baseURL.absoluteString
                 )
             }
             throw AgentAPIError.server(status: http.statusCode, message: message)

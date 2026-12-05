@@ -959,7 +959,7 @@ struct RootView: View {
             switch apiError {
             case .server(let status, _):
                 return "http_\(status)"
-            case .credentialsInvalid(let status, _):
+            case .credentialsInvalid(let status, _, _):
                 return "credentials_invalid_\(status)"
             case .invalidEndpoint:
                 return "invalid_endpoint"
