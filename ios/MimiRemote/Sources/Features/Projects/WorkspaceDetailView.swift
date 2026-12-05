@@ -4,7 +4,7 @@ enum WorkspaceSessionLoadState: Equatable {
     case idle
     case loading
     case loaded
-    case failed(String)
+    case failed(String?)
 
     var isLoading: Bool {
         self == .loading
@@ -219,7 +219,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 ContentUnavailableView {
                     Label(L10n.text("ui.unable_to_load_session"), systemImage: "exclamationmark.triangle")
                 } description: {
-                    Text(message)
+                    if let message { Text(message) }
                 } actions: {
                     Button(L10n.text("ui.reload"), action: onRefreshSessions)
                 }
@@ -537,7 +537,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         guard mergedCompleteness != .allUnavailable else { return [] }
         let enabledSet = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRuntimesRawValue)
         let available = WorkspaceSessionRuntimeChoice.available(
-            runtimeProviders: availableRuntimeProviders,
+            runtimeProviders: sessionStore.creationRuntimeProviders,
             enabledRuntimes: enabledSet
         )
         guard available.contains(preferredRuntime) else { return available }
@@ -578,33 +578,30 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
         switch browseScope {
         case let .single(selectedRuntime):
+            let create = selectedRuntime.workspaceCreationAction(
+                in: sessionStore, enabledRuntimes: enabledSet, onStartSession: onStartSession
+            )
             Button {
-                onStartSession(selectedRuntime)
+                create?()
             } label: {
                 newSessionButtonVisual(isFloating: isFloating, diameter: diameter, tokens: tokens)
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-            .disabled(
-                (runtimeDiagnostic != nil && availableRuntimeProviders.isEmpty)
-                    || !selectedRuntime.isAvailable(
-                        in: availableRuntimeProviders,
-                        enabledRuntimes: enabledSet
-                    )
-            )
+            .disabled(create == nil)
             .shadow(
                 color: isFloating ? tokens.primaryActionShadow : .clear,
                 radius: isFloating ? 12 : 0,
                 y: isFloating ? 5 : 0
             )
             .accessibilityLabel(L10n.text("ui.new_session_3da224c4"))
-            .accessibilityValue(selectedRuntime.title)
+            .accessibilityValue(selectedRuntime.title, isEnabled: create != nil)
             .accessibilityIdentifier("workspace.sessions.newSession")
 
         case .all:
             let choices = orderedAvailableCreationRuntimes
             if choices.count == 1, let singleChoice = choices.first {
                 Button {
-                    onStartSession(singleChoice)
+                    singleChoice.workspaceCreationAction(in: sessionStore, enabledRuntimes: enabledSet, onStartSession: onStartSession)?()
                 } label: {
                     newSessionButtonVisual(isFloating: isFloating, diameter: diameter, tokens: tokens)
                 }
@@ -621,7 +618,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 Menu {
                     ForEach(choices) { choice in
                         Button {
-                            onStartSession(choice)
+                            choice.workspaceCreationAction(in: sessionStore, enabledRuntimes: enabledSet, onStartSession: onStartSession)?()
                         } label: {
                             Label(choice.listTitle, systemImage: choice.actionSystemImage)
                         }

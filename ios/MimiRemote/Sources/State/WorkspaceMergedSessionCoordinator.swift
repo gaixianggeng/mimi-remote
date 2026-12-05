@@ -30,6 +30,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         var isLoading: Bool = false
         var activeInvocationID: UUID?
         var errorMessage: String?
+        var availabilityLoadState: WorkspaceSessionLoadState = .idle
     }
 
     @Published private var slots: [WorkspaceMergedPresentationKey: Slot] = [:]
@@ -48,6 +49,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         if slot.isLoading {
             return .loading
         }
+        if case .failed = slot.availabilityLoadState { return slot.availabilityLoadState }
         let active = slot.engine.streams.values.filter { !$0.status.isHostDisabled }
         if let errorMessage = slot.errorMessage,
            !active.isEmpty,
@@ -138,23 +140,30 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         slot.isLoading = true
         slot.activeInvocationID = invocationID
         slot.errorMessage = nil
+        slot.availabilityLoadState = restartFromFirst ? .loading : .idle
         slots[key] = slot
 
-        // 仅在主机尚无可用通道或某通道此前发生真实故障时重探可用性；
-        // 不在每次下拉刷新时重探主机主动关闭的通道（避免制造多余 503 与延迟）。
+        let providersToList: Set<String>?
         if restartFromFirst {
-            let shouldRecheckAll = sessionStore.availableRuntimeProviders.isEmpty
-            let runtimesToProbe = key.enabledRuntimes.filter { runtime in
-                if shouldRecheckAll { return true }
-                return previousStreams[runtime]?.status.isUnavailableOrFailed == true
+            // 健康探测与列表是独立请求，只有明确关闭的通道才跳过列表。
+            do {
+                let disabled = try await sessionStore.refreshHostDisabledListProviders()
+                providersToList = Set(key.enabledRuntimes.map(\.runtimeProvider)).subtracting(disabled)
+                try Task.checkCancellation()
+            } catch {
+                guard var current = slots[key], current.activeInvocationID == invocationID else { return }
+                current.isLoading = false
+                current.availabilityLoadState = isCancellationError(error) ? .idle : .failed(UserFacingError(error).message)
+                slots[key] = current
+                return
             }
-            for runtime in runtimesToProbe {
-                guard !Task.isCancelled else { break }
-                _ = await sessionStore.retryRuntimeAvailability(runtime.runtimeProvider)
-            }
+        } else {
+            let cached = sessionStore.availableRuntimeProviders
+            providersToList = cached.isEmpty ? nil : cached
         }
         guard var currentSlot = slots[key], currentSlot.activeInvocationID == invocationID else { return }
-        currentSlot.engine.resetForRefresh(availableRuntimeProviders: sessionStore.availableRuntimeProviders)
+        currentSlot.availabilityLoadState = .loaded
+        currentSlot.engine.resetForRefresh(availableRuntimeProviders: providersToList)
         currentSlot.budget = SessionListRPCBudgetLedger()
         currentSlot.visibleLimit = SessionStore.initialSessionPageLimit
         slots[key] = currentSlot
@@ -191,9 +200,10 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         sessionStore: SessionStore
     ) async {
         pruneStaleEnabledRuntimeSlots(keeping: key)
-        guard var slot = slots[key] else { return }
+        // 全量探测会先撤回旧通道，再发布健康结果。由手动刷新自己重置分页，避免重复启动首屏。
+        guard var slot = slots[key], !slot.availabilityLoadState.isLoading else { return }
         let outcome = slot.engine.reconcileAvailableRuntimeProviders(
-            sessionStore.availableRuntimeProviders
+            sessionStore.creationRuntimeProviders, disabled: sessionStore.confirmedDisabledListProviders
         )
         guard outcome.didMutate else { return }
         guard outcome.didReviveAnyStream else {
@@ -201,6 +211,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             return
         }
 
+        slot.availabilityLoadState = .loaded
         slot.engine.normalizeLoadingStreams()
         let invocationID = UUID()
         slot.activeInvocationID = invocationID
@@ -230,6 +241,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             await refresh(project: project, key: key, sessionStore: sessionStore, restartFromFirst: false)
             return
         }
+        guard !slot.availabilityLoadState.isLoading else { return }
         pruneStaleEnabledRuntimeSlots(keeping: key)
         slot.engine.normalizeLoadingStreams()
         let invocationID = UUID()
@@ -301,6 +313,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         }
         pruneStaleEnabledRuntimeSlots(keeping: key)
         // 仅将该恢复的运行时重新置为待加载并拉取首屏，不打断已加载的其他运行时。
+        slot.availabilityLoadState = .loaded
         slot.engine.normalizeLoadingStreams()
         slot.engine.resetStreamToIdle(runtime)
         let invocationID = UUID()
@@ -559,12 +572,19 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                             updatedSlot.engine.markFailed(runtime, message: UserFacingError(error).message)
                             updatedSlot.errorMessage = UserFacingError(error).message
                         }
-                    } else if isRuntimeUnavailableError(error) {
-                        updatedSlot.engine.markUnavailable(runtime, reason: UserFacingError(error).message)
-                        updatedSlot.errorMessage = UserFacingError(error).message
                     } else {
-                        updatedSlot.engine.markFailed(runtime, message: UserFacingError(error).message)
-                        updatedSlot.errorMessage = UserFacingError(error).message
+                        // 首屏失败时旧页可供浏览，但不能参与本次刷新的严格排序前缀。
+                        if isFirstPage, var previous = previousStreamsForFallback[runtime], previous.hasLoadedAnyPage {
+                            previous.integrity = .unverifiedHealth
+                            updatedSlot.engine.restoreStream(runtime, from: previous)
+                        }
+                        let message = UserFacingError(error).message
+                        if isRuntimeUnavailableError(error) {
+                            updatedSlot.engine.markUnavailable(runtime, reason: message)
+                        } else {
+                            updatedSlot.engine.markFailed(runtime, message: message)
+                        }
+                        updatedSlot.errorMessage = message
                     }
                 }
             }

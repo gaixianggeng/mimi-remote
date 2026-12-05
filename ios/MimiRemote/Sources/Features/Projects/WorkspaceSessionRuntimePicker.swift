@@ -146,42 +146,32 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 该 runtime 现在是否可选。
-    ///
-    /// 先按用户在「模型设置」中打开的通道过滤；在已开启的模型里：
-    /// 若主机一个通道都没报可用，则回退到首个已启用模型（优先 codex），避免选择器变成空列表。
-    /// 主机已上报通道时，只返回已启用且实际可用的交集；空集合用于阻止新建不可用通道的会话。
-    /// 工作区展示的兜底由 WorkspaceRuntimeSelectionState 保留，不向创建入口提供虚假的可用项。
+    /// 创建入口只能使用本机已启用、且当前主机已探测可用的通道。
     static func available(
         runtimeProviders: Set<String>,
         enabledRuntimes: Set<Self> = Set(allCases)
     ) -> [Self] {
-        let enabledOrdered = allCases.filter { enabledRuntimes.contains($0) }
-        let candidates = enabledOrdered.isEmpty ? allCases : enabledOrdered
-        return candidates.filter {
-            isAvailable($0, in: runtimeProviders, enabledCandidates: candidates)
-        }
+        allCases.filter { $0.isAvailable(in: runtimeProviders, enabledRuntimes: enabledRuntimes) }
     }
 
     func isAvailable(
         in runtimeProviders: Set<String>,
         enabledRuntimes: Set<Self> = Set(allCases)
     ) -> Bool {
-        let enabledOrdered = Self.allCases.filter { enabledRuntimes.contains($0) }
-        let candidates = enabledOrdered.isEmpty ? Self.allCases : enabledOrdered
-        guard candidates.contains(self) else { return false }
-        return Self.isAvailable(self, in: runtimeProviders, enabledCandidates: candidates)
+        (enabledRuntimes.isEmpty || enabledRuntimes.contains(self)) && runtimeProviders.contains(runtimeProvider)
     }
 
-    private static func isAvailable(
-        _ choice: Self,
-        in runtimeProviders: Set<String>,
-        enabledCandidates: [Self]
-    ) -> Bool {
-        if runtimeProviders.isEmpty {
-            return choice == (enabledCandidates.first ?? .codex)
+    @MainActor func workspaceCreationAction(
+        in store: SessionStore,
+        enabledRuntimes: Set<Self>,
+        onStartSession: @escaping (Self) -> Void
+    ) -> (() -> Void)? {
+        guard isAvailable(in: store.creationRuntimeProviders, enabledRuntimes: enabledRuntimes) else { return nil }
+        return {
+            // 菜单打开或按钮绘制后，后台可能已撤回该通道。
+            guard store.creationRuntimeProviders.contains(runtimeProvider) else { return }
+            onStartSession(self)
         }
-        return runtimeProviders.contains(choice.runtimeProvider)
     }
 
     /// 选择器出现时静默重探暂不可用的 Runtime：回前台换代窗口里没探成的通道，
@@ -197,6 +187,24 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
             guard !Task.isCancelled else { return }
             _ = await retry(choice)
         }
+    }
+}
+
+/// 内联和弹出筛选器共用本机设置；至少两个开启项时才显示「全部」。
+struct WorkspaceRuntimeFilterOptions {
+    let runtimes: [WorkspaceSessionRuntimeChoice]
+    var showsAll: Bool { runtimes.count > 1 }
+
+    init(enabledRawValue: String) {
+        runtimes = WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledRawValue)
+    }
+}
+
+extension WorkspaceSessionBrowseScope {
+    /// 浏览范围可暂时指向本机首选项；两个筛选器的高亮和辅助功能选中态只认主机确认结果。
+    func selectedFilter(in availableProviders: Set<String>) -> Self? {
+        if let choice = singleRuntimeChoice, !availableProviders.contains(choice.runtimeProvider) { return nil }
+        return self
     }
 }
 
@@ -243,17 +251,14 @@ struct WorkspaceRuntimePicker: View {
         self.onRetryUnavailable = onRetryUnavailable
     }
 
-    private var enabledChoices: [WorkspaceSessionRuntimeChoice] {
-        WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledRuntimesRawValue)
-    }
-
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let choices = enabledChoices
+        let options = WorkspaceRuntimeFilterOptions(enabledRawValue: enabledRuntimesRawValue)
+        let choices = options.runtimes
         let enabledSet = Set(choices)
 
         Group {
-            if choices.count == 1, let onlyChoice = choices.first {
+            if !options.showsAll, let onlyChoice = choices.first {
                 singleChoiceBadge(
                     choice: onlyChoice,
                     enabledSet: enabledSet,
@@ -343,7 +348,8 @@ struct WorkspaceRuntimePicker: View {
         enabledSet: Set<WorkspaceSessionRuntimeChoice>,
         tokens: ThemeTokens
     ) -> some View {
-        let isAllSelected = browseScope.isAll
+        let selection = browseScope.selectedFilter(in: availableRuntimeProviders)
+        let isAllSelected = selection == .all
 
         return HStack(spacing: 0) {
             Button {
@@ -381,7 +387,7 @@ struct WorkspaceRuntimePicker: View {
             .accessibilityIdentifier("workspace.sessions.runtime.all")
 
             ForEach(choices) { choice in
-                let isSelected = browseScope == .single(choice)
+                let isSelected = selection == .single(choice)
                 let isAvailable = choice.isAvailable(
                     in: availableRuntimeProviders,
                     enabledRuntimes: enabledSet
@@ -534,23 +540,21 @@ struct WorkspaceRuntimePopoverPicker: View {
     @State private var isPresented = false
     @State private var retryingRuntime: WorkspaceSessionRuntimeChoice?
 
-    private var enabledChoices: [WorkspaceSessionRuntimeChoice] {
-        WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledRuntimesRawValue)
-    }
-
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let choices = enabledChoices
+        let options = WorkspaceRuntimeFilterOptions(enabledRawValue: enabledRuntimesRawValue)
+        let choices = options.runtimes
         let enabledSet = Set(choices)
 
         Group {
-            if choices.count == 1, let onlyChoice = choices.first {
+            if !options.showsAll, let onlyChoice = choices.first {
                 singleChoiceHeader(
                     choice: onlyChoice,
                     enabledSet: enabledSet,
                     tokens: tokens
                 )
             } else {
+                let hasSelection = browseScope.selectedFilter(in: availableRuntimeProviders) != nil
                 Button {
                     isPresented = true
                 } label: {
@@ -563,11 +567,12 @@ struct WorkspaceRuntimePopoverPicker: View {
                                 .frame(width: 14, height: 14)
                         case let .single(choice):
                             RuntimeBrandMarkIcon(mark: choice.brandMark, size: 14)
+                                .opacity(hasSelection ? 1 : 0.5)
                         }
 
                         Text(browseScope.listTitle)
                             .font(themeStore.uiFont(.footnote, weight: .medium))
-                            .foregroundStyle(tokens.primaryText)
+                            .foregroundStyle(hasSelection ? tokens.primaryText : tokens.tertiaryText)
                             .lineLimit(1)
 
                         Image(systemName: "chevron.down")
@@ -583,7 +588,7 @@ struct WorkspaceRuntimePopoverPicker: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.text("ui.runtime_provider"))
-                .accessibilityValue(browseScope.listTitle)
+                .accessibilityValue(browseScope.listTitle, isEnabled: hasSelection)
                 .accessibilityIdentifier("workspace.sessions.runtimePicker")
                 .popover(isPresented: $isPresented, arrowEdge: .top) {
                     popoverContent(tokens: tokens, choices: choices, enabledSet: enabledSet)
@@ -712,7 +717,7 @@ struct WorkspaceRuntimePopoverPicker: View {
                     in: availableRuntimeProviders,
                     enabledRuntimes: enabledSet
                 )
-                let isSelected = browseScope == .single(choice)
+                let isSelected = browseScope.selectedFilter(in: availableRuntimeProviders) == .single(choice)
 
                 Button {
                     if isAvailable {

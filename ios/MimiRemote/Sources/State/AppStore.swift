@@ -1694,6 +1694,7 @@ final class AppStore: ObservableObject {
                 token: token,
                 preparedConfig: config,
                 harnessFactory: nativeHarnessFactory,
+                configProvider: { try await client.appServerConfig() },
                 transportFactory: gatewayTransportFactory
             )
             do {

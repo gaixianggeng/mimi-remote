@@ -91,24 +91,14 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         )
     }
 
-    /// 主机一个通道都没上报时，codex 作为兜底项仍然可选，选择器不会空。
-    ///
-    /// 这是"能力尚未到达"的正常态（首屏早于探测完成），不能让用户看到空列表
-    /// 或未选中态。
-    func testCodexRemainsFallbackWhenNoChannelIsReported() {
+    func testNoAvailableChannelKeepsBrowsePlaceholderButDisablesCreation() {
         let state = WorkspaceRuntimeSelectionState()
 
         XCTAssertEqual(
-            state.resolvedRuntime(
-                preferredRuntime: .claude,
-                availableRuntimeProviders: []
-            ),
+            state.resolvedRuntime(preferredRuntime: .claude, availableRuntimeProviders: []),
             .codex
         )
-        XCTAssertEqual(
-            WorkspaceSessionRuntimeChoice.available(runtimeProviders: []),
-            [.codex]
-        )
+        XCTAssertTrue(WorkspaceSessionRuntimeChoice.available(runtimeProviders: []).isEmpty)
     }
 
     func testWorkspaceManualChoiceSurvivesCapabilityRefreshUntilPreferenceChanges() {
@@ -509,16 +499,16 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             [.codex, .claude]
         )
 
-        // 当用户只开启了 Claude 且主机尚未上报通道时，兜底项应为首个已开启模型 Claude，且其可用性为 true。
+        // 本机开关不能把主机尚未确认的通道变为可用。
         let enabledOnlyClaude: Set<WorkspaceSessionRuntimeChoice> = [.claude]
         XCTAssertEqual(
             WorkspaceSessionRuntimeChoice.available(
                 runtimeProviders: [],
                 enabledRuntimes: enabledOnlyClaude
             ),
-            [.claude]
+            []
         )
-        XCTAssertTrue(
+        XCTAssertFalse(
             WorkspaceSessionRuntimeChoice.claude.isAvailable(
                 in: [],
                 enabledRuntimes: enabledOnlyClaude
@@ -540,6 +530,58 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             ),
             .codex
         )
+    }
+
+    @MainActor
+    func testUnavailableRuntimeFiltersHaveNoHighlightOrSelectedAccessibilityTrait() async throws {
+        let suite = "WorkspaceFilterTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("codex,agy", forKey: WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
+        let theme = ThemeStore(defaults: defaults)
+        func strip(_ choice: WorkspaceSessionRuntimeChoice) -> some View {
+            WorkspaceRuntimePicker(browseScope: .constant(.single(choice)), availableRuntimeProviders: ["deepseek"],
+                                   onRetryUnavailable: { _ in false })
+                .environmentObject(theme)
+                .defaultAppStorage(defaults)
+        }
+        // 两个浏览占位都不可用时，字体、颜色和选中胶囊应当完全相同。
+        let codexImage = try XCTUnwrap(ImageRenderer(content: strip(.codex)).uiImage?.pngData())
+        let agyImage = try XCTUnwrap(ImageRenderer(content: strip(.agy)).uiImage?.pngData())
+        XCTAssertEqual(codexImage, agyImage)
+
+        for popover in [false, true] {
+            let view = Group {
+                if popover {
+                    WorkspaceRuntimePopoverPicker(browseScope: .constant(.single(.codex)), availableRuntimeProviders: ["deepseek"],
+                                                  onRetryUnavailable: { _ in false })
+                } else {
+                    strip(.codex)
+                }
+            }
+            .environmentObject(theme)
+            .defaultAppStorage(defaults)
+            let host = makePhoneTestWindow(rootView: view)
+            defer { host.tearDown() }
+            if popover {
+                let opened = await waitUntil(timeout: .seconds(4)) {
+                    self.activateAccessibilityElement(identifier: "workspace.sessions.runtimePicker", in: host.window)
+                }
+                XCTAssertTrue(opened)
+            }
+            for choice in [WorkspaceSessionRuntimeChoice.codex, .agy] {
+                let id = "workspace.sessions.runtime.\(choice.rawValue)"
+                let visible = await waitUntil(timeout: .seconds(4)) {
+                    self.findAccessibilityElement(identifier: id, in: host.window) != nil
+                }
+                XCTAssertTrue(visible)
+                let item = try XCTUnwrap(findAccessibilityElement(identifier: id, in: host.window))
+                XCTAssertFalse(item.accessibilityTraits.contains(.selected))
+                XCTAssertTrue(item.accessibilityTraits.contains(.button))
+                XCTAssertFalse(item.accessibilityTraits.contains(.notEnabled))
+                XCTAssertEqual(item.accessibilityHint, L10n.text("ui.runtime_retry_hint"))
+            }
+        }
     }
 
     // MARK: - #1107 打开文件夹手动路径草稿保留回归测试

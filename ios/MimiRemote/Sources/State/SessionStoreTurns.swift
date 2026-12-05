@@ -165,14 +165,7 @@ extension SessionStore {
             // 仍然提供 codex，而真正能用的 claude 不会顶上来。
             guard await refreshRuntimeChannelCapabilities(using: client, hostScope: hostScope),
                   ownsAppServerModelRefresh(lease) else { return }
-            if availableRuntimeProviders.contains(Self.nativeHarnessRuntimeProvider) {
-                // 用户已启用、agentd 能力兼容且 Harness 健康后，才建立宿主级事件流。
-                // 这只观察上游，不拥有或停止 Harness 正在执行的任务。
-                installNativeHarnessHostEvents()
-            } else {
-                stopNativeHarnessHostEvents(onlyIfUnavailable: true)
-                stopNativeHarnessDirectory()
-            }
+            updateNativeHarnessObservation()
             didRefreshRuntimeAvailability = true
             if !force,
                let appServerModelOptionsLastRefresh,
@@ -211,7 +204,6 @@ extension SessionStore {
         } catch {
             guard ownsAppServerModelRefresh(lease) else { return }
             if !didRefreshRuntimeAvailability {
-                availableRuntimeProviders = ["codex"]
                 threadGoalRuntimeProviders = ["codex"]
                 preserveThreadPermissionRuntimeProviders = ["codex", "agy"]
                 turnSteerRuntimeProviders = ["codex", "claude"]

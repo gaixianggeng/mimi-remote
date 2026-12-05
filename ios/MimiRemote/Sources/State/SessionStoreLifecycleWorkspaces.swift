@@ -108,6 +108,7 @@ extension SessionStore {
             return
         }
         didApplyDebugWorkbenchUISeed = true
+        availableRuntimeProviders = ["codex"]
 
         let now = Date()
         let debugRateLimit = RateLimitSummary(
