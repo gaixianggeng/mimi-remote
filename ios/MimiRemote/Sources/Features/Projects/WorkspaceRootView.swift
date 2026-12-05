@@ -446,7 +446,7 @@ struct WorkspaceRootView: View {
         )
         let mergedAvailabilityReconcileScope = WorkspaceMergedAvailabilityReconcileScope(
             key: selectedMergedKey,
-            availableRuntimeProviders: sessionStore.availableRuntimeProviders,
+            availableRuntimeProviders: sessionStore.creationRuntimeProviders,
             hasNoConfiguredHost: isInNoHostEmptyState
         )
 

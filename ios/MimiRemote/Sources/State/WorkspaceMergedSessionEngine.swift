@@ -171,11 +171,12 @@ struct WorkspaceMergedSessionEngine: Equatable {
         return (didMutate, didReviveAnyStream)
     }
 
-    mutating func resetForRefresh(availableRuntimeProviders: Set<String>) {
+    /// nil 表示首屏尚未探测；已确认的空集合表示没有可请求的通道。
+    mutating func resetForRefresh(availableRuntimeProviders: Set<String>?) {
         knownOwnershipByKey.removeAll()
         for runtime in enabledRuntimes {
             var state = StreamState(runtime: runtime)
-            if !availableRuntimeProviders.isEmpty,
+            if let availableRuntimeProviders,
                !availableRuntimeProviders.contains(runtime.runtimeProvider) {
                 state.status = .hostDisabled
                 state.hasMore = false

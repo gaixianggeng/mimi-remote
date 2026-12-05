@@ -537,7 +537,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         guard mergedCompleteness != .allUnavailable else { return [] }
         let enabledSet = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRuntimesRawValue)
         let available = WorkspaceSessionRuntimeChoice.available(
-            runtimeProviders: availableRuntimeProviders,
+            runtimeProviders: sessionStore.creationRuntimeProviders,
             enabledRuntimes: enabledSet
         )
         guard available.contains(preferredRuntime) else { return available }
@@ -579,7 +579,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         switch browseScope {
         case let .single(selectedRuntime):
             let create = selectedRuntime.workspaceCreationAction(
-                availableProviders: availableRuntimeProviders, enabledRuntimes: enabledSet, onStartSession: onStartSession
+                in: sessionStore, enabledRuntimes: enabledSet, onStartSession: onStartSession
             )
             Button {
                 create?()
@@ -601,7 +601,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             let choices = orderedAvailableCreationRuntimes
             if choices.count == 1, let singleChoice = choices.first {
                 Button {
-                    onStartSession(singleChoice)
+                    singleChoice.workspaceCreationAction(in: sessionStore, enabledRuntimes: enabledSet, onStartSession: onStartSession)?()
                 } label: {
                     newSessionButtonVisual(isFloating: isFloating, diameter: diameter, tokens: tokens)
                 }
@@ -618,7 +618,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 Menu {
                     ForEach(choices) { choice in
                         Button {
-                            onStartSession(choice)
+                            choice.workspaceCreationAction(in: sessionStore, enabledRuntimes: enabledSet, onStartSession: onStartSession)?()
                         } label: {
                             Label(choice.listTitle, systemImage: choice.actionSystemImage)
                         }

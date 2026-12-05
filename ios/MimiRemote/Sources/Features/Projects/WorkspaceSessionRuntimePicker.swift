@@ -161,13 +161,17 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
         (enabledRuntimes.isEmpty || enabledRuntimes.contains(self)) && runtimeProviders.contains(runtimeProvider)
     }
 
-    func workspaceCreationAction(
-        availableProviders: Set<String>,
+    @MainActor func workspaceCreationAction(
+        in store: SessionStore,
         enabledRuntimes: Set<Self>,
         onStartSession: @escaping (Self) -> Void
     ) -> (() -> Void)? {
-        guard isAvailable(in: availableProviders, enabledRuntimes: enabledRuntimes) else { return nil }
-        return { onStartSession(self) }
+        guard isAvailable(in: store.creationRuntimeProviders, enabledRuntimes: enabledRuntimes) else { return nil }
+        return {
+            // 菜单打开或按钮绘制后，后台可能已撤回该通道。
+            guard store.creationRuntimeProviders.contains(runtimeProvider) else { return }
+            onStartSession(self)
+        }
     }
 
     /// 选择器出现时静默重探暂不可用的 Runtime：回前台换代窗口里没探成的通道，

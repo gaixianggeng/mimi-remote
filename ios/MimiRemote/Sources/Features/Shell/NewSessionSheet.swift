@@ -559,15 +559,30 @@ final class NewSessionRuntimeForm {
         case .failed(let message):
             return .failed(message)
         case .confirmed(let revision):
-            // 保留首次成功探测的序号。旧缓存即使还在 Store 里，也要等明确的新结果才能用于创建。
+            let history = store.runtimeCapabilityProbeHistory
+            let since: UInt64
+            switch history.creationProbe {
+            case .loading: return .loading
+            case .failed(let message): return .failed(message)
+            case .checked(let current): since = max(current, revision)
+            }
             let available = store.availableRuntimeProviders.filter {
-                store.runtimeCapabilityProbeHistory.hasConfirmedAvailability(since: revision, for: $0)
+                history.hasConfirmedAvailability(since: since, for: $0)
             }
             let choices = WorkspaceSessionRuntimeChoice.available(runtimeProviders: available, enabledRuntimes: request.enabled)
             if !choices.isEmpty { return .available(choices) }
+            // 健康请求抛错不会留下确认记录。仍有待核实的本机通道时应允许重试。
+            let unresolved = WorkspaceSessionRuntimeChoice.allCases.filter {
+                !history.hasConfirmedAvailability(since: since, for: $0.runtimeProvider)
+            }
+            let unresolvedEnabled = unresolved.filter(request.enabled.contains)
             let disabled = WorkspaceSessionRuntimeChoice.available(runtimeProviders: available)
-            if let first = disabled.first {
+            if unresolvedEnabled.isEmpty, let first = disabled.first {
                 return .locallyDisabled(disabled.count == 1 ? .enable(first) : .modelSettings(disabled))
+            }
+            if !unresolved.isEmpty {
+                let candidates = unresolvedEnabled.isEmpty ? unresolved : unresolvedEnabled
+                return .failed(candidates.compactMap { history.availabilityError(since: since, for: $0.runtimeProvider) }.first)
             }
             return .unavailable(NewSessionSheet.unavailableRuntimeMessage(
                 diagnosticsByProvider: store.runtimeChannelDiagnosticsByProvider, enabledRuntimes: request.enabled
