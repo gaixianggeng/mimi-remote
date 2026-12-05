@@ -161,6 +161,15 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
         (enabledRuntimes.isEmpty || enabledRuntimes.contains(self)) && runtimeProviders.contains(runtimeProvider)
     }
 
+    func workspaceCreationAction(
+        availableProviders: Set<String>,
+        enabledRuntimes: Set<Self>,
+        onStartSession: @escaping (Self) -> Void
+    ) -> (() -> Void)? {
+        guard isAvailable(in: availableProviders, enabledRuntimes: enabledRuntimes) else { return nil }
+        return { onStartSession(self) }
+    }
+
     /// 选择器出现时静默重探暂不可用的 Runtime：回前台换代窗口里没探成的通道，
     /// 不能一直挂着「点击重新检查」等用户手动点；真正关闭的通道重探后仍不可用（#777）。
     static func recheckUnavailable(
@@ -174,6 +183,16 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
             guard !Task.isCancelled else { return }
             _ = await retry(choice)
         }
+    }
+}
+
+/// 内联和弹出筛选器共用本机设置；至少两个开启项时才显示「全部」。
+struct WorkspaceRuntimeFilterOptions {
+    let runtimes: [WorkspaceSessionRuntimeChoice]
+    var showsAll: Bool { runtimes.count > 1 }
+
+    init(enabledRawValue: String) {
+        runtimes = WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledRawValue)
     }
 }
 
@@ -220,17 +239,14 @@ struct WorkspaceRuntimePicker: View {
         self.onRetryUnavailable = onRetryUnavailable
     }
 
-    private var enabledChoices: [WorkspaceSessionRuntimeChoice] {
-        WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledRuntimesRawValue)
-    }
-
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let choices = enabledChoices
+        let options = WorkspaceRuntimeFilterOptions(enabledRawValue: enabledRuntimesRawValue)
+        let choices = options.runtimes
         let enabledSet = Set(choices)
 
         Group {
-            if choices.count == 1, let onlyChoice = choices.first {
+            if !options.showsAll, let onlyChoice = choices.first {
                 singleChoiceBadge(
                     choice: onlyChoice,
                     enabledSet: enabledSet,
@@ -511,17 +527,14 @@ struct WorkspaceRuntimePopoverPicker: View {
     @State private var isPresented = false
     @State private var retryingRuntime: WorkspaceSessionRuntimeChoice?
 
-    private var enabledChoices: [WorkspaceSessionRuntimeChoice] {
-        WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledRuntimesRawValue)
-    }
-
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let choices = enabledChoices
+        let options = WorkspaceRuntimeFilterOptions(enabledRawValue: enabledRuntimesRawValue)
+        let choices = options.runtimes
         let enabledSet = Set(choices)
 
         Group {
-            if choices.count == 1, let onlyChoice = choices.first {
+            if !options.showsAll, let onlyChoice = choices.first {
                 singleChoiceHeader(
                     choice: onlyChoice,
                     enabledSet: enabledSet,

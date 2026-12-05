@@ -578,19 +578,16 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
         switch browseScope {
         case let .single(selectedRuntime):
+            let create = selectedRuntime.workspaceCreationAction(
+                availableProviders: availableRuntimeProviders, enabledRuntimes: enabledSet, onStartSession: onStartSession
+            )
             Button {
-                onStartSession(selectedRuntime)
+                create?()
             } label: {
                 newSessionButtonVisual(isFloating: isFloating, diameter: diameter, tokens: tokens)
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-            .disabled(
-                (runtimeDiagnostic != nil && availableRuntimeProviders.isEmpty)
-                    || !selectedRuntime.isAvailable(
-                        in: availableRuntimeProviders,
-                        enabledRuntimes: enabledSet
-                    )
-            )
+            .disabled(create == nil)
             .shadow(
                 color: isFloating ? tokens.primaryActionShadow : .clear,
                 radius: isFloating ? 12 : 0,

@@ -15,8 +15,7 @@ struct NewSessionSheet: View {
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @State private var selectedWorkspaceID = ""
-    @State private var retryAttempt = 0
-    @State private var runtimeProbeResult: (request: ProbeRequest, outcome: ProbeOutcome)?
+    @State private var runtimeForm = NewSessionRuntimeForm()
     @State private var isCreating = false
     @State private var didLeaveSheetForCreation = false
     @State private var creationErrorMessage: String?
@@ -24,24 +23,16 @@ struct NewSessionSheet: View {
     let onCreated: (SessionID) -> Void
     let onOpenWorkspaces: () -> Void
 
-    private struct ProbeRequest: Equatable {
-        let scope: HostScope
-        let enabledRuntimes: String
-        let attempt: Int
+    private var probeRequest: NewSessionRuntimeForm.Request {
+        runtimeForm.request(scope: appStore.activeHostScope, enabledRawValue: enabledRuntimesRawValue)
     }
 
-    private enum ProbeOutcome {
-        case available(Set<String>)
-        case failed(String)
+    private var runtimeOptions: NewSessionRuntimeForm.Options {
+        runtimeForm.options(for: probeRequest, in: sessionStore)
     }
 
-    private var probeRequest: ProbeRequest {
-        ProbeRequest(scope: appStore.activeHostScope, enabledRuntimes: enabledRuntimesRawValue, attempt: retryAttempt)
-    }
-
-    private var currentProbeOutcome: ProbeOutcome? {
-        guard runtimeProbeResult?.request == probeRequest else { return nil }
-        return runtimeProbeResult?.outcome
+    private var createAction: (() async -> Void)? {
+        runtimeOptions.createAction(in: sessionStore, project: selectedProject, selectedRuntimeID: lastRuntimeID)
     }
 
     var body: some View {
@@ -116,7 +107,7 @@ struct NewSessionSheet: View {
                         .frame(minWidth: 48)
                         .workbenchProminentActionStyle()
                         .foregroundStyle(tokens.primaryActionForeground)
-                        .disabled(isCreating || selectedProject == nil || runtimeChoices.isEmpty)
+                        .disabled(isCreating || createAction == nil)
                         .tint(tokens.primaryAction)
                         .keyboardShortcut(.defaultAction)
                         .accessibilityIdentifier("newSession.create")
@@ -130,22 +121,12 @@ struct NewSessionSheet: View {
         }
         .task(id: request) {
             // 从会话页直接打开表单时，工作区和设置页可能都还没有探测过通道。
-            runtimeProbeResult = nil
-            let outcome: ProbeOutcome
-            do {
-                let enabled = WorkspaceSessionRuntimeChoice.enabledRuntimes(from: request.enabledRuntimes)
-                let providers = try await sessionStore.refreshCreationRuntimeAvailability(providers: enabled.map(\.runtimeProvider))
-                outcome = .available(providers)
-            } catch {
-                outcome = .failed(UserFacingError(error).message)
-            }
-            guard !Task.isCancelled, request == probeRequest else { return }
-            runtimeProbeResult = (request, outcome)
+            await runtimeForm.refresh(request, in: sessionStore)
         }
         .onChange(of: sessionStore.sidebarProjects.map(\.id)) { _, _ in
             synchronizeWorkspaceSelection()
         }
-        .onChange(of: runtimeChoices) { _, _ in
+        .onChange(of: runtimeOptions.choices) { _, _ in
             normalizeRuntimeSelection()
         }
         .onChange(of: preferredRuntimeRawValue) { _, newValue in
@@ -202,16 +183,15 @@ struct NewSessionSheet: View {
     }
 
     private func runtimeSection(tokens: ThemeTokens) -> some View {
-        let choices = runtimeChoices
-
-        return VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
             sectionHeader(
                 title: L10n.text("ui.runtime"),
                 subtitle: L10n.text("ui.select_the_agent_responsible_for_performing_the_task"),
                 tokens: tokens
             )
 
-            if choices.count > 1 {
+            switch runtimeOptions {
+            case .available(let choices) where choices.count > 1:
                 Picker(L10n.text("ui.runtime"), selection: $lastRuntimeID) {
                     ForEach(choices) { choice in
                         Text(runtimeTitle(for: choice))
@@ -221,54 +201,53 @@ struct NewSessionSheet: View {
                 .pickerStyle(.segmented)
                 .disabled(isCreating)
                 .accessibilityIdentifier("newSession.runtime")
-            } else if let onlyChoice = choices.first {
-                HStack(spacing: 12) {
-                    RuntimeBrandMarkIcon(mark: onlyChoice.brandMark, size: 16)
-                        .frame(width: 36, height: 36)
-                        .background(tokens.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            case .available(let choices):
+                if let onlyChoice = choices.first {
+                    HStack(spacing: 12) {
+                        RuntimeBrandMarkIcon(mark: onlyChoice.brandMark, size: 16)
+                            .frame(width: 36, height: 36)
+                            .background(tokens.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(runtimeTitle(for: onlyChoice))
-                            .font(themeStore.uiFont(.body, weight: .semibold))
-                            .foregroundStyle(tokens.primaryText)
-                        Text(L10n.text("ui.the_only_runtime_currently_available"))
-                            .font(themeStore.uiFont(.caption))
-                            .foregroundStyle(tokens.tertiaryText)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(runtimeTitle(for: onlyChoice))
+                                .font(themeStore.uiFont(.body, weight: .semibold))
+                                .foregroundStyle(tokens.primaryText)
+                            Text(L10n.text("ui.the_only_runtime_currently_available"))
+                                .font(themeStore.uiFont(.caption))
+                                .foregroundStyle(tokens.tertiaryText)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(themeStore.uiFont(size: 20, weight: .semibold))
+                            .foregroundStyle(tokens.accentText)
                     }
-
-                    Spacer(minLength: 8)
-
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(themeStore.uiFont(size: 20, weight: .semibold))
-                        .foregroundStyle(tokens.accentText)
-                }
-                .padding(.horizontal, 14)
-                .frame(maxWidth: .infinity, minHeight: 64)
-                .background(tokens.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(tokens.border.opacity(0.76), lineWidth: 1)
-                }
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("newSession.runtime")
-            } else {
-                switch currentProbeOutcome {
-                case nil:
-                    ProgressView()
-                        .frame(minHeight: 64)
-                        .accessibilityLabel(L10n.text("ui.loading"))
-                case .failed(let message):
-                    HStack {
-                        runtimeWarning(message, tokens: tokens)
-                            .accessibilityIdentifier("newSession.runtimeProbeError")
-                        Button(L10n.text("ui.retry")) { retryAttempt += 1 }
-                            .buttonStyle(.borderless)
-                            .accessibilityIdentifier("newSession.retry")
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, minHeight: 64)
+                    .background(tokens.surface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .stroke(tokens.border.opacity(0.76), lineWidth: 1)
                     }
-                case .available:
-                    runtimeWarning(unavailableRuntimeMessage, tokens: tokens)
-                        .accessibilityIdentifier("newSession.runtimeUnavailable")
+                    .accessibilityElement(children: .combine)
+                    .accessibilityIdentifier("newSession.runtime")
                 }
+            case .loading:
+                ProgressView()
+                    .frame(minHeight: 64)
+                    .accessibilityLabel(L10n.text("ui.loading"))
+            case .failed(let message):
+                HStack {
+                    runtimeWarning(message, tokens: tokens)
+                        .accessibilityIdentifier("newSession.runtimeProbeError")
+                    Button(L10n.text("ui.retry")) { runtimeForm.retry() }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("newSession.retry")
+                }
+            case .unavailable(let message):
+                runtimeWarning(message, tokens: tokens)
+                    .accessibilityIdentifier("newSession.runtimeUnavailable")
             }
 
             Text(L10n.text("ui.cannot_be_switched_during_runtime_after_creation"))
@@ -362,13 +341,6 @@ struct NewSessionSheet: View {
         return L10n.text("ui.runtime_unavailable_hint")
     }
 
-    private var unavailableRuntimeMessage: String {
-        Self.unavailableRuntimeMessage(
-            diagnosticsByProvider: sessionStore.runtimeChannelDiagnosticsByProvider,
-            enabledRuntimes: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRuntimesRawValue)
-        )
-    }
-
     private func runtimeTitle(for choice: WorkspaceSessionRuntimeChoice) -> String {
         Self.runtimeTitle(for: choice)
     }
@@ -422,7 +394,7 @@ struct NewSessionSheet: View {
     }
 
     private func normalizeRuntimeSelection() {
-        let choices = runtimeChoices
+        let choices = runtimeOptions.choices
         guard choices.contains(where: { $0.rawValue == lastRuntimeID }) else {
             let preferred = WorkspaceSessionRuntimeChoice.resolvedPreferred(
                 preferredRawValue: preferredRuntimeRawValue,
@@ -438,15 +410,13 @@ struct NewSessionSheet: View {
     }
 
     private func createSession() async {
-        guard let project = selectedProject,
-              let choice = runtimeChoices.first(where: { $0.rawValue == lastRuntimeID })
-                ?? runtimeChoices.first else { return }
+        guard !isCreating, let createAction else { return }
         isCreating = true
         creationErrorMessage = nil
         defer { isCreating = false }
         // 创建前再次按当前通道能力校验，避免 Sheet 打开期间通道状态变化造成错误路由。
-        lastWorkspaceID = project.id
-        await sessionStore.startNewSession(in: project, runtimeProvider: choice.runtimeProvider)
+        lastWorkspaceID = selectedWorkspaceID
+        await createAction()
         guard let sessionID = sessionStore.selectedSessionID else {
             creationErrorMessage = sessionStore.userFacingErrorMessage ?? L10n.text("ui.creation_failed_please_try_again_later")
             return
@@ -454,21 +424,85 @@ struct NewSessionSheet: View {
         leaveSheetForCreatedSession(sessionID)
     }
 
-    private var runtimeChoices: [WorkspaceSessionRuntimeChoice] {
-        // 本次未确认的通道不能用于创建，随后被其他探测撤回的通道也要排除。
-        guard case let .available(confirmed) = currentProbeOutcome else { return [] }
-        return WorkspaceSessionRuntimeChoice.available(
-            runtimeProviders: sessionStore.availableRuntimeProviders.intersection(confirmed),
-            enabledRuntimes: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(
-                from: enabledRuntimesRawValue
-            )
-        )
-    }
-
     private func leaveSheetForCreatedSession(_ sessionID: SessionID) {
         guard !didLeaveSheetForCreation else { return }
         didLeaveSheetForCreation = true
         dismiss()
         onCreated(sessionID)
+    }
+}
+
+/// 表单只接受当前请求确认过的通道，再应用本机开关。重试期间旧结果立即失效。
+@MainActor @Observable
+final class NewSessionRuntimeForm {
+    struct Request: Equatable {
+        let scope: HostScope
+        let enabled: Set<WorkspaceSessionRuntimeChoice>
+        let attempt: Int
+    }
+
+    enum Options: Equatable {
+        case loading
+        case failed(String)
+        case unavailable(String)
+        case available([WorkspaceSessionRuntimeChoice])
+
+        var choices: [WorkspaceSessionRuntimeChoice] {
+            if case let .available(choices) = self { return choices }
+            return []
+        }
+
+        @MainActor
+        func createAction(in store: SessionStore, project: AgentProject?, selectedRuntimeID: String) -> (() async -> Void)? {
+            guard let project,
+                  let choice = choices.first(where: { $0.rawValue == selectedRuntimeID }) ?? choices.first else { return nil }
+            return { await store.startNewSession(in: project, runtimeProvider: choice.runtimeProvider) }
+        }
+    }
+
+    private enum ProbeResult {
+        case confirmed(Set<String>)
+        case failed(String)
+    }
+
+    private var attempt = 0
+    private var result: (request: Request, providers: ProbeResult)?
+
+    func request(scope: HostScope, enabledRawValue: String) -> Request {
+        Request(scope: scope, enabled: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRawValue), attempt: attempt)
+    }
+
+    func retry() {
+        attempt += 1
+    }
+
+    func refresh(_ request: Request, in store: SessionStore) async {
+        result = nil
+        let providers: ProbeResult
+        do {
+            let enabledProviders = Set(request.enabled.map(\.runtimeProvider))
+            providers = .confirmed(try await store.refreshCreationRuntimeAvailability(enabledProviders: enabledProviders))
+        } catch {
+            providers = .failed(UserFacingError(error).message)
+        }
+        guard !Task.isCancelled, request.scope == store.appStore.activeHostScope, request.attempt == attempt else { return }
+        result = (request, providers)
+    }
+
+    func options(for request: Request, in store: SessionStore) -> Options {
+        guard let result, result.request == request else { return .loading }
+        switch result.providers {
+        case .failed(let message):
+            return .failed(message)
+        case .confirmed(let confirmed):
+            // 随后被其他探测撤回的通道也不能用于创建。
+            let available = confirmed.intersection(store.availableRuntimeProviders)
+            let choices = WorkspaceSessionRuntimeChoice.available(runtimeProviders: available, enabledRuntimes: request.enabled)
+            if !choices.isEmpty { return .available(choices) }
+            if !available.isEmpty { return .unavailable(L10n.text("ui.enabled_runtimes_footer")) }
+            return .unavailable(NewSessionSheet.unavailableRuntimeMessage(
+                diagnosticsByProvider: store.runtimeChannelDiagnosticsByProvider, enabledRuntimes: request.enabled
+            ))
+        }
     }
 }
