@@ -68,3 +68,8 @@
 - 开始实现时使用 `status: In Progress`；PR 创建、等待测试或等待合并时使用 `status: Verify`。达到下面的 Done 条件后，移除状态标签并以 completed 原因关闭 Issue；取消或重复以 not planned 原因关闭，并说明原因。
 - 完成前在 Issue 中回写 Branch / Worktree、Commit / PR、测试结果、运行态验证和发布结果。
 - `Done` 的最低条件是：相关改动已进入并推送 `main`、必要验证或发布已完成、临时 Worktree 已清理。
+- 设备被占时用 `IOS_DEVICE_LEASE_WAIT_SECONDS` 排队或报告阻塞，不换设备绕过。环境故障按日志和运行环境判断；`main` 上同样失败或重跑变绿都不能单独证明与改动无关。
+- 等长命令或 CI 时用宿主的阻塞等待工具，不反复 `tail`、`ps`，也不另派 Agent 盯着。
+- 必需检查必须在最新受检提交上实际成功。不同 Xcode 或 SDK 的本地结果与 CI 结果分开记录，不能互相替代。
+- 宿主无法回到当前任务时，Issue 保持 `Verify`，并交接 Commit、PR、CI 链接、已执行检查、未验证范围和恢复入口。开发结束本身不满足 `Done`。
+- 交付时只报告实际执行的检查，并列出延后到 PR Gate、真机或发布阶段的范围。
