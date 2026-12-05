@@ -74,29 +74,51 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             DeviceRouteURLProtocol.stopped == 2 && !navigation.connectionDraft.isManuallyProbingRoute
         }
         host.rootView = root(.active)
-        try await waitFor("返回设备页重新测量") { DeviceRouteURLProtocol.started == 3 }
+        try await waitFor("返回设备页测得直连") {
+            DeviceRouteURLProtocol.started == 3 && navigation.connectionDraft.fallbackRouteProbe?.pathKind == .direct
+        }
+        let latency = try XCTUnwrap(navigation.connectionDraft.fallbackRouteProbe?.httpMillis)
+        let oldLatency = ConnectionRouteFormatting.latencyText(latency)
+        func routeText() -> String {
+            let row = routeRefreshButton(in: window)
+            return [row?.accessibilityLabel, row?.accessibilityValue].compactMap { $0 }.joined(separator: " ")
+        }
+        try await waitFor("线路行显示实测延迟") { routeText().contains(oldLatency) }
+        XCTAssertTrue(fixture.appStore.connectionStatus.isConnected)
+        XCTAssertEqual(DeviceRouteURLProtocol.timeout, 5)
+        host.rootView = AnyView(EmptyView())
+        try await waitFor("成功后离开设备页") { self.routeRefreshButton(in: window) == nil }
+        host.rootView = root(.active)
+        try await waitFor("重新进入设备页立即测量") { DeviceRouteURLProtocol.started == 4 }
         host.rootView = AnyView(EmptyView())
         try await waitFor("离页取消在途轮询") { DeviceRouteURLProtocol.stopped == 3 }
         host.rootView = root(.active)
-        try await waitFor("再次进入设备页立即测量") { DeviceRouteURLProtocol.started == 4 }
+        try await waitFor("再次进入设备页立即测量") { DeviceRouteURLProtocol.started == 5 }
         host.rootView = root(.background)
         try await waitFor("后台取消在途轮询") { DeviceRouteURLProtocol.stopped == 4 }
-        XCTAssertNil(navigation.connectionDraft.fallbackRouteProbe)
+        XCTAssertEqual(navigation.connectionDraft.fallbackRouteProbe?.httpMillis, latency)
         host.rootView = root(.active)
-        try await waitFor("回前台立即取得新线路结果") {
-            DeviceRouteURLProtocol.started == 5 && navigation.connectionDraft.fallbackRouteProbe?.pathKind == .direct
+        try await waitFor("停机后回前台，标题和线路同时显示失败") {
+            let title = self.accessibilityElement(in: window) {
+                $0.accessibilityLabel?.contains(L10n.text("ui.connection_failed")) == true
+            }
+            return title != nil && routeText().contains(L10n.text("ui.route_probe_failed"))
         }
-        XCTAssertEqual(DeviceRouteURLProtocol.timeout, 5)
-        XCTAssertTrue(fixture.appStore.connectionStatus.isConnected)
+        XCTAssertFalse(routeText().contains(oldLatency))
+        XCTAssertNil(navigation.connectionDraft.fallbackRouteProbe?.httpMillis)
     }
 
     private func routeRefreshButton(in root: UIView) -> NSObject? {
+        accessibilityElement(in: root) {
+            ($0 as? UIAccessibilityIdentification)?.accessibilityIdentifier == "settings.connection.refreshRoute"
+        }
+    }
+
+    private func accessibilityElement(in root: UIView, matching predicate: (NSObject) -> Bool) -> NSObject? {
         var visited = Set<ObjectIdentifier>()
         func find(_ object: NSObject) -> NSObject? {
             guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
-            if (object as? UIAccessibilityIdentification)?.accessibilityIdentifier == "settings.connection.refreshRoute" {
-                return object
-            }
+            if predicate(object) { return object }
             for child in object.accessibilityElements ?? [] {
                 if let element = child as? NSObject, let row = find(element) { return row }
             }
@@ -486,11 +508,12 @@ private struct Fixture {
     let qrScannerPresentation: ConnectionQRCodeScannerPresentation
 }
 
-/// 前四次线路诊断等待取消，第五次返回实测结果，测试无需依赖墙钟或真实网络。
+/// 第三次诊断成功，其余四次等待取消；之后健康检查和网关请求均模拟主机停机。
 private final class DeviceRouteURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var timeouts: [TimeInterval] = []
     private static var cancellations = 0
+    private var waitingForCancellation = false
     static var started: Int { lock.withLock { timeouts.count } }
     static var stopped: Int { lock.withLock { cancellations } }
     static var timeout: TimeInterval? { lock.withLock { timeouts.last } }
@@ -505,16 +528,21 @@ private final class DeviceRouteURLProtocol: URLProtocol {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        if Self.started >= 5 {
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        }
         let body: String
         switch request.url?.path {
         case "/healthz":
             body = #"{"ok":true,"version":"test"}"#
         case "/api/diagnostics/tailscale-path":
-            let count = Self.lock.withLock {
+            let shouldWait = Self.lock.withLock {
                 Self.timeouts.append(request.timeoutInterval)
-                return Self.timeouts.count
+                waitingForCancellation = Self.timeouts.count != 3
+                return waitingForCancellation
             }
-            guard count >= 5 else { return }
+            if shouldWait { return }
             body = #"{"kind":"direct","observed_at":"2026-01-01T00:00:00Z"}"#
         default:
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
@@ -527,8 +555,10 @@ private final class DeviceRouteURLProtocol: URLProtocol {
     }
 
     override func stopLoading() {
-        if request.url?.path == "/api/diagnostics/tailscale-path" {
-            Self.lock.withLock { Self.cancellations += 1 }
+        Self.lock.withLock {
+            guard waitingForCancellation else { return }
+            Self.cancellations += 1
+            waitingForCancellation = false
         }
     }
 }

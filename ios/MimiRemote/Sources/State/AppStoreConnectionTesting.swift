@@ -173,13 +173,15 @@ extension AppStore {
             } catch {
                 guard currentEndpoint == connectionEndpoint, !Self.isConnectionProbeCancellation(error) else { return nil }
                 var candidateError = error
-                if candidate.endpoint == currentEndpoint {
+                let isCurrent = candidate.endpoint == currentEndpoint
+                if isCurrent {
                     candidateError = Self.preflightError(previous: currentCredentialRejection, latest: error)
                     currentRouteRejected = currentRouteRejected || acceptsCredentialInvalidation(error)
                         || error is ConnectionProfileError || error is ProtocolCompatibilityError
                 }
-                // 临时 loopback 的拒绝不代表已保存档案的凭据失效。
-                if candidate.route != .local || candidates.count == 1 || candidate.endpoint == endpoint {
+                // 备用地址可能指向另一台 Mac，身份尚未核实的鉴权拒绝只淘汰该候选。
+                let isTemporaryLoopback = candidate.route == .local && candidates.count > 1 && candidate.endpoint != endpoint
+                if !isTemporaryLoopback && (isCurrent || !isCredentialInvalidatingError(error)) {
                     finalError = Self.preflightError(previous: finalError, latest: candidateError)
                 }
             }

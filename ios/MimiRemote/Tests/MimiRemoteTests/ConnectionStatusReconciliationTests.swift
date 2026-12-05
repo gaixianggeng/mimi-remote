@@ -495,6 +495,54 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(socket.disconnectCallCount, 0)
     }
 
+    func testDevicePollRetriesTimedOutIPAfterUnverifiedDNSRejectsCredentials() async throws {
+        let profile = savedDNSProfile
+        let timeout = URLError(.timedOut)
+        var ipAvailable = false
+        var gateways: [String] = []
+        let app = try makeDeviceStore(profile: profile, routeProbe: { endpoint, token, _ in
+            gateways.append(endpoint)
+            XCTAssertEqual(token, "token")
+            if endpoint == profile.preferredEndpoint { throw AgentAPIError.credentialsInvalid(status: 401) }
+            if !ipAvailable { throw timeout }
+        }, routeVersionProbe: { endpoint, _, _ in
+            VersionResponse(name: "agentd", version: "test",
+                            installationID: endpoint == profile.endpoint ? profile.installationID : "another-mac")
+        })
+        app.activateConnectionRoute(.configured, endpoint: profile.endpoint)
+        app.markLiveConnectionEstablished()
+        let sessions = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let draft = ConnectionSettingsDraft()
+        let monitor = Task {
+            await FallbackRouteProbe.pollWhileVisible(interval: .milliseconds(10)) {
+                await draft.runRouteProbe(appStore: app, sessionStore: sessions) {
+                    guard ipAvailable else { return .fallback(.failed(timeout.localizedDescription)) }
+                    return .fallback(FallbackRouteProbe(checkedAt: Date(), pathKind: .direct, relayRegion: nil,
+                                                        httpMillis: 8, failureMessage: nil))
+                }
+                if !ipAvailable {
+                    XCTAssertNil(sessions.webSocket)
+                    XCTAssertEqual(app.connectionStatus, .failed(timeout.localizedDescription))
+                    XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+                    XCTAssertNil(app.connectionTermination)
+                    XCTAssertEqual(draft.fallbackRouteProbe?.failureMessage, timeout.localizedDescription)
+                    ipAvailable = true
+                }
+            }
+        }
+        defer { monitor.cancel() }
+        try await waitUntil { draft.fallbackRouteProbe?.httpMillis == 8 }
+        monitor.cancel()
+        await monitor.value
+        XCTAssertEqual(gateways, [profile.endpoint, profile.preferredEndpoint, profile.endpoint])
+        XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertNil(app.lastError)
+    }
+
     func testDeviceRefreshRejectsWrongInstallationAndResolvesCredentialsAfterLastCandidate() async throws {
         let profile = savedDNSProfile
         for wrongInstallation in [true, false] {
