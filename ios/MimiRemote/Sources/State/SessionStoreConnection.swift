@@ -528,6 +528,11 @@ extension SessionStore {
             cancelWebSocketReconnect(resetAttempts: false)
             webSocketReconnectAttemptBySessionID.removeValue(forKey: sessionID)
             setActiveWriterConflict(false, sessionID: sessionID)
+            if sessionsByID[sessionID]?.isHeldOnComputer == true {
+                reconcileExternalLiveSyncForSelectedSession()
+            } else {
+                stopExternalLiveSync(sessionID: sessionID)
+            }
             setWebSocketStatus(.connected)
             if selectedSessionID == sessionID {
                 HostSwitchSignpost.event("conversation_realtime_ready")
@@ -585,6 +590,7 @@ extension SessionStore {
                 setWebSocketStatus(.failed(message))
                 if activeWriterConflict {
                     setErrorMessage(L10n.text("ui.codex_active_writer_conflict"))
+                    reconcileExternalLiveSyncForSelectedSession()
                 } else if policyRejected {
                     // 自动重连已停止：不能显示成「正在重连」，也不给只会重复被拒的重新连接按钮。
                     setErrorMessage(
@@ -758,6 +764,7 @@ extension SessionStore {
             )
         }
         stopAllQueuedSessionMonitoring()
+        stopAllExternalLiveSync()
         let socket = webSocket
         webSocket = nil
         connectedSessionID = nil
@@ -1160,15 +1167,18 @@ extension SessionStore {
         }
         let runtimeNotification = runtimeNotification(for: event, fallbackSessionID: sessionID)
         // 电脑端持有方的状态变化先以会话快照落地（随后才是 sessionStatus），这里在快照落地前
-        // 记下它是否还在执行或等确认，落地后据此判断是否刚停下（#706）。
-        let computerHolderWorkingSessionID: SessionID? = {
-            guard case .session(let session) = event,
-                  let current = sessionsByID[session.id],
-                  current.isRunningOnComputer || current.isWaitingOnComputer
-            else {
+        // 记下变化前的会话，落地后统一交由旁观态增量同步协调器处理（开始、增长、空闲与释放）。
+        let previousSessionBeforeEvent: AgentSession? = {
+            guard case .session(let session) = event else {
                 return nil
             }
-            return session.id
+            return sessionsByID[session.id]
+        }()
+        let incomingSessionSyncState: (SessionID, ExternalSessionSyncState?)? = {
+            guard case .session(let session) = event else {
+                return nil
+            }
+            return (session.id, session.externalSyncState)
         }()
         HostSwitchSignpost.event("runtime_event_reducer_started")
         let output = await eventReducer.reduce(
@@ -1192,12 +1202,14 @@ extension SessionStore {
         applyEventReducerOutput(output)
         HostSwitchSignpost.event("runtime_event_store_committed")
         noteAppReviewSignals(for: event, fallbackSessionID: sessionID)
-        if let id = computerHolderWorkingSessionID,
-           let updated = sessionsByID[id],
-           !updated.isRunningOnComputer,
-           !updated.isWaitingOnComputer,
-           !updated.isRunning {
-            scheduleHistoryReconcileAfterComputerHolderStopped(sessionID: id)
+        if let (eventSessionID, syncState) = incomingSessionSyncState,
+           let updated = sessionsByID[eventSessionID] {
+            handleExternalSessionStatusUpdate(
+                sessionID: eventSessionID,
+                previous: previousSessionBeforeEvent,
+                updated: updated,
+                syncState: syncState
+            )
         }
         if case .turnCompleted(let metadata) = event {
             scheduleMissingAssistantReplyBackfillIfNeeded(
@@ -2785,6 +2797,7 @@ extension SessionStore {
             reason: reason
         )
         resumeMissingAssistantReplyBackfillIfNeeded()
+        reconcileExternalLiveSyncForSelectedSession()
         return committedLease
     }
 
@@ -2825,6 +2838,7 @@ extension SessionStore {
         }
         selectionGeneration &+= 1
         selectedSessionID = value
+        stopExternalLiveSync(exceptSessionID: value)
     }
 
     func setStatusMessage(_ value: String?, presentation: StatusFeedbackPresentation = .toast) {
@@ -2923,6 +2937,7 @@ extension SessionStore {
         stopAllQueuedSessionMonitoring()
         cancelAllTurnCompletionReconciliations()
         cancelAllMissingAssistantReplyBackfills()
+        stopAllExternalLiveSync()
         queuedRunningTurnsBySessionID.removeAll()
         pendingPermissionTurnBoundariesBySessionID.removeAll()
         permissionTurnRetryRequirementsByClientMessageID.removeAll()

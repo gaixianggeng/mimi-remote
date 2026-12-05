@@ -2083,13 +2083,26 @@ final class ConversationDataFlowTests: XCTestCase {
         let messages = Array((0..<12).map(command)) + [commentary] + Array((12..<20).map(command))
 
         let collapsed = ConversationTimelineItemBuilder.items(from: messages)
-        XCTAssertEqual(collapsed.count, 1)
+        XCTAssertEqual(collapsed.count, 3)
+        guard case .processGroup(let beforeGroup) = collapsed[0],
+              case .message(let collapsedCommentary) = collapsed[1],
+              case .processGroup(let afterGroup) = collapsed[2] else {
+            return XCTFail("默认折叠态应保留阶段文字汇报，并将其前后命令分别收起")
+        }
+        XCTAssertFalse(beforeGroup.isExpanded)
+        XCTAssertEqual(beforeGroup.messages.count, 12)
+        XCTAssertEqual(collapsedCommentary.id, commentary.id)
+        XCTAssertFalse(afterGroup.isExpanded)
+        XCTAssertEqual(afterGroup.messages.count, 8)
+
         let items = ConversationTimelineItemBuilder.items(from: messages, showsDetailedTranscript: true)
-        XCTAssertEqual(items.count, 22)
-        guard case .processMessage(let visibleCommentary) = items[13] else { return XCTFail("说明必须保留原始顺序") }
+        XCTAssertEqual(items.count, 23)
+        guard case .processGroup = items[0],
+              case .message(let visibleCommentary) = items[13],
+              case .processGroup = items[14] else { return XCTFail("说明必须保留原始顺序") }
         XCTAssertTrue(items[1..<13].allSatisfy { if case .activity = $0 { return true }; return false })
         XCTAssertEqual(visibleCommentary.id, commentary.id)
-        XCTAssertTrue(items[14...].allSatisfy { if case .activity = $0 { return true }; return false })
+        XCTAssertTrue(items[15...].allSatisfy { if case .activity = $0 { return true }; return false })
     }
 
     func testExpandedProcessPreservesCommentaryPositionWhileTurnContinues() {
@@ -2122,7 +2135,7 @@ final class ConversationDataFlowTests: XCTestCase {
 
         let items = ConversationTimelineItemBuilder.items(from: [command, commentary], showsDetailedTranscript: true)
         XCTAssertEqual(items.count, 3)
-        guard case .processGroup = items[0], case .activity = items[1], case .processMessage = items[2] else {
+        guard case .processGroup = items[0], case .activity = items[1], case .message = items[2] else {
             return XCTFail("展开后命令与说明仍按顺序显示")
         }
     }

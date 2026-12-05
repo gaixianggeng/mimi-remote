@@ -71,8 +71,11 @@ export interface AppOptions {
   claudeExecutable?: () => string;
   startQuery?: ManagerOptions["startQuery"];
   idleCloseMs?: number;
-  /** 测试用：占用登记轮询与接管的时限、进程核对。 */
-  ownership?: Pick<ManagerOptions, "ownershipPollMs" | "takeoverTimeouts" | "takeoverDeps">;
+  /** 测试用：占用登记轮询、transcript 监听与接管的时限、进程核对。 */
+  ownership?: Pick<
+    ManagerOptions,
+    "ownershipPollMs" | "transcriptPollMs" | "transcriptGrowthThrottleMs" | "transcriptWatchDebounceMs" | "takeoverTimeouts" | "takeoverDeps"
+  >;
   /** 测试用：turn 收尾后检查标题的时间点。 */
   titleCheckDelaysMs?: number[];
   /** 测试用：模型目录的来源。 */
@@ -124,10 +127,27 @@ export function createApp(options: AppOptions): App {
     // 与 thread/list 的 updatedAt 同源：最后一条对话消息的时间（秒）。不能沿用 1 秒缓存：一轮很短的
     // 回合在这个窗口里结束时，旧索引会把回合前的时间当成最新，列表就认不出这次完成。只复用这一轮
     // 持有方扫描开始之后才发起的索引扫描，同批多个变化共用一次（#912）。
-    readActivity: async (threadId, freshSince) => {
-      await transcripts.refreshSince(freshSince);
+    readTranscriptInfo: async (threadId, freshSince, forceRefresh) => {
+      if (freshSince !== undefined) {
+        await transcripts.refreshSince(freshSince);
+      } else if (forceRefresh) {
+        await transcripts.refresh(true);
+      } else if (!transcripts.get(threadId)) {
+        await transcripts.refresh();
+      }
       const file = transcripts.get(threadId);
-      const ms = file ? await activity.lastActivityMs(file) : undefined;
+      if (!file) return undefined;
+      const ms = await activity.lastActivityMs(file);
+      return {
+        path: file.path,
+        size: file.size,
+        mtimeMs: file.mtimeMs,
+        ...(ms !== undefined ? { updatedAt: Math.floor(ms / 1000) } : {}),
+      };
+    },
+    observeTranscriptFile: async (threadId, filePath, size, mtimeMs) => {
+      const file = transcripts.observeFile(threadId, filePath, size, mtimeMs);
+      const ms = await activity.lastActivityMs(file);
       return ms === undefined ? undefined : Math.floor(ms / 1000);
     },
   });

@@ -367,6 +367,7 @@ func (p *appServerGatewayPolicy) observeUpstreamFrameDecision(messageType int, p
 		p.notifyMessage(&frame)
 		p.observeLiveActivityNotification(&frame)
 		p.trackUpstreamTurnLifecycle(&frame)
+		p.observeCodexExternalWatchNotification(&frame)
 		p.observeThreadStatusDirectInputNotification(&frame)
 		p.clearPendingServerRequestsForNotification(&frame)
 		if filtered, changed := p.sanitizeReplayedServerRequests(payload, &frame); changed {
@@ -581,9 +582,11 @@ func (p *appServerGatewayPolicy) finishUpstreamThreadResponse(payload []byte, fr
 		// 再按最新缓存决定是否强制只读，避免目录恢复后详情仍被旧缺失缓存卡在只读（C14）。
 		p.completePendingThreadResponse(key, pending, p.threadsFromResult(frame.Result, pending))
 		payload = p.enforceReadOnlyThreadResponse(payload, pending.threadID)
+		payload = p.observeCodexThreadReadWriterHolder(payload, pending.threadID)
 		return payload, true, nil
 	}
 	p.completePendingThreadResponse(key, pending, p.threadsFromResult(frame.Result, pending))
+	p.observeCodexLoadedThreadResponse(pending.method, frame.Result, pending.threadID)
 	// 成功响应先把 thread 写入连接级与全局 gateway 授权表，再释放
 	// pending-use。转换期间至少有一种保护存在，cleanup 看不到可删除窗口。
 	return payload, true, nil
@@ -1508,6 +1511,7 @@ func (p *appServerGatewayPolicy) isClosed() bool {
 }
 
 func (p *appServerGatewayPolicy) close() {
+	p.closeCodexExternalWatcher()
 	p.retireHistory()
 	p.mu.Lock()
 	if p.closed {

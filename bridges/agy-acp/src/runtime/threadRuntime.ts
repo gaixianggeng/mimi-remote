@@ -24,6 +24,7 @@ import {
 } from "../agy/transcript.ts";
 import { desktopOwnerSummary } from "../handlers/threads.ts";
 import { selectPermissionOption, serverApprovalFor } from "./approvals.ts";
+import { transcriptRevisionOf } from "./externalWatcher.ts";
 import { LiveTurn, type TurnUsage } from "./liveTurn.ts";
 import { isAgyModeId, type AgyModeId, type AgyRunSettings } from "./settings.ts";
 import { toAcpPromptBlocks } from "./userInput.ts";
@@ -113,6 +114,8 @@ export interface RuntimeHost {
   recordTurnClientId?(turnId: string, clientId: string): void;
   inspectTranscriptState?(threadId: string): Promise<TranscriptSnapshotResult | TranscriptTurnSnapshot | undefined>;
   externalActivity?(threadId: string, options?: { bypassProcessCache?: boolean }): Promise<TranscriptActivityInfo | undefined>;
+  onExternalActivityObserved?(threadId: string, info: TranscriptActivityInfo): void;
+  onOwnTurnSettled?(threadId: string): void;
 }
 
 export interface TurnStartRequest {
@@ -651,13 +654,22 @@ export class ThreadRuntime {
         return;
       }
       if (ext?.externallyBusy) {
+        const hasFile = Boolean(ext.path && ext.size > 0);
+        const mtimeMs = hasFile && Number.isFinite(ext.mtimeMs) && ext.mtimeMs > 0 ? Math.floor(ext.mtimeMs) : 0;
+        const revision = hasFile ? transcriptRevisionOf(ext.size, mtimeMs) : undefined;
+        this.host.onExternalActivityObserved?.(this.threadId, ext);
         this.host.publish(this.threadId, "thread/status/changed", {
           threadId: this.threadId,
           status: { type: "active", activeFlags: [] },
           canAcceptDirectInput: false,
           claudeOwner: desktopOwnerSummary(ext.mtimeMs, ext.holderPid ?? null),
+          externalActivity: "busy",
+          externalSyncReason: "ownership",
+          ...(revision ? { transcriptRevision: revision } : {}),
+          ...(mtimeMs > 0 ? { transcriptUpdatedAt: mtimeMs, updatedAt: Math.floor(mtimeMs / 1000) } : {}),
         });
       } else {
+        this.host.onOwnTurnSettled?.(this.threadId);
         this.host.publish(this.threadId, "thread/status/changed", {
           threadId: this.threadId,
           status: { type: "idle" },

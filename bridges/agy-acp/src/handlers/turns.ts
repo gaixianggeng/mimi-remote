@@ -167,8 +167,8 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
       const threadId = requireString(params, "threadId", "thread/resume");
       const cwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd.trim() : undefined;
       const { record, runtime } = await openExisting(threadId, cwd, params);
-      manager.subscribe(threadId, context.session);
       const ext = runtime.activeTurnId ? undefined : await catalog.externalActivity(threadId, { bypassProcessCache: true });
+      manager.subscribe(threadId, context.session, ext);
       const live = runtime.activeTurnId
         ? { canAcceptDirectInput: true, status: { type: "active" as const, activeFlags: [] } }
         : ext?.externallyBusy

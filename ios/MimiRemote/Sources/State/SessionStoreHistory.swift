@@ -1535,7 +1535,9 @@ extension SessionStore {
                 if !refreshed.isRunning {
                     clearForegroundActivity(sessionID: session.id)
                     clearRuntimeActivity(sessionID: session.id)
-                } else if !canControlSession(refreshed), connectedSessionID == refreshed.id {
+                } else if !canControlSession(refreshed),
+                          !refreshed.isHeldOnComputer,
+                          connectedSessionID == refreshed.id {
                     disconnectWebSocket()
                 }
                 if let recentOutput = response.recentOutput, !recentOutput.isEmpty {
@@ -3161,6 +3163,7 @@ extension SessionStore {
             // 别处持有的摘要和只读标记必须一起进工作区投影，否则输入框灰了却没有原因提示。
             claudeOwner: item.claudeOwner,
             writerHeldElsewhere: item.writerHeldElsewhere,
+            externalSyncState: item.externalSyncState,
             spawnedFromThreadID: item.spawnedFromThreadID,
             sessionOrigin: item.sessionOrigin,
             cwdMissing: item.cwdMissing,

@@ -264,6 +264,9 @@ func (r *Router) registerCodexGatewayBrokerWithEvictionHook(
 		}
 		if policy != nil {
 			policy.currentSinkGen = broker.activeSinkGen.Load
+			if r.codexWriterLocks != nil {
+				policy.attachCodexExternalWatcher(brokerCtx, r.codexWriterLocks, broker.sendSyntheticNotification)
+			}
 		}
 		if r.codexBrokers == nil {
 			r.codexBrokers = map[string]*codexGatewayBroker{}
@@ -523,6 +526,9 @@ func (b *codexGatewayBroker) detach(sink *codexGatewaySink) {
 		return
 	}
 	b.mu.Unlock()
+	if b.policy != nil {
+		b.policy.clearCodexExternalWatches()
+	}
 
 	log.Printf("codex gateway broker detached session=%s pending=%d", sanitizeGatewayDiagnostic(b.key), b.pendingCount())
 	// 审批「到达时用户在看」不等于「用户一直会看」。带着未应答的审批走开是这个
@@ -587,6 +593,20 @@ func (b *codexGatewayBroker) currentSink() *codexGatewaySink {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.sink
+}
+
+func (b *codexGatewayBroker) sendSyntheticNotification(payload []byte) {
+	if b == nil || len(payload) == 0 {
+		return
+	}
+	b.mu.Lock()
+	sink := b.sink
+	closed := b.closed
+	b.mu.Unlock()
+	if closed || sink == nil || sink.conn == nil {
+		return
+	}
+	_ = writeWebSocketFrame(sink.conn, sink.writeMu, websocket.TextMessage, payload)
 }
 
 func (b *codexGatewayBroker) acceptsClientFrame(sink *codexGatewaySink) bool {

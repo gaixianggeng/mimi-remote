@@ -359,6 +359,7 @@ type appServerGatewayPolicy struct {
 	onStageBBeforeFinalCommitLock     func(attempt int)
 	onStageBAfterFinalLockBeforeWrite func()
 	mimiTaskToolsEnabled              bool
+	codexExternalWatcher              *codexExternalActivityWatcher
 }
 
 type appServerGatewayPendingThreadRequest struct {

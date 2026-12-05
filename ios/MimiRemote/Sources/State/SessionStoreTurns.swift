@@ -899,7 +899,8 @@ extension SessionStore {
             )
             guard isSelectionLeaseCurrent(selectionLease),
                   let refreshed = selectedSession else { return false }
-            if refreshed.cwdMissing == true || (refreshed.isRunning && !canControlSession(refreshed)) {
+            if refreshed.cwdMissing == true
+                || (refreshed.isRunning && !canControlSession(refreshed) && !refreshed.isHeldOnComputer) {
                 disconnectWebSocket()
             } else {
                 connectWebSocket(
@@ -927,10 +928,16 @@ extension SessionStore {
                 guard isSelectionLeaseCurrent(selectionLease) else { return false }
             }
         } else if session.isRunning {
-            // 其他客户端正在运行：只读观察，不建立可发送的事件通道。
+            // 其他客户端正在运行：先加载历史。AGY / Claude 电脑端持有会话建立只读订阅以接收
+            // `transcript_growth` / `released` 推送（输入框仍由 allowsDirectInput 锁定）；其他只读观察保持断链。
             await loadHistoryIfNeeded(for: session)
             guard isSelectionLeaseCurrent(selectionLease) else { return false }
-            disconnectWebSocket()
+            let latestSession = sessionsByID[session.id] ?? session
+            if latestSession.isHeldOnComputer {
+                connectWebSocket(latestSession, replayBufferedEvents: false, allowNonRunning: true)
+            } else {
+                disconnectWebSocket()
+            }
         } else {
             // 非运行会话有两种可能：真历史，或被瞬时 idle 误读降级的运行会话。
             // 已有缓存时先展示缓存、后台补一次最新页；失败和 savings notice 仍保持静默，
@@ -975,12 +982,14 @@ extension SessionStore {
             }
             guard isSelectionLeaseCurrent(selectionLease) else { return false }
             let latestSession = sessionsByID[session.id] ?? session
-            if latestSession.cwdMissing == true || (latestSession.isRunning && !canControlSession(latestSession)) {
+            if latestSession.cwdMissing == true
+                || (latestSession.isRunning && !canControlSession(latestSession) && !latestSession.isHeldOnComputer) {
                 disconnectWebSocket()
             } else {
                 connectWebSocket(latestSession, replayBufferedEvents: !didRefreshHistory, allowNonRunning: true)
             }
         }
+        reconcileExternalLiveSyncForSelectedSession()
         return true
     }
 
@@ -1735,6 +1744,7 @@ extension SessionStore {
         invalidatePreparedConnectionChange()
         cancelAllTurnCompletionReconciliations()
         pauseMissingAssistantReplyBackfills()
+        stopAllExternalLiveSync()
         isAppInBackground = true
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
@@ -1793,7 +1803,10 @@ extension SessionStore {
         guard !Task.isCancelled else { return }
         isAppInBackground = false
         notifyForegroundResumed()
-        defer { resumeMissingAssistantReplyBackfillIfNeeded() }
+        defer {
+            resumeMissingAssistantReplyBackfillIfNeeded()
+            reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
+        }
         // 不用常驻 timer：App 每次回前台同步清理已触发提醒，离线或未配置时也能保持本地状态准确。
         reloadSessionReminders()
         guard appStore.isConfigured else {

@@ -110,6 +110,7 @@ func (p *appServerGatewayPolicy) validateClientFrameForSink(ctx context.Context,
 		p.setMimiTaskToolsEnabled(requestedMimiTaskTools)
 	}
 	logGatewayForwardedClientTurnSummary(method, rewritten)
+	p.observeCodexClientThreadWatch(method, params)
 	return rewritten, nil
 }
 

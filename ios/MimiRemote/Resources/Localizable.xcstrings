@@ -19627,6 +19627,23 @@
         }
       }
     },
+    "ui.live_status_computer_running_auto_sync": {
+      "comment": "Conversation live status while the session is actively running on the computer and auto-syncing in observing mode.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Running on computer · Auto-syncing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑端处理中 · 自动同步"
+          }
+        }
+      }
+    },
     "ui.live_status_thinking": {
       "comment": "Conversation live status phase while the agent is thinking.",
       "localizations": {

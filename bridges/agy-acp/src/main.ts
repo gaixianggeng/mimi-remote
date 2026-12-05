@@ -33,6 +33,7 @@ function wire(): { registry: SessionRegistry; app: App } {
   });
   app = createApp({
     log,
+    broadcast: (frame, subscribers) => registry.publishAll(frame, subscribers),
     startupAccountGeneration,
     startupAccountSuspended,
     startupAccountModelsSuspended,

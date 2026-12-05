@@ -161,7 +161,7 @@ final class ConversationQuestionReplyTests: XCTestCase {
     func testLiveHistoryAndPagedReloadProduceSameTimeline() async throws {
         let expected = [
             "user/message/更新商店素材，然后准备送审。",
-            "process",
+            "assistant/commentary/我先核对当前可用构建。",
             "assistant/message/\(Fixture.questionText)",
             "process",
             "user/question_reply/\(Fixture.answer)",

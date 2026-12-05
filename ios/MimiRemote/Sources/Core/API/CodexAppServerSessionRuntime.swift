@@ -1420,7 +1420,8 @@ actor CodexAppServerSessionRuntime {
             loadMode: .full,
             projects: config.projects,
             canHydrateTurnItems: runtimeSupportsMethod("thread/items/list", in: config),
-            canRefreshThreadMetadata: runtimeSupportsMethod("thread/read", in: config),
+            canRefreshThreadMetadata: contextsBySessionID[sessionID] == nil
+                && runtimeSupportsMethod("thread/read", in: config),
             recoveringInterruptedTurnID: nil
         )
     }
@@ -1440,11 +1441,16 @@ actor CodexAppServerSessionRuntime {
         let supportsThreadRead = canRefreshThreadMetadata ?? true
         let needsUncachedMetadata = contextsBySessionID[sessionID] == nil
         let wantsOpportunisticAgyRefresh = cursor == nil && runtimeProvider == "agy"
+        // Codex 非共享外部占锁会话打开首屏时补一次轻量 thread/read，向网关登记只读 rollout 活跃度监听。
+        let wantsCodexExternalHoldRefresh = cursor == nil
+            && runtimeProvider == "codex"
+            && contextsBySessionID[sessionID]?.session.writerHeldElsewhere == true
         let threadMetadata = try await threadMetadataForHistoryPage(
             sessionID: sessionID,
             builder: builder,
             projects: projects,
-            shouldRefresh: supportsThreadRead && (needsUncachedMetadata || wantsOpportunisticAgyRefresh),
+            shouldRefresh: supportsThreadRead
+                && (needsUncachedMetadata || wantsOpportunisticAgyRefresh || wantsCodexExternalHoldRefresh),
             allowDegradedFallback: !needsUncachedMetadata
         )
         var thread = threadMetadata ?? historyThreadShell(sessionID: sessionID, projects: projects)
@@ -1481,6 +1487,23 @@ actor CodexAppServerSessionRuntime {
             thread["canAcceptDirectInput"] = cachedThread["canAcceptDirectInput"]
             thread["claudeOwner"] = cachedThread["claudeOwner"]
             thread["cwdMissing"] = cachedThread["cwdMissing"]
+            thread["externalActivity"] = cachedThread["externalActivity"]
+            thread["transcriptRevision"] = cachedThread["transcriptRevision"]
+            thread["transcriptUpdatedAt"] = cachedThread["transcriptUpdatedAt"]
+        } else if runtimeProvider == "codex" {
+            let cachedThread = historyThreadShell(sessionID: sessionID, projects: projects)
+            if thread["writerHeldElsewhere"] == nil {
+                thread["writerHeldElsewhere"] = cachedThread["writerHeldElsewhere"]
+            }
+            if thread["externalActivity"] == nil {
+                thread["externalActivity"] = cachedThread["externalActivity"]
+            }
+            if thread["transcriptRevision"] == nil {
+                thread["transcriptRevision"] = cachedThread["transcriptRevision"]
+            }
+            if thread["transcriptUpdatedAt"] == nil {
+                thread["transcriptUpdatedAt"] = cachedThread["transcriptUpdatedAt"]
+            }
         }
         let validatedPage = try Self.validatedHistoryTurnsPage(object)
         let rawTurns = validatedPage.turns
@@ -1882,6 +1905,10 @@ actor CodexAppServerSessionRuntime {
                 // 再推送整条会话时会把提示清掉，直到下一次权威快照才恢复。
                 "canAcceptDirectInput": cached.canAcceptDirectInput.map { .bool($0) } ?? .null,
                 "cwdMissing": cached.cwdMissing.map { .bool($0) } ?? .null,
+                "writerHeldElsewhere": cached.writerHeldElsewhere.map { .bool($0) } ?? .null,
+                "externalActivity": cached.externalSyncState?.activity.map { .string($0.rawValue) } ?? .null,
+                "transcriptRevision": cached.externalSyncState?.transcriptRevision.map { .string($0) } ?? .null,
+                "transcriptUpdatedAt": cached.externalSyncState?.transcriptUpdatedAt.map { .int(Int64($0.timeIntervalSince1970 * 1_000)) } ?? .null,
                 "claudeOwner": cached.claudeOwner.map { owner in .object([
                     "entrypoint": owner.entrypoint.map { .string($0) } ?? .null,
                     "kind": owner.kind.map { .string($0) } ?? .null,
