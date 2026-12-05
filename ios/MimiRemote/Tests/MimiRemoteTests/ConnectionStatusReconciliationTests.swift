@@ -495,7 +495,7 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(socket.disconnectCallCount, 0)
     }
 
-    func testDevicePollRetriesTimedOutIPAfterUnverifiedDNSRejectsCredentials() async throws {
+    func testDevicePollRetriesTimedOutIPAfterForegroundPreflightWithUnauthorizedDNS() async throws {
         let profile = savedDNSProfile
         let timeout = URLError(.timedOut)
         var ipAvailable = false
@@ -516,21 +516,37 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
             networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
         )
         let draft = ConnectionSettingsDraft()
+        func refresh() async {
+            await draft.runRouteProbe(appStore: app, sessionStore: sessions) {
+                guard ipAvailable else { return .fallback(.failed(timeout.localizedDescription)) }
+                return .fallback(FallbackRouteProbe(checkedAt: Date(), pathKind: .direct, relayRegion: nil,
+                                                    httpMillis: 8, failureMessage: nil))
+            }
+        }
+
+        await refresh()
+        XCTAssertNil(sessions.webSocket)
+        XCTAssertEqual(gateways, [profile.endpoint, profile.preferredEndpoint])
+        XCTAssertEqual(app.connectionStatus, .failed(timeout.localizedDescription))
+        XCTAssertEqual(draft.fallbackRouteProbe?.failureMessage, timeout.localizedDescription)
+        XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+        XCTAssertNil(app.connectionTermination)
+
+        app.suspendCredentialsForBackground()
+        try await app.restoreCredentialsForForeground()
+        gateways.removeAll()
+        let connected = await app.preflightConnection()
+        XCTAssertFalse(connected)
+        XCTAssertEqual(gateways, profile.connectionCandidates)
+        XCTAssertEqual(app.connectionStatus, .failed(timeout.localizedDescription))
+        XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+        XCTAssertNil(app.connectionTermination)
+
+        gateways.removeAll()
         let monitor = Task {
             await FallbackRouteProbe.pollWhileVisible(interval: .milliseconds(10)) {
-                await draft.runRouteProbe(appStore: app, sessionStore: sessions) {
-                    guard ipAvailable else { return .fallback(.failed(timeout.localizedDescription)) }
-                    return .fallback(FallbackRouteProbe(checkedAt: Date(), pathKind: .direct, relayRegion: nil,
-                                                        httpMillis: 8, failureMessage: nil))
-                }
-                if !ipAvailable {
-                    XCTAssertNil(sessions.webSocket)
-                    XCTAssertEqual(app.connectionStatus, .failed(timeout.localizedDescription))
-                    XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
-                    XCTAssertNil(app.connectionTermination)
-                    XCTAssertEqual(draft.fallbackRouteProbe?.failureMessage, timeout.localizedDescription)
-                    ipAvailable = true
-                }
+                await refresh()
+                ipAvailable = true
             }
         }
         defer { monitor.cancel() }

@@ -1334,6 +1334,7 @@ final class AppStore: ObservableObject {
             candidates.append((endpoint: configuredEndpoint, route: route, timeout: routeProbeTimeout))
         }
 
+        let currentEndpoint = AgentAPIClient.normalizedEndpoint(connectionEndpoint)
         var configuredRouteError: Error?
         for candidate in candidates {
             do {
@@ -1361,7 +1362,10 @@ final class AppStore: ObservableObject {
                 if candidate.route == .configured ||
                     AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
                     AgentAPIClient.normalizedEndpoint(normalizedEndpoint) {
-                    configuredRouteError = Self.preflightError(previous: configuredRouteError, latest: error)
+                    configuredRouteError = Self.preflightCandidateError(
+                        previous: configuredRouteError, latest: error,
+                        isCurrentEndpoint: AgentAPIClient.normalizedEndpoint(candidate.endpoint) == currentEndpoint
+                    )
                 }
             }
         }
@@ -1383,10 +1387,14 @@ final class AppStore: ObservableObject {
 
         guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
         let finalError = configuredRouteError ?? URLError(.cannotConnectToHost)
-        if connectionStatus.isConnected, Self.isTransientGatewayProbeFailure(finalError) {
+        let isTransient = Self.isTransientGatewayProbeFailure(finalError)
+        if connectionStatus.isConnected, isTransient {
             return true
         }
-        if !usesTailcatExperiment { resetConnectionRoute() }
+        // 暂时不可达时保留已选中的档案地址，让设备页继续从该地址重试。
+        let retryActiveRoute = isTransient && activeConnectionRoute == .configured
+            && configuredEndpoints.contains { AgentAPIClient.normalizedEndpoint($0) == activeRouteEndpoint }
+        if !usesTailcatExperiment, !retryActiveRoute { resetConnectionRoute() }
         if !usesTailcatExperiment, acceptsCredentialInvalidation(finalError) {
             markCredentialsInvalid()
             return false

@@ -135,6 +135,12 @@ extension AppStore {
         return latest
     }
 
+    static func preflightCandidateError(previous: Error?, latest: Error, isCurrentEndpoint: Bool) -> Error? {
+        // 备用地址可能指向另一台 Mac，身份尚未核实的鉴权拒绝只淘汰该候选。
+        if !isCurrentEndpoint, isCredentialInvalidatingError(latest) { return previous }
+        return preflightError(previous: previous, latest: latest)
+    }
+
     /// 优先核对正在展示的端点。返回实测端点和状态版本，供线路行核对归属。
     func reconcileDeviceGateway(
         scope: ConnectionProbeScope, sessionStore: SessionStore?, probeStartedAt: ContinuousClock.Instant,
@@ -179,10 +185,9 @@ extension AppStore {
                     currentRouteRejected = currentRouteRejected || acceptsCredentialInvalidation(error)
                         || error is ConnectionProfileError || error is ProtocolCompatibilityError
                 }
-                // 备用地址可能指向另一台 Mac，身份尚未核实的鉴权拒绝只淘汰该候选。
                 let isTemporaryLoopback = candidate.route == .local && candidates.count > 1 && candidate.endpoint != endpoint
-                if !isTemporaryLoopback && (isCurrent || !isCredentialInvalidatingError(error)) {
-                    finalError = Self.preflightError(previous: finalError, latest: candidateError)
+                if !isTemporaryLoopback {
+                    finalError = Self.preflightCandidateError(previous: finalError, latest: candidateError, isCurrentEndpoint: isCurrent)
                 }
             }
             guard ownsProbe() else { return nil }
