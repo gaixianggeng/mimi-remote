@@ -166,6 +166,11 @@ struct SettingsView: View {
                 settingsContent(tokens: tokens, resolvedColorScheme: resolvedColorScheme)
             }
         }
+        .modifier(PairingLinkSwitchFeedback(
+            isActive: showsDoneButton,
+            showsInline: isInitialSetup || navigation.mePath.last == .connection,
+            manageConnections: openDevices
+        ))
         .environment(\.settingsUsesWorkbenchCanvas, !showsDoneButton)
         .environment(\.settingsSheetDismiss, (!isInitialSetup && showsDoneButton) ? { dismiss() } : nil)
         .onAppear(perform: applyDebugLaunchRouteIfNeeded)

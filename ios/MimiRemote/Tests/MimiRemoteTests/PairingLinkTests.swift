@@ -1009,7 +1009,7 @@ final class PairingLinkTests: XCTestCase {
         XCTAssertEqual(keychain.deleteCallCount, 0)
     }
 
-    func testConnectionCredentialRemovalConfirmationCarriesTargetAndExplicitWarning() {
+    func testConnectionCredentialRemovalConfirmationCarriesTargetAndExplicitWarning() throws {
         let currentProfile = ConnectionProfile(
             id: "mac-a",
             displayName: "工作室 Mac",
@@ -1023,7 +1023,8 @@ final class PairingLinkTests: XCTestCase {
             lastSuccessfulAt: nil
         )
 
-        let forgetCurrent = ConnectionCredentialRemovalConfirmation.forgettingCurrent(currentProfile)
+        let rows = ConnectionProfileSettingsModel(profiles: [currentProfile, savedProfile], activeProfileID: currentProfile.id)
+        let forgetCurrent = try ConnectionCredentialRemovalConfirmation(item: XCTUnwrap(rows.current))
         XCTAssertEqual(forgetCurrent.id, "forget-current:mac-a")
         XCTAssertEqual(forgetCurrent.target, .current(profileID: "mac-a"))
         XCTAssertEqual(forgetCurrent.title, L10n.text("ui.forgot_your_current_mac"))
@@ -1031,7 +1032,7 @@ final class PairingLinkTests: XCTestCase {
         XCTAssertTrue(forgetCurrent.message.contains("Keychain"))
         XCTAssertTrue(forgetCurrent.message.contains(L10n.text("ui.scan_the_qr_code_again_to_pair")))
 
-        let deleteSaved = ConnectionCredentialRemovalConfirmation.deletingSavedProfile(savedProfile)
+        let deleteSaved = try ConnectionCredentialRemovalConfirmation(item: XCTUnwrap(rows.others.first))
         XCTAssertEqual(deleteSaved.id, "delete-profile:mac-b")
         XCTAssertEqual(deleteSaved.target, .savedProfile(profileID: "mac-b"))
         XCTAssertTrue(deleteSaved.title.contains("随身 Mac"))

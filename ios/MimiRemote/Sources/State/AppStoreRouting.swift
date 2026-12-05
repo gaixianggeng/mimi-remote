@@ -59,7 +59,7 @@ extension AppStore {
         return try await prepareConnectionSettings(
             endpoint: profile.endpoint,
             token: profileToken,
-            profileTarget: .existingProfile(id: id),
+            selection: .specified(.existingProfile(id: id)),
             tailscaleDNSName: profile.tailscaleDNSName,
             tailscaleDeviceName: profile.tailscaleDeviceName
         )
@@ -73,14 +73,14 @@ extension AppStore {
         tailcatAddress: String,
         managed: Bool = false,
         token: String,
-        profileTarget: PreparedConnectionProfileTarget,
+        selection: ConnectionProfileSelection,
         preparationTimeout: TimeInterval? = nil
     ) async throws -> PreparedConnectionSettings {
         let canonicalEndpoint = try Self.validatedEndpoint(endpoint)
         let routed = try await prepareConnectionSettings(
             endpoint: activeEndpoint,
             token: token,
-            profileTarget: profileTarget,
+            selection: selection,
             preparationTimeout: preparationTimeout
         )
         return PreparedConnectionSettings(
@@ -121,7 +121,7 @@ extension AppStore {
             tailcatAddress: tailcatAddress,
             managed: managed,
             token: profileToken,
-            profileTarget: .existingProfile(id: id)
+            selection: .specified(.existingProfile(id: id))
         )
     }
 

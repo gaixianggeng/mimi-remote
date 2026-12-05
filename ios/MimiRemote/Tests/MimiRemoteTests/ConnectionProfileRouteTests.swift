@@ -50,14 +50,14 @@ final class ConnectionProfileRouteTests: XCTestCase {
             tailcatAddress: "tailcat:managed",
             managed: true,
             token: "token",
-            profileTarget: .newProfile(id: "managed", displayName: "Managed")
+            selection: .specified(.newProfile(id: "managed", displayName: "Managed"))
         )
         let custom = try await store.prepareRoutedConnectionSettings(
             endpoint: "http://100.64.0.20:8787",
             activeEndpoint: "http://127.0.0.1:49153",
             tailcatAddress: "tailcat:custom",
             token: "token",
-            profileTarget: .newProfile(id: "custom", displayName: "Custom")
+            selection: .specified(.newProfile(id: "custom", displayName: "Custom"))
         )
 
         XCTAssertEqual(managed.route.profileRoute, .managedTailcat)
@@ -335,14 +335,14 @@ private final class ClaudeOnlyProbeURLProtocol: URLProtocol {
     override func stopLoading() {}
 }
 
-private actor GatewayProbeURLRecorder {
+actor GatewayProbeURLRecorder {
     private var urls: [URL] = []
 
     func record(_ url: URL) { urls.append(url) }
     func snapshot() -> [URL] { urls }
 }
 
-private final class AutoInitializingGatewayProbeTransport: CodexAppServerTransport {
+final class AutoInitializingGatewayProbeTransport: CodexAppServerTransport {
     private let recorder: GatewayProbeURLRecorder
     private let continuation: AsyncThrowingStream<String, Error>.Continuation
     private var iterator: AsyncThrowingStream<String, Error>.Iterator

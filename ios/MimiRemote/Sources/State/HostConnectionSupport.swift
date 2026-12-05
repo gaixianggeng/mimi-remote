@@ -144,6 +144,10 @@ struct TailcatPairingLink: Equatable {
         managedMacInstallationID != nil && managedMacTailcatPublicKey != nil && managedPairTailcatPublicKey != nil
     }
 
+    func usesManagedAuthorization(requiresManaged: Bool) -> Bool {
+        requiresManaged || (isManagedPairing && freePairAddress == nil)
+    }
+
     @MainActor
     static func parse(_ url: URL) throws -> TailcatPairingLink? {
         let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -390,6 +394,94 @@ extension AppStore {
             .version(timeout: min(timeout, 2))
     }
 
+    func resolveProfileTarget(
+        _ selection: ConnectionProfileSelection, version: VersionResponse
+    ) throws -> (target: PreparedConnectionProfileTarget, installationID: String) {
+        guard let installationID = Self.normalizedInstallationID(version.installationID) else {
+            throw ConnectionProfileError.installationIdentityRequired
+        }
+        switch selection {
+        case .specified(let target):
+            try validateCandidateInstallationIdentity(installationID, target: target)
+            return (target, installationID)
+        case .pairingLink(let newID, let didResolve):
+            // 地址、名称都可能复用。未绑定身份的旧档案只能通过显式修复认领。
+            let saved = connectionProfiles.first { Self.normalizedInstallationID($0.installationID) == installationID }
+            if let saved {
+                try rejectDuplicateInstallation(installationID, excludingProfileID: saved.id)
+                didResolve(saved.id, connectionProfiles.computerDisplayName(for: saved))
+                return (.existingProfile(id: saved.id), installationID)
+            }
+            didResolve(newID, version.deviceName ?? version.tailscaleDeviceName)
+            return (.newProfile(id: newID, displayName: ""), installationID)
+        }
+    }
+
+    private func validateCandidateInstallationIdentity(
+        _ installationID: String,
+        target: PreparedConnectionProfileTarget
+    ) throws {
+        switch target {
+        case .existingProfile(let id):
+            guard let profile = connectionProfiles.first(where: { $0.id == id }) else {
+                throw ConnectionProfileError.notFound
+            }
+            try Self.validateInstallationIdentity(
+                actual: installationID,
+                expected: profile.installationID,
+                profileName: connectionProfiles.computerDisplayName(for: profile)
+            )
+            try rejectDuplicateInstallation(
+                installationID,
+                excludingProfileID: profile.id
+            )
+        case .newProfile(let id, _):
+            try rejectDuplicateInstallation(installationID, excludingProfileID: id)
+        case .currentOrNew:
+            if let activeConnectionProfile {
+                try Self.validateInstallationIdentity(
+                    actual: installationID,
+                    expected: activeConnectionProfile.installationID,
+                    profileName: connectionProfiles.computerDisplayName(for: activeConnectionProfile)
+                )
+                try rejectDuplicateInstallation(
+                    installationID,
+                    excludingProfileID: activeConnectionProfile.id
+                )
+            } else {
+                try rejectDuplicateInstallation(installationID, excludingProfileID: nil)
+            }
+        }
+    }
+
+    func rejectDuplicateInstallation(
+        _ installationID: String?,
+        excludingProfileID: String?
+    ) throws {
+        guard let installationID,
+              let duplicate = connectionProfiles.first(where: {
+                  $0.id != excludingProfileID && Self.normalizedInstallationID($0.installationID) == installationID
+              }) else {
+            return
+        }
+        throw ConnectionProfileError.duplicateInstallation(
+            profileName: connectionProfiles.computerDisplayName(for: duplicate)
+        )
+    }
+
+    static func validateInstallationIdentity(
+        actual: String?,
+        expected: String?,
+        profileName: @autoclosure () -> String
+    ) throws {
+        guard let expected = normalizedInstallationID(expected) else {
+            return
+        }
+        guard normalizedInstallationID(actual) == expected else {
+            throw ConnectionProfileError.installationIdentityMismatch(profileName: profileName())
+        }
+    }
+
     func validateConnectionCandidateIdentityAndRefreshHostMetadata(
         version: VersionResponse, profile: ConnectionProfile
     ) throws {
@@ -397,7 +489,8 @@ extension AppStore {
             throw ConnectionProfileError.installationIdentityRequired
         }
         try Self.validateInstallationIdentity(
-            actual: actualID, expected: profile.installationID, profileName: profile.displayName
+            actual: actualID, expected: profile.installationID,
+            profileName: connectionProfiles.computerDisplayName(for: profile)
         )
         _ = refreshConnectionProfileHostMetadata(
             profileID: profile.id, expectedRevision: profile.revision, version: version
@@ -1214,6 +1307,18 @@ enum HostSwitchConnectionMethod: Equatable, Hashable {
         self.init(route: preparedRoute.profileRoute)
     }
 
+    /// 系统链接可能是本机直连，也可能选择了以后开通 Mimi、这次先走免费隧道。
+    @MainActor
+    static func forPairingLink(_ url: URL, route: ConnectionProfileRoute?) -> (route: ConnectionProfileRoute?, method: Self) {
+        if let link = try? TailcatPairingLink.parse(url) {
+            let attempted: ConnectionProfileRoute = link.usesManagedAuthorization(requiresManaged: false) ? .managedTailcat : .customTailcat
+            return (attempted, Self(route: attempted))
+        }
+        let endpoint = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "endpoint" }?.value
+        if route == .lan, let endpoint, isDirectLoopbackEndpoint(endpoint) { return (route, .local) }
+        return (route, Self(route: route))
+    }
+
     static func forHostSwitch(profile: ConnectionProfile?) -> HostSwitchConnectionMethod {
         guard let profile else { return .unknown }
         if !profile.connectionRoute.usesTailcat,
@@ -1238,13 +1343,21 @@ struct HostSwitchPreviousHost: Equatable {
     let profileID: String
     let displayName: String
     let method: HostSwitchConnectionMethod
+
+    func resolvingDisplayName(in profiles: [ConnectionProfile]) -> Self {
+        Self(
+            profileID: profileID,
+            displayName: profiles.computerDisplayName(for: profileID) ?? displayName,
+            method: method
+        )
+    }
 }
 
 /// 切换电脑「这次 / 之前」两行摘要，toast、Alert 与设置页内联错误共用。
 struct HostSwitchConnectionSummary: Equatable {
     let thisTimeMethod: HostSwitchConnectionMethod
     let thisTimeFailedToConnect: Bool
-    let previous: HostSwitchPreviousHost?
+    var previous: HostSwitchPreviousHost?
     let previousStillConnected: Bool
 
     var thisTimeLine: String {
@@ -1295,9 +1408,17 @@ struct HostSwitchConnectionSummary: Equatable {
 /// 切换电脑失败的结构化展示模型，菜单 Alert 与设备设置页内联错误共用同一套内容。
 struct HostSwitchFailure: Equatable {
     let targetProfileID: String
-    let targetName: String
-    let summary: HostSwitchConnectionSummary
+    var targetName: String
+    var summary: HostSwitchConnectionSummary
     let guidance: String
+
+    func resolvingDisplayNames(in profiles: [ConnectionProfile]) -> Self {
+        // 未保存的候选只有配对时读到的名字；已保存行则随重命名即时更新。
+        var result = self
+        result.targetName = profiles.computerDisplayName(for: targetProfileID) ?? targetName
+        result.summary.previous = summary.previous?.resolvingDisplayName(in: profiles)
+        return result
+    }
 
     var title: String {
         L10n.format("ui.host_switch_failed_title", targetName)

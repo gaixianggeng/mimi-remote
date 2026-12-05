@@ -271,10 +271,13 @@ final class SessionStore: ObservableObject {
     @Published var latestSatisfiedPermissionTurnBoundary: PendingPermissionTurnBoundary?
     @Published var queuedTurnStorageErrorMessage: String?
     /// 只驱动主机选择器和写操作禁用态，不承载探活结果，避免状态圆点刷新整棵工作台。
-    @Published private(set) var connectionSwitchTargetProfileID: String?
+    @Published private(set) var connectionSwitchTarget: ConnectionSwitchTarget?
+    var connectionSwitchTargetProfileID: String? { connectionSwitchTarget?.profileID }
+    @Published var pairingSwitchFailure: PairingSwitchFailure?
     @Published var hostSwitchNotice: HostSwitchNotice?
     /// 外部配对链接在首次配对页上的进度，只由 `openPairingLink` 发布、首次配对页消费（#728）。
     @Published var pairingLinkAttempt: PairingLinkAttempt = .idle
+    var latestPairingLinkRequestID: UUID?
     var lastPairingLinkRoute: ConnectionProfileRoute?
     var lastPairingOnboardingError: MappedPairingError?
     @Published private(set) var latestFileUploadCompletion: FileUploadCompletionEvent?
@@ -285,11 +288,11 @@ final class SessionStore: ObservableObject {
     var liveConnectionWarmUpTokens: Set<Int> = []
     var nextConnectionWarmUpToken = 0
 
-    func setConnectionSwitchTargetProfileID(_ profileID: String?) {
-        guard connectionSwitchTargetProfileID != profileID else {
+    func setConnectionSwitchTarget(_ target: ConnectionSwitchTarget?) {
+        guard connectionSwitchTarget != target else {
             return
         }
-        connectionSwitchTargetProfileID = profileID
+        connectionSwitchTarget = target
     }
 
     func setUnreadHistorySessionIDs(_ value: Set<SessionID>) {

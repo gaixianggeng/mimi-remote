@@ -31,10 +31,13 @@ struct ConnectionWarmUpView: View {
         if let headline, !headline.isEmpty {
             return headline
         }
-        let targetName = appStore.connectionProfiles.first {
-            $0.id == sessionStore.connectionSwitchTargetProfileID
-        }?.displayName
-        guard let displayName = targetName ?? appStore.activeConnectionProfile?.displayName,
+        return Self.connectionHeadline(target: sessionStore.connectionSwitchTarget, appStore: appStore)
+    }
+
+    static func connectionHeadline(target: ConnectionSwitchTarget?, appStore: AppStore) -> String {
+        // 深链目标在握手结束前可能还没有档案；此时只能显示候选名或通用标题。
+        let profileID = target?.profileID ?? appStore.activeConnectionProfileID
+        guard let displayName = appStore.connectionProfiles.computerDisplayName(for: profileID) ?? target?.candidateName,
               !displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return L10n.text("ui.connecting_to_your_mac")
         }
