@@ -424,6 +424,11 @@ struct AdvancedTurnOptionsSheet: View {
                 }
             }
             .navigationTitle(L10n.text("ui.advanced_options"))
+            .onChange(of: ComposerModelSelectionSnapshot(options: draft)) { _, _ in
+                if draft.modelSelectionPolicy == .inheritHarnessSession {
+                    draft.modelSelectionPolicy = .allowUnlisted
+                }
+            }
             .onChange(of: draft.model) { _, _ in normalizeCatalogCapabilities() }
             .onChange(of: draft.runtimeProvider) { _, _ in normalizeCatalogCapabilities() }
             .toolbar {

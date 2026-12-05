@@ -218,6 +218,7 @@ enum ComposerModelSelectionCompatibility {
 }
 
 struct ComposerModelSelectionSnapshot: Equatable {
+    var policy: CodexAppServerTurnOptions.ModelSelectionPolicy
     var runtimeProvider: String?
     var model: String?
     var modelProvider: String?
@@ -225,6 +226,7 @@ struct ComposerModelSelectionSnapshot: Equatable {
     var serviceTier: String?
 
     init(options: CodexAppServerTurnOptions) {
+        policy = options.modelSelectionPolicy
         runtimeProvider = options.runtimeProvider
         model = ComposerModelSelectionCompatibility.modelID(options.model, runtimeProvider: options.runtimeProvider)
         modelProvider = options.modelProvider
@@ -233,6 +235,7 @@ struct ComposerModelSelectionSnapshot: Equatable {
     }
 
     func apply(to options: inout CodexAppServerTurnOptions) {
+        options.modelSelectionPolicy = policy
         options.runtimeProvider = runtimeProvider
         // 恢复时也做兼容处理，覆盖目录刷新前已经留在会话缓存里的快照。
         options.model = ComposerModelSelectionCompatibility.modelID(model, runtimeProvider: runtimeProvider)
@@ -410,8 +413,14 @@ enum DefaultModelPreferences {
         for runtimeProvider: String,
         allOptions: [CodexAppServerModelOption],
         defaults: UserDefaults = .standard,
+        session: AgentSession? = nil,
         to options: inout CodexAppServerTurnOptions
     ) {
+        if RuntimeFeatureSupport.isDeepSeek(runtimeProvider), let session, !session.isLocalDraft {
+            options.inheritHarnessSessionModel(session.harnessModelSelection)
+            return
+        }
+        options.modelSelectionPolicy = .catalogOnly
         guard let selection = resolvedSelection(
             for: runtimeProvider,
             allOptions: allOptions,

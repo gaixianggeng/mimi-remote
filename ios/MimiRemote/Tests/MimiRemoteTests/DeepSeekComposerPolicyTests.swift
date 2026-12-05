@@ -63,6 +63,72 @@ final class DeepSeekComposerPolicyTests: XCTestCase {
         XCTAssertEqual(resolved.options.reasoningEffort, .low)
     }
 
+    func testFirstSendInExistingHarnessSessionInheritsNextModelUntilUserSelectsAnother() async throws {
+        let project = makeProject(id: "harness-model-project")
+        let directory = try JSONDecoder().decode(HarnessJSONValue.self, from: Data("""
+        {"items": [{"sessionId": "harness-session", "projections": {"values": {"modelSelection": {
+            "lastUsed": {"provider": "old", "model": "previous-model"},
+            "next": {"provider": "fixture", "model": "fixture-model", "reasoningEffort": "off"}
+        }}}}]}
+        """.utf8))
+        let page = try HarnessSessionDirectoryDecoding.sessionsPage(
+            from: directory, runtimeProvider: "deepseek", workspace: nil
+        )
+        let listedSession = try XCTUnwrap(page.sessions.first)
+        let official = CodexAppServerModelOption(id: "official-model", provider: "deepseek-official",
+                                                 runtimeProvider: "deepseek", isDefault: true)
+        let client = MockSessionStoreClient(projects: [project], sessions: [], modelOptions: [official])
+        let store = makeStore(client: client)
+        let session = store.session(listedSession, in: AgentWorkspace(project: project))
+        let target = TurnSubmissionContext(
+            hostScope: store.appStore.activeHostScope, selectionLease: store.currentSelectionLease(),
+            projectID: project.id, session: session
+        )
+        var options = CodexAppServerTurnOptions.default
+        DefaultModelPreferences.applyDefault(for: "deepseek", allOptions: [official], session: session, to: &options)
+        XCTAssertEqual(options.model, "fixture-model")
+        XCTAssertEqual(options.modelProvider, "fixture")
+        XCTAssertEqual(options.reasoningEffort, .off)
+
+        let inherited = await store.payloadResolvingRequiredModel(
+            .init(prompt: "first", options: options.sanitizedForStandardComposer()), submissionContext: target
+        )
+        XCTAssertNil(RuntimeFeatureSupport.submissionError(for: inherited))
+        XCTAssertNil(inherited.options.model)
+        XCTAssertNil(inherited.options.modelProvider)
+        XCTAssertNil(inherited.options.reasoningEffort)
+        XCTAssertEqual(client.modelOptionsCallCount, 0)
+
+        ModelReasoningGridCatalog.applySelection(option: official, effort: nil, preservesServerDefault: false,
+                                                 fallbackRuntimeProvider: "deepseek", to: &options)
+        let overridden = await store.payloadResolvingRequiredModel(
+            .init(prompt: "second", options: options), submissionContext: target
+        )
+        XCTAssertEqual(overridden.options.model, official.model)
+        XCTAssertEqual(overridden.options.modelProvider, official.provider)
+    }
+
+    func testIncompleteHarnessModelProjectionCannotSupplyAPartialRoute() {
+        XCTAssertNil(HarnessModelSelection(nil))
+        XCTAssertNil(HarnessModelSelection(.object(["model": .string("fixture-model")])))
+        XCTAssertNil(HarnessModelSelection(.object(["model": .string("  "), "provider": .string("fixture")])))
+    }
+
+    func testRestoredComposerRetainsInheritedModelPolicy() throws {
+        let selection = try XCTUnwrap(HarnessModelSelection(.object([
+            "model": .string("fixture-model"), "provider": .string("fixture"), "reasoningEffort": .string("off")
+        ])))
+        var initial = CodexAppServerTurnOptions.default
+        initial.inheritHarnessSessionModel(selection)
+        var restored = CodexAppServerTurnOptions.default
+        ComposerModelSelectionSnapshot(options: initial).apply(to: &restored)
+        let standard = restored.sanitizedForStandardComposer()
+        XCTAssertEqual(standard.modelSelectionPolicy, .inheritHarnessSession)
+        XCTAssertEqual(standard.model, "fixture-model")
+        XCTAssertEqual(standard.modelProvider, "fixture")
+        XCTAssertEqual(standard.reasoningEffort, .off)
+    }
+
     func testAvailabilityUsesChannelEvenWhenCatalogIsEmpty() async {
         // 该替身的 channel 字典是**整体替换**默认值，不是合并；要断言 codex 仍可用必须显式列出。
         let store = makeStore(client: MockSessionStoreClient(

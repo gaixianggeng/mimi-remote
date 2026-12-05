@@ -223,6 +223,7 @@ enum HarnessSessionDirectoryDecoding {
             },
             runtimeProvider: runtimeProvider,
             workspace: workspace,
+            modelSelection: HarnessModelSelection(values?["modelSelection"]?["next"]),
             parentSessionID: parentSessionID,
             isSubagent: isSubagent
         )
@@ -236,6 +237,7 @@ enum HarnessSessionDirectoryDecoding {
         updatedAt: Date?,
         runtimeProvider: String,
         workspace: AgentWorkspace?,
+        modelSelection: HarnessModelSelection? = nil,
         parentSessionID: String? = nil,
         isSubagent: Bool = false
     ) -> AgentSession {
@@ -251,6 +253,7 @@ enum HarnessSessionDirectoryDecoding {
             status: running ? "running" : "history",
             source: runtimeProvider,
             runtimeProvider: runtimeProvider,
+            harnessModelSelection: modelSelection,
             // Harness 的历史会话直接按同一个 sessionId 续聊；缺失它会误走 session/create。
             resumeID: sessionID,
             createdAt: nil,
@@ -259,6 +262,20 @@ enum HarnessSessionDirectoryDecoding {
             parentThreadID: parentSessionID,
             isSubagent: isSubagent
         )
+    }
+}
+
+struct HarnessModelSelection: Hashable {
+    let provider: String
+    let model: String
+    let reasoningEffort: CodexAppServerReasoningEffort?
+
+    init?(_ value: HarnessJSONValue?) {
+        guard let provider = value?["provider"]?.stringValue?.trimmedNonEmpty,
+              let model = value?["model"]?.stringValue?.trimmedNonEmpty else { return nil }
+        self.provider = provider
+        self.model = model
+        reasoningEffort = value?["reasoningEffort"]?.stringValue.flatMap(CodexAppServerReasoningEffort.init(rawValue:))
     }
 }
 

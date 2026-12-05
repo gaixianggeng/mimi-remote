@@ -332,12 +332,8 @@ extension SessionStore {
         submissionContext: TurnSubmissionContext? = nil
     ) async -> CodexAppServerTurnPayload {
         var resolved = payload
-        let lockedRuntimeProvider: String?
-        if let submissionContext {
-            lockedRuntimeProvider = runtimeProviderForTurn(session: submissionContext.session)
-        } else {
-            lockedRuntimeProvider = selectedSessionRuntimeProviderForTurn()
-        }
+        let session = submissionContext.map(\.session) ?? selectedSession
+        let lockedRuntimeProvider = runtimeProviderForTurn(session: session)
         if let lockedRuntimeProvider {
             let requestedRuntimeProvider = Self.normalizedRuntimeProvider(resolved.options.runtimeProvider)
             if requestedRuntimeProvider != lockedRuntimeProvider {
@@ -350,6 +346,14 @@ extension SessionStore {
                 resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
             }
         }
+        if resolved.options.modelSelectionPolicy == .inheritHarnessSession {
+            if RuntimeFeatureSupport.isDeepSeek(lockedRuntimeProvider), session?.isLocalDraft == false {
+                resolved.options.inheritHarnessSessionModel(nil)
+                resolved.options = resolved.options.sanitizedForRuntimePolicy()
+                return resolved
+            }
+            resolved.options.modelSelectionPolicy = .catalogOnly
+        }
         if resolved.options.modelSelectionPolicy == .allowUnlisted,
            let model = resolved.options.model?.trimmingCharacters(in: .whitespacesAndNewlines),
            !model.isEmpty {
@@ -357,8 +361,7 @@ extension SessionStore {
             resolved.options = resolved.options.sanitizedForRuntimePolicy()
             return resolved
         }
-        let isLocalDraft = submissionContext.map { $0.session?.isLocalDraft == true }
-            ?? (selectedSession?.isLocalDraft == true)
+        let isLocalDraft = session?.isLocalDraft == true
         // 草稿的 nil 是 Codex 的兼容写法；部分目录不能把它隐式改成其他 Runtime。
         // 草稿仍允许用户显式选择 Runtime，没有会话的新入口保留原有默认项推断。
         let targetRuntimeProvider = lockedRuntimeProvider
@@ -459,10 +462,6 @@ extension SessionStore {
                 self?.setErrorMessage(for: error)
             }
         }
-    }
-
-    func selectedSessionRuntimeProviderForTurn() -> String? {
-        runtimeProviderForTurn(session: selectedSession)
     }
 
     static func explicitRuntimeProvider(_ rawValue: String?) -> String? {

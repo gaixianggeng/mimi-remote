@@ -457,6 +457,11 @@ struct ComposerView: View {
             }
             clampModelSelectionToSelectedSessionRuntime()
         }
+        .onChange(of: sessionStore.selectedSession?.harnessModelSelection) { _, _ in
+            guard activeComposerDraftScope == currentComposerDraftScope,
+                  composerState.turnOptions.modelSelectionPolicy == .inheritHarnessSession else { return }
+            clampModelSelectionToSelectedSessionRuntime()
+        }
         .onChange(of: sessionStore.preserveThreadPermissionRuntimeProviders) { _, _ in
             guard activeComposerDraftScope == currentComposerDraftScope else {
                 return

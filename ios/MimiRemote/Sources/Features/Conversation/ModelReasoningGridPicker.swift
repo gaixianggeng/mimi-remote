@@ -832,7 +832,15 @@ enum ModelReasoningGridCatalog {
         layout: ModelReasoningGridLayout
     ) -> String? {
         guard let option = layout.model(matching: modelID) else { return nil }
-        return "\(shortTitle(for: option, kind: layout.kind)) · \(effortTitle(effort, kind: layout.kind))"
+        return triggerTitle(modelTitle: shortTitle(for: option, kind: layout.kind), effort: effort, kind: layout.kind)
+    }
+
+    static func triggerTitle(
+        modelTitle: String,
+        effort: CodexAppServerReasoningEffort,
+        kind: ModelReasoningGridKind
+    ) -> String {
+        "\(modelTitle) · \(effortTitle(effort, kind: kind))"
     }
 
     static func compactTriggerTitle(
@@ -1002,6 +1010,7 @@ enum ModelReasoningGridCatalog {
         fallbackRuntimeProvider: String?,
         to turnOptions: inout CodexAppServerTurnOptions
     ) {
+        turnOptions.modelSelectionPolicy = .catalogOnly
         turnOptions.runtimeProvider = option.runtimeProvider ?? fallbackRuntimeProvider
         turnOptions.model = preservesServerDefault ? nil : option.model
         turnOptions.modelProvider = preservesServerDefault ? nil : option.provider

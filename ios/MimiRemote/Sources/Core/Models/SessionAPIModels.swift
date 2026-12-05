@@ -781,6 +781,7 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
     enum ModelSelectionPolicy: String, Codable, Hashable {
         case catalogOnly
         case allowUnlisted
+        case inheritHarnessSession
     }
 
     var runtimeProvider: String?
@@ -954,8 +955,19 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
         sanitized.sessionStartSource = nil
         sanitized.threadSource = nil
         sanitized.collaborationMode = .default
-        sanitized.modelSelectionPolicy = .catalogOnly
+        if sanitized.modelSelectionPolicy != .inheritHarnessSession {
+            sanitized.modelSelectionPolicy = .catalogOnly
+        }
         return sanitized
+    }
+
+    mutating func inheritHarnessSessionModel(_ selection: HarnessModelSelection?) {
+        modelSelectionPolicy = .inheritHarnessSession
+        runtimeProvider = "deepseek"
+        model = selection?.model
+        modelProvider = selection?.provider
+        reasoningEffort = selection?.reasoningEffort
+        serviceTier = nil
     }
 
     func sanitizedForRuntimePolicy() -> CodexAppServerTurnOptions {

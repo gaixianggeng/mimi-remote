@@ -83,7 +83,8 @@ enum RuntimeFeatureSupport {
         if payload.input.contains(where: { if case .text = $0 { return false }; return true }) {
             return L10n.text("ui.deepseek_text_only")
         }
-        if !payload.isEmpty, options.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+        if !payload.isEmpty, options.modelSelectionPolicy != .inheritHarnessSession,
+           options.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
             return L10n.text("ui.deepseek_models_unavailable")
         }
         return nil

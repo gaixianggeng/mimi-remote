@@ -13,6 +13,13 @@ extension ComposerView {
         var options = developerModeEnabled
             ? composerState.turnOptions
             : composerState.turnOptions.sanitizedForStandardComposer()
+        // 普通发送也显式退出 Plan Mode，不能依赖 nil/absent。
+        options.collaborationMode = composerState.isPlanModeSelected ? .plan : .default
+        if options.modelSelectionPolicy == .inheritHarnessSession {
+            // 目录投影只用于展示。即使电脑端刚换过模型，发送也不应写回旧投影。
+            options.inheritHarnessSessionModel(nil)
+            return options
+        }
         options.modelSelectionPolicy = developerModeEnabled ? .allowUnlisted : .catalogOnly
         if developerModeEnabled,
            let effort = options.reasoningEffort,
@@ -26,8 +33,6 @@ extension ComposerView {
             &options,
             allowsUnlistedCodexTier: developerModeEnabled
         )
-        // 普通发送也显式退出 Plan Mode，不能依赖 nil/absent。
-        options.collaborationMode = composerState.isPlanModeSelected ? .plan : .default
         return options
     }
 
@@ -307,7 +312,10 @@ extension ComposerView {
     }
 
     var effectiveModelID: String? {
-        ModelReasoningGridCatalog.effectiveModelID(
+        if composerState.turnOptions.modelSelectionPolicy == .inheritHarnessSession {
+            return composerState.turnOptions.model
+        }
+        return ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: composerState.turnOptions.model,
             options: modelOptionsForMenu
         )
@@ -361,6 +369,12 @@ extension ComposerView {
     }
 
     var modelPickerTriggerTitle: String {
+        if composerState.turnOptions.modelSelectionPolicy == .inheritHarnessSession {
+            guard let effort = composerState.turnOptions.reasoningEffort else { return selectedModelSummaryTitle }
+            return ModelReasoningGridCatalog.triggerTitle(
+                modelTitle: selectedModelSummaryTitle, effort: effort, kind: .deepSeek
+            )
+        }
         guard let selectedModel = effectiveModelID,
               let selectedEffort = developerModeEnabled
                   ? composerState.turnOptions.reasoningEffort
@@ -377,6 +391,9 @@ extension ComposerView {
     }
 
     var compactModelPickerTitle: String {
+        if composerState.turnOptions.modelSelectionPolicy == .inheritHarnessSession {
+            return selectedModelSummaryTitle
+        }
         guard let selectedModel = effectiveModelID,
               let selectedEffort = developerModeEnabled
                   ? composerState.turnOptions.reasoningEffort
@@ -472,6 +489,9 @@ extension ComposerView {
     }
 
     var defaultModelSummaryTitle: String {
+        if composerState.turnOptions.modelSelectionPolicy == .inheritHarnessSession {
+            return L10n.text("ui.default_model")
+        }
         guard let option = modelOptionsForMenu.first(where: \.isDefault)
             ?? modelOptionsForMenu.first
         else {
@@ -499,6 +519,13 @@ extension ComposerView {
         }
         let runtimeChanged =
             normalizedRuntimeProvider(composerState.turnOptions.runtimeProvider) != runtimeProvider
+        if !runtimeChanged, composerState.turnOptions.modelSelectionPolicy == .inheritHarnessSession {
+            // 会话投影可能比模型目录先到，也可能指向未列出的模型。
+            composerState.updateTurnOptions {
+                $0.inheritHarnessSessionModel(sessionStore.selectedSession?.harnessModelSelection)
+            }
+            return
+        }
         let explicitModelID = composerState.turnOptions.model?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .appServerNilIfEmpty
@@ -564,10 +591,10 @@ extension ComposerView {
         runtimeProvider: String,
         to options: inout CodexAppServerTurnOptions
     ) {
-        // 默认模型统一从本机设置读取；没有保存配置时使用当前目录默认项。
         DefaultModelPreferences.applyDefault(
             for: runtimeProvider,
             allOptions: modelOptionsForMenu,
+            session: sessionStore.selectedSession,
             to: &options
         )
     }
@@ -591,6 +618,7 @@ extension ComposerView {
     func normalizeModelControlsForStandardComposer(
         _ options: inout CodexAppServerTurnOptions
     ) {
+        guard options.modelSelectionPolicy != .inheritHarnessSession else { return }
         ComposerModelSelectionCompatibility.apply(to: &options)
         let modelID = ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: options.model,
