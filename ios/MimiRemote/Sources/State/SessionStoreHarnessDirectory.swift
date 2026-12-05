@@ -29,8 +29,8 @@ extension SessionStore {
     var selectedSessionForComposerModel: AgentSession? {
         guard var session = selectedSession else { return nil }
         if RuntimeFeatureSupport.isDeepSeek(session.runtimeProvider ?? session.source),
-           let projection = appStore.activeRuntimeBundle?.harness?.modelProjection(for: session.id) {
-            session.harnessModelSelection = projection.selection
+           let client = appStore.activeRuntimeBundle?.harness {
+            session.harnessModelSelection = client.modelSelection(for: session)
         }
         return session
     }

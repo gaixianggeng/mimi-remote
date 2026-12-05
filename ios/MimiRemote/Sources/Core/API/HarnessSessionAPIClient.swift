@@ -75,7 +75,7 @@ protocol HarnessSessionClient: AnyObject {
     func makeEventClient(sessionID: SessionID) -> any SessionWebSocketClient
 
     @MainActor
-    func modelProjection(for sessionID: SessionID) -> HarnessModelProjection?
+    func modelSelection(for session: AgentSession) -> HarnessModelSelection?
 
     /// 原生通道是否可用。不可用时必须抛错或返回 false，**不得**用空成功冒充。
     func channelAvailable() async throws -> Bool
@@ -258,7 +258,14 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
     /// 宿主级交互事件的出口。页面未打开时也要能到达 Store。
     private var hostEventSink: (@MainActor (AgentEvent) -> Void)?
     // 每个客户端只属于一个宿主。相同 sessionID 在另一台电脑上有独立的序号。
-    @MainActor private var modelProjections: [SessionID: (value: HarnessModelProjection, followed: Bool)] = [:]
+    private struct SessionModelState {
+        var sequence: Int?
+        let selection: HarnessModelSelection?
+        let confirmationGeneration: UInt64?
+        var followed = false
+    }
+    @MainActor private var modelStates: [SessionID: SessionModelState] = [:]
+    @MainActor private var modelConfirmationGeneration: UInt64 = 0
     /// 宿主级展示状态变化时的通知出口。
     private var hostChangeSink: (@MainActor () -> Void)?
     /// 一次宿主级应答未以"接受"收场时的出口（会话、交互、结论、原因）。
@@ -1077,11 +1084,22 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         if let effort = reasoningEffort?.trimmedNonEmpty {
             request["reasoningEffort"] = .string(effort)
         }
-        _ = try await runtime.call(
+        let value = try await runtime.call(
             method: HarnessWireMethod.sessionSelectModel,
             args: .object(["request": .object(request)]),
             cwd: nil
         )
+        guard let selection = HarnessModelSelection(value["selected"]) ?? HarnessModelSelection(.object(request)) else { return }
+        await MainActor.run {
+            // 首次 follow 前，创建时确认的选择没有 asOfSeq，确认前发出的目录请求不能覆盖它。
+            let previous = modelStates[sessionID]
+            guard previous?.followed != true else { return }
+            modelConfirmationGeneration += 1
+            modelStates[sessionID] = SessionModelState(
+                sequence: previous?.sequence, selection: selection, confirmationGeneration: modelConfirmationGeneration
+            )
+            if previous?.selection != selection { hostChangeSink?() }
+        }
     }
 
     /// 提交一次用户输入。
@@ -1132,7 +1150,7 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         await stopHostEvents()
         await runtime.shutdown()
         await MainActor.run {
-            modelProjections.removeAll()
+            modelStates.removeAll()
             coveredDurableSeqBySessionID.removeAll()
             unresolvedAssistantAttemptsBySessionID.removeAll()
             unresolvedAssistantSessionTouch.removeAll()
@@ -1142,36 +1160,41 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
     // MARK: 支撑
 
     @MainActor
-    func modelProjection(for sessionID: SessionID) -> HarnessModelProjection? {
-        // 首次 follow 前沿用会话行，保留创建时 selectModel 已确认、但目录尚未刷到的选择。
-        guard let latest = modelProjections[sessionID], latest.followed else { return nil }
-        return latest.value
+    func modelSelection(for session: AgentSession) -> HarnessModelSelection? {
+        guard let state = modelStates[session.id] else { return session.harnessModelSelection }
+        return state.selection
     }
 
     @MainActor
     private func observeModelProjection(_ projection: HarnessModelProjection, for sessionID: SessionID) {
-        if updateModelProjection(projection, for: sessionID, fromFollow: true) { hostChangeSink?() }
+        if updateModelProjection(projection, for: sessionID) { hostChangeSink?() }
     }
 
     @MainActor
     private func updateModelProjection(
-        _ projection: HarnessModelProjection, for sessionID: SessionID, fromFollow: Bool
+        _ projection: HarnessModelProjection, for sessionID: SessionID, directoryGeneration: UInt64? = nil
     ) -> Bool {
-        let previous = modelProjections[sessionID]
-        let followed = fromFollow || previous?.followed == true
-        let latest: HarnessModelProjection
-        if let previous, previous.value.sequence >= projection.sequence {
-            // 首个 follow 也可能迟于目录；此时展示已知的新值，不倒退到旧快照。
-            guard fromFollow && !previous.followed else { return false }
-            latest = previous.value
-        } else {
-            latest = projection
+        let previous = modelStates[sessionID]
+        let fromFollow = directoryGeneration == nil
+        if let sequence = previous?.sequence, sequence >= projection.sequence {
+            if fromFollow { modelStates[sessionID]?.followed = true }
+            return false
         }
-        modelProjections[sessionID] = (latest, followed)
-        return followed && (previous?.followed != true || previous?.value.selection != latest.selection)
+        if let directoryGeneration, let confirmation = previous?.confirmationGeneration,
+           directoryGeneration < confirmation {
+            // 记住旧请求的序号，同一快照被后续刷新再次读到时也不能冲掉刚确认的选择。
+            modelStates[sessionID]?.sequence = projection.sequence
+            return false
+        }
+        modelStates[sessionID] = SessionModelState(
+            sequence: projection.sequence, selection: projection.selection, confirmationGeneration: nil,
+            followed: fromFollow || previous?.followed == true
+        )
+        return previous == nil || previous?.selection != projection.selection
     }
 
     private func listSessions(cwd: String?, workspace: AgentWorkspace?) async throws -> SessionsPage {
+        let directoryGeneration = await modelConfirmationGeneration
         let value = try await runtime.call(
             method: HarnessWireMethod.sessionList,
             // 形参名带下划线；写成 "request" 会被 Harness 网关判为 gateway/arguments-invalid。
@@ -1187,7 +1210,7 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         await MainActor.run { [projections] in
             var changed = false
             for (id, projection) in projections {
-                if updateModelProjection(projection, for: id, fromFollow: false) { changed = true }
+                if updateModelProjection(projection, for: id, directoryGeneration: directoryGeneration) { changed = true }
             }
             if changed { hostChangeSink?() }
         }
