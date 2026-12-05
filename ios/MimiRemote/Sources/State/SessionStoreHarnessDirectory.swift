@@ -26,6 +26,15 @@ extension SessionStore {
         availableRuntimeProviders.contains(Self.nativeHarnessRuntimeProvider)
     }
 
+    var selectedSessionForComposerModel: AgentSession? {
+        guard var session = selectedSession else { return nil }
+        if RuntimeFeatureSupport.isDeepSeek(session.runtimeProvider ?? session.source),
+           let client = appStore.activeRuntimeBundle?.harness {
+            session.harnessModelSelection = client.modelSelection(for: session)
+        }
+        return session
+    }
+
     // MARK: - 宿主级 $events
 
     /// 接上宿主级交互事件。

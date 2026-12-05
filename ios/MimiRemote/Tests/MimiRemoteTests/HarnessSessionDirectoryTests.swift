@@ -59,6 +59,8 @@ final class HarnessSessionDirectoryTests: XCTestCase {
         XCTAssertEqual(page.sessions.count, 1)
         let session = try XCTUnwrap(page.sessions.first)
         XCTAssertEqual(session.id, "h00-session-0001")
+        XCTAssertEqual(session.harnessModelSelection?.model, "h00-mock-model")
+        XCTAssertEqual(session.harnessModelSelection?.provider, "h00-loopback")
         XCTAssertEqual(session.runtimeProvider, "deepseek")
         XCTAssertEqual(session.source, "deepseek")
         XCTAssertEqual(session.dir, "/h00/workspace")

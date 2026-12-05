@@ -48,6 +48,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
     /// `session/page` 的 `throughSeq` 只能取自**本次权威历史观察**的 opening snapshot，
     /// 因此这个值必须由历史预热一侧上报，普通页面 follow 不得覆盖。
     private let reportSnapshotCursor: (@MainActor (SessionID, Int, UInt64) -> Void)?
+    private let reportModelProjection: (@MainActor (SessionID, HarnessModelProjection) -> Void)?
     /// snapshot、live durable 与 session/page 共用的提交/身份对账入口。
     private let reconcileDurableEvent:
         (@MainActor (SessionID, HarnessDurableEvent) -> HarnessDurableReconciliation)?
@@ -113,6 +114,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         selectModel: (@MainActor (String, String, String, String?) async throws -> Void)? = nil,
         beginSnapshotObservation: (@MainActor (SessionID) -> UInt64)? = nil,
         reportSnapshotCursor: (@MainActor (SessionID, Int, UInt64) -> Void)? = nil,
+        reportModelProjection: (@MainActor (SessionID, HarnessModelProjection) -> Void)? = nil,
         reconcileDurableEvent:
             (@MainActor (SessionID, HarnessDurableEvent) -> HarnessDurableReconciliation)? = nil,
         observeAssistantAttempt:
@@ -132,6 +134,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         self.selectModel = selectModel
         self.beginSnapshotObservation = beginSnapshotObservation
         self.reportSnapshotCursor = reportSnapshotCursor
+        self.reportModelProjection = reportModelProjection
         self.reconcileDurableEvent = reconcileDurableEvent
         self.observeAssistantAttempt = observeAssistantAttempt
         self.settleAssistantIdentity = settleAssistantIdentity
@@ -225,6 +228,9 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
             _ = fresh.apply(durableEvent: event)
         }
         journal = fresh
+        if let projection = HarnessModelProjection(projections: snapshot.projections, snapshotCursor: snapshot.cursor) {
+            reportModelProjection?(sessionID, projection)
+        }
         publishAttemptRetirements(observeAssistantAttempt?(
             sessionID,
             .openedBaseline(activeAttempt: fresh.activeAttempt.flatMap(HarnessAssistantAttemptIdentity.init))

@@ -45,6 +45,7 @@ final class ComposerMetadataBudgetTests: XCTestCase {
             ("composerPresentations", ViewTypeMetrics.result(of: ComposerView.composerPresentations), 3 * 1024, 16),
             ("composerScopeObservers", ViewTypeMetrics.result(of: ComposerView.composerScopeObservers), 1024, 24),
             ("composerDraftObservers", ViewTypeMetrics.result(of: ComposerView.composerDraftObservers), 1024, 16),
+            ("composerSessionSettingsObservers", ViewTypeMetrics.result(of: ComposerView.composerSessionSettingsObservers), 1024, 16),
         ]
 
         for (label, metrics, sizeBudget, depthBudget) in segments {

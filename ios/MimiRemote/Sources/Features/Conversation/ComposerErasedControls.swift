@@ -35,6 +35,11 @@ extension ComposerView {
         AnyView(composerDraftObservers(content))
     }
 
+    @inline(never)
+    func composerSessionSettingsObserversBox(_ content: AnyView) -> AnyView {
+        AnyView(composerSessionSettingsObservers(content))
+    }
+
     // MARK: 输入卡
 
     @inline(never)

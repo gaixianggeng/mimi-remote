@@ -520,6 +520,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     let workspacePages: [String: SessionsPage]
     let cursorPages: [String: SessionsPage]
     let createSessionResponse: CreateSessionResponse?
+    var createSessionHandler: ((CreateSessionRequest) async throws -> CreateSessionResponse)?
     var createSessionResults: [Result<CreateSessionResponse, Error>]
     /// 结束会话的结果；nil 时保持历史行为（抛 unimplemented），只有显式设置时才返回成功或指定错误。
     var stopSessionResult: Result<Void, Error>?
@@ -1333,6 +1334,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
 
     func createSession(_ payload: CreateSessionRequest) async throws -> CreateSessionResponse {
         createPayloads.append(payload)
+        if let createSessionHandler { return try await createSessionHandler(payload) }
         if !createSessionResults.isEmpty {
             return try createSessionResults.removeFirst().get()
         }

@@ -195,7 +195,12 @@ extension SessionStore {
                 mimiTaskProposal: mimiTaskProposal
             ))
             guard appStore.activeHostScope == hostScope else { return false }
-            let responseSession = self.session(response.session, in: workspace)
+            var responseSession = self.session(response.session, in: workspace)
+            if nativeResumeID == responseSession.id, responseSession.harnessModelSelection == nil {
+                // 原生续聊响应只确认会话身份，模型投影仍取自这条会话的目录记录。
+                responseSession.harnessModelSelection = sessionsByID[responseSession.id]?.harnessModelSelection
+                    ?? resume?.harnessModelSelection
+            }
             let queuesInitialInput = response.requiresQueuedInitialInput == true
             let initialInputAlreadyStarted = response.initialInputAlreadyStarted == true
             if let clientMessageID {
@@ -3141,6 +3146,7 @@ extension SessionStore {
             status: item.status,
             source: item.source,
             runtimeProvider: item.runtimeProvider,
+            harnessModelSelection: item.harnessModelSelection,
             resumeID: item.resumeID,
             createdAt: item.createdAt,
             updatedAt: item.updatedAt,
