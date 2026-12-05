@@ -76,13 +76,13 @@ extension SessionStore {
         (try? await probeSessionRuntimeAvailability(using: client, providers: RuntimeFeatureSupport.runtimeProviders)) ?? []
     }
 
-    func refreshCreationRuntimeAvailability(providers: [String]) async throws {
+    func refreshCreationRuntimeAvailability(providers: [String]) async throws -> Set<String> {
 #if DEBUG
-        guard !isDebugWorkbenchUISeedActive else { return }
+        if isDebugWorkbenchUISeedActive { return availableRuntimeProviders.intersection(providers) }
 #endif
-        _ = try await probeSessionRuntimeAvailability(
+        return Set(try await probeSessionRuntimeAvailability(
             using: clientFactory(), providers: providers, refreshConfiguration: true
-        )
+        ))
     }
 
     /// 首屏、会话库与新建表单共用通道探测。只有明确的响应才能更新该主机的可用集合。
@@ -91,10 +91,12 @@ extension SessionStore {
         providers: [String],
         refreshConfiguration: Bool = false
     ) async throws -> [String] {
-        let probe = beginRuntimeCapabilityProbe(hostScope: appStore.activeHostScope)
-        if refreshConfiguration {
-            // 电脑可能在配对后切换过助手。新建表单先读取完整配置，再探测原生通道健康。
-            try await appStore.activeRuntimeBundle?.refreshConfiguration()
+        var probe = beginRuntimeCapabilityProbe(hostScope: appStore.activeHostScope)
+        if refreshConfiguration, let bundle = appStore.activeRuntimeBundle {
+            try await bundle.refreshConfiguration()
+            guard isCurrentRuntimeCapabilityProbe(probe) else { throw CancellationError() }
+            // 等待全量配置时，轮询仍可读取旧快照。按开始读取通道的顺序提交结果。
+            probe = beginRuntimeCapabilityProbe(hostScope: probe.hostScope)
         }
         var observations: [String: [RuntimeCapabilityField: Bool]] = [:]
         var available: [String] = []

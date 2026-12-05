@@ -15,8 +15,8 @@ struct NewSessionSheet: View {
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @State private var selectedWorkspaceID = ""
-    @State private var runtimeProbeError: String?
-    @State private var checkedRuntimeScope: HostScope?
+    @State private var retryAttempt = 0
+    @State private var runtimeProbeResult: (request: ProbeRequest, outcome: ProbeOutcome)?
     @State private var isCreating = false
     @State private var didLeaveSheetForCreation = false
     @State private var creationErrorMessage: String?
@@ -24,8 +24,29 @@ struct NewSessionSheet: View {
     let onCreated: (SessionID) -> Void
     let onOpenWorkspaces: () -> Void
 
+    private struct ProbeRequest: Equatable {
+        let scope: HostScope
+        let enabledRuntimes: String
+        let attempt: Int
+    }
+
+    private enum ProbeOutcome {
+        case available(Set<String>)
+        case failed(String)
+    }
+
+    private var probeRequest: ProbeRequest {
+        ProbeRequest(scope: appStore.activeHostScope, enabledRuntimes: enabledRuntimesRawValue, attempt: retryAttempt)
+    }
+
+    private var currentProbeOutcome: ProbeOutcome? {
+        guard runtimeProbeResult?.request == probeRequest else { return nil }
+        return runtimeProbeResult?.outcome
+    }
+
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let request = probeRequest
 
         NavigationStack {
             Group {
@@ -107,25 +128,24 @@ struct NewSessionSheet: View {
             synchronizeWorkspaceSelection()
             normalizeRuntimeSelection()
         }
-        .task(id: appStore.activeHostScope) {
-            let scope = appStore.activeHostScope
+        .task(id: request) {
             // 从会话页直接打开表单时，工作区和设置页可能都还没有探测过通道。
-            let failure: String?
+            runtimeProbeResult = nil
+            let outcome: ProbeOutcome
             do {
-                let enabled = WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledRuntimesRawValue)
-                try await sessionStore.refreshCreationRuntimeAvailability(providers: enabled.map(\.runtimeProvider))
-                failure = nil
+                let enabled = WorkspaceSessionRuntimeChoice.enabledRuntimes(from: request.enabledRuntimes)
+                let providers = try await sessionStore.refreshCreationRuntimeAvailability(providers: enabled.map(\.runtimeProvider))
+                outcome = .available(providers)
             } catch {
-                failure = UserFacingError(error).message
+                outcome = .failed(UserFacingError(error).message)
             }
-            guard !Task.isCancelled, scope == appStore.activeHostScope else { return }
-            runtimeProbeError = failure
-            checkedRuntimeScope = scope
+            guard !Task.isCancelled, request == probeRequest else { return }
+            runtimeProbeResult = (request, outcome)
         }
         .onChange(of: sessionStore.sidebarProjects.map(\.id)) { _, _ in
             synchronizeWorkspaceSelection()
         }
-        .onChange(of: sessionStore.availableRuntimeProviders) { _, _ in
+        .onChange(of: runtimeChoices) { _, _ in
             normalizeRuntimeSelection()
         }
         .onChange(of: preferredRuntimeRawValue) { _, newValue in
@@ -133,9 +153,6 @@ struct NewSessionSheet: View {
                 preferredRawValue: newValue,
                 enabledRawValue: enabledRuntimesRawValue
             ).rawValue
-            normalizeRuntimeSelection()
-        }
-        .onChange(of: enabledRuntimesRawValue) { _, _ in
             normalizeRuntimeSelection()
         }
         .onChange(of: sessionStore.selectedSessionID) { _, sessionID in
@@ -234,20 +251,37 @@ struct NewSessionSheet: View {
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("newSession.runtime")
-            } else if checkedRuntimeScope != appStore.activeHostScope {
-                ProgressView()
             } else {
-                Label(runtimeProbeError ?? unavailableRuntimeMessage, systemImage: "exclamationmark.triangle")
-                    .font(themeStore.uiFont(.callout, weight: .medium))
-                    .foregroundStyle(tokens.warning)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier(runtimeProbeError == nil ? "newSession.runtimeUnavailable" : "newSession.runtimeProbeError")
+                switch currentProbeOutcome {
+                case nil:
+                    ProgressView()
+                        .frame(minHeight: 64)
+                        .accessibilityLabel(L10n.text("ui.loading"))
+                case .failed(let message):
+                    HStack {
+                        runtimeWarning(message, tokens: tokens)
+                            .accessibilityIdentifier("newSession.runtimeProbeError")
+                        Button(L10n.text("ui.retry")) { retryAttempt += 1 }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("newSession.retry")
+                    }
+                case .available:
+                    runtimeWarning(unavailableRuntimeMessage, tokens: tokens)
+                        .accessibilityIdentifier("newSession.runtimeUnavailable")
+                }
             }
 
             Text(L10n.text("ui.cannot_be_switched_during_runtime_after_creation"))
                 .font(themeStore.uiFont(.caption))
                 .foregroundStyle(tokens.tertiaryText)
         }
+    }
+
+    private func runtimeWarning(_ message: String, tokens: ThemeTokens) -> some View {
+        Label(message, systemImage: "exclamationmark.triangle")
+            .font(themeStore.uiFont(.callout, weight: .medium))
+            .foregroundStyle(tokens.warning)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func sectionHeader(title: String, subtitle: String, tokens: ThemeTokens) -> some View {
@@ -421,8 +455,10 @@ struct NewSessionSheet: View {
     }
 
     private var runtimeChoices: [WorkspaceSessionRuntimeChoice] {
-        WorkspaceSessionRuntimeChoice.available(
-            runtimeProviders: sessionStore.availableRuntimeProviders,
+        // 本次未确认的通道不能用于创建，随后被其他探测撤回的通道也要排除。
+        guard case let .available(confirmed) = currentProbeOutcome else { return [] }
+        return WorkspaceSessionRuntimeChoice.available(
+            runtimeProviders: sessionStore.availableRuntimeProviders.intersection(confirmed),
             enabledRuntimes: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(
                 from: enabledRuntimesRawValue
             )
