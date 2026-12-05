@@ -15,9 +15,11 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
             // channel 能力和用户已经启用的 Harness 模块进入原生客户端。
             app.launchArguments += [
                 "--debug-skip-pairing",
+                "-app.language", "en",
                 "--debug-endpoint", h12Endpoint,
                 "--debug-token", h12Token
             ]
+            XCUIDevice.shared.orientation = .landscapeLeft
             XCTAssertFalse(app.launchArguments.contains("--test-native-harness"))
         } else {
             // 使用只存在于 Debug 构建的内存样例，保证新安装、无真实历史数据的设备也能
@@ -135,10 +137,47 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
 
         let input = app.descendant(identifier: "composer.textInput")
         XCTAssertTrue(input.waitForExistence(timeout: 20), "原生 Harness 会话应复用现有 Composer")
+        let enable = app.buttons["composer.deepSeek.enableFullAccess"]
+        XCTAssertTrue(enable.waitForExistence(timeout: 10))
+        XCTAssertEqual(enable.label, "Enable Full File Access for This Session")
+        XCTAssertGreaterThanOrEqual(enable.frame.height, 44)
+        let reason = app.descendants(matching: .any).matching(NSPredicate(
+            format: "label CONTAINS %@ AND label CONTAINS %@", "DeepSeek requires Full File Access.",
+            "DeepSeek will still ask you to confirm actions that need approval."
+        )).firstMatch
+        XCTAssertTrue(reason.exists)
+        let permission = app.buttons["Permission mode"]
+        XCTAssertEqual(permission.value as? String, "Next turn: Ask for Approval")
+        let draft = "Continue through the formal Harness UI path."
+        let messageTexts = app.descendants(matching: .any).matching(identifier: "conversation.message.text")
+        func messages(_ text: String) -> XCUIElementQuery {
+            messageTexts.matching(NSPredicate(format: "label == %@ OR value == %@", text, text))
+        }
         input.tap()
-        input.typeText("Continue through the formal Harness UI path.")
+        input.typeText(draft)
+        input.typeKey(.leftArrow, modifierFlags: [])
         let send = app.descendant(identifier: "composer.send")
-        XCTAssertTrue(send.waitForExistence(timeout: 5) && send.isEnabled)
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
+        XCTAssertFalse(send.isEnabled)
+        input.typeKey(.return, modifierFlags: .command)
+        XCTAssertEqual(input.value as? String, draft)
+        XCTAssertEqual(messages(draft).count, 0)
+        let blocked = XCTAttachment(screenshot: app.screenshot())
+        blocked.name = "DeepSeek permission before switching"
+        blocked.lifetime = .keepAlways
+        add(blocked)
+
+        enable.tap()
+        XCTAssertTrue(enable.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(reason.exists)
+        XCTAssertEqual(permission.value as? String, "Next turn: Full File Access")
+        XCTAssertEqual(input.value as? String, draft)
+        XCTAssertEqual(messages(draft).count, 0)
+        XCTAssertTrue(send.isEnabled)
+        // 在原来的句号前追加文本，验证卡片收起没有重建编辑器或把光标移到末尾。
+        input.typeText(" once")
+        let sentDraft = "Continue through the formal Harness UI path once."
+        XCTAssertEqual(input.value as? String, sentDraft)
         send.tap()
 
         let completedAssistant = app.descendants(matching: .any).matching(
@@ -152,6 +191,8 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
             completedAssistant.waitForExistence(timeout: 30),
             "Composer 提交应通过真实 agentd/Harness transport 显示确定性模型结果"
         )
+        XCTAssertEqual(messages(draft).count, 0)
+        XCTAssertEqual(messages(sentDraft).count, 1)
     }
 
     /// H12 的会话页遵守正式产品边界：用户先明确打开工作区，目录才会展示该路径的会话。
