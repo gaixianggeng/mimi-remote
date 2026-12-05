@@ -71,7 +71,7 @@ expect_violation mcp_scheme "scheme 必须是 MimiRemote" \
 expect_violation mcp_configuration "configuration 必须是 Debug" \
   "sed -i.bak 's/configuration: Debug/configuration: Release/' .xcodebuildmcp/config.yaml && rm .xcodebuildmcp/config.yaml.bak"
 expect_violation udid "疑似真机 UDID" \
-  "printf 'IOS_DEVICE_ID=00008112-001A2B3C4D5E6F70\n' > src/notes.txt"
+  "printf 'IOS_DEVICE_ID=0000%s-%s\n' 8112 001A2B3C4D5E6F70 > src/notes.txt"
 expect_violation size_wildcard "不是精确文件路径" \
   "sed -i.bak 's#    src/big.go)#    src/*)#' scripts/check-source-size.sh && rm scripts/check-source-size.sh.bak"
 expect_violation size_dir "不是精确文件路径" \
