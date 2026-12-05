@@ -787,6 +787,10 @@ final class HarnessHostEventObserverTests: XCTestCase {
         store.sessions = [history]
         _ = store.commitSelection(projectID: project.id, sessionID: history.id, reason: .userOpen)
         let scope = ComposerDraftScopeKey.session(history.id)
+        // 模拟用户已为此会话选择完全访问，否则 DeepSeek 会在打开会话流前拒绝发送。
+        var permissions = CodexAppServerTurnOptions.default
+        ComposerPermissionMode.fullAccess.apply(to: &permissions)
+        store.saveComposerPermissionSelection(.init(options: permissions), for: scope)
         let prompt = "Continue this conversation"
         store.saveComposerDraft(.init(text: prompt, attachments: [], voiceDraftNeedsReview: false), for: scope)
 
