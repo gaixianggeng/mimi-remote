@@ -331,6 +331,9 @@ extension SessionStore {
     }
 
     func deleteConnectionProfile(id: String) async throws {
+        // 检查非当前档案、删除凭据和发布档案列表必须在同一事务内完成，防止深链同时激活它。
+        let generation = try beginPreparedConnectionChange()
+        defer { finishPreparedConnectionChange(generation) }
         try await appStore.deleteConnectionProfile(id: id)
         try? tailcatExperimentController?.deleteProfileRoute(profileID: id)
         purgeConnectionProfileData(profileID: id)
@@ -571,9 +574,12 @@ extension SessionStore {
         _ prepare: @escaping () async throws -> PreparedConnectionSettings
     ) async throws -> Bool {
         let operationGeneration = try beginPreparedConnectionChange(isSwitch: switchTargetProfileID != nil)
+        pairingSwitchFailure = nil
         if let switchTargetProfileID {
             connectionSwitchTargetGeneration = operationGeneration
             setConnectionSwitchTargetProfileID(switchTargetProfileID)
+        } else if hostSwitchNotice != nil {
+            hostSwitchNotice = nil
         }
         let previousStatus = appStore.connectionStatus
         let previousError = appStore.lastError
@@ -649,8 +655,6 @@ extension SessionStore {
         guard inFlightConnectionChangeGeneration == nil else {
             throw ConnectionProfileError.operationInProgress
         }
-        pairingSwitchFailure = nil
-        if !isSwitch, hostSwitchNotice != nil { hostSwitchNotice = nil }
         connectionChangeGeneration += 1
         inFlightConnectionChangeGeneration = connectionChangeGeneration
         connectionSwitchSupersession.inFlightIsSwitch = isSwitch
