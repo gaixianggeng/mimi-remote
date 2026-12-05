@@ -1,6 +1,14 @@
 import Foundation
 
 extension SessionStore {
+    func applyComposerPermissionMode(
+        _ mode: ComposerPermissionMode, to composer: inout ComposerState, for scope: ComposerDraftScopeKey
+    ) {
+        composer.applyPermissionMode(mode, sessionIsRunning: selectedSessionRequiresFreshPermissionTurn)
+        saveComposerPermissionSelection(composer.permissionSelectionSnapshot(), for: scope)
+        updateSelectedThreadPermissionsForNextTurn(composer.turnOptions)
+    }
+
     func saveComposerPermissionSelection(
         _ snapshot: ComposerPermissionSelectionSnapshot,
         for scope: ComposerDraftScopeKey

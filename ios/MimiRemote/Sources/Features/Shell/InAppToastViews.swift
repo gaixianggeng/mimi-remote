@@ -476,6 +476,7 @@ struct InlineNoticeCard<Actions: View>: View {
     let systemImage: String?
     let title: String
     let subtitle: String?
+    let limitsTextLines: Bool
     let technicalDetail: String?
     let hasActions: Bool
     let onClose: (() -> Void)?
@@ -491,6 +492,7 @@ struct InlineNoticeCard<Actions: View>: View {
         systemImage: String? = nil,
         title: String,
         subtitle: String? = nil,
+        limitsTextLines: Bool = true,
         technicalDetail: String? = nil,
         hasActions: Bool = true,
         onClose: (() -> Void)? = nil,
@@ -501,6 +503,7 @@ struct InlineNoticeCard<Actions: View>: View {
         self.systemImage = systemImage
         self.title = title
         self.subtitle = subtitle
+        self.limitsTextLines = limitsTextLines
         self.technicalDetail = technicalDetail
         self.hasActions = hasActions
         self.onClose = onClose
@@ -517,13 +520,13 @@ struct InlineNoticeCard<Actions: View>: View {
                     Text(title)
                         .font(themeStore.uiFont(.subheadline, weight: .semibold))
                         .foregroundStyle(tokens.primaryText)
-                        .lineLimit(4)
+                        .lineLimit(limitsTextLines ? 4 : nil)
                         .fixedSize(horizontal: false, vertical: true)
                     if let subtitle, !subtitle.isEmpty {
                         Text(subtitle)
                             .font(themeStore.uiFont(.caption))
                             .foregroundStyle(tokens.secondaryText)
-                            .lineLimit(3)
+                            .lineLimit(limitsTextLines ? 3 : nil)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }

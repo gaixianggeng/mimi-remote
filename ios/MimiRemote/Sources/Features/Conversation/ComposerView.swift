@@ -226,6 +226,7 @@ struct ComposerView: View {
             if !usesNarrowComposerLayout {
                 composerStatusTray
             }
+            deepSeekPermissionNotice
             composerInputRow(tokens: tokens)
         }
         // 零尺寸键盘快捷键不能作为 VStack 的 arranged child：即使自身是 0×0，
@@ -493,7 +494,8 @@ struct ComposerView: View {
 
     @discardableResult
     func submitDraft() -> Bool {
-        guard synchronizeComposerTextBeforeSubmit() else {
+        // 键盘提交也经过这里。权限受阻时保留编辑器选区和输入法组合文本。
+        guard !requiresDeepSeekFullAccess, synchronizeComposerTextBeforeSubmit() else {
             return false
         }
         guard !sessionStore.fileUploadStore.hasBlockingJob(for: activeComposerDraftScope) else {
@@ -832,6 +834,10 @@ struct ComposerView: View {
     }
 
     var canSubmitDraft: Bool {
+        draftReadyForSubmission && !requiresDeepSeekFullAccess
+    }
+
+    var draftReadyForSubmission: Bool {
         if composerState.isGoalModeSelected {
             return canSubmitGoalDraft
         }

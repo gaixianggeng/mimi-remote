@@ -255,19 +255,19 @@ extension ConversationDataFlowTests {
 
     func testPhoneComposerTrailingActionSwitchesBetweenVoiceSendAndStop() {
         XCTAssertEqual(
-            PhoneComposerPresentation.trailingAction(canSubmitDraft: false, isStopPrimaryAction: false),
+            PhoneComposerPresentation.trailingAction(showsSendAction: false, isStopPrimaryAction: false),
             .voice
         )
         XCTAssertEqual(
-            PhoneComposerPresentation.trailingAction(canSubmitDraft: true, isStopPrimaryAction: false),
+            PhoneComposerPresentation.trailingAction(showsSendAction: true, isStopPrimaryAction: false),
             .send
         )
         XCTAssertEqual(
-            PhoneComposerPresentation.trailingAction(canSubmitDraft: false, isStopPrimaryAction: true),
+            PhoneComposerPresentation.trailingAction(showsSendAction: false, isStopPrimaryAction: true),
             .stop
         )
         XCTAssertEqual(
-            PhoneComposerPresentation.trailingAction(canSubmitDraft: true, isStopPrimaryAction: true),
+            PhoneComposerPresentation.trailingAction(showsSendAction: true, isStopPrimaryAction: true),
             .stop
         )
     }

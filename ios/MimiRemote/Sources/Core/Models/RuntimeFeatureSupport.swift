@@ -72,13 +72,18 @@ enum RuntimeFeatureSupport {
         CodexAppServerSessionRuntime.normalizedRuntimeProvider(provider) == "deepseek"
     }
 
+    static func requiresDeepSeekFullAccess(_ options: CodexAppServerTurnOptions) -> Bool {
+        guard isDeepSeek(options.runtimeProvider), !options.preservesThreadPermissionSettings else { return false }
+        // 内建完全访问档案可以直接发送。沿用提交层的规范化，避免输入区要求重复授权。
+        let effective = options.sanitizedForRuntimePolicy()
+        return effective.sandboxMode != .dangerFullAccess || effective.permissionProfileID?.isEmpty == false
+    }
+
     static func submissionError(for payload: CodexAppServerTurnPayload) -> String? {
-        guard isDeepSeek(payload.options.runtimeProvider) else { return nil }
         let options = payload.options
-        // 继承既有线程设置不改变权限；显式只读/工作区档位必须拒绝，不能自动提升。
-        if !options.preservesThreadPermissionSettings,
-           options.sandboxMode != .dangerFullAccess || options.permissionProfileID?.isEmpty == false {
-            return L10n.text("ui.deepseek_requires_full_access")
+        guard isDeepSeek(options.runtimeProvider) else { return nil }
+        if requiresDeepSeekFullAccess(options) {
+            return L10n.text("ui.deepseek_requires_full_access") + "\n" + L10n.text("ui.deepseek_approval_confirmation")
         }
         if payload.input.contains(where: { if case .text = $0 { return false }; return true }) {
             return L10n.text("ui.deepseek_text_only")

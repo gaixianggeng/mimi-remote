@@ -121,15 +121,46 @@ extension ComposerView {
 
     func setPermissionMode(_ mode: ComposerPermissionMode) {
         defaultPermissionModeID = mode.rawValue
-        composerState.applyPermissionMode(
-            mode,
-            sessionIsRunning: sessionStore.selectedSessionRequiresFreshPermissionTurn
-        )
-        sessionStore.saveComposerPermissionSelection(
-            composerState.permissionSelectionSnapshot(),
-            for: activeComposerDraftScope
-        )
-        sessionStore.updateSelectedThreadPermissionsForNextTurn(composerState.turnOptions)
+        sessionStore.applyComposerPermissionMode(mode, to: &composerState, for: activeComposerDraftScope)
+    }
+
+    var requiresDeepSeekFullAccess: Bool {
+        guard let provider = selectedSessionRuntimeProviderForModelMenu else { return false }
+        // 已有会话按实际通道发送，即使草稿里还留着另一通道的模型选择。
+        var options = composerState.turnOptions
+        options.runtimeProvider = provider
+        return RuntimeFeatureSupport.requiresDeepSeekFullAccess(options)
+    }
+
+    @ViewBuilder
+    var deepSeekPermissionNotice: some View {
+        let scope = activeComposerDraftScope
+        let host = sessionStore.appStore.activeHostScope
+        if requiresDeepSeekFullAccess, scope == currentComposerDraftScope,
+           sessionStore.canControlSession(sessionStore.selectedSession) {
+            InlineNoticeCard(
+                tone: .warning,
+                title: L10n.text("ui.deepseek_requires_full_access"),
+                subtitle: L10n.text("ui.deepseek_approval_confirmation"),
+                limitsTextLines: false
+            ) {
+                Button {
+                    guard host == sessionStore.appStore.activeHostScope, scope == currentComposerDraftScope,
+                          requiresDeepSeekFullAccess, sessionStore.canControlSession(sessionStore.selectedSession)
+                    else { return }
+                    sessionStore.applyComposerPermissionMode(.fullAccess, to: &composerState, for: scope)
+                } label: {
+                    Text(L10n.text("ui.deepseek_enable_full_file_access_for_session"))
+                        .multilineTextAlignment(.leading)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("composer.deepSeek.enableFullAccess")
+            }
+        }
     }
 
     func setPermissionProfile(_ profile: CodexAppServerPermissionProfileSummary) {
@@ -404,13 +435,13 @@ enum PhoneComposerPresentation {
 
     /// iPhone 右侧主按钮：运行中可停止优先显示停止，有可发送内容时平滑切换为发送箭头，空态为语音。
     static func trailingAction(
-        canSubmitDraft: Bool,
+        showsSendAction: Bool,
         isStopPrimaryAction: Bool
     ) -> PhoneComposerTrailingAction {
         if isStopPrimaryAction {
             return .stop
         }
-        return canSubmitDraft ? .send : .voice
+        return showsSendAction ? .send : .voice
     }
 
     /// iPhone 常规输入态在占位符里带出当前工作区名，减少多工作区并行时的发错风险。
@@ -463,7 +494,7 @@ extension ComposerView {
 
     var phoneTrailingAction: PhoneComposerTrailingAction {
         PhoneComposerPresentation.trailingAction(
-            canSubmitDraft: canSubmitDraft,
+            showsSendAction: draftReadyForSubmission,
             isStopPrimaryAction: primaryComposerAction == .stopCurrentReply
         )
     }
@@ -1186,6 +1217,7 @@ extension ComposerView {
         .keyboardShortcut(.return, modifiers: .command)
         .disabled(!enabled)
         .accessibilityLabel(isGoalMode ? L10n.text("ui.send_target_task") : (composerState.voiceDraftNeedsReview ? L10n.text("ui.confirm_sending_voice_draft") : L10n.text("ui.send")))
+        .accessibilityHint(L10n.text("ui.deepseek_requires_full_access"), isEnabled: requiresDeepSeekFullAccess)
         .accessibilityIdentifier("composer.send")
     }
 

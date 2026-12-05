@@ -11161,6 +11161,38 @@
         }
       }
     },
+    "ui.deepseek_approval_confirmation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DeepSeek will still ask you to confirm actions that need approval."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要审批时，DeepSeek 仍会请你确认。"
+          }
+        }
+      }
+    },
+    "ui.deepseek_enable_full_file_access_for_session": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Full File Access for This Session"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "为此会话启用完全文件访问"
+          }
+        }
+      }
+    },
     "ui.deepseek_models_unavailable": {
       "localizations": {
         "en": {
@@ -11182,13 +11214,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "DeepSeek supports Full Access only. Select it explicitly in the permissions menu; Harness still requests approvals."
+            "value": "DeepSeek requires Full File Access."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "DeepSeek 仅支持完全访问，请在权限菜单中明确选择；审批仍由 Harness 发起"
+            "value": "DeepSeek 需要完全文件访问。"
           }
         }
       }
