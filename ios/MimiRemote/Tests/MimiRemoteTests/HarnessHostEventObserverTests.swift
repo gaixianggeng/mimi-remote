@@ -770,40 +770,46 @@ final class HarnessHostEventObserverTests: XCTestCase {
         let rpc = FakeHarnessRPCTransport()
         rpc.handler = { _ in .success(.object([:])) }
         let stream = FakeHarnessStreamTransport()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
         let api = try await installHostClient("composer-resume", client: HarnessSessionAPIClient(
             endpoint: "https://composer-resume.example.invalid", token: "fixture-composer-resume", rpc: rpc, stream: stream
         ), fixture: NativeHostInteractionFixture(appStore: appStore, store: store, sessionID: history.id))
-        addTeardownBlock { await api.shutdownForHostSwitch() }
+        addTeardownBlock { @MainActor in
+            store.disconnectWebSocket()
+            await api.shutdownForHostSwitch()
+            window.isHidden = true
+            window.rootViewController = nil
+        }
         let events = try await waitForOpenStream(endpoint: HarnessWireEndpoint.events, stream: stream)
         stream.push(carrierValue(streamID: events, value: .object(["type": .string(HarnessWireFrame.ready)])))
         store.projects = [project]
         store.sessions = [history]
         _ = store.commitSelection(projectID: project.id, sessionID: history.id, reason: .userOpen)
+        let scope = ComposerDraftScopeKey.session(history.id)
+        let prompt = "Continue this conversation"
+        store.saveComposerDraft(.init(text: prompt, attachments: [], voiceDraftNeedsReview: false), for: scope)
 
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
         let host = UIHostingController(rootView: ComposerView(availableWidth: 744)
             .environmentObject(store).environmentObject(ThemeStore()))
         window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer {
-            window.isHidden = true
-            store.disconnectWebSocket()
-        }
+        // 恢复草稿后直接走编辑器的提交入口，测试窗口无需接管键盘和文本选择手势。
+        window.isHidden = false
         host.view.layoutIfNeeded()
-        let scope = ComposerDraftScopeKey.session(history.id)
-        await waitFor({ store.composerModelSelection(for: scope)?.model == "historical-model" }, iterations: 3000)
-        XCTAssertEqual(store.composerModelSelection(for: scope)?.model, "historical-model")
 
         func editor(in view: UIView) -> CommandSubmitTextView? {
             if let input = view as? CommandSubmitTextView { return input }
             return view.subviews.lazy.compactMap { editor(in: $0) }.first
         }
+        await waitFor({
+            store.composerModelSelection(for: scope)?.model == "historical-model" && editor(in: host.view)?.text == prompt
+        }, iterations: 3000)
+        XCTAssertEqual(store.composerModelSelection(for: scope)?.model, "historical-model")
         let input = try XCTUnwrap(editor(in: host.view))
-        let prompt = "Continue this conversation"
-        input.insertText(prompt)
+        XCTAssertEqual(input.text, prompt)
         let beforeSubmit = rpc.requests.count
-        XCTAssertEqual(input.onCommandSubmit?(), true)
+        let submitted = input.onCommandSubmit?()
+        XCTAssertEqual(submitted, true)
 
         // 暂不交付开场快照，让队列稳定停在首条消息尚未派发的位置。
         let follow = try await waitForOpenStream(endpoint: HarnessWireEndpoint.sessionFollow, stream: stream)
