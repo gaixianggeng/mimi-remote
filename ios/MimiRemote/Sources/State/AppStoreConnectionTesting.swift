@@ -127,50 +127,91 @@ extension AppStore {
         }
     }
 
-    /// 设备页优先使用当前会话和已鉴权网关的证据。返回实测结果所属的状态版本，丢弃迟到的结果。
+    /// 候选耗尽时保留确定的身份或鉴权错误，后续地址超时不能覆盖它。
+    static func preflightError(previous: Error?, latest: Error) -> Error {
+        if let previous, !isTransientGatewayProbeFailure(previous), isTransientGatewayProbeFailure(latest) {
+            return previous
+        }
+        return latest
+    }
+
+    /// 优先核对正在展示的端点。返回实测端点和状态版本，供线路行核对归属。
     func reconcileDeviceGateway(
-        scope: ConnectionProbeScope, sessionStore: SessionStore?, needsVerification: Bool
-    ) async -> UInt64? {
+        scope: ConnectionProbeScope, sessionStore: SessionStore?, probeStartedAt: ContinuousClock.Instant,
+        needsVerification: Bool
+    ) async -> (endpoint: String, revision: UInt64)? {
+        let currentEndpoint = connectionEndpoint
         guard isConfigured, connectionStatus != .testing, needsVerification || !connectionStatus.isConnected else {
-            return connectionStatusRevision
+            return (currentEndpoint, connectionStatusRevision)
         }
         let snapshot = captureConnectionProbeSnapshot()
-        let endpoint = connectionEndpoint
-        do {
-            // 只验证正在展示的端点，短连接失败不能改选线路或退役正在工作的会话。
-            try await verifyPreflightCandidate(
-                endpoint: endpoint, route: activeConnectionRoute, token: token,
-                timeout: routeProbeTimeout, retryTransient: false, scope: scope, snapshot: snapshot
-            )
-            guard !Task.isCancelled, scope.canVerify(self), endpoint == connectionEndpoint,
-                  snapshot.revision == connectionStatusRevision else { return nil }
-            if !connectionStatus.isConnected {
-                connectionStatus = .connected(activeConnectionRoute.statusTitle)
-                lastError = nil
+        let current = (endpoint: currentEndpoint, route: activeConnectionRoute)
+        let originalRouteEndpoint = activeRouteEndpoint
+        var finalError: Error?
+        func routeRejected() -> Bool {
+            guard let error = finalError else { return false }
+            return acceptsCredentialInvalidation(error) || error is ConnectionProfileError || error is ProtocolCompatibilityError
+        }
+        func ownsProbe() -> Bool {
+            !Task.isCancelled && scope.canVerify(self) && activeRouteEndpoint == originalRouteEndpoint
+                && (connectionStatusRevision == snapshot.revision || (connectionStatus.isConnected && routeRejected()))
+        }
+
+        var candidates = [current]
+        if !isTailcatExperimentModeEnabled {
+            let savedEndpoints = activeConnectionProfile?.connectionCandidates ?? [endpoint]
+            let normalizedCurrent = AgentAPIClient.normalizedEndpoint(currentEndpoint)
+            for saved in savedEndpoints where AgentAPIClient.normalizedEndpoint(saved) != normalizedCurrent {
+                candidates.append((saved, HostConnectionEndpointPolicy.isLoopbackEndpoint(saved) ? .local : .configured))
             }
-        } catch {
-            guard scope.canVerify(self), endpoint == connectionEndpoint,
-                  !Self.isConnectionProbeCancellation(error) else { return nil }
-            if acceptsCredentialInvalidation(error) {
-                resetConnectionRoute()
-                markCredentialsInvalid()
-                return nil
-            }
-            // 同一端点的身份检查失败，仍按预检规则弃用该线路。普通握手失败保留会话运行时。
-            if error is ConnectionProfileError || error is ProtocolCompatibilityError {
-                resetConnectionRoute()
-            } else {
-                guard snapshot.revision == connectionStatusRevision else { return nil }
-                if let sessionStore, sessionStore.connectedHostScope == scope.host,
-                   sessionStore.webSocketStatus == .connected, sessionStore.webSocket != nil,
-                   isCurrentCredentialFingerprint(sessionStore.connectedCredentialFingerprint) {
-                    return connectionStatusRevision
+        }
+        for candidate in candidates {
+            var verified: (endpoint: String, route: ActiveConnectionRoute)?
+            do {
+                try await verifyPreflightCandidate(
+                    endpoint: candidate.endpoint, route: candidate.route, token: token,
+                    timeout: routeProbeTimeout, retryTransient: false, scope: scope, snapshot: snapshot
+                )
+                verified = candidate
+            } catch {
+                guard currentEndpoint == connectionEndpoint, !Self.isConnectionProbeCancellation(error) else { return nil }
+                // 临时 loopback 的拒绝不代表已保存档案的凭据失效。
+                if candidate.route != .local || candidates.count == 1 || candidate.endpoint == endpoint {
+                    finalError = Self.preflightError(previous: finalError, latest: error)
                 }
             }
-            connectionStatus = .failed(error.localizedDescription)
-            lastError = error.localizedDescription
+            guard ownsProbe() else { return nil }
+            // 等候备用地址时，原会话仍可能收到响应。切换线路会退役它，所以在切换前再核对。
+            if verified?.endpoint != currentEndpoint, !routeRejected(), let sessionStore, let socket = sessionStore.webSocket {
+                let receivedAt = await socket.lastPeerResponseAt
+                guard ownsProbe() else { return nil }
+                if sessionStore.webSocket === socket, sessionStore.webSocketStatus == .connected,
+                   sessionStore.connectedHostScope == scope.host,
+                   isCurrentCredentialFingerprint(sessionStore.connectedCredentialFingerprint),
+                   let receivedAt, receivedAt >= probeStartedAt {
+                    verified = current
+                }
+            }
+            guard let verified else { continue }
+            let changedEndpoint = verified.endpoint != connectionEndpoint
+            if changedEndpoint { activateConnectionRoute(verified.route, endpoint: verified.endpoint) }
+            if changedEndpoint || !connectionStatus.isConnected {
+                connectionStatus = .connected(verified.route.statusTitle)
+                lastError = nil
+            }
+            return (connectionEndpoint, connectionStatusRevision)
         }
-        return connectionStatusRevision
+        let error = finalError ?? URLError(.cannotConnectToHost)
+        if acceptsCredentialInvalidation(error) {
+            resetConnectionRoute()
+            markCredentialsInvalid()
+            return nil
+        }
+        if error is ConnectionProfileError || error is ProtocolCompatibilityError { resetConnectionRoute() }
+        // 普通断网只更新设备状态，已有会话仍由原来的运行时负责重连。
+        connectionStatus = .failed(error.localizedDescription)
+        lastError = error.localizedDescription
+        return (currentEndpoint, connectionStatusRevision)
     }
 
     func testConnection(

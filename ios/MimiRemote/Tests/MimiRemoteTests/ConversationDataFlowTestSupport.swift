@@ -64,6 +64,7 @@ actor ReconnectDelayRecorder {
 }
 
 final class MockWebSocketClient: SessionWebSocketClient {
+    var lastPeerResponseAt: ContinuousClock.Instant?
     var turnDeliveryMode: TurnDeliveryMode = .direct
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?

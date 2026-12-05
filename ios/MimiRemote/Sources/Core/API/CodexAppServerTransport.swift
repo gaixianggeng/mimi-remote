@@ -98,6 +98,8 @@ struct ControlCommandFailure: Equatable {
 }
 
 protocol SessionWebSocketClient: AnyObject {
+    /// 只承认当前连接收到的帧或心跳响应，重放缓存和本地发送都不能证明电脑仍在线。
+    @MainActor var lastPeerResponseAt: ContinuousClock.Instant? { get async }
     var turnDeliveryMode: TurnDeliveryMode { get }
     var onEvent: (@MainActor (AgentEvent) -> Void)? { get set }
     var onStatus: ((WebSocketStatus) -> Void)? { get set }
@@ -367,6 +369,10 @@ actor CodexAppServerConnection {
     private var receiveTask: Task<Void, Never>?
     private var isConnected = false
     private var isInitialized = false
+    private var lastInboundFrameAt: ContinuousClock.Instant?
+    var lastPeerResponseAt: ContinuousClock.Instant? {
+        isReadyForRequests() ? lastInboundFrameAt : nil
+    }
     private var notificationContinuation: AsyncStream<CodexAppServerNotification>.Continuation?
     private var serverRequestContinuation: AsyncStream<CodexAppServerServerRequest>.Continuation?
 
@@ -523,6 +529,7 @@ actor CodexAppServerConnection {
                     markDisconnected(with: CodexAppServerConnectionError.disconnected)
                     return
                 }
+                guard !Task.isCancelled else { return }
                 handleInboundText(text)
             } catch {
                 guard !Task.isCancelled else {
@@ -652,6 +659,7 @@ actor CodexAppServerConnection {
     private func handleInboundText(_ text: String) {
         do {
             let message = try decoder.decode(CodexAppServerMessage.self, from: Data(text.utf8))
+            lastInboundFrameAt = .now
             switch message {
             case .response(let response):
                 resolve(response)

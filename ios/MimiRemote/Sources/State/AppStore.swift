@@ -1361,11 +1361,7 @@ final class AppStore: ObservableObject {
                 if candidate.route == .configured ||
                     AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
                     AgentAPIClient.normalizedEndpoint(normalizedEndpoint) {
-                    // DNS 身份不匹配后仍可验证 IP，但后续超时不能覆盖确定的身份或鉴权错误。
-                    if configuredRouteError.map(Self.isTransientGatewayProbeFailure) != false
-                        || !Self.isTransientGatewayProbeFailure(error) {
-                        configuredRouteError = error
-                    }
+                    configuredRouteError = Self.preflightError(previous: configuredRouteError, latest: error)
                 }
             }
         }
@@ -1908,7 +1904,7 @@ final class AppStore: ObservableObject {
         lastError = nil
     }
 
-    private func activateConnectionRoute(_ route: ActiveConnectionRoute, endpoint: String) {
+    func activateConnectionRoute(_ route: ActiveConnectionRoute, endpoint: String) {
         let normalized = AgentAPIClient.normalizedEndpoint(endpoint)
         if AgentAPIClient.normalizedEndpoint(connectionEndpoint) != normalized {
             resetDirectRuntime()

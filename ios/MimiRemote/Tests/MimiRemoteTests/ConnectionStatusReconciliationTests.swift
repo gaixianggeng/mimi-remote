@@ -270,7 +270,8 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
             defer { transport.invalidateAndCancel() }
             let client = AgentAPIClient(endpoint: app.connectionEndpoint, token: app.token, session: transport)
             await draft.runRouteProbe(appStore: app, sessionStore: sessions) {
-                await FallbackRouteProbe.measure(using: client, appStore: app).map(DeviceRouteMeasurement.fallback)
+                socket.lastPeerResponseAt = .now
+                return await FallbackRouteProbe.measure(using: client, appStore: app).map(DeviceRouteMeasurement.fallback)
             }
             XCTAssertEqual(draft.fallbackRouteProbe?.succeeded, recovered)
             XCTAssertEqual(app.connectionStatusRevision, revision)
@@ -284,6 +285,118 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(socket.sentInputs.map(\.text), ["still connected"])
         XCTAssertEqual(socket.connectedSessionIDs, [session.id])
         XCTAssertEqual(socket.disconnectCallCount, 0)
+    }
+
+    func testSilentConnectedCodexSocketCannotMaskFailedDeviceProbes() async throws {
+        let timeout = URLError(.timedOut)
+        let app = try makeConnectedLANStore { _, _, _ in throw timeout }
+        let transport = FakeCodexAppServerTransport()
+        let project = makeProject(id: "device-probe")
+        let bundle = AppServerRuntimeBundle(
+            endpoint: app.connectionEndpoint, token: app.token, preparedConfig: makeDirectAppServerConfig(project: project),
+            transportFactory: { transport }
+        )
+        addTeardownBlock { await bundle.shutdownForHostSwitch() }
+        let connect = Task { try await bundle.codex.ensureConnection() }
+        let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        transportResponse(transport, id: initialize.id, result: "{}")
+        _ = try await connect.value
+        let running = makeSession(id: "running", projectID: project.id, title: "Test", status: "running", source: "codex")
+        await bundle.codex.rememberForkedSession(running)
+        bundle.routes.remember(running)
+        let socket = MultiRuntimeSessionWebSocketClient(bundle: bundle)
+        let sessions = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            webSocketFactory: { socket }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        sessions.connectWebSocket(running)
+        try await waitForWebSocketStatus(.connected, store: sessions)
+        let handshake = await socket.lastPeerResponseAt
+        XCTAssertNotNil(handshake)
+        let draft = ConnectionSettingsDraft()
+        for manual in [false, true] {
+            await draft.runRouteProbe(appStore: app, sessionStore: sessions, manual: manual) {
+                .fallback(FallbackRouteProbe(checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: nil,
+                                             failureMessage: timeout.localizedDescription))
+            }
+            let card = DeviceConnectionPresentation(appStore: app, sessionStore: sessions, phase: .settled)
+            XCTAssertEqual(card.title, L10n.text("ui.connection_failed"))
+            XCTAssertEqual(draft.fallbackRouteProbe?.succeeded, false)
+            XCTAssertEqual(draft.measuredStatusRevision, app.connectionStatusRevision)
+            XCTAssertEqual(sessions.webSocketStatus, .connected)
+            XCTAssertTrue(sessions.webSocket === socket)
+            let lastResponse = await socket.lastPeerResponseAt
+            XCTAssertEqual(lastResponse, handshake)
+        }
+        let closeCount = await transport.closeCallCount()
+        XCTAssertEqual(closeCount, 0)
+    }
+
+    func testDeviceRefreshRecoversOnVerifiedIPAfterDNSTimeoutOrUnauthorized() async throws {
+        let profile = savedDNSProfile
+        let cases: [(manual: Bool, dnsError: Error)] = [
+            (false, URLError(.timedOut)), (true, AgentAPIError.credentialsInvalid(status: 401))
+        ]
+        for (manual, dnsError) in cases {
+            var gateways: [String] = []
+            let app = try makeDeviceStore(profile: profile, routeProbe: { endpoint, _, _ in
+                gateways.append(endpoint)
+                if endpoint == profile.preferredEndpoint { throw dnsError }
+            }, routeVersionProbe: { endpoint, _, _ in
+                VersionResponse(name: "agentd", version: "test",
+                                installationID: endpoint == profile.endpoint ? profile.installationID : "another-mac")
+            })
+            app.connectionStatus = .failed(URLError(.timedOut).localizedDescription)
+            let draft = ConnectionSettingsDraft()
+            var measured: [String] = []
+            await draft.runRouteProbe(appStore: app, manual: manual) {
+                measured.append(app.connectionEndpoint)
+                // 指错主机的 DNS 也能返回健康响应和耗时，不能沿用到 IP 的线路行。
+                let onIP = app.connectionEndpoint == profile.endpoint
+                let failedHealth = !onIP && !manual
+                return .fallback(FallbackRouteProbe(
+                    checkedAt: Date(), pathKind: nil, relayRegion: nil,
+                    httpMillis: failedHealth ? nil : (onIP ? 8 : 40),
+                    failureMessage: failedHealth ? dnsError.localizedDescription : nil
+                ))
+            }
+            XCTAssertEqual(gateways, profile.connectionCandidates)
+            XCTAssertEqual(measured, profile.connectionCandidates)
+            XCTAssertEqual(try app.client().endpoint, profile.endpoint)
+            XCTAssertTrue(app.connectionStatus.isConnected)
+            XCTAssertNil(app.connectionTermination)
+            XCTAssertNil(app.lastError)
+            XCTAssertEqual(draft.fallbackRouteProbe?.httpMillis, 8)
+            XCTAssertEqual(draft.measuredStatusRevision, app.connectionStatusRevision)
+        }
+    }
+
+    func testDeviceRefreshRejectsWrongInstallationAndResolvesCredentialsAfterLastCandidate() async throws {
+        let profile = savedDNSProfile
+        for wrongInstallation in [true, false] {
+            var gateways: [String] = []
+            let app = try makeDeviceStore(profile: profile, routeProbe: { endpoint, _, _ in
+                gateways.append(endpoint)
+                if endpoint == profile.preferredEndpoint { throw AgentAPIError.credentialsInvalid(status: 401) }
+                if !wrongInstallation { throw URLError(.timedOut) }
+            }, routeVersionProbe: { _, _, _ in
+                VersionResponse(name: "agentd", version: "test", installationID: "another-mac")
+            })
+            let draft = ConnectionSettingsDraft()
+            await draft.runRouteProbe(appStore: app) {
+                .fallback(FallbackRouteProbe(checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: nil,
+                                             failureMessage: URLError(.timedOut).localizedDescription))
+            }
+            XCTAssertEqual(gateways, profile.connectionCandidates)
+            XCTAssertEqual(app.connectionEndpoint, profile.preferredEndpoint)
+            if wrongInstallation {
+                let mismatch = ConnectionProfileError.installationIdentityMismatch(profileName: profile.displayName)
+                XCTAssertEqual(app.connectionStatus, .failed(mismatch.localizedDescription))
+                XCTAssertNil(app.connectionTermination)
+            } else {
+                XCTAssertEqual(app.connectionTermination, .credentialsInvalid)
+            }
+        }
     }
 
     func testFailedHealthCheckKeepsConnectionWhenGatewayVerifies() async throws {
@@ -1114,20 +1227,35 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
     }
 
     private func makeConnectedLANStore(routeProbe: @escaping ConnectionRouteProbe = { _, _, _ in }) throws -> AppStore {
-        let suite = "ConnectionStatusReconciliationTests.LAN.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
         let profile = ConnectionProfile(
             id: "test-lan", displayName: "Mac", endpoint: "http://192.168.1.10:8787",
             lastSuccessfulAt: nil, connectionRoute: .lan
         )
+        let store = try makeDeviceStore(profile: profile, routeProbe: routeProbe)
+        store.markLiveConnectionEstablished()
+        return store
+    }
+
+    private var savedDNSProfile: ConnectionProfile {
+        ConnectionProfile(
+            id: "paired-mac", displayName: "Mac", endpoint: "http://100.64.0.10:8787",
+            tailscaleDNSName: "studio.tailnet.ts.net", lastSuccessfulAt: nil, installationID: "paired-installation"
+        )
+    }
+
+    private func makeDeviceStore(
+        profile: ConnectionProfile, routeProbe: @escaping ConnectionRouteProbe,
+        routeVersionProbe: ConnectionRouteVersionProbe? = nil
+    ) throws -> AppStore {
+        let suite = "ConnectionStatusReconciliationTests.Device.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
         defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
         defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
         let vault = TokenStore(keychain: TestKeychainOperations())
         try vault.save("token", profileID: profile.id)
-        let store = AppStore(defaults: defaults, tokenStore: vault, prefersLocalConnection: false, routeProbe: routeProbe)
-        store.markLiveConnectionEstablished()
-        return store
+        return AppStore(defaults: defaults, tokenStore: vault, prefersLocalConnection: false,
+                        routeProbe: routeProbe, routeVersionProbe: routeVersionProbe)
     }
 
     private func makeDiagnostic(

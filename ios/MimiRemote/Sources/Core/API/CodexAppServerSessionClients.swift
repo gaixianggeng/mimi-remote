@@ -937,6 +937,9 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
     private let bundle: AppServerRuntimeBundle
     /// 面向既有协议而不是具体 Codex 类型：原生 Harness 事件客户端可以并列接入。
     private var activeClient: (any SessionWebSocketClient)?
+    @MainActor var lastPeerResponseAt: ContinuousClock.Instant? {
+        get async { await activeClient?.lastPeerResponseAt }
+    }
     /// 只约束页面观察；已提交命令仍由原有结果回调完成对账。
     private var observationGeneration: UInt64 = 0
 
@@ -1100,6 +1103,10 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
 }
 
 final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
+    @MainActor var lastPeerResponseAt: ContinuousClock.Instant? {
+        get async { await runtime.connection?.lastPeerResponseAt }
+    }
+
     private(set) var turnDeliveryMode: TurnDeliveryMode = .direct
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?

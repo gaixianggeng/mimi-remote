@@ -295,6 +295,7 @@ final class ConnectionSettingsDraft: ObservableObject {
             guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return }
             let revision = appStore.connectionStatusRevision
             let endpoint = appStore.connectionEndpoint
+            let probeStartedAt = ContinuousClock.now
             guard let measurement = await measure(), !Task.isCancelled else { return }
             let measuredScope: ConnectionProbeScope
             let measuredRevision: UInt64
@@ -309,13 +310,25 @@ final class ConnectionSettingsDraft: ObservableObject {
                       revision == appStore.connectionStatusRevision else { return }
                 let recoveringRoute = fallbackRouteProbe?.succeeded == false
                     && routeProbeProfileID == scope.host.profileID && measuredRouteGeneration == scope.routeGeneration
-                guard let currentRevision = await appStore.reconcileDeviceGateway(
-                    scope: scope, sessionStore: sessionStore, needsVerification: !result.succeeded || recoveringRoute
-                ), !Task.isCancelled, scope.canVerify(appStore), endpoint == appStore.connectionEndpoint,
-                   currentRevision == appStore.connectionStatusRevision else { return }
+                guard let verified = await appStore.reconcileDeviceGateway(
+                    scope: scope, sessionStore: sessionStore, probeStartedAt: probeStartedAt,
+                    needsVerification: !result.succeeded || recoveringRoute
+                ) else { return }
+                @MainActor func isCurrentResult() -> Bool {
+                    !Task.isCancelled && scope.canVerify(appStore) && verified.endpoint == appStore.connectionEndpoint
+                        && verified.revision == appStore.connectionStatusRevision
+                }
+                guard isCurrentResult() else { return }
+                if verified.endpoint != endpoint {
+                    // 刚从 DNS 切到扫码 IP，旧地址的失败和耗时都不属于新线路。
+                    fallbackRouteProbe = nil
+                    guard case let .fallback(updated)? = await measure(), isCurrentResult() else { return }
+                    fallbackRouteProbe = updated
+                } else {
+                    fallbackRouteProbe = result
+                }
                 measuredScope = scope
-                measuredRevision = currentRevision
-                fallbackRouteProbe = result
+                measuredRevision = verified.revision
             }
             routeProbeProfileID = appStore.activeConnectionProfileID
             measuredRouteGeneration = measuredScope.routeGeneration
