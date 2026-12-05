@@ -117,6 +117,7 @@ actor HarnessSessionRuntime {
     /// 连接代次。任何代次更替都会让旧连接上的帧失去归属。
     private(set) var connectionGeneration: UInt64 = 0
     private var isConnected = false
+    private(set) var lastPeerResponseAt: ContinuousClock.Instant?
     /// ready 帧所在代次。只记代次，不记 clientId。
     private(set) var readyGeneration: UInt64?
 
@@ -265,6 +266,7 @@ actor HarnessSessionRuntime {
         // 在途建连也据此判断自己已失效（见 `connect`）。
         connectionGeneration &+= 1
         isConnected = false
+        lastPeerResponseAt = nil
         connectAttempts[ObjectIdentifier(streamTransport)]?.task.cancel()
         readyGeneration = nil
         readerTask?.cancel()
@@ -361,7 +363,7 @@ actor HarnessSessionRuntime {
                 guard let self else { return }
                 guard await self.isCurrent(generation: generation) else { return }
                 do {
-                    try await self.pingTransport()
+                    try await self.pingTransport(generation: generation)
                 } catch let error as HarnessTransportError {
                     // ping 是挂起点：等待期间 runtime 可能已经重建连接。迟到的失败
                     // 只能拆**它自己那一代**，否则会把新连接的订阅和 reader 一起清掉
@@ -377,11 +379,12 @@ actor HarnessSessionRuntime {
     }
 
     /// 心跳探测。把传输访问收在 actor 内，避免在 `@Sendable` 闭包里跨隔离域取属性。
-    private func pingTransport() async throws {
-        guard isConnected else {
+    private func pingTransport(generation: UInt64) async throws {
+        guard isCurrent(generation: generation) else {
             throw HarnessTransportError.notConnected
         }
         try await streamTransport.ping()
+        if isCurrent(generation: generation) { lastPeerResponseAt = .now }
     }
 
     private func isCurrent(generation: UInt64) -> Bool {
@@ -538,6 +541,7 @@ actor HarnessSessionRuntime {
             record(.unattributableFrame(carrierType: frame.type))
             return
         }
+        lastPeerResponseAt = .now
         guard var subscription = subscriptions[decoded.streamID] else {
             record(.staleFrame(streamID: decoded.streamID))
             return

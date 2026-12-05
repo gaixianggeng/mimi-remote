@@ -32,6 +32,9 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
     private let fetchSnapshot: (@MainActor (String) async throws -> HarnessSnapshot)?
     /// H11 生产路径。RPC、follow、`$events` 与应答共用 API client 持有的唯一 runtime。
     private let runtime: HarnessSessionRuntime?
+    var lastPeerResponseAt: ContinuousClock.Instant? {
+        get async { await runtime?.lastPeerResponseAt }
+    }
     /// 宿主级 pending 集合由 API client 复用；页面断开不清空其它会话的交互。
     private let interactionStore: HarnessInteractionStore?
     /// 只做恢复决策，不拥有传输或第二条 reader。

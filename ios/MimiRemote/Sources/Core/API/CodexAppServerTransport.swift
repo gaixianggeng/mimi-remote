@@ -98,6 +98,8 @@ struct ControlCommandFailure: Equatable {
 }
 
 protocol SessionWebSocketClient: AnyObject {
+    /// 只承认当前连接收到的帧或心跳响应，重放缓存和本地发送都不能证明电脑仍在线。
+    @MainActor var lastPeerResponseAt: ContinuousClock.Instant? { get async }
     var turnDeliveryMode: TurnDeliveryMode { get }
     var onEvent: (@MainActor (AgentEvent) -> Void)? { get set }
     var onStatus: ((WebSocketStatus) -> Void)? { get set }
@@ -192,12 +194,14 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
         guard let task else {
             throw CodexAppServerConnectionError.disconnected
         }
+        let credentialFingerprint = self.credentialFingerprint
         do {
             try await task.send(.string(text))
         } catch {
             throw Self.mappedTaskError(
                 error,
                 response: task.response,
+                requestURL: task.originalRequest?.url,
                 credentialFingerprint: credentialFingerprint
             )
         }
@@ -207,6 +211,7 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
         guard let task else {
             throw CodexAppServerConnectionError.disconnected
         }
+        let credentialFingerprint = self.credentialFingerprint
         let message: URLSessionWebSocketTask.Message
         do {
             message = try await task.receive()
@@ -214,6 +219,7 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
             throw Self.mappedTaskError(
                 error,
                 response: task.response,
+                requestURL: task.originalRequest?.url,
                 credentialFingerprint: credentialFingerprint
             )
         }
@@ -236,15 +242,22 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
     static func mappedTaskError(
         _ error: Error,
         response: URLResponse?,
+        requestURL: URL? = nil,
         credentialFingerprint: String? = nil
     ) -> Error {
         // URLSessionWebSocketTask.resume() 不等待 HTTP Upgrade 完成；401/403 通常在首个
         // send/receive 才抛出。此时必须读取握手响应并保留类型，不能只上传输层字符串。
         if let status = (response as? HTTPURLResponse)?.statusCode,
            status == 401 || status == 403 {
+            // 握手 URL 带有会话参数，错误只保留发起握手的 HTTP 端点。
+            var route = requestURL.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }
+            route?.scheme = requestURL?.scheme == "wss" ? "https" : "http"
+            route?.path = ""
+            route?.query = nil
             return AgentAPIError.credentialsInvalid(
                 status: status,
-                credentialFingerprint: credentialFingerprint
+                credentialFingerprint: credentialFingerprint,
+                endpoint: route?.string
             )
         }
         if let http = response as? HTTPURLResponse,
@@ -284,6 +297,11 @@ enum CodexAppServerConnectionError: LocalizedError, CredentialInvalidatingError 
             return isCredentialInvalidatingError(error)
         }
         return false
+    }
+
+    var rejectedEndpoint: String? {
+        if case .transport(let error) = self { return (error as? CredentialInvalidatingError)?.rejectedEndpoint }
+        return nil
     }
 
     var rejectedCredentialFingerprint: String? {
@@ -367,6 +385,10 @@ actor CodexAppServerConnection {
     private var receiveTask: Task<Void, Never>?
     private var isConnected = false
     private var isInitialized = false
+    private var lastInboundFrameAt: ContinuousClock.Instant?
+    var lastPeerResponseAt: ContinuousClock.Instant? {
+        isReadyForRequests() ? lastInboundFrameAt : nil
+    }
     private var notificationContinuation: AsyncStream<CodexAppServerNotification>.Continuation?
     private var serverRequestContinuation: AsyncStream<CodexAppServerServerRequest>.Continuation?
 
@@ -523,6 +545,7 @@ actor CodexAppServerConnection {
                     markDisconnected(with: CodexAppServerConnectionError.disconnected)
                     return
                 }
+                guard !Task.isCancelled else { return }
                 handleInboundText(text)
             } catch {
                 guard !Task.isCancelled else {
@@ -652,6 +675,7 @@ actor CodexAppServerConnection {
     private func handleInboundText(_ text: String) {
         do {
             let message = try decoder.decode(CodexAppServerMessage.self, from: Data(text.utf8))
+            lastInboundFrameAt = .now
             switch message {
             case .response(let response):
                 resolve(response)

@@ -656,11 +656,15 @@ extension SessionStore {
         defer { isLoading = false }
         let hostScope = appStore.activeHostScope
         let connectionGeneration = appStore.connectionGeneration
+        let requestEndpoint = appStore.connectionEndpoint
+        // 同一档案从 DNS 切到 IP 不会换代，列表和在线证据都只接受原线路的响应。
+        func ownsRequest() -> Bool {
+            !Task.isCancelled && appStore.activeHostScope == hostScope
+                && appStore.connectionGeneration == connectionGeneration && appStore.connectionEndpoint == requestEndpoint
+        }
         var hostDidRespond = false
         defer {
-            if hostDidRespond,
-               appStore.activeHostScope == hostScope,
-               appStore.connectionGeneration == connectionGeneration {
+            if hostDidRespond, ownsRequest() {
                 // 连接刚被证明可用：立即补会话库，节流仍由 IfStale 负责。
                 Task { @MainActor [weak self] in await self?.refreshSessionLibraryIndexIfStale() }
             }
@@ -675,16 +679,12 @@ extension SessionStore {
         var requestToken: Int?
         var requestProjectID: String?
         var activeWorkspace: AgentWorkspace?
-        var didObserveHost = false
         let hostRequestStartedAt = sessionListNow()
         do {
             let fetchedProjects = try await workspaceHostClientFactory().projects()
-            guard connectionGeneration == appStore.connectionGeneration else {
-                return
-            }
+            guard ownsRequest() else { return }
             hostDidRespond = true
             scheduleInitialSessionLibraryGateTimeout(profileID: hostScope.profileID)
-            didObserveHost = true
             recordCarStatusHostObservation(at: sessionListNow())
             setProjectsIfChanged(fetchedProjects)
             reloadRecentWorkspaces()
@@ -778,7 +778,7 @@ extension SessionStore {
                 return
             }
             let runtimeProvider = try await preparedRuntime
-            guard !preparesRuntime || (probeScope.canVerify(appStore) && !Task.isCancelled && !isAppInBackground) else { return }
+            guard ownsRequest(), !preparesRuntime || (probeScope.canVerify(appStore) && !isAppInBackground) else { return }
             activeWorkspace = workspace
             // refreshAll 也必须进入首屏列表 single-flight。否则它与前台轮询或手动刷新重叠时，
             // 会向 gateway 发出两个相同 thread/list，后发请求被保护策略拒绝为 -32080。
@@ -792,10 +792,7 @@ extension SessionStore {
                 runtimeProvider: runtimeProvider
             )
             let page = result.page
-            guard connectionGeneration == appStore.connectionGeneration else {
-                return
-            }
-            guard isCurrentSessionPageRequest(projectID: projectID, token: requestToken ?? 0) else {
+            guard ownsRequest(), isCurrentSessionPageRequest(projectID: projectID, token: requestToken ?? 0) else {
                 return
             }
             applyWorkspaceSessionFirstPage(
@@ -830,19 +827,14 @@ extension SessionStore {
                 setErrorMessage(nil)
             }
         } catch {
-            guard appStore.activeHostScope == hostScope,
-                  appStore.connectionGeneration == connectionGeneration,
-                  !Task.isCancelled else {
-                // Host 切换后的迟到错误不得终止新连接，也不得污染新 Host 的 Widget 证据。
-                return
-            }
+            guard ownsRequest() else { return }
             if let requestProjectID, let requestToken, !isCurrentSessionPageRequest(projectID: requestProjectID, token: requestToken) {
                 return
             }
             if terminateConnectionIfCredentialsInvalid(error) {
                 return
             }
-            if !didObserveHost {
+            if !hostDidRespond {
                 if Self.carStatusHostDidRespond(to: error) {
                     recordCarStatusHostObservation(at: sessionListNow())
                 } else {

@@ -88,6 +88,7 @@ struct HistoryFirstPageRequestKey: Hashable {
 struct SessionListFirstPageRequestKey: Hashable {
     let profileID: String
     let connectionGeneration: Int
+    let endpoint: String
     let workspaceID: String
     let workspacePath: String
     let runtimeProvider: String
