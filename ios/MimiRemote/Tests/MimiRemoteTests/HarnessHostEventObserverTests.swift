@@ -751,6 +751,83 @@ final class HarnessHostEventObserverTests: XCTestCase {
         await api.shutdownForHostSwitch()
     }
 
+    func testComposerResumesHistoricalHarnessSessionAndQueuesFirstPrompt() async throws {
+        let project = makeProject(id: "composer-resume")
+        var history = makeSession(id: "previous-session", projectID: project.id, title: "History",
+                                  status: "history", source: "deepseek", runtimeProvider: "deepseek")
+        history.harnessModelSelection = try XCTUnwrap(HarnessModelSelection(.object([
+            "model": .string("historical-model"), "provider": .string("fixture")
+        ])))
+        let appStore = makeIsolatedAppStore()
+        let client = MockSessionStoreClient(projects: [project], sessions: [history],
+                                            runtimeChannelAvailability: ["deepseek": true])
+        // 目录和历史读取使用夹具，续聊请求交给真实路由，才能捕获准备会话时多发的 RPC。
+        client.createSessionHandler = { request in
+            try await appStore.makeSessionStoreAPIClient().createSession(request)
+        }
+        let store = SessionStore(appStore: appStore, conversationStore: ConversationStore(),
+                                 logStore: LogStore(), clientFactory: { client })
+        let rpc = FakeHarnessRPCTransport()
+        rpc.handler = { _ in .success(.object([:])) }
+        let stream = FakeHarnessStreamTransport()
+        let api = try await installHostClient("composer-resume", client: HarnessSessionAPIClient(
+            endpoint: "https://composer-resume.example.invalid", token: "fixture-composer-resume", rpc: rpc, stream: stream
+        ), fixture: NativeHostInteractionFixture(appStore: appStore, store: store, sessionID: history.id))
+        addTeardownBlock { await api.shutdownForHostSwitch() }
+        let events = try await waitForOpenStream(endpoint: HarnessWireEndpoint.events, stream: stream)
+        stream.push(carrierValue(streamID: events, value: .object(["type": .string(HarnessWireFrame.ready)])))
+        store.projects = [project]
+        store.sessions = [history]
+        _ = store.commitSelection(projectID: project.id, sessionID: history.id, reason: .userOpen)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: ComposerView(availableWidth: 744)
+            .environmentObject(store).environmentObject(ThemeStore()))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            store.disconnectWebSocket()
+        }
+        host.view.layoutIfNeeded()
+        let scope = ComposerDraftScopeKey.session(history.id)
+        await waitFor({ store.composerModelSelection(for: scope)?.model == "historical-model" }, iterations: 3000)
+        XCTAssertEqual(store.composerModelSelection(for: scope)?.model, "historical-model")
+
+        func editor(in view: UIView) -> CommandSubmitTextView? {
+            if let input = view as? CommandSubmitTextView { return input }
+            return view.subviews.lazy.compactMap { editor(in: $0) }.first
+        }
+        let input = try XCTUnwrap(editor(in: host.view))
+        let prompt = "Continue this conversation"
+        input.insertText(prompt)
+        let beforeSubmit = rpc.requests.count
+        XCTAssertEqual(input.onCommandSubmit?(), true)
+
+        // 暂不交付开场快照，让队列稳定停在首条消息尚未派发的位置。
+        let follow = try await waitForOpenStream(endpoint: HarnessWireEndpoint.sessionFollow, stream: stream)
+        XCTAssertEqual(client.createPayloads.map(\.resumeID), [history.id])
+        let queue = store.queuedRunningTurnsBySessionID[history.id] ?? []
+        XCTAssertEqual(queue.map(\.payload.textPrompt), [prompt])
+        let messageID = try XCTUnwrap(queue.first?.clientMessageID)
+        XCTAssertEqual(rpc.requests.count, beforeSubmit)
+        stream.push(carrierValue(streamID: follow, value: snapshotValue(sessionID: history.id, cursor: 1)))
+        await waitFor({ store.queuedTurnLocation(clientMessageID: messageID) == nil }, iterations: 3000)
+        XCTAssertNil(store.queuedTurnLocation(clientMessageID: messageID))
+
+        let message = try XCTUnwrap(store.conversationStore.messages(for: history.id).first {
+            $0.clientMessageID == messageID
+        })
+        XCTAssertEqual(message.sendStatus, .sent)
+        let requests = rpc.requests.dropFirst(beforeSubmit)
+        XCTAssertEqual(requests.map(\.method), [HarnessWireMethod.sessionPrompt])
+        let request = try XCTUnwrap(requests.first?.args?["request"])
+        XCTAssertEqual(request["sessionId"]?.stringValue, history.id)
+        XCTAssertEqual(request["requestId"]?.stringValue, messageID)
+        XCTAssertEqual(request["content"], .array([.object(["type": .string("text"), "text": .string(prompt)])]))
+    }
+
     func testModelProjectionIsScopedToHostAndSessionAndPreservesExplicitChoice() async throws {
         let fixture = try makeStoreFixture()
         func install(_ name: String) async throws -> HarnessSessionAPIClient {
