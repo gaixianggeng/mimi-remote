@@ -15,6 +15,8 @@ final class WorkspaceSessionRefreshOwner {
     private var tasks: [WorkspaceSessionPresentationKey: (id: UUID, task: Task<Void, Never>)] = [:]
     private(set) var isActive = true
 
+    func isRefreshing(_ key: WorkspaceSessionPresentationKey) -> Bool { tasks[key] != nil }
+
     func activate() { isActive = true }
 
     func deactivate() {
@@ -95,6 +97,33 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
 }
 
 enum WorkspaceSessionPresentation {
+    static func loadState(
+        _ state: WorkspaceSessionLoadState?, page: WorkspaceRuntimeSessionPageState?
+    ) -> WorkspaceSessionLoadState {
+        state ?? (page?.hasLoadedFirstPage == true ? .loaded : .loading)
+    }
+
+    /// nil 表示电脑已确认没有当前通道。只有实际取回的空页才是「暂无会话」。
+    @MainActor
+    static func firstPage(
+        for key: WorkspaceSessionPresentationKey,
+        in store: SessionStore,
+        restartFromFirst: Bool
+    ) async throws -> SessionsPage? {
+        if !store.isRuntimeAvailable(key.runtimeProvider) {
+            let providers = try await store.refreshCreationRuntimeAvailability(enabledProviders: [key.runtimeProvider])
+            try Task.checkCancellation()
+            guard key.hostScope == store.appStore.activeHostScope,
+                  store.sidebarProjects.contains(where: { $0.id == key.workspaceID && $0.path == key.workspacePath })
+            else { throw CancellationError() }
+            guard providers.contains(key.runtimeProvider) else { return nil }
+        }
+        return try await store.workspaceRuntimeSessionsPage(
+            projectID: key.workspaceID, runtimeProvider: key.runtimeProvider, cursor: nil,
+            limit: SessionStore.initialSessionPageLimit, restartFromFirst: restartFromFirst
+        )
+    }
+
     static func needsFirstPagePrefetch(
         cachedPageState: WorkspaceRuntimeSessionPageState?
     ) -> Bool {

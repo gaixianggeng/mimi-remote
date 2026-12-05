@@ -186,6 +186,7 @@ struct WorkspaceCatalogRefreshScope: Equatable {
 struct WorkspaceSessionRefreshScope: Equatable {
     let presentationKey: WorkspaceSessionPresentationKey?
     let needsInitialLoad: Bool
+    var runtimeAvailable = false
     var hasNoConfiguredHost: Bool = false
 }
 
@@ -430,9 +431,9 @@ struct WorkspaceRootView: View {
         let sessionRefreshScope = WorkspaceSessionRefreshScope(
             presentationKey: selectedSessionPresentationKey,
             needsInitialLoad: selectedSessionPresentationKey.map {
-                // 浏览占位不能发起 Codex 列表请求；等当前电脑确认通道后再加载。
-                sessionStore.isRuntimeAvailable($0.runtimeProvider) && runtimeSessionPagesByKey[$0]?.hasLoadedFirstPage != true
+                !appStore.isCredentialMemorySuspended && runtimeSessionPagesByKey[$0]?.hasLoadedFirstPage != true
             } ?? false,
+            runtimeAvailable: selectedSessionPresentationKey.map { sessionStore.isRuntimeAvailable($0.runtimeProvider) } ?? false,
             hasNoConfiguredHost: isInNoHostEmptyState
         )
         let selectedMergedKey = browseScope.isAll
@@ -515,6 +516,8 @@ struct WorkspaceRootView: View {
             guard !sessionRefreshScope.hasNoConfiguredHost,
                   sessionRefreshScope.needsInitialLoad,
                   let presentationKey = sessionRefreshScope.presentationKey,
+                  // 确认通道本身也会触发 task，正在加载的首屏继续持有请求。
+                  !sessionRefreshOwner.isRefreshing(presentationKey),
                   let project = sessionStore.sidebarProjects.first(where: {
                       $0.id == presentationKey.workspaceID && $0.path == presentationKey.workspacePath
                   })
@@ -1278,7 +1281,7 @@ struct WorkspaceRootView: View {
                 runtimeProvider: presentationKey.runtimeProvider
             )
             let loadedSessions = cachedPageState?.reconciledSessions(with: storedRuntimeSessions) ?? storedRuntimeSessions
-            let loadState = sessionLoadState(for: presentationKey)
+            let loadState = WorkspaceSessionPresentation.loadState(sessionLoadStates[presentationKey], page: cachedPageState)
             let visibleLimit = workspaceSessionVisibleLimit(for: presentationKey)
             WorkspaceDetailView(
                 statusLine: WorkspaceUnavailableStatusLine(isUnavailable: showsStatusLine),
@@ -1623,12 +1626,8 @@ struct WorkspaceRootView: View {
         )
         sessionLoadStates[presentationKey] = .loading
         do {
-            let page = try await sessionStore.workspaceRuntimeSessionsPage(
-                projectID: project.id,
-                runtimeProvider: presentationKey.runtimeProvider,
-                cursor: nil,
-                limit: SessionStore.initialSessionPageLimit,
-                restartFromFirst: restartFromFirst
+            let page = try await WorkspaceSessionPresentation.firstPage(
+                for: presentationKey, in: sessionStore, restartFromFirst: restartFromFirst
             )
             guard sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey) else {
                 return
@@ -1639,7 +1638,11 @@ struct WorkspaceRootView: View {
                       $0.id == project.id && $0.path == presentationKey.workspacePath
                   })
             else {
-                sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
+                sessionLoadStates[presentationKey] = nil
+                return
+            }
+            guard let page else {
+                sessionLoadStates[presentationKey] = .failed(L10n.text("ui.runtime_diagnostic_channel_unavailable_message"))
                 return
             }
             var nextState = WorkspaceRuntimeSessionPageState()
@@ -1656,7 +1659,7 @@ struct WorkspaceRootView: View {
             }
             switch workspaceSessionLoadFailureDisposition(error) {
             case .cancelled:
-                sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
+                sessionLoadStates[presentationKey] = nil
             case .failed(let message):
                 sessionLoadStates[presentationKey] = .failed(message)
             }
@@ -1694,14 +1697,6 @@ struct WorkspaceRootView: View {
         manualCatalogRefreshTask?.cancel()
         manualCatalogRefreshTask = nil
         manualCatalogRefreshInvocationID = nil
-    }
-
-    private func sessionLoadState(for key: WorkspaceSessionPresentationKey) -> WorkspaceSessionLoadState {
-        sessionLoadStates[key] ?? fallbackSessionLoadState(for: key)
-    }
-
-    private func fallbackSessionLoadState(for key: WorkspaceSessionPresentationKey) -> WorkspaceSessionLoadState {
-        runtimeSessionPagesByKey[key]?.hasLoadedFirstPage == true ? .loaded : .idle
     }
 
 }

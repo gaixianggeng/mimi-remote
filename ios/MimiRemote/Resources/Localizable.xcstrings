@@ -24441,6 +24441,74 @@
         }
       }
     },
+    "ui.new_session_enable_runtime": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启 %@"
+          }
+        }
+      }
+    },
+    "ui.new_session_open_model_settings": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Model Settings"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前往模型设置"
+          }
+        }
+      }
+    },
+    "ui.new_session_runtime_disabled_locally": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This computer can only use %@, but it’s turned off in settings on this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑只能使用 %@，但它在本机设置里没有开启。"
+          }
+        }
+      }
+    },
+    "ui.new_session_runtime_name_separator": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": ", "
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "、"
+          }
+        }
+      }
+    },
     "ui.new_session_runtime_signed_out_hint": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -24454,6 +24522,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "这台电脑上的 %@ 尚未登录。请在电脑上完成登录后再回来重试。"
+          }
+        }
+      }
+    },
+    "ui.new_session_runtimes_disabled_locally": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The following assistants are available on this computer, but they’re all turned off on this device: %@."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这台电脑可用的助手都没有在本机开启：%@。"
           }
         }
       }

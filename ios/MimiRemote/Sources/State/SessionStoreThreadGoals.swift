@@ -43,6 +43,10 @@ struct RuntimeCapabilityProbeHistory {
         lastKnownByProvider[provider]?[.availability] == revision
     }
 
+    func hasConfirmedAvailability(since revision: UInt64, for provider: String) -> Bool {
+        (lastKnownByProvider[provider]?[.availability] ?? 0) >= revision
+    }
+
     mutating func acceptDiagnostics(_ revision: UInt64) -> Bool {
         guard revision > lastDiagnosticsRevision else { return false }
         lastDiagnosticsRevision = revision
@@ -72,7 +76,7 @@ extension SessionStore {
         let revision: UInt64
     }
 
-    /// 会话列表允许部分通道探测失败，仍按本次探到的通道分页。
+    /// 会话列表允许部分通道探测失败，按本次或更新请求确认的通道分页。
     func availableSessionRuntimeProviders(client: any SessionStoreAPIClient) async -> [String] {
         (try? await probeSessionRuntimeAvailability(using: client)) ?? []
     }
@@ -98,35 +102,36 @@ extension SessionStore {
             probe = beginRuntimeCapabilityProbe(hostScope: appStore.activeHostScope)
         }
         var observations: [String: [RuntimeCapabilityField: Bool]] = [:]
-        var available: [String] = []
-        var firstError: Error?
-        var firstEnabledError: Error?
+        var errors: [String: Error] = [:]
         for provider in RuntimeFeatureSupport.runtimeProviders {
             guard isCurrentRuntimeCapabilityProbe(probe) else { throw CancellationError() }
             do {
                 let supported = try await client.runtimeChannelAvailable(runtimeProvider: provider)
                 observations[provider] = [.availability: supported]
-                if supported { available.append(provider) }
             } catch {
-                if firstError == nil { firstError = error }
-                if firstEnabledError == nil, enabledForCreation?.contains(provider) == true {
-                    firstEnabledError = error
-                }
+                errors[provider] = error
             }
         }
         // 表单的空态沿用主机返回的登录或版本诊断。常规列表发现只读取可用性。
-        let diagnostics = enabledForCreation != nil && available.isEmpty ? await client.runtimeChannelDiagnostics() : nil
+        let needsDiagnostics = enabledForCreation != nil && !observations.values.contains { $0[.availability] == true }
+        let diagnostics = needsDiagnostics ? await client.runtimeChannelDiagnostics() : nil
         guard isCurrentRuntimeCapabilityProbe(probe) else { throw CancellationError() }
         let harnessWasAvailable = isNativeHarnessDirectoryEnabled
         applyRuntimeCapabilityObservations(observations, diagnostics: diagnostics, probe: probe)
         if harnessWasAvailable != isNativeHarnessDirectoryEnabled {
             updateNativeHarnessObservation()
         }
-        // 本机开启的通道仍有探测失败时保留重试，不能把未知结果归因为本机开关。
-        if let firstEnabledError, let enabledForCreation, enabledForCreation.isDisjoint(with: available) {
-            throw firstEnabledError
+        // 晚返回的轮询也读取胜出的逐通道结果；本轮失败时不能借用更早的缓存。
+        let confirmed = RuntimeFeatureSupport.runtimeProviders.filter {
+            runtimeCapabilityProbeHistory.hasConfirmedAvailability(since: probe.revision, for: $0)
         }
-        if available.isEmpty, let firstError { throw firstError }
+        let available = confirmed.filter { availableRuntimeProviders.contains($0) }
+        let unresolved = RuntimeFeatureSupport.runtimeProviders.filter { !confirmed.contains($0) }
+        if let enabledForCreation, enabledForCreation.isDisjoint(with: available),
+           let error = unresolved.filter(enabledForCreation.contains).compactMap({ errors[$0] }).first {
+            throw error
+        }
+        if available.isEmpty, let error = unresolved.compactMap({ errors[$0] }).first { throw error }
         return available
     }
 

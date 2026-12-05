@@ -19,6 +19,7 @@ struct NewSessionSheet: View {
     @State private var isCreating = false
     @State private var didLeaveSheetForCreation = false
     @State private var creationErrorMessage: String?
+    @State private var showsModelSettings = false
 
     let onCreated: (SessionID) -> Void
     let onOpenWorkspaces: () -> Void
@@ -83,6 +84,9 @@ struct NewSessionSheet: View {
             }
             .navigationTitle(L10n.text("ui.new_session"))
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(isPresented: $showsModelSettings) {
+                DefaultModelSettingsView()
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(L10n.text("ui.cancel")) { dismiss() }
@@ -248,6 +252,13 @@ struct NewSessionSheet: View {
             case .unavailable(let message):
                 runtimeWarning(message, tokens: tokens)
                     .accessibilityIdentifier("newSession.runtimeUnavailable")
+            case .locallyDisabled(let recovery):
+                runtimeWarning(recovery.message, tokens: tokens)
+                    .accessibilityIdentifier("newSession.runtimeUnavailable")
+                Button(recovery.buttonTitle) {
+                    recovery.perform(enabledRawValue: $enabledRuntimesRawValue) { showsModelSettings = true }
+                }
+                .buttonStyle(.borderless)
             }
 
             Text(L10n.text("ui.cannot_be_switched_during_runtime_after_creation"))
@@ -394,18 +405,11 @@ struct NewSessionSheet: View {
     }
 
     private func normalizeRuntimeSelection() {
-        let choices = runtimeOptions.choices
-        guard choices.contains(where: { $0.rawValue == lastRuntimeID }) else {
-            let preferred = WorkspaceSessionRuntimeChoice.resolvedPreferred(
-                preferredRawValue: preferredRuntimeRawValue,
-                enabledRawValue: enabledRuntimesRawValue
-            )
-            if choices.contains(preferred) {
-                lastRuntimeID = preferred.rawValue
-            } else if let first = choices.first {
-                lastRuntimeID = first.rawValue
-            }
-            return
+        let preferred = WorkspaceSessionRuntimeChoice.resolvedPreferred(
+            preferredRawValue: preferredRuntimeRawValue, enabledRawValue: enabledRuntimesRawValue
+        )
+        if let choice = runtimeOptions.selection(lastRuntimeID: lastRuntimeID, preferred: preferred) {
+            lastRuntimeID = choice.rawValue
         }
     }
 
@@ -441,15 +445,57 @@ final class NewSessionRuntimeForm {
         let attempt: Int
     }
 
+    enum LocalRecovery: Equatable {
+        case enable(WorkspaceSessionRuntimeChoice)
+        case modelSettings([WorkspaceSessionRuntimeChoice])
+
+        @MainActor var message: String {
+            switch self {
+            case .enable(let choice):
+                return L10n.format("ui.new_session_runtime_disabled_locally", NewSessionSheet.runtimeTitle(for: choice))
+            case .modelSettings(let choices):
+                let names = choices.map { NewSessionSheet.runtimeTitle(for: $0) }
+                    .joined(separator: L10n.text("ui.new_session_runtime_name_separator"))
+                return L10n.format("ui.new_session_runtimes_disabled_locally", names)
+            }
+        }
+
+        @MainActor var buttonTitle: String {
+            switch self {
+            case .enable(let choice):
+                return L10n.format("ui.new_session_enable_runtime", NewSessionSheet.runtimeTitle(for: choice))
+            case .modelSettings:
+                return L10n.text("ui.new_session_open_model_settings")
+            }
+        }
+
+        @MainActor
+        func perform(enabledRawValue: Binding<String>, openModelSettings: () -> Void) {
+            switch self {
+            case .enable(let choice):
+                // 改动绑定的本机设置也会改变表单请求，让原有 task 立即重新探测。
+                let enabled = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRawValue.wrappedValue)
+                enabledRawValue.wrappedValue = WorkspaceSessionRuntimeChoice.encodeEnabledRuntimes(enabled.union([choice]))
+            case .modelSettings:
+                openModelSettings()
+            }
+        }
+    }
+
     enum Options: Equatable {
         case loading
         case failed(String)
         case unavailable(String)
+        case locallyDisabled(LocalRecovery)
         case available([WorkspaceSessionRuntimeChoice])
 
         var choices: [WorkspaceSessionRuntimeChoice] {
             if case let .available(choices) = self { return choices }
             return []
+        }
+
+        func selection(lastRuntimeID: String, preferred: WorkspaceSessionRuntimeChoice) -> WorkspaceSessionRuntimeChoice? {
+            choices.first { $0.rawValue == lastRuntimeID } ?? (choices.contains(preferred) ? preferred : choices.first)
         }
 
         @MainActor
@@ -499,7 +545,10 @@ final class NewSessionRuntimeForm {
             let available = confirmed.intersection(store.availableRuntimeProviders)
             let choices = WorkspaceSessionRuntimeChoice.available(runtimeProviders: available, enabledRuntimes: request.enabled)
             if !choices.isEmpty { return .available(choices) }
-            if !available.isEmpty { return .unavailable(L10n.text("ui.enabled_runtimes_footer")) }
+            let disabled = WorkspaceSessionRuntimeChoice.available(runtimeProviders: available)
+            if let first = disabled.first {
+                return .locallyDisabled(disabled.count == 1 ? .enable(first) : .modelSettings(disabled))
+            }
             return .unavailable(NewSessionSheet.unavailableRuntimeMessage(
                 diagnosticsByProvider: store.runtimeChannelDiagnosticsByProvider, enabledRuntimes: request.enabled
             ))

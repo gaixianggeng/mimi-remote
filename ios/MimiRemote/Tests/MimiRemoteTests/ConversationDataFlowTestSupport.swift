@@ -564,6 +564,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     var modelOptionsResult: [CodexAppServerModelOption]
     var modelOptionsError: Error?
     var runtimeChannelAvailability: [String: Bool]
+    var runtimeChannelAvailableHandler: ((String) async throws -> Bool)?
     /// 各 Runtime 通道是否声明 thread/goal/*；默认与真实 agentd 一致，只有 Codex 声明（#791）。
     var runtimeThreadGoalSupport: [String: Bool] = ["codex": true]
     var runtimeThreadGoalSupportHandler: ((String) async throws -> Bool)?
@@ -862,6 +863,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
+        if let runtimeChannelAvailableHandler { return try await runtimeChannelAvailableHandler(runtimeProvider) }
         if runtimeChannelErrors.contains(runtimeProvider) {
             throw MockError.unimplemented
         }
