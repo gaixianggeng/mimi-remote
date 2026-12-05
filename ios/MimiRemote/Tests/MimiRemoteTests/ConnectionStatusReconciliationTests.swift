@@ -656,6 +656,107 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertFalse(app.requiresRePairing)
     }
 
+    func testLateDNSProjectsKeepVerifiedIPSelectionAndHostObservation() async throws {
+        let profile = savedDNSProfile
+        let app = try makeDeviceStoreWithIPFallback(profile)
+        let generation = app.connectionGeneration
+        let started = expectation(description: "DNS 工作区列表已挂起")
+        let reply = AsyncStream<Void>.makeStream()
+        let client = MockSessionStoreClient(projects: [], sessions: [], projectsHandler: {
+            started.fulfill()
+            for await _ in reply.stream { break }
+            return []
+        })
+        let socket = MockWebSocketClient()
+        let sessions = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, webSocketFactory: { socket },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let project = makeProject(id: "current")
+        let running = makeSession(id: "running", projectID: project.id, title: "Test", status: "running", source: "codex")
+        sessions.setProjectsIfChanged([project])
+        sessions.sessions = [running]
+        sessions.setSelectedProjectID(project.id)
+        sessions.setSelectedSessionID(running.id)
+
+        XCTAssertEqual(app.connectionEndpoint, profile.preferredEndpoint)
+        let refresh = Task { await sessions.refreshAll() }
+        await fulfillment(of: [started], timeout: 2)
+        let draft = ConnectionSettingsDraft()
+        await draft.runRouteProbe(appStore: app, sessionStore: sessions) {
+            if app.connectionEndpoint == profile.preferredEndpoint { return .fallback(.failed("timeout")) }
+            return .fallback(FallbackRouteProbe(
+                checkedAt: Date(), pathKind: .direct, relayRegion: nil, httpMillis: 8, failureMessage: nil
+            ))
+        }
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertEqual(draft.measuredRouteEndpoint, profile.endpoint)
+        XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+        XCTAssertEqual(app.connectionGeneration, generation)
+        sessions.connectWebSocket(running)
+        socket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: sessions)
+        let observation = sessions.carStatusLastSuccessfulHostObservationAt
+        reply.continuation.finish()
+        await refresh.value
+
+        XCTAssertEqual(sessions.projects, [project])
+        XCTAssertEqual(sessions.selectedProjectID, project.id)
+        XCTAssertEqual(sessions.selectedSessionID, running.id)
+        XCTAssertTrue(sessions.webSocket === socket)
+        XCTAssertEqual(sessions.carStatusLastSuccessfulHostObservationAt, observation)
+    }
+
+    func testLateDNSSessionPageCannotReplaceVerifiedIPPage() async throws {
+        let profile = savedDNSProfile
+        let app = try makeDeviceStoreWithIPFallback(profile)
+        let project = makeProject(id: "project")
+        let stale = makeSession(id: "dns", projectID: project.id, title: "DNS", status: "history", source: "codex")
+        let current = makeSession(id: "ip", projectID: project.id, title: "IP", status: "history", source: "codex")
+        let dnsPage = SessionsPage(sessions: [stale])
+        let dns = MutableSessionPageClient(projects: [project], page: dnsPage)
+        let started = expectation(description: "DNS 会话列表已挂起")
+        let reply = AsyncStream<Void>.makeStream()
+        dns.sessionPageHandler = { _ in
+            started.fulfill()
+            for await _ in reply.stream { break }
+            return dnsPage
+        }
+        let ip = MockSessionStoreClient(projects: [project], sessions: [current], workspaceSessions: [project.id: [current]])
+        let sessions = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: {
+                if app.connectionEndpoint == profile.endpoint { return ip }
+                return dns
+            },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        sessions.setSelectedProjectID(project.id)
+        let dnsRefresh = Task { await sessions.refreshAll() }
+        await fulfillment(of: [started], timeout: 2)
+        let verified = await app.preflightConnection()
+        XCTAssertTrue(verified)
+        XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+
+        let ipRefresh = Task { await sessions.refreshAll() }
+        try await waitUntil { sessions.sessionsByID[current.id] != nil }
+        reply.continuation.finish()
+        await dnsRefresh.value
+        await ipRefresh.value
+        XCTAssertNil(sessions.sessionsByID[stale.id])
+        XCTAssertNotNil(sessions.sessionsByID[current.id])
+        XCTAssertEqual(sessions.selectedProjectID, project.id)
+    }
+
+    private func makeDeviceStoreWithIPFallback(_ profile: ConnectionProfile) throws -> AppStore {
+        try makeDeviceStore(profile: profile, routeProbe: { endpoint, _, _ in
+            if endpoint == profile.preferredEndpoint { throw URLError(.cannotConnectToHost) }
+        }, routeVersionProbe: { _, _, _ in
+            VersionResponse(name: "agentd", version: "test", installationID: profile.installationID)
+        })
+    }
+
     func testDeviceRefreshRejectsWrongInstallationAndResolvesCredentialsAfterLastCandidate() async throws {
         let profile = savedDNSProfile
         for wrongInstallation in [true, false] {

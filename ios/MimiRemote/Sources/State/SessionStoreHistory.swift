@@ -2197,6 +2197,7 @@ extension SessionStore {
         guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope) else {
             throw CancellationError()
         }
+        let requestEndpoint = appStore.connectionEndpoint
         let client = try fixedClient ?? clientFactory()
         let runtimeProvider: String
         if let requestedRuntimeProvider {
@@ -2205,7 +2206,7 @@ extension SessionStore {
             runtimeProvider = try await primarySessionRuntimeProvider(client: client)
         }
         guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
-              !Task.isCancelled else {
+              appStore.connectionEndpoint == requestEndpoint, !Task.isCancelled else {
             throw CancellationError()
         }
         var requestLineage = currentSessionListRequestLineage(
@@ -2226,6 +2227,7 @@ extension SessionStore {
         let key = SessionListFirstPageRequestKey(
             profileID: hostScope.profileID,
             connectionGeneration: Int(truncatingIfNeeded: hostScope.generation),
+            endpoint: requestEndpoint,
             workspaceID: workspace.id,
             workspacePath: workspace.path,
             runtimeProvider: runtimeProvider,
@@ -2265,6 +2267,7 @@ extension SessionStore {
             let matchesCurrentWorkspace: (SessionListFirstPageRequestKey) -> Bool = { candidate in
                 candidate.profileID == key.profileID
                     && candidate.connectionGeneration == key.connectionGeneration
+                    && candidate.endpoint == key.endpoint
                     && candidate.workspaceID == key.workspaceID
                     && candidate.workspacePath == key.workspacePath
             }
@@ -2452,7 +2455,8 @@ extension SessionStore {
                 expectedHostScope: hostScope,
                 initialSessions: presentationSeedSessions,
                 fillsPresentationWindow: effectiveFillsPresentationWindow,
-                isRequestCurrent: { traversalControl.shouldContinue }
+                // 同一档案的另一端点会发起独立请求，迟到的旧页不能更新归档状态或首屏缓存。
+                isRequestCurrent: { traversalControl.shouldContinue && self.appStore.connectionEndpoint == requestEndpoint }
             )
         }
         sessionListFirstPageInFlightByKey[key] = SessionListFirstPageInFlight(
@@ -2466,7 +2470,7 @@ extension SessionStore {
             let page = try await task.value
             retireSessionListFirstPageInFlight(key: key, id: requestID)
             guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
-                  !Task.isCancelled else {
+                  appStore.connectionEndpoint == requestEndpoint, !Task.isCancelled else {
                 throw CancellationError()
             }
             if key.cursor == nil,
@@ -2772,6 +2776,7 @@ extension SessionStore {
             .filter { entry in
                 entry.key.profileID == appStore.activeHostScope.profileID
                     && entry.key.connectionGeneration == appStore.connectionGeneration
+                    && entry.key.endpoint == appStore.connectionEndpoint
                     && entry.key.workspaceID == workspace.id
                     && entry.key.workspacePath == workspace.path
                     && entry.key.runtimeProvider == runtimeProvider

@@ -25,40 +25,12 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
             guard DeviceRouteURLProtocol.isBackOnline else { throw URLError(.cannotConnectToHost) }
             verifiedDuringManualRefresh = navigation.connectionDraft.isManuallyProbingRoute
         })
-        let page = ConnectionSettingsView(
-            qrScannerPresentation: fixture.qrScannerPresentation, navigation: navigation, isDevicesTab: true
-        )
-        .defaultAppStorage(fixture.defaults)
-        .environmentObject(fixture.appStore)
-        .environmentObject(fixture.sessionStore)
-        .environmentObject(fixture.themeStore)
-        .environmentObject(fixture.tailcatController)
-        .environmentObject(fixture.lockScreenApprovalStore)
-        .environmentObject(ManagedConnectionEntitlementStore(
-            storeKit: LiveManagedConnectionStoreKitClient(), entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
-        ))
+        let page = devicePage(fixture, navigation: navigation)
         func root(_ phase: ScenePhase) -> AnyView {
             AnyView(page.environment(\.scenePhase, phase))
         }
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive } ?? scenes.first)
-        let previousWindow = scene.keyWindow
-        let window = UIWindow(windowScene: scene)
-        let host = UIHostingController(rootView: root(.active))
-        window.rootViewController = host
-        window.makeKeyAndVisible()
-        defer {
-            window.isHidden = true
-            window.rootViewController = nil
-            previousWindow?.makeKey()
-        }
-        func waitFor(_ description: String, _ condition: () -> Bool) async throws {
-            let deadline = ContinuousClock.now + .seconds(3)
-            while !condition(), ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-            XCTAssertTrue(condition(), description)
-        }
+        let (window, host, dismiss) = try presentDevicePage(root(.active))
+        defer { dismiss() }
 
         try await waitFor("进入设备页立即静默测量") {
             window.layoutIfNeeded()
@@ -133,6 +105,92 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         }
         XCTAssertNil(navigation.connectionDraft.fallbackRouteProbe?.httpMillis)
         XCTAssertFalse(routeText().contains(ConnectionRouteFormatting.latencyText(restoredLatency)))
+    }
+
+    func testDevicePageRemeasuresWhenPreflightSelectsIPAfterDNSMeasurement() async throws {
+        let profile = ConnectionProfile(
+            id: "route-test", displayName: "Mac", endpoint: "http://100.64.0.23:8787",
+            tailscaleDNSName: "device-route.example.ts.net", lastSuccessfulAt: nil
+        )
+        DeviceRouteURLProtocol.reset()
+        DeviceRouteURLProtocol.isBackOnline = true
+        URLProtocol.registerClass(DeviceRouteURLProtocol.self)
+        defer { URLProtocol.unregisterClass(DeviceRouteURLProtocol.self) }
+        let ipReply = AsyncStream<Void>.makeStream()
+        defer { ipReply.continuation.finish() }
+        let checkingIP = expectation(description: "预检正在验证 IP")
+        let fixture = makeFixture(profiles: [profile], connectionStatus: .idle) { endpoint, _, _ in
+            if endpoint == profile.preferredEndpoint { throw URLError(.cannotConnectToHost) }
+            XCTAssertEqual(endpoint, profile.endpoint)
+            checkingIP.fulfill()
+            for await _ in ipReply.stream { break }
+        }
+        let app = fixture.appStore
+        let generation = app.connectionGeneration
+        let preflight = Task { await app.preflightConnection() }
+        await fulfillment(of: [checkingIP], timeout: 2)
+
+        let navigation = SettingsNavigationState()
+        let draft = navigation.connectionDraft
+        let page = devicePage(fixture, navigation: navigation).environment(\.scenePhase, .active)
+        let (window, _, dismiss) = try presentDevicePage(AnyView(page))
+        defer { dismiss() }
+        try await waitFor("预检完成前设备页已测得 DNS 延迟") { draft.fallbackRouteProbe?.httpMillis != nil }
+        XCTAssertEqual(app.connectionStatus, .testing)
+        XCTAssertEqual(draft.measuredRouteEndpoint, profile.preferredEndpoint)
+
+        // 挂起第二次线路测量，在 IP 延迟返回前检查用户看到的线路行。
+        DeviceRouteURLProtocol.isBackOnline = false
+        ipReply.continuation.finish()
+        let connected = await preflight.value
+        XCTAssertTrue(connected)
+        XCTAssertEqual(app.connectionEndpoint, profile.endpoint)
+        XCTAssertEqual(app.connectionGeneration, generation)
+        let expectedHosts = profile.connectionCandidates.compactMap { URL(string: $0)?.host }
+        try await waitFor("切到 IP 后立即重测，并隐藏 DNS 延迟") {
+            let row = self.routeRefreshButton(in: window)
+            let text = [row?.accessibilityLabel, row?.accessibilityValue].compactMap { $0 }.joined(separator: " ")
+            return DeviceRouteURLProtocol.measuredHosts == expectedHosts
+                && text.contains(L10n.text("ui.route_not_probed"))
+        }
+    }
+
+    private func devicePage(_ fixture: Fixture, navigation: SettingsNavigationState) -> some View {
+        ConnectionSettingsView(
+            qrScannerPresentation: fixture.qrScannerPresentation, navigation: navigation, isDevicesTab: true
+        )
+        .defaultAppStorage(fixture.defaults)
+        .environmentObject(fixture.appStore)
+        .environmentObject(fixture.sessionStore)
+        .environmentObject(fixture.themeStore)
+        .environmentObject(fixture.tailcatController)
+        .environmentObject(fixture.lockScreenApprovalStore)
+        .environmentObject(ManagedConnectionEntitlementStore(
+            storeKit: LiveManagedConnectionStoreKitClient(), entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
+        ))
+    }
+
+    private func presentDevicePage(_ page: AnyView) throws -> (UIWindow, UIHostingController<AnyView>, () -> Void) {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive } ?? scenes.first)
+        let previousWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: page)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        return (window, host, {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+        })
+    }
+
+    private func waitFor(_ description: String, _ condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(3)
+        while !condition(), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(condition(), description)
     }
 
     private func routeRefreshButton(in root: UIView) -> NSObject? {
@@ -373,6 +431,7 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         if let routeProbe {
             navigation.connectionDraft.routeProbeProfileID = profiles.first?.id
             navigation.connectionDraft.measuredRouteGeneration = fixture.appStore.connectionGeneration
+            navigation.connectionDraft.measuredRouteEndpoint = fixture.appStore.connectionEndpoint
             navigation.connectionDraft.measuredStatusRevision = fixture.appStore.connectionStatusRevision
             navigation.connectionDraft.fallbackRouteProbe = routeProbe
         }
@@ -540,7 +599,7 @@ private struct Fixture {
 /// 进入设备页的前五次诊断仅第三次成功。后续请求由主机在线状态决定。
 private final class DeviceRouteURLProtocol: URLProtocol {
     private static let lock = NSLock()
-    private static var timeouts: [TimeInterval] = []
+    private static var requests: [URLRequest] = []
     private static var cancellations = 0
     private static var recovered = false
     static var isBackOnline: Bool {
@@ -548,18 +607,21 @@ private final class DeviceRouteURLProtocol: URLProtocol {
         set { lock.withLock { recovered = newValue } }
     }
     private var waitingForCancellation = false
-    static var started: Int { lock.withLock { timeouts.count } }
+    static var started: Int { lock.withLock { requests.count } }
     static var stopped: Int { lock.withLock { cancellations } }
-    static var timeout: TimeInterval? { lock.withLock { timeouts.last } }
+    static var timeout: TimeInterval? { lock.withLock { requests.last?.timeoutInterval } }
+    static var measuredHosts: [String] { lock.withLock { requests.compactMap { $0.url?.host } } }
     static func reset() {
         lock.withLock {
-            timeouts = []
+            requests = []
             cancellations = 0
             recovered = false
         }
     }
 
-    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "device-route-probe.invalid" }
+    override class func canInit(with request: URLRequest) -> Bool {
+        ["device-route-probe.invalid", "device-route.example.ts.net", "100.64.0.23"].contains(request.url?.host)
+    }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
@@ -573,8 +635,8 @@ private final class DeviceRouteURLProtocol: URLProtocol {
             body = #"{"ok":true,"version":"test"}"#
         case "/api/diagnostics/tailscale-path":
             let shouldWait = Self.lock.withLock {
-                Self.timeouts.append(request.timeoutInterval)
-                waitingForCancellation = Self.timeouts.count != 3 && !Self.recovered
+                Self.requests.append(request)
+                waitingForCancellation = Self.requests.count != 3 && !Self.recovered
                 return waitingForCancellation
             }
             if shouldWait { return }

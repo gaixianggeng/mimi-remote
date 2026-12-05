@@ -57,7 +57,7 @@ struct DeviceConnectionPresentation {
 }
 
 enum DeviceRouteProbeState: Equatable {
-    case fallback(ConnectionProbeScope)
+    case fallback(ConnectionProbeScope, endpoint: String)
     case tailcat(ConnectionProbeScope, connected: Bool)
 }
 
@@ -276,6 +276,7 @@ final class ConnectionSettingsDraft: ObservableObject {
     private var routeProbeTask: Task<Void, Never>?
     @Published private var manualRouteProbeScope: ConnectionProbeScope?
     var measuredRouteGeneration: Int?
+    var measuredRouteEndpoint: String?
     var measuredStatusRevision: UInt64?
     @Published var tailcatRouteProbe: TailcatPathDiagnostic?
     var fallbackRoutePollInterval: Duration = .seconds(30)
@@ -312,11 +313,13 @@ final class ConnectionSettingsDraft: ObservableObject {
             let probeStartedAt = ContinuousClock.now
             guard let measurement = await measure(), !Task.isCancelled else { return }
             let measuredScope: ConnectionProbeScope
+            let measuredEndpoint: String
             let measuredRevision: UInt64
             switch measurement {
             case .tailcat(let result):
                 guard let resultScope = result.scope, resultScope == ConnectionProbeScope(appStore) else { return }
                 measuredScope = resultScope
+                measuredEndpoint = appStore.connectionEndpoint
                 measuredRevision = result.statusRevision ?? revision
                 tailcatRouteProbe = result.diagnostic
             case .fallback(let result, let credentialRejection):
@@ -324,6 +327,7 @@ final class ConnectionSettingsDraft: ObservableObject {
                       revision == appStore.connectionStatusRevision else { return }
                 let recoveringRoute = fallbackRouteProbe?.succeeded != true
                     && routeProbeProfileID == scope.host.profileID && measuredRouteGeneration == scope.routeGeneration
+                    && measuredRouteEndpoint == endpoint
                 guard let verified = await appStore.reconcileDeviceGateway(
                     scope: scope, sessionStore: sessionStore, probeStartedAt: probeStartedAt,
                     needsVerification: !result.succeeded || recoveringRoute, currentCredentialRejection: credentialRejection
@@ -349,10 +353,12 @@ final class ConnectionSettingsDraft: ObservableObject {
                 default: fallbackRouteProbe = sample
                 }
                 measuredScope = scope
+                measuredEndpoint = verified.endpoint
                 measuredRevision = verified.revision
             }
             routeProbeProfileID = appStore.activeConnectionProfileID
             measuredRouteGeneration = measuredScope.routeGeneration
+            measuredRouteEndpoint = measuredEndpoint
             measuredStatusRevision = measuredRevision
         }
         routeProbeTask = task

@@ -389,8 +389,8 @@ struct InitialConnectionSettingsSections: View {
             guard !devicePresentation.isConnecting, appStore.tailcatExperimentEndpoint != nil else { return nil }
             return .tailcat(scope, connected: appStore.connectionStatus.isConnected)
         }
-        // 普通线路不因状态文案变化而重启轮询。
-        return deviceConnectionPhase == .settled ? .fallback(scope) : nil
+        // 预检可以在同一代次改选 IP，端点变化时立即测量新线路。
+        return deviceConnectionPhase == .settled ? .fallback(scope, endpoint: appStore.connectionEndpoint) : nil
     }
 
     private func autoRefreshTailcatRouteProbeIfNeeded() async {
@@ -522,6 +522,7 @@ struct InitialConnectionSettingsSections: View {
             && draft.routeProbeProfileID != nil
             && draft.routeProbeProfileID == appStore.activeConnectionProfileID
             && draft.measuredRouteGeneration == appStore.connectionGeneration
+            && draft.measuredRouteEndpoint == appStore.connectionEndpoint
             && (draft.measuredStatusRevision == appStore.connectionStatusRevision
                 || appStore.connectionStatus.isConnected != measuredRouteFailed)
     }
