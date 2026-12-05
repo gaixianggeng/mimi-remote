@@ -15,18 +15,6 @@ extension SessionStore {
             : openedWorkspaceSessionLibrarySessions.filter { $0.projectID == workspaceID }
     }
 
-    func availableSessionRuntimeProviders(
-        client: any SessionStoreAPIClient
-    ) async -> [String] {
-        var runtimes: [String] = []
-        for runtime in RuntimeFeatureSupport.runtimeProviders {
-            if (try? await client.runtimeChannelAvailable(runtimeProvider: runtime)) == true {
-                runtimes.append(runtime)
-            }
-        }
-        return runtimes
-    }
-
     func primarySessionRuntimeProvider(
         client: any SessionStoreAPIClient
     ) async throws -> String {

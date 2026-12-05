@@ -3064,7 +3064,7 @@ extension SessionStore {
         permissionProfilesRefreshRequestedCWD = nil
         isRefreshingPermissionProfiles = false
         runtimeCapabilityProbeHistory.retire()
-        availableRuntimeProviders = ["codex"]
+        availableRuntimeProviders = []
         runtimeChannelDiagnosticsByProvider = [:]
         threadGoalRuntimeProviders = ["codex"]
         preserveThreadPermissionRuntimeProviders = ["codex", "agy"]

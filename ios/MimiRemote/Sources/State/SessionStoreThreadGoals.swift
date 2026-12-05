@@ -34,6 +34,10 @@ struct RuntimeCapabilityProbeHistory {
         return true
     }
 
+    func hasKnownAvailability(for provider: String) -> Bool {
+        lastKnownByProvider[provider]?[.availability] != nil
+    }
+
     func isLatestAvailability(_ revision: UInt64, for provider: String) -> Bool {
         lastKnownByProvider[provider]?[.availability] == revision
     }
@@ -65,6 +69,65 @@ extension SessionStore {
     private struct RuntimeCapabilityProbe {
         let hostScope: HostScope
         let revision: UInt64
+    }
+
+    /// 会话列表允许部分通道探测失败，仍按本次探到的通道分页。
+    func availableSessionRuntimeProviders(client: any SessionStoreAPIClient) async -> [String] {
+        (try? await probeSessionRuntimeAvailability(using: client, providers: RuntimeFeatureSupport.runtimeProviders)) ?? []
+    }
+
+    func refreshCreationRuntimeAvailability(providers: [String]) async throws {
+#if DEBUG
+        guard !isDebugWorkbenchUISeedActive else { return }
+#endif
+        _ = try await probeSessionRuntimeAvailability(
+            using: clientFactory(), providers: providers, refreshConfiguration: true
+        )
+    }
+
+    /// 首屏、会话库与新建表单共用通道探测。只有明确的响应才能更新该主机的可用集合。
+    private func probeSessionRuntimeAvailability(
+        using client: any SessionStoreAPIClient,
+        providers: [String],
+        refreshConfiguration: Bool = false
+    ) async throws -> [String] {
+        let probe = beginRuntimeCapabilityProbe(hostScope: appStore.activeHostScope)
+        if refreshConfiguration {
+            // 电脑可能在配对后切换过助手。新建表单先读取完整配置，再探测原生通道健康。
+            try await appStore.activeRuntimeBundle?.refreshConfiguration()
+        }
+        var observations: [String: [RuntimeCapabilityField: Bool]] = [:]
+        var available: [String] = []
+        var firstError: Error?
+        for provider in providers {
+            guard isCurrentRuntimeCapabilityProbe(probe) else { throw CancellationError() }
+            do {
+                let supported = try await client.runtimeChannelAvailable(runtimeProvider: provider)
+                observations[provider] = [.availability: supported]
+                if supported { available.append(provider) }
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+        // 表单的空态沿用主机返回的登录或版本诊断。常规列表发现只读取可用性。
+        let diagnostics = refreshConfiguration && available.isEmpty ? await client.runtimeChannelDiagnostics() : nil
+        guard isCurrentRuntimeCapabilityProbe(probe) else { throw CancellationError() }
+        let harnessWasAvailable = isNativeHarnessDirectoryEnabled
+        applyRuntimeCapabilityObservations(observations, diagnostics: diagnostics, probe: probe)
+        if harnessWasAvailable != isNativeHarnessDirectoryEnabled {
+            updateNativeHarnessObservation()
+        }
+        if available.isEmpty, let firstError { throw firstError }
+        return available
+    }
+
+    func updateNativeHarnessObservation() {
+        if isNativeHarnessDirectoryEnabled {
+            installNativeHarnessHostEvents()
+        } else {
+            stopNativeHarnessHostEvents(onlyIfUnavailable: true)
+            stopNativeHarnessDirectory()
+        }
     }
 
     /// 聚合刷新与单通道重试共用同一套判定。未知探测不覆盖已知结果。
@@ -102,12 +165,7 @@ extension SessionStore {
         // 一个过时的重试不能借用较新请求的成功来切换页面筛选。
         guard runtimeCapabilityProbeHistory.isLatestAvailability(probe.revision, for: provider) else { return false }
         if provider == Self.nativeHarnessRuntimeProvider {
-            if available {
-                installNativeHarnessHostEvents()
-            } else {
-                stopNativeHarnessHostEvents(onlyIfUnavailable: true)
-                stopNativeHarnessDirectory()
-            }
+            updateNativeHarnessObservation()
         }
         return available
     }
@@ -143,7 +201,7 @@ extension SessionStore {
 
     private func applyRuntimeCapabilityObservations(
         _ observations: [String: [RuntimeCapabilityField: Bool]],
-        diagnostics: [String: RuntimeChannelDiagnostic],
+        diagnostics: [String: RuntimeChannelDiagnostic]? = nil,
         probe: RuntimeCapabilityProbe
     ) {
         var projections: [RuntimeCapabilityField: Set<String>] = [
@@ -174,7 +232,7 @@ extension SessionStore {
         if let providers = projections[.steer], turnSteerRuntimeProviders != providers {
             turnSteerRuntimeProviders = providers
         }
-        if runtimeCapabilityProbeHistory.acceptDiagnostics(probe.revision),
+        if let diagnostics, runtimeCapabilityProbeHistory.acceptDiagnostics(probe.revision),
            runtimeChannelDiagnosticsByProvider != diagnostics {
             runtimeChannelDiagnosticsByProvider = diagnostics
         }

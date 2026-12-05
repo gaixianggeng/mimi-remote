@@ -3,6 +3,7 @@ import SwiftUI
 /// 新会话配置独立于工作台路由实现，避免主 Shell 同时承担创建表单职责。
 struct NewSessionSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -14,6 +15,8 @@ struct NewSessionSheet: View {
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @State private var selectedWorkspaceID = ""
+    @State private var runtimeProbeError: String?
+    @State private var checkedRuntimeScope: HostScope?
     @State private var isCreating = false
     @State private var didLeaveSheetForCreation = false
     @State private var creationErrorMessage: String?
@@ -103,6 +106,21 @@ struct NewSessionSheet: View {
         .onAppear {
             synchronizeWorkspaceSelection()
             normalizeRuntimeSelection()
+        }
+        .task(id: appStore.activeHostScope) {
+            let scope = appStore.activeHostScope
+            // 从会话页直接打开表单时，工作区和设置页可能都还没有探测过通道。
+            let failure: String?
+            do {
+                let enabled = WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledRuntimesRawValue)
+                try await sessionStore.refreshCreationRuntimeAvailability(providers: enabled.map(\.runtimeProvider))
+                failure = nil
+            } catch {
+                failure = UserFacingError(error).message
+            }
+            guard !Task.isCancelled, scope == appStore.activeHostScope else { return }
+            runtimeProbeError = failure
+            checkedRuntimeScope = scope
         }
         .onChange(of: sessionStore.sidebarProjects.map(\.id)) { _, _ in
             synchronizeWorkspaceSelection()
@@ -216,12 +234,14 @@ struct NewSessionSheet: View {
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("newSession.runtime")
+            } else if checkedRuntimeScope != appStore.activeHostScope {
+                ProgressView()
             } else {
-                Label(unavailableRuntimeMessage, systemImage: "exclamationmark.triangle")
+                Label(runtimeProbeError ?? unavailableRuntimeMessage, systemImage: "exclamationmark.triangle")
                     .font(themeStore.uiFont(.callout, weight: .medium))
                     .foregroundStyle(tokens.warning)
                     .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("newSession.runtimeUnavailable")
+                    .accessibilityIdentifier(runtimeProbeError == nil ? "newSession.runtimeUnavailable" : "newSession.runtimeProbeError")
             }
 
             Text(L10n.text("ui.cannot_be_switched_during_runtime_after_creation"))

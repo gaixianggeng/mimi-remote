@@ -91,24 +91,14 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         )
     }
 
-    /// 主机一个通道都没上报时，codex 作为兜底项仍然可选，选择器不会空。
-    ///
-    /// 这是"能力尚未到达"的正常态（首屏早于探测完成），不能让用户看到空列表
-    /// 或未选中态。
-    func testCodexRemainsFallbackWhenNoChannelIsReported() {
+    func testNoAvailableChannelKeepsBrowsePlaceholderButDisablesCreation() {
         let state = WorkspaceRuntimeSelectionState()
 
         XCTAssertEqual(
-            state.resolvedRuntime(
-                preferredRuntime: .claude,
-                availableRuntimeProviders: []
-            ),
+            state.resolvedRuntime(preferredRuntime: .claude, availableRuntimeProviders: []),
             .codex
         )
-        XCTAssertEqual(
-            WorkspaceSessionRuntimeChoice.available(runtimeProviders: []),
-            [.codex]
-        )
+        XCTAssertTrue(WorkspaceSessionRuntimeChoice.available(runtimeProviders: []).isEmpty)
     }
 
     func testWorkspaceManualChoiceSurvivesCapabilityRefreshUntilPreferenceChanges() {
@@ -509,16 +499,16 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             [.codex, .claude]
         )
 
-        // 当用户只开启了 Claude 且主机尚未上报通道时，兜底项应为首个已开启模型 Claude，且其可用性为 true。
+        // 本机开关不能把主机尚未确认的通道变为可用。
         let enabledOnlyClaude: Set<WorkspaceSessionRuntimeChoice> = [.claude]
         XCTAssertEqual(
             WorkspaceSessionRuntimeChoice.available(
                 runtimeProviders: [],
                 enabledRuntimes: enabledOnlyClaude
             ),
-            [.claude]
+            []
         )
-        XCTAssertTrue(
+        XCTAssertFalse(
             WorkspaceSessionRuntimeChoice.claude.isAvailable(
                 in: [],
                 enabledRuntimes: enabledOnlyClaude

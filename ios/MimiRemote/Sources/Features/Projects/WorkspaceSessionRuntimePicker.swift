@@ -146,42 +146,19 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 该 runtime 现在是否可选。
-    ///
-    /// 先按用户在「模型设置」中打开的通道过滤；在已开启的模型里：
-    /// 若主机一个通道都没报可用，则回退到首个已启用模型（优先 codex），避免选择器变成空列表。
-    /// 主机已上报通道时，只返回已启用且实际可用的交集；空集合用于阻止新建不可用通道的会话。
-    /// 工作区展示的兜底由 WorkspaceRuntimeSelectionState 保留，不向创建入口提供虚假的可用项。
+    /// 创建入口只能使用本机已启用、且当前主机已探测可用的通道。
     static func available(
         runtimeProviders: Set<String>,
         enabledRuntimes: Set<Self> = Set(allCases)
     ) -> [Self] {
-        let enabledOrdered = allCases.filter { enabledRuntimes.contains($0) }
-        let candidates = enabledOrdered.isEmpty ? allCases : enabledOrdered
-        return candidates.filter {
-            isAvailable($0, in: runtimeProviders, enabledCandidates: candidates)
-        }
+        allCases.filter { $0.isAvailable(in: runtimeProviders, enabledRuntimes: enabledRuntimes) }
     }
 
     func isAvailable(
         in runtimeProviders: Set<String>,
         enabledRuntimes: Set<Self> = Set(allCases)
     ) -> Bool {
-        let enabledOrdered = Self.allCases.filter { enabledRuntimes.contains($0) }
-        let candidates = enabledOrdered.isEmpty ? Self.allCases : enabledOrdered
-        guard candidates.contains(self) else { return false }
-        return Self.isAvailable(self, in: runtimeProviders, enabledCandidates: candidates)
-    }
-
-    private static func isAvailable(
-        _ choice: Self,
-        in runtimeProviders: Set<String>,
-        enabledCandidates: [Self]
-    ) -> Bool {
-        if runtimeProviders.isEmpty {
-            return choice == (enabledCandidates.first ?? .codex)
-        }
-        return runtimeProviders.contains(choice.runtimeProvider)
+        (enabledRuntimes.isEmpty || enabledRuntimes.contains(self)) && runtimeProviders.contains(runtimeProvider)
     }
 
     /// 选择器出现时静默重探暂不可用的 Runtime：回前台换代窗口里没探成的通道，

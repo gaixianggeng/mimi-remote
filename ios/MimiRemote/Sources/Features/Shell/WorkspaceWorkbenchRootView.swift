@@ -14,6 +14,8 @@ struct WorkspaceRuntimeSelectionState {
         enabledRuntimes: Set<WorkspaceSessionRuntimeChoice> = Set(WorkspaceSessionRuntimeChoice.allCases)
     ) -> WorkspaceSessionRuntimeChoice {
         let enabledOrder = WorkspaceSessionRuntimeChoice.allCases.filter { enabledRuntimes.contains($0) }
+        // 尚无可用项时沿用工作区的展示位置。创建入口仍只接受探测成功的通道。
+        guard !availableRuntimeProviders.isEmpty else { return enabledOrder.first ?? .codex }
         let effectiveEnabled = Set(enabledOrder.isEmpty ? [.codex] : enabledOrder)
         let effectivePreferred = effectiveEnabled.contains(preferredRuntime)
             ? preferredRuntime

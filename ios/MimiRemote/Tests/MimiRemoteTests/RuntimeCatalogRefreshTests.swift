@@ -5,6 +5,58 @@ import XCTest
 /// 不能把可用通道标成不可用（#777），也不能让菜单落到内置兜底（#778）。
 @MainActor
 final class RuntimeCatalogRefreshTests: XCTestCase {
+    func testDirectCreationUsesOnlyAvailableRuntimeWithoutOpeningWorkspace() async throws {
+        let project = makeProject(id: "only-runtime")
+        for choice in [WorkspaceSessionRuntimeChoice.deepseek, .claude, .agy] {
+            let client = MockSessionStoreClient(
+                projects: [project], sessions: [], runtimeChannelAvailability: [choice.runtimeProvider: true]
+            )
+            let store = makeStore(client: client)
+            XCTAssertTrue(store.availableRuntimeProviders.isEmpty)
+            let enabled = WorkspaceSessionRuntimeChoice.enabledRuntimes(
+                from: WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
+            )
+
+            try await store.refreshCreationRuntimeAvailability(providers: enabled.map(\.runtimeProvider))
+            let choices = WorkspaceSessionRuntimeChoice.available(
+                runtimeProviders: store.availableRuntimeProviders, enabledRuntimes: Set(enabled)
+            )
+            XCTAssertEqual(choices, [choice])
+            let selected = try XCTUnwrap(choices.first)
+            await store.startNewSession(in: project, runtimeProvider: selected.runtimeProvider)
+            XCTAssertEqual(store.selectedSession?.runtimeProvider, choice.runtimeProvider)
+        }
+    }
+
+    func testWorkspaceUsesDiscoveredRuntimeWhenPreferredCodexIsDisabled() async throws {
+        let client = MockSessionStoreClient(projects: [], sessions: [], runtimeChannelAvailability: ["deepseek": true])
+        let store = makeStore(client: client)
+        let primary = try await store.primarySessionRuntimeProvider(client: client)
+        XCTAssertEqual(primary, "deepseek")
+        XCTAssertEqual(store.availableRuntimeProviders, ["deepseek"])
+
+        let state = WorkspaceRuntimeSelectionState(manualRuntime: .codex)
+        XCTAssertEqual(state.resolvedBrowseScope(
+            preferredRuntime: .codex, defaultShowAllRuntimes: false, availableRuntimeProviders: store.availableRuntimeProviders
+        ), .single(.deepseek))
+    }
+
+    func testCreationProbeDistinguishesNoAvailableRuntimeFromFailedProbe() async throws {
+        let client = MockSessionStoreClient(projects: [], sessions: [], runtimeChannelAvailability: [:])
+        let store = makeStore(client: client)
+        let providers = RuntimeFeatureSupport.runtimeProviders
+        try await store.refreshCreationRuntimeAvailability(providers: providers)
+        XCTAssertTrue(WorkspaceSessionRuntimeChoice.available(runtimeProviders: store.availableRuntimeProviders).isEmpty)
+
+        client.runtimeChannelErrors = ["deepseek"]
+        do {
+            try await store.refreshCreationRuntimeAvailability(providers: providers)
+            XCTFail("探测失败不能当作所有通道已确认关闭")
+        } catch {
+            XCTAssertTrue(store.availableRuntimeProviders.isEmpty)
+        }
+    }
+
     func testThrowingProbeKeepsPreviouslyAvailableRuntime() async {
         let client = MockSessionStoreClient(
             projects: [], sessions: [],
@@ -224,7 +276,7 @@ final class RuntimeCatalogRefreshTests: XCTestCase {
             probed.append($0)
             return false
         }
-        XCTAssertEqual(probed, [.claude, .agy, .deepseek], "空集合时 Codex 是兜底可用项，不需要重探")
+        XCTAssertEqual(probed, WorkspaceSessionRuntimeChoice.allCases)
     }
 
     func testRuntimeMissingFromAggregateIsFilledByTargetedFetch() async {

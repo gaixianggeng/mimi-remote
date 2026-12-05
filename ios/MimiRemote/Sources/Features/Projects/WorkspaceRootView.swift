@@ -430,7 +430,8 @@ struct WorkspaceRootView: View {
         let sessionRefreshScope = WorkspaceSessionRefreshScope(
             presentationKey: selectedSessionPresentationKey,
             needsInitialLoad: selectedSessionPresentationKey.map {
-                runtimeSessionPagesByKey[$0]?.hasLoadedFirstPage != true
+                // 浏览占位不能发起 Codex 列表请求；等当前电脑确认通道后再加载。
+                sessionStore.isRuntimeAvailable($0.runtimeProvider) && runtimeSessionPagesByKey[$0]?.hasLoadedFirstPage != true
             } ?? false,
             hasNoConfiguredHost: isInNoHostEmptyState
         )
@@ -504,8 +505,8 @@ struct WorkspaceRootView: View {
             // 当前 Profile 一旦成为唯一匹配，就应立即恢复旧版自定义图标值。
             migrateLegacyWorkspaceAppearance()
         }
-        .task(id: isInNoHostEmptyState) {
-            guard !isInNoHostEmptyState else { return }
+        .task(id: catalogRefreshScope) {
+            guard !catalogRefreshScope.hasNoConfiguredHost, !catalogRefreshScope.credentialsSuspended else { return }
             // 两个新建入口先稳定渲染；Claude 通道能力独立在后台刷新，不能让网络往返
             // 决定按钮何时才出现在布局里。
             await sessionStore.refreshAppServerModelOptions()
@@ -550,7 +551,7 @@ struct WorkspaceRootView: View {
         .task(id: neighborPrefetchScope) {
             // 「全部」视图每切一个工作区都会并发请求多个运行时；不预先拉取左右相邻工作区，
             // 避免首屏进入或紧接着下拉刷新时消耗网关 thread/list 预算。
-            guard !isInNoHostEmptyState, !browseScope.isAll else { return }
+            guard !isInNoHostEmptyState, neighborPrefetchScope != nil else { return }
             // 当前页优先：等它自己的 task 先占住 single-flight，再补相邻页。
             for project in neighborWorkspaceProjects {
                 guard !Task.isCancelled else { return }
@@ -1422,8 +1423,9 @@ struct WorkspaceRootView: View {
             .map { projects[$0] }
     }
 
-    private var neighborPrefetchScope: String {
-        (
+    private var neighborPrefetchScope: String? {
+        guard !browseScope.isAll, sessionStore.isRuntimeAvailable(selectedSingleRuntime.runtimeProvider) else { return nil }
+        return (
             [appStore.activeHostScope.profileID,
              appStore.hasNoConfiguredHost ? "no-host" : "host",
              browseScope.id,
