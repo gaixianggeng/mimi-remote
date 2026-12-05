@@ -103,13 +103,11 @@ extension AppStore {
 
     func verifyPreflightCandidate(
         endpoint: String, route: ActiveConnectionRoute, token: String,
-        timeout: TimeInterval, identityTimeout: TimeInterval, retryTransient: Bool,
-        scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot,
-        probe: ConnectionRouteProbe, versionProbe: ConnectionRouteVersionProbe?
+        timeout: TimeInterval, retryTransient: Bool, scope: ConnectionProbeScope, snapshot: ConnectionProbeSnapshot
     ) async throws {
         let profile = activeConnectionProfile
         let identityProbe = route != .local && Self.normalizedInstallationID(profile?.installationID) != nil
-            ? versionProbe : nil
+            ? routeVersionProbe : nil
         try await StartupConnectionRecovery.attempt(retryWhen: { error in
             guard retryTransient, scope.canVerify(self),
                   connectionStatusRevision == snapshot.revision &+ 1,
@@ -118,8 +116,8 @@ extension AppStore {
         }) {
             guard scope.canVerify(self) else { throw CancellationError() }
             // 网关和安装身份各自从同一候选读取。网关错误仍优先，二者都通过后才更新档案。
-            async let candidateVersion = identityProbe?(endpoint, token, identityTimeout)
-            try await probe(endpoint, token, timeout)
+            async let candidateVersion = identityProbe?(endpoint, token, routeProbeTimeout)
+            try await routeProbe(endpoint, token, timeout)
             let version = try await candidateVersion
             try Task.checkCancellation()
             guard scope.canVerify(self) else { throw CancellationError() }
@@ -127,6 +125,52 @@ extension AppStore {
                 try validateConnectionCandidateIdentityAndRefreshHostMetadata(version: version, profile: profile)
             }
         }
+    }
+
+    /// 设备页优先使用当前会话和已鉴权网关的证据。返回实测结果所属的状态版本，丢弃迟到的结果。
+    func reconcileDeviceGateway(
+        scope: ConnectionProbeScope, sessionStore: SessionStore?, needsVerification: Bool
+    ) async -> UInt64? {
+        guard isConfigured, connectionStatus != .testing, needsVerification || !connectionStatus.isConnected else {
+            return connectionStatusRevision
+        }
+        let snapshot = captureConnectionProbeSnapshot()
+        let endpoint = connectionEndpoint
+        do {
+            // 只验证正在展示的端点，短连接失败不能改选线路或退役正在工作的会话。
+            try await verifyPreflightCandidate(
+                endpoint: endpoint, route: activeConnectionRoute, token: token,
+                timeout: routeProbeTimeout, retryTransient: false, scope: scope, snapshot: snapshot
+            )
+            guard !Task.isCancelled, scope.canVerify(self), endpoint == connectionEndpoint,
+                  snapshot.revision == connectionStatusRevision else { return nil }
+            if !connectionStatus.isConnected {
+                connectionStatus = .connected(activeConnectionRoute.statusTitle)
+                lastError = nil
+            }
+        } catch {
+            guard scope.canVerify(self), endpoint == connectionEndpoint,
+                  !Self.isConnectionProbeCancellation(error) else { return nil }
+            if acceptsCredentialInvalidation(error) {
+                resetConnectionRoute()
+                markCredentialsInvalid()
+                return nil
+            }
+            // 同一端点的身份检查失败，仍按预检规则弃用该线路。普通握手失败保留会话运行时。
+            if error is ConnectionProfileError || error is ProtocolCompatibilityError {
+                resetConnectionRoute()
+            } else {
+                guard snapshot.revision == connectionStatusRevision else { return nil }
+                if let sessionStore, sessionStore.connectedHostScope == scope.host,
+                   sessionStore.webSocketStatus == .connected, sessionStore.webSocket != nil,
+                   isCurrentCredentialFingerprint(sessionStore.connectedCredentialFingerprint) {
+                    return connectionStatusRevision
+                }
+            }
+            connectionStatus = .failed(error.localizedDescription)
+            lastError = error.localizedDescription
+        }
+        return connectionStatusRevision
     }
 
     func testConnection(

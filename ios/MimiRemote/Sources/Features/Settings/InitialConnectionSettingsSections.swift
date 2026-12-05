@@ -188,6 +188,7 @@ struct InitialConnectionSettingsSections: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.layoutDirection) private var layoutDirection
+    @State private var manualRouteRefresh: Task<Void, Never>?
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.deviceConnectionPhase) private var deviceConnectionPhase
     @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
@@ -388,7 +389,7 @@ struct InitialConnectionSettingsSections: View {
             guard !devicePresentation.isConnecting, appStore.tailcatExperimentEndpoint != nil else { return nil }
             return .tailcat(scope, connected: appStore.connectionStatus.isConnected)
         }
-        // 普通线路恢复时会自行进入 testing；只有页面、主机或凭据变化才取消测量。
+        // 普通线路不因状态文案变化而重启轮询。
         return deviceConnectionPhase == .settled ? .fallback(scope) : nil
     }
 
@@ -411,7 +412,7 @@ struct InitialConnectionSettingsSections: View {
                 .task(id: automaticRouteProbeState) {
                     switch automaticRouteProbeState {
                     case .fallback:
-                        await preflightConnectionIfNeeded()
+                        sessionStore.lastPairingLinkRoute = nil
                         await FallbackRouteProbe.pollWhileVisible {
                             await refreshRouteProbe()
                         }
@@ -420,6 +421,10 @@ struct InitialConnectionSettingsSections: View {
                     case nil:
                         break
                     }
+                }
+                .onDisappear { manualRouteRefresh?.cancel() }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase != .active { manualRouteRefresh?.cancel() }
                 }
             otherComputersSection(model.others, ownsPresentation: false)
         } else if !model.others.isEmpty {
@@ -504,10 +509,10 @@ struct InitialConnectionSettingsSections: View {
         RouteStatusRow(
             value: devicePresentation.pendingRouteTitle ?? routeProbeSummary,
             isFailed: !devicePresentation.isConnecting && routeProbeFailed,
-            isBusy: !devicePresentation.isConnecting && draft.isProbingRoute,
+            isBusy: !devicePresentation.isConnecting && draft.isManuallyProbingRoute,
             isEnabled: appStore.isConfigured && !devicePresentation.isConnecting
         ) {
-            Task { await refreshRouteProbe(reconnectIfNeeded: true) }
+            manualRouteRefresh = Task { await refreshRouteProbe(reconnectIfNeeded: true) }
         }
     }
 
@@ -552,7 +557,7 @@ struct InitialConnectionSettingsSections: View {
     /// Tailcat 走 disco-ping + health 计时（controller 持久化历史）；
     /// 回退线路走 tailscaleNetworkPath + 同样的 health 计时，两边口径一致。
     private func refreshRouteProbe(reconnectIfNeeded: Bool = false) async {
-        await draft.runRouteProbe(appStore: appStore, manual: reconnectIfNeeded) {
+        await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore, manual: reconnectIfNeeded) {
             if appStore.isTailcatExperimentModeEnabled {
                 return await tailcatController.refreshPathDiagnostic(
                     appStore: appStore,

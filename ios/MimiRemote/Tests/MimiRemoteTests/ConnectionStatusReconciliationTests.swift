@@ -135,13 +135,39 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         await gate.finish(true)
         await first.value
         await second.value
-        XCTAssertFalse(draft.isProbingRoute)
+        XCTAssertNil(draft.activeRouteProbeID)
         XCTAssertEqual(draft.fallbackRouteProbe?.httpMillis, 20)
         XCTAssertEqual(draft.measuredRouteGeneration, store.connectionGeneration)
     }
 
+    func testReturningDeviceCanRemeasureWhileCancelledManualRefreshFinishes() async throws {
+        let app = try makeConnectedLANStore()
+        let draft = ConnectionSettingsDraft()
+        let gate = TailcatLocalProbeGate()
+        let manual = Task {
+            await draft.runRouteProbe(appStore: app, manual: true) {
+                _ = await gate.probe()
+                return nil
+            }
+        }
+        await gate.waitForProbe()
+        manual.cancel()
+        let automatic = Task {
+            await draft.runRouteProbe(appStore: app) {
+                .fallback(FallbackRouteProbe(
+                    checkedAt: Date(), pathKind: .direct, relayRegion: nil, httpMillis: 9, failureMessage: nil
+                ))
+            }
+        }
+        try await waitUntil { !draft.isManuallyProbingRoute }
+        await gate.finish(true)
+        await manual.value
+        await automatic.value
+        XCTAssertEqual(draft.fallbackRouteProbe?.httpMillis, 9)
+    }
+
     func testVisibleDeviceRechecksFallbackRouteAfterAgentStops() async throws {
-        let store = try makeConnectedLANStore()
+        let store = try makeConnectedLANStore { _, _, _ in throw URLError(.cannotConnectToHost) }
         let sessionStore = SessionStore(
             appStore: store, conversationStore: ConversationStore(), logStore: LogStore(),
             networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
@@ -210,10 +236,70 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertFalse(store.connectionStatus.isConnected, "health 成功并不能证明网关已连上")
         gatewayAvailable = true
         await refresh(failureMessage: nil)
-        XCTAssertEqual(gatewayChecks, 2)
+        XCTAssertEqual(gatewayChecks, 3)
         XCTAssertTrue(store.connectionStatus.isConnected)
         XCTAssertNil(store.lastError)
         XCTAssertEqual(draft.fallbackRouteProbe?.httpMillis, 4)
+    }
+
+    func testFallbackTimeoutAndFailedGatewayRecoveryKeepWorkingSession() async throws {
+        var gatewayChecks = 0
+        let app = try makeConnectedLANStore { _, _, _ in
+            gatewayChecks += 1
+            throw URLError(.timedOut)
+        }
+        let socket = MockWebSocketClient()
+        let sessions = SessionStore(
+            appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+            webSocketFactory: { socket }, networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        let session = makeSession(id: "running", projectID: "project", title: "Test", status: "running", source: "codex")
+        sessions.connectWebSocket(session)
+        socket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: sessions)
+        let bundle = app.runtimeBundle(endpoint: app.connectionEndpoint, token: app.token)
+        let revision = app.connectionStatusRevision
+
+        let draft = ConnectionSettingsDraft()
+        for recovered in [false, true] {
+            let config = URLSessionConfiguration.ephemeral
+            config.protocolClasses = recovered
+                ? [StubHealthURLProtocol.self, TailcatUnavailableHealthURLProtocol.self]
+                : [TimedOutHealthURLProtocol.self]
+            let transport = URLSession(configuration: config)
+            defer { transport.invalidateAndCancel() }
+            let client = AgentAPIClient(endpoint: app.connectionEndpoint, token: app.token, session: transport)
+            await draft.runRouteProbe(appStore: app, sessionStore: sessions) {
+                await FallbackRouteProbe.measure(using: client, appStore: app).map(DeviceRouteMeasurement.fallback)
+            }
+            XCTAssertEqual(draft.fallbackRouteProbe?.succeeded, recovered)
+            XCTAssertEqual(app.connectionStatusRevision, revision)
+            XCTAssertTrue(app.connectionStatus.isConnected)
+            XCTAssertNil(app.lastError)
+            XCTAssertTrue(app.activeRuntimeBundle === bundle)
+        }
+        XCTAssertEqual(gatewayChecks, 2)
+        let original = try XCTUnwrap(sessions.readyWebSocket(for: session))
+        XCTAssertTrue(original.sendInput("still connected", clientMessageID: nil))
+        XCTAssertEqual(socket.sentInputs.map(\.text), ["still connected"])
+        XCTAssertEqual(socket.connectedSessionIDs, [session.id])
+        XCTAssertEqual(socket.disconnectCallCount, 0)
+    }
+
+    func testFailedHealthCheckKeepsConnectionWhenGatewayVerifies() async throws {
+        var gatewayChecks = 0
+        let app = try makeConnectedLANStore { _, _, _ in gatewayChecks += 1 }
+        let draft = ConnectionSettingsDraft()
+        await draft.runRouteProbe(appStore: app) {
+            .fallback(FallbackRouteProbe(
+                checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: nil,
+                failureMessage: URLError(.timedOut).localizedDescription
+            ))
+        }
+        XCTAssertEqual(gatewayChecks, 1)
+        XCTAssertTrue(app.connectionStatus.isConnected)
+        XCTAssertNil(app.lastError)
+        XCTAssertEqual(draft.fallbackRouteProbe?.succeeded, false)
     }
 
     func testLateFallbackFailurePreservesNewerConnectionStatus() async {
@@ -1076,6 +1162,13 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
     }
+}
+
+private final class TimedOutHealthURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.timedOut)) }
+    override func stopLoading() {}
 }
 
 private final class StubHealthURLProtocol: URLProtocol {

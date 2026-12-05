@@ -11,6 +11,109 @@ final class ConnectionSettingsSnapshotTests: SimplifiedChineseSnapshotTestCase {
         try SnapshotTestEnvironment.requireFixedSimulator()
     }
 
+    func testDevicePageRouteRefreshFollowsVisibilityAndScenePhase() async throws {
+        let profile = ConnectionProfile(
+            id: "route-test", displayName: "Mac", endpoint: "https://device-route-probe.invalid",
+            lastSuccessfulAt: nil, connectionRoute: .lan
+        )
+        DeviceRouteURLProtocol.reset()
+        URLProtocol.registerClass(DeviceRouteURLProtocol.self)
+        defer { URLProtocol.unregisterClass(DeviceRouteURLProtocol.self) }
+        let fixture = makeFixture(profiles: [profile], connectionStatus: .connected("LAN"))
+        let navigation = SettingsNavigationState()
+        let page = ConnectionSettingsView(
+            qrScannerPresentation: fixture.qrScannerPresentation, navigation: navigation, isDevicesTab: true
+        )
+        .defaultAppStorage(fixture.defaults)
+        .environmentObject(fixture.appStore)
+        .environmentObject(fixture.sessionStore)
+        .environmentObject(fixture.themeStore)
+        .environmentObject(fixture.tailcatController)
+        .environmentObject(fixture.lockScreenApprovalStore)
+        .environmentObject(ManagedConnectionEntitlementStore(
+            storeKit: LiveManagedConnectionStoreKitClient(), entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
+        ))
+        func root(_ phase: ScenePhase) -> AnyView {
+            AnyView(page.environment(\.scenePhase, phase))
+        }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive } ?? scenes.first)
+        let previousWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: root(.active))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+        }
+        func waitFor(_ description: String, _ condition: () -> Bool) async throws {
+            let deadline = ContinuousClock.now + .seconds(3)
+            while !condition(), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertTrue(condition(), description)
+        }
+
+        try await waitFor("进入设备页立即静默测量") {
+            window.layoutIfNeeded()
+            return DeviceRouteURLProtocol.started == 1 && self.routeRefreshButton(in: window) != nil
+        }
+        let row = try XCTUnwrap(routeRefreshButton(in: window))
+        XCTAssertFalse(row.accessibilityTraits.contains(.notEnabled))
+        XCTAssertTrue(row.accessibilityActivate())
+        try await waitFor("点击接管自动测量，显示手动刷新进度") {
+            DeviceRouteURLProtocol.started == 2 && DeviceRouteURLProtocol.stopped == 1
+                && navigation.connectionDraft.isManuallyProbingRoute
+                && self.routeRefreshButton(in: window)?.accessibilityTraits.contains(.notEnabled) == true
+        }
+
+        host.rootView = AnyView(EmptyView())
+        try await waitFor("离页取消手动请求") {
+            DeviceRouteURLProtocol.stopped == 2 && !navigation.connectionDraft.isManuallyProbingRoute
+        }
+        host.rootView = root(.active)
+        try await waitFor("返回设备页重新测量") { DeviceRouteURLProtocol.started == 3 }
+        host.rootView = AnyView(EmptyView())
+        try await waitFor("离页取消在途轮询") { DeviceRouteURLProtocol.stopped == 3 }
+        host.rootView = root(.active)
+        try await waitFor("再次进入设备页立即测量") { DeviceRouteURLProtocol.started == 4 }
+        host.rootView = root(.background)
+        try await waitFor("后台取消在途轮询") { DeviceRouteURLProtocol.stopped == 4 }
+        XCTAssertNil(navigation.connectionDraft.fallbackRouteProbe)
+        host.rootView = root(.active)
+        try await waitFor("回前台立即取得新线路结果") {
+            DeviceRouteURLProtocol.started == 5 && navigation.connectionDraft.fallbackRouteProbe?.pathKind == .direct
+        }
+        XCTAssertEqual(DeviceRouteURLProtocol.timeout, 5)
+        XCTAssertTrue(fixture.appStore.connectionStatus.isConnected)
+    }
+
+    private func routeRefreshButton(in root: UIView) -> NSObject? {
+        var visited = Set<ObjectIdentifier>()
+        func find(_ object: NSObject) -> NSObject? {
+            guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+            if (object as? UIAccessibilityIdentification)?.accessibilityIdentifier == "settings.connection.refreshRoute" {
+                return object
+            }
+            for child in object.accessibilityElements ?? [] {
+                if let element = child as? NSObject, let row = find(element) { return row }
+            }
+            let count = object.accessibilityElementCount()
+            if count > 0 && count != NSNotFound {
+                for index in 0..<count {
+                    if let child = object.accessibilityElement(at: index) as? NSObject, let row = find(child) { return row }
+                }
+            }
+            for child in (object as? UIView)?.subviews ?? [] {
+                if let row = find(child) { return row }
+            }
+            return nil
+        }
+        return find(root)
+    }
+
     func testUnconfiguredConnectionSettingsOnCompactWidth() {
         assertConnectionSettings(
             profiles: [],
@@ -381,4 +484,51 @@ private struct Fixture {
     let tailcatController: TailcatExperimentController
     let lockScreenApprovalStore: LockScreenApprovalStore
     let qrScannerPresentation: ConnectionQRCodeScannerPresentation
+}
+
+/// 前四次线路诊断等待取消，第五次返回实测结果，测试无需依赖墙钟或真实网络。
+private final class DeviceRouteURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var timeouts: [TimeInterval] = []
+    private static var cancellations = 0
+    static var started: Int { lock.withLock { timeouts.count } }
+    static var stopped: Int { lock.withLock { cancellations } }
+    static var timeout: TimeInterval? { lock.withLock { timeouts.last } }
+    static func reset() {
+        lock.withLock {
+            timeouts = []
+            cancellations = 0
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "device-route-probe.invalid" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let body: String
+        switch request.url?.path {
+        case "/healthz":
+            body = #"{"ok":true,"version":"test"}"#
+        case "/api/diagnostics/tailscale-path":
+            let count = Self.lock.withLock {
+                Self.timeouts.append(request.timeoutInterval)
+                return Self.timeouts.count
+            }
+            guard count >= 5 else { return }
+            body = #"{"kind":"direct","observed_at":"2026-01-01T00:00:00Z"}"#
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL))
+            return
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {
+        if request.url?.path == "/api/diagnostics/tailscale-path" {
+            Self.lock.withLock { Self.cancellations += 1 }
+        }
+    }
 }

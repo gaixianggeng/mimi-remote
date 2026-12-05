@@ -42,13 +42,13 @@ final class AppStore: ObservableObject {
     private let defaults: UserDefaults
     private let tokenStore: TokenStore
     let credentialVault: HostCredentialVault
-    private let routeProbeTimeout: TimeInterval
+    let routeProbeTimeout: TimeInterval
     private let prefersLocalConnection: Bool
     private let allowsEphemeralLocalCredentialFallback: Bool
     private let localAgentProbe: LocalAgentProbe
     private let localAgentPairingClaim: LocalAgentPairingClaim
-    private let routeProbe: ConnectionRouteProbe
-    private let routeVersionProbe: ConnectionRouteVersionProbe?
+    let routeProbe: ConnectionRouteProbe
+    let routeVersionProbe: ConnectionRouteVersionProbe?
     private let agentAPISession: URLSession
     private let gatewayProbeTransportFactory: () -> CodexAppServerTransport
     /// 切换预热的候选 Bundle 使用的网关传输；nil 时走 Runtime 默认的 URLSession 传输。
@@ -1339,9 +1339,8 @@ final class AppStore: ObservableObject {
             do {
                 try await verifyPreflightCandidate(
                     endpoint: candidate.endpoint, route: candidate.route, token: token,
-                    timeout: candidate.timeout, identityTimeout: routeProbeTimeout,
-                    retryTransient: usesTailcatExperiment && !force,
-                    scope: scope, snapshot: probeSnapshot, probe: routeProbe, versionProbe: routeVersionProbe
+                    timeout: candidate.timeout, retryTransient: usesTailcatExperiment && !force,
+                    scope: scope, snapshot: probeSnapshot
                 )
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
                 // 身份校验必须先于发布 active route；否则 DNSName 被复用时会短暂连接到错误主机。
@@ -1918,7 +1917,7 @@ final class AppStore: ObservableObject {
         activeConnectionRoute = route
     }
 
-    private func resetConnectionRoute() {
+    func resetConnectionRoute() {
         activeRouteEndpoint = isTailcatExperimentModeEnabled ? tailcatExperimentEndpoint : nil
         activeConnectionRoute = isTailcatExperimentModeEnabled ? .tailcat : .configured
         resetDirectRuntime()

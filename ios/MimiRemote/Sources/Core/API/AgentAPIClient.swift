@@ -592,8 +592,8 @@ struct AgentAPIClient {
         try await request(path: "/api/diagnostics/relay", method: "GET", body: Optional<Data>.none)
     }
 
-    func tailscaleNetworkPath() async throws -> TailscaleNetworkPathResponse {
-        try await request(path: "/api/diagnostics/tailscale-path", method: "GET", body: Optional<Data>.none)
+    func tailscaleNetworkPath(timeout: TimeInterval = 20) async throws -> TailscaleNetworkPathResponse {
+        try await request(path: "/api/diagnostics/tailscale-path", method: "GET", body: Optional<Data>.none, timeout: timeout)
     }
 
     /// 请当前电脑进入托管模式并发起一次托管配对，返回与电脑端二维码相同的链接（#897）。

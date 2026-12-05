@@ -161,7 +161,7 @@ struct FallbackRouteProbe: Equatable {
         let millis = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
         // health 不带凭据；查询线路前再确认一次，切换电脑后不向旧端点发送 Token。
         guard !Task.isCancelled, scope.canVerify(appStore), endpoint == appStore.connectionEndpoint else { return nil }
-        let path = try? await client.tailscaleNetworkPath()
+        let path = try? await client.tailscaleNetworkPath(timeout: 5)
         guard !Task.isCancelled else { return nil }
         return Self(checkedAt: Date(), pathKind: path?.kind, relayRegion: path?.relayRegion,
                     httpMillis: millis, failureMessage: nil)
@@ -258,10 +258,10 @@ final class ConnectionSettingsDraft: ObservableObject {
     @Published var copiedConnectionProfileID: String?
     // 设备首页线路行的探测状态放草稿里，Section 重建或旋转都不丢。
     // 结果记着属于哪台电脑：切换后不能拿 A 的路径和延迟冒充 B 的。
-    @Published private(set) var activeRouteProbeID: UUID?
-    var isProbingRoute: Bool { activeRouteProbeID != nil }
+    private(set) var activeRouteProbeID: UUID?
+    var isManuallyProbingRoute: Bool { manualRouteProbeScope != nil }
     private var routeProbeTask: Task<Void, Never>?
-    private var manualRouteProbeScope: ConnectionProbeScope?
+    @Published private var manualRouteProbeScope: ConnectionProbeScope?
     var measuredRouteGeneration: Int?
     var measuredStatusRevision: UInt64?
     @Published var tailcatRouteProbe: TailcatPathDiagnostic?
@@ -278,12 +278,14 @@ final class ConnectionSettingsDraft: ObservableObject {
     /// 新请求排在旧操作后；被更近请求取代的等待者不会再发起测量。
     func runRouteProbe(
         appStore: AppStore,
+        sessionStore: SessionStore? = nil,
         manual: Bool = false,
         measure: @escaping @MainActor () async -> DeviceRouteMeasurement?
     ) async {
-        guard !Task.isCancelled, manual || manualRouteProbeScope?.canVerifyAfterRouteChange(appStore) != true else {
-            return
-        }
+        guard !Task.isCancelled else { return }
+        // 快速离页再返回时，已取消的手动刷新可能还在收尾，新一轮应排在它后面立即测量。
+        if !manual, routeProbeTask?.isCancelled == false,
+           manualRouteProbeScope?.canVerifyAfterRouteChange(appStore) == true { return }
         let scope = ConnectionProbeScope(appStore)
         let id = UUID()
         let previous = routeProbeTask
@@ -305,17 +307,14 @@ final class ConnectionSettingsDraft: ObservableObject {
             case .fallback(let result):
                 guard scope.canVerify(appStore), endpoint == appStore.connectionEndpoint,
                       revision == appStore.connectionStatusRevision else { return }
-                if let message = result.failureMessage, appStore.connectionStatus.isConnected {
-                    appStore.connectionStatus = .failed(message)
-                    appStore.lastError = message
-                } else if result.succeeded, appStore.isConfigured, !appStore.connectionStatus.isConnected,
-                          appStore.connectionStatus != .testing {
-                    // health 无需鉴权，恢复「已连接」仍要由原有的网关和主机身份校验决定。
-                    _ = await appStore.preflightConnection()
-                    guard !Task.isCancelled, scope.canVerify(appStore), endpoint == appStore.connectionEndpoint else { return }
-                }
+                let recoveringRoute = fallbackRouteProbe?.succeeded == false
+                    && routeProbeProfileID == scope.host.profileID && measuredRouteGeneration == scope.routeGeneration
+                guard let currentRevision = await appStore.reconcileDeviceGateway(
+                    scope: scope, sessionStore: sessionStore, needsVerification: !result.succeeded || recoveringRoute
+                ), !Task.isCancelled, scope.canVerify(appStore), endpoint == appStore.connectionEndpoint,
+                   currentRevision == appStore.connectionStatusRevision else { return }
                 measuredScope = scope
-                measuredRevision = appStore.connectionStatusRevision
+                measuredRevision = currentRevision
                 fallbackRouteProbe = result
             }
             routeProbeProfileID = appStore.activeConnectionProfileID
