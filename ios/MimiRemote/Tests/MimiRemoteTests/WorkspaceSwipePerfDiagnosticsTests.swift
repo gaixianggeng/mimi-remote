@@ -1,4 +1,7 @@
 import XCTest
+#if DEBUG
+import Combine
+#endif
 @testable import MimiRemote
 
 /// 验证 PR-1 观测基线的核心契约：
@@ -1814,6 +1817,416 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
         } else {
             XCTFail("应存在 codex 流状态")
         }
+    }
+
+    func testCodexEquivalentFirstPageCompletionUpdatesObservedPagesWithoutRepublish() async throws {
+        // 1) 完整首屏：第 1 次 1 页扫完 -> 刷新后返回相同有序 ID 但分 2 页扫完（保留旧 completion、零额外发布）
+        //    -> 识别子会话重新欠填 -> 续跑必须从 pageIndex=2 开始（而非旧值 1）。
+        let project = makeProject(id: "workspace_codex_eq_completion")
+        let roots = (0...SessionStore.initialSessionPageLimit).map { idx in
+            makeSession(
+                id: "eq_root_\(idx)",
+                projectID: project.id,
+                title: "E\(idx)",
+                status: "history",
+                source: "codex"
+            )
+        }
+        let client = MutableSessionPageClient(projects: [project], page: SessionsPage(sessions: []))
+        var refreshPass = 1
+        let gate = SharedFirstPageGate()
+        client.sessionPageHandler = { cursor in
+            let pageIndex = WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? -1
+            gate.record(cursor: cursor, pageIndex: pageIndex)
+            let currentPass = await MainActor.run { refreshPass }
+            if cursor == "eq-v2" {
+                return SessionsPage(sessions: [roots[SessionStore.initialSessionPageLimit]], nextCursor: nil, hasMore: false)
+            }
+            if currentPass == 1 {
+                return SessionsPage(
+                    sessions: Array(roots[0..<SessionStore.initialSessionPageLimit]),
+                    nextCursor: "eq-v1",
+                    hasMore: true
+                )
+            }
+            let half = SessionStore.initialSessionPageLimit / 2
+            if cursor == nil {
+                return SessionsPage(sessions: Array(roots[0..<half]), nextCursor: "eq-mid", hasMore: true)
+            }
+            return SessionsPage(
+                sessions: Array(roots[half..<SessionStore.initialSessionPageLimit]),
+                nextCursor: "eq-v2",
+                hasMore: true
+            )
+        }
+        var now = Date(timeIntervalSince1970: 1_000)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            sessionListNow: { now },
+            sessionListSleep: { _ in }
+        )
+        store.projects = [project]
+        let workspace = try XCTUnwrap(store.ensureWorkspaceForKnownProjectID(project.id))
+        let completionKey = store.workspaceSessionFirstPageKey(for: workspace)
+
+        try await store.refreshWorkspaceSessions(projectID: project.id, restartFromFirst: true, runtimeProvider: "codex")
+        let firstCompletedAt = try XCTUnwrap(store.workspaceSessionFirstPageCompletionByKey[completionKey]?.completedAt)
+        XCTAssertEqual(store.observedWorkspaceSessionFirstPageAdvancedPagesByKey[completionKey], 1)
+
+        var publishCount = 0
+        let cancellable = store.$workspaceSessionFirstPageCompletionByKey
+            .dropFirst()
+            .sink { _ in publishCount += 1 }
+        defer { cancellable.cancel() }
+
+        refreshPass = 2
+        now = Date(timeIntervalSince1970: 1_060)
+        try await store.refreshWorkspaceSessions(projectID: project.id, restartFromFirst: true, runtimeProvider: "codex")
+        XCTAssertEqual(publishCount, 0, "业务等价结果更新观测页数不得触发额外 @Published 发布")
+        XCTAssertEqual(store.workspaceSessionFirstPageCompletionByKey[completionKey]?.completedAt, firstCompletedAt)
+        XCTAssertEqual(store.workspaceSessionFirstPageCompletionByKey[completionKey]?.observedAdvancedPageCount, 1)
+        XCTAssertEqual(store.observedWorkspaceSessionFirstPageAdvancedPagesByKey[completionKey], 2)
+        XCTAssertEqual(store.sessionPageCursorByProjectID[project.id], "eq-v2")
+
+        // 模拟迟到子会话归属使已完成窗口重新欠填，应沿用最新观测页数 2 与最新游标 eq-v2。
+        store.sessions.removeAll { $0.id == "eq_root_1" }
+        store.invalidateAuthoritativeWorkspaceSessionPresentationCompletionIfNeeded(workspace: workspace)
+        XCTAssertEqual(publishCount, 1)
+        XCTAssertEqual(store.workspaceSessionFirstPageCompletionByKey[completionKey]?.continuationCursor, "eq-v2")
+        XCTAssertEqual(store.workspaceSessionFirstPageCompletionByKey[completionKey]?.observedAdvancedPageCount, 2)
+
+        let beforeResumeCount = gate.recordedRequests().count
+        try await store.ensureAuthoritativeWorkspaceSessionFirstPage(projectID: project.id)
+        let resumed = Array(gate.recordedRequests().dropFirst(beforeResumeCount))
+        XCTAssertEqual(resumed.map(\.cursor), ["eq-v2"])
+        XCTAssertEqual(resumed.map(\.pageIndex), [2], "等价刷新改为 2 页后，失效续跑必须从 pageIndex=2 继续")
+        XCTAssertEqual(store.observedWorkspaceSessionFirstPageAdvancedPagesByKey[completionKey], 3)
+
+        // 弱一致性 fastIndexed 页不得覆盖已提交权威观测页数。
+        store.recordWorkspaceSessionFirstPageCompletion(
+            workspace: workspace,
+            page: SessionsPage(sessions: [], observedAdvancedPageCount: 9),
+            consistency: .fastIndexed
+        )
+        XCTAssertEqual(store.observedWorkspaceSessionFirstPageAdvancedPagesByKey[completionKey], 3)
+
+        // 2) 欠填首屏等价结果直接续跑：2 页 -> 刷新等价 1 页（零额外发布）-> 续跑必须从 pageIndex=1 开始。
+        let underfillProject = makeProject(id: "workspace_codex_eq_underfill")
+        let underfillRoots = (0..<SessionStore.initialSessionPageLimit).map { idx in
+            makeSession(
+                id: "eq_uf_\(idx)",
+                projectID: underfillProject.id,
+                title: "U\(idx)",
+                status: "history",
+                source: "codex"
+            )
+        }
+        let samePageMeta = SessionListMeta(rawPageDisposition: "same_page_retry", retryReason: "git_ownership_pending")
+        let underfillClient = MutableSessionPageClient(projects: [underfillProject], page: SessionsPage(sessions: []))
+        var underfillPass = 1
+        let underfillGate = SharedFirstPageGate()
+        underfillClient.sessionPageHandler = { cursor in
+            let pageIndex = WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? -1
+            underfillGate.record(cursor: cursor, pageIndex: pageIndex)
+            let pass = await MainActor.run { underfillPass }
+            switch (pass, cursor) {
+            case (1, nil):
+                return SessionsPage(sessions: [underfillRoots[0]], nextCursor: "u-mid", hasMore: true)
+            case (1, "u-mid"):
+                return SessionsPage(sessions: [], nextCursor: "u-same", hasMore: true)
+            case (1, "u-same"):
+                return SessionsPage(sessions: [], nextCursor: "u-same", hasMore: true, listMeta: samePageMeta)
+            case (2, nil):
+                return SessionsPage(sessions: [underfillRoots[0]], nextCursor: "u-same", hasMore: true)
+            case (2, "u-same"):
+                return SessionsPage(sessions: [], nextCursor: "u-same", hasMore: true, listMeta: samePageMeta)
+            case (3, "u-same"):
+                return SessionsPage(sessions: Array(underfillRoots[1...]), nextCursor: nil, hasMore: false)
+            default:
+                return SessionsPage(sessions: [], nextCursor: nil, hasMore: false)
+            }
+        }
+        let underfillStore = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { underfillClient },
+            sessionListSleep: { _ in }
+        )
+        underfillStore.projects = [underfillProject]
+        let underfillWorkspace = try XCTUnwrap(underfillStore.ensureWorkspaceForKnownProjectID(underfillProject.id))
+        let underfillKey = underfillStore.workspaceSessionFirstPageKey(for: underfillWorkspace)
+
+        let ufFirst = try await underfillStore.workspaceRuntimeSessionsPage(
+            projectID: underfillProject.id, runtimeProvider: "codex", cursor: nil,
+            limit: SessionStore.initialSessionPageLimit, restartFromFirst: true, fillsPresentationWindow: true
+        )
+        XCTAssertEqual(ufFirst.observedAdvancedPageCount, 2)
+        XCTAssertEqual(underfillStore.observedWorkspaceSessionFirstPageAdvancedPagesByKey[underfillKey], 2)
+
+        var underfillPublishes = 0
+        let ufCancellable = underfillStore.$workspaceSessionFirstPageCompletionByKey
+            .dropFirst()
+            .sink { _ in underfillPublishes += 1 }
+        defer { ufCancellable.cancel() }
+
+        underfillPass = 2
+        let ufSecond = try await underfillStore.workspaceRuntimeSessionsPage(
+            projectID: underfillProject.id, runtimeProvider: "codex", cursor: nil,
+            limit: SessionStore.initialSessionPageLimit, restartFromFirst: true, fillsPresentationWindow: true
+        )
+        XCTAssertEqual(ufSecond.observedAdvancedPageCount, 1)
+        XCTAssertEqual(underfillPublishes, 0, "欠填等价结果也不得触发额外 @Published 发布")
+        XCTAssertEqual(underfillStore.observedWorkspaceSessionFirstPageAdvancedPagesByKey[underfillKey], 1)
+
+        underfillPass = 3
+        let beforeUFResume = underfillGate.recordedRequests().count
+        let ufResumed = try await underfillStore.workspaceRuntimeSessionsPage(
+            projectID: underfillProject.id, runtimeProvider: "codex", cursor: nil,
+            limit: SessionStore.initialSessionPageLimit, restartFromFirst: false, fillsPresentationWindow: true
+        )
+        let ufResumeRecords = Array(underfillGate.recordedRequests().dropFirst(beforeUFResume))
+        XCTAssertEqual(ufResumeRecords.map(\.cursor), ["u-same"])
+        XCTAssertEqual(ufResumeRecords.map(\.pageIndex), [1], "欠填等价刷新改为 1 页后，续跑必须从 pageIndex=1 继续")
+        XCTAssertEqual(ufResumed.observedAdvancedPageCount, 2)
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().activeIntervalCount, 0)
+    }
+
+    func testBackgroundGlobalAndReauthorizationSamePageRetryPageIndices() async throws {
+        let samePageMeta = SessionListMeta(rawPageDisposition: "same_page_retry", retryReason: "git_ownership_pending")
+        let advanceMeta = SessionListMeta(rawPageDisposition: "advance")
+
+        // 1) 后台受控全局发现：网关在 same_page_retry 返回指向原页的新 opaque cursor 时，
+        //    观测页索引不递增（[0, 0, 1, 1]），同时保留 4 次请求预算上限不变。
+        let globalGate = SharedFirstPageGate()
+        let globalClient = MockSessionStoreClient(
+            projects: [],
+            sessions: [],
+            controlledGlobalSessionsByRuntimeHandler: { runtime, cursor, _ in
+                guard runtime == "codex" else { return SessionsPage(sessions: []) }
+                globalGate.record(cursor: cursor, pageIndex: WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? -1)
+                switch cursor {
+                case nil:
+                    return SessionsPage(sessions: [], nextCursor: "g-tok-retry-0", hasMore: true, listMeta: samePageMeta)
+                case "g-tok-retry-0":
+                    return SessionsPage(sessions: [], nextCursor: "g-tok-page-1", hasMore: true, listMeta: advanceMeta)
+                case "g-tok-page-1":
+                    return SessionsPage(sessions: [], nextCursor: "g-tok-retry-1", hasMore: true, listMeta: samePageMeta)
+                case "g-tok-retry-1":
+                    return SessionsPage(sessions: [], nextCursor: "g-tok-page-2", hasMore: true, listMeta: advanceMeta)
+                default:
+                    return SessionsPage(sessions: [], nextCursor: nil, hasMore: false, listMeta: advanceMeta)
+                }
+            }
+        )
+        let globalStore = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { globalClient }
+        )
+        await globalStore.refreshSessionLibraryIndex()
+        let globalRecords = globalGate.recordedRequests()
+        XCTAssertEqual(
+            globalRecords.map(\.cursor),
+            [nil, "g-tok-retry-0", "g-tok-page-1", "g-tok-retry-1"],
+            "4 次请求预算上限与游标链必须保持不变"
+        )
+        XCTAssertEqual(
+            globalRecords.map(\.pageIndex),
+            [0, 0, 1, 1],
+            "same_page_retry 返回新游标时不得递增后台全局观测页索引"
+        )
+
+        // 2) 后台受控全局 cursor 失效重走首页时，观测页索引同步归零（[0, 1, 0]）。
+        let expiredGate = SharedFirstPageGate()
+        var didExpire = false
+        let expiredClient = MockSessionStoreClient(
+            projects: [],
+            sessions: [],
+            controlledGlobalSessionsByRuntimeHandler: { runtime, cursor, _ in
+                guard runtime == "codex" else { return SessionsPage(sessions: []) }
+                expiredGate.record(cursor: cursor, pageIndex: WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? -1)
+                let alreadyExpired = await MainActor.run { didExpire }
+                if cursor == nil, !alreadyExpired {
+                    return SessionsPage(sessions: [], nextCursor: "exp-c1", hasMore: true, listMeta: advanceMeta)
+                }
+                if cursor == "exp-c1" {
+                    await MainActor.run { didExpire = true }
+                    throw ControlledGlobalListCursorExpiredError()
+                }
+                return SessionsPage(sessions: [], nextCursor: nil, hasMore: false, listMeta: advanceMeta)
+            }
+        )
+        let expiredStore = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { expiredClient }
+        )
+        await expiredStore.refreshSessionLibraryIndex()
+        XCTAssertEqual(expiredGate.recordedRequests().map(\.cursor), [nil, "exp-c1", nil])
+        XCTAssertEqual(expiredGate.recordedRequests().map(\.pageIndex), [0, 1, 0])
+
+        func consumeRecordedPageIndex(previous: inout [String: Int]) -> Int? {
+            let current = WorkspaceSwipeSignpost.snapshot().rpcSentByPageIndex
+            var deltaKey: String?
+            for (key, value) in current where value == previous[key, default: 0] + 1 {
+                deltaKey = key
+            }
+            previous = current
+            return deltaKey.flatMap(Int.init)
+        }
+
+        // 3) 无 cwd 受控全局重授权扫描：same_page_retry 返回新游标不递增页索引（[0, 0, 1, 1]）。
+        let reauthProject = AgentProject(id: "proj_reauth_global_idx", name: "ReauthGlobal", path: "/tmp/proj_reauth_global_idx")
+        let globalTransport = FakeCodexAppServerTransport()
+        let globalRuntime = CodexAppServerSessionRuntime(
+            endpoint: "http://localhost:8787",
+            token: "test-token",
+            transportFactory: { globalTransport },
+            configProvider: {
+                makeDirectAppServerConfig(project: reauthProject, allowedMethods: [
+                    "initialize", "initialized", "thread/list", "thread/read", "thread/turns/list"
+                ])
+            }
+        )
+        let unlistedSession = AgentSession(
+            id: "reauth_global_target",
+            projectID: reauthProject.id,
+            project: reauthProject.name,
+            dir: "/tmp/unlisted_worktree_reauth",
+            title: "worktree",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "reauth_global_target",
+            createdAt: Date(timeIntervalSince1970: 1),
+            updatedAt: Date(timeIntervalSince1970: 2)
+        )
+        await globalRuntime.rememberForkedSession(unlistedSession)
+        let globalPageTask = Task {
+            try await globalRuntime.messagesPageFromTurnPages(
+                sessionID: unlistedSession.id, before: nil, limit: 20, loadMode: .economy,
+                projects: [reauthProject], canHydrateTurnItems: false, recoveringInterruptedTurnID: nil
+            )
+        }
+        let gInit = try await waitForFakeAppServerRequest(globalTransport, method: "initialize")
+        transportResponse(globalTransport, id: gInit.id, result: #"{"userAgent":"fake","platformFamily":"macos"}"#)
+        let gRejected = try await waitForFakeAppServerRequest(globalTransport, method: "thread/turns/list")
+        WorkspaceSwipeSignpost.resetCounters()
+        var gPrevCounts: [String: Int] = [:]
+        var gReauthCursors: [String?] = []
+        var gReauthIndices: [Int] = []
+        let gSteps: [String] = [
+            #"{"data":[],"nextCursor":"reauth-retry-0","listMeta":{"schemaVersion":1,"pageDisposition":"same_page_retry","retryReason":"git_ownership_pending"}}"#,
+            #"{"data":[],"nextCursor":"reauth-page-1","listMeta":{"schemaVersion":1,"pageDisposition":"advance"}}"#,
+            #"{"data":[],"nextCursor":"reauth-retry-1","listMeta":{"schemaVersion":1,"pageDisposition":"same_page_retry","retryReason":"git_ownership_pending"}}"#,
+            #"{"data":[{"id":"reauth_global_target"}],"nextCursor":null,"listMeta":{"schemaVersion":1,"pageDisposition":"advance"}}"#
+        ]
+        var gAfter = await globalTransport.sentMessages().count
+        transportErrorResponse(
+            globalTransport, id: gRejected.id, code: -32080,
+            message: "thread/turns/list.threadId 未由当前 gateway 连接授权"
+        )
+        for payload in gSteps {
+            let req = try await waitForFakeAppServerRequest(globalTransport, method: "thread/list", after: gAfter)
+            XCTAssertNil(req.params?.objectValue?["cwd"], "未在 allowlist 的目录应走受控全局重授权扫描")
+            gReauthCursors.append(req.params?.objectValue?["cursor"]?.stringValue)
+            gReauthIndices.append(try XCTUnwrap(consumeRecordedPageIndex(previous: &gPrevCounts)))
+            gAfter = await globalTransport.sentMessages().count
+            transportResponse(globalTransport, id: req.id, result: payload)
+        }
+        let gRetried = try await waitForFakeAppServerRequest(globalTransport, method: "thread/turns/list", after: gAfter)
+        transportResponse(globalTransport, id: gRetried.id, result: #"{"data":[],"nextCursor":null}"#)
+        _ = try await globalPageTask.value
+        await globalRuntime.shutdownForHostSwitch()
+        XCTAssertEqual(gReauthCursors, [nil, "reauth-retry-0", "reauth-page-1", "reauth-retry-1"])
+        XCTAssertEqual(gReauthIndices, [0, 0, 1, 1], "受控全局重授权扫描不得按循环轮次递增页索引")
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().rpcSentByPageIndex, ["0": 2, "1": 2])
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().activeIntervalCount, 0)
+
+        // 4) 带 cwd 目录重授权扫描：same_page_retry 同样不递增页索引（[0, 0, 1]）。
+        let scopedProject = AgentProject(id: "proj_reauth_scoped_idx", name: "ReauthScoped", path: "/tmp/proj_reauth_scoped_idx")
+        let scopedTransport = FakeCodexAppServerTransport()
+        let scopedRuntime = CodexAppServerSessionRuntime(
+            endpoint: "http://localhost:8787",
+            token: "test-token",
+            runtimeProvider: "claude",
+            transportFactory: { scopedTransport },
+            configProvider: {
+                makeDirectAppServerConfig(
+                    project: scopedProject,
+                    channels: [makeClaudeChannelMetadata(methods: [
+                        "initialize", "initialized", "thread/list", "thread/read", "thread/turns/list"
+                    ])]
+                )
+            }
+        )
+        let scopedSession = makeSession(
+            id: "reauth_scoped_target", projectID: scopedProject.id, title: "scoped",
+            status: "history", source: "claude", runtimeProvider: "claude"
+        )
+        await scopedRuntime.rememberForkedSession(scopedSession)
+        let scopedPageTask = Task {
+            try await scopedRuntime.messagesPageFromTurnPages(
+                sessionID: scopedSession.id, before: nil, limit: 20, loadMode: .economy,
+                projects: [scopedProject], canHydrateTurnItems: false, recoveringInterruptedTurnID: nil
+            )
+        }
+        let sInit = try await waitForFakeAppServerRequest(scopedTransport, method: "initialize")
+        transportResponse(scopedTransport, id: sInit.id, result: #"{"userAgent":"fake","platformFamily":"macos"}"#)
+        let sRejected = try await waitForFakeAppServerRequest(scopedTransport, method: "thread/turns/list")
+        WorkspaceSwipeSignpost.resetCounters()
+        var sPrevCounts: [String: Int] = [:]
+        var sReauthIndices: [Int] = []
+        let sSteps: [String] = [
+            #"{"data":[],"nextCursor":"scoped-retry-0","listMeta":{"schemaVersion":1,"pageDisposition":"same_page_retry","retryReason":"git_ownership_pending"}}"#,
+            #"{"data":[],"nextCursor":"scoped-page-1","listMeta":{"schemaVersion":1,"pageDisposition":"advance"}}"#,
+            #"{"data":[{"id":"reauth_scoped_target"}],"nextCursor":null,"listMeta":{"schemaVersion":1,"pageDisposition":"advance"}}"#
+        ]
+        var sAfter = await scopedTransport.sentMessages().count
+        transportErrorResponse(
+            scopedTransport, id: sRejected.id, code: -32080,
+            message: "thread/turns/list.threadId 未由当前 gateway 连接授权"
+        )
+        for payload in sSteps {
+            let req = try await waitForFakeAppServerRequest(scopedTransport, method: "thread/list", after: sAfter)
+            XCTAssertEqual(req.params?.objectValue?["cwd"]?.stringValue, scopedProject.path)
+            sReauthIndices.append(try XCTUnwrap(consumeRecordedPageIndex(previous: &sPrevCounts)))
+            sAfter = await scopedTransport.sentMessages().count
+            transportResponse(scopedTransport, id: req.id, result: payload)
+        }
+        let sRetried = try await waitForFakeAppServerRequest(scopedTransport, method: "thread/turns/list", after: sAfter)
+        transportResponse(scopedTransport, id: sRetried.id, result: #"{"data":[],"nextCursor":null}"#)
+        _ = try await scopedPageTask.value
+        await scopedRuntime.shutdownForHostSwitch()
+        XCTAssertEqual(sReauthIndices, [0, 0, 1], "目录重授权扫描遇 same_page_retry 不得递增页索引")
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().rpcSentByPageIndex, ["0": 2, "1": 1])
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().activeIntervalCount, 0)
+
+        // 5) 兼容无 listMeta 的旧版受控全局响应：游标推进 +1，未推进 +0；same_page_retry 即使游标变化仍为 +0。
+        XCTAssertEqual(
+            SessionListMeta.observedPageIndexDelta(
+                listMeta: nil, previousCursor: nil, nextCursor: "legacy-c1", hasMore: true, isControlledGlobal: true
+            ),
+            1
+        )
+        XCTAssertEqual(
+            SessionListMeta.observedPageIndexDelta(
+                listMeta: nil, previousCursor: "legacy-c1", nextCursor: "legacy-c1", hasMore: true, isControlledGlobal: true
+            ),
+            0
+        )
+        XCTAssertEqual(
+            SessionListMeta.observedPageIndexDelta(
+                listMeta: samePageMeta, previousCursor: "c0", nextCursor: "c0-rotated", hasMore: true, isControlledGlobal: true
+            ),
+            0
+        )
     }
 
     private final class SharedFirstPageGate: @unchecked Sendable {

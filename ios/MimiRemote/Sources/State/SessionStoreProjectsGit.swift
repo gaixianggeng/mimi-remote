@@ -446,6 +446,9 @@ extension SessionStore {
         if retainedWorkspaceCompletions != workspaceSessionFirstPageCompletionByKey {
             workspaceSessionFirstPageCompletionByKey = retainedWorkspaceCompletions
         }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+            $0.key.workspaceID != project.id
+        }
         sessionListRequestLineageByWorkspaceKey = sessionListRequestLineageByWorkspaceKey.filter {
             $0.key.workspaceID != project.id
         }
@@ -1233,6 +1236,9 @@ extension SessionStore {
             var cursorRestartedRuntimes: Set<String> = []
             // 4 页上限按渠道计，cursor 失效从首页重走时重新计数，重走的遍历也能走完（#792）。
             var pageCountByRuntime: [String: Int] = [:]
+            // 仅观测：各渠道下一次请求的 0-based 逻辑页索引；保留 pageCountByRuntime 作为 4 次请求预算，
+            // same_page_retry 即使网关签发指向原页的新 opaque cursor 也不递增。
+            var observedPageIndexByRuntime: [String: Int] = [:]
             // 旧 agentd 的能力缓存只跳过 Codex，其他渠道仍须独立发现。
             var pendingRuntimes = RuntimeFeatureSupport.runtimeProviders.filter {
                 $0 != "codex" || !controlledGlobalDiscoveryUnavailable
@@ -1250,7 +1256,7 @@ extension SessionStore {
                             workspaceID: "",
                             runtime: runtimeProvider,
                             mode: .background,
-                            pageIndex: pageCountByRuntime[runtimeProvider, default: 0],
+                            pageIndex: observedPageIndexByRuntime[runtimeProvider, default: 0],
                             attemptKind: .primary,
                             isRetry: false
                         )
@@ -1271,6 +1277,14 @@ extension SessionStore {
                         discoveredByRuntime[runtimeProvider, default: []].formUnion(pageSessionIDs)
                         discoveredSessions.append(contentsOf: page.sessions)
                         pageCountByRuntime[runtimeProvider, default: 0] += 1
+                        observedPageIndexByRuntime[runtimeProvider, default: 0] &+= SessionListMeta.observedPageIndexDelta(
+                            listMeta: page.listMeta,
+                            previousCursor: cursor,
+                            nextCursor: page.nextCursor,
+                            hasMore: page.hasMore,
+                            isControlledGlobal: true,
+                            observedAdvancedPageCount: page.observedAdvancedPageCount
+                        )
                         succeededRequestCount += 1
                         guard page.hasMore,
                               let nextCursor = page.nextCursor,
@@ -1295,6 +1309,7 @@ extension SessionStore {
                             // 已见的会话仍算本轮证据，撤权照旧只认完整遍历。
                             cursorsByRuntime[runtimeProvider] = nil
                             pageCountByRuntime[runtimeProvider] = 0
+                            observedPageIndexByRuntime[runtimeProvider] = 0
                             continuingRuntimes.append(runtimeProvider)
                             continue
                         }

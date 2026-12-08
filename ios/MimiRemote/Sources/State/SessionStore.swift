@@ -556,6 +556,9 @@ final class SessionStore: ObservableObject {
     var sessionListFirstPageCacheByKey: [SessionListFirstPageRequestKey: SessionListFirstPageCacheEntry] = [:]
     var sessionListRequestLineageByWorkspaceKey: [WorkspaceSessionFirstPageKey: UUID] = [:]
     @Published var workspaceSessionFirstPageCompletionByKey: [WorkspaceSessionFirstPageKey: WorkspaceSessionFirstPageCompletion] = [:]
+    /// 仅观测：各工作区首屏 cursor 链最近一次已提交成功结果累计推进的远端页数；
+    /// 独立于 `@Published` completion 存储，使业务等价结果也能更新观测页数而不触发额外发布。
+    var observedWorkspaceSessionFirstPageAdvancedPagesByKey: [WorkspaceSessionFirstPageKey: Int] = [:]
     var sessionListCooldownUntilByBudgetKey: [SessionListBudgetKey: Date] = [:]
     var sessionListReconciliationTasksByProjectID: [String: Task<Void, Never>] = [:]
     var missingRunningSessionStateByID: [SessionID: MissingRunningSessionState] = [:]

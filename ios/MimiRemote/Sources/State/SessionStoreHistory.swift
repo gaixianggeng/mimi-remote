@@ -1927,6 +1927,15 @@ extension SessionStore {
         return completion
     }
 
+    /// 仅观测：读取工作区首屏 cursor 链最近一次已提交成功结果的累计推进页数；
+    /// 优先使用独立非 `@Published` 字典（覆盖业务等价结果保留旧 completion 的分支）。
+    func observedAuthoritativeWorkspaceSessionFirstPageAdvancedPages(
+        for key: WorkspaceSessionFirstPageKey,
+        completion: WorkspaceSessionFirstPageCompletion
+    ) -> Int {
+        max(0, observedWorkspaceSessionFirstPageAdvancedPagesByKey[key] ?? completion.observedAdvancedPageCount)
+    }
+
     func recordWorkspaceSessionFirstPageCompletion(
         workspace: AgentWorkspace,
         page: SessionsPage,
@@ -1961,6 +1970,7 @@ extension SessionStore {
         let scannedSessionIDs = page.sessions.compactMap { session in
             seenSessionIDs.insert(session.id).inserted ? session.id : nil
         }
+        let resolvedObservedAdvancedPageCount = page.resolvedObservedAdvancedPageCount
         let existingCompletion = workspaceSessionFirstPageCompletionByKey[key]
         let completion: WorkspaceSessionFirstPageCompletion
         if let existingCompletion,
@@ -1983,9 +1993,14 @@ extension SessionStore {
                     && existingCompletion?.isPresentationWindowComplete == presentationWindowComplete
                     ? existingCompletion?.completedAt ?? sessionListNow()
                     : sessionListNow(),
-                observedAdvancedPageCount: page.resolvedObservedAdvancedPageCount
+                observedAdvancedPageCount: resolvedObservedAdvancedPageCount
             )
         }
+        // 仅观测页数独立更新，即使业务等价复用旧 completion 也跟随本次成功结果，不触发 @Published 发布。
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+            $0.key.hostScope == hostScope
+        }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey[key] = resolvedObservedAdvancedPageCount
         // 旧 generation 的结论永远不能再次命中；一次性构造并比较新字典，避免 filter 和
         // 下标写入分别发布，且相同 completion 不应触发 WorkspaceRoot 的观察更新。
         var nextCompletions = workspaceSessionFirstPageCompletionByKey.filter {
@@ -2024,7 +2039,10 @@ extension SessionStore {
             // 续跑时会从 sessionsByID 读取最新身份并把被补认的 child 从 root 计数中减掉。
             scannedSessionIDs: existingCompletion.scannedSessionIDs,
             completedAt: sessionListNow(),
-            observedAdvancedPageCount: existingCompletion.observedAdvancedPageCount
+            observedAdvancedPageCount: observedAuthoritativeWorkspaceSessionFirstPageAdvancedPages(
+                for: key,
+                completion: existingCompletion
+            )
         )
     }
 
@@ -2464,7 +2482,14 @@ extension SessionStore {
             ] = requestLineage
         }
         let traversalControl = SessionListFirstPageTraversalControl()
-        let priorObservedAdvancedPages = max(0, authoritativeProgress?.observedAdvancedPageCount ?? 0)
+        let completionKey = workspaceSessionFirstPageKey(
+            for: workspace,
+            hostScope: hostScope,
+            runtimeProvider: runtimeProvider
+        )
+        let priorObservedAdvancedPages = authoritativeProgress.map {
+            observedAuthoritativeWorkspaceSessionFirstPageAdvancedPages(for: completionKey, completion: $0)
+        } ?? 0
         let firstPageRPCContext = WorkspaceSwipeSignpost.derivedRPCContext(
             workspaceID: workspace.id,
             runtime: runtimeProvider,
