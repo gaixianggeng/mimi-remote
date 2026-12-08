@@ -1246,11 +1246,21 @@ extension SessionStore {
                     let hostRequestStartedAt = sessionListNow()
                     do {
                         let archiveSnapshot = archiveReconciliationSnapshot(consistency: consistency)
-                        let page = try await client.controlledGlobalSessionsPage(
-                            runtimeProvider: runtimeProvider,
-                            cursor: cursor,
-                            limit: 50
+                        let globalPageContext = WorkspaceSwipeSignpost.RPCContext(
+                            workspaceID: "",
+                            runtime: runtimeProvider,
+                            mode: .background,
+                            pageIndex: pageCountByRuntime[runtimeProvider, default: 0],
+                            attemptKind: .primary,
+                            isRetry: false
                         )
+                        let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(globalPageContext) {
+                            try await client.controlledGlobalSessionsPage(
+                                runtimeProvider: runtimeProvider,
+                                cursor: cursor,
+                                limit: 50
+                            )
+                        }
                         guard appStore.activeHostScope == hostScope,
                               appStore.connectionGeneration == generation,
                               !Task.isCancelled else { return }

@@ -81,6 +81,7 @@ enum WorkspaceSwipeSignpost {
 
     enum LogicalOutcome: String, Codable, Sendable {
         case ok
+        case partial
         case cancelled
         case failed
         case skipped
@@ -106,13 +107,19 @@ enum WorkspaceSwipeSignpost {
 
     enum RPCOutcome: String, Codable, Sendable {
         case ok
+        case localWaitCancelled = "local_wait_cancelled"
         case transportCancelled = "transport_cancelled"
         case rateLimited = "rate_limited"
         case err
     }
 
+    /// 三类取消口径：
+    /// - `pageTask`：页面/协调器任务取消（含发送前与收到响应后的取消检查）
+    /// - `localWait`：仅停止本地等待（如 Codex `cancelPendingRequest` 移除 pending 但未中止底层发送）
+    /// - `transport`：真正中止底层传输（如 `URLSession.data(for:)` 取消或离线夹具模拟传输中断）
     enum CancelLayer: String, Codable, Sendable {
         case pageTask = "page_task"
+        case localWait = "local_wait"
         case transport
     }
 
@@ -122,6 +129,9 @@ enum WorkspaceSwipeSignpost {
         case invocationSuperseded = "invocation_superseded"
         case disappear
         case hostChange = "host_change"
+        case cancelledBeforeSend = "cancelled_before_send"
+        case cancelledAfterResponse = "cancelled_after_response"
+        case localWaitCancelled = "local_wait_cancelled"
         case requestCancelled = "request_cancelled"
         case transportAborted = "transport_aborted"
     }
@@ -214,6 +224,7 @@ enum WorkspaceSwipeSignpost {
     /// 可序列化为 JSON 的性能计数器快照（供单测与 M5 UI 测试读取断言）。
     struct Snapshot: Codable, Equatable, Sendable {
         var pageActionCount = 0
+        var pageActionByKind: [String: Int] = [:]
         var pagerDragCount = 0
         var geometryTickCount = 0
         var selectionCommitCount = 0
@@ -228,6 +239,7 @@ enum WorkspaceSwipeSignpost {
         var logicalRefreshCount = 0
         var logicalRefreshSingleCount = 0
         var logicalRefreshAllCount = 0
+        var logicalRefreshOutcomeCounts: [String: Int] = [:]
 
         var refreshAttemptCount = 0
         var refreshAttemptRetryCount = 0
@@ -241,16 +253,22 @@ enum WorkspaceSwipeSignpost {
         var rpcSentAllCount = 0
         var rpcSentBackgroundCount = 0
         var rpcSentByRuntime: [String: Int] = [:]
+        var rpcSentByPageIndex: [String: Int] = [:]
         var rpcRateLimitedCount = 0
+        var rpcLocalWaitCancelledCount = 0
         var rpcTransportCancelledCount = 0
         var rpcErrorCount = 0
 
         var cancelPageTaskCount = 0
         var cancelPageTaskSingleCount = 0
         var cancelPageTaskAllCount = 0
+        var cancelLocalWaitCount = 0
+        var cancelLocalWaitSingleCount = 0
+        var cancelLocalWaitAllCount = 0
         var cancelTransportCount = 0
         var cancelTransportSingleCount = 0
         var cancelTransportAllCount = 0
+        var cancelByCause: [String: Int] = [:]
 
         var harnessWakeupFollowBatchCount = 0
         var harnessWakeupFollowNextCount = 0
@@ -304,8 +322,34 @@ enum WorkspaceSwipeSignpost {
         return next
     }
 
-    // MARK: - 运行时门控与计数器存储
+    // MARK: - 运行时门控与计数器存储（普通 Release 零锁、零计数器存储）
 
+#if DEBUG || MIMI_PERF_SIGNPOST
+    private static func isTruthy(_ raw: String?) -> Bool {
+        switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "1", "true", "yes", "on":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func defaultHighFrequencyEnabled() -> Bool {
+        let args = ProcessInfo.processInfo.arguments
+        let env = ProcessInfo.processInfo.environment
+        let isPerfFixture = args.contains("--debug-seed-perf-workspace-ui")
+            || isTruthy(env["MIMI_DEBUG_SEED_PERF_WORKSPACE_UI"])
+        let explicitSignpostOff = args.contains("--debug-perf-signpost-off")
+            || args.contains("--perf-signpost-off")
+            || env["MIMI_PERF_SIGNPOST"] == "0"
+        let explicitSignpostOn = args.contains("--debug-perf-signpost")
+            || args.contains("--perf-signpost")
+            || isTruthy(env["MIMI_PERF_SIGNPOST"])
+        return !explicitSignpostOff && (explicitSignpostOn || isPerfFixture)
+    }
+#endif
+
+#if DEBUG
     private struct Storage {
         var highFrequencyEnabled: Bool
         var countersEnabled: Bool
@@ -316,81 +360,92 @@ enum WorkspaceSwipeSignpost {
         var snapshot = Snapshot()
 
         static func makeDefault() -> Storage {
-#if DEBUG || MIMI_PERF_SIGNPOST
             let args = ProcessInfo.processInfo.arguments
             let env = ProcessInfo.processInfo.environment
             let isPerfFixture = args.contains("--debug-seed-perf-workspace-ui")
-                || isTruthy(env["MIMI_DEBUG_SEED_PERF_WORKSPACE_UI"])
-            let explicitSignpostOff = args.contains("--debug-perf-signpost-off")
-                || args.contains("--perf-signpost-off")
-                || env["MIMI_PERF_SIGNPOST"] == "0"
-            let explicitSignpostOn = args.contains("--debug-perf-signpost")
-                || args.contains("--perf-signpost")
-                || isTruthy(env["MIMI_PERF_SIGNPOST"])
-            let highFrequency = !explicitSignpostOff && (explicitSignpostOn || isPerfFixture)
-#if DEBUG
+                || WorkspaceSwipeSignpost.isTruthy(env["MIMI_DEBUG_SEED_PERF_WORKSPACE_UI"])
             let explicitCountersOff = args.contains("--debug-perf-counters-off")
                 || env["MIMI_PERF_COUNTERS"] == "0"
             let explicitCountersOn = args.contains("--debug-perf-counters")
-                || isTruthy(env["MIMI_PERF_COUNTERS"])
+                || WorkspaceSwipeSignpost.isTruthy(env["MIMI_PERF_COUNTERS"])
             let counters = !explicitCountersOff && (explicitCountersOn || isPerfFixture)
-#else
-            let counters = false
-#endif
-            return Storage(highFrequencyEnabled: highFrequency, countersEnabled: counters)
-#else
-            return Storage(highFrequencyEnabled: false, countersEnabled: false)
-#endif
+            return Storage(
+                highFrequencyEnabled: WorkspaceSwipeSignpost.defaultHighFrequencyEnabled(),
+                countersEnabled: counters
+            )
         }
-
-#if DEBUG || MIMI_PERF_SIGNPOST
-        private static func isTruthy(_ raw: String?) -> Bool {
-            switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-            case "1", "true", "yes", "on":
-                return true
-            default:
-                return false
-            }
-        }
-#endif
     }
 
     private static let storage = OSAllocatedUnfairLock(initialState: Storage.makeDefault())
+#elseif MIMI_PERF_SIGNPOST
+    private static let highFrequencyFlag = OSAllocatedUnfairLock(initialState: defaultHighFrequencyEnabled())
+#endif
 
+    @inline(__always)
+    private static func highFrequencyAndCounterFlags() -> (Bool, Bool) {
+#if DEBUG
+        storage.withLock { ($0.highFrequencyEnabled, $0.countersEnabled) }
+#elseif MIMI_PERF_SIGNPOST
+        (highFrequencyFlag.withLock { $0 }, false)
+#else
+        (false, false)
+#endif
+    }
+
+    @inline(__always)
     static var isHighFrequencyEnabled: Bool {
-#if DEBUG || MIMI_PERF_SIGNPOST
+#if DEBUG
         storage.withLock { $0.highFrequencyEnabled }
+#elseif MIMI_PERF_SIGNPOST
+        highFrequencyFlag.withLock { $0 }
 #else
         false
 #endif
     }
 
+    @inline(__always)
     static var isCountersEnabled: Bool {
+#if DEBUG
         storage.withLock { $0.countersEnabled }
+#else
+        false
+#endif
     }
 
+    @inline(__always)
     static func setHighFrequencyEnabled(_ enabled: Bool) {
-#if DEBUG || MIMI_PERF_SIGNPOST
+#if DEBUG
         storage.withLock { $0.highFrequencyEnabled = enabled }
+#elseif MIMI_PERF_SIGNPOST
+        highFrequencyFlag.withLock { $0 = enabled }
 #else
         _ = enabled
 #endif
     }
 
+    @inline(__always)
     static func setCountersEnabled(_ enabled: Bool) {
+#if DEBUG
         storage.withLock { $0.countersEnabled = enabled }
+#else
+        _ = enabled
+#endif
     }
 
+    @inline(__always)
     static func resetCounters() {
+#if DEBUG
         storage.withLock { state in
             state.activeTokens.removeAll(keepingCapacity: false)
             state.seenTokenIDs.removeAll(keepingCapacity: false)
             state.seenSignpostRawIDs.removeAll(keepingCapacity: false)
             state.snapshot = Snapshot()
         }
+#endif
     }
 
     static func snapshot() -> Snapshot {
+#if DEBUG
         storage.withLock { state in
             var copy = state.snapshot
             copy.activeIntervalCount = state.activeTokens.count
@@ -403,13 +458,19 @@ enum WorkspaceSwipeSignpost {
             copy.distinctSignpostIDCount = state.seenSignpostRawIDs.count
             return copy
         }
+#else
+        Snapshot()
+#endif
     }
 
+    @inline(__always)
     static func recordBackgroundStreamEventEmitted() {
+#if DEBUG
         storage.withLock { state in
             guard state.countersEnabled else { return }
             state.snapshot.backgroundStreamEventsEmitted &+= 1
         }
+#endif
     }
 
     // MARK: - 高频门控埋点（Release 未定义 MIMI_PERF_SIGNPOST 时零开销）
@@ -417,7 +478,7 @@ enum WorkspaceSwipeSignpost {
     @inline(__always)
     static func beginRootBody(projectCount: Int, isAll: Bool) -> IntervalToken? {
 #if DEBUG || MIMI_PERF_SIGNPOST
-        let (hfEnabled, countersEnabled) = storage.withLock { ($0.highFrequencyEnabled, $0.countersEnabled) }
+        let (hfEnabled, countersEnabled) = highFrequencyAndCounterFlags()
         guard hfEnabled || countersEnabled else { return nil }
         let emitSignpost = hfEnabled && signposter.isEnabled
         guard emitSignpost || countersEnabled else { return nil }
@@ -439,11 +500,13 @@ enum WorkspaceSwipeSignpost {
     @inline(__always)
     static func recordGeometryTick(_ pagePosition: Double?) {
 #if DEBUG || MIMI_PERF_SIGNPOST
-        let (hfEnabled, countersEnabled) = storage.withLock { ($0.highFrequencyEnabled, $0.countersEnabled) }
+        let (hfEnabled, countersEnabled) = highFrequencyAndCounterFlags()
         guard hfEnabled || countersEnabled else { return }
+#if DEBUG
         if countersEnabled {
             storage.withLock { $0.snapshot.geometryTickCount &+= 1 }
         }
+#endif
         guard hfEnabled, signposter.isEnabled else { return }
         let formatted = pagePosition.map { String(format: "%.4f", $0) } ?? "nil"
         let id = signposter.makeSignpostID()
@@ -454,8 +517,9 @@ enum WorkspaceSwipeSignpost {
     @inline(__always)
     static func recordHarnessPollWakeup(stream: HarnessWakeupStream) {
 #if DEBUG || MIMI_PERF_SIGNPOST
-        let (hfEnabled, countersEnabled) = storage.withLock { ($0.highFrequencyEnabled, $0.countersEnabled) }
+        let (hfEnabled, countersEnabled) = highFrequencyAndCounterFlags()
         guard hfEnabled || countersEnabled else { return }
+#if DEBUG
         if countersEnabled {
             storage.withLock { state in
                 switch stream {
@@ -465,6 +529,7 @@ enum WorkspaceSwipeSignpost {
                 }
             }
         }
+#endif
         guard hfEnabled, signposter.isEnabled else { return }
         let id = signposter.makeSignpostID()
         let raw = stream.rawValue
@@ -474,16 +539,18 @@ enum WorkspaceSwipeSignpost {
 
     // MARK: - 顶层动作 / 交互 / 渲染投影埋点
 
+    /// 顶层动作区间标注（Debug 夹具与 Release/Profile 真机 Instruments 共用；未挂载 Instruments 时零锁零开销）。
     static func beginPageAction(
         action: ActionKind,
         pageState: PageState,
-        backgroundStreaming: Bool,
-        harnessEnabled: Bool
+        backgroundStreaming: Bool = false,
+        harnessEnabled: Bool = false
     ) -> IntervalToken? {
         let emitSignpost = signposter.isEnabled
         let count = isCountersEnabled
         guard emitSignpost || count else { return nil }
-        let meta = "action=\(action.rawValue) pageState=\(pageState.rawValue) bgStream=\(backgroundStreaming ? 1 : 0) harness=\(harnessEnabled ? 1 : 0)"
+        let actionRaw = action.rawValue
+        let meta = "action=\(actionRaw) pageState=\(pageState.rawValue) bgStream=\(backgroundStreaming ? 1 : 0) harness=\(harnessEnabled ? 1 : 0)"
         return beginInterval(
             kind: .pageAction,
             workspaceID: "",
@@ -492,7 +559,51 @@ enum WorkspaceSwipeSignpost {
             count: count
         ) { snap in
             snap.pageActionCount &+= 1
+            snap.pageActionByKind[actionRaw, default: 0] &+= 1
         }
+    }
+
+    /// 结束由 `beginPageAction` 创建的顶层动作区间（幂等）。
+    static func endPageAction(_ token: IntervalToken?) {
+        end(token)
+    }
+
+    /// 真机与测试共用的同步作用域 `workspace_page_action` 标注入口（退出/抛错时自动成对结束）。
+    @inline(__always)
+    static func withPageAction<T>(
+        _ action: ActionKind,
+        pageState: PageState,
+        backgroundStreaming: Bool = false,
+        harnessEnabled: Bool = false,
+        body: () throws -> T
+    ) rethrows -> T {
+        let token = beginPageAction(
+            action: action,
+            pageState: pageState,
+            backgroundStreaming: backgroundStreaming,
+            harnessEnabled: harnessEnabled
+        )
+        defer { endPageAction(token) }
+        return try body()
+    }
+
+    /// 真机与测试共用的异步作用域 `workspace_page_action` 标注入口（退出/取消/抛错时自动成对结束）。
+    @inline(__always)
+    static func withPageAction<T>(
+        _ action: ActionKind,
+        pageState: PageState,
+        backgroundStreaming: Bool = false,
+        harnessEnabled: Bool = false,
+        body: () async throws -> T
+    ) async rethrows -> T {
+        let token = beginPageAction(
+            action: action,
+            pageState: pageState,
+            backgroundStreaming: backgroundStreaming,
+            harnessEnabled: harnessEnabled
+        )
+        defer { endPageAction(token) }
+        return try await body()
     }
 
     static func beginPagerDrag(fromID: String?, browseScope: String) -> IntervalToken? {
@@ -526,9 +637,11 @@ enum WorkspaceSwipeSignpost {
         let emitSignpost = signposter.isEnabled
         let count = isCountersEnabled
         guard emitSignpost || count else { return }
+#if DEBUG
         if count {
             storage.withLock { $0.snapshot.selectionCommitCount &+= 1 }
         }
+#endif
         guard emitSignpost else { return }
         let id = signposter.makeSignpostID()
         let prev = previousID ?? "nil"
@@ -662,7 +775,10 @@ enum WorkspaceSwipeSignpost {
 
     static func endLogicalRefresh(_ token: IntervalToken?, outcome: LogicalOutcome) {
         guard let token else { return }
-        endInterval(token, workspaceID: "", publicMetadata: "outcome=\(outcome.rawValue)")
+        let outcomeRaw = outcome.rawValue
+        endInterval(token, workspaceID: "", publicMetadata: "outcome=\(outcomeRaw)") { snapshot in
+            snapshot.logicalRefreshOutcomeCounts[outcomeRaw, default: 0] &+= 1
+        }
     }
 
     /// 协调器与分页入口的「请求尝试 / 重试上下文」（**不计入实发 RPC**）。
@@ -709,6 +825,7 @@ enum WorkspaceSwipeSignpost {
         guard emitSignpost || count else { return }
         let resolvedMode = mode ?? rpcContext?.mode ?? .background
         let resolvedRetry = isRetry ?? rpcContext?.isRetry ?? false
+#if DEBUG
         if count {
             storage.withLock { state in
                 switch delivery {
@@ -720,6 +837,7 @@ enum WorkspaceSwipeSignpost {
                 }
             }
         }
+#endif
         guard emitSignpost else { return }
         let id = signposter.makeSignpostID()
         let meta = "runtime=\(runtime) mode=\(resolvedMode.rawValue) isRetry=\(resolvedRetry ? 1 : 0) delivery=\(delivery.rawValue)"
@@ -765,6 +883,7 @@ enum WorkspaceSwipeSignpost {
         ) { snap in
             snap.rpcSentCount &+= 1
             snap.rpcSentByRuntime[runtime, default: 0] &+= 1
+            snap.rpcSentByPageIndex[String(pageIndex), default: 0] &+= 1
             switch mode {
             case .single: snap.rpcSentSingleCount &+= 1
             case .all: snap.rpcSentAllCount &+= 1
@@ -779,13 +898,14 @@ enum WorkspaceSwipeSignpost {
             switch outcome {
             case .ok: break
             case .rateLimited: snapshot.rpcRateLimitedCount &+= 1
+            case .localWaitCancelled: snapshot.rpcLocalWaitCancelledCount &+= 1
             case .transportCancelled: snapshot.rpcTransportCancelledCount &+= 1
             case .err: snapshot.rpcErrorCount &+= 1
             }
         }
     }
 
-    /// 区分两层取消（`page_task` vs `transport`），并覆盖单运行时与「全部」模式。
+    /// 区分三类取消（`page_task` / `local_wait` / `transport`），并覆盖单运行时与「全部」模式。
     static func recordCancel(
         layer: CancelLayer,
         mode: BrowseMode? = nil,
@@ -800,13 +920,19 @@ enum WorkspaceSwipeSignpost {
         let resolvedMode = mode ?? inherited?.mode ?? .background
         let resolvedWorkspaceID = workspaceID ?? inherited?.workspaceID ?? ""
         let resolvedRuntime = runtime ?? inherited?.runtime ?? "unknown"
+#if DEBUG
         if count {
             storage.withLock { state in
+                state.snapshot.cancelByCause[cause.rawValue, default: 0] &+= 1
                 switch layer {
                 case .pageTask:
                     state.snapshot.cancelPageTaskCount &+= 1
                     if resolvedMode == .single { state.snapshot.cancelPageTaskSingleCount &+= 1 }
                     if resolvedMode == .all { state.snapshot.cancelPageTaskAllCount &+= 1 }
+                case .localWait:
+                    state.snapshot.cancelLocalWaitCount &+= 1
+                    if resolvedMode == .single { state.snapshot.cancelLocalWaitSingleCount &+= 1 }
+                    if resolvedMode == .all { state.snapshot.cancelLocalWaitAllCount &+= 1 }
                 case .transport:
                     state.snapshot.cancelTransportCount &+= 1
                     if resolvedMode == .single { state.snapshot.cancelTransportSingleCount &+= 1 }
@@ -814,6 +940,7 @@ enum WorkspaceSwipeSignpost {
                 }
             }
         }
+#endif
         guard emitSignpost else { return }
         let id = signposter.makeSignpostID()
         let meta = "layer=\(layer.rawValue) mode=\(resolvedMode.rawValue) runtime=\(resolvedRuntime) cause=\(cause.rawValue)"
@@ -859,6 +986,7 @@ enum WorkspaceSwipeSignpost {
         let state: OSSignpostIntervalState? = emitSignpost
             ? emitBegin(kind: kind, id: signpostID, workspaceID: workspaceID, meta: publicMetadata)
             : nil
+#if DEBUG
         let tokenID: UInt64 = count ? storage.withLock { store in
             let allocated = store.nextTokenID
             store.nextTokenID &+= 1
@@ -871,12 +999,19 @@ enum WorkspaceSwipeSignpost {
             mutateCounter(&store.snapshot)
             return allocated
         } : 0
+        let tracksCounter = count
+#else
+        let tokenID: UInt64 = 0
+        let tracksCounter = false
+        _ = count
+        _ = mutateCounter
+#endif
         return IntervalToken(
             tokenID: tokenID,
             signpostID: signpostID,
             kind: kind,
             state: state,
-            tracksCounter: count,
+            tracksCounter: tracksCounter,
             mode: mode,
             runtime: runtime
         )
@@ -894,6 +1029,7 @@ enum WorkspaceSwipeSignpost {
         if let state = token.state {
             emitEnd(kind: token.kind, state: state, workspaceID: workspaceID, meta: publicMetadata)
         }
+#if DEBUG
         if token.tracksCounter {
             storage.withLock { store in
                 guard store.activeTokens.removeValue(forKey: token.tokenID) != nil else { return }
@@ -901,6 +1037,9 @@ enum WorkspaceSwipeSignpost {
                 mutateCounter?(&store.snapshot)
             }
         }
+#else
+        _ = mutateCounter
+#endif
     }
 
     private static func emitBegin(
@@ -1019,9 +1158,9 @@ enum WorkspaceSwipeSignpost {
 @MainActor
 final class WorkspacePagerDragSignpostTracker {
     /// 已松手（`.decelerating` / `.animating`）后 SwiftUI 未回传 `.idle` 时的观测收口阈值。
-    nonisolated static let defaultSettleWatchdogDelayNanoseconds: UInt64 = 450_000_000
-    /// `.tracking` / `.interacting` 期间完全无几何变化且无新相位事件时的兜底收口阈值（防合成拖拽漏发结束相位）。
-    nonisolated static let defaultInteractingWatchdogDelayNanoseconds: UInt64 = 1_500_000_000
+    nonisolated static let defaultSettleWatchdogDelayNanoseconds: UInt64 = 600_000_000
+    /// `.tracking` / `.interacting` 期间完全无几何变化且无新相位事件时的极端兜底阈值（不截断正常长拖动）。
+    nonisolated static let defaultInteractingWatchdogDelayNanoseconds: UInt64 = 8_000_000_000
 
     private struct ActiveDragCleanup: Sendable {
         var token: WorkspaceSwipeSignpost.IntervalToken?
@@ -1037,6 +1176,8 @@ final class WorkspacePagerDragSignpostTracker {
     private var activeToken: WorkspaceSwipeSignpost.IntervalToken?
     private var pagesCrossed = 0
     private var lastSelectedID: String?
+    private var lastBrowseScope = ""
+    private var closedByInteractingWatchdog = false
     private var lastActivityUptimeNanoseconds: UInt64 = 0
     private var watchdogTask: Task<Void, Never>?
     private var pendingTapWorkspaceID: String?
@@ -1089,6 +1230,7 @@ final class WorkspacePagerDragSignpostTracker {
         currentPhase = phase
         switch phase {
         case .tracking:
+            closedByInteractingWatchdog = false
             // 新手势开始前若上一手势因缺失 `.idle` 仍处于活跃态，先成对结束旧 token 再 begin 新 token。
             if activeToken != nil {
                 finishActiveDrag(toID: selectedID)
@@ -1100,15 +1242,18 @@ final class WorkspacePagerDragSignpostTracker {
                     finishActiveDrag(toID: selectedID)
                     startDrag(fromID: selectedID, browseScope: browseScope)
                 } else {
+                    lastBrowseScope = browseScope
                     lastActivityUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
                     if watchdogTask == nil {
                         restartWatchdog()
                     }
                 }
             } else {
+                closedByInteractingWatchdog = false
                 startDrag(fromID: selectedID, browseScope: browseScope)
             }
         case .idle:
+            closedByInteractingWatchdog = false
             finishActiveDrag(toID: selectedID)
         case .decelerating, .animating:
             if activeToken != nil {
@@ -1117,14 +1262,23 @@ final class WorkspacePagerDragSignpostTracker {
                 if previousPhase == .tracking || previousPhase == .interacting || watchdogTask == nil {
                     restartWatchdog()
                 }
+            } else if closedByInteractingWatchdog {
+                // 长按兜底收口后手指直接甩出进入减速：补开新 interval 并按较短 settle 窗口成对收口。
+                closedByInteractingWatchdog = false
+                startDrag(fromID: selectedID ?? lastSelectedID, browseScope: browseScope)
             }
         }
     }
 
-    /// 仅在存在活跃拖动 token 时刷新最近位移时间戳（纯整数写入，不产生高频 Task 分配）；
-    /// 埋点关闭时 `activeToken` 恒为 `nil`，直接返回。
+    /// 仅在存在活跃拖动 token（或刚被极端静止看门狗兜底收口）时更新时间戳 / 恢复补开；
+    /// 埋点关闭时 `activeToken == nil && !closedByInteractingWatchdog`，零开销返回。
     func recordGeometryChanged(selectedID: String?) {
-        guard activeToken != nil else { return }
+        if activeToken == nil {
+            guard closedByInteractingWatchdog else { return }
+            closedByInteractingWatchdog = false
+            startDrag(fromID: selectedID ?? lastSelectedID, browseScope: lastBrowseScope)
+            return
+        }
         lastActivityUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
         if let selectedID, lastSelectedID == nil {
             lastSelectedID = selectedID
@@ -1171,6 +1325,7 @@ final class WorkspacePagerDragSignpostTracker {
     }
 
     func endIfActive(selectedID: String?) {
+        closedByInteractingWatchdog = false
         currentPhase = .idle
         finishActiveDrag(toID: selectedID)
     }
@@ -1178,15 +1333,18 @@ final class WorkspacePagerDragSignpostTracker {
     private func startDrag(fromID: String?, browseScope: String) {
         pagesCrossed = 0
         lastSelectedID = fromID
+        lastBrowseScope = browseScope
         let token = WorkspaceSwipeSignpost.beginPagerDrag(
             fromID: fromID,
             browseScope: browseScope
         )
         activeToken = token
         guard token != nil else {
-            watchdogTask?.cancel()
-            watchdogTask = nil
-            syncCleanupState()
+            if let existingTask = watchdogTask {
+                watchdogTask = nil
+                existingTask.cancel()
+                syncCleanupState()
+            }
             return
         }
         lastActivityUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
@@ -1194,6 +1352,7 @@ final class WorkspacePagerDragSignpostTracker {
     }
 
     private func finishActiveDrag(toID: String?) {
+        guard activeToken != nil || watchdogTask != nil else { return }
         let task = watchdogTask
         watchdogTask = nil
         let token = activeToken
@@ -1259,7 +1418,15 @@ final class WorkspacePagerDragSignpostTracker {
               ObjectIdentifier(currentToken) == watchedTokenID else {
             return
         }
-        endIfActive(selectedID: lastSelectedID)
+        let wasInteracting = currentPhase == .tracking || currentPhase == .interacting
+        finishActiveDrag(toID: lastSelectedID)
+        if wasInteracting {
+            // 保留手势未收到 `.idle` 的事实：若同一手势随后恢复移动，可补开新 interval 并继续成对收口。
+            closedByInteractingWatchdog = true
+        } else {
+            closedByInteractingWatchdog = false
+            currentPhase = .idle
+        }
     }
 
     private func activeWatchdogThresholdNanoseconds() -> UInt64 {

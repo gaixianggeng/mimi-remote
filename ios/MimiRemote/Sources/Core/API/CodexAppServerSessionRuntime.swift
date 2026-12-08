@@ -594,11 +594,18 @@ actor CodexAppServerSessionRuntime {
         let useIndex = runtimeProvider == "codex" && !stateDBOnlyListUnavailable
             && !threadListScanCursors.contains(.init(cwd: nil, cursor: cursor))
         var page: SessionsPage
+        let globalBaseContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: WorkspaceSwipeSignpost.rpcContext?.workspaceID ?? "",
+            runtime: runtimeProvider,
+            mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background
+        )
         do {
-            let result = try await sendControlledGlobalThreadList(
-                builder.controlledGlobalThreadList(limit: limit, cursor: cursor, useStateDBOnly: useIndex),
-                cursor: cursor
-            )
+            let result = try await WorkspaceSwipeSignpost.$rpcContext.withValue(globalBaseContext) {
+                try await sendControlledGlobalThreadList(
+                    builder.controlledGlobalThreadList(limit: limit, cursor: cursor, useStateDBOnly: useIndex),
+                    cursor: cursor
+                )
+            }
             page = threadListPage(from: result, projects: projects, fallbackProject: nil)
             if !useIndex { rememberThreadListScanCursor(page, cwd: nil) }
             globalListVerifiedMissingSessionIDs.subtract(page.sessions.map(\.id))
@@ -611,10 +618,14 @@ actor CodexAppServerSessionRuntime {
             // 没有已知缺口的带游标空页直接续读；完整空首屏或已知缺口才确认历史。
             let needsEmptyPageVerification = cursor == nil && page.sessions.isEmpty && !page.hasMore
             if useIndex, needsEmptyPageVerification || !repairCandidates.isEmpty {
-                let scanned = try await sendControlledGlobalThreadList(
-                    builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
-                    cursor: cursor
-                )
+                var verifyContext = globalBaseContext
+                verifyContext.attemptKind = .fallbackScan
+                let scanned = try await WorkspaceSwipeSignpost.$rpcContext.withValue(verifyContext) {
+                    try await sendControlledGlobalThreadList(
+                        builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
+                        cursor: cursor
+                    )
+                }
                 page = threadListPage(from: scanned, projects: projects, fallbackProject: nil)
                 rememberThreadListScanCursor(page, cwd: nil)
                 globalListVerifiedMissingSessionIDs.formUnion(repairCandidates.intersection(
@@ -624,10 +635,14 @@ actor CodexAppServerSessionRuntime {
         } catch {
             guard useIndex, shouldFallbackFromStateDBOnlyList(error) else { throw error }
             stateDBOnlyListUnavailable = true
-            let result = try await sendControlledGlobalThreadList(
-                builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
-                cursor: cursor
-            )
+            var fallbackContext = globalBaseContext
+            fallbackContext.attemptKind = .fallbackScan
+            let result = try await WorkspaceSwipeSignpost.$rpcContext.withValue(fallbackContext) {
+                try await sendControlledGlobalThreadList(
+                    builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
+                    cursor: cursor
+                )
+            }
             page = threadListPage(from: result, projects: projects, fallbackProject: nil)
             rememberThreadListScanCursor(page, cwd: nil)
         }
@@ -702,10 +717,17 @@ actor CodexAppServerSessionRuntime {
             try Task.checkCancellation()
             do {
                 // 同页 token 绑定签发连接。直接发一次，避免断线重连时再次发送旧 token。
-                let retried = try await searchConnection.send(
-                    builder.searchThreadListGlobally(query: searchTerm, limit: limit, cursor: retryToken),
-                    timeout: longRunningRequestTimeout
+                let retrySearchContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    runtime: runtimeProvider,
+                    mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                    isRetry: true
                 )
+                let retried = try await WorkspaceSwipeSignpost.$rpcContext.withValue(retrySearchContext) {
+                    try await searchConnection.send(
+                        builder.searchThreadListGlobally(query: searchTerm, limit: limit, cursor: retryToken),
+                        timeout: longRunningRequestTimeout
+                    )
+                }
                 try Task.checkCancellation()
                 page = threadListPage(from: retried, projects: projects, fallbackProject: nil)
                 disposition = SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: true)
@@ -3771,6 +3793,15 @@ actor CodexAppServerSessionRuntime {
         let firstConnection = try await ensureConnection()
         try beforeSend(firstConnection)
         do {
+            if request.method == "thread/list" {
+                let runtimeContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    runtime: runtimeProvider,
+                    mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background
+                )
+                return try await WorkspaceSwipeSignpost.$rpcContext.withValue(runtimeContext) {
+                    try await firstConnection.send(request, timeout: timeout)
+                }
+            }
             return try await firstConnection.send(request, timeout: timeout)
         } catch {
             if let threadID = Self.unauthorizedThreadID(in: request, error: error),
@@ -3781,6 +3812,7 @@ actor CodexAppServerSessionRuntime {
                 do {
                     let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
                         runtime: runtimeProvider,
+                        mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
                         attemptKind: .reauth
                     )
                     return try await WorkspaceSwipeSignpost.$rpcContext.withValue(reauthContext) {
@@ -3797,6 +3829,7 @@ actor CodexAppServerSessionRuntime {
                 do {
                     let retryContext = WorkspaceSwipeSignpost.derivedRPCContext(
                         runtime: runtimeProvider,
+                        mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
                         attemptKind: .staleInitRetry
                     )
                     return try await WorkspaceSwipeSignpost.$rpcContext.withValue(retryContext) {

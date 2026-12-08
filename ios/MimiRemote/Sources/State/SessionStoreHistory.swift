@@ -2246,6 +2246,12 @@ extension SessionStore {
                     }
                     continue
                 }
+                // 在真正加入共享请求时即记录复用，确保共享请求失败、限流或取消时仍能准确对账。
+                WorkspaceSwipeSignpost.recordRefreshDelivery(
+                    workspaceID: workspace.id,
+                    runtime: key.runtimeProvider,
+                    delivery: .sharedInFlight
+                )
                 let page = try await inFlight.task.value
                 SessionListDiagnostics.completed(
                     source: source,
@@ -2253,11 +2259,6 @@ extension SessionStore {
                     delivery: .sharedInFlight,
                     count: page.sessions.count,
                     duration: sessionListNow().timeIntervalSince(requestStartedAt)
-                )
-                WorkspaceSwipeSignpost.recordRefreshDelivery(
-                    workspaceID: workspace.id,
-                    runtime: key.runtimeProvider,
-                    delivery: .sharedInFlight
                 )
                 return SessionListFirstPageResult(
                     page: page,
@@ -2353,6 +2354,12 @@ extension SessionStore {
                     && entry.key.limit >= key.limit
                     && (!effectiveFillsPresentationWindow || entry.value.fillsPresentationWindow)
             })?.value {
+                // 在真正加入更强共享请求时即记录复用，不因后续失败、限流或取消而丢失复用计数。
+                WorkspaceSwipeSignpost.recordRefreshDelivery(
+                    workspaceID: workspace.id,
+                    runtime: key.runtimeProvider,
+                    delivery: .largerInFlight
+                )
                 let page = try await largerInFlight.task.value
                 SessionListDiagnostics.completed(
                     source: source,
@@ -2360,11 +2367,6 @@ extension SessionStore {
                     delivery: .largerInFlight,
                     count: page.sessions.count,
                     duration: sessionListNow().timeIntervalSince(requestStartedAt)
-                )
-                WorkspaceSwipeSignpost.recordRefreshDelivery(
-                    workspaceID: workspace.id,
-                    runtime: key.runtimeProvider,
-                    delivery: .largerInFlight
                 )
                 return SessionListFirstPageResult(
                     page: page,
@@ -2564,6 +2566,8 @@ extension SessionStore {
                 listableSessionIDs.insert(session.id)
             }
         }
+        // 延续上层传入的跨批次页索引（如「全部」模式续页），避免每次重入都从第 0 页重新编号。
+        let basePageIndex = WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? 0
         var pagesScanned = 0
         var lastPage = SessionsPage(sessions: [])
         var collectedRawSortEvidence: [SessionID: RawSortEvidence] = [:]
@@ -2574,10 +2578,10 @@ extension SessionStore {
         while true {
             if Task.isCancelled {
                 WorkspaceSwipeSignpost.recordCancel(
-                    layer: .transport,
+                    layer: .pageTask,
                     workspaceID: workspace.id,
                     runtime: runtimeProvider,
-                    cause: .requestCancelled
+                    cause: .cancelledBeforeSend
                 )
                 throw CancellationError()
             }
@@ -2601,7 +2605,7 @@ extension SessionStore {
             let pageContext = WorkspaceSwipeSignpost.derivedRPCContext(
                 workspaceID: workspace.id,
                 runtime: runtimeProvider,
-                pageIndex: pagesScanned
+                pageIndex: basePageIndex + pagesScanned
             )
             let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(pageContext) {
                 try await client.sessionsPage(
@@ -2615,10 +2619,10 @@ extension SessionStore {
             SessionListDiagnostics.refreshStage("page_received", startedAt: pageStartedAt, source: source)
             if Task.isCancelled {
                 WorkspaceSwipeSignpost.recordCancel(
-                    layer: .transport,
+                    layer: .pageTask,
                     workspaceID: workspace.id,
                     runtime: runtimeProvider,
-                    cause: .requestCancelled
+                    cause: .cancelledAfterResponse
                 )
                 throw CancellationError()
             }

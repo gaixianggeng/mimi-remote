@@ -316,8 +316,16 @@ extension CodexAppServerSessionRuntime {
             }
             for nextPage in runtimeProvider == "codex" ? [indexed, scanned] : [indexed] {
                 var cursor: String?
-                for _ in 0..<Self.threadReauthorizationMaxPages {
-                    guard let page = try? await nextPage(cursor) else { break }
+                for pageIndex in 0..<Self.threadReauthorizationMaxPages {
+                    let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                        runtime: runtimeProvider,
+                        mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                        pageIndex: pageIndex,
+                        attemptKind: .reauth
+                    )
+                    guard let page = try? await WorkspaceSwipeSignpost.$rpcContext.withValue(reauthContext, operation: {
+                        try await nextPage(cursor)
+                    }) else { break }
                     seen.formUnion(page.sessions.map(\.id))
                     if seen.contains(threadID) { return seen }
                     guard let next = page.nextCursor, !next.isEmpty else { break }
@@ -327,9 +335,17 @@ extension CodexAppServerSessionRuntime {
             return seen
         }
         var cursor: String?
-        for _ in 0..<Self.threadReauthorizationMaxPages {
+        for pageIndex in 0..<Self.threadReauthorizationMaxPages {
             let request = builder.controlledGlobalThreadList(limit: limit, cursor: cursor)
-            guard let object = (try? await sendControlledGlobalThreadList(request, cursor: cursor))??.objectValue else {
+            let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                runtime: runtimeProvider,
+                mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                pageIndex: pageIndex,
+                attemptKind: .reauth
+            )
+            guard let object = (try? await WorkspaceSwipeSignpost.$rpcContext.withValue(reauthContext, operation: {
+                try await sendControlledGlobalThreadList(request, cursor: cursor)
+            }))??.objectValue else {
                 break
             }
             seen.formUnion((object["data"]?.arrayValue ?? []).compactMap { $0.objectValue?["id"]?.stringValue })

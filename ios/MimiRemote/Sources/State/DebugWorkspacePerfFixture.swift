@@ -11,6 +11,8 @@ struct DebugWorkspacePerfLaunchOptions: Equatable, Sendable {
     var streamIntervalMilliseconds: Int = 35
     var harnessEnabled: Bool = false
     var harnessWakeupIntervalMilliseconds: Int = 10
+    /// 为 `first_enter` 用例在夹具初始化时自动开启 `workspace_page_action(action=first_enter)`。
+    var autoFirstEnterAction: Bool = false
     var clientConfig = DebugWorkspacePerfClientConfig()
 
     static func parse(
@@ -18,9 +20,12 @@ struct DebugWorkspacePerfLaunchOptions: Equatable, Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> DebugWorkspacePerfLaunchOptions {
         var options = DebugWorkspacePerfLaunchOptions()
-        let rawMode = value(named: "--debug-perf-mode", in: arguments)
-            ?? environment["MIMI_DEBUG_PERF_MODE"]
-        if rawMode?.lowercased() == "all" {
+        // 界面单运行时/「全部」模式由 `-workspace.defaultShowAllRuntimes 1|0` 控制；
+        // `--debug-perf-mode` 仅作夹具元数据标签，未显式传入时回退同步当前 UserDefaults 值（不写入持久化偏好）。
+        if let rawMode = value(named: "--debug-perf-mode", in: arguments)
+            ?? environment["MIMI_DEBUG_PERF_MODE"] {
+            options.mode = rawMode.lowercased() == "all" ? .all : .single
+        } else if UserDefaults.standard.bool(forKey: WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey) {
             options.mode = .all
         }
         let rawPageState = value(named: "--debug-perf-page-state", in: arguments)
@@ -37,6 +42,8 @@ struct DebugWorkspacePerfLaunchOptions: Equatable, Sendable {
         }
         options.harnessEnabled = arguments.contains("--debug-perf-harness")
             || isTruthy(environment["MIMI_DEBUG_PERF_HARNESS"])
+        options.autoFirstEnterAction = arguments.contains("--debug-perf-auto-first-enter-action")
+            || isTruthy(environment["MIMI_DEBUG_PERF_AUTO_FIRST_ENTER_ACTION"])
         if let rawHarnessMs = value(named: "--debug-perf-harness-interval-ms", in: arguments)
             ?? environment["MIMI_DEBUG_PERF_HARNESS_INTERVAL_MS"],
            let parsed = Int(rawHarnessMs), parsed >= 5 {
@@ -258,6 +265,9 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
         if options.harnessEnabled {
             setHarnessEnabled(true)
         }
+        if options.autoFirstEnterAction {
+            beginPageAction(.firstEnter)
+        }
         refreshSnapshot()
     }
 
@@ -410,14 +420,18 @@ struct DebugWorkspacePerfFixtureView: View {
 
     /// 独立于 `UnifiedWorkbenchShell` 底部的低对比探针条（仅 DEBUG 离线夹具使用），
     /// 避免在 `ZStack` 中与浮动侧栏底部交互式玻璃胶囊（`sidebar.devices` / `sidebar.me`）重叠导致点击被拦截。
+    /// 4 类动作各自拥有独立 `actionBegin.*` 按钮，避免单滑/首次进入/静置误标为 `continuous_swipe`。
     private var probeOverlay: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             probeButton("perf.fixture.refreshSnapshot") { host.refreshSnapshot() }
             probeButton("perf.fixture.resetCounters") { host.resetCounters() }
             probeButton("perf.fixture.resetCold") { host.resetCold() }
             probeButton("perf.fixture.toggleStreaming") { host.setBackgroundStreaming(!host.isBackgroundStreaming) }
             probeButton("perf.fixture.toggleHarness") { host.setHarnessEnabled(!host.isHarnessEnabled) }
-            probeButton("perf.fixture.actionBegin") { host.beginPageAction(.continuousSwipe) }
+            probeButton("perf.fixture.actionBegin.firstEnter") { host.beginPageAction(.firstEnter) }
+            probeButton("perf.fixture.actionBegin.singleSwipe") { host.beginPageAction(.singleSwipe) }
+            probeButton("perf.fixture.actionBegin.continuousSwipe") { host.beginPageAction(.continuousSwipe) }
+            probeButton("perf.fixture.actionBegin.idleHold") { host.beginPageAction(.idleHold) }
             probeButton("perf.fixture.actionEnd") { host.endPageActionIfNeeded() }
 
             Text("\(host.snapshotJSON)")
@@ -440,7 +454,7 @@ struct DebugWorkspacePerfFixtureView: View {
         Button(action: action) {
             RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .fill(Color.primary.opacity(0.08))
-                .frame(width: 40, height: 28)
+                .frame(width: 32, height: 28)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

@@ -849,7 +849,9 @@ struct WorkspaceRootView: View {
             )
         } action: { _, pagePosition in
             pagerTransitionState.update(pagePosition: pagePosition)
+#if DEBUG || MIMI_PERF_SIGNPOST
             dragSignpostTracker.recordGeometryChanged(selectedID: selectedWorkspaceID)
+#endif
         }
         .onScrollPhaseChange { _, phase in
             dragSignpostTracker.handlePhaseChange(.init(phase), selectedID: selectedWorkspaceID, browseScope: browseScope.id)

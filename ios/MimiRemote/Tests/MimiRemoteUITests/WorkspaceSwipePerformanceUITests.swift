@@ -13,6 +13,7 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
 
     private struct PerfSnapshot: Decodable {
         let pageActionCount: Int
+        let pageActionByKind: [String: Int]?
         let pagerDragCount: Int
         let geometryTickCount: Int
         let selectionCommitCount: Int
@@ -27,6 +28,7 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         let logicalRefreshCount: Int
         let logicalRefreshSingleCount: Int
         let logicalRefreshAllCount: Int
+        let logicalRefreshOutcomeCounts: [String: Int]?
 
         let refreshAttemptCount: Int
         let refreshAttemptRetryCount: Int
@@ -40,16 +42,22 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         let rpcSentAllCount: Int
         let rpcSentBackgroundCount: Int
         let rpcSentByRuntime: [String: Int]
+        let rpcSentByPageIndex: [String: Int]?
         let rpcRateLimitedCount: Int
+        let rpcLocalWaitCancelledCount: Int?
         let rpcTransportCancelledCount: Int
         let rpcErrorCount: Int
 
         let cancelPageTaskCount: Int
         let cancelPageTaskSingleCount: Int
         let cancelPageTaskAllCount: Int
+        let cancelLocalWaitCount: Int?
+        let cancelLocalWaitSingleCount: Int?
+        let cancelLocalWaitAllCount: Int?
         let cancelTransportCount: Int
         let cancelTransportSingleCount: Int
         let cancelTransportAllCount: Int
+        let cancelByCause: [String: Int]?
 
         let harnessWakeupFollowBatchCount: Int
         let harnessWakeupFollowNextCount: Int
@@ -90,14 +98,20 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         app = nil
     }
 
-    // MARK: - 1. 首次进入（冷页）
+    // MARK: - 1. 首次进入（冷页，自动开启 workspace_page_action=first_enter）
 
     func testFirstEnterWorkspacesCold() throws {
         let options = XCTMeasureOptions()
         options.iterationCount = 3
+        options.invocationOptions = [.manuallyStart, .manuallyStop]
         let metrics: [XCTMetric] = [
             XCTClockMetric(),
             XCTMemoryMetric(application: XCUIApplication()),
+            XCTOSSignpostMetric(
+                subsystem: Self.subsystem,
+                category: Self.category,
+                name: "workspace_page_action"
+            ),
             XCTOSSignpostMetric(
                 subsystem: Self.subsystem,
                 category: Self.category,
@@ -107,16 +121,33 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
 
         var lastSnapshot: PerfSnapshot?
         measure(metrics: metrics, options: options) {
-            launchFixture(mode: "single", pageState: "cold", pageDelayMs: 30)
+            startMeasuring()
+            launchFixture(
+                mode: "single",
+                pageState: "cold",
+                pageDelayMs: 30,
+                extraArguments: ["--debug-perf-auto-first-enter-action"]
+            )
             let firstChip = chip(index: 0)
             XCTAssertTrue(firstChip.waitForExistence(timeout: 12), "首次冷进入应渲染第 0 个工作区胶囊")
             XCTAssertTrue(waitUntilSelected(chipIndex: 0, timeout: 8), "首次冷进入应默认选中 perf-ws-00")
-            waitForSessionRowsSettled(timeout: 8)
+            stopMeasuring()
+
+            var actionEnded = false
+            defer {
+                if !actionEnded {
+                    tapProbe("perf.fixture.actionEnd")
+                }
+            }
+            waitForSessionRowsSettled(timeout: 8, ignoringPageAction: true)
+            endPageActionAndWaitSettled(timeout: 6)
+            actionEnded = true
             lastSnapshot = readSnapshot(attachmentName: "first_enter_cold")
             app.terminate()
         }
 
         let snapshot = try XCTUnwrap(lastSnapshot)
+        XCTAssertEqual(snapshot.pageActionByKind?["first_enter"], 1, "首次进入应记录 action=first_enter 的 workspace_page_action")
         XCTAssertGreaterThanOrEqual(snapshot.logicalRefreshCount, 1, "冷页首次进入应触发至少 1 次逻辑刷新")
         XCTAssertGreaterThanOrEqual(snapshot.rpcSentCount, 1, "冷页首次进入应在真实发送点产生至少 1 次实发 RPC")
         XCTAssertGreaterThanOrEqual(snapshot.gitSummaryBatchCount, 1, "首次进入基线应观测到 Git 摘要批量刷新")
@@ -206,6 +237,11 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
             resetColdEachIteration: resetColdEachIteration
         )
         XCTAssertEqual(
+            snapshot.pageActionByKind?["single_swipe"],
+            1,
+            "\(scenarioDescription)应记录 action=single_swipe 的 workspace_page_action"
+        )
+        XCTAssertEqual(
             snapshot.activeIntervalCount,
             0,
             "\(scenarioDescription)后 interval 必须成对结束（active=\(snapshot.activeKindsDescription)）"
@@ -213,25 +249,24 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         return snapshot
     }
 
-    // MARK: - 3. 连续滑动：静息 vs 模拟后台连续事件流
+    // MARK: - 3. 连续滑动：单运行时静息 / 单运行时后台连续事件流 / 「全部」模式静息（均走同口径 XCTest 计时）
 
-    func testContinuousSwipeQuietVsBackgroundStreaming() throws {
+    func testContinuousSwipeSingleRuntimeQuiet() throws {
         let targetCrossedPages = 5
-
-        // (a) 静息对照（长延迟分页以确保连滑触发在途取消观测）
         launchFixture(mode: "single", pageState: "cold", pageDelayMs: 120)
         try resetToFirstWorkspace()
-        let quietSnapshot = try runContinuousSwipePass(
-            label: "continuous_swipe_quiet",
-            expectedCrossed: targetCrossedPages,
-            measureBlock: true
+        let snapshot = try measureContinuousSwipe(
+            label: "continuous_swipe_single_quiet",
+            expectedCrossed: targetCrossedPages
         )
-        XCTAssertGreaterThanOrEqual(quietSnapshot.selectionCommitCount, targetCrossedPages, "应观测到每次实际切页提交")
-        XCTAssertEqual(quietSnapshot.backgroundStreamEventsEmitted, 0, "静息对照组不应注入后台流式事件")
-        XCTAssertEqual(quietSnapshot.activeIntervalCount, 0, "静息连滑静置后 interval 必须成对结束（active=\(quietSnapshot.activeKindsDescription)）")
-        app.terminate()
+        XCTAssertEqual(snapshot.pageActionByKind?["continuous_swipe"], 1, "连滑应记录 action=continuous_swipe 的 workspace_page_action")
+        XCTAssertGreaterThanOrEqual(snapshot.selectionCommitCount, targetCrossedPages, "应观测到每次实际切页提交")
+        XCTAssertEqual(snapshot.backgroundStreamEventsEmitted, 0, "静息对照组不应注入后台流式事件")
+        XCTAssertEqual(snapshot.activeIntervalCount, 0, "静息连滑静置后 interval 必须成对结束（active=\(snapshot.activeKindsDescription)）")
+    }
 
-        // (b) 后台连续事件流对照（不依赖外网 WebSocket）
+    func testContinuousSwipeSingleRuntimeBackgroundStreaming() throws {
+        let targetCrossedPages = 5
         launchFixture(
             mode: "single",
             pageState: "cold",
@@ -242,40 +277,80 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
             ]
         )
         try resetToFirstWorkspace()
-        let streamSnapshot = try runContinuousSwipePass(
-            label: "continuous_swipe_bg_stream",
-            expectedCrossed: targetCrossedPages,
-            measureBlock: false
+        let snapshot = try measureContinuousSwipe(
+            label: "continuous_swipe_single_bg_stream",
+            expectedCrossed: targetCrossedPages
         )
-        XCTAssertGreaterThanOrEqual(streamSnapshot.selectionCommitCount, targetCrossedPages, "后台流式下仍必须跨过目标页数")
-        XCTAssertGreaterThan(streamSnapshot.backgroundStreamEventsEmitted, 0, "离线连续事件流夹具应持续产出后台事件")
-        XCTAssertEqual(streamSnapshot.activeIntervalCount, 0, "后台流式连滑静置后 interval 必须成对结束（active=\(streamSnapshot.activeKindsDescription)）")
+        XCTAssertEqual(snapshot.pageActionByKind?["continuous_swipe"], 1, "后台流式连滑应记录 action=continuous_swipe")
+        XCTAssertGreaterThanOrEqual(snapshot.selectionCommitCount, targetCrossedPages, "后台流式下仍必须跨过目标页数")
+        XCTAssertGreaterThan(snapshot.backgroundStreamEventsEmitted, 0, "离线连续事件流夹具应持续产出后台事件")
+        XCTAssertEqual(snapshot.activeIntervalCount, 0, "后台流式连滑静置后 interval 必须成对结束（active=\(snapshot.activeKindsDescription)）")
     }
 
-    // MARK: - 4. 静置窗口：Harness 关 vs 开
+    func testContinuousSwipeAllModeQuiet() throws {
+        let targetCrossedPages = 5
+        launchFixture(mode: "all", pageState: "cold", pageDelayMs: 120)
+        try resetToFirstWorkspace()
+        let snapshot = try measureContinuousSwipe(
+            label: "continuous_swipe_all_quiet",
+            expectedCrossed: targetCrossedPages
+        )
+        XCTAssertEqual(snapshot.pageActionByKind?["continuous_swipe"], 1, "「全部」模式连滑应记录 action=continuous_swipe")
+        XCTAssertGreaterThanOrEqual(snapshot.selectionCommitCount, targetCrossedPages, "「全部」模式连滑应跨过目标页数")
+        XCTAssertGreaterThanOrEqual(snapshot.logicalRefreshAllCount, 1, "「全部」模式连滑应触发 merged 逻辑刷新")
+        XCTAssertGreaterThanOrEqual(snapshot.rpcSentAllCount, 2, "「全部」模式连滑应覆盖多个运行时的真实发送点 RPC")
+        XCTAssertEqual(snapshot.backgroundStreamEventsEmitted, 0, "静息对照组不应注入后台流式事件")
+        XCTAssertEqual(snapshot.activeIntervalCount, 0, "「全部」模式连滑静置后 interval 必须成对结束（active=\(snapshot.activeKindsDescription)）")
+    }
+
+    // MARK: - 4. 静置窗口：Harness 关 vs 开（带 workspace_page_action=idle_hold）
 
     func testIdleHoldWithHarnessToggle() throws {
         launchFixture(mode: "single", pageState: "warm", pageDelayMs: 10)
         try resetToFirstWorkspace()
+        waitForSessionRowsSettled(timeout: 6)
+
         tapProbe("perf.fixture.resetCounters")
+        var offActionEnded = false
+        tapProbe("perf.fixture.actionBegin.idleHold")
+        defer {
+            if !offActionEnded {
+                tapProbe("perf.fixture.actionEnd")
+            }
+        }
         Thread.sleep(forTimeInterval: 0.6)
+        endPageActionAndWaitSettled(timeout: 6)
+        offActionEnded = true
         let offSnapshot = readSnapshot(attachmentName: "idle_hold_harness_off")
+        XCTAssertEqual(offSnapshot.pageActionByKind?["idle_hold"], 1, "Harness 关静置窗口应记录 action=idle_hold")
         XCTAssertEqual(
             offSnapshot.harnessWakeupEventsCount,
             0,
             "Harness 关闭时静置窗口不应产生 harness_poll_wakeup"
         )
+        XCTAssertEqual(offSnapshot.activeIntervalCount, 0, "Harness 关静置后 interval 必须成对结束（active=\(offSnapshot.activeKindsDescription)）")
 
         tapProbe("perf.fixture.toggleHarness")
+        defer { tapProbe("perf.fixture.toggleHarness") }
         tapProbe("perf.fixture.resetCounters")
+        var onActionEnded = false
+        tapProbe("perf.fixture.actionBegin.idleHold")
+        defer {
+            if !onActionEnded {
+                tapProbe("perf.fixture.actionEnd")
+            }
+        }
         Thread.sleep(forTimeInterval: 0.6)
+        endPageActionAndWaitSettled(timeout: 6)
+        onActionEnded = true
         let onSnapshot = readSnapshot(attachmentName: "idle_hold_harness_on")
+        XCTAssertEqual(onSnapshot.pageActionByKind?["idle_hold"], 1, "Harness 开静置窗口应记录 action=idle_hold")
         XCTAssertGreaterThan(
             onSnapshot.harnessWakeupEventsCount,
             0,
             "Harness 开启时静置窗口应记录到 harness_poll_wakeup(stream=events)"
         )
-        tapProbe("perf.fixture.toggleHarness")
+        XCTAssertEqual(onSnapshot.activeIntervalCount, 0, "Harness 开静置后 interval 必须成对结束（active=\(onSnapshot.activeKindsDescription)）")
     }
 
     // MARK: - 5. 点击胶囊切换（供 D3 / D4 回归守门）
@@ -298,39 +373,91 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         XCTAssertEqual(snapshot.activeIntervalCount, 0, "点胶囊完成后 interval 必须成对结束（active=\(snapshot.activeKindsDescription)）")
     }
 
-    // MARK: - 6. 高频埋点自身开销 A/B 对照（PR-1 §3.3 #6 必做）
+    // MARK: - 6. 高频埋点自身开销 A/B 对照（统一关闭 Debug 计数器，采集真实滚动帧与 hitch 指标）
 
-    func testSignpostHighFrequencyOverheadComparison() throws {
-        let swipes = 4
+    func testSignpostHighFrequencyOverheadOff() throws {
+        try measureHighFrequencyOverhead(
+            label: "signpost_high_frequency_off",
+            signpostArgument: "--debug-perf-signpost-off",
+            swipes: 4
+        )
+    }
 
-        launchFixture(mode: "single", pageState: "warm", pageDelayMs: 0, extraArguments: ["--debug-perf-signpost-off"])
+    func testSignpostHighFrequencyOverheadOn() throws {
+        try measureHighFrequencyOverhead(
+            label: "signpost_high_frequency_on",
+            signpostArgument: "--debug-perf-signpost",
+            swipes: 4
+        )
+    }
+
+    private func measureHighFrequencyOverhead(
+        label: String,
+        signpostArgument: String,
+        swipes: Int
+    ) throws {
+        // 两边统一传入 `--debug-perf-counters-off` 关闭 Debug 内存计数器，使唯一变量为高频 signpost 开关。
+        launchFixture(
+            mode: "single",
+            pageState: "warm",
+            pageDelayMs: 0,
+            extraArguments: [signpostArgument, "--debug-perf-counters-off"]
+        )
         try resetToFirstWorkspace()
-        let offStart = CFAbsoluteTimeGetCurrent()
-        let offCrossed = try performSwipeSequence(steps: swipes)
-        let offElapsedMs = (CFAbsoluteTimeGetCurrent() - offStart) * 1000
-        XCTAssertGreaterThanOrEqual(offCrossed, swipes, "关闭高频埋点时也必须完成实际切页")
-        app.terminate()
 
-        launchFixture(mode: "single", pageState: "warm", pageDelayMs: 0, extraArguments: ["--debug-perf-signpost"])
-        try resetToFirstWorkspace()
-        let onStart = CFAbsoluteTimeGetCurrent()
-        let onCrossed = try performSwipeSequence(steps: swipes)
-        let onElapsedMs = (CFAbsoluteTimeGetCurrent() - onStart) * 1000
-        XCTAssertGreaterThanOrEqual(onCrossed, swipes, "开启高频埋点时必须完成实际切页")
-        let onSnapshot = readSnapshot(attachmentName: "signpost_overhead_on")
+        let options = XCTMeasureOptions()
+        options.iterationCount = 2
+        options.invocationOptions = [.manuallyStart, .manuallyStop]
+        let metrics = makeScrollFrameMetrics(includeMemory: false, extra: [])
 
+        var elapsedSamplesMs: [Double] = []
+        measure(metrics: metrics, options: options) {
+            try? resetToFirstWorkspace()
+            let dragContext = makePagerDragContext()
+            let startedAt = CFAbsoluteTimeGetCurrent()
+            startMeasuring()
+            let crossed = performSwipeSequence(steps: swipes, context: dragContext)
+            stopMeasuring()
+            elapsedSamplesMs.append((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
+            XCTAssertGreaterThanOrEqual(crossed, swipes, "\(label) 必须完成实际切页")
+        }
+
+        let avgMs = elapsedSamplesMs.isEmpty
+            ? 0
+            : elapsedSamplesMs.reduce(0, +) / Double(elapsedSamplesMs.count)
+        let hitchAvailable: Int
+        if #available(iOS 26.0, *) {
+            hitchAvailable = 1
+        } else {
+            hitchAvailable = 0
+        }
         let summary = String(
-            format: "signpost_off_ms=%.1f signpost_on_ms=%.1f delta_ms=%.1f geometry_ticks=%d root_body=%d",
-            offElapsedMs,
-            onElapsedMs,
-            onElapsedMs - offElapsedMs,
-            onSnapshot.geometryTickCount,
-            onSnapshot.rootBodyCount
+            format: "label=%@ flag=%@ counters=off swipes=%d avg_elapsed_ms=%.1f hitch_metric=%d scroll_signpost_metric=1",
+            label,
+            signpostArgument,
+            swipes,
+            avgMs,
+            hitchAvailable
         )
         let attachment = XCTAttachment(string: summary)
-        attachment.name = "signpost_high_frequency_overhead_summary"
+        attachment.name = "\(label)_summary"
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+
+    private func makeScrollFrameMetrics(includeMemory: Bool, extra: [XCTMetric]) -> [XCTMetric] {
+        var metrics: [XCTMetric] = [
+            XCTClockMetric(),
+            XCTOSSignpostMetric.scrollingAndDecelerationMetric,
+        ]
+        if #available(iOS 26.0, *) {
+            metrics.append(XCTHitchMetric(application: app))
+        }
+        if includeMemory {
+            metrics.append(XCTMemoryMetric(application: app))
+        }
+        metrics.append(contentsOf: extra)
+        return metrics
     }
 
     // MARK: - 辅助方法
@@ -366,40 +493,51 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
     ) throws -> PerfSnapshot {
         let options = XCTMeasureOptions()
         options.iterationCount = 3
-        let metrics: [XCTMetric] = [
-            XCTClockMetric(),
-            XCTOSSignpostMetric(
-                subsystem: Self.subsystem,
-                category: Self.category,
-                name: "workspace_pager_drag"
-            ),
-            XCTOSSignpostMetric(
-                subsystem: Self.subsystem,
-                category: Self.category,
-                name: "workspace_detail_projection"
-            ),
-        ]
+        options.invocationOptions = [.manuallyStart, .manuallyStop]
+        let metrics = makeScrollFrameMetrics(
+            includeMemory: false,
+            extra: [
+                XCTOSSignpostMetric(
+                    subsystem: Self.subsystem,
+                    category: Self.category,
+                    name: "workspace_pager_drag"
+                ),
+                XCTOSSignpostMetric(
+                    subsystem: Self.subsystem,
+                    category: Self.category,
+                    name: "workspace_detail_projection"
+                ),
+            ]
+        )
 
         var latest: PerfSnapshot?
         measure(metrics: metrics, options: options) {
+            // 复位、计数器清零、坐标预计算与探针开启全部放在计时窗口之外。
             if resetColdEachIteration {
                 tapProbe("perf.fixture.resetCold")
                 _ = chip(index: 0).waitForExistence(timeout: 10)
             }
             try? resetToFirstWorkspace()
+            waitForSessionRowsSettled(timeout: 6)
             tapProbe("perf.fixture.resetCounters")
+            let dragContext = makePagerDragContext()
             var actionEnded = false
-            tapProbe("perf.fixture.actionBegin")
+            tapProbe("perf.fixture.actionBegin.singleSwipe")
             defer {
                 if !actionEnded {
                     tapProbe("perf.fixture.actionEnd")
                 }
             }
-            do {
-                try swipePagerLeftExpectingSelection(targetIndex: 1)
-            } catch {
-                XCTFail("\(label) 单页横滑未能从 index 0 切到 index 1: \(error)")
-            }
+
+            // `XCTClockMetric` / 帧指标窗口仅包住单次横滑手势本身。
+            startMeasuring()
+            dragPagerLeft(using: dragContext)
+            stopMeasuring()
+
+            XCTAssertTrue(
+                waitUntilSelected(chipIndex: 1, timeout: 6),
+                "\(label) 横滑后选中胶囊应切到 index 1（\(dragContext.summary)，当前选中: \(selectedChipIndices())）"
+            )
             // 先等除 `workspace_page_action` 外的拖拽/刷新 interval 落定，保持 `page_action` 包住完整动作；
             // 结束 `page_action` 后再确认全部 interval 归零。
             waitForSessionRowsSettled(timeout: 8, ignoringPageAction: true)
@@ -410,20 +548,18 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         return try XCTUnwrap(latest)
     }
 
-    private func runContinuousSwipePass(
+    private func measureContinuousSwipe(
         label: String,
-        expectedCrossed: Int,
-        measureBlock: Bool
+        expectedCrossed: Int
     ) throws -> PerfSnapshot {
+        let options = XCTMeasureOptions()
+        options.iterationCount = 2
+        options.invocationOptions = [.manuallyStart, .manuallyStop]
+        let metrics = makeScrollFrameMetrics(includeMemory: true, extra: [])
+
         var latest: PerfSnapshot?
-        if measureBlock {
-            let options = XCTMeasureOptions()
-            options.iterationCount = 2
-            measure(metrics: [XCTClockMetric(), XCTMemoryMetric(application: app)], options: options) {
-                latest = self.executeContinuousSwipePass(label: label, expectedCrossed: expectedCrossed)
-            }
-        } else {
-            latest = executeContinuousSwipePass(label: label, expectedCrossed: expectedCrossed)
+        measure(metrics: metrics, options: options) {
+            latest = self.executeContinuousSwipePass(label: label, expectedCrossed: expectedCrossed)
         }
         return try XCTUnwrap(latest)
     }
@@ -432,15 +568,21 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         tapProbe("perf.fixture.resetCold")
         _ = chip(index: 0).waitForExistence(timeout: 10)
         try? resetToFirstWorkspace()
+        waitForSessionRowsSettled(timeout: 6)
         tapProbe("perf.fixture.resetCounters")
+        let dragContext = makePagerDragContext()
         var actionEnded = false
-        tapProbe("perf.fixture.actionBegin")
+        tapProbe("perf.fixture.actionBegin.continuousSwipe")
         defer {
             if !actionEnded {
                 tapProbe("perf.fixture.actionEnd")
             }
         }
-        let crossed = (try? performSwipeSequence(steps: expectedCrossed)) ?? 0
+
+        startMeasuring()
+        let crossed = performSwipeSequence(steps: expectedCrossed, context: dragContext)
+        stopMeasuring()
+
         XCTAssertGreaterThanOrEqual(
             crossed,
             expectedCrossed,
@@ -472,12 +614,12 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         )
     }
 
-    private func performSwipeSequence(steps: Int) throws -> Int {
+    private func performSwipeSequence(steps: Int, context: PagerDragContext? = nil) -> Int {
         let cappedSteps = min(steps, Self.workspaceCount - 1)
-        let context = makePagerDragContext()
+        let resolvedContext = context ?? makePagerDragContext()
         var crossed = 0
         for nextIndex in 1...cappedSteps {
-            dragPagerLeft(using: context)
+            dragPagerLeft(using: resolvedContext)
             if waitUntilSelected(chipIndex: nextIndex, timeout: 6) {
                 crossed += 1
                 // 留出极短落定窗口，避免下一次拖拽与分页回弹收尾冲突。

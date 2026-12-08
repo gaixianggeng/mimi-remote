@@ -17,6 +17,8 @@ struct DebugWorkspacePerfClientConfig: Equatable, Sendable {
     var rateLimitRetryAfterMilliseconds: Int = 40
     /// 是否将原生 Harness（`deepseek`）标记为可用运行时。
     var harnessEnabled: Bool = false
+    /// 需要确定性返回失败的运行时集合（纯 `#if DEBUG` 单测注入，默认空）。
+    var failingRuntimes: Set<String> = []
 
     static func workspaceID(index: Int) -> String {
         String(format: "perf-ws-%02d", index)
@@ -44,6 +46,7 @@ final class DebugWorkspacePerfAPIClient: SessionStoreAPIClient, @unchecked Senda
         let runtimeProvider: String
         let cursor: String?
         let limit: Int?
+        let pageIndex: Int
         let outcome: WorkspaceSwipeSignpost.RPCOutcome
     }
 
@@ -265,11 +268,11 @@ final class DebugWorkspacePerfAPIClient: SessionStoreAPIClient, @unchecked Senda
 
         if Task.isCancelled {
             WorkspaceSwipeSignpost.recordCancel(
-                layer: .transport,
+                layer: .pageTask,
                 mode: rpcContext.mode,
                 workspaceID: workspace.id,
                 runtime: normalized,
-                cause: .requestCancelled
+                cause: .cancelledBeforeSend
             )
             throw CancellationError()
         }
@@ -288,6 +291,7 @@ final class DebugWorkspacePerfAPIClient: SessionStoreAPIClient, @unchecked Senda
                 runtimeProvider: normalized,
                 cursor: cursor,
                 limit: limit,
+                pageIndex: rpcContext.pageIndex,
                 outcome: outcome
             )
             state.withLock { $0.records.append(record) }
@@ -310,6 +314,16 @@ final class DebugWorkspacePerfAPIClient: SessionStoreAPIClient, @unchecked Senda
                 cause: .transportAborted
             )
             throw CancellationError()
+        }
+
+        let shouldFail = state.withLock { $0.config.failingRuntimes.contains(normalized) }
+        if shouldFail {
+            outcome = .err
+            throw CodexAppServerConnectionError.appServer(CodexAppServerError(
+                code: -32000,
+                message: "Synthetic benchmark failure for \(normalized)",
+                data: nil
+            ))
         }
 
         let rateLimitRetryMs: Int? = state.withLock { store in

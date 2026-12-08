@@ -29,6 +29,34 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
         super.tearDown()
     }
 
+    func testGatingSuppressesHighFrequencyAndCountersWhenDisabled() {
+        WorkspaceSwipeSignpost.setHighFrequencyEnabled(false)
+        WorkspaceSwipeSignpost.setCountersEnabled(false)
+        WorkspaceSwipeSignpost.resetCounters()
+
+        let bodyToken = WorkspaceSwipeSignpost.beginRootBody(projectCount: 12, isAll: false)
+        XCTAssertNil(bodyToken)
+        WorkspaceSwipeSignpost.recordGeometryTick(0.25)
+        WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .events)
+        WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .followBatch)
+        WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .followNext)
+        WorkspaceSwipeSignpost.recordCancel(layer: .pageTask, mode: .single, cause: .scopeChange)
+        WorkspaceSwipeSignpost.withPageAction(.idleHold, pageState: .warm) {
+            _ = 1 + 1
+        }
+
+        let snap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(snap.rootBodyCount, 0)
+        XCTAssertEqual(snap.geometryTickCount, 0)
+        XCTAssertEqual(snap.harnessWakeupEventsCount, 0)
+        XCTAssertEqual(snap.harnessWakeupFollowBatchCount, 0)
+        XCTAssertEqual(snap.harnessWakeupFollowNextCount, 0)
+        XCTAssertEqual(snap.cancelPageTaskCount, 0)
+        XCTAssertEqual(snap.intervalBeginCount, 0)
+        XCTAssertEqual(snap.activeIntervalCount, 0)
+    }
+
+#if DEBUG
     func testConcurrentIntervalsPairWithDistinctIDs() {
         let first = WorkspaceSwipeSignpost.beginRPC(method: "thread/list", fallbackRuntime: "codex")
         let second = WorkspaceSwipeSignpost.beginRPC(method: "thread/list", fallbackRuntime: "claude")
@@ -58,29 +86,6 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
         XCTAssertEqual(end.activeIntervalCount, 0)
         XCTAssertEqual(end.rpcSentCount, 2)
         XCTAssertEqual(end.rpcRateLimitedCount, 1)
-    }
-
-    func testGatingSuppressesHighFrequencyAndCountersWhenDisabled() {
-        WorkspaceSwipeSignpost.setHighFrequencyEnabled(false)
-        WorkspaceSwipeSignpost.setCountersEnabled(false)
-        WorkspaceSwipeSignpost.resetCounters()
-
-        let bodyToken = WorkspaceSwipeSignpost.beginRootBody(projectCount: 12, isAll: false)
-        XCTAssertNil(bodyToken)
-        WorkspaceSwipeSignpost.recordGeometryTick(0.25)
-        WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .events)
-        WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .followBatch)
-        WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .followNext)
-        WorkspaceSwipeSignpost.recordCancel(layer: .pageTask, mode: .single, cause: .scopeChange)
-
-        let snap = WorkspaceSwipeSignpost.snapshot()
-        XCTAssertEqual(snap.rootBodyCount, 0)
-        XCTAssertEqual(snap.geometryTickCount, 0)
-        XCTAssertEqual(snap.harnessWakeupEventsCount, 0)
-        XCTAssertEqual(snap.harnessWakeupFollowBatchCount, 0)
-        XCTAssertEqual(snap.harnessWakeupFollowNextCount, 0)
-        XCTAssertEqual(snap.cancelPageTaskCount, 0)
-        XCTAssertEqual(snap.intervalBeginCount, 0)
     }
 
     func testSingleFlightReuseDoesNotDoubleCountRealRPC() async throws {
@@ -544,4 +549,341 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
         XCTAssertEqual(afterDeinit.intervalBeginCount, 1)
         XCTAssertEqual(afterDeinit.intervalEndCount, 1)
     }
+
+    func testSharedInFlightAndLargerInFlightRecordReuseEvenOnFailure() async throws {
+        var config = DebugWorkspacePerfClientConfig()
+        config.workspaceCount = 1
+        config.sessionsPerWorkspace = 10
+        config.pageDelayMilliseconds = 0
+        config.pageSize = 20
+        config.failingRuntimes = ["codex"]
+        let client = DebugWorkspacePerfAPIClient(config: config)
+        client.setPaused(true)
+
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        store.setProjectsIfChanged(client.seededProjects)
+        store.setRecentWorkspacesIfChanged(client.seededWorkspaces)
+        let project = client.seededProjects[0]
+
+        WorkspaceSwipeSignpost.resetCounters()
+        let taskA = Task { @MainActor in
+            try? await store.workspaceRuntimeSessionsPage(
+                projectID: project.id,
+                runtimeProvider: "codex",
+                cursor: nil,
+                limit: 20
+            )
+        }
+        await Task.yield()
+        try await Task.sleep(for: .milliseconds(25))
+
+        let taskB = Task { @MainActor in
+            try? await store.workspaceRuntimeSessionsPage(
+                projectID: project.id,
+                runtimeProvider: "codex",
+                cursor: nil,
+                limit: 20
+            )
+        }
+        let taskC = Task { @MainActor in
+            try? await store.workspaceRuntimeSessionsPage(
+                projectID: project.id,
+                runtimeProvider: "codex",
+                cursor: nil,
+                limit: 8
+            )
+        }
+        await Task.yield()
+        try await Task.sleep(for: .milliseconds(25))
+
+        client.setPaused(false)
+        let resA = await taskA.value
+        let resB = await taskB.value
+        let resC = await taskC.value
+        XCTAssertNil(resA)
+        XCTAssertNil(resB)
+        XCTAssertNil(resC)
+
+        let snap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(snap.rpcSentCount, 1, "共享失败请求只应发 1 次底层 RPC")
+        XCTAssertEqual(snap.reuseSharedInFlightCount, 1, "共享请求失败时同规格加入者仍应记录 sharedInFlight")
+        XCTAssertEqual(snap.reuseLargerInFlightCount, 1, "共享请求失败时较小 limit 加入者仍应记录 largerInFlight")
+        XCTAssertEqual(snap.activeIntervalCount, 0)
+    }
+
+    func testCodexTransportRPCStartAndThreeLayerCancellation() async throws {
+        // 1) 编码失败不得计入实发 RPC。
+        let encodeFailTransport = FakeCodexAppServerTransport()
+        let encodeFailConn = CodexAppServerConnection(transport: encodeFailTransport, requestTimeout: 2)
+        try await connectFakeAppServer(encodeFailConn, transport: encodeFailTransport)
+        WorkspaceSwipeSignpost.resetCounters()
+        do {
+            _ = try await encodeFailConn.send(
+                CodexAppServerRequestSpec(method: "thread/list", params: .object(["bad": .double(.nan)]))
+            )
+            XCTFail("NaN 参数应触发 JSON 编码失败")
+        } catch {}
+        let afterEncodeFail = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(afterEncodeFail.rpcSentCount, 0, "编码失败不得计入实发 RPC")
+        XCTAssertEqual(afterEncodeFail.activeIntervalCount, 0)
+        await encodeFailConn.disconnect()
+
+        // 2) 真正进入 transport.send 才计实发，且 cancelPendingRequest 记为 local_wait（非 transport）。
+        let transport = FakeCodexAppServerTransport()
+        let connection = CodexAppServerConnection(transport: transport, requestTimeout: 2)
+        try await connectFakeAppServer(connection, transport: transport)
+        WorkspaceSwipeSignpost.resetCounters()
+        let claudeContext = WorkspaceSwipeSignpost.RPCContext(
+            workspaceID: "",
+            runtime: "claude",
+            mode: .background,
+            pageIndex: 2,
+            attemptKind: .primary,
+            isRetry: false
+        )
+        let sendTask = Task {
+            try await WorkspaceSwipeSignpost.$rpcContext.withValue(claudeContext) {
+                try await connection.send(CodexAppServerRequestSpec(method: "thread/list"))
+            }
+        }
+        _ = try await waitForFakeAppServerMessages(transport, count: 3)
+        sendTask.cancel()
+        do {
+            _ = try await sendTask.value
+            XCTFail("写入后取消应抛 outcomeUnknown")
+        } catch CodexAppServerConnectionError.outcomeUnknown {}
+
+        let afterLocalWait = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(afterLocalWait.rpcSentCount, 1)
+        XCTAssertEqual(afterLocalWait.rpcSentByRuntime["claude"], 1, "后台 Claude 不得落回硬编码 codex")
+        XCTAssertEqual(afterLocalWait.rpcSentByPageIndex["2"], 1, "应透传实际页索引")
+        XCTAssertEqual(afterLocalWait.cancelLocalWaitCount, 1, "Codex cancelPendingRequest 应归类 local_wait")
+        XCTAssertEqual(afterLocalWait.cancelTransportCount, 0, "Codex cancelPendingRequest 不得误记 transport")
+        XCTAssertEqual(afterLocalWait.rpcLocalWaitCancelledCount, 1)
+        XCTAssertEqual(afterLocalWait.rpcTransportCancelledCount, 0)
+        XCTAssertEqual(afterLocalWait.cancelByCause[WorkspaceSwipeSignpost.CancelCause.localWaitCancelled.rawValue], 1)
+        XCTAssertEqual(afterLocalWait.activeIntervalCount, 0)
+
+        // 3) 发送前已取消应归类 page_task(cancelled_before_send)，不得计入实发 RPC 或 transport 取消。
+        WorkspaceSwipeSignpost.resetCounters()
+        let preCancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await WorkspaceSwipeSignpost.$rpcContext.withValue(claudeContext) {
+                try await connection.send(CodexAppServerRequestSpec(method: "thread/list"))
+            }
+        }
+        do {
+            _ = try await preCancelled.value
+            XCTFail("发送前取消应抛 CancellationError")
+        } catch is CancellationError {}
+        let afterPreCancel = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(afterPreCancel.rpcSentCount, 0)
+        XCTAssertEqual(afterPreCancel.cancelPageTaskCount, 1)
+        XCTAssertEqual(afterPreCancel.cancelTransportCount, 0)
+        XCTAssertEqual(afterPreCancel.cancelByCause[WorkspaceSwipeSignpost.CancelCause.cancelledBeforeSend.rawValue], 1)
+        XCTAssertEqual(afterPreCancel.activeIntervalCount, 0)
+        await connection.disconnect()
+    }
+
+    func testMergedCoordinatorCrossBatchPageIndexAndOutcomeLabels() async throws {
+        // (a) 全部运行时失败 -> failed（不得误标 ok）
+        var allFailConfig = DebugWorkspacePerfClientConfig()
+        allFailConfig.workspaceCount = 1
+        allFailConfig.pageDelayMilliseconds = 0
+        allFailConfig.failingRuntimes = ["codex", "claude"]
+        let allFailClient = DebugWorkspacePerfAPIClient(config: allFailConfig)
+        let appStore = makeIsolatedAppStore()
+        let allFailStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { allFailClient },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        allFailStore.setProjectsIfChanged(allFailClient.seededProjects)
+        allFailStore.setRecentWorkspacesIfChanged(allFailClient.seededWorkspaces)
+        allFailStore.availableRuntimeProviders = ["codex", "claude"]
+        let project = allFailClient.seededProjects[0]
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope,
+            workspaceID: project.id,
+            workspacePath: project.path,
+            enabledRuntimes: [.codex, .claude]
+        )
+
+        WorkspaceSwipeSignpost.resetCounters()
+        let allFailCoord = WorkspaceMergedSessionCoordinator()
+        await allFailCoord.refresh(project: project, key: key, sessionStore: allFailStore, reason: .swipe)
+        let allFailSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(allFailSnap.logicalRefreshOutcomeCounts["failed"], 1)
+        XCTAssertNil(allFailSnap.logicalRefreshOutcomeCounts["ok"])
+        XCTAssertEqual(allFailSnap.activeIntervalCount, 0)
+
+        // (b) 部分运行时失败 -> partial
+        var partialConfig = allFailConfig
+        partialConfig.failingRuntimes = ["claude"]
+        let partialClient = DebugWorkspacePerfAPIClient(config: partialConfig)
+        let partialStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { partialClient },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        partialStore.setProjectsIfChanged(partialClient.seededProjects)
+        partialStore.setRecentWorkspacesIfChanged(partialClient.seededWorkspaces)
+        partialStore.availableRuntimeProviders = ["codex", "claude"]
+        WorkspaceSwipeSignpost.resetCounters()
+        let partialCoord = WorkspaceMergedSessionCoordinator()
+        await partialCoord.refresh(project: project, key: key, sessionStore: partialStore, reason: .swipe)
+        let partialSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(partialSnap.logicalRefreshOutcomeCounts["partial"], 1)
+        XCTAssertEqual(partialSnap.activeIntervalCount, 0)
+
+        // (c) 跨批次续页应延续递增 pageIndex（不再全标 0）。
+        var pagingConfig = DebugWorkspacePerfClientConfig()
+        pagingConfig.workspaceCount = 1
+        pagingConfig.sessionsPerWorkspace = 30
+        pagingConfig.pageDelayMilliseconds = 0
+        pagingConfig.pageSize = 6
+        let pagingClient = DebugWorkspacePerfAPIClient(config: pagingConfig)
+        let pagingStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { pagingClient },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        pagingStore.setProjectsIfChanged(pagingClient.seededProjects)
+        pagingStore.setRecentWorkspacesIfChanged(pagingClient.seededWorkspaces)
+        pagingStore.availableRuntimeProviders = ["codex", "claude"]
+        WorkspaceSwipeSignpost.resetCounters()
+        let pagingCoord = WorkspaceMergedSessionCoordinator()
+        await pagingCoord.refresh(project: project, key: key, sessionStore: pagingStore, reason: .initial)
+        await pagingCoord.loadMore(project: project, key: key, sessionStore: pagingStore)
+        let pagingSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertGreaterThanOrEqual(pagingSnap.rpcSentByPageIndex["0"] ?? 0, 2)
+        XCTAssertGreaterThanOrEqual(pagingSnap.rpcSentByPageIndex["1"] ?? 0, 1, "跨批次后续页必须递增 pageIndex")
+        XCTAssertTrue(pagingClient.recordedRequests().contains(where: { $0.pageIndex >= 1 }))
+        XCTAssertEqual(pagingSnap.activeIntervalCount, 0)
+
+        // (d) 取消与 slot 换代同时发生 -> 按 cancelled 归因，不误标 superseded。
+        var slowConfig = DebugWorkspacePerfClientConfig()
+        slowConfig.workspaceCount = 1
+        slowConfig.pageDelayMilliseconds = 250
+        let slowClient = DebugWorkspacePerfAPIClient(config: slowConfig)
+        let slowStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { slowClient },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        slowStore.setProjectsIfChanged(slowClient.seededProjects)
+        slowStore.setRecentWorkspacesIfChanged(slowClient.seededWorkspaces)
+        slowStore.availableRuntimeProviders = ["codex", "claude"]
+        WorkspaceSwipeSignpost.resetCounters()
+        let raceCoord = WorkspaceMergedSessionCoordinator()
+        let firstTask = Task { @MainActor in
+            await raceCoord.refresh(project: project, key: key, sessionStore: slowStore, reason: .swipe)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        let secondTask = Task { @MainActor in
+            await raceCoord.refresh(project: project, key: key, sessionStore: slowStore, reason: .manual)
+        }
+        // 让 secondTask 先接管 slot.activeInvocationID，再取消 firstTask，确定性覆盖「换代 + 取消并发」分支。
+        await Task.yield()
+        try await Task.sleep(for: .milliseconds(15))
+        firstTask.cancel()
+        await firstTask.value
+        await secondTask.value
+        let raceSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(raceSnap.logicalRefreshOutcomeCounts["cancelled"], 1, "任务被取消且 slot 换代时应优先标 cancelled")
+        XCTAssertNil(raceSnap.logicalRefreshOutcomeCounts["superseded"])
+        XCTAssertEqual(raceSnap.logicalRefreshOutcomeCounts["ok"], 1)
+        XCTAssertEqual(raceSnap.activeIntervalCount, 0)
+
+        // (e) 非取消纯 slot 换代 -> superseded。
+        WorkspaceSwipeSignpost.resetCounters()
+        let supersedeCoord = WorkspaceMergedSessionCoordinator()
+        let oldTask = Task { @MainActor in
+            await supersedeCoord.refresh(project: project, key: key, sessionStore: slowStore, reason: .swipe)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        let newTask = Task { @MainActor in
+            await supersedeCoord.refresh(project: project, key: key, sessionStore: slowStore, reason: .manual)
+        }
+        await oldTask.value
+        await newTask.value
+        let supersedeSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(supersedeSnap.logicalRefreshOutcomeCounts["superseded"], 1, "未被取消但被新调用接管应标 superseded")
+        XCTAssertEqual(supersedeSnap.logicalRefreshOutcomeCounts["ok"], 1)
+        XCTAssertEqual(supersedeSnap.activeIntervalCount, 0)
+    }
+
+    func testPagerDragTrackerLongHoldAndResumeReopensPairedInterval() async throws {
+        XCTAssertGreaterThanOrEqual(
+            WorkspacePagerDragSignpostTracker.defaultInteractingWatchdogDelayNanoseconds,
+            8_000_000_000,
+            "默认手指静止看门狗不应提前截断正常长拖动"
+        )
+        let tracker = WorkspacePagerDragSignpostTracker(
+            settleWatchdogDelayNanoseconds: 35_000_000,
+            interactingWatchdogDelayNanoseconds: 45_000_000
+        )
+        tracker.handlePhaseChange(.tracking, selectedID: "perf-ws-00", browseScope: "codex")
+        tracker.handlePhaseChange(.interacting, selectedID: "perf-ws-00", browseScope: "codex")
+
+        let deadline = ContinuousClock.now + .milliseconds(1500)
+        while ContinuousClock.now < deadline, WorkspaceSwipeSignpost.snapshot().activeIntervalCount > 0 {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().activeIntervalCount, 0)
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().pagerDragCount, 1)
+
+        // 同一手势在未收到 `.idle` 前恢复移动：应补开新的配对 interval。
+        tracker.recordGeometryChanged(selectedID: "perf-ws-01")
+        let resumed = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(resumed.pagerDragCount, 2, "静止兜底后恢复移动应补开新 interval")
+        XCTAssertEqual(resumed.activeIntervalCount, 1)
+
+        tracker.handlePhaseChange(.idle, selectedID: "perf-ws-01", browseScope: "codex")
+        let ended = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(ended.activeIntervalCount, 0)
+        XCTAssertEqual(ended.intervalBeginCount, 2)
+        XCTAssertEqual(ended.intervalEndCount, 2)
+    }
+
+    func testWithPageActionRecordsDistinctKindsAndPairsOnThrow() async {
+        enum ActionErr: Error { case boom }
+        WorkspaceSwipeSignpost.withPageAction(.firstEnter, pageState: .cold) {}
+        WorkspaceSwipeSignpost.withPageAction(.singleSwipe, pageState: .warm) {}
+        await WorkspaceSwipeSignpost.withPageAction(.continuousSwipe, pageState: .cold) {}
+        do {
+            try await WorkspaceSwipeSignpost.withPageAction(.idleHold, pageState: .warm) {
+                throw ActionErr.boom
+            }
+            XCTFail("应透传 ActionErr.boom")
+        } catch {
+            XCTAssertTrue(error is ActionErr, "预期透传 ActionErr.boom，实际: \(error)")
+        }
+
+        let snap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(snap.pageActionCount, 4)
+        XCTAssertEqual(snap.pageActionByKind["first_enter"], 1)
+        XCTAssertEqual(snap.pageActionByKind["single_swipe"], 1)
+        XCTAssertEqual(snap.pageActionByKind["continuous_swipe"], 1)
+        XCTAssertEqual(snap.pageActionByKind["idle_hold"], 1)
+        XCTAssertEqual(snap.activeIntervalCount, 0)
+        XCTAssertEqual(snap.intervalBeginCount, 4)
+        XCTAssertEqual(snap.intervalEndCount, 4)
+    }
+#endif
 }

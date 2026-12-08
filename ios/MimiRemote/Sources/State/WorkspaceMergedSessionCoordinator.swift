@@ -163,13 +163,18 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             }
         }
         guard var currentSlot = slots[key], currentSlot.activeInvocationID == invocationID else {
-            logicalOutcome = .superseded
+            let hostChanged = sessionStore.appStore.activeHostScope != key.hostScope
+            let (outcome, cause) = Self.staleSlotOutcomeAndCause(
+                isTaskCancelled: Task.isCancelled,
+                hostChanged: hostChanged
+            )
+            logicalOutcome = outcome
             WorkspaceSwipeSignpost.recordCancel(
                 layer: .pageTask,
                 mode: .all,
                 workspaceID: key.workspaceID,
                 runtime: "all",
-                cause: Task.isCancelled ? .scopeChange : .invocationSuperseded
+                cause: cause
             )
             return
         }
@@ -178,7 +183,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         currentSlot.visibleLimit = SessionStore.initialSessionPageLimit
         slots[key] = currentSlot
 
-        await pumpPages(
+        let pumpSummary = await pumpPages(
             project: project,
             key: key,
             invocationID: invocationID,
@@ -188,13 +193,18 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         )
 
         guard var finalSlot = slots[key], finalSlot.activeInvocationID == invocationID else {
-            logicalOutcome = .superseded
+            let hostChanged = sessionStore.appStore.activeHostScope != key.hostScope
+            let (outcome, cause) = Self.staleSlotOutcomeAndCause(
+                isTaskCancelled: Task.isCancelled,
+                hostChanged: hostChanged
+            )
+            logicalOutcome = outcome
             WorkspaceSwipeSignpost.recordCancel(
                 layer: .pageTask,
                 mode: .all,
                 workspaceID: key.workspaceID,
                 runtime: "all",
-                cause: Task.isCancelled ? .scopeChange : .invocationSuperseded
+                cause: cause
             )
             return
         }
@@ -217,10 +227,13 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                 mode: .all,
                 workspaceID: key.workspaceID,
                 runtime: "all",
-                cause: .scopeChange
+                cause: sessionStore.appStore.activeHostScope != key.hostScope ? .hostChange : .scopeChange
             )
         } else {
-            logicalOutcome = .ok
+            logicalOutcome = Self.resolvedLogicalOutcome(
+                summary: pumpSummary,
+                streams: finalSlot.engine.streams.values
+            )
         }
     }
 
@@ -392,6 +405,46 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         }
     }
 
+    private struct PumpObservationSummary {
+        var succeededCount = 0
+        var failedCount = 0
+        var cancelledCount = 0
+    }
+
+    private static func staleSlotOutcomeAndCause(
+        isTaskCancelled: Bool,
+        hostChanged: Bool
+    ) -> (WorkspaceSwipeSignpost.LogicalOutcome, WorkspaceSwipeSignpost.CancelCause) {
+        if hostChanged {
+            return (.cancelled, .hostChange)
+        }
+        if isTaskCancelled {
+            return (.cancelled, .scopeChange)
+        }
+        return (.superseded, .invocationSuperseded)
+    }
+
+    private static func resolvedLogicalOutcome<S: Sequence>(
+        summary: PumpObservationSummary,
+        streams: S
+    ) -> WorkspaceSwipeSignpost.LogicalOutcome where S.Element == WorkspaceMergedSessionEngine.StreamState {
+        if summary.failedCount > 0 {
+            return summary.succeededCount > 0 ? .partial : .failed
+        }
+        if summary.succeededCount > 0 {
+            return .ok
+        }
+        if summary.cancelledCount > 0 {
+            return .cancelled
+        }
+        let streamList = Array(streams)
+        if !streamList.isEmpty, streamList.allSatisfy({ $0.status.isUnavailableOrFailed }) {
+            return .failed
+        }
+        return streamList.isEmpty || streamList.allSatisfy({ $0.status.isHostDisabled }) ? .skipped : .ok
+    }
+
+    @discardableResult
     private func pumpPages(
         project: AgentProject,
         key: WorkspaceMergedPresentationKey,
@@ -399,9 +452,10 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         sessionStore: SessionStore,
         restartFromFirst: Bool,
         previousStreamsForFallback: [WorkspaceSessionRuntimeChoice: WorkspaceMergedSessionEngine.StreamState] = [:]
-    ) async {
+    ) async -> PumpObservationSummary {
         // 同一 pump 内遭遇 -32080 限流或单路取消的运行时立即记入阻塞集合，避免在 while 波次中紧循环刷爆配额。
         var blockedRuntimesInPump: Set<WorkspaceSessionRuntimeChoice> = []
+        var summary = PumpObservationSummary()
 
         // 以有限波次调度并发请求（每波最多同时跑 budget.maxConcurrentRPCs == 2 路），
         // 每收到一批响应即归并、传播子会话归属并重新评估是否已填满目标展示窗口。
@@ -409,7 +463,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             guard sessionStore.appStore.activeHostScope == key.hostScope,
                   var slot = slots[key],
                   slot.activeInvocationID == invocationID else {
-                return
+                return summary
             }
 
             let enabledProviders = key.enabledRuntimes.map(\.runtimeProvider)
@@ -438,7 +492,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                 projection: currentProjection,
                 excluding: blockedRuntimesInPump
             ) else {
-                return
+                return summary
             }
 
             let anyIdle = slot.engine.enabledRuntimes.contains {
@@ -447,7 +501,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             let onlyHealthyForStrict = !anyIdle && currentProjection.totalLoadedListableCount >= slot.visibleLimit
 
             // 收集本波可并发拉取的运行时（受 SessionListRPCBudgetLedger 原子并发与总预算硬限制）。
-            var wave: [(runtime: WorkspaceSessionRuntimeChoice, cursor: String?, excluding: Set<SessionID>, isFirstPage: Bool)] = []
+            var wave: [(runtime: WorkspaceSessionRuntimeChoice, cursor: String?, excluding: Set<SessionID>, isFirstPage: Bool, pageIndex: Int)] = []
             var planned = blockedRuntimesInPump
             while let nextRuntime = slot.engine.nextRuntimeToFetch(
                 excluding: planned,
@@ -460,11 +514,12 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                     let stream = slot.engine.streams[nextRuntime]
                     let isFirst = stream?.hasLoadedAnyPage != true
                     let cursor = isFirst ? nil : stream?.nextCursor
+                    let pageIndex = isFirst ? 0 : (stream?.rpcCount ?? 0)
                     let excluding: Set<SessionID> = isFirst
                         ? []
                         : Set((stream?.rawEntries ?? []).map { $0.canonicalKey.sessionID })
                     slot.engine.markLoading(nextRuntime)
-                    wave.append((nextRuntime, cursor, excluding, isFirst))
+                    wave.append((nextRuntime, cursor, excluding, isFirst, pageIndex))
                 case .concurrencyLimitReached:
                     break
                 case .perRuntimeLimitReached:
@@ -478,7 +533,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                 }
             }
             slots[key] = slot
-            guard !wave.isEmpty else { return }
+            guard !wave.isEmpty else { return summary }
 
             let budget = slot.budget
             let results: [(WorkspaceSessionRuntimeChoice, Bool, Result<SessionsPage, Error>)] = await withTaskGroup(
@@ -511,6 +566,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                             workspaceID: key.workspaceID,
                             runtime: runtimeProvider,
                             mode: .all,
+                            pageIndex: taskSpec.pageIndex,
                             attemptKind: .primary,
                             isRetry: false
                         )
@@ -576,6 +632,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                                     workspaceID: key.workspaceID,
                                     runtime: runtimeProvider,
                                     mode: .all,
+                                    pageIndex: taskSpec.pageIndex,
                                     attemptKind: .policyRetry,
                                     isRetry: true
                                 )
@@ -613,18 +670,19 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             guard sessionStore.appStore.activeHostScope == key.hostScope,
                   var updatedSlot = slots[key],
                   updatedSlot.activeInvocationID == invocationID else {
-                return
+                return summary
             }
             if Task.isCancelled {
                 updatedSlot.engine.normalizeLoadingStreams()
                 slots[key] = updatedSlot
-                return
+                return summary
             }
 
             let knownOwnership = sessionStore.knownSubagentOwnershipByCanonicalKey(hostScope: key.hostScope)
             for (runtime, isFirstPage, result) in results {
                 switch result {
                 case let .success(page):
+                    summary.succeededCount += 1
                     updatedSlot.engine.ingestPage(
                         runtime: runtime,
                         page: page,
@@ -634,6 +692,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                     )
                 case let .failure(error):
                     if isCancellationError(error) {
+                        summary.cancelledCount += 1
                         blockedRuntimesInPump.insert(runtime)
                         WorkspaceSwipeSignpost.recordCancel(
                             layer: .pageTask,
@@ -652,6 +711,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                             updatedSlot.engine.resetStreamToIdle(runtime)
                         }
                     } else if sessionStore.sessionListPolicyFailure(from: error) != nil {
+                        summary.failedCount += 1
                         blockedRuntimesInPump.insert(runtime)
                         // 短时间连续下拉触发网关 -32080 限流时，若该通道已有已加载列表则保留旧数据，
                         // 不把正常限流渲染成“运行时不可用/返回了部分结果”的误报横幅，并在本次 pump 停止继续请求。
@@ -666,9 +726,11 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                             updatedSlot.errorMessage = UserFacingError(error).message
                         }
                     } else if isRuntimeUnavailableError(error) {
+                        summary.failedCount += 1
                         updatedSlot.engine.markUnavailable(runtime, reason: UserFacingError(error).message)
                         updatedSlot.errorMessage = UserFacingError(error).message
                     } else {
+                        summary.failedCount += 1
                         updatedSlot.engine.markFailed(runtime, message: UserFacingError(error).message)
                         updatedSlot.errorMessage = UserFacingError(error).message
                     }
@@ -676,6 +738,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             }
             slots[key] = updatedSlot
         }
+        return summary
     }
 
     private func isRuntimeUnavailableError(_ error: Error) -> Bool {

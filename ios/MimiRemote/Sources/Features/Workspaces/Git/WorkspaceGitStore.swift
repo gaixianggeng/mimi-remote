@@ -143,6 +143,7 @@ final class WorkspaceGitStore: ObservableObject {
                     }
                 }
                 for await outcome in group {
+                    guard batchToken != nil else { continue }
                     switch outcome {
                     case .fetched: fetchedCount += 1
                     case .skippedTTL: skippedTTLCount += 1
