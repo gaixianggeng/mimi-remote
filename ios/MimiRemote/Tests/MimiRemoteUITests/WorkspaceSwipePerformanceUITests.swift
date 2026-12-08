@@ -58,7 +58,23 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         let intervalBeginCount: Int
         let intervalEndCount: Int
         let activeIntervalCount: Int
+        let activeIntervalKinds: [String: Int]?
         let backgroundStreamEventsEmitted: Int
+
+        var nonPageActionActiveIntervalCount: Int {
+            let pageActionCount = activeIntervalKinds?["workspace_page_action"] ?? 0
+            return max(0, activeIntervalCount - pageActionCount)
+        }
+
+        var activeKindsDescription: String {
+            guard let activeIntervalKinds, !activeIntervalKinds.isEmpty else {
+                return "{}"
+            }
+            return activeIntervalKinds
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key)=\($0.value)" }
+                .joined(separator: ",")
+        }
     }
 
     private var app: XCUIApplication!
@@ -104,64 +120,97 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(snapshot.logicalRefreshCount, 1, "冷页首次进入应触发至少 1 次逻辑刷新")
         XCTAssertGreaterThanOrEqual(snapshot.rpcSentCount, 1, "冷页首次进入应在真实发送点产生至少 1 次实发 RPC")
         XCTAssertGreaterThanOrEqual(snapshot.gitSummaryBatchCount, 1, "首次进入基线应观测到 Git 摘要批量刷新")
-        XCTAssertEqual(snapshot.activeIntervalCount, 0, "静置后所有并发 signpost interval 必须成对结束")
+        XCTAssertEqual(snapshot.activeIntervalCount, 0, "静置后所有并发 signpost interval 必须成对结束（active=\(snapshot.activeKindsDescription)）")
     }
 
-    // MARK: - 2. 单页滑动：冷页 vs 热页（单运行时 + 「全部」模式）
+    // MARK: - 2. 单页滑动：冷页 vs 热页（单运行时 + 「全部」模式，XCTest 每方法仅允许记录一组 metrics）
 
-    func testSingleSwipeColdVsWarm() throws {
-        // (a) 单运行时 · 冷页
-        launchFixture(mode: "single", pageState: "cold", pageDelayMs: 35)
-        try resetToFirstWorkspace()
-        let singleCold = try measureSingleSwipe(
+    func testSingleSwipeSingleRuntimeCold() throws {
+        let singleCold = try runSingleSwipeScenario(
+            mode: "single",
+            pageState: "cold",
+            pageDelayMs: 35,
             label: "single_runtime_cold",
-            resetColdEachIteration: true
+            warmUpFirstPage: false,
+            resetColdEachIteration: true,
+            scenarioDescription: "单运行时冷页单滑"
         )
         XCTAssertGreaterThanOrEqual(singleCold.rpcSentSingleCount, 1, "单运行时冷页单滑应产生真实发送点 RPC")
-        XCTAssertEqual(singleCold.activeIntervalCount, 0, "单运行时冷页单滑后 interval 必须成对结束")
-        app.terminate()
+    }
 
-        // (b) 单运行时 · 热页（先预热访问第 0、1 页，再计时）
-        launchFixture(mode: "single", pageState: "warm", pageDelayMs: 25)
-        try resetToFirstWorkspace()
-        try swipePagerLeftExpectingSelection(targetIndex: 1)
-        waitForSessionRowsSettled(timeout: 6)
-        try resetToFirstWorkspace()
-        let singleWarm = try measureSingleSwipe(
+    func testSingleSwipeSingleRuntimeWarm() throws {
+        _ = try runSingleSwipeScenario(
+            mode: "single",
+            pageState: "warm",
+            pageDelayMs: 25,
             label: "single_runtime_warm",
-            resetColdEachIteration: false
+            warmUpFirstPage: true,
+            resetColdEachIteration: false,
+            scenarioDescription: "单运行时热页单滑"
         )
-        XCTAssertEqual(singleWarm.activeIntervalCount, 0, "单运行时热页单滑后 interval 必须成对结束")
-        app.terminate()
+    }
 
-        // (c) 「全部」模式 · 冷页（覆盖多运行时并发与 -32080 重试上下文）
-        launchFixture(
+    func testSingleSwipeAllModeCold() throws {
+        // 覆盖多运行时并发与 -32080 重试上下文。
+        let allCold = try runSingleSwipeScenario(
             mode: "all",
             pageState: "cold",
             pageDelayMs: 35,
-            extraArguments: ["--debug-perf-rate-limit-once"]
-        )
-        try resetToFirstWorkspace()
-        let allCold = try measureSingleSwipe(
+            extraArguments: ["--debug-perf-rate-limit-once"],
             label: "all_mode_cold",
-            resetColdEachIteration: true
+            warmUpFirstPage: false,
+            resetColdEachIteration: true,
+            scenarioDescription: "「全部」模式冷页单滑"
         )
         XCTAssertGreaterThanOrEqual(allCold.logicalRefreshAllCount, 1, "「全部」模式冷页应触发 merged 逻辑刷新")
         XCTAssertGreaterThanOrEqual(allCold.rpcSentAllCount, 2, "「全部」模式冷页应覆盖多个运行时的真实发送点 RPC")
-        XCTAssertEqual(allCold.activeIntervalCount, 0, "「全部」模式冷页单滑后 interval 必须成对结束")
-        app.terminate()
+    }
 
-        // (d) 「全部」模式 · 热页
-        launchFixture(mode: "all", pageState: "warm", pageDelayMs: 25)
-        try resetToFirstWorkspace()
-        try swipePagerLeftExpectingSelection(targetIndex: 1)
-        waitForSessionRowsSettled(timeout: 6)
-        try resetToFirstWorkspace()
-        let allWarm = try measureSingleSwipe(
+    func testSingleSwipeAllModeWarm() throws {
+        _ = try runSingleSwipeScenario(
+            mode: "all",
+            pageState: "warm",
+            pageDelayMs: 25,
             label: "all_mode_warm",
-            resetColdEachIteration: false
+            warmUpFirstPage: true,
+            resetColdEachIteration: false,
+            scenarioDescription: "「全部」模式热页单滑"
         )
-        XCTAssertEqual(allWarm.activeIntervalCount, 0, "「全部」模式热页单滑后 interval 必须成对结束")
+    }
+
+    private func runSingleSwipeScenario(
+        mode: String,
+        pageState: String,
+        pageDelayMs: Int,
+        extraArguments: [String] = [],
+        label: String,
+        warmUpFirstPage: Bool,
+        resetColdEachIteration: Bool,
+        scenarioDescription: String
+    ) throws -> PerfSnapshot {
+        launchFixture(
+            mode: mode,
+            pageState: pageState,
+            pageDelayMs: pageDelayMs,
+            extraArguments: extraArguments
+        )
+        try resetToFirstWorkspace()
+        if warmUpFirstPage {
+            // 先预热访问第 0、1 页并等待静置，再复位回第 0 页计时。
+            try swipePagerLeftExpectingSelection(targetIndex: 1)
+            waitForSessionRowsSettled(timeout: 6)
+            try resetToFirstWorkspace()
+        }
+        let snapshot = try measureSingleSwipe(
+            label: label,
+            resetColdEachIteration: resetColdEachIteration
+        )
+        XCTAssertEqual(
+            snapshot.activeIntervalCount,
+            0,
+            "\(scenarioDescription)后 interval 必须成对结束（active=\(snapshot.activeKindsDescription)）"
+        )
+        return snapshot
     }
 
     // MARK: - 3. 连续滑动：静息 vs 模拟后台连续事件流
@@ -179,7 +228,7 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         )
         XCTAssertGreaterThanOrEqual(quietSnapshot.selectionCommitCount, targetCrossedPages, "应观测到每次实际切页提交")
         XCTAssertEqual(quietSnapshot.backgroundStreamEventsEmitted, 0, "静息对照组不应注入后台流式事件")
-        XCTAssertEqual(quietSnapshot.activeIntervalCount, 0, "静息连滑静置后 interval 必须成对结束")
+        XCTAssertEqual(quietSnapshot.activeIntervalCount, 0, "静息连滑静置后 interval 必须成对结束（active=\(quietSnapshot.activeKindsDescription)）")
         app.terminate()
 
         // (b) 后台连续事件流对照（不依赖外网 WebSocket）
@@ -200,7 +249,7 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         )
         XCTAssertGreaterThanOrEqual(streamSnapshot.selectionCommitCount, targetCrossedPages, "后台流式下仍必须跨过目标页数")
         XCTAssertGreaterThan(streamSnapshot.backgroundStreamEventsEmitted, 0, "离线连续事件流夹具应持续产出后台事件")
-        XCTAssertEqual(streamSnapshot.activeIntervalCount, 0, "后台流式连滑静置后 interval 必须成对结束")
+        XCTAssertEqual(streamSnapshot.activeIntervalCount, 0, "后台流式连滑静置后 interval 必须成对结束（active=\(streamSnapshot.activeKindsDescription)）")
     }
 
     // MARK: - 4. 静置窗口：Harness 关 vs 开
@@ -246,7 +295,7 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(snapshot.selectionCommitCount, 1, "点胶囊应记录 workspace_selection_commit")
         XCTAssertGreaterThanOrEqual(snapshot.logicalRefreshCount, 1, "点胶囊冷页应立刻发起逻辑刷新")
         XCTAssertGreaterThanOrEqual(snapshot.rpcSentCount, 1, "点胶囊冷页应立刻发出真实 RPC")
-        XCTAssertEqual(snapshot.activeIntervalCount, 0, "点胶囊完成后 interval 必须成对结束")
+        XCTAssertEqual(snapshot.activeIntervalCount, 0, "点胶囊完成后 interval 必须成对结束（active=\(snapshot.activeKindsDescription)）")
     }
 
     // MARK: - 6. 高频埋点自身开销 A/B 对照（PR-1 §3.3 #6 必做）
@@ -339,14 +388,23 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
             }
             try? resetToFirstWorkspace()
             tapProbe("perf.fixture.resetCounters")
+            var actionEnded = false
             tapProbe("perf.fixture.actionBegin")
+            defer {
+                if !actionEnded {
+                    tapProbe("perf.fixture.actionEnd")
+                }
+            }
             do {
                 try swipePagerLeftExpectingSelection(targetIndex: 1)
             } catch {
                 XCTFail("\(label) 单页横滑未能从 index 0 切到 index 1: \(error)")
             }
-            waitForSessionRowsSettled(timeout: 8)
-            tapProbe("perf.fixture.actionEnd")
+            // 先等除 `workspace_page_action` 外的拖拽/刷新 interval 落定，保持 `page_action` 包住完整动作；
+            // 结束 `page_action` 后再确认全部 interval 归零。
+            waitForSessionRowsSettled(timeout: 8, ignoringPageAction: true)
+            endPageActionAndWaitSettled(timeout: 6)
+            actionEnded = true
             latest = readSnapshot(attachmentName: label)
         }
         return try XCTUnwrap(latest)
@@ -375,15 +433,22 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         _ = chip(index: 0).waitForExistence(timeout: 10)
         try? resetToFirstWorkspace()
         tapProbe("perf.fixture.resetCounters")
+        var actionEnded = false
         tapProbe("perf.fixture.actionBegin")
+        defer {
+            if !actionEnded {
+                tapProbe("perf.fixture.actionEnd")
+            }
+        }
         let crossed = (try? performSwipeSequence(steps: expectedCrossed)) ?? 0
         XCTAssertGreaterThanOrEqual(
             crossed,
             expectedCrossed,
             "\(label) 实际跨页数 (\(crossed)) 低于预期 (\(expectedCrossed))，手势可能被吞掉"
         )
-        waitForSessionRowsSettled(timeout: 10)
-        tapProbe("perf.fixture.actionEnd")
+        waitForSessionRowsSettled(timeout: 10, ignoringPageAction: true)
+        endPageActionAndWaitSettled(timeout: 6)
+        actionEnded = true
         return readSnapshot(attachmentName: label)
     }
 
@@ -555,12 +620,44 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         return target.exists && target.isSelected
     }
 
-    private func waitForSessionRowsSettled(timeout: TimeInterval) {
+    private func endPageActionAndWaitSettled(timeout: TimeInterval) {
+        let deadline = Date().addingTimeInterval(timeout)
+        var actionEndTaps = 0
+        while Date() < deadline {
+            if actionEndTaps == 0 {
+                tapProbe("perf.fixture.actionEnd")
+                actionEndTaps += 1
+            } else {
+                tapProbe("perf.fixture.refreshSnapshot")
+            }
+            if let snap = tryReadSnapshot() {
+                if snap.activeIntervalCount == 0 {
+                    return
+                }
+                let activePageActions = snap.activeIntervalKinds?["workspace_page_action"] ?? 0
+                if activePageActions > 0 && actionEndTaps < 2 {
+                    tapProbe("perf.fixture.actionEnd")
+                    actionEndTaps += 1
+                    if let retrySnap = tryReadSnapshot(), retrySnap.activeIntervalCount == 0 {
+                        return
+                    }
+                }
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+    }
+
+    private func waitForSessionRowsSettled(timeout: TimeInterval, ignoringPageAction: Bool = false) {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             tapProbe("perf.fixture.refreshSnapshot")
-            if let snap = tryReadSnapshot(), snap.activeIntervalCount == 0 {
-                return
+            if let snap = tryReadSnapshot() {
+                let remaining = ignoringPageAction
+                    ? snap.nonPageActionActiveIntervalCount
+                    : snap.activeIntervalCount
+                if remaining == 0 {
+                    return
+                }
             }
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         }
@@ -574,7 +671,11 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
     private func tapProbe(_ identifier: String) {
         let button = app.buttons.matching(identifier: identifier).firstMatch
         XCTAssertTrue(button.waitForExistence(timeout: 8), "探针按钮 \(identifier) 应存在")
-        button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        if button.isHittable {
+            button.tap()
+        } else {
+            button.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        }
     }
 
     private func tryReadSnapshot() -> PerfSnapshot? {

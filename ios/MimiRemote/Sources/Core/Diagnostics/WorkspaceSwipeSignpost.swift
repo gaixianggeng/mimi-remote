@@ -1019,9 +1019,9 @@ enum WorkspaceSwipeSignpost {
 @MainActor
 final class WorkspacePagerDragSignpostTracker {
     /// 已松手（`.decelerating` / `.animating`）后 SwiftUI 未回传 `.idle` 时的观测收口阈值。
-    static let defaultSettleWatchdogDelayNanoseconds: UInt64 = 450_000_000
+    nonisolated static let defaultSettleWatchdogDelayNanoseconds: UInt64 = 450_000_000
     /// `.tracking` / `.interacting` 期间完全无几何变化且无新相位事件时的兜底收口阈值（防合成拖拽漏发结束相位）。
-    static let defaultInteractingWatchdogDelayNanoseconds: UInt64 = 1_500_000_000
+    nonisolated static let defaultInteractingWatchdogDelayNanoseconds: UInt64 = 1_500_000_000
 
     private struct ActiveDragCleanup: Sendable {
         var token: WorkspaceSwipeSignpost.IntervalToken?
@@ -1216,24 +1216,16 @@ final class WorkspacePagerDragSignpostTracker {
             return
         }
         let watchedTokenID = ObjectIdentifier(token)
+        // `await Task.sleep` 挂起期间绝不持有 `self` 强引用，确保视图销毁时 `deinit` 可立即触发并取消看门狗。
         let task = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                guard let self,
-                      let currentToken = self.activeToken,
-                      ObjectIdentifier(currentToken) == watchedTokenID else {
+                guard let remaining = self?.nextWatchdogSleepNanoseconds(for: watchedTokenID) else {
                     return
                 }
-                let threshold = self.activeWatchdogThresholdNanoseconds()
-                guard threshold > 0 else { return }
-                let now = DispatchTime.now().uptimeNanoseconds
-                let elapsed = now >= self.lastActivityUptimeNanoseconds
-                    ? (now - self.lastActivityUptimeNanoseconds)
-                    : 0
-                if elapsed >= threshold {
-                    self.endIfActive(selectedID: self.lastSelectedID)
+                if remaining == 0 {
+                    self?.endIfActiveIfMatching(watchedTokenID)
                     return
                 }
-                let remaining = threshold - elapsed
                 do {
                     try await Task.sleep(nanoseconds: remaining)
                 } catch {
@@ -1243,6 +1235,31 @@ final class WorkspacePagerDragSignpostTracker {
         }
         watchdogTask = task
         syncCleanupState()
+    }
+
+    private func nextWatchdogSleepNanoseconds(for watchedTokenID: ObjectIdentifier) -> UInt64? {
+        guard let currentToken = activeToken,
+              ObjectIdentifier(currentToken) == watchedTokenID else {
+            return nil
+        }
+        let threshold = activeWatchdogThresholdNanoseconds()
+        guard threshold > 0 else { return nil }
+        let now = DispatchTime.now().uptimeNanoseconds
+        let elapsed = now >= lastActivityUptimeNanoseconds
+            ? (now - lastActivityUptimeNanoseconds)
+            : 0
+        if elapsed >= threshold {
+            return 0
+        }
+        return threshold - elapsed
+    }
+
+    private func endIfActiveIfMatching(_ watchedTokenID: ObjectIdentifier) {
+        guard let currentToken = activeToken,
+              ObjectIdentifier(currentToken) == watchedTokenID else {
+            return
+        }
+        endIfActive(selectedID: lastSelectedID)
     }
 
     private func activeWatchdogThresholdNanoseconds() -> UInt64 {

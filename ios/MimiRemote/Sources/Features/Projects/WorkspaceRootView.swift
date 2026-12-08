@@ -849,6 +849,7 @@ struct WorkspaceRootView: View {
             )
         } action: { _, pagePosition in
             pagerTransitionState.update(pagePosition: pagePosition)
+            dragSignpostTracker.recordGeometryChanged(selectedID: selectedWorkspaceID)
         }
         .onScrollPhaseChange { _, phase in
             dragSignpostTracker.handlePhaseChange(.init(phase), selectedID: selectedWorkspaceID, browseScope: browseScope.id)

@@ -72,9 +72,11 @@ bash ./scripts/test-workspace-swipe-perf.sh
 bash ./scripts/test-workspace-swipe-perf.sh unit
 bash ./scripts/test-workspace-swipe-perf.sh ui
 
-# 运行单个 UI 性能用例
+# 运行单个 UI 性能用例（单页滑动按冷/热 × 单运行时/全部拆为 4 个独立方法，每方法仅记录一组 XCTest metrics：
+# testSingleSwipeSingleRuntimeCold / testSingleSwipeSingleRuntimeWarm /
+# testSingleSwipeAllModeCold / testSingleSwipeAllModeWarm）
 bash ./scripts/test-workspace-swipe-perf.sh ui \
-  -only-testing:MimiRemoteUITests/WorkspaceSwipePerformanceUITests/testSingleSwipeColdVsWarm
+  -only-testing:MimiRemoteUITests/WorkspaceSwipePerformanceUITests/testSingleSwipeSingleRuntimeCold
 ```
 
 每个 UI 测试都会将 `perf_snapshot_<场景>.json` 与 `signpost_high_frequency_overhead_summary` 写入 `.xcresult` 附件，便于直接回填 E1–E3 基线。

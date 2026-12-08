@@ -503,6 +503,10 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                             mode: .all,
                             isRetry: false
                         )
+                        var firstOutcome = "err"
+                        defer {
+                            WorkspaceSwipeSignpost.endRefreshAttempt(attemptToken, outcome: firstOutcome)
+                        }
                         let attemptContext = WorkspaceSwipeSignpost.derivedRPCContext(
                             workspaceID: key.workspaceID,
                             runtime: runtimeProvider,
@@ -523,12 +527,13 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                                     preservesWireOrder: true
                                 )
                             }
-                            WorkspaceSwipeSignpost.endRefreshAttempt(attemptToken, outcome: "ok")
+                            firstOutcome = "ok"
                             return (taskSpec.runtime, taskSpec.isFirstPage, .success(page))
                         } catch {
-                            let firstOutcome = isCancellationError(error)
+                            firstOutcome = isCancellationError(error)
                                 ? "cancelled"
                                 : (sessionStore.sessionListPolicyFailure(from: error) != nil ? "rate_limited" : "err")
+                            // 在退避 sleep 前先结束首次 attempt（`defer` 兜底为幂等 no-op），避免把退避耗时计入首次尝试。
                             WorkspaceSwipeSignpost.endRefreshAttempt(attemptToken, outcome: firstOutcome)
                             // 若遇到网关瞬态 -32080（同请求仍在执行 / 极短窗口），先释放并发槽并退避等待，
                             // 醒来后重新校验 hostScope / invocationID 并向预算账本申请配额后再重试一次。
@@ -563,6 +568,10 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                                     mode: .all,
                                     isRetry: true
                                 )
+                                var retryOutcome = "err"
+                                defer {
+                                    WorkspaceSwipeSignpost.endRefreshAttempt(retryToken, outcome: retryOutcome)
+                                }
                                 let retryContext = WorkspaceSwipeSignpost.derivedRPCContext(
                                     workspaceID: key.workspaceID,
                                     runtime: runtimeProvider,
@@ -583,11 +592,10 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                                             preservesWireOrder: true
                                         )
                                     }
-                                    WorkspaceSwipeSignpost.endRefreshAttempt(retryToken, outcome: "ok")
+                                    retryOutcome = "ok"
                                     return (taskSpec.runtime, taskSpec.isFirstPage, .success(retried))
                                 } catch {
-                                    let retryOutcome = isCancellationError(error) ? "cancelled" : "err"
-                                    WorkspaceSwipeSignpost.endRefreshAttempt(retryToken, outcome: retryOutcome)
+                                    retryOutcome = isCancellationError(error) ? "cancelled" : "err"
                                     return (taskSpec.runtime, taskSpec.isFirstPage, .failure(error))
                                 }
                             }

@@ -1,5 +1,6 @@
 #if DEBUG
 import Foundation
+import os
 import SwiftUI
 
 /// 离线性能夹具启动参数解析（仅 `DEBUG` 生效，不进入 Release 行为）。
@@ -221,6 +222,11 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
     @Published private(set) var isBackgroundStreaming = false
     @Published private(set) var isHarnessEnabled = false
     private var activeActionToken: WorkspaceSwipeSignpost.IntervalToken?
+    private let actionCleanupLock = OSAllocatedUnfairLock<WorkspaceSwipeSignpost.IntervalToken?>(initialState: nil)
+
+    var hasActivePageAction: Bool {
+        activeActionToken != nil
+    }
 
     init(
         appStore: AppStore,
@@ -253,6 +259,15 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
             setHarnessEnabled(true)
         }
         refreshSnapshot()
+    }
+
+    deinit {
+        let pending = actionCleanupLock.withLock { token -> WorkspaceSwipeSignpost.IntervalToken? in
+            let copy = token
+            token = nil
+            return copy
+        }
+        WorkspaceSwipeSignpost.end(pending)
     }
 
     func applySeed(pageState: WorkspaceSwipeSignpost.PageState) {
@@ -293,6 +308,7 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
     }
 
     func resetCounters() {
+        endPageActionIfNeeded()
         WorkspaceSwipeSignpost.resetCounters()
         refreshSnapshot()
     }
@@ -326,19 +342,23 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
 
     func beginPageAction(_ action: WorkspaceSwipeSignpost.ActionKind) {
         endPageActionIfNeeded()
-        activeActionToken = WorkspaceSwipeSignpost.beginPageAction(
+        let token = WorkspaceSwipeSignpost.beginPageAction(
             action: action,
             pageState: options.pageState,
             backgroundStreaming: isBackgroundStreaming,
             harnessEnabled: isHarnessEnabled
         )
+        activeActionToken = token
+        actionCleanupLock.withLock { $0 = token }
         refreshSnapshot()
     }
 
     func endPageActionIfNeeded() {
-        if let token = activeActionToken {
+        let token = activeActionToken
+        activeActionToken = nil
+        actionCleanupLock.withLock { $0 = nil }
+        if let token {
             WorkspaceSwipeSignpost.end(token)
-            activeActionToken = nil
         }
         refreshSnapshot()
     }
@@ -367,7 +387,7 @@ struct DebugWorkspacePerfFixtureView: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottomLeading) {
+        VStack(spacing: 0) {
             UnifiedWorkbenchShell(
                 showingInspector: $showingInspector,
                 restorationRoute: $restorationRoute
@@ -377,17 +397,21 @@ struct DebugWorkspacePerfFixtureView: View {
             .environmentObject(host.conversationStore)
             .environmentObject(host.logStore)
             .environmentObject(host.contextStore)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .zIndex(0)
 
             probeOverlay
+                .zIndex(1000)
         }
         .onDisappear {
             host.teardown()
         }
     }
 
-    /// 极小低透明度探针条，仅向 XCUITest 暴露计数器快照与确定性复位触发器，不干扰滑动区域。
+    /// 独立于 `UnifiedWorkbenchShell` 底部的低对比探针条（仅 DEBUG 离线夹具使用），
+    /// 避免在 `ZStack` 中与浮动侧栏底部交互式玻璃胶囊（`sidebar.devices` / `sidebar.me`）重叠导致点击被拦截。
     private var probeOverlay: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 6) {
             probeButton("perf.fixture.refreshSnapshot") { host.refreshSnapshot() }
             probeButton("perf.fixture.resetCounters") { host.resetCounters() }
             probeButton("perf.fixture.resetCold") { host.resetCold() }
@@ -405,15 +429,18 @@ struct DebugWorkspacePerfFixtureView: View {
                 .accessibilityValue("\(host.snapshotJSON)")
                 .accessibilityIdentifier("perf.fixture.snapshot")
         }
-        .padding(.leading, 4)
-        .padding(.bottom, 4)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .center)
+        .background(.background)
+        .contentShape(Rectangle())
     }
 
     private func probeButton(_ identifier: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Color.primary
-                .opacity(0.02)
-                .frame(width: 24, height: 24)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(Color.primary.opacity(0.08))
+                .frame(width: 40, height: 28)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
