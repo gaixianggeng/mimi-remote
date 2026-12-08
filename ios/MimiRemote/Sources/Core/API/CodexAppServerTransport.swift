@@ -331,6 +331,8 @@ private struct PendingCodexAppServerResponse {
     var expectedThreadSettings: [String: CodexAppServerJSONValue]? = nil
     var settingsApplied = false
     var acknowledgedResponse: CodexAppServerResponse? = nil
+    var rpcContext: WorkspaceSwipeSignpost.RPCContext? = nil
+    var rpcSignpostToken: WorkspaceSwipeSignpost.IntervalToken? = nil
 }
 
 /// JSON-RPC 请求 id 的全进程分配器：每条连接都从上一条连接用完的地方继续，
@@ -551,7 +553,20 @@ actor CodexAppServerConnection {
         }
 
         let timeoutNanoseconds = timeout.map { UInt64(max(0.1, $0) * 1_000_000_000) } ?? requestTimeoutNanoseconds
-        try Task.checkCancellation()
+        let isSessionListRPC = request.method == "thread/list"
+        let capturedRPCContext = isSessionListRPC ? WorkspaceSwipeSignpost.rpcContext : nil
+        if Task.isCancelled {
+            if isSessionListRPC {
+                WorkspaceSwipeSignpost.recordCancel(
+                    layer: .transport,
+                    mode: capturedRPCContext?.mode,
+                    workspaceID: capturedRPCContext?.workspaceID,
+                    runtime: capturedRPCContext?.runtime,
+                    cause: .requestCancelled
+                )
+            }
+            throw CancellationError()
+        }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 let timeoutTask = Task { [timeoutNanoseconds] in
@@ -570,7 +585,8 @@ actor CodexAppServerConnection {
                         guard let threadID = expected["threadId"]?.stringValue,
                               let settings = confirmedThreadSettings[threadID] else { return false }
                         return threadPermissionsMatch(expected: expected, settings: settings)
-                    } == true
+                    } == true,
+                    rpcContext: capturedRPCContext
                 )
                 // cancellation handler 可能先于 actor 上的注册任务执行。注册后再读一次当前
                 // Task 状态，封住“handler 已返回、随后仍发送”的窗口。
@@ -603,6 +619,14 @@ actor CodexAppServerConnection {
             return false
         }
         pending.phase = .writeStarted
+        if pending.method == "thread/list" {
+            // 仅在真正准备写入传输层时计入实发 RPC，避免在 single-flight / 协调器调用处重复计数。
+            pending.rpcSignpostToken = WorkspaceSwipeSignpost.beginRPC(
+                method: pending.method,
+                context: pending.rpcContext,
+                fallbackRuntime: "codex"
+            )
+        }
         pendingResponses[id] = pending
         return true
     }
@@ -612,6 +636,16 @@ actor CodexAppServerConnection {
             return
         }
         pending.timeoutTask.cancel()
+        if pending.method == "thread/list" {
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .transport,
+                mode: pending.rpcContext?.mode,
+                workspaceID: pending.rpcContext?.workspaceID,
+                runtime: pending.rpcContext?.runtime,
+                cause: pending.phase == .writeStarted ? .transportAborted : .requestCancelled
+            )
+            WorkspaceSwipeSignpost.endRPC(pending.rpcSignpostToken, outcome: .transportCancelled)
+        }
         switch pending.phase {
         case .registered:
             pending.continuation.resume(throwing: CancellationError())
@@ -716,8 +750,13 @@ actor CodexAppServerConnection {
         pendingResponses.removeValue(forKey: response.id)
         pending.timeoutTask.cancel()
         if let error = response.error {
+            WorkspaceSwipeSignpost.endRPC(
+                pending.rpcSignpostToken,
+                outcome: error.code == -32080 ? .rateLimited : .err
+            )
             pending.continuation.resume(throwing: CodexAppServerConnectionError.appServer(error))
         } else {
+            WorkspaceSwipeSignpost.endRPC(pending.rpcSignpostToken, outcome: .ok)
             pending.continuation.resume(returning: response.result)
         }
     }
@@ -774,6 +813,7 @@ actor CodexAppServerConnection {
         guard let pending = pendingResponses.removeValue(forKey: id) else {
             return
         }
+        WorkspaceSwipeSignpost.endRPC(pending.rpcSignpostToken, outcome: .err)
         switch pending.phase {
         case .registered:
             pending.continuation.resume(throwing: CodexAppServerConnectionError.timeout(method: pending.method, id: id))
@@ -791,6 +831,7 @@ actor CodexAppServerConnection {
             return
         }
         pending.timeoutTask.cancel()
+        WorkspaceSwipeSignpost.endRPC(pending.rpcSignpostToken, outcome: .err)
         pending.continuation.resume(throwing: failureForPending(pending, id: id, underlying: error))
     }
 
@@ -800,6 +841,7 @@ actor CodexAppServerConnection {
         pendingResponses.removeAll(keepingCapacity: false)
         for (id, item) in pending {
             item.timeoutTask.cancel()
+            WorkspaceSwipeSignpost.endRPC(item.rpcSignpostToken, outcome: .err)
             item.continuation.resume(throwing: failureForPending(item, id: id, underlying: error))
         }
     }

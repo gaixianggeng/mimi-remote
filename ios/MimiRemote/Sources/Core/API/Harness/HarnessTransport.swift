@@ -223,21 +223,67 @@ final class URLSessionHarnessRPCTransport: HarnessRPCTransport {
             throw HarnessTransportError.malformedResponse("Could not encode request arguments: \(error)")
         }
 
+        let isSessionListRPC = request.method == HarnessWireMethod.sessionList
+        let rpcContext = isSessionListRPC ? WorkspaceSwipeSignpost.rpcContext : nil
+        let rpcToken: WorkspaceSwipeSignpost.IntervalToken? = isSessionListRPC
+            ? WorkspaceSwipeSignpost.beginRPC(
+                method: request.method,
+                context: rpcContext,
+                fallbackRuntime: "deepseek"
+            )
+            : nil
+        var rpcOutcome: WorkspaceSwipeSignpost.RPCOutcome = .err
+        defer { WorkspaceSwipeSignpost.endRPC(rpcToken, outcome: rpcOutcome) }
+
         let data: Data
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: urlRequest)
         } catch let urlError as URLError {
+            if isSessionListRPC, urlError.code == .cancelled {
+                rpcOutcome = .transportCancelled
+                WorkspaceSwipeSignpost.recordCancel(
+                    layer: .transport,
+                    mode: rpcContext?.mode,
+                    workspaceID: rpcContext?.workspaceID,
+                    runtime: rpcContext?.runtime ?? "deepseek",
+                    cause: .transportAborted
+                )
+            }
             throw Self.mapped(urlError)
         } catch {
+            if isSessionListRPC, error is CancellationError {
+                rpcOutcome = .transportCancelled
+                WorkspaceSwipeSignpost.recordCancel(
+                    layer: .transport,
+                    mode: rpcContext?.mode,
+                    workspaceID: rpcContext?.workspaceID,
+                    runtime: rpcContext?.runtime ?? "deepseek",
+                    cause: .transportAborted
+                )
+            }
             throw HarnessTransportError.server(status: 0, message: "\(error)")
         }
 
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard status == 200 else {
+            if status == 429 {
+                rpcOutcome = .rateLimited
+            }
             throw Self.mappedStatus(status, data: data)
         }
-        return try Self.decodeSuccess(data: data, expectedRPCID: request.rpcId)
+        do {
+            let decoded = try Self.decodeSuccess(data: data, expectedRPCID: request.rpcId)
+            rpcOutcome = .ok
+            return decoded
+        } catch let error as HarnessTransportError {
+            if case .business(let remote) = error,
+               let code = remote.code,
+               code.contains("rate_limit") || code.contains("32080") {
+                rpcOutcome = .rateLimited
+            }
+            throw error
+        }
     }
 
     /// 传输层失败映射。

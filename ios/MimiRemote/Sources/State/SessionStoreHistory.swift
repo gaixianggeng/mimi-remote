@@ -2254,6 +2254,11 @@ extension SessionStore {
                     count: page.sessions.count,
                     duration: sessionListNow().timeIntervalSince(requestStartedAt)
                 )
+                WorkspaceSwipeSignpost.recordRefreshDelivery(
+                    workspaceID: workspace.id,
+                    runtime: key.runtimeProvider,
+                    delivery: .sharedInFlight
+                )
                 return SessionListFirstPageResult(
                     page: page,
                     runtimeProvider: key.runtimeProvider,
@@ -2356,6 +2361,11 @@ extension SessionStore {
                     count: page.sessions.count,
                     duration: sessionListNow().timeIntervalSince(requestStartedAt)
                 )
+                WorkspaceSwipeSignpost.recordRefreshDelivery(
+                    workspaceID: workspace.id,
+                    runtime: key.runtimeProvider,
+                    delivery: .largerInFlight
+                )
                 return SessionListFirstPageResult(
                     page: page,
                     runtimeProvider: key.runtimeProvider,
@@ -2382,6 +2392,11 @@ extension SessionStore {
                 count: cached.page.sessions.count,
                 duration: sessionListNow().timeIntervalSince(requestStartedAt)
             )
+            WorkspaceSwipeSignpost.recordRefreshDelivery(
+                workspaceID: workspace.id,
+                runtime: key.runtimeProvider,
+                delivery: .cache
+            )
             return SessionListFirstPageResult(
                 page: cached.page,
                 runtimeProvider: key.runtimeProvider,
@@ -2405,6 +2420,11 @@ extension SessionStore {
                     delivery: .staleCache,
                     count: stale.sessions.count,
                     duration: sessionListNow().timeIntervalSince(requestStartedAt)
+                )
+                WorkspaceSwipeSignpost.recordRefreshDelivery(
+                    workspaceID: workspace.id,
+                    runtime: key.runtimeProvider,
+                    delivery: .staleCache
                 )
                 return SessionListFirstPageResult(
                     page: stale,
@@ -2489,6 +2509,11 @@ extension SessionStore {
                 count: page.sessions.count,
                 duration: sessionListNow().timeIntervalSince(requestStartedAt)
             )
+            WorkspaceSwipeSignpost.recordRefreshDelivery(
+                workspaceID: workspace.id,
+                runtime: key.runtimeProvider,
+                delivery: .network
+            )
             return SessionListFirstPageResult(
                 page: page,
                 runtimeProvider: key.runtimeProvider,
@@ -2547,7 +2572,15 @@ extension SessionStore {
         var stoppedOnSamePageRetry = false
 
         while true {
-            try Task.checkCancellation()
+            if Task.isCancelled {
+                WorkspaceSwipeSignpost.recordCancel(
+                    layer: .transport,
+                    workspaceID: workspace.id,
+                    runtime: runtimeProvider,
+                    cause: .requestCancelled
+                )
+                throw CancellationError()
+            }
             guard isCurrentWorkspaceIdentity(workspace, hostScope: expectedHostScope) else {
                 throw CancellationError()
             }
@@ -2565,15 +2598,30 @@ extension SessionStore {
             )
             let archiveSnapshot = archiveReconciliationSnapshot(consistency: consistency)
             let pageStartedAt = ProcessInfo.processInfo.systemUptime
-            let page = try await client.sessionsPage(
-                workspace: workspace,
-                runtimeProvider: runtimeProvider,
-                cursor: requestedCursor,
-                limit: rawPageLimit,
-                consistency: consistency
+            let pageContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                workspaceID: workspace.id,
+                runtime: runtimeProvider,
+                pageIndex: pagesScanned
             )
+            let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(pageContext) {
+                try await client.sessionsPage(
+                    workspace: workspace,
+                    runtimeProvider: runtimeProvider,
+                    cursor: requestedCursor,
+                    limit: rawPageLimit,
+                    consistency: consistency
+                )
+            }
             SessionListDiagnostics.refreshStage("page_received", startedAt: pageStartedAt, source: source)
-            try Task.checkCancellation()
+            if Task.isCancelled {
+                WorkspaceSwipeSignpost.recordCancel(
+                    layer: .transport,
+                    workspaceID: workspace.id,
+                    runtime: runtimeProvider,
+                    cause: .requestCancelled
+                )
+                throw CancellationError()
+            }
             guard isCurrentWorkspaceIdentity(workspace, hostScope: expectedHostScope),
                   isRequestCurrent?() != false else {
                 throw CancellationError()
@@ -3677,6 +3725,11 @@ extension SessionStore {
     }
 
     func rebuildSessionIndexes() {
+        let rebuildToken = WorkspaceSwipeSignpost.beginIndexRebuild(
+            sessionCount: sessions.count,
+            trigger: "sessions_did_set"
+        )
+        defer { WorkspaceSwipeSignpost.end(rebuildToken) }
         var byID: [SessionID: AgentSession] = [:]
         var indexByID: [SessionID: Int] = [:]
         byID.reserveCapacity(sessions.count)

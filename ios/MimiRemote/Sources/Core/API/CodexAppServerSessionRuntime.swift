@@ -2000,15 +2000,21 @@ actor CodexAppServerSessionRuntime {
             if sortKey == "recency_at", shouldFallbackFromRecencySort(error) {
                 // 旧 agentd/Codex 不认识 recency_at 时，本连接只探测一次，之后稳定退回 updated_at。
                 recencySortUnavailable = true
-                return try await threadListPageWithIndexedFallback(
-                    cwd: cwd,
-                    cursor: cursor,
-                    limit: limit,
-                    builder: builder,
-                    projects: projects,
-                    fallbackProject: fallbackProject,
-                    consistency: consistency
+                let fallbackContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    runtime: runtimeProvider,
+                    attemptKind: .recencyFallback
                 )
+                return try await WorkspaceSwipeSignpost.$rpcContext.withValue(fallbackContext) {
+                    try await threadListPageWithIndexedFallback(
+                        cwd: cwd,
+                        cursor: cursor,
+                        limit: limit,
+                        builder: builder,
+                        projects: projects,
+                        fallbackProject: fallbackProject,
+                        consistency: consistency
+                    )
+                }
             }
             guard canUseIndexedList, shouldFallbackFromStateDBOnlyList(error) else {
                 throw error
@@ -2033,16 +2039,22 @@ actor CodexAppServerSessionRuntime {
         projects: [AgentProject],
         fallbackProject: AgentProject
     ) async throws -> SessionsPage {
-        let result = try await sendRecoveringFromStaleInitialization(
-            try builder.threadList(
-                cwd: cwd,
-                limit: limit,
-                cursor: cursor,
-                useStateDBOnly: false,
-                sortKey: preferredThreadListSortKey
-            ),
-            timeout: longRunningRequestTimeout
+        let scanContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            runtime: runtimeProvider,
+            attemptKind: .fallbackScan
         )
+        let result = try await WorkspaceSwipeSignpost.$rpcContext.withValue(scanContext) {
+            try await sendRecoveringFromStaleInitialization(
+                try builder.threadList(
+                    cwd: cwd,
+                    limit: limit,
+                    cursor: cursor,
+                    useStateDBOnly: false,
+                    sortKey: preferredThreadListSortKey
+                ),
+                timeout: longRunningRequestTimeout
+            )
+        }
         let page = threadListPage(from: result, projects: projects, fallbackProject: fallbackProject)
         rememberThreadListScanCursor(page, cwd: cwd)
         return page
@@ -3767,7 +3779,13 @@ actor CodexAppServerSessionRuntime {
                 let current = try await ensureConnection()
                 try beforeSend(current)
                 do {
-                    return try await current.send(request, timeout: timeout)
+                    let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                        runtime: runtimeProvider,
+                        attemptKind: .reauth
+                    )
+                    return try await WorkspaceSwipeSignpost.$rpcContext.withValue(reauthContext) {
+                        try await current.send(request, timeout: timeout)
+                    }
                 } catch {
                     await retireCurrentConnectionAfterRecoverableError(current, error: error)
                     throw error
@@ -3777,7 +3795,13 @@ actor CodexAppServerSessionRuntime {
                 let secondConnection = try await ensureConnection()
                 try beforeSend(secondConnection)
                 do {
-                    return try await secondConnection.send(request, timeout: timeout)
+                    let retryContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                        runtime: runtimeProvider,
+                        attemptKind: .staleInitRetry
+                    )
+                    return try await WorkspaceSwipeSignpost.$rpcContext.withValue(retryContext) {
+                        try await secondConnection.send(request, timeout: timeout)
+                    }
                 } catch {
                     await retireCurrentConnectionAfterRecoverableError(secondConnection, error: error)
                     throw error

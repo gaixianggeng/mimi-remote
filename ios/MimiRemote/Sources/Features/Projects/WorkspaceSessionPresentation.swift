@@ -19,7 +19,7 @@ final class WorkspaceSessionRefreshOwner {
 
     func deactivate() {
         isActive = false
-        cancelAll()
+        cancelAll(cause: .disappear)
     }
 
     func refresh(
@@ -28,7 +28,16 @@ final class WorkspaceSessionRefreshOwner {
         operation: @escaping @MainActor () async -> Void
     ) async {
         guard isActive, allowsCancelledWaiter || !Task.isCancelled else { return }
-        tasks[key]?.task.cancel()
+        if let existing = tasks[key] {
+            existing.task.cancel()
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .pageTask,
+                mode: .single,
+                workspaceID: key.workspaceID,
+                runtime: key.runtimeProvider,
+                cause: .sameKeyReplaced
+            )
+        }
         let id = UUID()
         let task = Task { @MainActor in await operation() }
         tasks[key] = (id, task)
@@ -37,8 +46,17 @@ final class WorkspaceSessionRefreshOwner {
         tasks[key] = nil
     }
 
-    func cancelAll() {
-        tasks.values.forEach { $0.task.cancel() }
+    func cancelAll(cause: WorkspaceSwipeSignpost.CancelCause = .scopeChange) {
+        for (key, entry) in tasks {
+            entry.task.cancel()
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .pageTask,
+                mode: .single,
+                workspaceID: key.workspaceID,
+                runtime: key.runtimeProvider,
+                cause: cause
+            )
+        }
         tasks.removeAll()
     }
 }

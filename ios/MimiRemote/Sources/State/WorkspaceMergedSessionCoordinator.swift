@@ -116,8 +116,17 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         project: AgentProject,
         key: WorkspaceMergedPresentationKey,
         sessionStore: SessionStore,
-        restartFromFirst: Bool = false
+        restartFromFirst: Bool = false,
+        reason: WorkspaceSwipeSignpost.RefreshReason = .initial
     ) async {
+        let logicalToken = WorkspaceSwipeSignpost.beginLogicalRefresh(
+            workspaceID: key.workspaceID,
+            runtime: "all",
+            mode: .all,
+            reason: reason
+        )
+        var logicalOutcome: WorkspaceSwipeSignpost.LogicalOutcome = .cancelled
+        defer { WorkspaceSwipeSignpost.endLogicalRefresh(logicalToken, outcome: logicalOutcome) }
         pruneStaleEnabledRuntimeSlots(keeping: key)
         let invocationID = UUID()
         var previousStreams = slots[key]?.engine.streams ?? [:]
@@ -153,7 +162,17 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                 _ = await sessionStore.retryRuntimeAvailability(runtime.runtimeProvider)
             }
         }
-        guard var currentSlot = slots[key], currentSlot.activeInvocationID == invocationID else { return }
+        guard var currentSlot = slots[key], currentSlot.activeInvocationID == invocationID else {
+            logicalOutcome = .superseded
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .pageTask,
+                mode: .all,
+                workspaceID: key.workspaceID,
+                runtime: "all",
+                cause: Task.isCancelled ? .scopeChange : .invocationSuperseded
+            )
+            return
+        }
         currentSlot.engine.resetForRefresh(availableRuntimeProviders: sessionStore.availableRuntimeProviders)
         currentSlot.budget = SessionListRPCBudgetLedger()
         currentSlot.visibleLimit = SessionStore.initialSessionPageLimit
@@ -168,7 +187,17 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             previousStreamsForFallback: previousStreams
         )
 
-        guard var finalSlot = slots[key], finalSlot.activeInvocationID == invocationID else { return }
+        guard var finalSlot = slots[key], finalSlot.activeInvocationID == invocationID else {
+            logicalOutcome = .superseded
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .pageTask,
+                mode: .all,
+                workspaceID: key.workspaceID,
+                runtime: "all",
+                cause: Task.isCancelled ? .scopeChange : .invocationSuperseded
+            )
+            return
+        }
         finalSlot.engine.normalizeLoadingStreams()
         // 若刷新在部分流仍在加载前被取消（例如 SwiftUI .refreshable 提前收起），恢复旧快照避免退化成空白。
         for (runtime, prevStream) in previousStreams where prevStream.hasLoadedAnyPage {
@@ -181,6 +210,18 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         }
         finalSlot.isLoading = false
         slots[key] = finalSlot
+        if Task.isCancelled {
+            logicalOutcome = .cancelled
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .pageTask,
+                mode: .all,
+                workspaceID: key.workspaceID,
+                runtime: "all",
+                cause: .scopeChange
+            )
+        } else {
+            logicalOutcome = .ok
+        }
     }
 
     /// 响应冷启动/切主机后 `sessionStore.availableRuntimeProviders` 的异步探测扩展：
@@ -454,49 +495,99 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                         let pageLimit = taskSpec.isFirstPage
                             ? SessionStore.initialSessionPageLimit
                             : SessionStore.expandedSessionPageLimit
+                        let runtimeProvider = taskSpec.runtime.runtimeProvider
+                        // pumpPages 仅记录请求尝试与重试上下文，不得计为实发 RPC（可能命中 single-flight 或触发多次补页）。
+                        let attemptToken = WorkspaceSwipeSignpost.beginRefreshAttempt(
+                            workspaceID: key.workspaceID,
+                            runtime: runtimeProvider,
+                            mode: .all,
+                            isRetry: false
+                        )
+                        let attemptContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                            workspaceID: key.workspaceID,
+                            runtime: runtimeProvider,
+                            mode: .all,
+                            attemptKind: .primary,
+                            isRetry: false
+                        )
                         do {
-                            let page = try await sessionStore.workspaceRuntimeSessionsPage(
-                                projectID: project.id,
-                                runtimeProvider: taskSpec.runtime.runtimeProvider,
-                                cursor: taskSpec.cursor,
-                                limit: pageLimit,
-                                excludingListableSessionIDs: taskSpec.excluding,
-                                restartFromFirst: restartFromFirst && taskSpec.isFirstPage,
-                                fillsPresentationWindow: false,
-                                preservesWireOrder: true
-                            )
+                            let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(attemptContext) {
+                                try await sessionStore.workspaceRuntimeSessionsPage(
+                                    projectID: project.id,
+                                    runtimeProvider: runtimeProvider,
+                                    cursor: taskSpec.cursor,
+                                    limit: pageLimit,
+                                    excludingListableSessionIDs: taskSpec.excluding,
+                                    restartFromFirst: restartFromFirst && taskSpec.isFirstPage,
+                                    fillsPresentationWindow: false,
+                                    preservesWireOrder: true
+                                )
+                            }
+                            WorkspaceSwipeSignpost.endRefreshAttempt(attemptToken, outcome: "ok")
                             return (taskSpec.runtime, taskSpec.isFirstPage, .success(page))
                         } catch {
+                            let firstOutcome = isCancellationError(error)
+                                ? "cancelled"
+                                : (sessionStore.sessionListPolicyFailure(from: error) != nil ? "rate_limited" : "err")
+                            WorkspaceSwipeSignpost.endRefreshAttempt(attemptToken, outcome: firstOutcome)
                             // 若遇到网关瞬态 -32080（同请求仍在执行 / 极短窗口），先释放并发槽并退避等待，
                             // 醒来后重新校验 hostScope / invocationID 并向预算账本申请配额后再重试一次。
                             if let policyFailure = sessionStore.sessionListPolicyFailure(from: error),
                                policyFailure.retryAfterNanoseconds <= 2_000_000_000,
                                !Task.isCancelled {
-                                budget.finish(runtimeProvider: taskSpec.runtime.runtimeProvider)
+                                budget.finish(runtimeProvider: runtimeProvider)
                                 hasActiveReservation = false
                                 try? await Task.sleep(nanoseconds: policyFailure.retryAfterNanoseconds)
                                 guard !Task.isCancelled,
                                       sessionStore.appStore.activeHostScope == key.hostScope,
                                       self.slots[key]?.activeInvocationID == invocationID else {
+                                    let cause: WorkspaceSwipeSignpost.CancelCause = sessionStore.appStore.activeHostScope != key.hostScope
+                                        ? .hostChange
+                                        : (Task.isCancelled ? .scopeChange : .invocationSuperseded)
+                                    WorkspaceSwipeSignpost.recordCancel(
+                                        layer: .pageTask,
+                                        mode: .all,
+                                        workspaceID: key.workspaceID,
+                                        runtime: runtimeProvider,
+                                        cause: cause
+                                    )
                                     return (taskSpec.runtime, taskSpec.isFirstPage, .failure(CancellationError()))
                                 }
-                                guard budget.reserve(runtimeProvider: taskSpec.runtime.runtimeProvider) == .reserved else {
+                                guard budget.reserve(runtimeProvider: runtimeProvider) == .reserved else {
                                     return (taskSpec.runtime, taskSpec.isFirstPage, .failure(error))
                                 }
                                 hasActiveReservation = true
+                                let retryToken = WorkspaceSwipeSignpost.beginRefreshAttempt(
+                                    workspaceID: key.workspaceID,
+                                    runtime: runtimeProvider,
+                                    mode: .all,
+                                    isRetry: true
+                                )
+                                let retryContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                                    workspaceID: key.workspaceID,
+                                    runtime: runtimeProvider,
+                                    mode: .all,
+                                    attemptKind: .policyRetry,
+                                    isRetry: true
+                                )
                                 do {
-                                    let retried = try await sessionStore.workspaceRuntimeSessionsPage(
-                                        projectID: project.id,
-                                        runtimeProvider: taskSpec.runtime.runtimeProvider,
-                                        cursor: taskSpec.cursor,
-                                        limit: pageLimit,
-                                        excludingListableSessionIDs: taskSpec.excluding,
-                                        restartFromFirst: restartFromFirst && taskSpec.isFirstPage,
-                                        fillsPresentationWindow: false,
-                                        preservesWireOrder: true
-                                    )
+                                    let retried = try await WorkspaceSwipeSignpost.$rpcContext.withValue(retryContext) {
+                                        try await sessionStore.workspaceRuntimeSessionsPage(
+                                            projectID: project.id,
+                                            runtimeProvider: runtimeProvider,
+                                            cursor: taskSpec.cursor,
+                                            limit: pageLimit,
+                                            excludingListableSessionIDs: taskSpec.excluding,
+                                            restartFromFirst: restartFromFirst && taskSpec.isFirstPage,
+                                            fillsPresentationWindow: false,
+                                            preservesWireOrder: true
+                                        )
+                                    }
+                                    WorkspaceSwipeSignpost.endRefreshAttempt(retryToken, outcome: "ok")
                                     return (taskSpec.runtime, taskSpec.isFirstPage, .success(retried))
                                 } catch {
+                                    let retryOutcome = isCancellationError(error) ? "cancelled" : "err"
+                                    WorkspaceSwipeSignpost.endRefreshAttempt(retryToken, outcome: retryOutcome)
                                     return (taskSpec.runtime, taskSpec.isFirstPage, .failure(error))
                                 }
                             }
@@ -536,6 +627,13 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                 case let .failure(error):
                     if isCancellationError(error) {
                         blockedRuntimesInPump.insert(runtime)
+                        WorkspaceSwipeSignpost.recordCancel(
+                            layer: .pageTask,
+                            mode: .all,
+                            workspaceID: key.workspaceID,
+                            runtime: runtime.runtimeProvider,
+                            cause: .scopeChange
+                        )
                         if let previous = previousStreamsForFallback[runtime], previous.hasLoadedAnyPage {
                             updatedSlot.engine.restoreStream(runtime, from: previous)
                         } else if let existing = updatedSlot.engine.streams[runtime], existing.hasLoadedAnyPage {

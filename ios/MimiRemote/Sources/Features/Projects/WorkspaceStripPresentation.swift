@@ -163,5 +163,18 @@ final class WorkspacePagerTransitionState {
         withTransaction(transaction) {
             self.pagePosition = pagePosition
         }
+        WorkspaceSwipeSignpost.recordGeometryTick(pagePosition.map(Double.init))
+    }
+}
+
+extension WorkspaceSwipeSignpost.ScrollPhaseTag {
+    init(_ phase: ScrollPhase) {
+        switch phase {
+        case .idle: self = .idle
+        case .tracking: self = .tracking
+        case .interacting: self = .interacting
+        case .decelerating: self = .decelerating
+        case .animating: self = .animating
+        }
     }
 }

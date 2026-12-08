@@ -302,40 +302,74 @@ extension SessionStore {
         let lease = try captureProjectsGitHostLease()
         let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
         let requestedLimit = max(1, limit)
+        let baseContext = WorkspaceSwipeSignpost.rpcContext
+        let resolvedMode = baseContext?.mode ?? .single
+        let propagatedContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: workspace.id,
+            runtime: normalizedRuntime,
+            mode: resolvedMode,
+            attemptKind: baseContext?.attemptKind ?? .primary,
+            isRetry: baseContext?.isRetry ?? false
+        )
+        // 「全部」模式已由 pumpPages 记录请求尝试与重试上下文；单运行时与后台调用在此补齐尝试埋点（非实发 RPC）。
+        let standaloneAttemptToken = resolvedMode == .all
+            ? nil
+            : WorkspaceSwipeSignpost.beginRefreshAttempt(
+                workspaceID: workspace.id,
+                runtime: normalizedRuntime,
+                mode: resolvedMode,
+                isRetry: propagatedContext.isRetry
+            )
+        var standaloneAttemptOutcome = "err"
+        defer {
+            WorkspaceSwipeSignpost.endRefreshAttempt(standaloneAttemptToken, outcome: standaloneAttemptOutcome)
+        }
         let page: SessionsPage
         var canonicalFirstPageResult: SessionListFirstPageResult?
-        if normalizedRuntime == "codex",
-           cursor == nil,
-           excludingListableSessionIDs.isEmpty {
-            // Host 切换后的 refreshAll 与工作区 View 会同时请求 Codex 首屏。直接调用
-            // client 会让后发 thread/list 被 app-server 以 -32080 拒绝。
-            let result = try await sessionListFirstPage(
-                workspace: workspace,
-                limit: requestedLimit,
-                reuseRecent: false,
-                consistency: .authoritative,
-                source: .workspaceForeground,
-                restartFromFirst: restartFromFirst,
-                client: lease.client,
-                hostScope: lease.scope,
-                runtimeProvider: normalizedRuntime,
-                fillsPresentationWindow: fillsPresentationWindow
-            )
-            canonicalFirstPageResult = result
-            page = result.page
-        } else {
-            page = try await sessionListPageFillingPresentationWindow(
-                client: lease.client,
-                workspace: workspace,
-                runtimeProvider: normalizedRuntime,
-                cursor: cursor,
-                limit: requestedLimit,
-                consistency: .authoritative,
-                source: cursor == nil ? .workspaceForeground : .workspaceLoadMore,
-                expectedHostScope: lease.scope,
-                excludingListableSessionIDs: excludingListableSessionIDs,
-                fillsPresentationWindow: fillsPresentationWindow
-            )
+        do {
+            if normalizedRuntime == "codex",
+               cursor == nil,
+               excludingListableSessionIDs.isEmpty {
+                // Host 切换后的 refreshAll 与工作区 View 会同时请求 Codex 首屏。直接调用
+                // client 会让后发 thread/list 被 app-server 以 -32080 拒绝。
+                let result = try await WorkspaceSwipeSignpost.$rpcContext.withValue(propagatedContext) {
+                    try await sessionListFirstPage(
+                        workspace: workspace,
+                        limit: requestedLimit,
+                        reuseRecent: false,
+                        consistency: .authoritative,
+                        source: .workspaceForeground,
+                        restartFromFirst: restartFromFirst,
+                        client: lease.client,
+                        hostScope: lease.scope,
+                        runtimeProvider: normalizedRuntime,
+                        fillsPresentationWindow: fillsPresentationWindow
+                    )
+                }
+                canonicalFirstPageResult = result
+                page = result.page
+            } else {
+                page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(propagatedContext) {
+                    try await sessionListPageFillingPresentationWindow(
+                        client: lease.client,
+                        workspace: workspace,
+                        runtimeProvider: normalizedRuntime,
+                        cursor: cursor,
+                        limit: requestedLimit,
+                        consistency: .authoritative,
+                        source: cursor == nil ? .workspaceForeground : .workspaceLoadMore,
+                        expectedHostScope: lease.scope,
+                        excludingListableSessionIDs: excludingListableSessionIDs,
+                        fillsPresentationWindow: fillsPresentationWindow
+                    )
+                }
+            }
+            standaloneAttemptOutcome = "ok"
+        } catch {
+            standaloneAttemptOutcome = isCancellationError(error)
+                ? "cancelled"
+                : (sessionListPolicyFailure(from: error) != nil ? "rate_limited" : "err")
+            throw error
         }
         try requireCurrentProjectsGitHost(lease)
         if let canonicalFirstPageResult,

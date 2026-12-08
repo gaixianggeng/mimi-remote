@@ -130,6 +130,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     ) -> some View {
         // 分组只算一次，列表按状态渲染分段。派生家族先在整份列表上分好，再随领头成员落段，
         // 运行中的子会话因此和已完成的父会话留在同一段里。
+        let groupToken = WorkspaceSwipeSignpost.beginDetailGrouping(count: recentSessions.count)
         let grouped = Dictionary(grouping: recentSessions) { session in
             WorkspaceSessionGroup.of(session, now: now)
         }
@@ -137,6 +138,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             WorkspaceSessionGroup.orderedPopulatedGroups(from: Set(grouped.keys))
                 .map { (key: $0, sessions: grouped[$0] ?? []) }
         )
+        WorkspaceSwipeSignpost.endDetailGrouping(groupToken, sections: sections.count)
 
         return VStack(alignment: .leading, spacing: 8) {
             if !showsInlineRuntimePicker {
@@ -810,7 +812,19 @@ struct WorkspaceMergedDetailPageView: View {
     let bottomContentMargin: CGFloat?
 
     var body: some View {
-        let projection = mergedCoordinator.projection(for: mergedKey, sessionStore: sessionStore)
+        let projection: WorkspaceMergedProjection = {
+            let token = WorkspaceSwipeSignpost.beginDetailProjection(
+                workspaceID: mergedKey.workspaceID,
+                mode: .all
+            )
+            let value = mergedCoordinator.projection(for: mergedKey, sessionStore: sessionStore)
+            WorkspaceSwipeSignpost.endDetailProjection(
+                token,
+                rawCount: value.totalLoadedListableCount,
+                visibleCount: value.visibleSessions.count
+            )
+            return value
+        }()
         let loadState = mergedCoordinator.loadState(for: mergedKey)
         WorkspaceDetailView(
             statusLine: WorkspaceUnavailableStatusLine(isUnavailable: showsStatusLine),
