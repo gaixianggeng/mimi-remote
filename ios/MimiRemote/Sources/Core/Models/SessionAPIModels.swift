@@ -30,6 +30,16 @@ struct SessionsPage: Equatable {
     let hasMore: Bool
     let listMeta: SessionListMeta?
     let rawSortEvidenceBySessionID: [SessionID: RawSortEvidence]
+    /// 仅观测：本批聚合响应中实际推进的远端页数（`.samePageRetry` 不计入，`nil` 表示单页原始响应；不参与业务判等）。
+    let observedAdvancedPageCount: Int?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessions == rhs.sessions
+            && lhs.nextCursor == rhs.nextCursor
+            && lhs.hasMore == rhs.hasMore
+            && lhs.listMeta == rhs.listMeta
+            && lhs.rawSortEvidenceBySessionID == rhs.rawSortEvidenceBySessionID
+    }
 
     init(response: SessionsResponse) {
         self.sessions = response.sessions
@@ -37,6 +47,7 @@ struct SessionsPage: Equatable {
         self.hasMore = response.hasMore ?? false
         self.listMeta = nil
         self.rawSortEvidenceBySessionID = [:]
+        self.observedAdvancedPageCount = nil
     }
 
     init(
@@ -44,13 +55,15 @@ struct SessionsPage: Equatable {
         nextCursor: String? = nil,
         hasMore: Bool = false,
         listMeta: SessionListMeta? = nil,
-        rawSortEvidenceBySessionID: [SessionID: RawSortEvidence] = [:]
+        rawSortEvidenceBySessionID: [SessionID: RawSortEvidence] = [:],
+        observedAdvancedPageCount: Int? = nil
     ) {
         self.sessions = sessions
         self.nextCursor = nextCursor
         self.hasMore = hasMore
         self.listMeta = listMeta
         self.rawSortEvidenceBySessionID = rawSortEvidenceBySessionID
+        self.observedAdvancedPageCount = observedAdvancedPageCount
     }
 }
 

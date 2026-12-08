@@ -87,12 +87,7 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
         hasMore = page.hasMore
         hasLoadedFirstPage = true
         canonicalSessionIDsBeforeFirstPage = canonicalSessionIDsBeforeLoad
-        let disposition = SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: false)
-        if case .samePageRetry = disposition {
-            observedNextPageIndex = 0
-        } else {
-            observedNextPageIndex = 1
-        }
+        observedNextPageIndex = Self.advancedPageDelta(for: page)
     }
 
     mutating func append(_ page: SessionsPage) {
@@ -100,11 +95,20 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
         nextCursor = page.nextCursor
         hasMore = page.hasMore
         hasLoadedFirstPage = true
+        observedNextPageIndex &+= Self.advancedPageDelta(for: page)
+    }
+
+    /// 优先使用聚合分页循环带回的实际推进页数（同页重试不计入，但保留此前已推进页数）；
+    /// 原始单页响应（`observedAdvancedPageCount == nil`）回退按 `listMeta` 推导。
+    private static func advancedPageDelta(for page: SessionsPage) -> Int {
+        if let observed = page.observedAdvancedPageCount {
+            return max(0, observed)
+        }
         let disposition = SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: false)
         if case .samePageRetry = disposition {
-            return
+            return 0
         }
-        observedNextPageIndex &+= 1
+        return 1
     }
 
     func reconciledSessions(with canonicalSessions: [AgentSession]) -> [AgentSession] {

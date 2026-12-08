@@ -421,7 +421,8 @@ extension SessionStore {
             nextCursor: page.nextCursor,
             hasMore: page.hasMore,
             listMeta: page.listMeta,
-            rawSortEvidenceBySessionID: page.rawSortEvidenceBySessionID
+            rawSortEvidenceBySessionID: page.rawSortEvidenceBySessionID,
+            observedAdvancedPageCount: page.observedAdvancedPageCount
         )
     }
 }

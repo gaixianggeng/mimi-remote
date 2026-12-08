@@ -19,6 +19,8 @@ struct DebugWorkspacePerfClientConfig: Equatable, Sendable {
     var harnessEnabled: Bool = false
     /// 需要确定性返回失败的运行时集合（纯 `#if DEBUG` 单测注入，默认空）。
     var failingRuntimes: Set<String> = []
+    /// 命中指定 cursor offset 时注入一次 `same_page_retry`（纯 `#if DEBUG` 单测注入，默认 nil）。
+    var samePageRetryOnceAtOffset: Int? = nil
 
     static func workspaceID(index: Int) -> String {
         String(format: "perf-ws-%02d", index)
@@ -53,6 +55,7 @@ final class DebugWorkspacePerfAPIClient: SessionStoreAPIClient, @unchecked Senda
     private struct MutableState {
         var config: DebugWorkspacePerfClientConfig
         var didInjectRateLimit = false
+        var didInjectSamePageRetry = false
         var records: [RequestRecord] = []
         var gitSummaryCallCount = 0
         var delayGateWaiters: [CheckedContinuation<Void, Never>] = []
@@ -98,6 +101,7 @@ final class DebugWorkspacePerfAPIClient: SessionStoreAPIClient, @unchecked Senda
     func resetState() {
         let waiters: [CheckedContinuation<Void, Never>] = state.withLock { store in
             store.didInjectRateLimit = false
+            store.didInjectSamePageRetry = false
             store.records.removeAll(keepingCapacity: false)
             store.gitSummaryCallCount = 0
             store.isPaused = false
@@ -358,6 +362,27 @@ final class DebugWorkspacePerfAPIClient: SessionStoreAPIClient, @unchecked Senda
 
         let configuredPageSize = state.withLock { max(1, $0.config.pageSize) }
         let startOffset = Self.parseCursorOffset(cursor)
+        let shouldInjectSamePageRetry: Bool = state.withLock { store in
+            guard let targetOffset = store.config.samePageRetryOnceAtOffset,
+                  !store.didInjectSamePageRetry,
+                  startOffset == targetOffset else {
+                return false
+            }
+            store.didInjectSamePageRetry = true
+            return true
+        }
+        if shouldInjectSamePageRetry {
+            outcome = .ok
+            return SessionsPage(
+                sessions: [],
+                nextCursor: "perf-cursor-\(startOffset)",
+                hasMore: true,
+                listMeta: SessionListMeta(
+                    rawPageDisposition: "same_page_retry",
+                    retryReason: "git_ownership_pending"
+                )
+            )
+        }
         let effectiveCount = min(configuredPageSize, max(1, limit ?? configuredPageSize))
         guard startOffset < allRows.count else {
             outcome = .ok

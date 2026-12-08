@@ -2751,7 +2751,8 @@ extension SessionStore {
             nextCursor: hasMore ? lastPage.nextCursor : nil,
             hasMore: hasMore,
             listMeta: effectiveListMeta,
-            rawSortEvidenceBySessionID: collectedRawSortEvidence
+            rawSortEvidenceBySessionID: collectedRawSortEvidence,
+            observedAdvancedPageCount: observedAdvancedPages
         )
     }
 

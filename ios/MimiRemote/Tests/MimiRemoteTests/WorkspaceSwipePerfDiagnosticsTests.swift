@@ -1063,5 +1063,177 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
         XCTAssertTrue(afterReset.intervalDurationsByKind.isEmpty)
         XCTAssertEqual(afterReset.activeIntervalCount, 0)
     }
+
+    func testSingleRuntimeMultiPageFirstLoadAndLoadMorePageIndices() async throws {
+        // 1) `SessionsPage` 仅观测字段 `observedAdvancedPageCount` 不参与业务判等。
+        let pageA = SessionsPage(sessions: [], nextCursor: "c1", hasMore: true, observedAdvancedPageCount: 1)
+        let pageB = SessionsPage(sessions: [], nextCursor: "c1", hasMore: true, observedAdvancedPageCount: 3)
+        XCTAssertEqual(pageA, pageB, "observedAdvancedPageCount 不得影响 SessionsPage 业务判等")
+
+        // 2) 首屏一批补多页 + 连续两次「显示更多」：页索引严格连续不重复（0, 1, 2, ...）。
+        var multiConfig = DebugWorkspacePerfClientConfig()
+        multiConfig.workspaceCount = 1
+        multiConfig.sessionsPerWorkspace = 60
+        multiConfig.pageDelayMilliseconds = 0
+        multiConfig.pageSize = 10
+        multiConfig.childDensePages = true
+        let multiClient = DebugWorkspacePerfAPIClient(config: multiConfig)
+        let appStore = makeIsolatedAppStore()
+        let multiStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { multiClient },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        multiStore.setProjectsIfChanged(multiClient.seededProjects)
+        multiStore.setRecentWorkspacesIfChanged(multiClient.seededWorkspaces)
+        let project = multiClient.seededProjects[0]
+
+        WorkspaceSwipeSignpost.resetCounters()
+        let firstPage = try await multiStore.workspaceRuntimeSessionsPage(
+            projectID: project.id,
+            runtimeProvider: "claude",
+            cursor: nil,
+            limit: 15,
+            fillsPresentationWindow: true
+        )
+        let firstCount = multiClient.recordedRequests().count
+        XCTAssertGreaterThanOrEqual(firstCount, 2, "child-dense 首屏应实发多页")
+        XCTAssertEqual(firstPage.observedAdvancedPageCount, firstCount)
+        XCTAssertTrue(firstPage.hasMore)
+
+        var state = WorkspaceRuntimeSessionPageState()
+        state.replace(with: firstPage, canonicalSessionIDsBeforeLoad: [])
+        XCTAssertEqual(state.observedNextPageIndex, firstCount, "首屏多页后下一页起始索引应接续实际推进数")
+
+        let secondContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: project.id,
+            runtime: "claude",
+            mode: .single,
+            pageIndex: state.observedNextPageIndex,
+            isRetry: false
+        )
+        let secondPage = try await WorkspaceSwipeSignpost.$rpcContext.withValue(secondContext) {
+            try await multiStore.workspaceRuntimeSessionsPage(
+                projectID: project.id,
+                runtimeProvider: "claude",
+                cursor: state.nextCursor,
+                limit: 15,
+                excludingListableSessionIDs: Set(state.sessions.map(\.id)),
+                fillsPresentationWindow: true
+            )
+        }
+        let afterSecondCount = multiClient.recordedRequests().count
+        let secondDelta = afterSecondCount - firstCount
+        XCTAssertGreaterThanOrEqual(secondDelta, 2, "第一次显示更多应推进多页")
+        XCTAssertEqual(secondPage.observedAdvancedPageCount, secondDelta)
+        state.append(secondPage)
+        XCTAssertEqual(state.observedNextPageIndex, afterSecondCount)
+        XCTAssertTrue(state.hasMore)
+
+        let thirdContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: project.id,
+            runtime: "claude",
+            mode: .single,
+            pageIndex: state.observedNextPageIndex,
+            isRetry: false
+        )
+        let thirdPage = try await WorkspaceSwipeSignpost.$rpcContext.withValue(thirdContext) {
+            try await multiStore.workspaceRuntimeSessionsPage(
+                projectID: project.id,
+                runtimeProvider: "claude",
+                cursor: state.nextCursor,
+                limit: 15,
+                excludingListableSessionIDs: Set(state.sessions.map(\.id)),
+                fillsPresentationWindow: true
+            )
+        }
+        let totalCount = multiClient.recordedRequests().count
+        let thirdDelta = totalCount - afterSecondCount
+        XCTAssertGreaterThanOrEqual(thirdDelta, 1)
+        XCTAssertEqual(thirdPage.observedAdvancedPageCount, thirdDelta)
+        state.append(thirdPage)
+        XCTAssertEqual(state.observedNextPageIndex, totalCount)
+        XCTAssertEqual(
+            multiClient.recordedRequests().map(\.pageIndex),
+            Array(0..<totalCount),
+            "首屏多页与连续多次显示更多的观测页索引必须严格连续无重复"
+        )
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().activeIntervalCount, 0)
+
+        // 3) 同一批内先推进 2 页（0, 1）再在第 3 页（offset 20, pageIndex 2）遇同页重试：
+        //    不得清零此前已推进的 2 页，随后显示更多从 pageIndex 2 重试并继续推进。
+        var retryConfig = DebugWorkspacePerfClientConfig()
+        retryConfig.workspaceCount = 1
+        retryConfig.sessionsPerWorkspace = 50
+        retryConfig.pageDelayMilliseconds = 0
+        retryConfig.pageSize = 10
+        retryConfig.childDensePages = true
+        retryConfig.samePageRetryOnceAtOffset = 20
+        let retryClient = DebugWorkspacePerfAPIClient(config: retryConfig)
+        let retryStore = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { retryClient },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        retryStore.setProjectsIfChanged(retryClient.seededProjects)
+        retryStore.setRecentWorkspacesIfChanged(retryClient.seededWorkspaces)
+
+        WorkspaceSwipeSignpost.resetCounters()
+        let partialFirst = try await retryStore.workspaceRuntimeSessionsPage(
+            projectID: project.id,
+            runtimeProvider: "claude",
+            cursor: nil,
+            limit: 15,
+            fillsPresentationWindow: true
+        )
+        XCTAssertEqual(partialFirst.listMeta?.rawPageDisposition, "same_page_retry")
+        XCTAssertEqual(partialFirst.observedAdvancedPageCount, 2, "同页重试前已推进的 2 页必须保留")
+        XCTAssertEqual(partialFirst.nextCursor, "perf-cursor-20")
+        XCTAssertTrue(partialFirst.hasMore)
+
+        var retryState = WorkspaceRuntimeSessionPageState()
+        retryState.replace(with: partialFirst, canonicalSessionIDsBeforeLoad: [])
+        XCTAssertEqual(retryState.observedNextPageIndex, 2, "遇到 same_page_retry 不得把此前推进清零")
+
+        let resumeContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: project.id,
+            runtime: "claude",
+            mode: .single,
+            pageIndex: retryState.observedNextPageIndex,
+            isRetry: false
+        )
+        let resumedPage = try await WorkspaceSwipeSignpost.$rpcContext.withValue(resumeContext) {
+            try await retryStore.workspaceRuntimeSessionsPage(
+                projectID: project.id,
+                runtimeProvider: "claude",
+                cursor: retryState.nextCursor,
+                limit: 15,
+                excludingListableSessionIDs: Set(retryState.sessions.map(\.id)),
+                fillsPresentationWindow: true
+            )
+        }
+        retryState.append(resumedPage)
+        XCTAssertEqual(
+            retryClient.recordedRequests().map(\.pageIndex),
+            [0, 1, 2, 2, 3],
+            "第 3 页遇同页重试后，下批显示更多应以 pageIndex=2 重试再推进到 3"
+        )
+        XCTAssertEqual(retryState.observedNextPageIndex, 4)
+
+        // 4) 续页批次先推进 2 页再遇同页重试（直接通过 append 验证累加不丢此前推进）。
+        let samePageMeta = SessionListMeta(
+            rawPageDisposition: "same_page_retry",
+            retryReason: "git_ownership_pending"
+        )
+        retryState.append(SessionsPage(sessions: [], nextCursor: "c4", hasMore: true, listMeta: samePageMeta, observedAdvancedPageCount: 2))
+        XCTAssertEqual(retryState.observedNextPageIndex, 6)
+        retryState.append(SessionsPage(sessions: [], nextCursor: "c4", hasMore: true, listMeta: samePageMeta, observedAdvancedPageCount: 0))
+        XCTAssertEqual(retryState.observedNextPageIndex, 6)
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().activeIntervalCount, 0)
+    }
 #endif
 }
