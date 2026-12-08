@@ -137,7 +137,7 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
 
 | 路径 | 提交 SHA | 设备 / 系统版本 | 界面风格 / 图标风格 | Reduce Motion / Transparency | 总 `sessions` 数 `M` / child 占比 |
 | --- | --- | --- | --- | --- | --- |
-| 模拟器 Debug（E1–E3） | 本 PR 提交（见 PR 页面 head） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 工作区 × 30 会话（离线合成夹具，含子会话） |
+| 模拟器 Debug（E1–E3） | `e237dc4c`（数据采集提交；其后到当前 head 只改了观测页索引、测试与文档说明，UI 性能测试代码未变） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 工作区 × 30 会话（离线合成夹具，含子会话） |
 | 真机 120Hz Release（A–C） | `待真机` | `待真机` | `待真机` | `待真机` | `待真机` |
 
 ### 6.2 模拟器 Debug 离线回归基线（M5，E1–E3 必测回填，非真机 GPU/发热口径）
@@ -156,7 +156,7 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
 | **E3** | 单运行时 · 热 · 静息 · Harness 开 | `testIdleHoldWithHarnessToggle` (`on`) | `1 / 1` | N/A | 3 | N/A（静置窗口）；Hitch 见 6.3 | action 2366.5/2366.5 ms (P50/P95) | 0 / 0 / 0 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
 | **E4**（可选） | `iPhone 17 Pro` 紧凑 `TabView` 布局 | 点胶囊 / 横滑视觉快照 | 按需 | 按需 | 仅辅助 | 仅辅助 | 仅辅助 | 仅辅助 | N/A | 按需 |
 
-> 回填说明：上表来自本提交上一次完整 M5 模拟器 UI 运行（全部用例通过）的 `.xcresult`：只取排除首轮热身后的正式采样轮，多轮取中位数；Signpost P50/P95 取自探针快照中的 interval 耗时统计（每轮 nearest-rank，再对正式轮取中位数），其中 `action` 为整段动作窗口（含复位与等待），不代表单次切页耗时；“实际切页校验”为探针记录的选页提交次数；模拟器不产出 `XCTHitchMetric` 数值，帧 / hitch 数值见 6.3 的 `CADisplayLink` 采样。这些数字是回归基线，不代表真机 GPU / 发热结论。
+> 回填说明：上表来自 `e237dc4c` 上一次完整 M5 模拟器 UI 运行（全部用例通过）的 `.xcresult`：只取排除首轮热身后的正式采样轮，多轮取中位数；Signpost P50/P95 取自探针快照中的 interval 耗时统计（每轮 nearest-rank，再对正式轮取中位数），其中 `action` 为整段动作窗口（含复位与等待），不代表单次切页耗时；“实际切页校验”为探针记录的选页提交次数；模拟器不产出 `XCTHitchMetric` 数值，帧 / hitch 数值见 6.3 的 `CADisplayLink` 采样。这些数字是回归基线，不代表真机 GPU / 发热结论。
 
 ### 6.3 高频埋点自身开销 A/B 对照（M5，双方均关闭 Debug 计数器 `--debug-perf-counters-off`，仅取排除首轮后的正式采样）
 
@@ -165,7 +165,7 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
 | 高频埋点关 (`--debug-perf-signpost-off`) | `testSignpostHighFrequencyOverheadOff` | `XCTest n=2 / 帧 n=2（总执行 3）` | 4 | 9.65s（中位数，n=2） | 1.40s（中位数，n=2） | 506 | 16.7 / 60.6 / 338.4 | 69 / 327.5 | xcresult 无数值（模拟器） | 已回填（M5 模拟器 Debug） |
 | 高频埋点开 (`--debug-perf-signpost`) | `testSignpostHighFrequencyOverheadOn` | `XCTest n=2 / 帧 n=2（总执行 3）` | 4 | 9.67s（中位数，n=2） | 1.40s（中位数，n=2） | 509.5 | 16.7 / 60.9 / 321.7 | 68.5 / 332.3 | xcresult 无数值（模拟器） | 已回填（M5 模拟器 Debug） |
 
-> 6.3 说明：样本数已按 XCTest 指标与 `CADisplayLink` 帧附件分开标注（「总执行 3」含首轮热身）。本表来自本提交的一次完整运行，开 / 关两侧 XCTest 与帧附件均为 2 个正式样本（取中位数）；此前一次运行中开启侧只产出 1 个 XCTest Clock / 滚动时长样本（11.8077s / 1.3997s），说明模拟器上 XCTest 样本数可能波动。模拟器上 Clock 与 hitch 的轮间波动很大，这组数字只证明对照流程可产出数值型帧指标，**不能据此判断高频埋点的开销大小**；开销结论需真机多轮采集。
+> 6.3 说明：样本数已按 XCTest 指标与 `CADisplayLink` 帧附件分开标注（「总执行 3」含首轮热身）。本表来自 `e237dc4c` 上的一次完整运行，开 / 关两侧 XCTest 与帧附件均为 2 个正式样本（取中位数）；此前一次运行中开启侧只产出 1 个 XCTest Clock / 滚动时长样本（11.8077s / 1.3997s），说明模拟器上 XCTest 样本数可能波动。模拟器上 Clock 与 hitch 的轮间波动很大，这组数字只证明对照流程可产出数值型帧指标，**不能据此判断高频埋点的开销大小**；开销结论需真机多轮采集。
 
 ### 6.4 真机 Release / Profile 基线（A–C 组 120Hz 必测，当前状态：待真机）
 
