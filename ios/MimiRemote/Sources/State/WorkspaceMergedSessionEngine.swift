@@ -332,7 +332,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
 
         switch disposition {
         case .advance:
-            stream.observedPageIndex &+= 1
+            stream.observedPageIndex &+= page.observedAdvancedPageCount.map { max(0, $0) } ?? 1
             if pageIntegrity.isTrusted && !stream.everDegradedInChain {
                 // 仅信任且未降级的推进页可检测跨页倒挂并推进水位线。
                 if let prevTail = stream.verifiedTailBoundMs,
@@ -351,14 +351,18 @@ struct WorkspaceMergedSessionEngine: Equatable {
             stream.status = stream.hasMore ? .ready : .exhausted
 
         case .samePageRetry:
-            // 同页重试：保留预览、水位不变、不判倒挂、不判耗尽，保留重试游标；观测页索引不递增。
+            // 同页重试：保留预览、水位不变、不判倒挂、不判耗尽，保留重试游标；
+            // 单页重试不递增；若复用的是先推进多页后遇到同页重试的聚合结果，保留此前已推进页数。
+            if let observed = page.observedAdvancedPageCount {
+                stream.observedPageIndex &+= max(0, observed)
+            }
             stream.hasMore = page.nextCursor != nil
             stream.status = stream.hasMore ? .ready : .exhausted
 
         case .unverifiedGlobalDisposition:
             // P1-3d 五项不变量：保留预览、水位不变、不判倒挂、不判可信耗尽、禁撤权。
             if page.hasMore, let nextCursor = page.nextCursor, nextCursor != previousCursor {
-                stream.observedPageIndex &+= 1
+                stream.observedPageIndex &+= page.observedAdvancedPageCount.map { max(0, $0) } ?? 1
             }
             stream.hasMore = page.hasMore && page.nextCursor != nil
             stream.status = .ready

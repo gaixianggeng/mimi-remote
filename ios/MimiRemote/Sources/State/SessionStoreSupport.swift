@@ -123,6 +123,16 @@ struct WorkspaceSessionFirstPageCompletion: Equatable {
     /// 仅记录当前权威 cursor 链实际扫描过的有序 ID；不能用整个工作区缓存冒充权威种子。
     let scannedSessionIDs: [SessionID]
     let completedAt: Date
+    /// 仅观测：当前权威首屏 cursor 链累计实际推进的远端页数（`.samePageRetry` 不计入；不参与业务判等）。
+    var observedAdvancedPageCount: Int = 0
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.consistency == rhs.consistency
+            && lhs.isPresentationWindowComplete == rhs.isPresentationWindowComplete
+            && lhs.continuationCursor == rhs.continuationCursor
+            && lhs.scannedSessionIDs == rhs.scannedSessionIDs
+            && lhs.completedAt == rhs.completedAt
+    }
 }
 
 struct SessionListFirstPageResult {

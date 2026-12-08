@@ -20,7 +20,7 @@
 ### 2.1 关闭时近零开销门控
 
 - **普通 Release（未定义 `DEBUG` 与 `MIMI_PERF_SIGNPOST`）**：
-  - 不编译内存计数器存储与 `OSAllocatedUnfairLock`；`isHighFrequencyEnabled` 与 `isCountersEnabled` 为编译期 `false`。
+  - 不编译 **Debug 计数器**的内存存储及其 `OSAllocatedUnfairLock`；`isHighFrequencyEnabled` 与 `isCountersEnabled` 为编译期 `false`。普通 Release 仍保留低频 signpost，以及拖动追踪器用于配对清理的 `OSAllocatedUnfairLock`（`cleanupState`），因此这里说的是不编译 Debug 计数器的锁，不是所有锁。
   - 高频埋点（`workspace_pager_geometry_tick`、`workspace_root_body`、`harness_poll_wakeup`）及分页几何回调中对 `dragSignpostTracker.recordGeometryChanged` 的调用全部编译剔除。
   - 低频入口仅检查 `signposter.isEnabled`；Instruments 未挂载时**不取锁、不拼接元数据字符串、不分配 token**。
 - **Release + `MIMI_PERF_SIGNPOST`（真机 Profile）**：仅保留轻量高频开关，不编译 Debug 计数器存储与锁。
@@ -137,7 +137,7 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
 
 | 路径 | 提交 SHA | 设备 / 系统版本 | 界面风格 / 图标风格 | Reduce Motion / Transparency | 总 `sessions` 数 `M` / child 占比 |
 | --- | --- | --- | --- | --- | --- |
-| 模拟器 Debug（E1–E3） | 本 PR 提交（见 PR 页面 head） | `iPad Pro 13-inch (M5)` Simulator / iOS 26.2 | 模拟器默认设置（未调整） | 默认（未开启） | 12 工作区 × 30 会话（离线合成夹具，含子会话） |
+| 模拟器 Debug（E1–E3） | 本 PR 提交（见 PR 页面 head） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 工作区 × 30 会话（离线合成夹具，含子会话） |
 | 真机 120Hz Release（A–C） | `待真机` | `待真机` | `待真机` | `待真机` | `待真机` |
 
 ### 6.2 模拟器 Debug 离线回归基线（M5，E1–E3 必测回填，非真机 GPU/发热口径）

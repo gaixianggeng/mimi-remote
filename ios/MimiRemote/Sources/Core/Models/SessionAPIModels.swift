@@ -33,6 +33,21 @@ struct SessionsPage: Equatable {
     /// 仅观测：本批聚合响应中实际推进的远端页数（`.samePageRetry` 不计入，`nil` 表示单页原始响应；不参与业务判等）。
     let observedAdvancedPageCount: Int?
 
+    /// 仅观测：解析本页响应实际推进的远端页数；聚合响应优先使用 `observedAdvancedPageCount`，
+    /// 原始单页响应（`nil`）回退按 `listMeta` 推导（`.samePageRetry` 为 `0`，其余为 `1`）。
+    var resolvedObservedAdvancedPageCount: Int {
+        if let observed = observedAdvancedPageCount {
+            return max(0, observed)
+        }
+        if case .samePageRetry = SessionListMeta.resolvedDisposition(
+            from: listMeta,
+            isControlledGlobal: false
+        ) {
+            return 0
+        }
+        return 1
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.sessions == rhs.sessions
             && lhs.nextCursor == rhs.nextCursor

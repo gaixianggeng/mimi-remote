@@ -101,14 +101,7 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
     /// 优先使用聚合分页循环带回的实际推进页数（同页重试不计入，但保留此前已推进页数）；
     /// 原始单页响应（`observedAdvancedPageCount == nil`）回退按 `listMeta` 推导。
     private static func advancedPageDelta(for page: SessionsPage) -> Int {
-        if let observed = page.observedAdvancedPageCount {
-            return max(0, observed)
-        }
-        let disposition = SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: false)
-        if case .samePageRetry = disposition {
-            return 0
-        }
-        return 1
+        page.resolvedObservedAdvancedPageCount
     }
 
     func reconciledSessions(with canonicalSessions: [AgentSession]) -> [AgentSession] {

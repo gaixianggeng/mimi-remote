@@ -1982,7 +1982,8 @@ extension SessionStore {
                 completedAt: existingCompletion?.consistency == consistency
                     && existingCompletion?.isPresentationWindowComplete == presentationWindowComplete
                     ? existingCompletion?.completedAt ?? sessionListNow()
-                    : sessionListNow()
+                    : sessionListNow(),
+                observedAdvancedPageCount: page.resolvedObservedAdvancedPageCount
             )
         }
         // 旧 generation 的结论永远不能再次命中；一次性构造并比较新字典，避免 filter 和
@@ -2022,7 +2023,8 @@ extension SessionStore {
             // late-child 只改变 sticky ownership；沿用原权威链实际扫描过的 ID，
             // 续跑时会从 sessionsByID 读取最新身份并把被补认的 child 从 root 计数中减掉。
             scannedSessionIDs: existingCompletion.scannedSessionIDs,
-            completedAt: sessionListNow()
+            completedAt: sessionListNow(),
+            observedAdvancedPageCount: existingCompletion.observedAdvancedPageCount
         )
     }
 
@@ -2462,19 +2464,38 @@ extension SessionStore {
             ] = requestLineage
         }
         let traversalControl = SessionListFirstPageTraversalControl()
+        let priorObservedAdvancedPages = max(0, authoritativeProgress?.observedAdvancedPageCount ?? 0)
+        let firstPageRPCContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: workspace.id,
+            runtime: runtimeProvider,
+            pageIndex: priorObservedAdvancedPages
+        )
         let task = Task {
-            try await sessionListPageFillingPresentationWindow(
-                client: client,
-                workspace: workspace,
-                runtimeProvider: runtimeProvider,
-                cursor: requestedCursor,
-                limit: limit,
-                consistency: consistency,
-                source: source,
-                expectedHostScope: hostScope,
-                initialSessions: presentationSeedSessions,
-                fillsPresentationWindow: effectiveFillsPresentationWindow,
-                isRequestCurrent: { traversalControl.shouldContinue }
+            let batchPage = try await WorkspaceSwipeSignpost.$rpcContext.withValue(firstPageRPCContext) {
+                try await sessionListPageFillingPresentationWindow(
+                    client: client,
+                    workspace: workspace,
+                    runtimeProvider: runtimeProvider,
+                    cursor: requestedCursor,
+                    limit: limit,
+                    consistency: consistency,
+                    source: source,
+                    expectedHostScope: hostScope,
+                    initialSessions: presentationSeedSessions,
+                    fillsPresentationWindow: effectiveFillsPresentationWindow,
+                    isRequestCurrent: { traversalControl.shouldContinue }
+                )
+            }
+            guard priorObservedAdvancedPages > 0 else {
+                return batchPage
+            }
+            return SessionsPage(
+                sessions: batchPage.sessions,
+                nextCursor: batchPage.nextCursor,
+                hasMore: batchPage.hasMore,
+                listMeta: batchPage.listMeta,
+                rawSortEvidenceBySessionID: batchPage.rawSortEvidenceBySessionID,
+                observedAdvancedPageCount: priorObservedAdvancedPages &+ batchPage.resolvedObservedAdvancedPageCount
             )
         }
         sessionListFirstPageInFlightByKey[key] = SessionListFirstPageInFlight(
