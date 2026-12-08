@@ -390,6 +390,93 @@ func assertBenchPolicyPendingEmpty(b *testing.B, policy *appServerGatewayPolicy)
 	}
 }
 
+func encodeBenchClaudeCursor(b *testing.B, id string, pos int, incl bool) string {
+	b.Helper()
+	raw, err := json.Marshal(struct {
+		ID   string `json:"id"`
+		Pos  int    `json:"pos"`
+		Incl bool   `json:"incl,omitempty"`
+	}{ID: id, Pos: pos, Incl: incl})
+	if err != nil {
+		b.Fatalf("marshal claude cursor: %v", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(raw)
+}
+
+func assertBenchClaudeHistoryResponseEnvelope(b *testing.B, raw []byte, wantID int, wantNextCursor string) {
+	b.Helper()
+	var topLevel map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &topLevel); err != nil {
+		b.Fatalf("preflight claude history response invalid json: %v", err)
+	}
+	var rpcVersion string
+	if rawVer, ok := topLevel["jsonrpc"]; !ok || json.Unmarshal(rawVer, &rpcVersion) != nil || rpcVersion != "2.0" {
+		b.Fatalf("preflight claude history response invalid jsonrpc=%q", string(rawVer))
+	}
+	var gotID int
+	if rawID, ok := topLevel["id"]; !ok || json.Unmarshal(rawID, &gotID) != nil || gotID != wantID {
+		b.Fatalf("preflight claude history response id=%q want=%d", string(rawID), wantID)
+	}
+	// 仅检查顶层 RPC 信封是否包含 error，避免将回合对象内合法的 "error": null 误判为 RPC 错误。
+	if rawErr, hasErr := topLevel["error"]; hasErr {
+		b.Fatalf("preflight claude history response unexpected top-level error: %s", string(rawErr))
+	}
+	rawResult, hasResult := topLevel["result"]
+	if !hasResult || len(bytes.TrimSpace(rawResult)) == 0 || bytes.Equal(bytes.TrimSpace(rawResult), []byte("null")) {
+		b.Fatalf("preflight claude history response missing top-level result")
+	}
+	var page struct {
+		Data []struct {
+			ID        string          `json:"id"`
+			ItemsView string          `json:"itemsView"`
+			Status    string          `json:"status"`
+			Error     json.RawMessage `json:"error"`
+		} `json:"data"`
+		NextCursor      *string `json:"nextCursor"`
+		BackwardsCursor *string `json:"backwardsCursor"`
+	}
+	if err := json.Unmarshal(rawResult, &page); err != nil {
+		b.Fatalf("preflight claude history result decode failed: %v", err)
+	}
+	if len(page.Data) != 1 || page.Data[0].ID != "turn-bench-001" || page.Data[0].ItemsView != "full" ||
+		page.Data[0].Status != "completed" || !bytes.Equal(bytes.TrimSpace(page.Data[0].Error), []byte("null")) {
+		b.Fatalf("preflight claude history turn fields mismatch: %+v", page.Data)
+	}
+	if page.BackwardsCursor == nil || strings.TrimSpace(*page.BackwardsCursor) == "" {
+		b.Fatalf("preflight claude history response missing backwardsCursor")
+	}
+	if wantNextCursor == "" {
+		if page.NextCursor != nil {
+			b.Fatalf("preflight claude history response nextCursor=%q want=null", *page.NextCursor)
+		}
+		return
+	}
+	if page.NextCursor == nil || *page.NextCursor != wantNextCursor {
+		b.Fatalf("preflight claude history response nextCursor=%v want=%q", page.NextCursor, wantNextCursor)
+	}
+}
+
+func assertBenchPolicyContinuationState(b *testing.B, policy *appServerGatewayPolicy, wantCursor string) {
+	b.Helper()
+	now := time.Now()
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	if wantCursor == "" {
+		if len(policy.historyContinuations) != 0 {
+			b.Fatalf("expected 0 history continuations for terminal page, got %d", len(policy.historyContinuations))
+		}
+		return
+	}
+	if len(policy.historyContinuations) != 1 {
+		b.Fatalf("expected 1 history continuation for non-terminal page, got %d", len(policy.historyContinuations))
+	}
+	for key, exp := range policy.historyContinuations {
+		if !strings.Contains(key, wantCursor) || !exp.After(now) {
+			b.Fatalf("unexpected continuation entry key=%q exp=%v", key, exp)
+		}
+	}
+}
+
 func benchNearestRankPercentile(ordered []time.Duration, p int) time.Duration {
 	idx := (len(ordered)*p+99)/100 - 1
 	if idx < 0 {
@@ -554,14 +641,14 @@ func BenchmarkCodexProxyCopyFrame(b *testing.B) {
 
 // BenchmarkClaudeBridgeForwardFrame 测量 forwardClaudeBridgeFrame（含 M1.5 待消除的整帧 slice 拷贝）。
 func BenchmarkClaudeBridgeForwardFrame(b *testing.B) {
-	historyRequestPayload := func(b *testing.B) []byte {
+	historyRequestPayload := func(b *testing.B, limit int) []byte {
 		b.Helper()
 		raw, err := json.Marshal(map[string]any{
 			"id":     benchClaudeHistoryRequestID,
 			"method": "thread/turns/list",
 			"params": map[string]any{
 				"threadId":      benchGatewayThreadID,
-				"limit":         20,
+				"limit":         limit,
 				"sortDirection": "desc",
 				"itemsView":     "full",
 			},
@@ -572,25 +659,43 @@ func BenchmarkClaudeBridgeForwardFrame(b *testing.B) {
 		return raw
 	}
 
-	largeHistoryResponse := func(b *testing.B, size int) []byte {
+	largeHistoryResponse := func(b *testing.B, size int, nextCursor string, backwardsPos int) []byte {
 		b.Helper()
-		// 真实 claude-sdk 的 thread/turns/list 响应走带 id/result 的响应分支且不带 _alleycat_seq。
+		// 对齐 bridges/appserver-kit（frames.ts:75、history.ts:61）与 bridges/claude-sdk（history.ts:222,254）
+		// 的真实 thread/turns/list 响应结构（不带 _alleycat_seq，含完整 Turn/Item 字段与 error: null）。
+		var nextCursorVal any
+		if nextCursor != "" {
+			nextCursorVal = nextCursor
+		}
 		raw, err := json.Marshal(map[string]any{
-			"id": benchClaudeHistoryRequestID,
+			"jsonrpc": "2.0",
+			"id":      benchClaudeHistoryRequestID,
 			"result": map[string]any{
 				"data": []map[string]any{
 					{
-						"id": "turn-bench-001",
+						"id":         "turn-bench-001",
+						"rootTurnId": nil,
 						"items": []map[string]any{
 							{
-								"id":   "item-large-1",
-								"type": "agentMessage",
-								"text": strings.Repeat("m", size),
+								"type":           "agentMessage",
+								"id":             "item-large-1",
+								"text":           strings.Repeat("m", size),
+								"phase":          nil,
+								"memoryCitation": nil,
+								"delivery":       nil,
+								"questions":      nil,
 							},
 						},
+						"itemsView":   "full",
+						"status":      "completed",
+						"error":       nil,
+						"startedAt":   int64(1775808000),
+						"completedAt": int64(1775808002),
+						"durationMs":  int64(2000),
 					},
 				},
-				"nextCursor": nil,
+				"nextCursor":      nextCursorVal,
+				"backwardsCursor": encodeBenchClaudeCursor(b, "turn-bench-001", backwardsPos, true),
 			},
 		})
 		if err != nil {
@@ -599,13 +704,28 @@ func BenchmarkClaudeBridgeForwardFrame(b *testing.B) {
 		return raw
 	}
 
+	continuationCursor := encodeBenchClaudeCursor(b, "turn-bench-001", 0, false)
 	cases := []struct {
 		name           string
 		historyRequest bool
+		requestLimit   int
+		nextCursor     string
 		payload        func(*testing.B) []byte
 	}{
 		{name: "delta/256B", payload: func(b *testing.B) []byte { return makeBenchDeltaNotification(b, 256, 7) }},
-		{name: "history-page/1MiB", historyRequest: true, payload: func(b *testing.B) []byte { return largeHistoryResponse(b, 1<<20) }},
+		{
+			name:           "history-page/1MiB",
+			historyRequest: true,
+			requestLimit:   20,
+			payload:        func(b *testing.B) []byte { return largeHistoryResponse(b, 1<<20, "", 0) },
+		},
+		{
+			name:           "history-page-continuation/1MiB",
+			historyRequest: true,
+			requestLimit:   1,
+			nextCursor:     continuationCursor,
+			payload:        func(b *testing.B) []byte { return largeHistoryResponse(b, 1<<20, continuationCursor, 1) },
+		},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
@@ -614,7 +734,7 @@ func BenchmarkClaudeBridgeForwardFrame(b *testing.B) {
 			if tc.historyRequest {
 				router.historyMedia = newAppServerHistoryMediaStore()
 				router.historyOutput = newAppServerHistoryOutputStore()
-				reqPayload = historyRequestPayload(b)
+				reqPayload = historyRequestPayload(b, tc.requestLimit)
 				resetAndRegisterBenchClaudeHistoryRequest(b, router, policy, reqPayload)
 			}
 			pair := newBenchWSPair(b)
@@ -631,10 +751,9 @@ func BenchmarkClaudeBridgeForwardFrame(b *testing.B) {
 				b.Fatalf("preflight forwarded frame mismatch: len=%d want=%d err=%v", len(preflight.data), len(payload), preflight.err)
 			}
 			if tc.historyRequest {
-				if !bytes.Contains(preflight.data, []byte(`"id":42`)) || !bytes.Contains(preflight.data, []byte(`"result":`)) || bytes.Contains(preflight.data, []byte(`"error":`)) {
-					b.Fatalf("preflight claude history response invalid envelope")
-				}
+				assertBenchClaudeHistoryResponseEnvelope(b, preflight.data, benchClaudeHistoryRequestID, tc.nextCursor)
 				assertBenchPolicyPendingEmpty(b, policy)
+				assertBenchPolicyContinuationState(b, policy, tc.nextCursor)
 			}
 
 			drain := startBenchWSDrain(b, pair.client)
@@ -659,6 +778,7 @@ func BenchmarkClaudeBridgeForwardFrame(b *testing.B) {
 			drain.waitAndVerify(b, sent)
 			if tc.historyRequest {
 				assertBenchPolicyPendingEmpty(b, policy)
+				assertBenchPolicyContinuationState(b, policy, tc.nextCursor)
 			}
 			drain.stop()
 		})
