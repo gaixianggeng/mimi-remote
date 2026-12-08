@@ -9,9 +9,12 @@ import (
 )
 
 const (
-	benchTailscaleLookupDelay = 50 * time.Millisecond
-	benchTailscaleWarmupCalls = 32
-	benchTailscaleWarmSamples = 256
+	benchTailscaleLookupDelay    = 50 * time.Millisecond
+	benchTailscaleWarmupCalls    = 32
+	benchTailscaleWarmSamples    = 256
+	benchTailscaleColdSamples    = 20
+	benchTailscaleStaleC1Samples = 20
+	benchTailscaleStaleC8Batches = 8 // 8 批 × 8 并发 = 64 个逐请求样本
 )
 
 func nearestRankPercentile(ordered []time.Duration, p int) time.Duration {
@@ -39,9 +42,43 @@ func reportTailscaleLatencyPercentiles(b *testing.B, samples []time.Duration) {
 	b.ReportMetric(float64(len(ordered)), "samples")
 }
 
+func expireTailscaleResolver(resolver *Resolver) {
+	resolver.mu.Lock()
+	resolver.expiresAt = time.Now().Add(-time.Second)
+	resolver.mu.Unlock()
+}
+
+func runTailscaleStaleBatch(b *testing.B, ctx context.Context, resolver *Resolver, wantHost Host, concurrency int, batch []time.Duration, results []Host) {
+	b.Helper()
+	expireTailscaleResolver(resolver)
+	startGate := make(chan struct{})
+	var readyWG sync.WaitGroup
+	var doneWG sync.WaitGroup
+	readyWG.Add(concurrency)
+	doneWG.Add(concurrency)
+	for i := range concurrency {
+		go func(idx int) {
+			defer doneWG.Done()
+			readyWG.Done()
+			<-startGate
+			started := time.Now()
+			results[idx] = resolver.Lookup(ctx)
+			batch[idx] = time.Since(started)
+		}(i)
+	}
+	readyWG.Wait()
+	close(startGate)
+	doneWG.Wait()
+	for i, got := range results {
+		if got != wantHost {
+			b.Fatalf("concurrent stale lookup[%d] returned %+v, want %+v", i, got, wantHost)
+		}
+	}
+}
+
 // BenchmarkTailscaleResolverStaleTTL 为 M1.1（O3a）提供离线确定性基线：
 // 模拟 50ms Tailscale CLI 延迟，分别采集冷态、热态、单路过期态与 8 并发过期态的
-// 均值（ns/op）与逐请求分位数（p50-ms/op、p95-ms/op）。
+// 均值（ns/op，来自 b.Loop）与固定批逐请求分位数（p50-ms/op、p95-ms/op）。
 func BenchmarkTailscaleResolverStaleTTL(b *testing.B) {
 	ctx := context.Background()
 	wantHost := Host{
@@ -54,23 +91,31 @@ func BenchmarkTailscaleResolverStaleTTL(b *testing.B) {
 	}
 
 	b.Run("cold", func(b *testing.B) {
-		samples := make([]time.Duration, 0, 64)
 		b.ReportAllocs()
 		for b.Loop() {
 			b.StopTimer()
 			resolver := newResolver(time.Minute, slowLookup)
 			b.StartTimer()
 
-			started := time.Now()
 			got := resolver.Lookup(ctx)
-			elapsed := time.Since(started)
 
 			b.StopTimer()
 			if got != wantHost {
 				b.Fatalf("cold lookup returned %+v, want %+v", got, wantHost)
 			}
-			samples = append(samples, elapsed)
 			b.StartTimer()
+		}
+
+		// 在计时循环外按固定样本量采集逐请求分位数，避免样本数随 -benchtime 漂移。
+		samples := make([]time.Duration, benchTailscaleColdSamples)
+		for i := range samples {
+			resolver := newResolver(time.Minute, slowLookup)
+			started := time.Now()
+			got := resolver.Lookup(ctx)
+			samples[i] = time.Since(started)
+			if got != wantHost {
+				b.Fatalf("cold sample[%d] returned %+v, want %+v", i, got, wantHost)
+			}
 		}
 		reportTailscaleLatencyPercentiles(b, samples)
 	})
@@ -95,7 +140,9 @@ func BenchmarkTailscaleResolverStaleTTL(b *testing.B) {
 		samples := make([]time.Duration, benchTailscaleWarmSamples)
 		for i := range samples {
 			started := time.Now()
-			_ = resolver.Lookup(ctx)
+			if got := resolver.Lookup(ctx); got != wantHost {
+				b.Fatalf("warm sample[%d] returned %+v, want %+v", i, got, wantHost)
+			}
 			samples[i] = time.Since(started)
 		}
 		reportTailscaleLatencyPercentiles(b, samples)
@@ -106,26 +153,31 @@ func BenchmarkTailscaleResolverStaleTTL(b *testing.B) {
 		if got := resolver.Lookup(ctx); got != wantHost {
 			b.Fatalf("initial lookup returned %+v, want %+v", got, wantHost)
 		}
-		samples := make([]time.Duration, 0, 64)
 
 		b.ReportAllocs()
 		for b.Loop() {
 			b.StopTimer()
-			resolver.mu.Lock()
-			resolver.expiresAt = time.Now().Add(-time.Second)
-			resolver.mu.Unlock()
+			expireTailscaleResolver(resolver)
 			b.StartTimer()
 
-			started := time.Now()
 			got := resolver.Lookup(ctx)
-			elapsed := time.Since(started)
 
 			b.StopTimer()
 			if got != wantHost {
 				b.Fatalf("stale lookup returned %+v, want %+v", got, wantHost)
 			}
-			samples = append(samples, elapsed)
 			b.StartTimer()
+		}
+
+		samples := make([]time.Duration, benchTailscaleStaleC1Samples)
+		for i := range samples {
+			expireTailscaleResolver(resolver)
+			started := time.Now()
+			got := resolver.Lookup(ctx)
+			samples[i] = time.Since(started)
+			if got != wantHost {
+				b.Fatalf("stale sample[%d] returned %+v, want %+v", i, got, wantHost)
+			}
 		}
 		reportTailscaleLatencyPercentiles(b, samples)
 	})
@@ -136,16 +188,13 @@ func BenchmarkTailscaleResolverStaleTTL(b *testing.B) {
 		if got := resolver.Lookup(ctx); got != wantHost {
 			b.Fatalf("initial lookup returned %+v, want %+v", got, wantHost)
 		}
-		samples := make([]time.Duration, 0, 128)
 		batch := make([]time.Duration, concurrency)
 		results := make([]Host, concurrency)
 
 		b.ReportAllocs()
 		for b.Loop() {
 			b.StopTimer()
-			resolver.mu.Lock()
-			resolver.expiresAt = time.Now().Add(-time.Second)
-			resolver.mu.Unlock()
+			expireTailscaleResolver(resolver)
 			startGate := make(chan struct{})
 			var readyWG sync.WaitGroup
 			var doneWG sync.WaitGroup
@@ -156,9 +205,7 @@ func BenchmarkTailscaleResolverStaleTTL(b *testing.B) {
 					defer doneWG.Done()
 					readyWG.Done()
 					<-startGate
-					started := time.Now()
 					results[idx] = resolver.Lookup(ctx)
-					batch[idx] = time.Since(started)
 				}(i)
 			}
 			readyWG.Wait()
@@ -173,8 +220,13 @@ func BenchmarkTailscaleResolverStaleTTL(b *testing.B) {
 					b.Fatalf("concurrent stale lookup[%d] returned %+v, want %+v", i, got, wantHost)
 				}
 			}
-			samples = append(samples, batch...)
 			b.StartTimer()
+		}
+
+		samples := make([]time.Duration, 0, benchTailscaleStaleC8Batches*concurrency)
+		for range benchTailscaleStaleC8Batches {
+			runTailscaleStaleBatch(b, ctx, resolver, wantHost, concurrency, batch, results)
+			samples = append(samples, batch...)
 		}
 		reportTailscaleLatencyPercentiles(b, samples)
 	})

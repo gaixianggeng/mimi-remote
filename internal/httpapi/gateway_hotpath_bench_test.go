@@ -34,9 +34,14 @@ import (
 const (
 	benchGatewayThreadID         = "thread-bench-001"
 	benchGatewayScopeID          = "project-bench-001"
+	benchClaudeHistoryRequestID  = 42
+	benchWSReadTimeout           = 5 * time.Second
 	benchConfigProbeDelaySeconds = "0.025"
 	benchConfigWarmupCalls       = 4
 	benchConfigWarmSamples       = 64
+	benchConfigColdSamples       = 20
+	benchConfigStaleC1Samples    = 20
+	benchConfigStaleC4Batches    = 8 // 8 批 × 4 并发 = 32 个逐请求样本
 )
 
 type benchWSPair struct {
@@ -86,35 +91,103 @@ func newBenchWSPair(b *testing.B) *benchWSPair {
 	return &benchWSPair{server: serverConn, client: clientConn}
 }
 
-func startBenchWSDrain(b *testing.B, conn *websocket.Conn) *atomic.Int64 {
-	b.Helper()
-	var received atomic.Int64
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			if _, _, err := conn.ReadMessage(); err != nil {
-				return
-			}
-			received.Add(1)
-		}
-	}()
-	b.Cleanup(func() {
-		_ = conn.Close()
-		wg.Wait()
-	})
-	return &received
+type benchWSFrameResult struct {
+	data []byte
+	err  error
 }
 
-func waitBenchCount(b *testing.B, counter *atomic.Int64, want int64) {
+type benchWSDrain struct {
+	conn     *websocket.Conn
+	received atomic.Int64
+	closing  atomic.Bool
+	failed   atomic.Bool
+	done     chan struct{}
+	errMu    sync.Mutex
+	readErr  error
+	stopOnce sync.Once
+}
+
+func readBenchWSMessage(conn *websocket.Conn, timeout time.Duration) (int, []byte, error) {
+	if err := conn.SetReadDeadline(time.Now().Add(timeout)); err != nil {
+		return 0, nil, err
+	}
+	return conn.ReadMessage()
+}
+
+func startBenchWSReadOne(conn *websocket.Conn, timeout time.Duration) <-chan benchWSFrameResult {
+	ch := make(chan benchWSFrameResult, 1)
+	go func() {
+		_, data, err := readBenchWSMessage(conn, timeout)
+		ch <- benchWSFrameResult{data: data, err: err}
+	}()
+	return ch
+}
+
+func startBenchWSDrain(b *testing.B, conn *websocket.Conn) *benchWSDrain {
 	b.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for counter.Load() < want {
+	d := &benchWSDrain{
+		conn: conn,
+		done: make(chan struct{}),
+	}
+	go func() {
+		defer close(d.done)
+		for {
+			if _, _, err := readBenchWSMessage(conn, benchWSReadTimeout); err != nil {
+				if !d.closing.Load() {
+					d.errMu.Lock()
+					d.readErr = err
+					d.errMu.Unlock()
+					d.failed.Store(true)
+				}
+				return
+			}
+			d.received.Add(1)
+		}
+	}()
+	b.Cleanup(d.stop)
+	return d
+}
+
+func (d *benchWSDrain) stop() {
+	d.stopOnce.Do(func() {
+		d.closing.Store(true)
+		_ = d.conn.Close()
+		<-d.done
+	})
+}
+
+func (d *benchWSDrain) err() error {
+	d.errMu.Lock()
+	defer d.errMu.Unlock()
+	return d.readErr
+}
+
+func (d *benchWSDrain) waitAndVerify(b *testing.B, want int64) {
+	b.Helper()
+	deadline := time.Now().Add(benchWSReadTimeout)
+	for {
+		got := d.received.Load()
+		if err := d.err(); err != nil {
+			b.Fatalf("websocket drain read failed: err=%v received=%d want=%d", err, got, want)
+		}
+		if got >= want {
+			break
+		}
+		select {
+		case <-d.done:
+			b.Fatalf("websocket drain exited early: err=%v received=%d want=%d", d.err(), d.received.Load(), want)
+		default:
+		}
 		if time.Now().After(deadline) {
-			b.Fatalf("timed out waiting for forwarded frames: got=%d want>=%d", counter.Load(), want)
+			b.Fatalf("timed out waiting for forwarded frames: got=%d want=%d", got, want)
 		}
 		time.Sleep(time.Millisecond)
+	}
+	if err := d.err(); err != nil {
+		b.Fatalf("websocket drain read failed: err=%v received=%d want=%d", err, d.received.Load(), want)
+	}
+	if got := d.received.Load(); got != want {
+		b.Fatalf("unexpected forwarded frame count: got=%d want=%d", got, want)
 	}
 }
 
@@ -227,14 +300,28 @@ func makeBenchPNGDataURL(b *testing.B, width, height int) string {
 	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(pngBuf.Bytes())
 }
 
-func makeBenchHistoryResponse(b *testing.B, targetBytes int) []byte {
+func makeBenchHistoryOutputChunk(b *testing.B, idx int, suffix string, wantLen int) string {
+	b.Helper()
+	// 固定宽度 40 字节首行 + 共享后缀，保证每条工具输出等长（80 KiB）且内容哈希互异。
+	header := fmt.Sprintf("RUN  %06d internal/httpapi TestBench \n", idx)
+	out := header + suffix
+	if len(out) != wantLen {
+		b.Fatalf("history output chunk[%d] length=%d want=%d", idx, len(out), wantLen)
+	}
+	return out
+}
+
+func makeBenchHistoryResponse(b *testing.B, targetBytes int) ([]byte, int) {
 	b.Helper()
 	imgDim := 220
 	if targetBytes >= 4<<20 {
 		imgDim = 420
 	}
 	imageDataURL := makeBenchPNGDataURL(b, imgDim, imgDim)
-	outputChunk := strings.Repeat("PASS internal/httpapi TestBench (0.01s)\n", 2048) // ~80 KiB (> 64 KiB)
+	const lineText = "PASS internal/httpapi TestBench (0.01s)\n" // 40 bytes
+	const lineCount = 2048                                       // 80 KiB (> 64 KiB)
+	chunkLen := len(lineText) * lineCount
+	outputSuffix := strings.Repeat(lineText, lineCount-1)
 	items := []map[string]any{
 		{
 			"id":   "item-img-1",
@@ -245,6 +332,7 @@ func makeBenchHistoryResponse(b *testing.B, targetBytes int) []byte {
 	approx := len(imageDataURL) + 256
 	idx := 0
 	for approx < targetBytes || idx == 0 {
+		outputChunk := makeBenchHistoryOutputChunk(b, idx, outputSuffix, chunkLen)
 		items = append(items, map[string]any{
 			"id":               fmt.Sprintf("item-cmd-%03d", idx),
 			"type":             "commandExecution",
@@ -271,7 +359,35 @@ func makeBenchHistoryResponse(b *testing.B, targetBytes int) []byte {
 	if err != nil {
 		b.Fatalf("marshal history response: %v", err)
 	}
-	return raw
+	return raw, idx
+}
+
+func resetAndRegisterBenchClaudeHistoryRequest(b *testing.B, router *Router, policy *appServerGatewayPolicy, reqPayload []byte) {
+	b.Helper()
+	policy.mu.Lock()
+	clear(policy.historyBudgets)
+	clear(policy.historyContinuations)
+	policy.mu.Unlock()
+	router.gatewayHistoryBudgetMu.Lock()
+	router.gatewayHistoryGlobalBudget = appServerGatewayHistoryBudget{}
+	router.gatewayHistoryBudgetMu.Unlock()
+	if _, policyErr := policy.validateClientFrame(websocket.TextMessage, reqPayload); policyErr != nil {
+		b.Fatalf("register claude history request failed: %s", policyErr.message)
+	}
+}
+
+func assertBenchPolicyPendingEmpty(b *testing.B, policy *appServerGatewayPolicy) {
+	b.Helper()
+	policy.mu.Lock()
+	defer policy.mu.Unlock()
+	if len(policy.pendingHistory) != 0 || len(policy.pendingThreads) != 0 || len(policy.pendingClientRequests) != 0 {
+		b.Fatalf(
+			"expected pending maps drained after history response: history=%d threads=%d client=%d",
+			len(policy.pendingHistory),
+			len(policy.pendingThreads),
+			len(policy.pendingClientRequests),
+		)
+	}
 }
 
 func benchNearestRankPercentile(ordered []time.Duration, p int) time.Duration {
@@ -326,10 +442,10 @@ func BenchmarkCodexBrokerInboundDelta(b *testing.B) {
 				pending:              map[string][]byte{},
 				pendingDelivered:     map[string]*codexGatewaySink{},
 			}
-			var received *atomic.Int64
+			var drain *benchWSDrain
 			if tc.attached {
 				pair := newBenchWSPair(b)
-				received = startBenchWSDrain(b, pair.client)
+				drain = startBenchWSDrain(b, pair.client)
 				var writeMu sync.Mutex
 				sink := newCodexGatewaySink(pair.server, &writeMu, connMonitor)
 				sink.gen = 1
@@ -339,11 +455,13 @@ func BenchmarkCodexBrokerInboundDelta(b *testing.B) {
 			payload := makeBenchDeltaNotification(b, tc.deltaBytes, 0)
 
 			// 预检确保帧走转发路径而非被策略静默丢弃。
+			var sent int64
 			if stop := broker.handleUpstreamFrame(websocket.TextMessage, payload); stop {
 				b.Fatal("preflight broker.handleUpstreamFrame unexpectedly requested stop")
 			}
-			if received != nil {
-				waitBenchCount(b, received, 1)
+			if drain != nil {
+				sent = 1
+				drain.waitAndVerify(b, sent)
 			}
 
 			b.SetBytes(int64(len(payload)))
@@ -352,6 +470,16 @@ func BenchmarkCodexBrokerInboundDelta(b *testing.B) {
 				if stop := broker.handleUpstreamFrame(websocket.TextMessage, payload); stop {
 					b.Fatal("broker.handleUpstreamFrame unexpectedly requested stop")
 				}
+				if drain != nil {
+					sent++
+					if drain.failed.Load() {
+						b.Fatalf("broker websocket drain failed during loop: %v", drain.err())
+					}
+				}
+			}
+			if drain != nil {
+				drain.waitAndVerify(b, sent)
+				drain.stop()
 			}
 		})
 	}
@@ -386,22 +514,39 @@ func BenchmarkCodexProxyCopyFrame(b *testing.B) {
 			})
 
 			payload := makeBenchDeltaNotification(b, tc.deltaBytes, 0)
+			preflightCh := startBenchWSReadOne(clientPair.client, benchWSReadTimeout)
 			if err := upstreamPair.client.WriteMessage(websocket.TextMessage, payload); err != nil {
 				b.Fatalf("preflight write failed: %v", err)
 			}
-			if _, got, err := clientPair.client.ReadMessage(); err != nil || len(got) != len(payload) {
-				b.Fatalf("preflight read mismatch len=%d want=%d err=%v", len(got), len(payload), err)
+			if preflight := <-preflightCh; preflight.err != nil || len(preflight.data) != len(payload) {
+				b.Fatalf("preflight read mismatch len=%d want=%d err=%v", len(preflight.data), len(payload), preflight.err)
 			}
 
+			var sent, received int64
 			b.SetBytes(int64(len(payload)))
 			b.ReportAllocs()
 			for b.Loop() {
 				if err := upstreamPair.client.WriteMessage(websocket.TextMessage, payload); err != nil {
 					b.Fatalf("upstream write failed: %v", err)
 				}
-				if _, _, err := clientPair.client.ReadMessage(); err != nil {
+				sent++
+				_, got, err := readBenchWSMessage(clientPair.client, benchWSReadTimeout)
+				if err != nil {
 					b.Fatalf("client read failed: %v", err)
 				}
+				if len(got) != len(payload) {
+					b.Fatalf("client read length mismatch: got=%d want=%d", len(got), len(payload))
+				}
+				received++
+			}
+			if sent == 0 || received != sent {
+				b.Fatalf("proxy frame count mismatch: received=%d sent=%d", received, sent)
+			}
+			select {
+			case reason := <-done:
+				done <- reason
+				b.Fatalf("copyWebSocketFrames exited early: %s", reason)
+			default:
 			}
 		})
 	}
@@ -409,56 +554,113 @@ func BenchmarkCodexProxyCopyFrame(b *testing.B) {
 
 // BenchmarkClaudeBridgeForwardFrame 测量 forwardClaudeBridgeFrame（含 M1.5 待消除的整帧 slice 拷贝）。
 func BenchmarkClaudeBridgeForwardFrame(b *testing.B) {
-	largeCompleted := func(b *testing.B, size int) []byte {
+	historyRequestPayload := func(b *testing.B) []byte {
 		b.Helper()
 		raw, err := json.Marshal(map[string]any{
-			"method":             "item/completed",
-			claudeBridgeSeqField: uint64(42),
+			"id":     benchClaudeHistoryRequestID,
+			"method": "thread/turns/list",
 			"params": map[string]any{
-				"threadId": benchGatewayThreadID,
-				"turnId":   "turn-bench-001",
-				"item": map[string]any{
-					"id":   "item-large-1",
-					"type": "agentMessage",
-					"text": strings.Repeat("m", size),
-				},
+				"threadId":      benchGatewayThreadID,
+				"limit":         20,
+				"sortDirection": "desc",
+				"itemsView":     "full",
 			},
 		})
 		if err != nil {
-			b.Fatalf("marshal large completed frame: %v", err)
+			b.Fatalf("marshal claude history request: %v", err)
+		}
+		return raw
+	}
+
+	largeHistoryResponse := func(b *testing.B, size int) []byte {
+		b.Helper()
+		// 真实 claude-sdk 的 thread/turns/list 响应走带 id/result 的响应分支且不带 _alleycat_seq。
+		raw, err := json.Marshal(map[string]any{
+			"id": benchClaudeHistoryRequestID,
+			"result": map[string]any{
+				"data": []map[string]any{
+					{
+						"id": "turn-bench-001",
+						"items": []map[string]any{
+							{
+								"id":   "item-large-1",
+								"type": "agentMessage",
+								"text": strings.Repeat("m", size),
+							},
+						},
+					},
+				},
+				"nextCursor": nil,
+			},
+		})
+		if err != nil {
+			b.Fatalf("marshal large history response frame: %v", err)
 		}
 		return raw
 	}
 
 	cases := []struct {
-		name    string
-		payload func(*testing.B) []byte
+		name           string
+		historyRequest bool
+		payload        func(*testing.B) []byte
 	}{
 		{name: "delta/256B", payload: func(b *testing.B) []byte { return makeBenchDeltaNotification(b, 256, 7) }},
-		{name: "history-page/1MiB", payload: func(b *testing.B) []byte { return largeCompleted(b, 1<<20) }},
+		{name: "history-page/1MiB", historyRequest: true, payload: func(b *testing.B) []byte { return largeHistoryResponse(b, 1<<20) }},
 	}
 	for _, tc := range cases {
 		b.Run(tc.name, func(b *testing.B) {
-			_, policy, connMonitor := newBenchGatewayRouterAndPolicy(b, appServerRuntimeClaudeID)
+			router, policy, connMonitor := newBenchGatewayRouterAndPolicy(b, appServerRuntimeClaudeID)
+			var reqPayload []byte
+			if tc.historyRequest {
+				router.historyMedia = newAppServerHistoryMediaStore()
+				router.historyOutput = newAppServerHistoryOutputStore()
+				reqPayload = historyRequestPayload(b)
+				resetAndRegisterBenchClaudeHistoryRequest(b, router, policy, reqPayload)
+			}
 			pair := newBenchWSPair(b)
-			received := startBenchWSDrain(b, pair.client)
 			var writeMu sync.Mutex
 			payload := tc.payload(b)
 
+			preflightCh := startBenchWSReadOne(pair.client, benchWSReadTimeout)
 			reason, stop := forwardClaudeBridgeFrame(payload, pair.server, &writeMu, policy, connMonitor, nil)
 			if stop || reason != "" {
 				b.Fatalf("preflight forwardClaudeBridgeFrame failed: reason=%q stop=%v", reason, stop)
 			}
-			waitBenchCount(b, received, 1)
+			preflight := <-preflightCh
+			if preflight.err != nil || len(preflight.data) != len(payload) {
+				b.Fatalf("preflight forwarded frame mismatch: len=%d want=%d err=%v", len(preflight.data), len(payload), preflight.err)
+			}
+			if tc.historyRequest {
+				if !bytes.Contains(preflight.data, []byte(`"id":42`)) || !bytes.Contains(preflight.data, []byte(`"result":`)) || bytes.Contains(preflight.data, []byte(`"error":`)) {
+					b.Fatalf("preflight claude history response invalid envelope")
+				}
+				assertBenchPolicyPendingEmpty(b, policy)
+			}
 
+			drain := startBenchWSDrain(b, pair.client)
+			var sent int64
 			b.SetBytes(int64(len(payload)))
 			b.ReportAllocs()
 			for b.Loop() {
+				if tc.historyRequest {
+					b.StopTimer()
+					resetAndRegisterBenchClaudeHistoryRequest(b, router, policy, reqPayload)
+					b.StartTimer()
+				}
 				reason, stop := forwardClaudeBridgeFrame(payload, pair.server, &writeMu, policy, connMonitor, nil)
 				if stop || reason != "" {
 					b.Fatalf("forwardClaudeBridgeFrame failed: reason=%q stop=%v", reason, stop)
 				}
+				sent++
+				if drain.failed.Load() {
+					b.Fatalf("claude bridge websocket drain failed during loop: %v", drain.err())
+				}
 			}
+			drain.waitAndVerify(b, sent)
+			if tc.historyRequest {
+				assertBenchPolicyPendingEmpty(b, policy)
+			}
+			drain.stop()
 		})
 	}
 }
@@ -498,7 +700,7 @@ func BenchmarkCompactJSONLine(b *testing.B) {
 	}
 }
 
-// BenchmarkHistoryResponseRewrite 测量历史响应内联图片脱敏与大工具输出脱水连续两遍改写路径。
+// BenchmarkHistoryResponseRewrite 测量历史响应首次改写（空缓存下内联图片脱敏与不同正文大工具输出脱水连续两遍改写）。
 func BenchmarkHistoryResponseRewrite(b *testing.B) {
 	for _, tc := range []struct {
 		name  string
@@ -512,7 +714,7 @@ func BenchmarkHistoryResponseRewrite(b *testing.B) {
 				historyMedia:  newAppServerHistoryMediaStore(),
 				historyOutput: newAppServerHistoryOutputStore(),
 			}
-			payload := makeBenchHistoryResponse(b, tc.bytes)
+			payload, commandCount := makeBenchHistoryResponse(b, tc.bytes)
 
 			redacted, redactedChanged := router.redactInlineHistoryImagesInGatewayResponse(payload)
 			if !redactedChanged {
@@ -522,10 +724,21 @@ func BenchmarkHistoryResponseRewrite(b *testing.B) {
 			if !dehydratedChanged || len(dehydrated) >= len(redacted) {
 				b.Fatalf("expected commandExecution output to be dehydrated (before=%d after=%d)", len(redacted), len(dehydrated))
 			}
+			if got := len(router.historyMedia.entries); got != 1 {
+				b.Fatalf("expected 1 distinct history media entry, got %d", got)
+			}
+			if got := len(router.historyOutput.entries); got != commandCount {
+				b.Fatalf("expected %d distinct history output entries, got %d", commandCount, got)
+			}
 
 			b.SetBytes(int64(len(payload)))
 			b.ReportAllocs()
 			for b.Loop() {
+				b.StopTimer()
+				router.historyMedia = newAppServerHistoryMediaStore()
+				router.historyOutput = newAppServerHistoryOutputStore()
+				b.StartTimer()
+
 				step1, ok1 := router.redactInlineHistoryImagesInGatewayResponse(payload)
 				if !ok1 {
 					b.Fatal("redactInlineHistoryImagesInGatewayResponse did not redact")
@@ -533,6 +746,12 @@ func BenchmarkHistoryResponseRewrite(b *testing.B) {
 				if _, ok2 := router.dehydrateHistoryOutputs(step1, appServerHistoryInlineOutputBytes); !ok2 {
 					b.Fatal("dehydrateHistoryOutputs did not dehydrate")
 				}
+			}
+			if got := len(router.historyMedia.entries); got != 1 {
+				b.Fatalf("post-loop expected 1 distinct history media entry, got %d", got)
+			}
+			if got := len(router.historyOutput.entries); got != commandCount {
+				b.Fatalf("post-loop expected %d distinct history output entries, got %d", commandCount, got)
 			}
 		})
 	}
@@ -567,19 +786,27 @@ func BenchmarkHarnessStreamWriteItem(b *testing.B) {
 			}
 
 			// 预检校验载体线格式包含 type=item 与 streamId。
+			preflightCh := startBenchWSReadOne(pair.client, benchWSReadTimeout)
 			conn.writeItem(stream, json.RawMessage(value))
-			_, got, err := pair.client.ReadMessage()
-			if err != nil || !bytes.Contains(got, []byte(`"type":"item"`)) || !bytes.Contains(got, []byte(`"streamId":"stream-bench"`)) {
-				b.Fatalf("preflight harness carrier invalid: got=%s err=%v", string(got), err)
+			preflight := <-preflightCh
+			if preflight.err != nil || !bytes.Contains(preflight.data, []byte(`"type":"item"`)) || !bytes.Contains(preflight.data, []byte(`"streamId":"stream-bench"`)) {
+				b.Fatalf("preflight harness carrier invalid: got=%s err=%v", string(preflight.data), preflight.err)
 			}
-			_ = startBenchWSDrain(b, pair.client)
+			drain := startBenchWSDrain(b, pair.client)
 
 			rawValue := json.RawMessage(value)
+			var sent int64
 			b.SetBytes(int64(len(rawValue)))
 			b.ReportAllocs()
 			for b.Loop() {
 				conn.writeItem(stream, rawValue)
+				sent++
+				if drain.failed.Load() {
+					b.Fatalf("harness websocket drain failed during loop: %v", drain.err())
+				}
 			}
+			drain.waitAndVerify(b, sent)
+			drain.stop()
 		})
 	}
 }
@@ -750,10 +977,41 @@ func resetBenchConfigProbes(router *Router, cold bool) {
 	router.agyMu.Unlock()
 }
 
+func runBenchConfigStaleBatch(b *testing.B, router *Router, concurrency int, batch []time.Duration, codes []int) {
+	b.Helper()
+	resetBenchConfigProbes(router, false)
+	startGate := make(chan struct{})
+	var readyWG sync.WaitGroup
+	var doneWG sync.WaitGroup
+	readyWG.Add(concurrency)
+	doneWG.Add(concurrency)
+	for i := range concurrency {
+		go func(idx int) {
+			defer doneWG.Done()
+			req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/api/app-server/config", nil)
+			rec := httptest.NewRecorder()
+			readyWG.Done()
+			<-startGate
+			started := time.Now()
+			router.appServerConfigHandler(rec, req)
+			batch[idx] = time.Since(started)
+			codes[idx] = rec.Code
+		}(i)
+	}
+	readyWG.Wait()
+	close(startGate)
+	doneWG.Wait()
+	for i, code := range codes {
+		if code != http.StatusOK {
+			b.Fatalf("concurrent stale config[%d] status=%d", i, code)
+		}
+	}
+}
+
 // BenchmarkAppServerConfigStaleProbe 为 M1.2（O3b）提供离线确定性基线：
 // 使用本地隔离假 Claude / agy 适配器脚本（各自 --capabilities 延迟 25ms，串行共约 50ms+），
-// 分别采集冷态（cold）、热态（warm）、单路过期（stale/c1）与 4 并发过期（stale/c4）数据，
-// 并显式输出逐请求 p50-ms/op 与 p95-ms/op。
+// 分别采集冷态（cold）、热态（warm）、单路过期（stale/c1）与 4 并发过期（stale/c4）数据：
+// b.Loop() 仅测均值与分配，逐请求 p50-ms/op 与 p95-ms/op 在计时外按固定批数独立采集。
 func BenchmarkAppServerConfigStaleProbe(b *testing.B) {
 	prevLogOut := log.Writer()
 	log.SetOutput(io.Discard)
@@ -762,19 +1020,20 @@ func BenchmarkAppServerConfigStaleProbe(b *testing.B) {
 	b.Run("cold", func(b *testing.B) {
 		router := newBenchConfigProbeRouter(b)
 		_ = invokeBenchAppServerConfig(b, router, true)
-		samples := make([]time.Duration, 0, 32)
 
 		b.ReportAllocs()
 		for b.Loop() {
 			b.StopTimer()
 			resetBenchConfigProbes(router, true)
 			b.StartTimer()
+			_ = invokeBenchAppServerConfig(b, router, false)
+		}
 
-			elapsed := invokeBenchAppServerConfig(b, router, false)
-
-			b.StopTimer()
-			samples = append(samples, elapsed)
-			b.StartTimer()
+		// 在计时循环外按固定样本量采集逐请求分位数，避免样本数随 -benchtime 漂移。
+		samples := make([]time.Duration, benchConfigColdSamples)
+		for i := range samples {
+			resetBenchConfigProbes(router, true)
+			samples[i] = invokeBenchAppServerConfig(b, router, false)
 		}
 		reportBenchLatencyPercentiles(b, samples)
 	})
@@ -810,19 +1069,19 @@ func BenchmarkAppServerConfigStaleProbe(b *testing.B) {
 	b.Run("stale/c1", func(b *testing.B) {
 		router := newBenchConfigProbeRouter(b)
 		_ = invokeBenchAppServerConfig(b, router, true)
-		samples := make([]time.Duration, 0, 32)
 
 		b.ReportAllocs()
 		for b.Loop() {
 			b.StopTimer()
 			resetBenchConfigProbes(router, false)
 			b.StartTimer()
+			_ = invokeBenchAppServerConfig(b, router, false)
+		}
 
-			elapsed := invokeBenchAppServerConfig(b, router, false)
-
-			b.StopTimer()
-			samples = append(samples, elapsed)
-			b.StartTimer()
+		samples := make([]time.Duration, benchConfigStaleC1Samples)
+		for i := range samples {
+			resetBenchConfigProbes(router, false)
+			samples[i] = invokeBenchAppServerConfig(b, router, false)
 		}
 		reportBenchLatencyPercentiles(b, samples)
 	})
@@ -831,7 +1090,6 @@ func BenchmarkAppServerConfigStaleProbe(b *testing.B) {
 		const concurrency = 4
 		router := newBenchConfigProbeRouter(b)
 		_ = invokeBenchAppServerConfig(b, router, true)
-		samples := make([]time.Duration, 0, 128)
 		batch := make([]time.Duration, concurrency)
 		codes := make([]int, concurrency)
 
@@ -851,9 +1109,7 @@ func BenchmarkAppServerConfigStaleProbe(b *testing.B) {
 					rec := httptest.NewRecorder()
 					readyWG.Done()
 					<-startGate
-					started := time.Now()
 					router.appServerConfigHandler(rec, req)
-					batch[idx] = time.Since(started)
 					codes[idx] = rec.Code
 				}(i)
 			}
@@ -869,8 +1125,13 @@ func BenchmarkAppServerConfigStaleProbe(b *testing.B) {
 					b.Fatalf("concurrent stale config[%d] status=%d", i, code)
 				}
 			}
-			samples = append(samples, batch...)
 			b.StartTimer()
+		}
+
+		samples := make([]time.Duration, 0, benchConfigStaleC4Batches*concurrency)
+		for range benchConfigStaleC4Batches {
+			runBenchConfigStaleBatch(b, router, concurrency, batch, codes)
+			samples = append(samples, batch...)
 		}
 		reportBenchLatencyPercentiles(b, samples)
 	})
