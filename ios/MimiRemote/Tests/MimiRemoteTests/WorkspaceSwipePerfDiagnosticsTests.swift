@@ -885,5 +885,183 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
         XCTAssertEqual(snap.intervalBeginCount, 4)
         XCTAssertEqual(snap.intervalEndCount, 4)
     }
+
+    func testSingleRuntimeAndMergedPageIndexSkipSamePageRetry() async throws {
+        let samePageMeta = SessionListMeta(
+            rawPageDisposition: "same_page_retry",
+            retryReason: "git_ownership_pending"
+        )
+        let advanceMeta = SessionListMeta(rawPageDisposition: "advance")
+
+        // 1) 单运行时 `WorkspaceRuntimeSessionPageState.observedNextPageIndex`：同页重试不递增，且不干扰业务判等。
+        var state = WorkspaceRuntimeSessionPageState()
+        XCTAssertEqual(state.observedNextPageIndex, 0)
+        state.replace(
+            with: SessionsPage(sessions: [], nextCursor: "c0", hasMore: true, listMeta: samePageMeta),
+            canonicalSessionIDsBeforeLoad: []
+        )
+        XCTAssertEqual(state.observedNextPageIndex, 0, "首屏同页重试不应推进观测页索引")
+        state.replace(
+            with: SessionsPage(sessions: [], nextCursor: "c1", hasMore: true, listMeta: advanceMeta),
+            canonicalSessionIDsBeforeLoad: []
+        )
+        XCTAssertEqual(state.observedNextPageIndex, 1)
+        let beforeRetryState = state
+        state.append(SessionsPage(sessions: [], nextCursor: "c1", hasMore: true, listMeta: samePageMeta))
+        XCTAssertEqual(state.observedNextPageIndex, 1, "续页同页重试不应推进观测页索引")
+        XCTAssertEqual(state, beforeRetryState)
+        state.append(SessionsPage(sessions: [], nextCursor: "c2", hasMore: true, listMeta: advanceMeta))
+        XCTAssertEqual(state.observedNextPageIndex, 2)
+
+        var sameBusinessState = state
+        sameBusinessState.observedNextPageIndex = 99
+        XCTAssertEqual(state, sameBusinessState, "仅观测字段不得影响业务 Equatable 判等")
+
+        // 2) 单运行时「显示更多」通过 TaskLocal 透传起始页码时，RPC 计数延续该页索引而非从 0 开始。
+        var config = DebugWorkspacePerfClientConfig()
+        config.workspaceCount = 1
+        config.sessionsPerWorkspace = 30
+        config.pageDelayMilliseconds = 0
+        config.pageSize = 10
+        let client = DebugWorkspacePerfAPIClient(config: config)
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        store.setProjectsIfChanged(client.seededProjects)
+        store.setRecentWorkspacesIfChanged(client.seededWorkspaces)
+        let project = client.seededProjects[0]
+
+        WorkspaceSwipeSignpost.resetCounters()
+        let loadMoreContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: project.id,
+            runtime: "claude",
+            mode: .single,
+            pageIndex: 2,
+            isRetry: false
+        )
+        _ = try await WorkspaceSwipeSignpost.$rpcContext.withValue(loadMoreContext) {
+            try await store.workspaceRuntimeSessionsPage(
+                projectID: project.id,
+                runtimeProvider: "claude",
+                cursor: "perf-cursor-20",
+                limit: 10
+            )
+        }
+        let loadMoreSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(loadMoreSnap.rpcSentByPageIndex["2"], 1, "单运行时续页应延续起始页索引 2")
+        XCTAssertNil(loadMoreSnap.rpcSentByPageIndex["0"])
+        XCTAssertEqual(loadMoreSnap.activeIntervalCount, 0)
+
+        // 3) 「全部」模式 `StreamState.observedPageIndex`：同页重试保持 `rpcCount` 业务语义递增，但观测页索引不推进。
+        var engine = WorkspaceMergedSessionEngine(
+            hostScope: appStore.activeHostScope,
+            enabledRuntimes: [.codex]
+        )
+        engine.ingestPage(
+            runtime: .codex,
+            page: SessionsPage(sessions: [], nextCursor: "c1", hasMore: true, listMeta: advanceMeta),
+            isControlledGlobal: false,
+            isRefresh: true
+        )
+        XCTAssertEqual(engine.streams[.codex]?.rpcCount, 1)
+        XCTAssertEqual(engine.streams[.codex]?.observedPageIndex, 1)
+
+        engine.ingestPage(
+            runtime: .codex,
+            page: SessionsPage(sessions: [], nextCursor: "c1", hasMore: true, listMeta: samePageMeta),
+            isControlledGlobal: false,
+            isRefresh: false
+        )
+        XCTAssertEqual(engine.streams[.codex]?.rpcCount, 2, "业务字段 rpcCount 语义保持不变")
+        XCTAssertEqual(engine.streams[.codex]?.observedPageIndex, 1, "同页重试不得推进 observedPageIndex")
+
+        engine.ingestPage(
+            runtime: .codex,
+            page: SessionsPage(sessions: [], nextCursor: "c2", hasMore: true, listMeta: advanceMeta),
+            isControlledGlobal: false,
+            isRefresh: false
+        )
+        XCTAssertEqual(engine.streams[.codex]?.rpcCount, 3)
+        XCTAssertEqual(engine.streams[.codex]?.observedPageIndex, 2)
+    }
+
+    func testCancelEventAliasesMatchEventCounters() {
+        WorkspaceSwipeSignpost.resetCounters()
+        WorkspaceSwipeSignpost.recordCancel(layer: .pageTask, mode: .single, cause: .scopeChange)
+        WorkspaceSwipeSignpost.recordCancel(layer: .pageTask, mode: .single, cause: .cancelledBeforeSend)
+        WorkspaceSwipeSignpost.recordCancel(layer: .localWait, mode: .single, cause: .localWaitCancelled)
+        WorkspaceSwipeSignpost.recordCancel(layer: .transport, mode: .all, cause: .transportAborted)
+
+        let snap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(snap.cancelPageTaskCount, 2)
+        XCTAssertEqual(snap.cancelPageTaskEventCount, snap.cancelPageTaskCount)
+        XCTAssertEqual(snap.cancelLocalWaitEventCount, 1)
+        XCTAssertEqual(snap.cancelTransportEventCount, 1)
+    }
+
+    func testDebugFrameSamplerSummarizesPercentilesAndHitches() {
+        let empty = DebugWorkspacePerfFrameSampler.summarize(intervalsMs: [], expectedIntervalsMs: [])
+        XCTAssertEqual(empty.frameCount, 0)
+        XCTAssertEqual(empty.hitchCount, 0)
+        XCTAssertEqual(empty.p50Ms, 0)
+
+        let expected = Array(repeating: 16.67, count: 10)
+        // 8 帧正常（16.67ms），1 帧轻微波动（20.0ms <= 25.005ms 非 hitch），1 帧明显掉帧（40.0ms > 25.005ms）。
+        let intervals = Array(repeating: 16.67, count: 8) + [20.0, 40.0]
+        let summary = DebugWorkspacePerfFrameSampler.summarize(
+            intervalsMs: intervals,
+            expectedIntervalsMs: expected
+        )
+        XCTAssertEqual(summary.frameCount, 10)
+        XCTAssertEqual(summary.expectedFrameMs, 16.67, accuracy: 0.01)
+        XCTAssertEqual(summary.p50Ms, 16.67, accuracy: 0.01)
+        XCTAssertEqual(summary.p95Ms, 40.0, accuracy: 0.01)
+        XCTAssertEqual(summary.maxMs, 40.0, accuracy: 0.01)
+        XCTAssertEqual(summary.hitchCount, 1)
+        XCTAssertEqual(summary.hitchTotalMs, 23.33, accuracy: 0.02)
+        XCTAssertGreaterThan(summary.hitchTimeRatioMsPerSec, 0)
+        XCTAssertTrue(summary.encodedJSON().contains("\"hitchCount\":1"))
+    }
+
+    func testIntervalDurationStatsRecordsPairedP50P95MaxAndResetsCleanly() async throws {
+        // 1) 纯函数统计校验（空样本与 nearest-rank P50/P95/max）。
+        XCTAssertEqual(WorkspaceSwipeSignpost.summarizeDurations([]), .init())
+        let stats = WorkspaceSwipeSignpost.summarizeDurations([50.0, 1.0, 3.0, 10.0, 2.0])
+        XCTAssertEqual(stats.count, 5)
+        XCTAssertEqual(stats.p50Ms, 3.0, accuracy: 0.01)
+        XCTAssertEqual(stats.p95Ms, 50.0, accuracy: 0.01)
+        XCTAssertEqual(stats.maxMs, 50.0, accuracy: 0.01)
+
+        // 2) 同一 begin/end 配对记录毫秒耗时；未结束 interval 不入账；重复 end 幂等不重复记录。
+        WorkspaceSwipeSignpost.resetCounters()
+        let seqBefore = WorkspaceSwipeSignpost.snapshot().resetSequence
+        let pendingToken = WorkspaceSwipeSignpost.beginPagerDrag(fromID: "perf-ws-00", browseScope: "codex")
+        let measuredToken = WorkspaceSwipeSignpost.beginPageAction(action: .singleSwipe, pageState: .cold)
+        XCTAssertNil(WorkspaceSwipeSignpost.snapshot().intervalDurationsByKind[WorkspaceSwipeSignpost.Name.pageAction])
+        try await Task.sleep(for: .milliseconds(12))
+        WorkspaceSwipeSignpost.endPageAction(measuredToken)
+        WorkspaceSwipeSignpost.endPageAction(measuredToken)
+
+        let mid = WorkspaceSwipeSignpost.snapshot()
+        let actionStats = try XCTUnwrap(mid.intervalDurationsByKind[WorkspaceSwipeSignpost.Name.pageAction])
+        XCTAssertEqual(actionStats.count, 1, "重复 end 不得重复记录耗时样本")
+        XCTAssertGreaterThanOrEqual(actionStats.maxMs, 5.0)
+        XCTAssertEqual(actionStats.p50Ms, actionStats.maxMs, accuracy: 0.01)
+        XCTAssertEqual(actionStats.p95Ms, actionStats.maxMs, accuracy: 0.01)
+        XCTAssertNil(mid.intervalDurationsByKind[WorkspaceSwipeSignpost.Name.pagerDrag], "未结束 interval 不得进入耗时统计")
+
+        // 3) resetCounters 递增 resetSequence 并清空耗时；reset 前的旧 token 事后 end 不得污染新一轮。
+        WorkspaceSwipeSignpost.resetCounters()
+        WorkspaceSwipeSignpost.endPagerDrag(pendingToken, toID: "perf-ws-01", pagesCrossed: 1)
+        let afterReset = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(afterReset.resetSequence, seqBefore + 1)
+        XCTAssertTrue(afterReset.intervalDurationsByKind.isEmpty)
+        XCTAssertEqual(afterReset.activeIntervalCount, 0)
+    }
 #endif
 }

@@ -1506,13 +1506,19 @@ struct WorkspaceRootView: View {
             remoteHasMore: pageState.hasMore
         ) {
             do {
-                let page = try await sessionStore.workspaceRuntimeSessionsPage(
-                    projectID: project.id,
-                    runtimeProvider: presentationKey.runtimeProvider,
-                    cursor: pageState.nextCursor,
-                    limit: SessionStore.expandedSessionPageLimit,
-                    excludingListableSessionIDs: Set(pageState.sessions.map(\.id))
+                let loadMoreContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    workspaceID: project.id, runtime: presentationKey.runtimeProvider,
+                    mode: .single, pageIndex: pageState.observedNextPageIndex, isRetry: false
                 )
+                let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(loadMoreContext) {
+                    try await sessionStore.workspaceRuntimeSessionsPage(
+                        projectID: project.id,
+                        runtimeProvider: presentationKey.runtimeProvider,
+                        cursor: pageState.nextCursor,
+                        limit: SessionStore.expandedSessionPageLimit,
+                        excludingListableSessionIDs: Set(pageState.sessions.map(\.id))
+                    )
+                }
                 pageState.append(page)
                 runtimeSessionPagesByKey[presentationKey] = pageState
                 sessionLoadStates[presentationKey] = .loaded

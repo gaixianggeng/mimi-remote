@@ -66,7 +66,17 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
     var nextCursor: String?
     var hasMore = false
     var hasLoadedFirstPage = false
+    /// 仅观测：下一次单运行时「显示更多」的起始页索引（同页重试不递增，不参与业务判等）。
+    var observedNextPageIndex = 0
     private var canonicalSessionIDsBeforeFirstPage: Set<SessionID> = []
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessions == rhs.sessions
+            && lhs.nextCursor == rhs.nextCursor
+            && lhs.hasMore == rhs.hasMore
+            && lhs.hasLoadedFirstPage == rhs.hasLoadedFirstPage
+            && lhs.canonicalSessionIDsBeforeFirstPage == rhs.canonicalSessionIDsBeforeFirstPage
+    }
 
     mutating func replace(
         with page: SessionsPage,
@@ -77,6 +87,12 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
         hasMore = page.hasMore
         hasLoadedFirstPage = true
         canonicalSessionIDsBeforeFirstPage = canonicalSessionIDsBeforeLoad
+        let disposition = SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: false)
+        if case .samePageRetry = disposition {
+            observedNextPageIndex = 0
+        } else {
+            observedNextPageIndex = 1
+        }
     }
 
     mutating func append(_ page: SessionsPage) {
@@ -84,6 +100,11 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
         nextCursor = page.nextCursor
         hasMore = page.hasMore
         hasLoadedFirstPage = true
+        let disposition = SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: false)
+        if case .samePageRetry = disposition {
+            return
+        }
+        observedNextPageIndex &+= 1
     }
 
     func reconciledSessions(with canonicalSessions: [AgentSession]) -> [AgentSession] {

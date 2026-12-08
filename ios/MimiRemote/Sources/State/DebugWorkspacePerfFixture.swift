@@ -1,11 +1,12 @@
 #if DEBUG
 import Foundation
 import os
+import QuartzCore
 import SwiftUI
 
 /// 离线性能夹具启动参数解析（仅 `DEBUG` 生效，不进入 Release 行为）。
+/// 注：界面单运行时 / 「全部」浏览模式由 `-workspace.defaultShowAllRuntimes 1|0` 控制。
 struct DebugWorkspacePerfLaunchOptions: Equatable, Sendable {
-    var mode: WorkspaceSwipeSignpost.BrowseMode = .single
     var pageState: WorkspaceSwipeSignpost.PageState = .cold
     var backgroundStreaming: Bool = false
     var streamIntervalMilliseconds: Int = 35
@@ -20,14 +21,6 @@ struct DebugWorkspacePerfLaunchOptions: Equatable, Sendable {
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> DebugWorkspacePerfLaunchOptions {
         var options = DebugWorkspacePerfLaunchOptions()
-        // 界面单运行时/「全部」模式由 `-workspace.defaultShowAllRuntimes 1|0` 控制；
-        // `--debug-perf-mode` 仅作夹具元数据标签，未显式传入时回退同步当前 UserDefaults 值（不写入持久化偏好）。
-        if let rawMode = value(named: "--debug-perf-mode", in: arguments)
-            ?? environment["MIMI_DEBUG_PERF_MODE"] {
-            options.mode = rawMode.lowercased() == "all" ? .all : .single
-        } else if UserDefaults.standard.bool(forKey: WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey) {
-            options.mode = .all
-        }
         let rawPageState = value(named: "--debug-perf-page-state", in: arguments)
             ?? environment["MIMI_DEBUG_PERF_PAGE_STATE"]
         if rawPageState?.lowercased() == "warm" {
@@ -213,6 +206,184 @@ final class DebugWorkspacePerfEventStreamDriver {
     }
 }
 
+/// 仅 `#if DEBUG` 的 `CADisplayLink` 帧间隔与 Hitch 采样器：
+/// 仅在高频埋点 A/B 对照用例的测量窗口内通过探针显式启停，独立于 `WorkspaceSwipeSignpost` 内存计数器，
+/// 使关闭计数器（`--debug-perf-counters-off`）时两侧仍以一致开销产出数值型帧指标。
+@MainActor
+final class DebugWorkspacePerfFrameSampler {
+    struct Summary: Codable, Equatable, Sendable {
+        var frameCount: Int = 0
+        var expectedFrameMs: Double = 0
+        var p50Ms: Double = 0
+        var p95Ms: Double = 0
+        var maxMs: Double = 0
+        /// 帧间隔超过期望帧间隔 1.5 倍的帧数。
+        var hitchCount: Int = 0
+        /// 超出期望帧间隔部分的累计耗时（ms）。
+        var hitchTotalMs: Double = 0
+        /// 折算每 1 秒采样时长内的 hitch 耗时（ms/s）。
+        var hitchTimeRatioMsPerSec: Double = 0
+        var sampleDurationMs: Double = 0
+
+        func encodedJSON() -> String {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            guard let data = try? encoder.encode(self),
+                  let text = String(data: data, encoding: .utf8) else {
+                return "{}"
+            }
+            return text
+        }
+    }
+
+    private final class DisplayLinkBox: @unchecked Sendable {
+        private let link: CADisplayLink
+
+        init(_ link: CADisplayLink) {
+            self.link = link
+        }
+
+        func invalidate() {
+            link.invalidate()
+        }
+    }
+
+    private final class TargetProxy: NSObject {
+        weak var owner: DebugWorkspacePerfFrameSampler?
+
+        init(owner: DebugWorkspacePerfFrameSampler) {
+            self.owner = owner
+        }
+
+        @objc func onDisplayLink(_ link: CADisplayLink) {
+            MainActor.assumeIsolated {
+                owner?.handleTick(link)
+            }
+        }
+    }
+
+    private nonisolated static let fallbackExpectedFrameMs: Double = 1000.0 / 60.0
+    private nonisolated static let minClampedExpectedMs: Double = 4.0
+    private nonisolated static let maxClampedExpectedMs: Double = 34.0
+    private nonisolated static let hitchMultiplier: Double = 1.5
+
+    private let cleanupLock = OSAllocatedUnfairLock<DisplayLinkBox?>(initialState: nil)
+    private var displayLink: CADisplayLink?
+    private var previousTimestamp: CFTimeInterval?
+    private var intervalsMs: [Double] = []
+    private var expectedIntervalsMs: [Double] = []
+
+    deinit {
+        let box = cleanupLock.withLock { current -> DisplayLinkBox? in
+            let previous = current
+            current = nil
+            return previous
+        }
+        box?.invalidate()
+    }
+
+    func start() {
+        invalidateLink()
+        previousTimestamp = nil
+        intervalsMs.removeAll(keepingCapacity: true)
+        expectedIntervalsMs.removeAll(keepingCapacity: true)
+        let proxy = TargetProxy(owner: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(TargetProxy.onDisplayLink(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        let box = DisplayLinkBox(link)
+        cleanupLock.withLock { $0 = box }
+    }
+
+    @discardableResult
+    func stop() -> Summary {
+        invalidateLink()
+        let summary = Self.summarize(
+            intervalsMs: intervalsMs,
+            expectedIntervalsMs: expectedIntervalsMs
+        )
+        previousTimestamp = nil
+        return summary
+    }
+
+    private func invalidateLink() {
+        let link = displayLink
+        displayLink = nil
+        cleanupLock.withLock { $0 = nil }
+        link?.invalidate()
+    }
+
+    private func handleTick(_ link: CADisplayLink) {
+        let now = link.timestamp
+        if let prev = previousTimestamp, now > prev {
+            intervalsMs.append((now - prev) * 1000.0)
+            let rawExpected = link.targetTimestamp > now
+                ? (link.targetTimestamp - now) * 1000.0
+                : Self.fallbackExpectedFrameMs
+            expectedIntervalsMs.append(Self.clampedExpected(rawExpected))
+        }
+        previousTimestamp = now
+    }
+
+    nonisolated static func summarize(
+        intervalsMs: [Double],
+        expectedIntervalsMs: [Double]
+    ) -> Summary {
+        let validIntervals = intervalsMs.filter { $0.isFinite && $0 > 0 }
+        guard !validIntervals.isEmpty else {
+            return Summary()
+        }
+        let sorted = validIntervals.sorted()
+        let clampedExpectedList = expectedIntervalsMs
+            .filter { $0.isFinite && $0 > 0 }
+            .map(clampedExpected)
+        let sortedExpected = clampedExpectedList.sorted()
+        let medianExpected = sortedExpected.isEmpty
+            ? fallbackExpectedFrameMs
+            : nearestRankPercentile(sortedExpected, percentile: 0.50)
+
+        var hitchCount = 0
+        var hitchTotalMs = 0.0
+        for (index, interval) in validIntervals.enumerated() {
+            let expected = index < clampedExpectedList.count
+                ? clampedExpectedList[index]
+                : medianExpected
+            if interval > expected * hitchMultiplier {
+                hitchCount &+= 1
+                hitchTotalMs += (interval - expected)
+            }
+        }
+        let durationMs = validIntervals.reduce(0, +)
+        let htr = durationMs > 0 ? (hitchTotalMs / (durationMs / 1000.0)) : 0
+        return Summary(
+            frameCount: validIntervals.count,
+            expectedFrameMs: rounded2(medianExpected),
+            p50Ms: rounded2(nearestRankPercentile(sorted, percentile: 0.50)),
+            p95Ms: rounded2(nearestRankPercentile(sorted, percentile: 0.95)),
+            maxMs: rounded2(sorted.last ?? 0),
+            hitchCount: hitchCount,
+            hitchTotalMs: rounded2(hitchTotalMs),
+            hitchTimeRatioMsPerSec: rounded2(htr),
+            sampleDurationMs: rounded2(durationMs)
+        )
+    }
+
+    private nonisolated static func clampedExpected(_ rawMs: Double) -> Double {
+        max(minClampedExpectedMs, min(maxClampedExpectedMs, rawMs))
+    }
+
+    private nonisolated static func nearestRankPercentile(_ sorted: [Double], percentile: Double) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        let rank = Int(ceil(percentile * Double(sorted.count))) - 1
+        let clampedIndex = max(0, min(sorted.count - 1, rank))
+        return sorted[clampedIndex]
+    }
+
+    private nonisolated static func rounded2(_ value: Double) -> Double {
+        (value * 100.0).rounded() / 100.0
+    }
+}
+
 /// 离线性能夹具宿主：隔离 `SessionStore` 与可控 `DebugWorkspacePerfAPIClient`，支持每轮冷/热复位。
 @MainActor
 final class DebugWorkspacePerfFixtureHost: ObservableObject {
@@ -223,9 +394,11 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
     let logStore: LogStore
     let contextStore: SessionContextStore
     let eventDriver = DebugWorkspacePerfEventStreamDriver()
+    let frameSampler = DebugWorkspacePerfFrameSampler()
 
     @Published private(set) var resetGeneration = UUID()
     @Published private(set) var snapshotJSON = "{}"
+    @Published private(set) var frameMetricsJSON = "{}"
     @Published private(set) var isBackgroundStreaming = false
     @Published private(set) var isHarnessEnabled = false
     private var activeActionToken: WorkspaceSwipeSignpost.IntervalToken?
@@ -380,7 +553,17 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
         }
     }
 
+    func startFrameSampling() {
+        frameMetricsJSON = "{}"
+        frameSampler.start()
+    }
+
+    func stopFrameSampling() {
+        frameMetricsJSON = frameSampler.stop().encodedJSON()
+    }
+
     func teardown() {
+        frameSampler.stop()
         endPageActionIfNeeded()
         eventDriver.stopAll()
     }
@@ -420,9 +603,9 @@ struct DebugWorkspacePerfFixtureView: View {
 
     /// 独立于 `UnifiedWorkbenchShell` 底部的低对比探针条（仅 DEBUG 离线夹具使用），
     /// 避免在 `ZStack` 中与浮动侧栏底部交互式玻璃胶囊（`sidebar.devices` / `sidebar.me`）重叠导致点击被拦截。
-    /// 4 类动作各自拥有独立 `actionBegin.*` 按钮，避免单滑/首次进入/静置误标为 `continuous_swipe`。
+    /// 4 类动作各自拥有独立 `actionBegin.*` 按钮，另附 `frameSampleStart/Stop` 仅用于高频对照窗口帧采样。
     private var probeOverlay: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 3) {
             probeButton("perf.fixture.refreshSnapshot") { host.refreshSnapshot() }
             probeButton("perf.fixture.resetCounters") { host.resetCounters() }
             probeButton("perf.fixture.resetCold") { host.resetCold() }
@@ -433,6 +616,8 @@ struct DebugWorkspacePerfFixtureView: View {
             probeButton("perf.fixture.actionBegin.continuousSwipe") { host.beginPageAction(.continuousSwipe) }
             probeButton("perf.fixture.actionBegin.idleHold") { host.beginPageAction(.idleHold) }
             probeButton("perf.fixture.actionEnd") { host.endPageActionIfNeeded() }
+            probeButton("perf.fixture.frameSampleStart") { host.startFrameSampling() }
+            probeButton("perf.fixture.frameSampleStop") { host.stopFrameSampling() }
 
             Text("\(host.snapshotJSON)")
                 .font(.system(size: 1))
@@ -442,8 +627,17 @@ struct DebugWorkspacePerfFixtureView: View {
                 .accessibilityLabel("\(host.snapshotJSON)")
                 .accessibilityValue("\(host.snapshotJSON)")
                 .accessibilityIdentifier("perf.fixture.snapshot")
+
+            Text("\(host.frameMetricsJSON)")
+                .font(.system(size: 1))
+                .opacity(0.02)
+                .frame(width: 2, height: 2)
+                .allowsHitTesting(false)
+                .accessibilityLabel("\(host.frameMetricsJSON)")
+                .accessibilityValue("\(host.frameMetricsJSON)")
+                .accessibilityIdentifier("perf.fixture.frameMetrics")
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 6)
         .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .center)
         .background(.background)
@@ -454,7 +648,7 @@ struct DebugWorkspacePerfFixtureView: View {
         Button(action: action) {
             RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .fill(Color.primary.opacity(0.08))
-                .frame(width: 32, height: 28)
+                .frame(width: 26, height: 28)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

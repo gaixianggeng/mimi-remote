@@ -2566,8 +2566,10 @@ extension SessionStore {
                 listableSessionIDs.insert(session.id)
             }
         }
-        // 延续上层传入的跨批次页索引（如「全部」模式续页），避免每次重入都从第 0 页重新编号。
+        // 延续上层传入的跨批次页索引（如单运行时「显示更多」与「全部」模式续页），避免每次重入都从第 0 页重新编号；
+        // `observedAdvancedPages` 仅在非 `.samePageRetry` 时递增，不改变业务 `pagesScanned`。
         let basePageIndex = WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? 0
+        var observedAdvancedPages = 0
         var pagesScanned = 0
         var lastPage = SessionsPage(sessions: [])
         var collectedRawSortEvidence: [SessionID: RawSortEvidence] = [:]
@@ -2605,7 +2607,7 @@ extension SessionStore {
             let pageContext = WorkspaceSwipeSignpost.derivedRPCContext(
                 workspaceID: workspace.id,
                 runtime: runtimeProvider,
-                pageIndex: basePageIndex + pagesScanned
+                pageIndex: basePageIndex + observedAdvancedPages
             )
             let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(pageContext) {
                 try await client.sessionsPage(
@@ -2637,6 +2639,11 @@ extension SessionStore {
                 from: page.listMeta,
                 isControlledGlobal: false
             )
+            if case .samePageRetry = pageDisposition {
+                // 同页重试不推进观测页索引。
+            } else {
+                observedAdvancedPages += 1
+            }
             let pageIntegrity = SessionListMeta.resolvedIntegrity(
                 from: page.listMeta,
                 runtimeProvider: runtimeProvider,

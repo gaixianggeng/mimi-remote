@@ -9,7 +9,7 @@
 | **目标设备** | 严格固定 **`iPad Pro 13-inch (M5)` Simulator**（设备忙时等待租约，禁止回退其他机型；显式 iPhone 布局兼容按需用 `iPhone 17 Pro`） | 可达 iOS / iPadOS 真机：**120Hz ProMotion 真机（A–C 组）为必测回填项**；**60Hz 真机（D 组 / D1）为可选补测**（无可用 60Hz 真机时在状态栏标注「未测（无 60Hz 设备）」，不阻塞门禁） |
 | **构建与 Scheme** | 单测：`MimiRemote`（Debug）；UI 性能测试：`MimiRemotePhysicalUITests`（Debug） | `Release` / `Profile`（`-O`） |
 | **数据夹具** | `#if DEBUG` 离线可控夹具（`--debug-seed-perf-workspace-ui`，12 工作区 × 30 会话，含可控分页响应与连续事件流，不连外网） | 可复跑受控测试主机（非生产目录，12 工作区 × 30 会话，含子会话、多运行时、1 个非 Git 目录，每轮前复位） |
-| **采集职责** | 断言实际切页数、每轮复位、body 与分层网络/取消计数、signpost 配对、滚动帧/hitch 与结构回归 | 权威采集 HTR、帧耗时（Commit vs Render/GPU）、CPU、唤醒频次、Energy Impact（拔充电线）、热状态、实际 RPC 与 Offscreen Yellow |
+| **采集职责** | 断言实际切页数、每轮复位、body 与分层网络/取消事件计数、signpost 配对、滚动帧/hitch（含 Debug `CADisplayLink` 采样）与结构回归 | 权威采集 HTR、帧耗时（Commit vs Render/GPU）、CPU、唤醒频次、Energy Impact（拔充电线）、热状态、实际 RPC 与 Offscreen Yellow |
 
 > **收益对比口径**：所有行为优化 PR 均受 PR-1 必测基线门槛约束。**单个 PR 的收益用该 PR 的直接前后版本衡量，`PR-1` 基线用于观察累计变化。**
 
@@ -29,12 +29,12 @@
   - `--debug-perf-counters` / `MIMI_PERF_COUNTERS=1`（仅 `DEBUG`，开启内存计数器快照）；`--debug-perf-counters-off` / `MIMI_PERF_COUNTERS=0`（关闭）
   - 启用 `--debug-seed-perf-workspace-ui` 时默认同时开启两者（除非显式传入 `*-off`）。
 
-### 2.2 14 个 Signpost 名称与网络/取消口径
+### 2.2 14 个 Signpost 名称与网络/取消事件口径
 
 | Signpost 名称 | 类型 | 埋点位置（相对路径） | 说明 |
 | --- | --- | --- | --- |
-| `workspace_page_action` | Interval（独立 ID） | `WorkspaceSwipeSignpost.beginPageAction` / `endPageAction` / `withPageAction`（Release 真机与 Debug 夹具共用）及 `DebugWorkspacePerfFixture` 分动作探针 | `action=first_enter\|single_swipe\|continuous_swipe\|idle_hold`, `pageState`, `bgStream`, `harness` |
-| `workspace_pager_drag` | Interval（独立 ID） | `WorkspaceRootView.swift`（`onScrollPhaseChange` / `onDisappear`）+ `WorkspacePagerDragSignpostTracker` | `.tracking`/`.interacting` 开始，`.idle` 或离开结束；松手减速缺 `.idle` `600ms` 收口，手指静止看门狗为 `8s` 极端兜底且恢复移动时自动补开新配对 interval |
+| `workspace_page_action` | Interval（独立 ID） | `WorkspaceSwipeSignpost.beginPageAction` / `endPageAction` / `withPageAction` 与 `DebugWorkspacePerfFixture` 分动作探针 | `action=first_enter\|single_swipe\|continuous_swipe\|idle_hold`, `pageState`, `bgStream`, `harness`。**注：该 API 尚未接入生产业务路径，当前仅 `#if DEBUG` 夹具与测试调用；真机路径的自动动作标注需后续 PR 按需接入。** |
+| `workspace_pager_drag` | Interval（独立 ID） | `WorkspaceRootView.swift`（`onScrollPhaseChange` / `onDisappear`）+ `WorkspacePagerDragSignpostTracker` | `.tracking`/`.interacting` 开始，`.idle` 或离开结束；松手减速缺 `.idle` `600ms` 收口，手指静止看门狗为 `8s` 极端兜底（详见 §2.3） |
 | `workspace_pager_geometry_tick` | Event（高频门控） | `WorkspaceStripPresentation.swift` | 实际写入 `pagePosition` 时 |
 | `workspace_selection_commit` | Event | `WorkspaceRootView.swift`（`onChange(of: selectedWorkspaceID)`） | `prevID`, `nextID`, `source=swipe\|tap\|restore`, `scrollPhase` |
 | `workspace_root_body` | Interval（高频门控，独立 ID） | `WorkspaceRootView.swift`（`body`） | `projectCount`, `isAll` |
@@ -42,17 +42,26 @@
 | `workspace_detail_grouping` | Interval（独立 ID） | `WorkspaceDetailView.swift` | `count`, `sections` |
 | `workspace_session_refresh_logical` | Interval（独立 ID） | `WorkspaceRootView.swift`、`WorkspaceMergedSessionCoordinator.swift` | **第 1 层：逻辑刷新**；`outcome=ok\|partial\|failed\|cancelled\|skipped\|superseded`（「全部」模式按波次真实成败与取消/换代原因区分） |
 | `workspace_session_refresh_attempt` | Interval / Event（独立 ID） | `WorkspaceMergedSessionCoordinator.swift`（`pumpPages`）、`SessionStoreWorkspaceRuntimePagination.swift`、`SessionStoreHistory.swift` | **第 2 层：请求尝试、重试上下文与复用命中**（`shared_inflight` / `larger_inflight` 在**加入共享请求 `await` 之前**即记录；`cache` / `stale_cache`），**不计入实发 RPC** |
-| `workspace_session_rpc` | Interval（独立 ID） | `CodexAppServerTransport.swift`（`encoder.encode` 成功之后、`transport.send` 调用点）、`HarnessTransport.swift`（`session.data(for:)`）、离线夹具 `DebugWorkspacePerfAPIClient` | **第 3 层：真实发送点实发 RPC**（编码失败不计入；后台全局/重授权/搜索均带真实 `runtime` 与跨批次延续的 `pageIndex`；`outcome=ok\|local_wait_cancelled\|transport_cancelled\|rate_limited\|err`） |
-| `workspace_session_cancel` | Event | `WorkspaceRootView.swift`、`WorkspaceSessionPresentation.swift`、`WorkspaceMergedSessionCoordinator.swift`、`SessionStoreHistory.swift`、`CodexAppServerTransport.swift`、`HarnessTransport.swift` | **三类取消口径**：`layer=page_task`（任务取消及发送前/响应后取消检查 `cancelled_before_send`/`cancelled_after_response`）、`layer=local_wait`（Codex `cancelPendingRequest` 仅移除本地 pending 并恢复等待者，未中止底层发送）、`layer=transport`（真正中止底层传输） |
+| `workspace_session_rpc` | Interval（独立 ID） | `CodexAppServerTransport.swift`（`encoder.encode` 成功之后、`transport.send` 调用点）、`HarnessTransport.swift`（`session.data(for:)`）、离线夹具 `DebugWorkspacePerfAPIClient` | **第 3 层：真实发送点实发 RPC**（编码失败不计入；后台全局/重授权/搜索均带真实 `runtime` 与跨批次 `pageIndex`；单运行时「显示更多」与「全部」模式续页均在**同页重试时不递增页索引**；`outcome=ok\|local_wait_cancelled\|transport_cancelled\|rate_limited\|err`） |
+| `workspace_session_cancel` | Event | `WorkspaceRootView.swift`、`WorkspaceSessionPresentation.swift`、`WorkspaceMergedSessionCoordinator.swift`、`SessionStoreHistory.swift`、`CodexAppServerTransport.swift`、`HarnessTransport.swift` | **三类取消事件数（非去重任务数）**：`layer=page_task`（owner/协调器取消及下游发送前/响应后取消检查 `cancelled_before_send`/`cancelled_after_response`）、`layer=local_wait`（Codex `cancelPendingRequest` 仅移除本地 pending 并恢复等待者，未中止底层发送）、`layer=transport`（真正中止底层传输） |
 | `workspace_git_summary_batch` | Interval（独立 ID） | `WorkspaceGitStore.swift` | `inputCount`, `dedupedCount`, `fetchedCount`, `skippedTTLCount`, `force` |
 | `session_store_index_rebuild` | Interval（独立 ID） | `SessionStoreHistory.swift`（`rebuildSessionIndexes`） | `sessionCount`, `trigger` |
 | `harness_poll_wakeup` | Event（高频门控） | `HarnessSessionWebSocketClient.swift`、`HarnessHostEventObserver.swift` | `stream=follow_batch\|follow_next\|events` |
+
+### 2.3 观测口径与已知限制
+
+- **取消计数为「取消事件数」（非去重任务数）**：快照中的 `cancelPageTaskCount`（别名 `cancelPageTaskEventCount`）、`cancelLocalWaitCount`（别名 `cancelLocalWaitEventCount`）与 `cancelTransportCount`（别名 `cancelTransportEventCount`）统计的是 `workspace_session_cancel` **事件发生次数**。同一被取消任务在 owner 取消时记 1 次，下游分页循环在发送前或收到响应后观察到 `Task.isCancelled` 时可能再记 1 次（无跨层任务 ID 去重），因此 `page_task` 事件数可能大于被取消的任务个数；做前后版本对比时须按同口径比较事件数。
+- **拖动看门狗 `8s` 拆分说明**：`WorkspacePagerDragSignpostTracker` 在 `.tracking` / `.interacting` 相位保留 `8s` 静止兜底看门狗（松手 `.decelerating` / `.animating` 为 `600ms`）。若用户手指按住静止超过 `8s` 后再继续拖动，首段 `workspace_pager_drag` interval 会在第 `8s` 被兜底结束，恢复移动时会自动补开一个新的独立 `workspace_pager_drag` interval（两段均严格成对结束）。超长停顿手势可能被拆成两段，基线对比时需注意。
+- **分页页索引口径**：
+  - 单运行时「显示更多」通过 `WorkspaceRuntimeSessionPageState.observedNextPageIndex`（仅观测字段，不参与业务判等）传递起始页索引，按成功推进的逻辑续页批次递增（`0` → `1` → `2`），`.samePageRetry` 不递增；单次分页循环内 `observedAdvancedPages` 同样跳过 `.samePageRetry`。
+  - 「全部」模式通过 `WorkspaceMergedSessionEngine.StreamState.observedPageIndex`（仅观测字段，保留业务 `rpcCount` 原语义）传递页索引，`.advance`（及推进游标的 `.unverifiedGlobalDisposition`）递增，`.samePageRetry` 不递增。
+- **`workspace_page_action` 覆盖范围**：`withPageAction` / `beginPageAction` / `endPageAction` 当前尚未接入生产路径，仅由 `#if DEBUG` 离线夹具与测试使用；真机采集需后续 PR 接入或直接在 Instruments 中以 `workspace_pager_drag`、`workspace_selection_commit`、`workspace_session_refresh_logical` 划分窗口。
 
 ## 3. `#if DEBUG` 离线可控夹具参数
 
 `--debug-seed-perf-workspace-ui` 挂载 `DebugWorkspacePerfFixtureView`（通过 `VStack(spacing: 0)` 包裹真实 `UnifiedWorkbenchShell` 与独立居中底栏探针条，不与侧栏交互式玻璃胶囊或 `+` 按钮重叠），注入合成 12 工作区 × 30 会话（第 12 个工作区固定为非 Git 目录），通过 `DebugWorkspacePerfAPIClient` 与 `DebugWorkspacePerfEventStreamDriver` 提供**可控分页响应**与**连续事件流**（不连外部网络）：
 
-- `-workspace.defaultShowAllRuntimes 1|0`：**实际控制界面单运行时 / 「全部」浏览模式的启动参数**（`UserDefaults` volatile `NSArgumentDomain`，不污染持久偏好）；`--debug-perf-mode=single|all` 仅作夹具元数据标签（未显式传入时回退读取前者）
+- `-workspace.defaultShowAllRuntimes 1|0`：控制界面单运行时 / 「全部」浏览模式（`UserDefaults` volatile `NSArgumentDomain`，不污染持久偏好）
 - `-workspace.enabledRuntimes codex,claude,deepseek` / `-workspace.preferredRuntime codex`：指定启用与首选运行时
 - `--debug-perf-page-state=cold|warm`：冷页或热页预填充（默认 `cold`）
 - `--debug-perf-page-delay-ms=<ms>`：模拟分页网络往返延迟（默认 `35`）
@@ -63,23 +72,23 @@
 - `--debug-perf-harness` / `--debug-perf-harness-interval-ms=<ms>`：启用 `deepseek` 可用性并模拟 `harness_poll_wakeup(stream=events)`
 - `--debug-perf-auto-first-enter-action`：在夹具初始化时自动开启 `workspace_page_action(action=first_enter)`，用于完整覆盖冷启动首次进入
 
-探针条提供 4 个分动作开启按钮（`perf.fixture.actionBegin.firstEnter`、`singleSwipe`、`continuousSwipe`、`idleHold`）与统一结束按钮（`perf.fixture.actionEnd`）。
+探针条提供 4 个分动作开启按钮（`perf.fixture.actionBegin.firstEnter`、`singleSwipe`、`continuousSwipe`、`idleHold`）、统一结束按钮（`perf.fixture.actionEnd`），以及仅用于高频对照窗口的 `CADisplayLink` 帧间隔采样启停按钮（`perf.fixture.frameSampleStart` / `frameSampleStop`，输出至独立无障碍节点 `perf.fixture.frameMetrics`，不受 `--debug-perf-counters-off` 影响）。
 
 ## 4. 运行命令与用例清单（固定 `iPad Pro 13-inch (M5)`）
 
 诊断单元测试位于整类 `MimiRemoteTests/WorkspaceSwipePerfDiagnosticsTests`（已登记在 `scripts/test-conversation-regressions.sh`；直接依赖 `#if DEBUG` 夹具与内存计数器的用例受 `#if DEBUG` 保护，Release 编译测试 target 不缺类型）。
 
-UI 性能测试位于 `MimiRemoteUITests/WorkspaceSwipePerformanceUITests`（每个测试方法最多记录 1 组 XCTest metrics；单滑、连滑与高频开销对照均使用 `invocationOptions = [.manuallyStart, .manuallyStop]` 将复位、探针与静置等待移出计时窗口）：
+UI 性能测试位于 `MimiRemoteUITests/WorkspaceSwipePerformanceUITests`（每个测试方法最多记录 1 组 XCTest metrics；计时用例均使用 `invocationOptions = [.manuallyStart, .manuallyStop]`）：
 
-- `testFirstEnterWorkspacesCold`（首次进入 · 冷页，`action=first_enter`）
-- `testSingleSwipeSingleRuntimeCold` / `testSingleSwipeSingleRuntimeWarm`（单运行时单滑 · 冷/热，`action=single_swipe`）
-- `testSingleSwipeAllModeCold` / `testSingleSwipeAllModeWarm`（「全部」模式单滑 · 冷/热，`action=single_swipe`）
+- `testFirstEnterWorkspacesCold`（首次进入 · 冷页，`action=first_enter`，在 `stopMeasuring()` 之前完成 `actionEnd` 以保证完整配对落入 `XCTOSSignpostMetric` 采样窗口）
+- `testSingleSwipeSingleRuntimeCold` / `testSingleSwipeSingleRuntimeWarm`（单运行时单滑 · 冷/热，`action=single_swipe`；仅手势在计时窗口内）
+- `testSingleSwipeAllModeCold` / `testSingleSwipeAllModeWarm`（「全部」模式单滑 · 冷/热，`action=single_swipe`；仅手势在计时窗口内）
 - `testContinuousSwipeSingleRuntimeQuiet`（E1：单运行时连滑 · 静息，`action=continuous_swipe`）
 - `testContinuousSwipeSingleRuntimeBackgroundStreaming`（E3：单运行时连滑 · 后台连续事件流，同口径 XCTest 计时，`action=continuous_swipe`）
 - `testContinuousSwipeAllModeQuiet`（E2：「全部」模式连滑 · 静息，`action=continuous_swipe`）
 - `testIdleHoldWithHarnessToggle`（E1/E3：静置窗口 · Harness 关 vs 开，`action=idle_hold`）
 - `testChipTapImmediateSelection`（点击胶囊立即切换回归守门）
-- `testSignpostHighFrequencyOverheadOff` / `testSignpostHighFrequencyOverheadOn`（高频埋点 A/B 对照：两边均传 `--debug-perf-counters-off` 关闭 Debug 计数器，采集 `XCTClockMetric`、`XCTOSSignpostMetric.scrollingAndDecelerationMetric` 与 iOS 26+ `XCTHitchMetric`）
+- `testSignpostHighFrequencyOverheadOff` / `testSignpostHighFrequencyOverheadOn`（高频埋点 A/B 对照：两边均传 `--debug-perf-counters-off` 关闭 Debug 计数器，采集 `XCTClockMetric`、`XCTOSSignpostMetric.scrollingAndDecelerationMetric`、iOS 26+ `XCTHitchMetric` 与 `#if DEBUG` `CADisplayLink` 数值型帧间隔 / hitch 统计）
 
 ```bash
 # 仅构建测试产物
@@ -98,21 +107,31 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
   -only-testing:MimiRemoteUITests/WorkspaceSwipePerformanceUITests/testSingleSwipeSingleRuntimeCold
 ```
 
-每个 UI 测试都会将 `perf_snapshot_<场景>.json`（或高频对照 `*_summary`）与 XCTest metrics 写入 `.xcresult` 附件，便于直接回填下方基线表。
+每个 UI 测试都会将 `perf_snapshot_<场景>_exec<N>.json`（或静置场景 `perf_snapshot_idle_hold_*.json`）、排除首轮热身后的正式采样汇总 `perf_signpost_summary_<场景>_formal.json`（高频对照为 `perf_frame_sample_*.json`、`perf_frame_metrics_*_formal.json` 与 `*_summary`）与 XCTest metrics 写入 `.xcresult` 附件，便于回填下方基线表。
 
 ## 5. 真机 Release / Profile 采集要点
 
 1. 使用受控测试主机（勿填写或提交真实 IP、token、本机路径或真实会话 ID）。
-2. 构建 `Release` / `Profile` 配置（如需在真机 Trace 中观察高频事件，可在本地临时附加 `SWIFT_ACTIVE_COMPILATION_CONDITIONS="$(inherited) MIMI_PERF_SIGNPOST"` 并先做开启/关闭开销对照）；真机动作区间可通过 `WorkspaceSwipeSignpost.withPageAction(_:pageState:backgroundStreaming:harnessEnabled:body:)` 或 `beginPageAction` / `endPageAction` 标注。
-3. 按需挂载以下 Instruments 模板：
+2. 构建 `Release` / `Profile` 配置（如需在真机 Trace 中观察高频事件，可在本地临时附加 `SWIFT_ACTIVE_COMPILATION_CONDITIONS="$(inherited) MIMI_PERF_SIGNPOST"` 并先做开启/关闭开销对照）。
+3. `WorkspaceSwipeSignpost.withPageAction` / `beginPageAction` / `endPageAction` **尚未接入生产路径，当前仅 `#if DEBUG` 夹具/测试可用；真机采集的自动动作标注需后续 PR 接入**。当前真机手动采集请在 Instruments 中使用 `workspace_pager_drag`、`workspace_selection_commit` 与 `workspace_session_refresh_logical` 定位动作窗口。
+4. 按需挂载以下 Instruments 模板：
    - **Animation Hitches**（拆解 `Commit` vs `Render Server / GPU`）+ *Color Offscreen-Rendered Yellow*
    - **SwiftUI**（*View Body* 与 *View Properties*）
    - **Time Profiler**（`1ms` 采样，勾选 *Record Waiting Threads*）
    - **Energy Log**（拔充电线，无线/离线 Trace，连续滑 60s + 静置 60s）
    - **Network + os_signpost**（筛选 `category == "WorkspaceSwipe"`）
-4. 回填第 6 节基线表时，同步记录 iOS 版本、界面风格（`glass`/`classic`）、图标风格、Reduce Motion / Reduce Transparency 开关、总会话数 `M` 与子会话占比。
+5. 回填第 6 节基线表时，同步记录 iOS 版本、界面风格（`glass`/`classic`）、图标风格、Reduce Motion / Reduce Transparency 开关、总会话数 `M` 与子会话占比。
 
 ## 6. PR-1 基线回填表（对齐 PERF-PLAN-v3 §3.6）
+
+> **XCTest 迭代与采样口径说明**：XCTest `measure(metrics:options:)` 的 `iterationCount` **不包含首轮热身迭代**，因此测试块实际执行次数与探针附件次数通常为 `iterationCount + 1`（例如 `iterationCount = 3` 实际执行 `4` 次、`iterationCount = 2` 实际执行 `3` 次），首轮热身（`exec0`）不进入 XCTest 指标。**探针附件次数 ≠ XCTest 正式采样数**；下表中的 Clock、Signpost 与帧间隔统计**只取排除首轮热身后的正式采样**。取消列统一统计**取消事件数**（非去重任务数）。
+>
+> **E1–E3 Signpost 耗时 P50/P95 来源与字段口径**：
+> - 所有 E1–E3 用例在每轮开始均冷启动或调用 `resetCounters()` 清零（快照带递增字段 `resetSequence`），并在 `#if DEBUG` 计数器中基于同一 `begin`/`end` 配对的 `DispatchTime` 单调时钟差值记录每个已结束 interval 的毫秒耗时（**普通 Release 不编译该存储且零时钟开销**）。
+> - 单轮快照附件 `perf_snapshot_<场景>_exec<N>.json`（静置单次用例为 `perf_snapshot_idle_hold_*.json`）包含 `intervalDurationsByKind.<signpost名>.{count, p50Ms, p95Ms, maxMs}`（nearest-rank 百分位，单位 `ms`）。
+> - 多次迭代的 `measure` 用例另输出 `perf_signpost_summary_<场景>_formal.json`（含 `totalExecutions`、`warmupExecutionsDropped`、`formalIterationCount`、`formalExecIndices`、`perExecutionDurations` 与正式采样轮中位数 `medianIntervalDurationsByKind`），可直接排除 `exec0` 热身轮回填下表。
+> - 首次进入、单滑与连滑（单运行时静息 / 后台流式 / 「全部」模式）同时注册了 `XCTOSSignpostMetric`（`workspace_pager_drag`、`workspace_detail_projection`、`workspace_session_refresh_logical`；首次进入含 `workspace_page_action` 与 `workspace_session_refresh_logical`），每个测试方法仍仅记录 1 组 metrics。
+> - `workspace_selection_commit` 为瞬时 Event（无 interval 时长），选择提交关联的渲染与刷新耗时分别体现在 `workspace_root_body`、`workspace_detail_projection`、`workspace_session_refresh_logical` 与 `workspace_page_action`。
 
 ### 6.1 采集环境元数据
 
@@ -123,32 +142,34 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
 
 ### 6.2 模拟器 Debug 离线回归基线（M5，E1–E3 必测回填，非真机 GPU/发热口径）
 
-| 组别 | 负载维度 | 对应 UI 测试方法 | 实际切页校验 | Body 求值计数 | Clock / 帧 & Hitch 指标 | Signpost 耗时 P50/P95 | 逻辑刷新 / 复用 / 实发 RPC / 取消（`page_task`·`local_wait`·`transport`） | 内存增量 (`MB`) | 状态 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **E1** | 单运行时 · 冷 · 静息 · 首次进入 | `testFirstEnterWorkspacesCold` | 1（中位数，4 次） | 20 | Clock 8.49s；Hitch 未产出 | N/A（仅计数；P50/P95 待 Instruments） | 3 / 0 / 2 / 2·0·0 | 75.4 | 已回填（M5 模拟器 Debug） |
-| **E1** | 单运行时 · 冷 · 静息 · 单滑 | `testSingleSwipeSingleRuntimeCold` | 3（中位数，4 次） | 14 | Clock 1.84s；Scroll 1.42s；Hitch 未产出 | N/A（仅计数；P50/P95 待 Instruments） | 2 / 0 / 4 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
-| **E1** | 单运行时 · 热 · 静息 · 单滑 | `testSingleSwipeSingleRuntimeWarm` | 1（中位数，4 次） | 8 | Clock 1.90s；Scroll 1.42s；Hitch 未产出 | N/A（仅计数；P50/P95 待 Instruments） | 0 / 0 / 0 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
-| **E1** | 单运行时 · 冷 · 静息 · 连滑 5 页 | `testContinuousSwipeSingleRuntimeQuiet` | 7（中位数，3 次） | 38 | Clock 11.82s；Scroll 1.43s；Hitch 未产出 | N/A（仅计数；P50/P95 待 Instruments） | 6 / 0 / 12 / 0·0·0 | 12.6 | 已回填（M5 模拟器 Debug） |
-| **E1** | 单运行时 · 热 · 静息 · Harness 关 | `testIdleHoldWithHarnessToggle` (`off`) | N/A | 3 | N/A（静置窗口）；Hitch 未产出 | N/A（仅计数；P50/P95 待 Instruments） | 0 / 0 / 0 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
-| **E2** | 「全部」模式 · 冷 · 静息 · 单滑 | `testSingleSwipeAllModeCold` | 3（中位数，4 次） | 12.5 | Clock 1.83s；Scroll 1.42s；Hitch 未产出 | N/A（仅计数；P50/P95 待 Instruments） | 1 / 0 / 2 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
-| **E2** | 「全部」模式 · 热 · 静息 · 单滑 | `testSingleSwipeAllModeWarm` | 1（中位数，4 次） | 8 | Clock 1.92s；Scroll 1.42s；Hitch 未产出 | N/A（仅计数；P50/P95 待 Instruments） | 0 / 0 / 0 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
-| **E2** | 「全部」模式 · 冷 · 静息 · 连滑 5 页 | `testContinuousSwipeAllModeQuiet` | 7（中位数，3 次） | 36 | Clock 11.64s；Scroll 1.46s；Hitch 未产出 | N/A（仅计数；P50/P95 待 Instruments） | 5 / 0 / 10 / 0·0·0 | 9.3 | 已回填（M5 模拟器 Debug） |
-| **E3** | 单运行时 · 冷 · 后台流式 · 连滑 5 页 | `testContinuousSwipeSingleRuntimeBackgroundStreaming` | 7（中位数，3 次） | 61 | Clock 12.25s；Scroll 1.55s；Hitch 未产出 | N/A（仅计数；P50/P95 待 Instruments） | 6 / 0 / 12 / 0·0·0 | 14.5 | 已回填（M5 模拟器 Debug） |
-| **E3** | 单运行时 · 热 · 静息 · Harness 开 | `testIdleHoldWithHarnessToggle` (`on`) | N/A | 3 | N/A（静置窗口）；Hitch 未产出 | N/A（仅计数；P50/P95 待 Instruments） | 0 / 0 / 0 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
-| **E4**（可选） | `iPhone 17 Pro` 紧凑 `TabView` 布局 | 点胶囊 / 横滑视觉快照 | 按需 | 仅辅助 | 仅辅助 | 仅辅助 | 仅辅助 | N/A | 按需 |
+| 组别 | 负载维度 | 对应 UI 测试方法 | 正式采样 / 实际执行 | 实际切页校验 | Body 求值计数 | Clock / 帧 & Hitch 指标 | Signpost 耗时 P50/P95 | 逻辑刷新 / 复用 / 实发 RPC / **取消事件数**（`page_task`·`local_wait`·`transport`） | 内存增量 (`MB`) | 状态 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **E1** | 单运行时 · 冷 · 静息 · 首次进入 | `testFirstEnterWorkspacesCold` | `3 / 4` | 1 | 17 | Clock 11.39s；Hitch 见 6.3 | refresh 0.1/338.8；action 8243.5/8243.5 ms (P50/P95) | 3 / 0 / 2 / 2·0·0 | 75.6 | 已回填（M5 模拟器 Debug） |
+| **E1** | 单运行时 · 冷 · 静息 · 单滑 | `testSingleSwipeSingleRuntimeCold` | `3 / 4` | 3 | 14 | Clock 1.83s；Scroll 1.42s；Hitch 见 6.3 | drag 1416.9/1416.9；refresh 105.8/121.7；action 6599.6/6599.6 ms (P50/P95) | 2 / 0 / 4 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
+| **E1** | 单运行时 · 热 · 静息 · 单滑 | `testSingleSwipeSingleRuntimeWarm` | `3 / 4` | 1 | 8 | Clock 1.91s；Scroll 1.42s；Hitch 见 6.3 | drag 1416.4/1416.4；action 6899.8/6899.8 ms (P50/P95) | 0 / 0 / 0 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
+| **E1** | 单运行时 · 冷 · 静息 · 连滑 5 页 | `testContinuousSwipeSingleRuntimeQuiet` | `2 / 3` | 7 | 38 | Clock 11.89s；Scroll 1.43s；Hitch 见 6.3 | drag 1433.6/1450.2；refresh 301.8/323.9；action 19366.5/19366.5 ms (P50/P95) | 6 / 0 / 12 / 0·0·0 | 12.8 | 已回填（M5 模拟器 Debug） |
+| **E1** | 单运行时 · 热 · 静息 · Harness 关 | `testIdleHoldWithHarnessToggle` (`off`) | `1 / 1` | N/A | 3 | N/A（静置窗口）；Hitch 见 6.3 | action 2366.4/2366.4 ms (P50/P95) | 0 / 0 / 0 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
+| **E2** | 「全部」模式 · 冷 · 静息 · 单滑 | `testSingleSwipeAllModeCold` | `3 / 4` | 3 | 12 | Clock 1.84s；Scroll 1.42s；Hitch 见 6.3 | drag 1416.4/1416.4；refresh 197.6/197.6；action 6449.7/6449.7 ms (P50/P95) | 1 / 0 / 2 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
+| **E2** | 「全部」模式 · 热 · 静息 · 单滑 | `testSingleSwipeAllModeWarm` | `3 / 4` | 1 | 8 | Clock 1.94s；Scroll 1.43s；Hitch 见 6.3 | drag 1433.4/1433.4；action 6916.4/6916.4 ms (P50/P95) | 0 / 0 / 0 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
+| **E2** | 「全部」模式 · 冷 · 静息 · 连滑 5 页 | `testContinuousSwipeAllModeQuiet` | `2 / 3` | 7 | 39 | Clock 11.68s；Scroll 1.48s；Hitch 见 6.3 | drag 1457.8/1483.3；refresh 339.0/378.0；action 20766.3/20766.3 ms (P50/P95) | 5 / 0 / 10 / 0·0·0 | 15.3 | 已回填（M5 模拟器 Debug） |
+| **E3** | 单运行时 · 冷 · 后台流式 · 连滑 5 页 | `testContinuousSwipeSingleRuntimeBackgroundStreaming` | `2 / 3` | 7 | 67 | Clock 12.34s；Scroll 1.42s；Hitch 见 6.3 | drag 1433.9/1509.1；refresh 303.5/373.9；action 22872.5/22872.5 ms (P50/P95) | 6 / 0 / 12 / 0·0·0 | 14.2 | 已回填（M5 模拟器 Debug） |
+| **E3** | 单运行时 · 热 · 静息 · Harness 开 | `testIdleHoldWithHarnessToggle` (`on`) | `1 / 1` | N/A | 3 | N/A（静置窗口）；Hitch 见 6.3 | action 2349.7/2349.7 ms (P50/P95) | 0 / 0 / 0 / 0·0·0 | N/A | 已回填（M5 模拟器 Debug） |
+| **E4**（可选） | `iPhone 17 Pro` 紧凑 `TabView` 布局 | 点胶囊 / 横滑视觉快照 | 按需 | 按需 | 仅辅助 | 仅辅助 | 仅辅助 | 仅辅助 | N/A | 按需 |
 
-> 回填说明：数据取自同一提交上一次完整 M5 模拟器 UI 运行（12 项 UI 测试全部通过）的 `.xcresult` 附件与 metrics，多次迭代取中位数；模拟器未产出帧 / Hitch 数值，Signpost 耗时 P50/P95 需用 Instruments 采集，故这两列只作标注；“实际切页校验”为探针记录的选页提交次数，仅用于校验动作确实发生。这些数字是回归基线，不代表真机 GPU / 发热结论。
+> 回填说明：上表来自本提交上一次完整 M5 模拟器 UI 运行（全部用例通过）的 `.xcresult`：只取排除首轮热身后的正式采样轮，多轮取中位数；Signpost P50/P95 取自探针快照中的 interval 耗时统计（每轮 nearest-rank，再对正式轮取中位数），其中 `action` 为整段动作窗口（含复位与等待），不代表单次切页耗时；“实际切页校验”为探针记录的选页提交次数；模拟器不产出 `XCTHitchMetric` 数值，帧 / hitch 数值见 6.3 的 `CADisplayLink` 采样。这些数字是回归基线，不代表真机 GPU / 发热结论。
 
-### 6.3 高频埋点自身开销 A/B 对照（M5，双方均关闭 Debug 计数器 `--debug-perf-counters-off`）
+### 6.3 高频埋点自身开销 A/B 对照（M5，双方均关闭 Debug 计数器 `--debug-perf-counters-off`，仅取排除首轮后的正式采样）
 
-| 对照项 | 测试方法 | 实际切页数 | `XCTClockMetric` | `scrollingAndDecelerationMetric` | `XCTHitchMetric`（iOS 26+） | 状态 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 高频埋点关 (`--debug-perf-signpost-off`) | `testSignpostHighFrequencyOverheadOff` | 4 | 9.57s（2 次） | 1.40s | xcresult 未产出数值 | 已回填（M5 模拟器 Debug） |
-| 高频埋点开 (`--debug-perf-signpost`) | `testSignpostHighFrequencyOverheadOn` | 4 | 9.48s（2 次） | 1.41s | xcresult 未产出数值 | 已回填（M5 模拟器 Debug） |
+| 对照项 | 测试方法 | 正式采样 / 实际执行 | 实际切页数 | `XCTClockMetric` | `scrollingAndDecelerationMetric` | `CADisplayLink` `frameCount` | 帧间隔 P50 / P95 / Max (`ms`) | `hitchCount` (`>1.5x`) / HTR (`ms/s`) | `XCTHitchMetric`（iOS 26+） | 状态 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 高频埋点关 (`--debug-perf-signpost-off`) | `testSignpostHighFrequencyOverheadOff` | `2 / 3` | 4 | 9.54s | 1.43s | 508 | 16.7 / 65.4 / 316.6 | 65.5 / 325.3 | xcresult 无数值（模拟器） | 已回填（M5 模拟器 Debug） |
+| 高频埋点开 (`--debug-perf-signpost`) | `testSignpostHighFrequencyOverheadOn` | `2 / 3` | 4 | 11.81s | 1.40s | 512.5 | 16.7 / 79.6 / 353.2 | 74.5 / 382.9 | xcresult 无数值（模拟器） | 已回填（M5 模拟器 Debug） |
+
+> 6.3 说明：开 / 关两侧均只有 2 个正式采样，模拟器上 Clock 与 hitch 的轮间波动很大（同一配置两轮之间也可相差数十毫秒级的 HTR），这组数字只证明对照流程可产出数值型帧指标，**不能据此判断高频埋点的开销大小**；开销结论需真机多轮采集。
 
 ### 6.4 真机 Release / Profile 基线（A–C 组 120Hz 必测，当前状态：待真机）
 
-| 组别与设备 | 模式 / 负载维度（冷热 · 流式 · Harness） | 动作类型 | HTR (`ms/s`) | 帧耗时 P50/P95/Max (`ms`) | Commit / GPU 归因 | Main / Proc CPU % | Energy / 热态 | 逻辑刷新 / 复用 / 实发 RPC / 取消（`page_task`·`local_wait`·`transport`） | 内存增量 (`MB`) | 状态 |
+| 组别与设备 | 模式 / 负载维度（冷热 · 流式 · Harness） | 动作类型 | HTR (`ms/s`) | 帧耗时 P50/P95/Max (`ms`) | Commit / GPU 归因 | Main / Proc CPU % | Energy / 热态 | 逻辑刷新 / 复用 / 实发 RPC / **取消事件数**（`page_task`·`local_wait`·`transport`） | 内存增量 (`MB`) | 状态 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | **A1** 真机 120Hz | 单运行时 · 冷页 · 静息 · Harness 关 | 首次进入 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 |
 | **A2** 真机 120Hz | 单运行时 · 冷页 · 静息 · Harness 关 | 单页滑 / 连滑 10 页 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 |

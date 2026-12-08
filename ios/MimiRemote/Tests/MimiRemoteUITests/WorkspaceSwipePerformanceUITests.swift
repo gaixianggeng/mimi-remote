@@ -63,10 +63,19 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         let harnessWakeupFollowNextCount: Int
         let harnessWakeupEventsCount: Int
 
+        struct IntervalDurationStats: Codable {
+            let count: Int
+            let p50Ms: Double
+            let p95Ms: Double
+            let maxMs: Double
+        }
+
         let intervalBeginCount: Int
         let intervalEndCount: Int
         let activeIntervalCount: Int
         let activeIntervalKinds: [String: Int]?
+        let intervalDurationsByKind: [String: IntervalDurationStats]?
+        let resetSequence: Int?
         let backgroundStreamEventsEmitted: Int
 
         var nonPageActionActiveIntervalCount: Int {
@@ -119,8 +128,11 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
             ),
         ]
 
-        var lastSnapshot: PerfSnapshot?
+        var snapshots: [PerfSnapshot] = []
+        var actionEnded = false
         measure(metrics: metrics, options: options) {
+            let execIndex = snapshots.count
+            actionEnded = false
             startMeasuring()
             launchFixture(
                 mode: "single",
@@ -128,26 +140,36 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
                 pageDelayMs: 30,
                 extraArguments: ["--debug-perf-auto-first-enter-action"]
             )
-            let firstChip = chip(index: 0)
-            XCTAssertTrue(firstChip.waitForExistence(timeout: 12), "首次冷进入应渲染第 0 个工作区胶囊")
-            XCTAssertTrue(waitUntilSelected(chipIndex: 0, timeout: 8), "首次冷进入应默认选中 perf-ws-00")
-            stopMeasuring()
-
-            var actionEnded = false
             defer {
                 if !actionEnded {
                     tapProbe("perf.fixture.actionEnd")
+                    actionEnded = true
                 }
             }
+            let firstChip = chip(index: 0)
+            XCTAssertTrue(firstChip.waitForExistence(timeout: 12), "首次冷进入应渲染第 0 个工作区胶囊")
+            XCTAssertTrue(waitUntilSelected(chipIndex: 0, timeout: 8), "首次冷进入应默认选中 perf-ws-00")
+            // 在 `stopMeasuring()` 之前结束 `workspace_page_action(action=first_enter)`，
+            // 确保 `XCTOSSignpostMetric` 在采样窗口内捕获完整 begin/end 配对。
             waitForSessionRowsSettled(timeout: 8, ignoringPageAction: true)
             endPageActionAndWaitSettled(timeout: 6)
             actionEnded = true
-            lastSnapshot = readSnapshot(attachmentName: "first_enter_cold")
+            stopMeasuring()
+
+            snapshots.append(readSnapshot(attachmentName: "first_enter_cold_exec\(execIndex)"))
             app.terminate()
         }
 
-        let snapshot = try XCTUnwrap(lastSnapshot)
+        attachFormalSignpostDurationSummary(
+            label: "first_enter_cold",
+            snapshots: snapshots,
+            formalIterationCount: options.iterationCount
+        )
+
+        let snapshot = try XCTUnwrap(snapshots.last)
         XCTAssertEqual(snapshot.pageActionByKind?["first_enter"], 1, "首次进入应记录 action=first_enter 的 workspace_page_action")
+        XCTAssertEqual(snapshot.intervalDurationsByKind?["workspace_page_action"]?.count, 1, "首次进入 snapshot 应包含 workspace_page_action 耗时统计")
+        XCTAssertGreaterThanOrEqual(snapshot.intervalDurationsByKind?["workspace_session_refresh_logical"]?.count ?? 0, 1, "首次进入 snapshot 应包含 workspace_session_refresh_logical 耗时统计")
         XCTAssertGreaterThanOrEqual(snapshot.logicalRefreshCount, 1, "冷页首次进入应触发至少 1 次逻辑刷新")
         XCTAssertGreaterThanOrEqual(snapshot.rpcSentCount, 1, "冷页首次进入应在真实发送点产生至少 1 次实发 RPC")
         XCTAssertGreaterThanOrEqual(snapshot.gitSummaryBatchCount, 1, "首次进入基线应观测到 Git 摘要批量刷新")
@@ -242,6 +264,21 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
             "\(scenarioDescription)应记录 action=single_swipe 的 workspace_page_action"
         )
         XCTAssertEqual(
+            snapshot.intervalDurationsByKind?["workspace_page_action"]?.count,
+            1,
+            "\(scenarioDescription) snapshot 应包含 workspace_page_action 耗时统计"
+        )
+        XCTAssertGreaterThanOrEqual(
+            snapshot.intervalDurationsByKind?["workspace_pager_drag"]?.count ?? 0,
+            1,
+            "\(scenarioDescription) snapshot 应包含 workspace_pager_drag 耗时统计"
+        )
+        XCTAssertGreaterThanOrEqual(
+            snapshot.intervalDurationsByKind?["workspace_detail_projection"]?.count ?? 0,
+            1,
+            "\(scenarioDescription) snapshot 应包含 workspace_detail_projection 耗时统计"
+        )
+        XCTAssertEqual(
             snapshot.activeIntervalCount,
             0,
             "\(scenarioDescription)后 interval 必须成对结束（active=\(snapshot.activeKindsDescription)）"
@@ -323,6 +360,7 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         offActionEnded = true
         let offSnapshot = readSnapshot(attachmentName: "idle_hold_harness_off")
         XCTAssertEqual(offSnapshot.pageActionByKind?["idle_hold"], 1, "Harness 关静置窗口应记录 action=idle_hold")
+        XCTAssertEqual(offSnapshot.intervalDurationsByKind?["workspace_page_action"]?.count, 1, "Harness 关静置 snapshot 应包含 workspace_page_action 耗时统计")
         XCTAssertEqual(
             offSnapshot.harnessWakeupEventsCount,
             0,
@@ -345,6 +383,7 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         onActionEnded = true
         let onSnapshot = readSnapshot(attachmentName: "idle_hold_harness_on")
         XCTAssertEqual(onSnapshot.pageActionByKind?["idle_hold"], 1, "Harness 开静置窗口应记录 action=idle_hold")
+        XCTAssertEqual(onSnapshot.intervalDurationsByKind?["workspace_page_action"]?.count, 1, "Harness 开静置 snapshot 应包含 workspace_page_action 耗时统计")
         XCTAssertGreaterThan(
             onSnapshot.harnessWakeupEventsCount,
             0,
@@ -391,12 +430,25 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         )
     }
 
+    private struct FrameSampleSummary: Codable {
+        let frameCount: Int
+        let expectedFrameMs: Double
+        let p50Ms: Double
+        let p95Ms: Double
+        let maxMs: Double
+        let hitchCount: Int
+        let hitchTotalMs: Double
+        let hitchTimeRatioMsPerSec: Double
+        let sampleDurationMs: Double
+    }
+
     private func measureHighFrequencyOverhead(
         label: String,
         signpostArgument: String,
         swipes: Int
     ) throws {
-        // 两边统一传入 `--debug-perf-counters-off` 关闭 Debug 内存计数器，使唯一变量为高频 signpost 开关。
+        // 两边统一传入 `--debug-perf-counters-off` 关闭 Debug 内存计数器，使唯一变量为高频 signpost 开关；
+        // 并在两侧对称启用 `CADisplayLink` 帧间隔采样器，确保 M5 模拟器也能产出数值型帧耗时与 hitch 指标。
         launchFixture(
             mode: "single",
             pageState: "warm",
@@ -411,20 +463,53 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         let metrics = makeScrollFrameMetrics(includeMemory: false, extra: [])
 
         var elapsedSamplesMs: [Double] = []
+        var frameSamples: [FrameSampleSummary] = []
         measure(metrics: metrics, options: options) {
+            let executionIndex = frameSamples.count
             try? resetToFirstWorkspace()
             let dragContext = makePagerDragContext()
+            var frameSamplingStopped = false
+            tapProbe("perf.fixture.frameSampleStart")
+            defer {
+                if !frameSamplingStopped {
+                    tapProbe("perf.fixture.frameSampleStop")
+                }
+            }
             let startedAt = CFAbsoluteTimeGetCurrent()
             startMeasuring()
             let crossed = performSwipeSequence(steps: swipes, context: dragContext)
             stopMeasuring()
-            elapsedSamplesMs.append((CFAbsoluteTimeGetCurrent() - startedAt) * 1000)
+            let elapsedMs = (CFAbsoluteTimeGetCurrent() - startedAt) * 1000
+            tapProbe("perf.fixture.frameSampleStop")
+            frameSamplingStopped = true
+
+            let sample = readFrameSample(attachmentName: "\(label)_exec\(executionIndex)")
+            XCTAssertGreaterThan(sample.frameCount, 0, "\(label) CADisplayLink 必须采集到数值型帧样本")
+            elapsedSamplesMs.append(elapsedMs)
+            frameSamples.append(sample)
             XCTAssertGreaterThanOrEqual(crossed, swipes, "\(label) 必须完成实际切页")
         }
 
-        let avgMs = elapsedSamplesMs.isEmpty
+        // XCTest `measure` 首轮热身不计入正式指标；汇总时排除首轮仅统计正式采样（后 `iterationCount` 轮）。
+        let formalCount = options.iterationCount
+        let formalElapsed = elapsedSamplesMs.count > formalCount
+            ? Array(elapsedSamplesMs.suffix(formalCount))
+            : elapsedSamplesMs
+        let formalFrames = frameSamples.count > formalCount
+            ? Array(frameSamples.suffix(formalCount))
+            : frameSamples
+        let avgMs = formalElapsed.isEmpty
             ? 0
-            : elapsedSamplesMs.reduce(0, +) / Double(elapsedSamplesMs.count)
+            : formalElapsed.reduce(0, +) / Double(formalElapsed.count)
+        let medianFrameCount = medianDouble(formalFrames.map { Double($0.frameCount) })
+        let medianExpectedMs = medianDouble(formalFrames.map(\.expectedFrameMs))
+        let medianP50Ms = medianDouble(formalFrames.map(\.p50Ms))
+        let medianP95Ms = medianDouble(formalFrames.map(\.p95Ms))
+        let medianMaxMs = medianDouble(formalFrames.map(\.maxMs))
+        let medianHitchCount = medianDouble(formalFrames.map { Double($0.hitchCount) })
+        let medianHitchTotalMs = medianDouble(formalFrames.map(\.hitchTotalMs))
+        let medianHTR = medianDouble(formalFrames.map(\.hitchTimeRatioMsPerSec))
+
         let hitchAvailable: Int
         if #available(iOS 26.0, *) {
             hitchAvailable = 1
@@ -432,17 +517,45 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
             hitchAvailable = 0
         }
         let summary = String(
-            format: "label=%@ flag=%@ counters=off swipes=%d avg_elapsed_ms=%.1f hitch_metric=%d scroll_signpost_metric=1",
+            format: "label=%@ flag=%@ counters=off swipes=%d total_execs=%d formal_samples=%d avg_elapsed_ms=%.1f frame_count_med=%.1f expected_frame_ms_med=%.2f frame_p50_ms_med=%.2f frame_p95_ms_med=%.2f frame_max_ms_med=%.2f hitch_count_med=%.1f hitch_total_ms_med=%.2f htr_ms_per_s_med=%.2f hitch_metric=%d scroll_signpost_metric=1",
             label,
             signpostArgument,
             swipes,
+            frameSamples.count,
+            formalFrames.count,
             avgMs,
+            medianFrameCount,
+            medianExpectedMs,
+            medianP50Ms,
+            medianP95Ms,
+            medianMaxMs,
+            medianHitchCount,
+            medianHitchTotalMs,
+            medianHTR,
             hitchAvailable
         )
         let attachment = XCTAttachment(string: summary)
         attachment.name = "\(label)_summary"
         attachment.lifetime = .keepAlways
         add(attachment)
+
+        if let encoded = try? JSONEncoder().encode(formalFrames),
+           let jsonText = String(data: encoded, encoding: .utf8) {
+            let jsonAttachment = XCTAttachment(string: jsonText)
+            jsonAttachment.name = "perf_frame_metrics_\(label)_formal.json"
+            jsonAttachment.lifetime = .keepAlways
+            add(jsonAttachment)
+        }
+    }
+
+    private func medianDouble(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let mid = sorted.count / 2
+        if sorted.count % 2 == 1 {
+            return sorted[mid]
+        }
+        return (sorted[mid - 1] + sorted[mid]) / 2.0
     }
 
     private func makeScrollFrameMetrics(includeMemory: Bool, extra: [XCTMetric]) -> [XCTMetric] {
@@ -473,7 +586,6 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
             "--debug-seed-perf-workspace-ui",
             "--debug-seed-store-ui",
             "--debug-open-workspaces",
-            "--debug-perf-mode=\(mode)",
             "--debug-perf-page-state=\(pageState)",
             "--debug-perf-page-delay-ms=\(pageDelayMs)",
             "-workspace.defaultShowAllRuntimes", mode == "all" ? "1" : "0",
@@ -496,22 +608,12 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         options.invocationOptions = [.manuallyStart, .manuallyStop]
         let metrics = makeScrollFrameMetrics(
             includeMemory: false,
-            extra: [
-                XCTOSSignpostMetric(
-                    subsystem: Self.subsystem,
-                    category: Self.category,
-                    name: "workspace_pager_drag"
-                ),
-                XCTOSSignpostMetric(
-                    subsystem: Self.subsystem,
-                    category: Self.category,
-                    name: "workspace_detail_projection"
-                ),
-            ]
+            extra: makeCoreSignpostMetrics()
         )
 
-        var latest: PerfSnapshot?
+        var snapshots: [PerfSnapshot] = []
         measure(metrics: metrics, options: options) {
+            let execIndex = snapshots.count
             // 复位、计数器清零、坐标预计算与探针开启全部放在计时窗口之外。
             if resetColdEachIteration {
                 tapProbe("perf.fixture.resetCold")
@@ -543,9 +645,14 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
             waitForSessionRowsSettled(timeout: 8, ignoringPageAction: true)
             endPageActionAndWaitSettled(timeout: 6)
             actionEnded = true
-            latest = readSnapshot(attachmentName: label)
+            snapshots.append(readSnapshot(attachmentName: "\(label)_exec\(execIndex)"))
         }
-        return try XCTUnwrap(latest)
+        attachFormalSignpostDurationSummary(
+            label: label,
+            snapshots: snapshots,
+            formalIterationCount: options.iterationCount
+        )
+        return try XCTUnwrap(snapshots.last)
     }
 
     private func measureContinuousSwipe(
@@ -555,16 +662,120 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         let options = XCTMeasureOptions()
         options.iterationCount = 2
         options.invocationOptions = [.manuallyStart, .manuallyStop]
-        let metrics = makeScrollFrameMetrics(includeMemory: true, extra: [])
+        let metrics = makeScrollFrameMetrics(
+            includeMemory: true,
+            extra: makeCoreSignpostMetrics()
+        )
 
-        var latest: PerfSnapshot?
+        var snapshots: [PerfSnapshot] = []
         measure(metrics: metrics, options: options) {
-            latest = self.executeContinuousSwipePass(label: label, expectedCrossed: expectedCrossed)
+            let execIndex = snapshots.count
+            snapshots.append(self.executeContinuousSwipePass(
+                label: label,
+                attachmentName: "\(label)_exec\(execIndex)",
+                expectedCrossed: expectedCrossed
+            ))
         }
-        return try XCTUnwrap(latest)
+        attachFormalSignpostDurationSummary(
+            label: label,
+            snapshots: snapshots,
+            formalIterationCount: options.iterationCount
+        )
+        let latest = try XCTUnwrap(snapshots.last)
+        XCTAssertEqual(latest.intervalDurationsByKind?["workspace_page_action"]?.count, 1, "\(label) snapshot 应包含 workspace_page_action 耗时统计")
+        XCTAssertGreaterThanOrEqual(latest.intervalDurationsByKind?["workspace_pager_drag"]?.count ?? 0, 1, "\(label) snapshot 应包含 workspace_pager_drag 耗时统计")
+        XCTAssertGreaterThanOrEqual(latest.intervalDurationsByKind?["workspace_detail_projection"]?.count ?? 0, 1, "\(label) snapshot 应包含 workspace_detail_projection 耗时统计")
+        XCTAssertGreaterThanOrEqual(latest.intervalDurationsByKind?["workspace_session_refresh_logical"]?.count ?? 0, 1, "\(label) snapshot 应包含 workspace_session_refresh_logical 耗时统计")
+        return latest
     }
 
-    private func executeContinuousSwipePass(label: String, expectedCrossed: Int) -> PerfSnapshot {
+    private func makeCoreSignpostMetrics() -> [XCTMetric] {
+        [
+            XCTOSSignpostMetric(
+                subsystem: Self.subsystem,
+                category: Self.category,
+                name: "workspace_pager_drag"
+            ),
+            XCTOSSignpostMetric(
+                subsystem: Self.subsystem,
+                category: Self.category,
+                name: "workspace_detail_projection"
+            ),
+            XCTOSSignpostMetric(
+                subsystem: Self.subsystem,
+                category: Self.category,
+                name: "workspace_session_refresh_logical"
+            ),
+        ]
+    }
+
+    private struct FormalSignpostDurationSummary: Encodable {
+        let label: String
+        let totalExecutions: Int
+        let warmupExecutionsDropped: Int
+        let formalIterationCount: Int
+        let formalExecIndices: [Int]
+        let perExecutionDurations: [[String: PerfSnapshot.IntervalDurationStats]]
+        let medianIntervalDurationsByKind: [String: PerfSnapshot.IntervalDurationStats]
+    }
+
+    /// 排除 XCTest 首轮热身（`exec0`），将正式采样轮（后 `formalIterationCount` 轮）的 interval 耗时统计
+    /// 写入独立 JSON 附件 `perf_signpost_summary_<label>_formal.json`，便于直接从 `.xcresult` 回填 E1–E3。
+    private func attachFormalSignpostDurationSummary(
+        label: String,
+        snapshots: [PerfSnapshot],
+        formalIterationCount: Int
+    ) {
+        let dropCount = max(0, snapshots.count - formalIterationCount)
+        let formalSlice = Array(snapshots.dropFirst(dropCount))
+        let formalIndices = Array(dropCount..<snapshots.count)
+        let perExec = formalSlice.map { $0.intervalDurationsByKind ?? [:] }
+
+        var allKinds = Set<String>()
+        for dict in perExec {
+            allKinds.formUnion(dict.keys)
+        }
+        var medianByKind: [String: PerfSnapshot.IntervalDurationStats] = [:]
+        for kind in allKinds.sorted() {
+            let entries = perExec.compactMap { $0[kind] }
+            guard !entries.isEmpty else { continue }
+            let medCount = Int(medianDouble(entries.map { Double($0.count) }).rounded())
+            let medP50 = (medianDouble(entries.map(\.p50Ms)) * 100.0).rounded() / 100.0
+            let medP95 = (medianDouble(entries.map(\.p95Ms)) * 100.0).rounded() / 100.0
+            let medMax = (medianDouble(entries.map(\.maxMs)) * 100.0).rounded() / 100.0
+            medianByKind[kind] = PerfSnapshot.IntervalDurationStats(
+                count: medCount,
+                p50Ms: medP50,
+                p95Ms: medP95,
+                maxMs: medMax
+            )
+        }
+
+        let payload = FormalSignpostDurationSummary(
+            label: label,
+            totalExecutions: snapshots.count,
+            warmupExecutionsDropped: dropCount,
+            formalIterationCount: formalSlice.count,
+            formalExecIndices: formalIndices,
+            perExecutionDurations: perExec,
+            medianIntervalDurationsByKind: medianByKind
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        if let data = try? encoder.encode(payload),
+           let jsonText = String(data: data, encoding: .utf8) {
+            let attachment = XCTAttachment(string: jsonText)
+            attachment.name = "perf_signpost_summary_\(label)_formal.json"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    private func executeContinuousSwipePass(
+        label: String,
+        attachmentName: String,
+        expectedCrossed: Int
+    ) -> PerfSnapshot {
         tapProbe("perf.fixture.resetCold")
         _ = chip(index: 0).waitForExistence(timeout: 10)
         try? resetToFirstWorkspace()
@@ -591,7 +802,7 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         waitForSessionRowsSettled(timeout: 10, ignoringPageAction: true)
         endPageActionAndWaitSettled(timeout: 6)
         actionEnded = true
-        return readSnapshot(attachmentName: label)
+        return readSnapshot(attachmentName: attachmentName)
     }
 
     private func resetToFirstWorkspace() throws {
@@ -845,6 +1056,30 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
             fatalError("unreachable")
         }
         return decoded
+    }
+
+    private func readFrameSample(attachmentName: String) -> FrameSampleSummary {
+        let labelElement = app.staticTexts.matching(identifier: "perf.fixture.frameMetrics").firstMatch
+        XCTAssertTrue(labelElement.waitForExistence(timeout: 8), "帧采样探针文本应存在")
+        let deadline = Date().addingTimeInterval(2.5)
+        var lastJSON = "{}"
+        while Date() < deadline {
+            let raw = (labelElement.value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate = (raw?.hasPrefix("{") == true ? raw : nil) ?? labelElement.label
+            lastJSON = candidate
+            if candidate.contains("\"frameCount\""),
+               let data = candidate.data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(FrameSampleSummary.self, from: data) {
+                let attachment = XCTAttachment(string: candidate)
+                attachment.name = "perf_frame_sample_\(attachmentName).json"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+                return decoded
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+        XCTFail("无法解析 CADisplayLink 帧采样 JSON（\(attachmentName)）：\(lastJSON)")
+        fatalError("unreachable")
     }
 
     private func descendant(identifier: String) -> XCUIElement {

@@ -514,7 +514,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                     let stream = slot.engine.streams[nextRuntime]
                     let isFirst = stream?.hasLoadedAnyPage != true
                     let cursor = isFirst ? nil : stream?.nextCursor
-                    let pageIndex = isFirst ? 0 : (stream?.rpcCount ?? 0)
+                    let pageIndex = isFirst ? 0 : (stream?.observedPageIndex ?? 0)
                     let excluding: Set<SessionID> = isFirst
                         ? []
                         : Set((stream?.rawEntries ?? []).map { $0.canonicalKey.sessionID })

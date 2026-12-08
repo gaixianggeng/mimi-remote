@@ -189,6 +189,7 @@ enum WorkspaceSwipeSignpost {
         let kind: IntervalKind
         let state: OSSignpostIntervalState?
         let tracksCounter: Bool
+        let beginUptimeNanoseconds: UInt64
         let mode: BrowseMode?
         let runtime: String?
         private let ended = OSAllocatedUnfairLock(initialState: false)
@@ -199,6 +200,7 @@ enum WorkspaceSwipeSignpost {
             kind: IntervalKind,
             state: OSSignpostIntervalState?,
             tracksCounter: Bool,
+            beginUptimeNanoseconds: UInt64 = 0,
             mode: BrowseMode?,
             runtime: String?
         ) {
@@ -207,6 +209,7 @@ enum WorkspaceSwipeSignpost {
             self.kind = kind
             self.state = state
             self.tracksCounter = tracksCounter
+            self.beginUptimeNanoseconds = beginUptimeNanoseconds
             self.mode = mode
             self.runtime = runtime
         }
@@ -219,6 +222,14 @@ enum WorkspaceSwipeSignpost {
                 return true
             }
         }
+    }
+
+    /// 单个 signpost interval 类型的已结束耗时统计（单位 ms，仅 `#if DEBUG` 计数器开启时填充）。
+    struct IntervalDurationStats: Codable, Equatable, Sendable {
+        var count = 0
+        var p50Ms: Double = 0
+        var p95Ms: Double = 0
+        var maxMs: Double = 0
     }
 
     /// 可序列化为 JSON 的性能计数器快照（供单测与 M5 UI 测试读取断言）。
@@ -259,6 +270,8 @@ enum WorkspaceSwipeSignpost {
         var rpcTransportCancelledCount = 0
         var rpcErrorCount = 0
 
+        /// 以下取消计数均为**取消观测事件次数**（非去重任务数）：例如 owner 取消任务记 1 次，
+        /// 下游在发送前或收到响应后检测到 `Task.isCancelled` 可能再记 1 次，两者无跨层任务 ID 去重。
         var cancelPageTaskCount = 0
         var cancelPageTaskSingleCount = 0
         var cancelPageTaskAllCount = 0
@@ -270,6 +283,11 @@ enum WorkspaceSwipeSignpost {
         var cancelTransportAllCount = 0
         var cancelByCause: [String: Int] = [:]
 
+        /// 语义别名（与 `cancelPageTaskCount` / `cancelLocalWaitCount` / `cancelTransportCount` 同值，明确事件次数口径）。
+        var cancelPageTaskEventCount: Int { cancelPageTaskCount }
+        var cancelLocalWaitEventCount: Int { cancelLocalWaitCount }
+        var cancelTransportEventCount: Int { cancelTransportCount }
+
         var harnessWakeupFollowBatchCount = 0
         var harnessWakeupFollowNextCount = 0
         var harnessWakeupEventsCount = 0
@@ -278,6 +296,10 @@ enum WorkspaceSwipeSignpost {
         var intervalEndCount = 0
         var activeIntervalCount = 0
         var activeIntervalKinds: [String: Int] = [:]
+        /// 按 signpost 名称聚合的已结束 interval 耗时统计（ms：`count` / `p50Ms` / `p95Ms` / `maxMs`；来自同一 begin/end 配对）。
+        var intervalDurationsByKind: [String: IntervalDurationStats] = [:]
+        /// 进程内 `resetCounters()` 递增序号（便于单进程多轮测量区分清零窗口）。
+        var resetSequence = 0
 
         var distinctTokenIDCount = 0
         var distinctSignpostIDCount = 0
@@ -355,6 +377,8 @@ enum WorkspaceSwipeSignpost {
         var countersEnabled: Bool
         var nextTokenID: UInt64 = 1
         var activeTokens: [UInt64: IntervalKind] = [:]
+        var intervalDurationsMsByKind: [IntervalKind: [Double]] = [:]
+        var resetSequence = 0
         var seenTokenIDs: Set<UInt64> = []
         var seenSignpostRawIDs: Set<UInt64> = []
         var snapshot = Snapshot()
@@ -437,9 +461,12 @@ enum WorkspaceSwipeSignpost {
 #if DEBUG
         storage.withLock { state in
             state.activeTokens.removeAll(keepingCapacity: false)
+            state.intervalDurationsMsByKind.removeAll(keepingCapacity: false)
             state.seenTokenIDs.removeAll(keepingCapacity: false)
             state.seenSignpostRawIDs.removeAll(keepingCapacity: false)
+            state.resetSequence &+= 1
             state.snapshot = Snapshot()
+            state.snapshot.resetSequence = state.resetSequence
         }
 #endif
     }
@@ -448,12 +475,18 @@ enum WorkspaceSwipeSignpost {
 #if DEBUG
         storage.withLock { state in
             var copy = state.snapshot
+            copy.resetSequence = state.resetSequence
             copy.activeIntervalCount = state.activeTokens.count
             var kinds: [String: Int] = [:]
             for kind in state.activeTokens.values {
                 kinds[kind.rawValue, default: 0] &+= 1
             }
             copy.activeIntervalKinds = kinds
+            var durations: [String: IntervalDurationStats] = [:]
+            for (kind, samples) in state.intervalDurationsMsByKind where !samples.isEmpty {
+                durations[kind.rawValue] = summarizeDurations(samples)
+            }
+            copy.intervalDurationsByKind = durations
             copy.distinctTokenIDCount = state.seenTokenIDs.count
             copy.distinctSignpostIDCount = state.seenSignpostRawIDs.count
             return copy
@@ -462,6 +495,33 @@ enum WorkspaceSwipeSignpost {
         Snapshot()
 #endif
     }
+
+#if DEBUG
+    static func summarizeDurations(_ samplesMs: [Double]) -> IntervalDurationStats {
+        let valid = samplesMs.filter { $0.isFinite && $0 >= 0 }
+        guard !valid.isEmpty else {
+            return IntervalDurationStats()
+        }
+        let sorted = valid.sorted()
+        return IntervalDurationStats(
+            count: sorted.count,
+            p50Ms: rounded2(nearestRankPercentile(sorted, percentile: 0.50)),
+            p95Ms: rounded2(nearestRankPercentile(sorted, percentile: 0.95)),
+            maxMs: rounded2(sorted.last ?? 0)
+        )
+    }
+
+    private static func nearestRankPercentile(_ sorted: [Double], percentile: Double) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        let rank = Int(ceil(percentile * Double(sorted.count))) - 1
+        let clamped = max(0, min(sorted.count - 1, rank))
+        return sorted[clamped]
+    }
+
+    private static func rounded2(_ value: Double) -> Double {
+        (value * 100.0).rounded() / 100.0
+    }
+#endif
 
     @inline(__always)
     static func recordBackgroundStreamEventEmitted() {
@@ -905,7 +965,8 @@ enum WorkspaceSwipeSignpost {
         }
     }
 
-    /// 区分三类取消（`page_task` / `local_wait` / `transport`），并覆盖单运行时与「全部」模式。
+    /// 记录三类取消**事件**（`page_task` / `local_wait` / `transport`，非去重任务数），覆盖单运行时与「全部」模式。
+    /// 注：同一被取消任务可能在 owner 层与下游发送前/响应后检查点各产生一条 `page_task` 事件。
     static func recordCancel(
         layer: CancelLayer,
         mode: BrowseMode? = nil,
@@ -987,6 +1048,7 @@ enum WorkspaceSwipeSignpost {
             ? emitBegin(kind: kind, id: signpostID, workspaceID: workspaceID, meta: publicMetadata)
             : nil
 #if DEBUG
+        let beginUptimeNanoseconds: UInt64 = count ? DispatchTime.now().uptimeNanoseconds : 0
         let tokenID: UInt64 = count ? storage.withLock { store in
             let allocated = store.nextTokenID
             store.nextTokenID &+= 1
@@ -1001,6 +1063,7 @@ enum WorkspaceSwipeSignpost {
         } : 0
         let tracksCounter = count
 #else
+        let beginUptimeNanoseconds: UInt64 = 0
         let tokenID: UInt64 = 0
         let tracksCounter = false
         _ = count
@@ -1012,6 +1075,7 @@ enum WorkspaceSwipeSignpost {
             kind: kind,
             state: state,
             tracksCounter: tracksCounter,
+            beginUptimeNanoseconds: beginUptimeNanoseconds,
             mode: mode,
             runtime: runtime
         )
@@ -1031,9 +1095,16 @@ enum WorkspaceSwipeSignpost {
         }
 #if DEBUG
         if token.tracksCounter {
+            let endUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
+            let elapsedMs: Double = token.beginUptimeNanoseconds > 0 && endUptimeNanoseconds >= token.beginUptimeNanoseconds
+                ? Double(endUptimeNanoseconds - token.beginUptimeNanoseconds) / 1_000_000.0
+                : 0
             storage.withLock { store in
                 guard store.activeTokens.removeValue(forKey: token.tokenID) != nil else { return }
                 store.snapshot.intervalEndCount &+= 1
+                if token.beginUptimeNanoseconds > 0 {
+                    store.intervalDurationsMsByKind[token.kind, default: []].append(elapsedMs)
+                }
                 mutateCounter?(&store.snapshot)
             }
         }
