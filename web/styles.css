@@ -504,6 +504,8 @@ svg { flex: none; }
 .footer__links a { transition: color 0.2s; }
 .footer__links a:hover { color: var(--ink); }
 .footer__fine { flex-basis: 100%; line-height: 1.6; }
+.footer__fine a { transition: color 0.2s; }
+.footer__fine a:hover { color: var(--ink); }
 
 /* --------------------------------------------------------------- motion */
 
@@ -515,7 +517,7 @@ svg { flex: none; }
   html { scroll-behavior: auto; }
   /* 保留颜色反馈，去掉所有位移、缩放和渐变动效 */
   body, .header, .panel, .privacy, .cmp__table .cmp__mimi, .qa summary, .qa summary::after,
-  .btn, .icon-btn, .text-btn, .header__nav a, .ov h3, .footer__links a { transition: none; }
+  .btn, .icon-btn, .text-btn, .header__nav a, .ov h3, .footer__links a, .footer__fine a { transition: none; }
   .btn:active { transform: none; }
   .rd-flow, .term__caret { animation: none; }
 }
