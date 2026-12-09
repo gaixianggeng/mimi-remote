@@ -1,6 +1,6 @@
 # Mimi Remote 隐私政策 / Privacy Policy
 
-生效日期 / Effective date：2026-11-13
+生效日期 / Effective date：2026-12-09
 
 ## 中文
 
@@ -39,7 +39,7 @@ App 内置 Tailcat 客户端。Tailcat 是 Tailscale 发布的开源点对点连
 
 Mimi 中转（Mimi Relay）让不在同一 Wi-Fi 的设备连接自己的电脑，无需安装其他联网工具。它包含开发者运营的控制面（核验订阅和管理设备授权的服务）与 DERP 中继。
 
-订阅销售范围仅为中国大陆 App Store。TestFlight 内测与 App Review 也可以使用开发者提供的兑换码开通；兑换码不代表在其他店面销售订阅。使用兑换码时，App 把兑换码发送给控制面并保存在设备 Keychain 中；控制面只保存兑换码的 SHA-256 散列、备注批次、到期、撤销和首次使用时间，不记录使用者身份。控制面与中继部署在中国大陆的云服务器上。
+订阅销售范围仅为中国大陆 App Store（含通过 Apple 官方优惠码兑换获得的订阅）。在正式提交 App Store 审核前夕及正式上架后，新增开通与新设备接入一律以有效订阅为准；早期 TestFlight 内测阶段曾向内测用户发放少量自定义内测兑换码（这不代表在其他店面销售订阅），其首次开通将随之停止。首次开通关闭后，在有限过渡期内，已绑定设备的旧内测凭据仅用于既有设备的权益续签以及查看或移除已绑定设备，不用于新设备开通或新增电脑配对；过渡期结束后停止使用。使用或续签旧内测兑换码时，App 会将其保存在设备 Keychain 中，并在验证或管理已绑定设备时发送给控制面；控制面只保存兑换码的 SHA-256 散列、备注批次、到期、撤销和首次使用时间，不记录使用者身份。控制面与中继部署在中国大陆的云服务器上。
 
 购买、恢复购买和刷新权益时，App 向控制面发送 Apple 签名的 App 交易与订阅交易数据。控制面验证签名后保存 App 交易标识的 SHA-256 散列、订阅商品与交易标识、购买环境、权益状态、到期与撤销时间，以及状态更新和签名时间。Apple 订阅通知还会留下通知标识、类型、子类型、签名时间与处理结果，用于更新权益和防止重复处理。购买与扣款由 Apple 处理；开发者不接收支付卡资料或 Apple ID 登录凭据。
 
@@ -49,7 +49,7 @@ Mimi 中转（Mimi Relay）让不在同一 Wi-Fi 的设备连接自己的电脑�
 
 为诊断连接可用性，App 发送随机事件编号、连接路径、成功或失败、耗时区间、粗粒度错误分类、适用时的中继区域代码和 App 版本。控制面记录接收时间；事件记录不保存订阅编号、设备编号或 IP 地址。中继区域代码表示中继位置，不是设备定位。事件按 30 天保留窗口每日清理，超过窗口的记录在下一次清理时删除。
 
-数据连接使用 Tailcat，通过 WireGuard 端到端加密。能直连时点对点传输，否则由 Mimi 运营的 DERP 中继转发。中继无法读取内容，但会处理双方 IP 地址、连接公钥、连接时间和流量大小。官方中继只接受有效订阅或有效内测兑换码下已登记并获授权的设备节点，包括有效配对期间的临时节点。
+数据连接使用 Tailcat，通过 WireGuard 端到端加密。能直连时点对点传输，否则由 Mimi 运营的 DERP 中继转发。中继无法读取内容，但会处理双方 IP 地址、连接公钥、连接时间和流量大小。官方中继只接受有效订阅（含通过 Apple 官方优惠码兑换的订阅）下已登记并获授权的设备节点（包括有效配对期间的临时节点）；在有限过渡期内，也接受首次开通关闭前已绑定且仍有效的旧内测凭据名下既有授权节点。
 
 控制面应用关闭常规请求日志，但会记录服务错误用于排障。设备、主机、配对、白名单和授权凭据散列在权益到期后保留 90 天；权益被退款或撤销时，从撤销生效时间计算。超出窗口的记录在下一次每日清理时删除。Apple 通知去重记录从接收起保留 90 天。超过保留期后再次开通，需要重新登记并启用中转；这不会删除电脑或手机上保存的免费连接。
 
@@ -63,13 +63,17 @@ Mimi 中转（Mimi Relay）让不在同一 Wi-Fi 的设备连接自己的电脑�
 
 消息通知默认开启。首次成功连接电脑后，App 请求系统通知权限；允许后注册通知服务。用户可以在 App 设置关闭消息通知，也可以在系统设置管理通知权限。旧版明确关闭的选择会保留。
 
-官方通知服务不需要额外授权弹窗。自定义服务需要确认具体服务地址，地址变化后重新确认。开启后：
+官方通知服务不需要额外授权弹窗。自定义服务需要确认具体服务地址，地址变化后重新确认。开启后，实时发送给该服务的字段仅限：
 
-- 发送给该服务的只有：本次安装的 APNs 设备 Token（服务把它换成加密的推送凭据，由电脑保存）、随机安装编号与一次性通知编号、电脑与会话的匿名短标签、运行时类型（Codex 或 Claude）、事件类型枚举（如待审批、任务完成、失败或中断）、审批类型枚举、请求过期时间。
-- 不会离开设备的包括：提示词、回复、模型输出、完整命令、文件路径、diff、源码、文件内容、会话历史，以及 `agentd` 访问 Token。
+- 签发推送凭据时：协议版本（`version`）、APNs 环境（`environment`：`production` 或 `sandbox`）、凭据类型（`kind`）、本次安装的 APNs 设备 Token（`device_token`），以及随机安装标识（`installation`）。服务将设备 Token、安装标识的加盐 SHA-256 摘要、Topic、环境与到期时间封装为加密的不透明推送凭据（`ticket`）返回，由你的电脑保存。撤销凭据时仅发送协议版本与该加密凭据。
+- 投递通知时：协议版本（`version`）、加密推送凭据（`ticket`，仅供服务实时解密出 APNs Token 与环境，不写入转发给 Apple 的通知负载）、随机安装/设备标识（`device_id`）、一次性通知/动作编号（`action_id`，另取其加盐 SHA-256 摘要作为 APNs 折叠标识）、连接档案标识（`profile_id`，由电脑端 `agentd` 安装标识经加盐 SHA-256 取前 16 位十六进制生成，用于在 App 内路由到对应连接档案）、电脑与会话的匿名短标签（`host_tag`、`session_tag`，加盐 SHA-256 大写十六进制摘要）、运行时类型枚举（`runtime`：`codex`、`claude` 或 `deepseek`；其中 `deepseek` 仅在经 Mimi 提交的回合结束时发送完成、失败或中断提醒）、事件类型枚举（`event`：待审批、审批已处理、回合完成、回合失败、回合中断，以及仅限 `claude` 的等待提醒）、审批类型枚举（`approval_kind`，仅审批事件携带：命令、补丁、权限、用户输入或信息征询；消息提醒为空），以及请求过期时间（`expires_at`）。
+- 不会离开用户设备的包括：提示词、回复、模型输出、完整命令、文件路径、diff、源码、文件内容、会话历史、主机名、项目名、会话标题，以及 `agentd` 访问 Token。
 - 用户的「允许」与「拒绝」不经过该服务，仍由设备通过私有网络直接提交给自己的 `agentd`。
 
-该提醒服务由 Mimi Remote 开发者运营。它不保存设备 Token，也不保存通知内容；仅保留已撤销的凭据标识到其自然到期为止（最长 30 天），以及不含请求体的结构化错误日志（7 天）与聚合成功率、延迟指标（30 天）。为完成投递，它会短暂处理请求来源 IP。
+该提醒服务由 Mimi Remote 开发者运营，实时处理与服务端持久保存严格区分：
+
+- 实时处理与短暂内存状态（不持久落盘）：服务仅在签发、投递与进程内限速期间短暂处理请求来源 IP、从 `ticket` 解密出的 APNs 设备 Token，以及上述通知路由与枚举字段（含 `profile_id`、`device_id`、`action_id`、`host_tag`、`session_tag`）；进程内另统计不含 Token、凭据、`action_id` 或请求体的聚合计数、APNs 状态码与平均延迟。
+- 服务端持久保存的数据：服务数据库不保存 APNs 设备 Token、原始安装标识、通知负载、`profile_id`、`device_id` 或 `action_id`；仅持久保存已撤销（或经 APNs 回报已失效）推送凭据的随机标识（`ticket_id`）及其原到期时间（通知与实时活动启动凭据最长 30 天，实时活动更新凭据最长 24 小时），到期后由周期清理任务删除。此外，运维侧保留不含请求体的结构化错误日志（7 天）与聚合成功率、延迟指标（30 天）。
 
 关闭开关后，App 立即停止本地自动任务通知，并注销远程通知。远程注销失败时保留必要凭据以便重试，设置页显示“远程通知关闭未完成”。关闭不会影响会话内审批，也不会取消用户主动设置的定时会话提醒。
 
@@ -77,11 +81,11 @@ Mimi 中转（Mimi Relay）让不在同一 Wi-Fi 的设备连接自己的电脑�
 
 实时活动默认关闭，需要在 App 设置里手动开启；它跟随消息通知，消息通知关闭时实时活动不会启动或更新。开启后：
 
-- 发送给通知服务的只有：系统为实时活动分配的推送 Token（同样换成加密的推送凭据，由电脑保存）、状态枚举（运行中、待你处理、已完成、失败）、运行中与待你处理的会话数、本轮开始时间，以及电脑与会话的匿名短标签。
+- 实时发送给通知服务的字段仅限：系统为实时活动分配的启动或更新推送 Token（签发流程同上，换取加密推送凭据 `ticket` 后由电脑保存）、协议版本（`version`）、活动事件枚举（`event`：启动、更新或结束）、状态枚举（`status`：运行中、待你处理、已完成或失败）、运行中与待你处理的会话数（`running_count`、`needs_you_count`）、本轮开始时间（`started_at`）、匿名焦点会话短标签（`focus_session_tag`），启动时的属性类型（`attributes_type`）与匿名电脑短标签（`attributes.host_tag`），以及过期时间（`expires_at`）和适用时的失效/移除时间（`stale_date`、`dismissal_date`）。连续的更新或结束请求会在通知服务内存的 5 秒合并窗口内短暂暂存，以便仅发出最新状态。
 - 会话标题、项目名和电脑名从设备上的本机缓存读取，只在本机显示，不发送给通知服务或 Apple。
 - 关闭开关、关闭消息通知或删除对应的电脑时，App 会结束锁屏上的实时活动，并撤销相关推送凭据。
 
-通知服务处理和保留这些请求的方式与消息通知相同。
+通知服务实时处理与持久保存这些请求的方式与消息通知相同。
 
 #### 系统权限
 
@@ -144,7 +148,7 @@ The app includes a Tailcat client. Tailcat is an open-source peer-to-peer connec
 
 Mimi Relay lets your devices connect to your own computer when they are on different Wi-Fi networks, without installing another networking tool. It includes a developer-operated control service for subscription verification and device authorization, and a DERP relay.
 
-Subscriptions are sold only in the mainland China App Store. TestFlight testers and App Review may also use developer-provided redemption codes; these codes do not make subscriptions available for sale in other storefronts. When a code is used, the app sends it to the control plane and keeps it in the device Keychain. The control plane stores only its SHA-256 hash, a batch label, and its expiry, revocation, and first-use times, and does not record who used it. The control plane and relay run on cloud servers in mainland China.
+Subscriptions are sold only in the mainland China App Store (including subscriptions redeemed through Apple Offer Codes). Ahead of App Store submission for paid subscriptions and after launch, new activations and new device bindings require a valid subscription; first-time activation of custom legacy beta redemption codes issued to early TestFlight testers (which do not make subscriptions available for sale in other storefronts) will close. Once new activations close, during a limited transition period, legacy beta credentials on already-bound devices remain usable only for renewing existing entitlements and viewing or removing bound devices—not for activating new devices or pairing new computers—and will stop working when the transition period ends. When a legacy redemption code is used or renewed, the app keeps it in the device Keychain and sends it to the control plane during entitlement checks or management of bound devices. The control plane stores only its SHA-256 hash, a batch label, and its expiry, revocation, and first-use times, and does not record who used it. The control plane and relay run on cloud servers in mainland China.
 
 When purchasing, restoring purchases, or refreshing entitlements, the app sends Apple-signed app and subscription transaction data to the control service. After verifying the signatures, the service stores a SHA-256 hash of the app transaction identifier, subscription product and transaction identifiers, purchase environment, entitlement status, expiry and revocation times, and state update and signature times. Apple subscription notifications also produce records of notification identifiers, types, subtypes, signature times, and processing outcomes to update entitlements and prevent duplicate processing. Apple handles purchases and billing; the developer does not receive payment card details or Apple ID sign-in credentials.
 
@@ -154,7 +158,7 @@ During device registration, pairing, and management, the control service process
 
 To diagnose connection availability, the app sends a random event identifier, connection path, success or failure, duration range, coarse error category, relay region code when applicable, and app version. The control service records receipt times; event records do not store subscription identifiers, device identifiers, or IP addresses. The relay region code describes the relay's location, not the device's location. Events use a 30-day retention window with daily cleanup; records outside that window are deleted on the next cleanup run.
 
-Data connections use Tailcat with WireGuard end-to-end encryption. Traffic travels directly between peers when possible; otherwise, a DERP relay operated by Mimi forwards it. The relay cannot read content but processes both peers' IP addresses, connection public keys, connection times, and traffic volume. Official relays accept only registered and authorized device nodes under a valid subscription, including temporary nodes during valid pairing sessions.
+Data connections use Tailcat with WireGuard end-to-end encryption. Traffic travels directly between peers when possible; otherwise, a DERP relay operated by Mimi forwards it. The relay cannot read content but processes both peers' IP addresses, connection public keys, connection times, and traffic volume. Official relays accept only registered and authorized device nodes under a valid subscription (including subscriptions redeemed via Apple Offer Codes), including temporary nodes during valid pairing sessions; during the limited transition period, existing authorized nodes already bound under a valid legacy beta credential before new activations closed also remain accepted.
 
 The control service disables routine request logging but records service errors for troubleshooting. Device, host, pairing, allowlist, and authorization-credential hash records are kept for 90 days after entitlement expiry, or after revocation takes effect for a refund or revocation. Records outside that window are deleted at the next daily cleanup. Apple notification deduplication records are kept for 90 days after receipt. Activating again after this period requires registering devices and enabling the relay again; saved free connections on your devices are not deleted.
 
@@ -168,13 +172,17 @@ Canceling auto-renewal does not immediately delete records or end access for a p
 
 Message notifications are enabled by default. After the first successful computer connection, the app requests system notification permission and registers when allowed. You can turn message notifications off in the app or manage permission in system settings. Explicit off settings from earlier versions are preserved.
 
-The official notification service does not require an additional agreement dialog. Custom service addresses require confirmation, including when the address changes. When enabled:
+The official notification service does not require an additional agreement dialog. Custom service addresses require confirmation, including when the address changes. When enabled, the fields sent to the service in real time are limited to:
 
-- What the service receives: the APNs device token for this install (exchanged for an encrypted push credential that your computer stores), random installation and one-time notification identifiers, anonymous short tags for the computer and the session, the runtime type (Codex or Claude), the event type as a fixed enum (such as approval pending, task completed, failed, or interrupted), the approval kind as a fixed enum, and the request expiry.
-- What never leaves: prompts, replies, model output, full commands, file paths, diffs, source code, file contents, session history, and your `agentd` access token.
+- When issuing push credentials: protocol version (`version`), APNs environment (`environment`: `production` or `sandbox`), credential kind (`kind`), the APNs device token for this install (`device_token`), and a random installation identifier (`installation`). The service seals the device token, a salted SHA-256 digest of the installation identifier, topic, environment, and expiry into an encrypted opaque push credential (`ticket`) stored on your computer. Revoking a credential sends only the protocol version and that encrypted credential.
+- When delivering a notification: protocol version (`version`), the encrypted push credential (`ticket`, decrypted only in memory to obtain the APNs token and environment and never included in the payload forwarded to Apple), random installation/device identifier (`device_id`), one-time notification/action identifier (`action_id`, whose salted SHA-256 digest is also used as the APNs collapse identifier), connection profile identifier (`profile_id`, the first 16 lowercase hex characters of the salted SHA-256 digest of the computer `agentd` installation identifier, used to route the notification to the matching saved connection profile in the app), anonymous short tags for the computer and session (`host_tag` and `session_tag`, uppercase hex salted SHA-256 digests), runtime enum (`runtime`: `codex`, `claude`, or `deepseek`; `deepseek` sends only turn-end alerts—completed, failed, or interrupted—for turns submitted from Mimi), event enum (`event`: approval pending, approval resolved, turn completed, turn failed, turn interrupted, and waiting alert for `claude` only), approval kind enum (`approval_kind`, included only for approval events: command, patch, permission, user input, or elicitation; empty for message alerts), and request expiry (`expires_at`).
+- What never leaves your devices: prompts, replies, model output, full commands, file paths, diffs, source code, file contents, session history, hostnames, project names, session titles, and your `agentd` access token.
 - Your allow and deny actions do not pass through the service. They go straight from your device to your own `agentd` over your private network.
 
-The reminder service is operated by the developer of Mimi Remote. It does not store device tokens or notification payloads. It keeps only revoked credential identifiers until they expire (at most 30 days), structured error logs without request bodies (7 days), and aggregate delivery and latency metrics (30 days). It briefly processes the source IP address required to deliver a request.
+The reminder service is operated by the developer of Mimi Remote and separates real-time processing from persisted storage:
+
+- Real-time processing and transient in-memory state (not persisted): the service handles the request source IP (for in-process rate limiting), the APNs device token decrypted from `ticket`, and the routing and enum fields listed above (including `profile_id`, `device_id`, `action_id`, `host_tag`, and `session_tag`) only transiently in memory while issuing, rate-limiting, or delivering requests. It also keeps in-memory aggregate counters, APNs status codes, and average latency without tokens, credentials, `action_id`, or request bodies.
+- Persisted server storage: the service database does not store APNs device tokens, raw installation identifiers, notification payloads, `profile_id`, `device_id`, or `action_id`. It persists only the random identifier (`ticket_id`) and original expiry of revoked credentials (or credentials reported as unregistered by APNs)—for at most 30 days for notification and Live Activity start credentials, and at most 24 hours for Live Activity update credentials—and purges expired rows periodically. Separately, operational telemetry retains structured error logs without request bodies (7 days) and aggregate delivery and latency metrics (30 days).
 
 Turning the switch off immediately stops automatic local task notifications and revokes remote registration. If revocation fails, the app retains the credentials needed to retry and reports that remote notifications have not been fully turned off. In-app approvals and manually scheduled session reminders remain available.
 
@@ -182,11 +190,11 @@ Turning the switch off immediately stops automatic local task notifications and 
 
 Live Activities are off by default; you can turn them on in the app. They follow message notifications: when message notifications are off, Live Activities neither start nor update. When enabled:
 
-- What the notification service receives: the push tokens the system assigns for Live Activities (also exchanged for encrypted push credentials that your computer stores), the status as a fixed enum (running, needs you, completed, or failed), the number of running sessions and of sessions waiting for you, the start time of the current round, and anonymous short tags for the computer and the session.
+- Fields sent to the notification service in real time are limited to: the start or update push tokens assigned by the system for Live Activities (exchanged via the same flow for an encrypted push credential `ticket` stored on your computer), protocol version (`version`), activity event enum (`event`: start, update, or end), status enum (`status`: running, needs you, completed, or failed), counts of running sessions and sessions waiting for you (`running_count` and `needs_you_count`), start time of the current round (`started_at`), anonymous focus session short tag (`focus_session_tag`), `attributes_type` and anonymous computer short tag (`attributes.host_tag`) when starting, expiry (`expires_at`), and optional `stale_date` or `dismissal_date` when applicable. Back-to-back update or end requests are briefly held in an in-memory 5-second coalescing window so only the latest state is dispatched.
 - Session titles, project names, and computer names are read from a cache on your device and shown only there. They are not sent to the notification service or to Apple.
 - Turning the switch off, turning message notifications off, or removing the computer ends the Live Activity on your Lock Screen and revokes the related push credentials.
 
-The notification service handles and retains these requests in the same way as message notifications.
+The notification service processes and persists these requests in the same way as message notifications.
 
 #### System permissions
 

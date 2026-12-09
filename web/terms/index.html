@@ -7,10 +7,10 @@
   <meta name="description" content="Mimi Remote 使用条款与可选 Mimi 中转（Mimi Relay）自动续期订阅规则（仅中国大陆 App Store）。Terms of Use and optional Mimi Relay auto-renewable subscription terms for Mimi Remote." />
   <meta name="color-scheme" content="light dark" />
 
-  <link rel="canonical" href="https://remote.code89757.com/terms" />
-  <link rel="alternate" hreflang="en" href="https://remote.code89757.com/terms" />
-  <link rel="alternate" hreflang="zh-Hans" href="https://remote.code89757.com/terms?lang=zh" />
-  <link rel="alternate" hreflang="x-default" href="https://remote.code89757.com/terms" />
+  <link rel="canonical" href="https://remote.code89757.com/terms/" />
+  <link rel="alternate" hreflang="en" href="https://remote.code89757.com/terms/" />
+  <link rel="alternate" hreflang="zh-Hans" href="https://remote.code89757.com/terms/?lang=zh" />
+  <link rel="alternate" hreflang="x-default" href="https://remote.code89757.com/terms/" />
 
   <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png" />
   <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png" />
@@ -24,7 +24,7 @@
       if (list) l = q = list[1];
       if (q === "zh") {
         canon = document.querySelector('link[rel="canonical"]');
-        if (canon) canon.setAttribute("href", "https://remote.code89757.com/terms?lang=zh");
+        if (canon) canon.setAttribute("href", "https://remote.code89757.com/terms/?lang=zh");
       }
       if (t !== "light" && t !== "dark") {
         t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -356,6 +356,6 @@
     </div>
   </footer>
 
-  <script src="/legal.js?v=20261209-1"></script>
+  <script src="/legal.js?v=20261209-2"></script>
 </body>
 </html>

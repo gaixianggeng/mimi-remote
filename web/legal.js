@@ -48,17 +48,43 @@
     });
   }
 
-  function swapHashLanguage(next) {
+  function syncLocationLang(next) {
+    if (!window.history || !history.replaceState || !explicitQueryLang) return;
+    var url = location.pathname;
+    if (typeof URLSearchParams === "function") {
+      var params = new URLSearchParams(location.search);
+      params.set("lang", next);
+      url += "?" + params.toString();
+    } else {
+      url += "?lang=" + next;
+    }
+    var hash = mappedHash(next) || location.hash;
+    history.replaceState(null, "", url + hash);
+    explicitQueryLang = next;
+    var canon = document.querySelector('link[rel="canonical"]');
+    if (canon) {
+      var baseCanon = canon.getAttribute("href").split("?")[0];
+      canon.setAttribute("href", next === "zh" ? baseCanon + "?lang=zh" : baseCanon);
+    }
+  }
+
+  function mappedHash(next) {
     var hash = location.hash;
-    if (!hash || !window.history || !history.replaceState) return;
+    if (!hash) return null;
     var mapped = null;
     if (hash === "#doc-zh" || hash === "#doc-en") {
       mapped = "#doc-" + next;
     } else if (/^#(zh|en)-/.test(hash)) {
       mapped = "#" + next + hash.slice(3);
     }
-    if (mapped && mapped !== hash && document.getElementById(mapped.slice(1))) {
-      history.replaceState(null, "", mapped);
+    return mapped && mapped !== hash && document.getElementById(mapped.slice(1)) ? mapped : null;
+  }
+
+  function swapHashLanguage(next) {
+    if (!window.history || !history.replaceState) return;
+    var mapped = mappedHash(next);
+    if (mapped) {
+      history.replaceState(null, "", location.pathname + location.search + mapped);
     }
   }
 
@@ -91,9 +117,10 @@
 
     labelThemeToggles();
     if (remember) {
-      explicitQueryLang = null;
       store(LANG_KEY, lang);
-      swapHashLanguage(lang);
+      /* 若 URL 原本带有 ?lang=，同步改写该参数，避免刷新时回退到旧语言。 */
+      if (explicitQueryLang) syncLocationLang(lang);
+      else swapHashLanguage(lang);
     }
     syncNavQuery(explicitQueryLang);
   }
