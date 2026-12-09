@@ -1,4 +1,6 @@
 import Combine
+import SwiftUI
+import UIKit
 import XCTest
 @testable import MimiRemote
 
@@ -28,22 +30,114 @@ final class WorkspaceGitStoreTests: XCTestCase {
         XCTAssertEqual(store.workspaceGitStore.gitStatusByPath[path]?.head, "host-result")
     }
 
-    func testFacadeSharesStorageAndForwardsObservation() {
+    func testFacadeSharesStorageWithoutForwardingObservationToSessionStore() {
         let store = SessionStore(
             appStore: makeIsolatedAppStore(),
             conversationStore: ConversationStore(),
             logStore: LogStore(),
             clientFactory: { throw AgentAPIError.invalidResponse }
         )
-        var changes = 0
-        let observation = store.objectWillChange.sink { _ in changes += 1 }
+        var sessionStoreChanges = 0
+        var gitStoreChanges = 0
+        let sessionObservation = store.objectWillChange.sink { _ in sessionStoreChanges += 1 }
+        let gitObservation = store.workspaceGitStore.objectWillChange.sink { _ in gitStoreChanges += 1 }
 
         store.workspaceGitStore.gitStatusByPath[path] = status("one-owner")
         XCTAssertEqual(store.gitStatusByPath[path]?.head, "one-owner")
         store.gitStatusByPath.removeAll()
         XCTAssertTrue(store.workspaceGitStore.gitStatusByPath.isEmpty)
-        XCTAssertGreaterThanOrEqual(changes, 2)
-        withExtendedLifetime(observation) {}
+        XCTAssertGreaterThanOrEqual(gitStoreChanges, 2)
+        XCTAssertEqual(sessionStoreChanges, 0, "WorkspaceGitStore 变更不得再无条件广播全量 SessionStore.objectWillChange")
+        withExtendedLifetime((sessionObservation, gitObservation)) {}
+    }
+
+    func testRefreshingWorkspaceGitSummariesDoesNotBroadcastSessionStoreOrTimestampPublishes() async {
+        let probe = WorkspaceGitClientProbe(status: status("summary-head"))
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { throw AgentAPIError.invalidResponse },
+            workspaceGitClientFactory: { probe }
+        )
+        let project = AgentProject(id: "ws-1", name: "Repo", path: path)
+
+        var sessionStoreChanges = 0
+        var gitStoreChanges = 0
+        let sessionObservation = store.objectWillChange.sink { _ in sessionStoreChanges += 1 }
+        let gitObservation = store.workspaceGitStore.objectWillChange.sink { _ in gitStoreChanges += 1 }
+
+        await store.refreshWorkspaceGitSummaries(for: [project], force: true)
+        XCTAssertEqual(store.workspaceGitSummaryByPath[path]?.head, "summary-head")
+        XCTAssertEqual(sessionStoreChanges, 0, "刷新工作区 Git 摘要不应触发 SessionStore 全量广播")
+        XCTAssertEqual(gitStoreChanges, 1, "单次新摘要写入只应发布 workspaceGitSummaryByPath，不应因时间戳或 refreshing 集合额外发布")
+
+        // 相同摘要再次强制刷新，仅更新 TTL 时间戳，不应再次发布。
+        await store.refreshWorkspaceGitSummaries(for: [project], force: true)
+        XCTAssertEqual(sessionStoreChanges, 0)
+        XCTAssertEqual(gitStoreChanges, 1)
+
+        // 直接写内部时间戳与进行中集合也不得触发不必要发布。
+        store.workspaceGitStore.workspaceGitSummaryUpdatedAtByPath[path] = Date().addingTimeInterval(10)
+        store.workspaceGitStore.refreshingWorkspaceGitSummaryPaths.insert(path)
+        store.workspaceGitStore.refreshingWorkspaceGitSummaryPaths.remove(path)
+        XCTAssertEqual(sessionStoreChanges, 0)
+        XCTAssertEqual(gitStoreChanges, 1)
+
+        withExtendedLifetime((sessionObservation, gitObservation)) {}
+    }
+
+    func testDiffPanelObservesWorkspaceGitStoreDirectlyWithoutSessionStoreBroadcast() async {
+        let probe = WorkspaceGitClientProbe(status: status("direct-diff-head"))
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { throw AgentAPIError.invalidResponse },
+            workspaceGitClientFactory: { probe }
+        )
+        let conversationStore = ConversationStore()
+        let themeSuite = "WorkspaceGitStoreTests.Theme.\(UUID().uuidString)"
+        let themeDefaults = UserDefaults(suiteName: themeSuite)!
+        defer { themeDefaults.removePersistentDomain(forName: themeSuite) }
+        let themeStore = ThemeStore(defaults: themeDefaults)
+
+        var sessionStoreChanges = 0
+        let sessionObservation = store.objectWillChange.sink { _ in sessionStoreChanges += 1 }
+
+        let view = DiffPanelView(workspacePath: path)
+            .environmentObject(store)
+            .environmentObject(conversationStore)
+            .environmentObject(themeStore)
+
+        let bounds = CGRect(x: 0, y: 0, width: 420, height: 700)
+        let host = UIHostingController(rootView: view)
+        let window: UIWindow
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            window = UIWindow(windowScene: scene)
+            window.frame = bounds
+        } else {
+            window = UIWindow(frame: bounds)
+        }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.rootViewController = nil
+            window.isHidden = true
+        }
+        host.view.frame = bounds
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+
+        for _ in 0..<20 where store.workspaceGitStore.gitStatus(for: path) == nil {
+            try? await Task.sleep(for: .milliseconds(20))
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+        }
+
+        XCTAssertEqual(store.workspaceGitStore.gitStatus(for: path)?.head, "direct-diff-head")
+        XCTAssertEqual(sessionStoreChanges, 0, "DiffPanelView 刷新 Git 状态时不得广播 SessionStore.objectWillChange")
+        withExtendedLifetime(sessionObservation) {}
     }
 
     func testOldHostSuccessCannotReplaceNewHostStateOrClearLoading() async {
