@@ -432,7 +432,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             return summary.succeededCount > 0 ? .partial : .failed
         }
         if summary.succeededCount > 0 {
-            return .ok
+            return summary.cancelledCount > 0 ? .partial : .ok
         }
         if summary.cancelledCount > 0 {
             return .cancelled
@@ -694,13 +694,26 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                     if isCancellationError(error) {
                         summary.cancelledCount += 1
                         blockedRuntimesInPump.insert(runtime)
-                        WorkspaceSwipeSignpost.recordCancel(
-                            layer: .pageTask,
-                            mode: .all,
-                            workspaceID: key.workspaceID,
-                            runtime: runtime.runtimeProvider,
-                            cause: .scopeChange
-                        )
+                        // 仅在页面任务确被取消、Host/工作区范围变化或调用被取代时记 `page_task`；
+                        // 底层传输自行返回取消（如 Harness 传输已记 `transport` 的 `.cancelled`）
+                        // 且页面任务仍活跃、范围未变时，不再额外误报 `page_task/scope_change`。
+                        let hostChanged = sessionStore.appStore.activeHostScope != key.hostScope
+                        let superseded = slots[key]?.activeInvocationID != invocationID
+                        let workspaceChanged = sessionStore.workspacesByID[key.workspaceID].map {
+                            !sessionStore.isCurrentWorkspaceIdentity($0, hostScope: key.hostScope)
+                        } ?? true
+                        if Task.isCancelled || hostChanged || superseded || workspaceChanged {
+                            let cause: WorkspaceSwipeSignpost.CancelCause = hostChanged
+                                ? .hostChange
+                                : (superseded ? .invocationSuperseded : .scopeChange)
+                            WorkspaceSwipeSignpost.recordCancel(
+                                layer: .pageTask,
+                                mode: .all,
+                                workspaceID: key.workspaceID,
+                                runtime: runtime.runtimeProvider,
+                                cause: cause
+                            )
+                        }
                         if let previous = previousStreamsForFallback[runtime], previous.hasLoadedAnyPage {
                             updatedSlot.engine.restoreStream(runtime, from: previous)
                         } else if let existing = updatedSlot.engine.streams[runtime], existing.hasLoadedAnyPage {

@@ -364,24 +364,24 @@ extension SessionStore {
                     )
                 }
             }
+            try requireCurrentProjectsGitHost(lease)
+            if let canonicalFirstPageResult,
+               let requestLineage = canonicalFirstPageResult.requestLineage,
+               !isCurrentSessionListRequestLineage(
+                   requestLineage,
+                   workspace: workspace,
+                   hostScope: lease.scope,
+                   runtimeProvider: normalizedRuntime
+               ) {
+                // 旧首屏即使稍后在 apply 阶段会被拒绝，也不能先覆盖目录成员集合。
+                throw CancellationError()
+            }
             standaloneAttemptOutcome = "ok"
         } catch {
             standaloneAttemptOutcome = isCancellationError(error)
                 ? "cancelled"
                 : (sessionListPolicyFailure(from: error) != nil ? "rate_limited" : "err")
             throw error
-        }
-        try requireCurrentProjectsGitHost(lease)
-        if let canonicalFirstPageResult,
-           let requestLineage = canonicalFirstPageResult.requestLineage,
-           !isCurrentSessionListRequestLineage(
-               requestLineage,
-               workspace: workspace,
-               hostScope: lease.scope,
-               runtimeProvider: normalizedRuntime
-           ) {
-            // 旧首屏即使稍后在 apply 阶段会被拒绝，也不能先覆盖目录成员集合。
-            throw CancellationError()
         }
 
         let prepared = sessions(page.sessions, in: workspace).map(sessionPreparedForStorage)

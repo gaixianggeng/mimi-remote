@@ -254,6 +254,7 @@ enum WorkspaceSwipeSignpost {
 
         var refreshAttemptCount = 0
         var refreshAttemptRetryCount = 0
+        var refreshAttemptOutcomeCounts: [String: Int] = [:]
         var reuseSharedInFlightCount = 0
         var reuseLargerInFlightCount = 0
         var reuseCacheCount = 0
@@ -871,7 +872,9 @@ enum WorkspaceSwipeSignpost {
     static func endRefreshAttempt(_ token: IntervalToken?, delivery: AttemptDelivery? = nil, outcome: String) {
         guard let token else { return }
         let deliveryText = delivery?.rawValue ?? "none"
-        endInterval(token, workspaceID: "", publicMetadata: "delivery=\(deliveryText) outcome=\(outcome)")
+        endInterval(token, workspaceID: "", publicMetadata: "delivery=\(deliveryText) outcome=\(outcome)") { snapshot in
+            snapshot.refreshAttemptOutcomeCounts[outcome, default: 0] &+= 1
+        }
     }
 
     /// 记录 single-flight / 短缓存复用命中（`sessionListFirstPage` 等处；**不计入实发 RPC**）。

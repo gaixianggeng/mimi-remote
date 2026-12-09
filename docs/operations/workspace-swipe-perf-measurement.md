@@ -107,7 +107,7 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
   -only-testing:MimiRemoteUITests/WorkspaceSwipePerformanceUITests/testSingleSwipeSingleRuntimeCold
 ```
 
-每个 UI 测试都会将 `perf_snapshot_<场景>_exec<N>.json`（或静置场景 `perf_snapshot_idle_hold_*.json`）、排除首轮热身后的正式采样汇总 `perf_signpost_summary_<场景>_formal.json`（高频对照为 `perf_frame_sample_*.json`、`perf_frame_metrics_*_formal.json` 与 `*_summary`）与 XCTest metrics 写入 `.xcresult` 附件，便于回填下方基线表。
+滑动与首次进入类 UI 用例会将 `perf_snapshot_<场景>_exec<N>.json`、排除首轮热身后的正式采样汇总 `perf_signpost_summary_<场景>_formal.json`（高频对照为 `perf_frame_sample_*.json`、`perf_frame_metrics_*_formal.json` 与 `*_summary`）与 XCTest metrics 写入 `.xcresult` 附件，便于回填下方基线表。静置对照（`testIdleHoldWithHarnessToggle`，附件为 `perf_snapshot_idle_hold_*.json`）与点胶囊（`testChipTapImmediateSelection`，附件为 `perf_snapshot_chip_tap_immediate.json`）**只写 snapshot 附件**，不产出正式汇总（`*_formal.json`）与 XCTest metrics。
 
 ## 5. 真机 Release / Profile 采集要点
 
