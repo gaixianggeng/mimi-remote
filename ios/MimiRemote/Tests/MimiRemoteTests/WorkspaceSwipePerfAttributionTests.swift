@@ -1,5 +1,6 @@
 #if DEBUG
 import Foundation
+import os
 import XCTest
 @testable import MimiRemote
 
@@ -26,6 +27,7 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
     }
 
     override func tearDown() {
+        WorkspaceSwipeSignpost.setEmittedSystemEventObserverForTesting(nil)
         WorkspaceSwipeSignpost.resetCounters()
         WorkspaceSwipeSignpost.setHighFrequencyEnabled(previousHighFrequency)
         WorkspaceSwipeSignpost.setCountersEnabled(previousCounters)
@@ -748,6 +750,145 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
         XCTAssertEqual(nilTokenSnap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.transportAborted.rawValue], 1)
         XCTAssertEqual(nilTokenSnap.rpcTransportCancelledCount, 0)
         XCTAssertEqual(nilTokenSnap.activeIntervalCount, 0)
+    }
+
+    /// Issue #1277 P3：延迟取消在旧 token 跨 `resetCounters()` 或空 token 场景下，
+    /// 仍须照常发出系统事件（`workspace_session_rpc_final` / `workspace_session_cancel`），
+    /// 同时旧 token 不得污染新一轮 DEBUG 计数器（与即时取消解耦逻辑一致）。
+    func testDeferredTransportCancelDecouplesSystemEventsFromCounterResetAndHandlesNilToken() async throws {
+        let singleCtx = WorkspaceSwipeSignpost.RPCContext(
+            workspaceID: "ws-deferred-decouple",
+            runtime: "codex",
+            mode: .single
+        )
+        let recordedEvents = OSAllocatedUnfairLock(initialState: [WorkspaceSwipeSignpost.EmittedSystemEventForTesting]())
+        WorkspaceSwipeSignpost.setEmittedSystemEventObserverForTesting { event in
+            recordedEvents.withLock { $0.append(event) }
+        }
+        defer { WorkspaceSwipeSignpost.setEmittedSystemEventObserverForTesting(nil) }
+
+        // 1) 旧 token 跨 resetCounters()：不污染新一轮 DEBUG 计数，但首次补记仍关联原 signpostID 发出两条系统事件，二次补记幂等静默。
+        WorkspaceSwipeSignpost.resetCounters()
+        let staleToken = try XCTUnwrap(WorkspaceSwipeSignpost.beginRPC(method: "thread/list", context: singleCtx))
+        WorkspaceSwipeSignpost.endRPCDeferringOutcome(staleToken)
+        WorkspaceSwipeSignpost.resetCounters()
+        recordedEvents.withLock { $0.removeAll() }
+
+        XCTAssertFalse(WorkspaceSwipeSignpost.recordDeferredTransportCancel(
+            token: staleToken,
+            mode: .single,
+            workspaceID: "ws-deferred-decouple",
+            runtime: "codex",
+            cause: .transportAborted
+        ))
+        XCTAssertFalse(WorkspaceSwipeSignpost.recordDeferredTransportCancel(
+            token: staleToken,
+            mode: .single,
+            workspaceID: "ws-deferred-decouple",
+            runtime: "codex",
+            cause: .transportAborted
+        ))
+        let staleSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(staleSnap.rpcTransportCancelledCount, 0)
+        XCTAssertEqual(staleSnap.cancelTransportCount, 0)
+        XCTAssertTrue(staleSnap.cancelByCause.isEmpty)
+
+        let staleEvents = recordedEvents.withLock { $0 }
+        XCTAssertEqual(staleEvents.map(\.name), ["workspace_session_rpc_final", "workspace_session_cancel"])
+        XCTAssertEqual(staleEvents[0].signpostRawID, staleToken.signpostID.rawValue)
+        XCTAssertTrue(staleEvents[0].metadata.contains("outcome=transport_cancelled"))
+        XCTAssertEqual(staleEvents[1].signpostRawID, staleToken.signpostID.rawValue)
+        XCTAssertTrue(staleEvents[1].metadata.contains("layer=transport"))
+        XCTAssertTrue(staleEvents[1].metadata.contains("cause=transport_aborted"))
+
+        // 2) 旧 token 延迟普通结果补记跨 resetCounters()：同样不污染计数但仍发出 workspace_session_rpc_final，且幂等。
+        WorkspaceSwipeSignpost.resetCounters()
+        let staleErrToken = try XCTUnwrap(WorkspaceSwipeSignpost.beginRPC(method: "thread/list", context: singleCtx))
+        WorkspaceSwipeSignpost.endRPCDeferringOutcome(staleErrToken)
+        WorkspaceSwipeSignpost.resetCounters()
+        recordedEvents.withLock { $0.removeAll() }
+
+        XCTAssertFalse(WorkspaceSwipeSignpost.recordDeferredRPCOutcome(staleErrToken, outcome: .err))
+        XCTAssertFalse(WorkspaceSwipeSignpost.recordDeferredRPCOutcome(staleErrToken, outcome: .err))
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().rpcErrorCount, 0)
+        let staleErrEvents = recordedEvents.withLock { $0 }
+        XCTAssertEqual(staleErrEvents.map(\.name), ["workspace_session_rpc_final"])
+        XCTAssertEqual(staleErrEvents[0].signpostRawID, staleErrToken.signpostID.rawValue)
+        XCTAssertTrue(staleErrEvents[0].metadata.contains("outcome=err"))
+
+        // 3) 空 token（请求开始时观测关闭、取消时已开启）：回退 recordCancel 发出 workspace_session_cancel；
+        //    计数器关闭时仅发系统事件且保持 DEBUG 计数为零。
+        WorkspaceSwipeSignpost.resetCounters()
+        WorkspaceSwipeSignpost.setCountersEnabled(false)
+        recordedEvents.withLock { $0.removeAll() }
+        XCTAssertFalse(WorkspaceSwipeSignpost.recordDeferredTransportCancel(
+            token: nil,
+            mode: .single,
+            workspaceID: "ws-deferred-nil-nocount",
+            runtime: "codex",
+            cause: .requestCancelled
+        ))
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().cancelTransportCount, 0)
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().rpcTransportCancelledCount, 0)
+        let nilNoCountEvents = recordedEvents.withLock { $0 }
+        XCTAssertEqual(nilNoCountEvents.map(\.name), ["workspace_session_cancel"])
+        XCTAssertTrue(nilNoCountEvents[0].metadata.contains("cause=request_cancelled"))
+
+        WorkspaceSwipeSignpost.setCountersEnabled(true)
+        WorkspaceSwipeSignpost.resetCounters()
+        recordedEvents.withLock { $0.removeAll() }
+        XCTAssertFalse(WorkspaceSwipeSignpost.recordDeferredTransportCancel(
+            token: nil,
+            mode: .single,
+            workspaceID: "ws-deferred-nil",
+            runtime: "codex",
+            cause: .transportAborted
+        ))
+        let nilSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(nilSnap.cancelTransportCount, 1)
+        XCTAssertEqual(nilSnap.cancelTransportSingleCount, 1)
+        XCTAssertEqual(nilSnap.rpcTransportCancelledCount, 0)
+        XCTAssertEqual(recordedEvents.withLock { $0 }.map(\.name), ["workspace_session_cancel"])
+
+        // 4) 端到端 Codex 延迟取消跨 resetCounters()：非取消断连先收口区间 -> resetCounters -> send 抛取消，
+        //    新一轮 DEBUG 计数保持为零，但两条关联系统事件仍按原 signpostID 发出。
+        let sendGate = AttributionGate()
+        let sendHandledGate = AttributionGate()
+        defer { sendGate.release() }
+        let transport = ControllableCodexTransport(sendGate: sendGate, sendError: URLError(.cancelled))
+        let conn = CodexAppServerConnection(transport: transport, requestTimeout: 2)
+        try await connectControllable(conn, transport: transport)
+        await conn.setOnThreadListSendHandledForTesting { sendHandledGate.release() }
+        WorkspaceSwipeSignpost.resetCounters()
+
+        let sendTask = Task {
+            try await WorkspaceSwipeSignpost.$rpcContext.withValue(singleCtx) {
+                try await conn.send(CodexAppServerRequestSpec(method: "thread/list"))
+            }
+        }
+        try await waitUntil { sendGate.hasEntered }
+        transport.failReceive(URLError(.networkConnectionLost))
+        do {
+            _ = try await sendTask.value
+            XCTFail("接收循环断连应抛 outcomeUnknown")
+        } catch CodexAppServerConnectionError.outcomeUnknown {}
+
+        WorkspaceSwipeSignpost.resetCounters()
+        recordedEvents.withLock { $0.removeAll() }
+        sendGate.release()
+        try await waitUntil(message: "等待 Codex 延迟取消收口处理完成超时") {
+            transport.didFinishThreadListSend && sendHandledGate.isReleased
+        }
+        await conn.disconnect()
+
+        let e2eSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(e2eSnap.cancelTransportCount, 0)
+        XCTAssertEqual(e2eSnap.rpcTransportCancelledCount, 0)
+        XCTAssertEqual(e2eSnap.activeIntervalCount, 0)
+        let e2eEvents = recordedEvents.withLock { $0 }
+        XCTAssertEqual(e2eEvents.map(\.name), ["workspace_session_rpc_final", "workspace_session_cancel"])
+        XCTAssertEqual(e2eEvents[0].signpostRawID, e2eEvents[1].signpostRawID)
+        XCTAssertNotEqual(e2eEvents[0].signpostRawID, 0)
     }
 
     func testHarnessPreCancelledTaskStillCountsSentAndAttributesTransport() async throws {

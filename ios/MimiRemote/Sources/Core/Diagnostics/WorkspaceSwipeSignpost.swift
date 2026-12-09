@@ -414,6 +414,22 @@ enum WorkspaceSwipeSignpost {
     }
 
     private static let storage = OSAllocatedUnfairLock(initialState: Storage.makeDefault())
+
+    struct EmittedSystemEventForTesting: Equatable, Sendable {
+        let name: String
+        let signpostRawID: UInt64
+        let metadata: String
+    }
+
+    private static let emittedEventObserverLock = OSAllocatedUnfairLock<(@Sendable (EmittedSystemEventForTesting) -> Void)?>(
+        initialState: nil
+    )
+
+    static func setEmittedSystemEventObserverForTesting(
+        _ observer: (@Sendable (EmittedSystemEventForTesting) -> Void)?
+    ) {
+        emittedEventObserverLock.withLock { $0 = observer }
+    }
 #elseif MIMI_PERF_SIGNPOST
     private static let highFrequencyFlag = OSAllocatedUnfairLock(initialState: defaultHighFrequencyEnabled())
 #endif
@@ -1041,13 +1057,16 @@ enum WorkspaceSwipeSignpost {
 
     /// 为已通过 `endRPCDeferringOutcome` 结束区间的 RPC 补记一次最终结果（不再次结束区间），
     /// 并复用原 RPC 区间的 `signpostID` 发出 `workspace_session_rpc_final` 事件以便 Instruments 关联。
-    /// 返回 `false` 表示 token 为空、已补记过，或 DEBUG 计数器期间已重置。
+    /// - 首次补记时，系统 `workspace_session_rpc_final` 事件与 DEBUG 计数轮有效性解耦，
+    ///   跨 `resetCounters()` 后仍照常发出且不污染新一轮计数；
+    /// - 返回 `false` 表示 token 为空、已补记过，或 DEBUG 计数器期间已重置（未计入本轮快照）。
     @discardableResult
     static func recordDeferredRPCOutcome(_ token: IntervalToken?, outcome: RPCOutcome) -> Bool {
         guard let token, token.claimDeferredOutcome() else { return false }
+        var countedInCurrentRound = true
 #if DEBUG
         if token.tracksCounter {
-            let valid = storage.withLock { store -> Bool in
+            countedInCurrentRound = storage.withLock { store -> Bool in
                 guard store.seenTokenIDs.contains(token.tokenID) else { return false }
                 switch outcome {
                 case .ok: break
@@ -1058,17 +1077,19 @@ enum WorkspaceSwipeSignpost {
                 }
                 return true
             }
-            guard valid else { return false }
         }
 #endif
         emitDeferredRPCFinalEvent(token: token, outcome: outcome)
-        return true
+        return countedInCurrentRound
     }
 
-    /// 为已通过 `endRPCDeferringOutcome` 结束区间的 RPC 原子补记延迟传输取消：
-    /// 在同一次锁内校验 `seenTokenIDs` 并同时累加 RPC 取消结果计数与 `transport` 取消事件计数，
-    /// 避免跨越 `resetCounters()` 出现孤立计数；随后复用原 RPC 的 `signpostID` 发出
-    /// `workspace_session_rpc_final` 与 `workspace_session_cancel` 事件。
+    /// 为已通过 `endRPCDeferringOutcome` 结束区间的 RPC 原子补记延迟传输取消（与即时取消解耦口径一致）：
+    /// - `token == nil`（请求开始时观测关闭）：委托 `recordCancel(layer: .transport, ...)` 按当前开关与上下文发出/计数独立事件；
+    /// - `token != nil` 首次补记：`#if DEBUG` 下于同一次锁内校验 `seenTokenIDs`，仅当 token 仍属于当前计数轮时
+    ///   同时累加 `rpcTransportCancelledCount` 与 `transport` 取消事件计数；系统 `workspace_session_rpc_final`
+    ///   与 `workspace_session_cancel` 事件与计数轮有效性解耦，在 `signposter.isEnabled` 时照常关联原 `signpostID` 发出；
+    /// - `token != nil` 重复补记：由 `claimDeferredOutcome()` 拦截，完全静默。
+    /// 返回值表示本次是否计入当前轮 RPC+取消原子计数（空 token、重复补记或跨 `resetCounters()` 均为 `false`）。
     @discardableResult
     static func recordDeferredTransportCancel(
         token: IntervalToken?,
@@ -1077,7 +1098,17 @@ enum WorkspaceSwipeSignpost {
         runtime: String? = nil,
         cause: CancelCause
     ) -> Bool {
-        guard let token, token.claimDeferredOutcome() else { return false }
+        guard let token else {
+            recordCancel(
+                layer: .transport,
+                mode: mode,
+                workspaceID: workspaceID,
+                runtime: runtime,
+                cause: cause
+            )
+            return false
+        }
+        guard token.claimDeferredOutcome() else { return false }
         let inherited = rpcContext
         let resolvedMode = mode ?? token.mode ?? inherited?.mode ?? .background
         let resolvedWorkspaceID = workspaceID ?? inherited?.workspaceID ?? ""
@@ -1085,15 +1116,15 @@ enum WorkspaceSwipeSignpost {
             ?? (token.runtime?.isEmpty == false ? token.runtime : nil)
             ?? inherited?.runtime
             ?? "unknown"
+        var countedInCurrentRound = true
 #if DEBUG
         if token.tracksCounter {
-            let valid = storage.withLock { store -> Bool in
+            countedInCurrentRound = storage.withLock { store -> Bool in
                 guard store.seenTokenIDs.contains(token.tokenID) else { return false }
                 store.snapshot.rpcTransportCancelledCount &+= 1
                 applyCancelCounter(to: &store.snapshot, layer: .transport, mode: resolvedMode, cause: cause)
                 return true
             }
-            guard valid else { return false }
         }
 #endif
         emitDeferredRPCFinalEvent(token: token, outcome: .transportCancelled)
@@ -1105,7 +1136,7 @@ enum WorkspaceSwipeSignpost {
             cause: cause,
             correlatedWith: token
         )
-        return true
+        return countedInCurrentRound
     }
 
     /// 记录三类取消**事件**（`page_task` / `local_wait` / `transport`，非去重任务数），覆盖单运行时与「全部」模式。
@@ -1187,6 +1218,15 @@ enum WorkspaceSwipeSignpost {
             id: token.signpostID,
             "\(meta, privacy: .public)"
         )
+#if DEBUG
+        if let observer = emittedEventObserverLock.withLock({ $0 }) {
+            observer(EmittedSystemEventForTesting(
+                name: "workspace_session_rpc_final",
+                signpostRawID: token.signpostID.rawValue,
+                metadata: meta
+            ))
+        }
+#endif
     }
 
     private static func emitCancelEvent(
@@ -1206,6 +1246,13 @@ enum WorkspaceSwipeSignpost {
             id: id,
             "workspaceID=\(workspaceID, privacy: .public) \(meta, privacy: .public)"
         )
+        if let observer = emittedEventObserverLock.withLock({ $0 }) {
+            observer(EmittedSystemEventForTesting(
+                name: "workspace_session_cancel",
+                signpostRawID: id.rawValue,
+                metadata: meta
+            ))
+        }
 #else
         signposter.emitEvent(
             "workspace_session_cancel",
