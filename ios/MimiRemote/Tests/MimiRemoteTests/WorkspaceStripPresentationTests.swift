@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import UIKit
 import XCTest
@@ -2018,6 +2019,175 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         }
 
         return search(root)
+    }
+
+    @MainActor
+    func testWorkspacePagerTransitionStateIsolatesDistantChipSlotsFromObservationInvalidation() {
+        final class CounterBox: @unchecked Sendable {
+            var counts: [Int: Int] = [:]
+            var armedIndices: Set<Int> = []
+            var parentSlotLookupInvalidations = 0
+        }
+
+        let state = WorkspacePagerTransitionState()
+        let counters = CounterBox()
+        let slots: [WorkspaceChipTransitionSlot] = withObservationTracking {
+            (0..<10).map { state.slot(for: $0) }
+        } onChange: {
+            counters.parentSlotLookupInvalidations += 1
+        }
+
+        // 先落到第 0 页，所有槽位完成首帧初始化；远端槽位（index >= 4）已钳制在衰减底值。
+        state.update(pagePosition: 0.0)
+        XCTAssertEqual(counters.parentSlotLookupInvalidations, 0, "读取 slot(for:) 不应让父视图订阅 pagePosition 变更")
+        XCTAssertEqual(slots[0].selectionProgress, 1.0)
+        XCTAssertEqual(slots[1].selectionProgress, 0.0)
+        XCTAssertEqual(slots[5].selectionProgress, 0.0)
+        XCTAssertEqual(
+            slots[5].clampedVisualDistance,
+            WorkspacePagerTransition.maxEffectiveVisualDistance(restingNameDisclosure: 0)
+        )
+
+        func ensureTrackingSlot(_ index: Int) {
+            guard counters.armedIndices.insert(index).inserted else { return }
+            withObservationTracking {
+                _ = slots[index].selectionProgress
+                _ = slots[index].clampedVisualDistance
+            } onChange: {
+                counters.armedIndices.remove(index)
+                counters.counts[index, default: 0] += 1
+            }
+        }
+
+        // 拖动 0.0 -> 0.3：index 0/1/2 处于波形衰减范围内应收到通知，index 5/8 应保持零失效。
+        for step in [CGFloat(0.1), 0.2, 0.3] {
+            for idx in [0, 1, 2, 5, 8] {
+                ensureTrackingSlot(idx)
+            }
+            state.update(pagePosition: step)
+        }
+        XCTAssertEqual(counters.counts[0], 3, "当前页胶囊应逐帧更新")
+        XCTAssertEqual(counters.counts[1], 3, "目标相邻胶囊应逐帧更新")
+        XCTAssertEqual(counters.counts[2], 3, "波形衰减区胶囊应随距离平滑更新")
+        XCTAssertEqual(counters.counts[5, default: 0], 0, "超出衰减截止距离的远端胶囊不应被无效失效")
+        XCTAssertEqual(counters.counts[8, default: 0], 0, "更远端胶囊不应被无效失效")
+
+        // 宽屏 restingNameDisclosure = 1.0 时衰减截止距离收敛到 2.0，拖动 0.3 -> 0.8 期间 index 3 也保持零失效。
+        state.update(restingNameDisclosure: 1.0)
+        counters.counts.removeAll()
+        for step in [CGFloat(0.45), 0.65, 0.8] {
+            for idx in [0, 1, 3, 5] {
+                ensureTrackingSlot(idx)
+            }
+            state.update(pagePosition: step)
+        }
+        XCTAssertEqual(counters.counts[0], 3)
+        XCTAssertEqual(counters.counts[1], 3)
+        XCTAssertEqual(counters.counts[3, default: 0], 0, "宽屏截止距离 2.0 之外的胶囊不应失效")
+        XCTAssertEqual(counters.counts[5, default: 0], 0)
+
+        // 当滑动进入 index 5 邻域（4.4），此前唯一挂载的观察者应准确唤醒 1 次并同步进度。
+        counters.counts.removeAll()
+        ensureTrackingSlot(5)
+        state.update(pagePosition: 4.4)
+        XCTAssertEqual(counters.counts[5], 1)
+        XCTAssertEqual(slots[5].selectionProgress ?? -1, 0.4, accuracy: 0.0001)
+        XCTAssertEqual(slots[5].clampedVisualDistance ?? -1, 0.6, accuracy: 0.0001)
+
+        // 置空 pagePosition 复位全部槽位，且裁剪后旧索引不再保留。
+        state.update(pagePosition: nil)
+        XCTAssertNil(slots[5].selectionProgress)
+        XCTAssertNil(slots[5].clampedVisualDistance)
+        state.pruneSlots(keepingCount: 3)
+        XCTAssertFalse(state.slot(for: 5) === slots[5], "pruneSlots 后越界索引应释放旧槽位实例")
+    }
+
+    func testWorkspacePagerTransitionClampedOpacityMatchesUnclampedFormula() {
+        for disclosure in [CGFloat(0), 0.25, 0.5, 0.75, 1.0] {
+            let maxDistance = WorkspacePagerTransition.maxEffectiveVisualDistance(
+                restingNameDisclosure: disclosure
+            )
+            let floor = 0.42 + 0.26 * Double(disclosure)
+            for rawDistanceStep in 0...100 {
+                let rawDistance = CGFloat(rawDistanceStep) * 0.1
+                let expected = max(floor, 1 - Double(rawDistance) * 0.16)
+                let clamped = WorkspacePagerTransition.clampedVisualDistance(
+                    projectIndex: 0,
+                    pagePosition: rawDistance,
+                    maxVisualDistance: maxDistance
+                )
+                let actual = WorkspacePagerTransition.chipOpacity(
+                    visualDistance: clamped,
+                    restingNameDisclosure: disclosure
+                )
+                XCTAssertEqual(
+                    actual,
+                    expected,
+                    accuracy: 1e-12,
+                    "钳制距离后的透明度必须与原公式逐点一致（disclosure=\(disclosure), d=\(rawDistance)）"
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testWorkspaceProjectChipIconExclusionsMatchesOtherProjectAssignmentsAndClearsWhenPoolExhausted() {
+        let suite = "WorkspaceChipIconExclusions.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let appearanceStore = WorkspaceAppearanceStore(defaults: defaults)
+        let profileID = "profile-a"
+        let projectIDs = ["p-0", "p-1", "p-2"]
+
+        appearanceStore.setCustomCharacterID("sun-wukong", style: .journey, profileID: profileID, projectID: "p-0")
+        appearanceStore.setCustomCharacterID("zhu-bajie", style: .journey, profileID: profileID, projectID: "p-1")
+        appearanceStore.setCustomCharacterID("white-bone-demon", style: .journey, profileID: profileID, projectID: "p-2")
+
+        let excludedCharsForP0 = WorkspaceProjectChipIconExclusions.unavailableCharacterIDs(
+            for: "p-0",
+            allProjectIDs: projectIDs,
+            style: .journey,
+            profileID: profileID,
+            appearanceStore: appearanceStore
+        )
+        XCTAssertEqual(excludedCharsForP0, ["zhu-bajie", "white-bone-demon"])
+        XCTAssertFalse(excludedCharsForP0.contains("sun-wukong"))
+
+        appearanceStore.setCustomEmoji("🚀", profileID: profileID, projectID: "p-0")
+        appearanceStore.setCustomEmoji("🔥", profileID: profileID, projectID: "p-1")
+        appearanceStore.setCustomEmoji("🌟", profileID: profileID, projectID: "p-2")
+
+        let excludedEmojiForP0 = WorkspaceProjectChipIconExclusions.unavailableEmoji(
+            for: "p-0",
+            allProjectIDs: projectIDs,
+            profileID: profileID,
+            appearanceStore: appearanceStore
+        )
+        XCTAssertEqual(excludedEmojiForP0, ["🔥", "🌟"])
+        XCTAssertFalse(excludedEmojiForP0.contains("🚀"))
+
+        // 项目数量超过内置池容量时不再禁用任何选项，与原有语义一致。
+        let overflowCharacterProjects = (0...(WorkspaceAppearanceStore.characters(for: .journey).count + 1))
+            .map { "char-overflow-\($0)" }
+        XCTAssertTrue(
+            WorkspaceProjectChipIconExclusions.unavailableCharacterIDs(
+                for: overflowCharacterProjects[0],
+                allProjectIDs: overflowCharacterProjects,
+                style: .journey,
+                profileID: profileID,
+                appearanceStore: appearanceStore
+            ).isEmpty
+        )
+        let overflowEmojiProjects = (0...(WorkspaceAppearanceStore.builtInEmoji.count + 1))
+            .map { "emoji-overflow-\($0)" }
+        XCTAssertTrue(
+            WorkspaceProjectChipIconExclusions.unavailableEmoji(
+                for: overflowEmojiProjects[0],
+                allProjectIDs: overflowEmojiProjects,
+                profileID: profileID,
+                appearanceStore: appearanceStore
+            ).isEmpty
+        )
     }
 
     @MainActor
