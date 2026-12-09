@@ -236,34 +236,31 @@ final class HarnessHostEventObserver {
         throw CancellationError()
     }
 
-    /// 从 runtime 的有界邮箱取一帧。读 socket 仍由 runtime 的唯一 reader 完成。
+    /// 从 runtime 的有界邮箱事件驱动取一帧。读 socket 仍由 runtime 的唯一 reader 完成。
     private func nextFrame(
         streamID: String,
         runtimeGeneration: UInt64,
         lease: UInt64
     ) async throws -> HarnessStreamFrame {
-        while isCurrent(lease: lease), !Task.isCancelled {
+        try checkObservationCurrent(lease)
+        switch try await runtime.nextFrame(streamID: streamID, expectedGeneration: runtimeGeneration) {
+        case .frame(let carrier):
+            try checkObservationCurrent(lease)
+            guard let decoded = try HarnessCarrierDecoder.decode(frame: carrier) else {
+                // 无 streamId 的帧无法归属。如实失败并让上层重开，不静默吞掉。
+                throw HarnessTransportError.malformedResponse("unattributable Harness carrier frame")
+            }
+            return decoded.frame
+        case .continuityLost:
             // 丢帧检查与页面 follow 同等重要：待处理集合的状态完整性依赖**每一帧**。
             // 漏掉一条 waterfall 会让用户看不到一次授权请求；漏掉一条 cancel 或回执
             // 会让卡片停在错误状态。因此这里不能"继续消费一个已经不完整的状态"，
             // 必须如实失败并让上层重开订阅。
-            if await runtime.droppedFrameCount(streamID: streamID) > 0 {
-                throw HarnessTransportError.continuityLost("dropped frames on \(streamID)")
-            }
-            if let carrier = await runtime.pollFrame(streamID: streamID) {
-                guard let decoded = try HarnessCarrierDecoder.decode(frame: carrier) else {
-                    // 无 streamId 的帧无法归属。如实失败并让上层重开，不静默吞掉。
-                    throw HarnessTransportError.malformedResponse("unattributable Harness carrier frame")
-                }
-                return decoded.frame
-            }
-            guard await runtime.isConnectionCurrent(runtimeGeneration) else {
-                throw HarnessTransportError.closed
-            }
-            WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .events)
-            try await Task.sleep(for: .milliseconds(10))
+            throw HarnessTransportError.continuityLost("dropped frames on \(streamID)")
+        case .closed:
+            try checkObservationCurrent(lease)
+            throw HarnessTransportError.closed
         }
-        throw CancellationError()
     }
 
     private func isCurrent(lease: UInt64) -> Bool {
