@@ -18,6 +18,9 @@ const FRAME_POOL_SIZE = 4096;
 const DEFAULT_SEED = 20260410;
 const DEFAULT_BATCHES = 3;
 const DEFAULT_SAMPLES = 40;
+const PINNED_BUN = "1.2.22";
+const MAX_BEFORE_LOAD_AVG_1M = 4;
+const MAX_AFTER_LOAD_AVG_1M = 8;
 
 type ScenarioGroup =
   | "push"
@@ -64,6 +67,7 @@ interface CliOptions {
   samples: number;
   jsonOut?: string;
   strictVariance: boolean;
+  allowBusy: boolean;
   selfTestGate: boolean;
 }
 
@@ -76,6 +80,7 @@ function usage(): string {
     "  --samples <int>=40      每批固定采样窗口数（>= 1）",
     "  --json-out <path>       写入脱敏 JSON 路径",
     "  --strict-variance       前 3 批精确 BigInt < 15% 门禁（失败时仍先落盘再退出 1）",
+    "  --allow-busy            仅限烟测：允许非空闲宿主（永不具正式资格）",
     "  --self-test-gate        生成恰好 15% 的完整 13x5x40 JSON，写盘后退出 1",
     "  -h, --help              显示此帮助",
   ].join("\n");
@@ -100,6 +105,7 @@ function parseArgs(argv: string[]): CliOptions {
   let samples = DEFAULT_SAMPLES;
   let jsonOut: string | undefined;
   let strictVariance = false;
+  let allowBusy = false;
   let selfTestGate = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -121,6 +127,8 @@ function parseArgs(argv: string[]): CliOptions {
       jsonOut = next;
     } else if (arg === "--strict-variance") {
       strictVariance = true;
+    } else if (arg === "--allow-busy") {
+      allowBusy = true;
     } else if (arg === "--self-test-gate") {
       selfTestGate = true;
     } else {
@@ -132,7 +140,53 @@ function parseArgs(argv: string[]): CliOptions {
   }
   const batches = batchesArg ?? runsArg ?? DEFAULT_BATCHES;
   if (strictVariance && batches < 2) failUsage("--strict-variance 要求 --batches >= 2");
-  return { seed, batches, samples, ...(jsonOut ? { jsonOut } : {}), strictVariance, selfTestGate };
+  return { seed, batches, samples, ...(jsonOut ? { jsonOut } : {}), strictVariance, allowBusy, selfTestGate };
+}
+
+interface HostLoadPoint {
+  loadAvg1m: number;
+  hasCodexExec: boolean;
+  hasXcodebuild: boolean;
+}
+
+/** 采样 1 分钟负载均值与是否存在 codex exec / xcodebuild 进程（仅布尔值，不记录命令行/路径）。 */
+function sampleHostLoad(): HostLoadPoint {
+  const rawLoad = os.loadavg()[0] ?? NaN;
+  const loadAvg1m = Math.round(rawLoad * 10_000) / 10_000;
+  if (!Number.isFinite(loadAvg1m) || loadAvg1m < 0) {
+    process.stderr.write("ERROR_CODE=HOST_LOAD_PROBE_FAILED 无法读取有效 1 分钟负载均值\n");
+    process.exit(1);
+  }
+  let out: string;
+  try {
+    out = execFileSync("/bin/ps", ["-ax", "-o", "pid=,args="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    process.stderr.write("ERROR_CODE=HOST_LOAD_PROBE_FAILED 无法通过 /bin/ps 探测后台重负载进程\n");
+    process.exit(1);
+  }
+  const selfPid = process.pid;
+  let hasCodexExec = false;
+  let hasXcodebuild = false;
+  for (const line of out.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 2) continue;
+    const pid = Number(parts[0]);
+    if (!Number.isSafeInteger(pid) || pid === selfPid) continue;
+    const args = parts.slice(1);
+    const b0 = path.basename(args[0]!);
+    if (b0 === "ps") continue;
+    if (b0 === "codex" && args.slice(1).includes("exec")) hasCodexExec = true;
+    else if ((b0 === "node" || b0 === "bun") && args.length >= 3 && path.basename(args[1]!) === "codex" && args.slice(2).includes("exec")) {
+      hasCodexExec = true;
+    }
+    if (b0 === "xcodebuild" || (b0 === "xcrun" && args.length >= 2 && path.basename(args[1]!) === "xcodebuild")) {
+      hasXcodebuild = true;
+    }
+    if (hasCodexExec && hasXcodebuild) break;
+  }
+  return { loadAvg1m, hasCodexExec, hasXcodebuild };
 }
 
 /** 与 scripts/bench-claude-sdk-list.ts:72 一致的确定性 PRNG。 */
@@ -564,6 +618,9 @@ function main(): void {
   const opts = parseArgs(process.argv.slice(2));
   const repoRoot = path.resolve(import.meta.dir, "../../..");
   const gitBefore = readGitState(repoRoot);
+  const hostLoadBefore: HostLoadPoint = opts.selfTestGate
+    ? { loadAvg1m: 0.5, hasCodexExec: false, hasXcodebuild: false }
+    : sampleHostLoad();
   const batches = opts.selfTestGate ? 5 : opts.batches;
   const samples = opts.selfTestGate ? 40 : opts.samples;
   const seed = opts.selfTestGate ? DEFAULT_SEED : opts.seed;
@@ -586,7 +643,7 @@ function main(): void {
       const batchRecords = p50Pattern.map((w, idx) => {
         const ws = Array.from({ length: samples }, () => w);
         const mult = spec.expectedReturnedFrames ?? spec.sessionCount ?? 1;
-        return summarizeBatch(idx + 1, spec.innerOps, ws, 0, 0, samples * spec.innerOps * mult, (idx + 1) * w);
+        return summarizeBatch(idx + 1, spec.innerOps, ws, 0, 0, samples * spec.innerOps * mult, ((idx + 1) * w) | 0);
       });
       const summary = summarizeScenario(batchRecords, spec.innerOps, gateBatches);
       if (!summary.gateSubset.within15Pct) exceededScenarios.push(spec.name);
@@ -625,7 +682,27 @@ function main(): void {
     }
   }
 
+  const hostLoadAfter: HostLoadPoint = opts.selfTestGate
+    ? { loadAvg1m: 0.5, hasCodexExec: false, hasXcodebuild: false }
+    : sampleHostLoad();
+  const idlePassed =
+    hostLoadBefore.loadAvg1m < MAX_BEFORE_LOAD_AVG_1M
+    && hostLoadAfter.loadAvg1m < MAX_AFTER_LOAD_AVG_1M
+    && !hostLoadBefore.hasCodexExec && !hostLoadBefore.hasXcodebuild
+    && !hostLoadAfter.hasCodexExec && !hostLoadAfter.hasXcodebuild;
   const gitAfter = readGitState(repoRoot);
+  const eligibleForOfficialBaseline =
+    !opts.selfTestGate
+    && !opts.allowBusy
+    && !gitBefore.dirty && !gitAfter.dirty
+    && gitBefore.sha === gitAfter.sha
+    && process.platform === "darwin"
+    && Bun.version === PINNED_BUN
+    && seed === DEFAULT_SEED
+    && batches === 5 && samples === 40
+    && gateBatches.length === 3 && gateBatches[0] === 1 && gateBatches[1] === 2 && gateBatches[2] === 3
+    && idlePassed
+    && exceededScenarios.length === 0;
   const payload = {
     schemaVersion: 1,
     benchmark: "appserver-kit.replay-ring",
@@ -634,6 +711,19 @@ function main(): void {
     gitCommitShaAfter: gitAfter.sha,
     worktreeDirtyBefore: gitBefore.dirty,
     worktreeDirtyAfter: gitAfter.dirty,
+    eligibleForOfficialBaseline,
+    hostLoad: {
+      allowBusyFlag: opts.allowBusy,
+      before: hostLoadBefore,
+      after: hostLoadAfter,
+      idleGate: {
+        maxBeforeLoadAvg1m: MAX_BEFORE_LOAD_AVG_1M,
+        maxAfterLoadAvg1m: MAX_AFTER_LOAD_AVG_1M,
+        requireNoCodexExec: true,
+        requireNoXcodebuild: true,
+        passed: idlePassed,
+      },
+    },
     environment: {
       bunVersion: Bun.version,
       platform: process.platform,

@@ -13,6 +13,10 @@ const OFFICIAL_SEED = 20260410;
 const OFFICIAL_CS_RUNS = 10;
 const OFFICIAL_CS_WARMUP = 1;
 const OFFICIAL_CS_RSS_RUNS = 3;
+const MAX_BEFORE_LOAD_AVG_1M = 4;
+const MAX_AFTER_LOAD_AVG_1M = 8;
+const MIN_INT32 = -2_147_483_648;
+const MAX_INT32 = 2_147_483_647;
 const MIN_BINARY_BYTES = 10 * 1024 * 1024;
 const MAX_BODY_CHARS = 60_000;
 const MAX_COMMENT_CHARS = 50_000;
@@ -23,13 +27,28 @@ const DARWIN_MAGIC_HEX = new Set([
 const LINUX_MAGIC_HEX = new Set(["7f454c46"]);
 const VALID_SOURCES = ["compiled_isolated_run", "compiled_smoke_dirty", "reused_verified_cache", "diagnostic_explicit_path"] as const;
 const VALID_DISK_STATES = ["post_build_warm_page_cache", "reused_unpurged_page_cache", "diagnostic_unpurged_page_cache"] as const;
-const COMMENT_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:pull|issues)\/\d+#issuecomment-\d+$/;
+const COMMENT_URL_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)#issuecomment-(\d+)$/;
+const PR_URL_PREFIX_RE = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)\/pull\/(\d+)\/?$/;
+const PR_REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const BUN_REV_RE = /^\d+\.\d+\.\d+\+[0-9A-Za-z._-]+$/;
 const OS_VER_RE = /^[0-9A-Za-z._-]{1,64}$/;
-const CPU_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9 ._@()+,-]{0,127}$/;
-const SENSITIVE_TEXT_RE = /(?:\/Users\/|\/home\/|\/private\/(?:tmp|var)\/|~\/|[A-Za-z]:\\|github_pat_|gh[pousr]_|sk-|AKIA|PRIVATE KEY|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/;
+const CPU_MODEL_RE = /^(?=.*[A-Za-z])(?!.*\S@\S)[A-Za-z0-9][A-Za-z0-9 ._@()+,-]{0,127}$/;
+const IPV4_RE = /(?<![0-9.])(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}(?![0-9.])/;
+const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const SENSITIVE_TEXT_RE = /(?:\/Users\/|\/home\/|\/private\/(?:tmp|var)\/|~\/|[A-Za-z]:\\|github_pat_|gh[pousr]_|sk-|AKIA|PRIVATE KEY|xox[baprs]-|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/;
+const PR_FILES_BUDGET: ReadonlyArray<{ path: string; op: string; budget: string; note: string }> = [
+  { path: "bridges/appserver-kit/test/ring.test.ts", op: "新增", budget: "240–340", note: "ReplayRing / Session.attach / SessionRegistry.publishAll 单测（14 定义 / 16 项）" },
+  { path: "bridges/appserver-kit/test/lines.test.ts", op: "新增", budget: "170–250", note: "readLines 与 MAX_LINE_BYTES 单测（10 定义）" },
+  { path: "bridges/appserver-kit/scripts/bench-ring.ts", op: "新增", budget: "330–460", note: "13 场景满环微基准、BigInt 门禁、同步 stdout 与宿主负载记录" },
+  { path: "bridges/appserver-kit/scripts/verify-bench.ts", op: "新增", budget: "320–460", note: "双 JSON 外部契约校验、重复键/脱敏门禁、PR 正文/评论生成与 --self-test" },
+  { path: "scripts/bench-adapter-coldstart.sh", op: "新增", budget: "380–520", note: "固定 SHA 归档构建、进程组租约、无锁信号取消、CLI 计时与 RSS 采样" },
+  { path: "scripts/check-claude-sdk-adapter.sh", op: "修改", budget: "23", note: "末尾追加 bun test ../appserver-kit/test" },
+  { path: "scripts/check-agy-acp-adapter.sh", op: "修改", budget: "22", note: "末尾追加 bun test ../appserver-kit/test" },
+  { path: "bridges/claude-sdk/tsconfig.json", op: "修改", budget: "23", note: "include 追加 ../appserver-kit/test 与 ../appserver-kit/scripts" },
+  { path: "bridges/agy-acp/tsconfig.json", op: "修改", budget: "23", note: "include 追加 ../appserver-kit/test 与 ../appserver-kit/scripts" },
+];
 
 type AdapterKey = "claude" | "agy";
 const ADAPTER_DIRS: Record<AdapterKey, { dir: string; binName: string; minMethods: number; defaultVer: string }> = {
@@ -64,6 +83,7 @@ const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object
 const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
 const isNonNegInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const isSignedInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v);
+const isInt32 = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= MIN_INT32 && v <= MAX_INT32;
 const isPosFloat = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
 const isNonNegFloat = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const isHex = (v: unknown, len: number): v is string => typeof v === "string" && new RegExp(`^[0-9a-f]{${len}}$`).test(v);
@@ -73,17 +93,21 @@ const approx = (a: number, b: number, rel = 1e-9): boolean => Math.abs(a - b) <=
 const sha256Text = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
 const sha256Bytes = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
 
+function hasSensitivePattern(text: string): boolean {
+  return SENSITIVE_TEXT_RE.test(text) || IPV4_RE.test(text) || EMAIL_RE.test(text);
+}
+
 function assertMatch(v: unknown, re: RegExp, label: string, code = "UNSAFE_STRING"): string {
   if (!isStr(v)) throw new VerifyError("TYPE_VIOLATION", `${label}: 必须为非空字符串`);
-  if (!re.test(v) || SENSITIVE_TEXT_RE.test(v)) {
+  if (!re.test(v) || hasSensitivePattern(v)) {
     throw new VerifyError(code, `${label}: 字符串不符合安全白名单格式`);
   }
   return v;
 }
 
 function assertNoSensitiveText(text: string, label: string): void {
-  if (SENSITIVE_TEXT_RE.test(text)) {
-    throw new VerifyError("UNSAFE_STRING", `${label}: 检测到疑似本机路径或敏感凭据模式`);
+  if (hasSensitivePattern(text)) {
+    throw new VerifyError("UNSAFE_STRING", `${label}: 检测到疑似本机路径、IP、邮箱或敏感凭据模式`);
   }
 }
 
@@ -195,10 +219,14 @@ interface CommitAdapterSnapshot {
   lockSha: string;
 }
 
-function readCommitExpectations(sha: string): Record<AdapterKey, CommitAdapterSnapshot> | undefined {
+type CommitExpectationResult =
+  | { ok: true; data: Record<AdapterKey, CommitAdapterSnapshot> }
+  | { ok: false; reason: string };
+
+function readCommitExpectations(sha: string): CommitExpectationResult {
   const repoRoot = path.resolve(import.meta.dir, "../../..");
   const probe = Bun.spawnSync(["git", "-C", repoRoot, "cat-file", "-e", `${sha}^{commit}`], { stdout: "ignore", stderr: "ignore" });
-  if (probe.exitCode !== 0) return undefined;
+  if (probe.exitCode !== 0) return { ok: false, reason: `本地仓库不存在提交 ${sha}` };
   const readObj = (rel: string): Uint8Array | undefined => {
     const r = Bun.spawnSync(["git", "-C", repoRoot, "show", `${sha}:${rel}`], { stdout: "pipe", stderr: "ignore" });
     return r.exitCode === 0 ? new Uint8Array(r.stdout) : undefined;
@@ -209,16 +237,65 @@ function readCommitExpectations(sha: string): Record<AdapterKey, CommitAdapterSn
     const pkgBytes = readObj(`bridges/${dir}/package.json`);
     const pinBytes = readObj(`bridges/${dir}/.bun-version`);
     const lockBytes = readObj(`bridges/${dir}/bun.lock`);
-    if (!pkgBytes || !pinBytes || !lockBytes) return undefined;
+    if (!pkgBytes || !pinBytes || !lockBytes) return { ok: false, reason: `提交 ${sha} 缺少 bridges/${dir} 元数据文件` };
     const pkg = JSON.parse(new TextDecoder().decode(pkgBytes)) as { version?: unknown };
-    if (!isStr(pkg.version)) return undefined;
+    if (!isStr(pkg.version)) return { ok: false, reason: `提交 ${sha} 的 bridges/${dir}/package.json 缺少有效 version` };
     out[key] = {
       version: pkg.version,
       bunPin: new TextDecoder().decode(pinBytes).trim(),
       lockSha: sha256Bytes(lockBytes),
     };
   }
-  return out;
+  return { ok: true, data: out };
+}
+
+function countLinesForFile(sha: string, relPath: string): number | null {
+  const repoRoot = path.resolve(import.meta.dir, "../../..");
+  const r = Bun.spawnSync(["git", "-C", repoRoot, "show", `${sha}:${relPath}`], { stdout: "pipe", stderr: "ignore" });
+  let text: string | null = null;
+  if (r.exitCode === 0) {
+    text = new TextDecoder().decode(new Uint8Array(r.stdout));
+  } else {
+    try { text = readFileSync(path.join(repoRoot, relPath), "utf8"); } catch { return null; }
+  }
+  if (text.length === 0) return 0;
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) if (text.charCodeAt(i) === 10) count += 1;
+  return text.endsWith("\n") ? count : count + 1;
+}
+
+interface HostLoadSummary {
+  allowBusyFlag: boolean;
+  before: { loadAvg1m: number; hasCodexExec: boolean; hasXcodebuild: boolean };
+  after: { loadAvg1m: number; hasCodexExec: boolean; hasXcodebuild: boolean };
+  idlePassed: boolean;
+}
+
+function validateHostLoad(raw: unknown, label: string): HostLoadSummary {
+  const hl = exactKeys(raw, ["allowBusyFlag", "before", "after", "idleGate"], label);
+  if (!isBool(hl.allowBusyFlag)) throw new VerifyError("TYPE_VIOLATION", `${label}.allowBusyFlag 必须为布尔`);
+  const parsePoint = (pt: unknown, pLabel: string) => {
+    const o = exactKeys(pt, ["loadAvg1m", "hasCodexExec", "hasXcodebuild"], pLabel);
+    if (!isNonNegFloat(o.loadAvg1m)) throw new VerifyError("TYPE_VIOLATION", `${pLabel}.loadAvg1m 必须为非负有限数`);
+    if (!isBool(o.hasCodexExec) || !isBool(o.hasXcodebuild)) throw new VerifyError("TYPE_VIOLATION", `${pLabel}: 进程标记必须为布尔`);
+    return { loadAvg1m: o.loadAvg1m, hasCodexExec: o.hasCodexExec, hasXcodebuild: o.hasXcodebuild };
+  };
+  const before = parsePoint(hl.before, `${label}.before`);
+  const after = parsePoint(hl.after, `${label}.after`);
+  const gate = exactKeys(hl.idleGate, ["maxBeforeLoadAvg1m", "maxAfterLoadAvg1m", "requireNoCodexExec", "requireNoXcodebuild", "passed"], `${label}.idleGate`);
+  if (gate.maxBeforeLoadAvg1m !== MAX_BEFORE_LOAD_AVG_1M || gate.maxAfterLoadAvg1m !== MAX_AFTER_LOAD_AVG_1M
+    || gate.requireNoCodexExec !== true || gate.requireNoXcodebuild !== true) {
+    throw new VerifyError("CONTRACT_MISMATCH", `${label}.idleGate 阈值契约不符`);
+  }
+  const derivedPassed =
+    before.loadAvg1m < MAX_BEFORE_LOAD_AVG_1M
+    && after.loadAvg1m < MAX_AFTER_LOAD_AVG_1M
+    && !before.hasCodexExec && !before.hasXcodebuild
+    && !after.hasCodexExec && !after.hasXcodebuild;
+  if (!isBool(gate.passed) || gate.passed !== derivedPassed) {
+    throw new VerifyError("RECALC_MISMATCH", `${label}.idleGate.passed 与原始负载/进程标记重算不符`);
+  }
+  return { allowBusyFlag: hl.allowBusyFlag, before, after, idlePassed: derivedPassed };
 }
 
 function exactKeys(o: unknown, allowed: readonly string[], label: string): Record<string, unknown> {
@@ -257,12 +334,12 @@ function iqrRatioRaw(vals: readonly number[]): number {
 
 interface RingContract {
   official: boolean; seed?: number; batches: number; samples: number; gateBatches: number[];
-  allowDirty: boolean; allowNonStrict: boolean; expectedHead?: string; expectExceeded?: string[];
+  allowDirty: boolean; allowBusy: boolean; allowNonStrict: boolean; expectedHead?: string; expectExceeded?: string[];
   commitExpectations?: Record<AdapterKey, CommitAdapterSnapshot>;
 }
 interface ColdstartContract {
   official: boolean; adapters: AdapterKey[]; runs: number; warmup: number; rssRuns: number;
-  allowDirty: boolean; expectedHead?: string;
+  allowDirty: boolean; allowBusy: boolean; expectedHead?: string;
   commitExpectations?: Record<AdapterKey, CommitAdapterSnapshot>;
 }
 
@@ -271,11 +348,12 @@ interface RingRow {
   gateSpread: number; allSpread: number; iqrPct: number; winMinNs: number; winMaxNs: number; within15: boolean;
 }
 
-function validateRing(raw: string, c: RingContract): { sha: string; env: Record<string, string>; rows: RingRow[]; exceeded: string[]; canonicalJson: string } {
+function validateRing(raw: string, c: RingContract): { sha: string; env: Record<string, string>; hostLoad: HostLoadSummary; rows: RingRow[]; exceeded: string[]; canonicalJson: string } {
   assertValidGateBatches(c.gateBatches, c.batches, 1, "ring.contract.gateBatches");
   const root = exactKeys(parseJsonStrict(raw, "ring"), [
     "schemaVersion", "benchmark", "timestampUtc", "gitCommitShaBefore", "gitCommitShaAfter",
-    "worktreeDirtyBefore", "worktreeDirtyAfter", "environment", "config", "pools", "scenarios", "stability",
+    "worktreeDirtyBefore", "worktreeDirtyAfter", "eligibleForOfficialBaseline", "hostLoad",
+    "environment", "config", "pools", "scenarios", "stability",
   ], "ring");
   if (root.schemaVersion !== 1 || root.benchmark !== "appserver-kit.replay-ring") {
     throw new VerifyError("CONTRACT_MISMATCH", "ring: 头部字段无效");
@@ -284,8 +362,9 @@ function validateRing(raw: string, c: RingContract): { sha: string; env: Record<
   if (!isHex(root.gitCommitShaBefore, 40) || !isHex(root.gitCommitShaAfter, 40)) throw new VerifyError("TYPE_VIOLATION", "ring: SHA 格式错误");
   if (root.gitCommitShaBefore !== root.gitCommitShaAfter) throw new VerifyError("SHA_DRIFT", "ring: 采样前后 HEAD 漂移");
   if (c.expectedHead && root.gitCommitShaBefore !== c.expectedHead) throw new VerifyError("CONTRACT_MISMATCH", "ring: HEAD 与 --expected-head 不符");
-  if (!isBool(root.worktreeDirtyBefore) || !isBool(root.worktreeDirtyAfter)) throw new VerifyError("TYPE_VIOLATION", "ring: dirty 必须为布尔");
+  if (!isBool(root.worktreeDirtyBefore) || !isBool(root.worktreeDirtyAfter) || !isBool(root.eligibleForOfficialBaseline)) throw new VerifyError("TYPE_VIOLATION", "ring: dirty/eligible 必须为布尔");
   if (!c.allowDirty && (root.worktreeDirtyBefore || root.worktreeDirtyAfter)) throw new VerifyError("CONTRACT_MISMATCH", "ring: 工作区非干净状态");
+  const hostLoad = validateHostLoad(root.hostLoad, "ring.hostLoad");
 
   const env = exactKeys(root.environment, ["bunVersion", "platform", "arch", "cpuModel"], "ring.environment");
   const bunVer = assertMatch(env.bunVersion, SEMVER_RE, "ring.environment.bunVersion");
@@ -315,8 +394,10 @@ function validateRing(raw: string, c: RingContract): { sha: string; env: Record<
   const pools = exactKeys(root.pools, ["delta", "statusBroadcast"], "ring.pools");
   const dp = exactKeys(pools.delta, ["count", "minBytes", "meanBytes", "maxBytes"], "ring.pools.delta");
   if (dp.count !== 4096 || !isPosInt(dp.minBytes) || !isPosFloat(dp.meanBytes) || !isPosInt(dp.maxBytes) || dp.minBytes > dp.maxBytes) throw new VerifyError("TYPE_VIOLATION", "ring.pools.delta");
+  if (dp.meanBytes < dp.minBytes || dp.meanBytes > dp.maxBytes) throw new VerifyError("RECALC_MISMATCH", "ring.pools.delta.meanBytes 超出 [minBytes, maxBytes]");
   const sp = exactKeys(pools.statusBroadcast, ["count", "minBytes", "meanBytes", "maxBytes", "variants"], "ring.pools.statusBroadcast");
   if (sp.count !== 4096 || !isPosInt(sp.minBytes) || !isPosFloat(sp.meanBytes) || !isPosInt(sp.maxBytes) || sp.minBytes > sp.maxBytes) throw new VerifyError("TYPE_VIOLATION", "ring.pools.statusBroadcast");
+  if (sp.meanBytes < sp.minBytes || sp.meanBytes > sp.maxBytes) throw new VerifyError("RECALC_MISMATCH", "ring.pools.statusBroadcast.meanBytes 超出 [minBytes, maxBytes]");
   const sv = exactKeys(sp.variants, ["busy", "waitingApproval", "waitingInput", "released"], "ring.pools.variants");
   if (!isNonNegInt(sv.busy) || !isNonNegInt(sv.waitingApproval) || !isNonNegInt(sv.waitingInput) || !isNonNegInt(sv.released) || sv.busy + sv.waitingApproval + sv.waitingInput + sv.released !== 4096) {
     throw new VerifyError("CONTRACT_MISMATCH", "ring: statusBroadcast variants 总数不为 4096");
@@ -354,8 +435,11 @@ function validateRing(raw: string, c: RingContract): { sha: string; env: Record<
         if (!isPosInt(w)) throw new VerifyError("TYPE_VIOLATION", `${spec.name}[${i}]: windowElapsedNs 含非法值`);
         ws.push(w);
       }
-      if (!isSignedInt(b.allocHeapDeltaBytes) || !isSignedInt(b.retainedHeapDeltaBytes) || !isSignedInt(b.checksum)) {
-        throw new VerifyError("TYPE_VIOLATION", `${spec.name}[${i}]: heap/checksum 必须为有符号安全整数`);
+      if (!isSignedInt(b.allocHeapDeltaBytes) || !isSignedInt(b.retainedHeapDeltaBytes)) {
+        throw new VerifyError("TYPE_VIOLATION", `${spec.name}[${i}]: heap delta 必须为有符号安全整数`);
+      }
+      if (!isInt32(b.checksum)) {
+        throw new VerifyError("TYPE_VIOLATION", `${spec.name}[${i}]: checksum 超出有符号 32 位整数范围 [${MIN_INT32}, ${MAX_INT32}]`);
       }
       const mult = spec.ret ?? spec.sess ?? 1;
       if (!isPosInt(b.deliveredCount) || b.deliveredCount !== c.samples * spec.inner * mult) throw new VerifyError("CONTRACT_MISMATCH", `${spec.name}[${i}]: deliveredCount 不符`);
@@ -421,15 +505,37 @@ function validateRing(raw: string, c: RingContract): { sha: string; env: Record<
   if (!isBool(st.allWithinThreshold) || st.allWithinThreshold !== (exceeded.length === 0) || !Array.isArray(st.exceededScenarios) || JSON.stringify(st.exceededScenarios) !== JSON.stringify(exceeded)) {
     throw new VerifyError("RECALC_MISMATCH", "ring.stability 顶层门禁标记与重算不符");
   }
+  const derivedRingEligible =
+    !root.worktreeDirtyBefore && !root.worktreeDirtyAfter
+    && plat === "darwin" && bunVer === PINNED_BUN
+    && cfg.seed === OFFICIAL_SEED && cfg.batches === 5 && cfg.samplesPerBatch === 40
+    && JSON.stringify(cfg.gateBatches) === "[1,2,3]"
+    && !hostLoad.allowBusyFlag && hostLoad.idlePassed
+    && exceeded.length === 0;
+  if (root.eligibleForOfficialBaseline !== derivedRingEligible) {
+    throw new VerifyError("ELIGIBILITY_MISMATCH", `ring.eligibleForOfficialBaseline 应为 ${derivedRingEligible}`);
+  }
   if (c.expectExceeded && JSON.stringify(exceeded) !== JSON.stringify(c.expectExceeded)) {
     throw new VerifyError("CONTRACT_MISMATCH", `ring: 预期超标 [${c.expectExceeded.join(",")}]，实际 [${exceeded.join(",")}]`);
   }
   if (!c.allowNonStrict && exceeded.length > 0) {
     throw new VerifyError("RING_VARIANCE_THRESHOLD_EXCEEDED", `前 ${c.gateBatches.length} 批精确 BigInt 波动 >= 15%: ${exceeded.join(",")}`, 3);
   }
+  if (!c.allowBusy && !hostLoad.idlePassed) {
+    throw new VerifyError("HOST_NOT_IDLE", `ring: 宿主机未满足空闲门禁 (before=${hostLoad.before.loadAvg1m}<4, after=${hostLoad.after.loadAvg1m}<8, codex=${hostLoad.before.hasCodexExec || hostLoad.after.hasCodexExec}, xcode=${hostLoad.before.hasXcodebuild || hostLoad.after.hasXcodebuild})`);
+  }
+  if (c.official && hostLoad.allowBusyFlag) {
+    throw new VerifyError("ELIGIBILITY_MISMATCH", "ring: 带 --allow-busy 的样本永不具正式资格");
+  }
+  if (!c.allowBusy && hostLoad.allowBusyFlag) {
+    throw new VerifyError("ELIGIBILITY_MISMATCH", "ring: 样本启用了 --allow-busy，烟测校验需显式传 --allow-busy");
+  }
+  if (c.official && !derivedRingEligible) {
+    throw new VerifyError("ELIGIBILITY_MISMATCH", "ring: 不满足正式基线资格");
+  }
   const canonicalJson = formatCanonicalRingJson(root);
   assertNoSensitiveText(canonicalJson, "ring.canonical");
-  return { sha: root.gitCommitShaBefore, env: env as Record<string, string>, rows, exceeded, canonicalJson };
+  return { sha: root.gitCommitShaBefore, env: env as Record<string, string>, hostLoad, rows, exceeded, canonicalJson };
 }
 
 function validateRssBlock(raw: unknown, expRuns: number, label: string, nullable: boolean): { median: number; max: number } | null {
@@ -443,10 +549,10 @@ function validateRssBlock(raw: unknown, expRuns: number, label: string, nullable
   return { median: med, max: mx };
 }
 
-function validateColdstart(raw: string, c: ColdstartContract): { root: Record<string, unknown>; canonicalJson: string } {
+function validateColdstart(raw: string, c: ColdstartContract): { root: Record<string, unknown>; hostLoad: HostLoadSummary; canonicalJson: string } {
   const root = exactKeys(parseJsonStrict(raw, "coldstart"), [
     "schemaVersion", "benchmark", "timestampUtc", "gitCommitShaBefore", "gitCommitShaAfter",
-    "worktreeDirtyBefore", "worktreeDirtyAfter", "eligibleForOfficialBaseline", "environment", "config", "adapters",
+    "worktreeDirtyBefore", "worktreeDirtyAfter", "eligibleForOfficialBaseline", "hostLoad", "environment", "config", "adapters",
   ], "coldstart");
   if (root.schemaVersion !== 1 || root.benchmark !== "adapters.coldstart") throw new VerifyError("CONTRACT_MISMATCH", "coldstart: 头部无效");
   assertMatch(root.timestampUtc, ISO_UTC_RE, "coldstart.timestampUtc", "CONTRACT_MISMATCH");
@@ -455,6 +561,7 @@ function validateColdstart(raw: string, c: ColdstartContract): { root: Record<st
   if (c.expectedHead && root.gitCommitShaBefore !== c.expectedHead) throw new VerifyError("CONTRACT_MISMATCH", "coldstart: HEAD 与 --expected-head 不符");
   if (!isBool(root.worktreeDirtyBefore) || !isBool(root.worktreeDirtyAfter) || !isBool(root.eligibleForOfficialBaseline)) throw new VerifyError("TYPE_VIOLATION", "coldstart: 布尔字段类型错");
   if (!c.allowDirty && (root.worktreeDirtyBefore || root.worktreeDirtyAfter)) throw new VerifyError("CONTRACT_MISMATCH", "coldstart: 工作区非干净状态");
+  const hostLoad = validateHostLoad(root.hostLoad, "coldstart.hostLoad");
 
   const env = exactKeys(root.environment, ["os", "osVersion", "arch", "cpuModel", "bunVersion", "bunRevision", "rssTool"], "coldstart.env");
   const osName = assertMatch(env.os, /^(?:Darwin|Linux)$/, "coldstart.env.os", "CONTRACT_MISMATCH");
@@ -463,6 +570,10 @@ function validateColdstart(raw: string, c: ColdstartContract): { root: Record<st
   assertMatch(env.cpuModel, CPU_MODEL_RE, "coldstart.env.cpuModel");
   const envBunVer = assertMatch(env.bunVersion, SEMVER_RE, "coldstart.env.bunVersion");
   const envBunRev = assertMatch(env.bunRevision, BUN_REV_RE, "coldstart.env.bunRevision");
+  const revPrefix = envBunRev.split("+", 1)[0];
+  if (revPrefix !== envBunVer) {
+    throw new VerifyError("CONTRACT_MISMATCH", `coldstart: bunRevision 前缀 (${revPrefix}) 与 environment.bunVersion (${envBunVer}) 矛盾`);
+  }
   if (env.rssTool !== "bsd_time_l" && env.rssTool !== "gnu_time_v") throw new VerifyError("CONTRACT_MISMATCH", "coldstart: rssTool 无效");
   if ((osName === "Darwin" && env.rssTool !== "bsd_time_l") || (osName === "Linux" && env.rssTool !== "gnu_time_v")) {
     throw new VerifyError("CONTRACT_MISMATCH", `coldstart: os=${osName} 与 rssTool=${String(env.rssTool)} 矛盾`);
@@ -485,6 +596,7 @@ function validateColdstart(raw: string, c: ColdstartContract): { root: Record<st
   const adapters = exactKeys(root.adapters, c.adapters, "coldstart.adapters");
   let derivedEligible =
     !root.worktreeDirtyBefore && !root.worktreeDirtyAfter
+    && !hostLoad.allowBusyFlag && hostLoad.idlePassed
     && osName === "Darwin" && env.rssTool === "bsd_time_l"
     && cfg.runs === OFFICIAL_CS_RUNS && cfg.warmup === OFFICIAL_CS_WARMUP && cfg.rssRuns === OFFICIAL_CS_RSS_RUNS
     && c.adapters.length === 2
@@ -617,10 +729,16 @@ function validateColdstart(raw: string, c: ColdstartContract): { root: Record<st
       && allChecks;
   }
   if (root.eligibleForOfficialBaseline !== derivedEligible) throw new VerifyError("ELIGIBILITY_MISMATCH", `eligibleForOfficialBaseline 应为 ${derivedEligible}`);
+  if (!c.allowBusy && !hostLoad.idlePassed) {
+    throw new VerifyError("HOST_NOT_IDLE", `coldstart: 宿主机未满足空闲门禁 (before=${hostLoad.before.loadAvg1m}<4, after=${hostLoad.after.loadAvg1m}<8, codex=${hostLoad.before.hasCodexExec || hostLoad.after.hasCodexExec}, xcode=${hostLoad.before.hasXcodebuild || hostLoad.after.hasXcodebuild})`);
+  }
+  if (!c.allowBusy && hostLoad.allowBusyFlag) {
+    throw new VerifyError("ELIGIBILITY_MISMATCH", "coldstart: 带 --allow-busy 的样本永不具正式资格（烟测校验需显式传 --allow-busy）");
+  }
   if (c.official && !derivedEligible) throw new VerifyError("ELIGIBILITY_MISMATCH", "不满足正式基线资格");
   const canonicalJson = formatCanonicalColdstartJson(root);
   assertNoSensitiveText(canonicalJson, "coldstart.canonical");
-  return { root, canonicalJson };
+  return { root, hostLoad, canonicalJson };
 }
 
 const f3 = (n: number): string => n.toFixed(3);
@@ -636,12 +754,22 @@ function splitChunks(label: "ring" | "coldstart", canonical: string): string[] {
   ].join("\n"));
 }
 
+interface PrUrlConstraint {
+  repo?: string;
+  prNumber?: number;
+}
+
+function fmtHostLoad(label: string, hl: HostLoadSummary): string {
+  return `- \`${label}\` 宿主空闲门禁：**${hl.idlePassed && !hl.allowBusyFlag ? "PASS" : "FAIL"}**（\`allowBusyFlag=${hl.allowBusyFlag}\`；开始 1 分钟负载 \`${hl.before.loadAvg1m}\` \`< 4\`，\`codex exec=${hl.before.hasCodexExec}\`，\`xcodebuild=${hl.before.hasXcodebuild}\`；结束 1 分钟负载 \`${hl.after.loadAvg1m}\` \`< 8\`，\`codex exec=${hl.after.hasCodexExec}\`，\`xcodebuild=${hl.after.hasXcodebuild}\`）`;
+}
+
 function renderMarkdown(
-  ringRes: { sha: string; env: Record<string, string>; rows: RingRow[]; canonicalJson: string },
-  csRes: { root: Record<string, unknown>; canonicalJson: string },
+  ringRes: { sha: string; env: Record<string, string>; hostLoad: HostLoadSummary; rows: RingRow[]; canonicalJson: string },
+  csRes: { root: Record<string, unknown>; hostLoad: HostLoadSummary; canonicalJson: string },
   bodyPath: string,
   commentPrefix?: string,
   commentUrls?: string[],
+  prConstraint?: PrUrlConstraint,
 ): void {
   const ringCanon = ringRes.canonicalJson, csCanon = csRes.canonicalJson;
   const ringSha = sha256Text(ringCanon), csSha = sha256Text(csCanon);
@@ -655,15 +783,30 @@ function renderMarkdown(
     const rss = a.memory.socket.startupPeakRssBytes;
     return `| \`${a.name}\` (${a.version}) | \`${a.buildTarget}\` | ${a.binarySizeBytes.toLocaleString("en-US")} B | ${f3(ver.p50Ms)} / ${f3(cap.p50Ms)} | ${sk.firstRunMs === null ? "—" : f3(sk.firstRunMs)} | ${f3(sk.p50Ms)} / ${f3(sk.p95Ms)} | ${f3(ini.p50Ms)} / ${f3(ini.p95Ms)} | ${rss.medianBytes.toLocaleString("en-US")} B | \`${a.sha256Before.slice(0, 12)}\` |`;
   }).join("\n");
+  const fileRowsMd = PR_FILES_BUDGET.map((f) => {
+    const cnt = countLinesForFile(ringRes.sha, f.path);
+    return `| \`${f.path}\` | ${f.op} | ${cnt === null ? "—" : cnt} | ${f.budget} | ${f.note} |`;
+  }).join("\n");
+  const prRepoArg = prConstraint?.repo ?? "gaixianggeng/mimi-remote";
+  const prNumArg = prConstraint?.prNumber ? String(prConstraint.prNumber) : "<PR编号>";
 
   const core = [
     "Refs #1221", "",
     "## 背景与目标", "",
-    "按架构优化方案 v3 的 `M0.2` 切片，为 `bridges/appserver-kit` 补齐独立单测、`ReplayRing` 离线微基准、双 JSON 外部契约校验/建表入口与 Adapter 冷启动基准脚本。零生产代码改动，沿用 `#744` 性能基线范围，本 PR 合并时保持父 Issue `#1221` 开放。", "",
+    "按架构优化方案 v3 的 `M0.2` 切片，为 `bridges/appserver-kit` 补齐独立单测、`ReplayRing` 离线微基准、双 JSON 外部契约校验/建表入口与 Adapter 冷启动基准脚本。**零生产代码改动**，原样保留 `bridges/claude-sdk/test/session.test.ts`（368 行），沿用 `#744` 性能基线范围，本 PR 合并时保持父 Issue `#1221` 开放。", "",
     `- 受检提交：\`${ringRes.sha}\`（Bun \`${ringRes.env.bunVersion}\`，${ringRes.env.cpuModel}，${ringRes.env.platform}/${ringRes.env.arch}）`,
     "- 规范化脱敏 JSON SHA-256（由通过校验的解析对象重新序列化）：",
     `  - \`ring\`: \`${ringSha}\``,
-    `  - \`coldstart\`: \`${csSha}\``, "",
+    `  - \`coldstart\`: \`${csSha}\``,
+    fmtHostLoad("ring", ringRes.hostLoad),
+    fmtHostLoad("coldstart", csRes.hostLoad), "",
+    "## 精确 9 文件变更清单（实际 `wc -l`）", "",
+    "| 文件路径 | 操作 | 实际行数 | 计划预算 | 说明 |",
+    "| --- | :---: | ---: | :---: | --- |",
+    fileRowsMd, "",
+    "> **行数超计划预算说明**：`ring.test.ts`、`bench-ring.ts`、`verify-bench.ts` 与 `bench-adapter-coldstart.sh` 超出早期计划估算，主要源于多轮 Codex 评审追加的防篡改双 JSON 契约、重复键与脱敏扫描、进程组租约/无锁信号取消监管、宿主空闲门禁、完整 CLI 反例自检与两阶段评论回填。仓库硬门禁 `scripts/check-source-size.sh`（生产 `<= 2,000`、测试 `<= 2,500`）已通过；按约定未通过压缩代码绕过限制，保持精确 9 文件单 PR 拆分。", "",
+    "## 已执行验证与覆盖范围", "",
+    "- 分层验证选用 **`quick`**（零生产改动，不升级 `full`；`quick` 不等于完整回归）；请于发布前确认同一受检提交的 `verify-change.sh --plan`、`verify-change.sh`、`check-source-size.sh`、`check-public-repo-safety.sh --pull-request` 及 GitHub PR Gate CI 结果均已附齐。", "",
     "## `ReplayRing` 5 批主表（展示保留 3 位小数；前 3 批精确 BigInt `< 15%` 门禁）", "",
     "> 当前 `ReplayRing` 仍使用数组实现，3 组 `wrapped` 游标（`2043`/`1029`/`15`）均跨过序号 `2048 → 2049` 的逻辑边界，物理环形缓冲跨界将在 `M1.4a` 生效。", "",
     "| 场景 | `innerOps` | 5 批 P50 中位 (`ns/op`) | 合并窗口 P95 (`ns/op`) | 前 3 批波动 | 全 5 批波动 | 诊断 IQR% | 窗口时长 (`ns`) | 门禁 |",
@@ -676,6 +819,22 @@ function renderMarkdown(
     csRowsMd, "",
     "## M0.1 链路位置并列（仅标注位置，禁止跨层混比或推导占比）", "",
     "- M0.1 Go 网关基线实际采自 `e1e52ce3`（PR `#1273` 合并提交 `68fdfac4`），如 `BenchmarkClaudeBridgeForwardFrame/delta/256B-10` = `17,860 ns/op`、`history-page/1MiB-10` = `26,539,718 ns/op`、`history-page-continuation/1MiB-10` = `26,622,801 ns/op`。", "",
+    "## 复跑命令", "",
+    "```bash",
+    "export PATH=\"$HOME/.bun/bin:$PATH\"",
+    "HEAD_SHA=\"$(git rev-parse HEAD)\"",
+    "bash ./scripts/verify-change.sh --plan && bash ./scripts/verify-change.sh",
+    "bash ./scripts/check-source-size.sh",
+    "bun bridges/appserver-kit/scripts/verify-bench.ts --self-test",
+    "bash ./scripts/bench-adapter-coldstart.sh --self-test-cleanup",
+    "bun bridges/appserver-kit/scripts/bench-ring.ts --seed 20260410 --runs 5 --samples 40 --strict-variance --json-out /tmp/m0-bench-ring.json",
+    "bash ./scripts/bench-adapter-coldstart.sh --runs 10 --warmup 1 --rss-runs 3 --json-out /tmp/m0-bench-coldstart.json",
+    `bun bridges/appserver-kit/scripts/verify-bench.ts --mode official --expected-head "$HEAD_SHA" --pr-repo ${prRepoArg} --pr-number ${prNumArg} --ring /tmp/m0-bench-ring.json --coldstart /tmp/m0-bench-coldstart.json --render-pr-body /tmp/m02-pr-body.md --render-comment-prefix /tmp/m02-pr-comment-`,
+    "bun bridges/appserver-kit/scripts/verify-bench.ts --verify-reassembly --expected-head \"$HEAD_SHA\" --ring /tmp/m0-bench-ring.json --coldstart /tmp/m0-bench-coldstart.json --comment-prefix /tmp/m02-pr-comment-",
+    "```", "",
+    "## 风险与回滚", "",
+    "- **主要风险与缓解**：① 正式产物编译到仓库外本轮独占 `runs/<id>/`，固定 `sha_before` 归档与单一真实 `bun` 路径，采样前后双核对 `HEAD`/dirty/SHA-256；② `ProcessGroupLease` 在组长尚未被 `wait()` 回收前完成整组 `SIGKILL` 再 reap，避免 PGID 复用误杀；③ `SIGINT`/`SIGTERM` 处理器不获取锁，在创建/登记临界区外统一触发退出清理；④ 双 JSON 拒绝重复键、IP/邮箱/路径样式，并要求采样开始/结束 1 分钟负载 `< 4` / `< 8` 且无 `codex exec`/`xcodebuild`；⑤ `agy` 沙箱使用系统 `/usr/bin/false` 隔离下游 CLI，避免 `bridges/agy-acp/src/agy/binary.ts:131` `ENOENT` 未监听 `error` 崩溃，保持零生产改动。",
+    "- **回滚**：两父合并提交执行 `git revert -m 1 <merge-sha>`；squash 合并执行 `git revert <squash-sha>`；回滚后复跑 `bash ./scripts/check-claude-sdk-adapter.sh` 与 `bash ./scripts/check-agy-acp-adapter.sh`。`development-cache-path.sh adapter-bench` 共享缓存独立清理，仅确认无其他 Worktree 使用时删除。", "",
   ].join("\n");
 
   const inlineBlock = [
@@ -692,9 +851,19 @@ function renderMarkdown(
         throw new VerifyError("CONTRACT_MISMATCH", `--comment-urls 数量 (${commentUrls.length}) 与分片评论数 (${comments.length}) 不一致`);
       }
       const seenUrl = new Set<string>();
+      let batchRepo: string | undefined = prConstraint?.repo;
+      let batchPr: number | undefined = prConstraint?.prNumber;
       for (const u of commentUrls) {
-        if (!COMMENT_URL_RE.test(u) || seenUrl.has(u)) {
-          throw new VerifyError("CONTRACT_MISMATCH", `无效或重复的评论链接: ${u}`);
+        const um = COMMENT_URL_RE.exec(u);
+        if (!um || seenUrl.has(u)) {
+          throw new VerifyError("CONTRACT_MISMATCH", `无效、非 PR 或重复的评论链接: ${u}`);
+        }
+        const uRepo = um[1]!;
+        const uPr = Number(um[2]!);
+        if (batchRepo === undefined) batchRepo = uRepo;
+        if (batchPr === undefined) batchPr = uPr;
+        if (uRepo !== batchRepo || uPr !== batchPr) {
+          throw new VerifyError("CONTRACT_MISMATCH", `评论链接 ${u} 不属于目标 PR ${batchRepo}#${batchPr}`);
         }
         seenUrl.add(u);
       }
@@ -718,7 +887,7 @@ function renderMarkdown(
   writeFileSync(bodyPath, finalBody, "utf8");
 }
 
-function verifyReassembly(ringPath: string, csPath: string, prefix: string): void {
+function verifyReassembly(ringCanonical: string, csCanonical: string, prefix: string): void {
   const dir = path.dirname(path.resolve(prefix));
   const base = path.basename(prefix);
   const files = readdirSync(dir).filter((f) => f.startsWith(base) && f.endsWith(".md")).sort();
@@ -738,8 +907,8 @@ function verifyReassembly(ringPath: string, csPath: string, prefix: string): voi
     bucket.set(idx, { total, sha: m[4]!, body: m[5]! });
   }
   const expected: Array<["ring" | "coldstart", string]> = [
-    ["ring", formatCanonicalRingJson(parseJsonStrict(readFileSync(ringPath, "utf8"), "ring"))],
-    ["coldstart", formatCanonicalColdstartJson(parseJsonStrict(readFileSync(csPath, "utf8"), "coldstart"))],
+    ["ring", ringCanonical],
+    ["coldstart", csCanonical],
   ];
   for (const [label, canonical] of expected) {
     const map = buckets[label];
@@ -791,9 +960,17 @@ function buildOfficialFixtures(
       },
     };
   }
+  const mkIdleHostLoad = () => ({
+    allowBusyFlag: false,
+    before: { loadAvg1m: 0.85, hasCodexExec: false, hasXcodebuild: false },
+    after: { loadAvg1m: 1.15, hasCodexExec: false, hasXcodebuild: false },
+    idleGate: { maxBeforeLoadAvg1m: MAX_BEFORE_LOAD_AVG_1M, maxAfterLoadAvg1m: MAX_AFTER_LOAD_AVG_1M, requireNoCodexExec: true, requireNoXcodebuild: true, passed: true },
+  });
   const ring = {
     schemaVersion: 1, benchmark: "appserver-kit.replay-ring", timestampUtc: "2026-12-09T00:00:00.000Z",
     gitCommitShaBefore: sha, gitCommitShaAfter: sha, worktreeDirtyBefore: false, worktreeDirtyAfter: false,
+    eligibleForOfficialBaseline: exceeded.length === 0 && JSON.stringify(gateBatches) === "[1,2,3]",
+    hostLoad: mkIdleHostLoad(),
     environment: { bunVersion: PINNED_BUN, platform: "darwin", arch: "arm64", cpuModel: "Synthetic CPU" },
     config: { seed: OFFICIAL_SEED, batches: 5, gateBatches: [...gateBatches], samplesPerBatch: 40, ringMaxFrames: 2048, ringMaxBytes: 16_777_216, framePoolSize: 4096, scenarioOrder: EXPECTED_SCENARIOS.map((s): string => s.name) },
     pools: { delta: { count: 4096, minBytes: 240, meanBytes: 280, maxBytes: 320 }, statusBroadcast: { count: 4096, minBytes: 260, meanBytes: 360, maxBytes: 440, variants: { busy: 1024, waitingApproval: 1024, waitingInput: 1024, released: 1024 } } },
@@ -822,6 +999,7 @@ function buildOfficialFixtures(
     schemaVersion: 1, benchmark: "adapters.coldstart", timestampUtc: "2026-12-09T00:00:00.000Z",
     gitCommitShaBefore: sha, gitCommitShaAfter: sha, worktreeDirtyBefore: false, worktreeDirtyAfter: false,
     eligibleForOfficialBaseline: true,
+    hostLoad: mkIdleHostLoad(),
     environment: { os: "Darwin", osVersion: "27.3", arch: "arm64", cpuModel: "Synthetic CPU", bunVersion: PINNED_BUN, bunRevision: `${PINNED_BUN}+test`, rssTool: "bsd_time_l" },
     config: { runs: 10, warmup: 1, rssRuns: 3, pollMs: 1, timeoutMs: 10_000, rpcTimeoutMs: 5000, socketPathLimitBytes: 100, modeOrder: [...MODES] },
     adapters: { claude: mkAd("claude"), agy: mkAd("agy") },
@@ -834,7 +1012,9 @@ function runSelfTest(): void {
   const selfPath = path.join(import.meta.dir, "verify-bench.ts");
   const benchRingPath = path.join(import.meta.dir, "bench-ring.ts");
   const sha = "68fdfac4fd9dac2b48b40cb4e64cc0c0f991541b";
-  const snapMap = readCommitExpectations(sha);
+  const snapRes = readCommitExpectations(sha);
+  if (!snapRes.ok) throw new Error(`self-test requires local commit ${sha}: ${snapRes.reason}`);
+  const snapMap = snapRes.data;
   const mkBase = (ov?: [number, number, number, number, number], g?: number[]) => buildOfficialFixtures(sha, ov, g, snapMap);
   const invoke = (args: string[]) => Bun.spawnSync([process.execPath, selfPath, ...args], { stdout: "pipe", stderr: "pipe" });
   const runPair = (ringText: string, csText: string, extra: string[] = []) => {
@@ -858,17 +1038,20 @@ function runSelfTest(): void {
     if (ok.exitCode !== 0) throw new Error(`base official failed: ${ok.stderr.toString()}`);
     const bodyText = readFileSync(bodyOut, "utf8");
     if (bodyText.split("\n")[0]?.trim() !== "Refs #1221" || bodyText.length > MAX_BODY_CHARS) throw new Error("bad rendered PR body");
+    for (const mustHave of ["## 精确 9 文件变更清单", "行数超计划预算说明", "## 复跑命令", "## 风险与回滚", "宿主空闲门禁", ...PR_FILES_BUDGET.map((f) => f.path)]) {
+      if (!bodyText.includes(mustHave)) throw new Error(`rendered PR body missing section/file: ${mustHave}`);
+    }
     positives += 1;
 
-    // 正例 2：两阶段评论拆分、精确数量链接回填与规范化重组 SHA-256 校验（含尾随 LF）
+    // 正例 2：两阶段评论拆分、同 PR 精确数量链接回填与严格契约重组 SHA-256 校验（含尾随 LF）
     const cFiles = readdirSync(dir).filter((f) => f.startsWith("c-") && f.endsWith(".md")).sort();
     const chunkUrls = cFiles.map((_, idx) => `https://github.com/example/repo/pull/1#issuecomment-${idx + 1}`);
     const phase2 = runPair(`${JSON.stringify(base.ring, null, 2)}\n`, `${JSON.stringify(base.cs, null, 2)}\n`, [
-      "--render-pr-body", bodyOut, "--render-comment-prefix", cPrefix, "--comment-urls", chunkUrls.join(","),
+      "--render-pr-body", bodyOut, "--render-comment-prefix", cPrefix, "--pr-repo", "example/repo", "--pr-number", "1", "--comment-urls", chunkUrls.join(","),
     ]);
     if (phase2.exitCode !== 0) throw new Error(`comment phase2 render failed: ${phase2.stderr.toString()}`);
     if (readFileSync(bodyOut, "utf8").includes("<待回填")) throw new Error("phase2 still contains placeholder");
-    const reasm = invoke(["--verify-reassembly", "--ring", path.join(dir, "r.json"), "--coldstart", path.join(dir, "c.json"), "--comment-prefix", cPrefix]);
+    const reasm = invoke(["--verify-reassembly", "--expected-head", sha, "--ring", path.join(dir, "r.json"), "--coldstart", path.join(dir, "c.json"), "--comment-prefix", cPrefix]);
     if (reasm.exitCode !== 0) throw new Error(`reassembly failed: ${reasm.stderr.toString()}`);
     positives += 1;
 
@@ -934,16 +1117,41 @@ function runSelfTest(): void {
       ["cs_dup_key_shadow", () => { const raw = JSON.stringify(base.cs).replace('"rssTool":"bsd_time_l"', '"rssTool":"gnu_time_v","rssTool":"bsd_time_l"'); return [JSON.stringify(base.ring), raw]; }, 1, "DUPLICATE_JSON_KEY"],
       ["ring_cpu_model_local_path", () => { const f = mkBase(); f.ring.environment.cpuModel = "/Users/demo/secret"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "UNSAFE_STRING", ["--render-pr-body", path.join(dir, "bad2.md")]],
       ["cs_cpu_model_tilde_path", () => { const f = mkBase(); f.cs.environment.cpuModel = "~/code/host"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "UNSAFE_STRING", ["--render-pr-body", path.join(dir, "bad3.md")]],
+      ["cs_lockfile_sha_mismatch_commit", () => { const f = mkBase(); f.cs.adapters.claude.lockfileSha256 = "0".repeat(64); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      ["cs_version_mismatch_commit", () => { const f = mkBase(); f.cs.adapters.claude.version = f.cs.adapters.claude.expectedVersion = "9.9.9"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      // r2 P2-3：bunRevision 版本前缀矛盾
+      ["cs_bun_revision_prefix_mismatch", () => { const f = mkBase(); f.cs.environment.bunRevision = f.cs.adapters.claude.bunRevision = f.cs.adapters.agy.bunRevision = "9.4.5+synthetic"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      // r2 P2-4：IP / 邮箱形态进入 cpuModel 与发布入口
+      ["ring_cpu_model_ipv4", () => { const f = mkBase(); f.ring.environment.cpuModel = "CPU 192.0.2.10"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "UNSAFE_STRING", ["--render-pr-body", path.join(dir, "bad4.md")]],
+      ["cs_cpu_model_ipv4", () => { const f = mkBase(); f.cs.environment.cpuModel = "198.51.100.7"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "UNSAFE_STRING", ["--render-pr-body", path.join(dir, "bad5.md")]],
+      ["ring_cpu_model_email", () => { const f = mkBase(); f.ring.environment.cpuModel = "demo@example.invalid"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "UNSAFE_STRING", ["--render-pr-body", path.join(dir, "bad6.md")]],
+      // r2 P2-5：宿主空闲门禁与 --allow-busy
+      ["ring_busy_before_load_4", () => { const f = mkBase(); f.ring.hostLoad.before.loadAvg1m = 4; f.ring.hostLoad.idleGate.passed = false; f.ring.eligibleForOfficialBaseline = false; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "HOST_NOT_IDLE"],
+      ["ring_busy_after_load_8", () => { const f = mkBase(); f.ring.hostLoad.after.loadAvg1m = 8; f.ring.hostLoad.idleGate.passed = false; f.ring.eligibleForOfficialBaseline = false; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "HOST_NOT_IDLE"],
+      ["ring_busy_codex_exec", () => { const f = mkBase(); f.ring.hostLoad.before.hasCodexExec = true; f.ring.hostLoad.idleGate.passed = false; f.ring.eligibleForOfficialBaseline = false; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "HOST_NOT_IDLE"],
+      ["ring_allow_busy_official", () => { const f = mkBase(); f.ring.hostLoad.allowBusyFlag = true; f.ring.eligibleForOfficialBaseline = false; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "ELIGIBILITY_MISMATCH"],
+      ["cs_busy_xcodebuild", () => { const f = mkBase(); f.cs.hostLoad.after.hasXcodebuild = true; f.cs.hostLoad.idleGate.passed = false; f.cs.eligibleForOfficialBaseline = false; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "HOST_NOT_IDLE"],
+      ["cs_busy_forged_idle_gate", () => { const f = mkBase(); f.cs.hostLoad.before.loadAvg1m = 5.5; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
+      ["cs_allow_busy_forged_eligible", () => { const f = mkBase(); f.cs.hostLoad.allowBusyFlag = true; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "ELIGIBILITY_MISMATCH"],
+      // r2 P3-7：帧池 meanBytes 越界与 checksum 超出 int32
+      ["ring_pool_delta_mean_oob_high", () => { const f = mkBase(); f.ring.pools.delta.meanBytes = f.ring.pools.delta.maxBytes + 1; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
+      ["ring_pool_status_mean_oob_low", () => { const f = mkBase(); f.ring.pools.statusBroadcast.meanBytes = f.ring.pools.statusBroadcast.minBytes - 0.5; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
+      ["ring_checksum_oob_int32_high", () => { const f = mkBase(); f.ring.scenarios.push_full_2048.batches[0].checksum = 2_147_483_648; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "TYPE_VIOLATION"],
+      ["ring_checksum_oob_int32_low", () => { const f = mkBase(); f.ring.scenarios.push_full_2048.batches[0].checksum = -2_147_483_649; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "TYPE_VIOLATION"],
     ];
-    if (snapMap) {
-      pairCases.push(["cs_lockfile_sha_mismatch_commit", () => { const f = mkBase(); f.cs.adapters.claude.lockfileSha256 = "0".repeat(64); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"]);
-      pairCases.push(["cs_version_mismatch_commit", () => { const f = mkBase(); f.cs.adapters.claude.version = f.cs.adapters.claude.expectedVersion = "9.9.9"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"]);
-    }
     for (const [label, mk, expCode, expTag, extra] of pairCases) {
       const [rt, ct] = mk();
       expectFail(label, runPair(rt, ct, extra ?? []), expCode, expTag);
       negatives += 1;
     }
+
+    // r2 P2-3：expectedHead 在本地仓库不存在时必须失败（禁止静默跳过快照核对）
+    const ghostSha = "deadbeef".repeat(5);
+    const ghost = buildOfficialFixtures(ghostSha);
+    const grp = path.join(dir, "gr.json"), gcp = path.join(dir, "gc.json");
+    writeFileSync(grp, JSON.stringify(ghost.ring), "utf8"); writeFileSync(gcp, JSON.stringify(ghost.cs), "utf8");
+    expectFail("official_missing_commit_snapshot", invoke(["--mode", "official", "--expected-head", ghostSha, "--ring", grp, "--coldstart", gcp]), 1, "COMMIT_SNAPSHOT_MISSING");
+    negatives += 1;
 
     // P2-1 烟测规模却伪造 eligibleForOfficialBaseline=true
     const lowRuns = mkBase();
@@ -972,15 +1180,39 @@ function runSelfTest(): void {
     expectFail("smoke_gate_unsorted", invoke(["--mode", "smoke", "--ring", ex15Path, "--batches", "5", "--samples", "40", "--gate-batches", "2,1"]), 2, "INVALID_ARGS");
     negatives += 1;
 
-    // P3-8：评论链接数量不符、重复链接、重复分片文件
+    // P3-8 & r2 P2-4：评论链接数量/重复/Issue/跨PR/错PR号，以及重组重复分片/额外字段/邮箱形态
     expectFail("comment_urls_too_few", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.slice(0, -1).join(",")]), 1, "CONTRACT_MISMATCH");
     negatives += 1;
     expectFail("comment_urls_too_many", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", [...chunkUrls, "https://github.com/example/repo/pull/1#issuecomment-999"].join(",")]), 1, "CONTRACT_MISMATCH");
     negatives += 1;
     expectFail("comment_urls_duplicate", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.map(() => chunkUrls[0]!).join(",")]), 1, "CONTRACT_MISMATCH");
     negatives += 1;
+    expectFail("comment_urls_issue_link", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.map((u, i) => (i === 0 ? u.replace("/pull/1", "/issues/1") : u)).join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    expectFail("comment_urls_mixed_pr", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.map((u, i) => (i === 1 ? u.replace("/pull/1", "/pull/2") : u)).join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    expectFail("comment_urls_wrong_pr_number", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--pr-repo", "example/repo", "--pr-number", "1275", "--comment-urls", chunkUrls.join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    // 重组入口必须复用严格契约与脱敏检查：构造带额外字段与邮箱形态但分片/摘要一致的输入
+    const badExtra = mkBase(); (badExtra.ring as any).unlisted = "x";
+    const badExtraR = formatCanonicalRingJson(badExtra.ring), badExtraC = formatCanonicalColdstartJson(badExtra.cs);
+    const beRp = path.join(dir, "be-r.json"), beCp = path.join(dir, "be-c.json"), bePfx = path.join(dir, "be-");
+    writeFileSync(beRp, badExtraR, "utf8"); writeFileSync(beCp, badExtraC, "utf8");
+    [...splitChunks("ring", badExtraR), ...splitChunks("coldstart", badExtraC)].forEach((t, i) => writeFileSync(`${bePfx}${String(i + 1).padStart(2, "0")}.md`, t, "utf8"));
+    expectFail("reassembly_extra_field", invoke(["--verify-reassembly", "--expected-head", sha, "--ring", beRp, "--coldstart", beCp, "--comment-prefix", bePfx]), 1, "SCHEMA_KEY_MISMATCH");
+    negatives += 1;
+    const badMail = mkBase(); badMail.ring.environment.cpuModel = "demo@example.invalid";
+    const badMailR = formatCanonicalRingJson(badMail.ring), badMailC = formatCanonicalColdstartJson(badMail.cs);
+    const bmRp = path.join(dir, "bm-r.json"), bmCp = path.join(dir, "bm-c.json"), bmPfx = path.join(dir, "bm-");
+    writeFileSync(bmRp, badMailR, "utf8"); writeFileSync(bmCp, badMailC, "utf8");
+    [...splitChunks("ring", badMailR), ...splitChunks("coldstart", badMailC)].forEach((t, i) => writeFileSync(`${bmPfx}${String(i + 1).padStart(2, "0")}.md`, t, "utf8"));
+    expectFail("reassembly_email_string", invoke(["--verify-reassembly", "--expected-head", sha, "--ring", bmRp, "--coldstart", bmCp, "--comment-prefix", bmPfx]), 1, "UNSAFE_STRING");
+    negatives += 1;
+    // 重组重复分片文件（先恢复合法 r.json/c.json）
+    writeFileSync(path.join(dir, "r.json"), JSON.stringify(base.ring), "utf8");
+    writeFileSync(path.join(dir, "c.json"), JSON.stringify(base.cs), "utf8");
     writeFileSync(path.join(dir, "c-99.md"), readFileSync(path.join(dir, cFiles[0]!), "utf8"), "utf8");
-    expectFail("reassembly_duplicate_chunk", invoke(["--verify-reassembly", "--ring", path.join(dir, "r.json"), "--coldstart", path.join(dir, "c.json"), "--comment-prefix", cPrefix]), 1, "REASSEMBLY_MISMATCH");
+    expectFail("reassembly_duplicate_chunk", invoke(["--verify-reassembly", "--expected-head", sha, "--ring", path.join(dir, "r.json"), "--coldstart", path.join(dir, "c.json"), "--comment-prefix", cPrefix]), 1, "REASSEMBLY_MISMATCH");
     negatives += 1;
 
     process.stdout.write(`VERIFY_BENCH_SELFTEST_OK positives=${positives} negatives=${negatives}\n`);
@@ -1005,20 +1237,32 @@ function main(): void {
     if (!Number.isSafeInteger(v) || v < min) throw new VerifyError("INVALID_ARGS", `${flag} 须 >= ${min}`, 2);
     return v;
   };
-  if (has("--verify-reassembly")) {
-    const rp = get("--ring"), cp = get("--coldstart"), pfx = get("--comment-prefix");
-    if (!rp || !cp || !pfx) throw new VerifyError("INVALID_ARGS", "--verify-reassembly 需要 --ring/--coldstart/--comment-prefix", 2);
-    verifyReassembly(rp, cp, pfx);
-    return;
-  }
-  const mode = get("--mode");
+  const isReassembly = has("--verify-reassembly");
+  const mode = get("--mode") ?? (isReassembly ? "official" : undefined);
   if (mode !== "official" && mode !== "smoke") throw new VerifyError("INVALID_ARGS", "必须指定 --mode official|smoke", 2);
   const ringPath = get("--ring"), csPath = get("--coldstart"), expectedHead = get("--expected-head");
+  const commentPrefix = get("--comment-prefix");
+  if (isReassembly && (!ringPath || !csPath || !commentPrefix)) {
+    throw new VerifyError("INVALID_ARGS", "--verify-reassembly 需要 --ring/--coldstart/--comment-prefix", 2);
+  }
   if (mode === "official" && (!ringPath || !csPath || !isHex(expectedHead, 40))) {
     throw new VerifyError("INVALID_ARGS", "official 模式必须同时提供 --ring、--coldstart 与 40 位 --expected-head", 2);
   }
   if (!ringPath && !csPath) throw new VerifyError("INVALID_ARGS", "至少提供 --ring 或 --coldstart", 2);
-  const commitExpectations = expectedHead && isHex(expectedHead, 40) ? readCommitExpectations(expectedHead) : undefined;
+  const allowDirty = mode === "smoke" && has("--allow-dirty");
+  const allowBusy = mode === "smoke" && has("--allow-busy");
+  let commitExpectations: Record<AdapterKey, CommitAdapterSnapshot> | undefined;
+  if (expectedHead !== undefined) {
+    if (!isHex(expectedHead, 40)) throw new VerifyError("INVALID_ARGS", "--expected-head 必须为 40 位小写 hex", 2);
+    const snapRes = readCommitExpectations(expectedHead);
+    if (!snapRes.ok) {
+      if (mode === "official" || !allowDirty) {
+        throw new VerifyError("COMMIT_SNAPSHOT_MISSING", `独立提交快照校验失败: ${snapRes.reason}`, 1);
+      }
+    } else {
+      commitExpectations = snapRes.data;
+    }
+  }
 
   let ringRes: ReturnType<typeof validateRing> | undefined;
   if (ringPath) {
@@ -1034,7 +1278,7 @@ function main(): void {
     const expectExceeded = get("--expect-exceeded")?.split(",").filter(Boolean);
     ringRes = validateRing(ringRaw, {
       official: mode === "official", ...(seed !== undefined ? { seed } : {}), batches, samples, gateBatches,
-      allowDirty: mode === "smoke" && has("--allow-dirty"), allowNonStrict: mode === "smoke" && has("--allow-non-strict"),
+      allowDirty, allowBusy, allowNonStrict: mode === "smoke" && has("--allow-non-strict"),
       ...(expectedHead ? { expectedHead } : {}), ...(expectExceeded ? { expectExceeded } : {}),
       ...(commitExpectations ? { commitExpectations } : {}),
     });
@@ -1051,7 +1295,7 @@ function main(): void {
       runs: mode === "official" ? OFFICIAL_CS_RUNS : intFlag("--runs", 1),
       warmup: mode === "official" ? OFFICIAL_CS_WARMUP : intFlag("--warmup", 0),
       rssRuns: mode === "official" ? OFFICIAL_CS_RSS_RUNS : intFlag("--rss-runs", 1),
-      allowDirty: mode === "smoke" && has("--allow-dirty"), ...(expectedHead ? { expectedHead } : {}),
+      allowDirty, allowBusy, ...(expectedHead ? { expectedHead } : {}),
       ...(commitExpectations ? { commitExpectations } : {}),
     });
   }
@@ -1060,6 +1304,10 @@ function main(): void {
     if (ringRes.sha !== csRes.root.gitCommitShaBefore || ringRes.env.bunVersion !== csEnv.bunVersion) {
       throw new VerifyError("CONTRACT_MISMATCH", "official: ring 与 coldstart 的 HEAD 或 Bun 版本不一致");
     }
+  }
+  if (isReassembly) {
+    verifyReassembly(ringRes!.canonicalJson, csRes!.canonicalJson, commentPrefix!);
+    return;
   }
   const renderBody = get("--render-pr-body");
   if (renderBody) {
@@ -1070,7 +1318,26 @@ function main(): void {
       if (rawUrls === undefined || !rawUrls.trim()) throw new VerifyError("INVALID_ARGS", "--comment-urls 不能为空", 2);
       urls = rawUrls.split(",").map((s) => s.trim());
     }
-    renderMarkdown(ringRes, csRes, renderBody, get("--render-comment-prefix"), urls);
+    const prConstraint: PrUrlConstraint = {};
+    const prPrefix = get("--pr-url-prefix");
+    if (prPrefix !== undefined) {
+      const pm = PR_URL_PREFIX_RE.exec(prPrefix.trim());
+      if (!pm) throw new VerifyError("INVALID_ARGS", "--pr-url-prefix 须形如 https://github.com/<owner>/<repo>/pull/<num>", 2);
+      prConstraint.repo = pm[1]!;
+      prConstraint.prNumber = Number(pm[2]!);
+    }
+    const prRepo = get("--pr-repo");
+    if (prRepo !== undefined) {
+      if (!PR_REPO_RE.test(prRepo.trim())) throw new VerifyError("INVALID_ARGS", "--pr-repo 须形如 <owner>/<repo>", 2);
+      if (prConstraint.repo && prConstraint.repo !== prRepo.trim()) throw new VerifyError("INVALID_ARGS", "--pr-repo 与 --pr-url-prefix 冲突", 2);
+      prConstraint.repo = prRepo.trim();
+    }
+    if (has("--pr-number")) {
+      const pn = intFlag("--pr-number", 1);
+      if (prConstraint.prNumber && prConstraint.prNumber !== pn) throw new VerifyError("INVALID_ARGS", "--pr-number 与 --pr-url-prefix 冲突", 2);
+      prConstraint.prNumber = pn;
+    }
+    renderMarkdown(ringRes, csRes, renderBody, get("--render-comment-prefix"), urls, prConstraint);
   }
   process.stdout.write(`VERIFY_OK mode=${mode}${ringRes ? ` ringExceeded=${ringRes.exceeded.length}` : ""}${csRes ? " coldstart=ok" : ""}\n`);
 }
