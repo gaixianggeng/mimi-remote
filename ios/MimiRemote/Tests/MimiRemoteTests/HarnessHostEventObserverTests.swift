@@ -660,6 +660,197 @@ final class HarnessHostEventObserverTests: XCTestCase {
         await client.shutdownForHostSwitch()
     }
 
+    // MARK: - 4. 事件驱动宿主流（PR-2a）
+
+    /// `$events` 静息等待期间必须零轮询唤醒（harness_poll_wakeup(stream=events) == 0），
+    /// 且突发到达的多个瀑布事件仍严格按 FIFO 顺序投递。
+    func testIdleHostEventsObserverEmitsZeroPollWakeupsAndDeliversInFIFOOrder() async throws {
+        let previousCounters = WorkspaceSwipeSignpost.isCountersEnabled
+        WorkspaceSwipeSignpost.setCountersEnabled(true)
+        WorkspaceSwipeSignpost.resetCounters()
+        defer {
+            WorkspaceSwipeSignpost.setCountersEnabled(previousCounters)
+            WorkspaceSwipeSignpost.resetCounters()
+        }
+
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeRuntime(stream: stream)
+        let store = HarnessInteractionStore()
+        let observer = HarnessHostEventObserver(
+            runtime: runtime,
+            interactionStore: store,
+            recovery: HarnessRecoveryCoordinator(random: { 0 }, sleep: { _ in })
+        )
+        var deliveredIDs: [String] = []
+        var isConnected = false
+        observer.onStatus = { status in
+            if case .connected = status { isConnected = true }
+        }
+        observer.onEvent = { event in
+            if case .approvalRequest(let request, _) = event {
+                deliveredIDs.append(request.id)
+            }
+        }
+
+        observer.start()
+        let eventsID = try await waitForOpenStream(endpoint: HarnessWireEndpoint.events, stream: stream)
+        stream.push(carrierValue(streamID: eventsID, value: .object([
+            "type": .string(HarnessWireFrame.ready),
+        ])))
+        await waitFor { isConnected }
+        let parked = await waitForRuntime { await runtime.pendingWaiterCount(streamID: eventsID) == 1 }
+        XCTAssertTrue(parked, "静息时应挂起在 runtime 等待队列而非 10ms 轮询")
+
+        // 静息 120ms：旧 10ms 轮询至少会触发 ~10 次 harness_poll_wakeup(stream=events)，事件驱动必须为 0。
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(
+            WorkspaceSwipeSignpost.snapshot().harnessWakeupEventsCount,
+            0,
+            "事件驱动宿主流静息期间 harness_poll_wakeup(stream=events) 必须归零"
+        )
+
+        let expectedIDs = ["approval-fifo-1", "approval-fifo-2", "approval-fifo-3"]
+        for eventID in expectedIDs {
+            stream.push(carrierValue(streamID: eventsID, value: .object([
+                "type": .string(HarnessWireFrame.waterfall),
+                "eventId": .string(eventID),
+                "event": .string(HarnessWireWaterfallEvent.approvalRequest),
+                "agentId": .string(sessionB),
+                "request": .object(["toolName": .string("shell")]),
+            ])))
+        }
+        await waitFor { deliveredIDs.count == expectedIDs.count }
+        XCTAssertEqual(deliveredIDs, expectedIDs, "事件驱动到达必须保持 FIFO 顺序")
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().harnessWakeupEventsCount, 0)
+
+        await observer.stop()
+        let remainingWaiters = await runtime.totalPendingWaiterCount()
+        XCTAssertEqual(remainingWaiters, 0, "stop() 后不得残留挂起续体")
+        await runtime.shutdown()
+    }
+
+    /// 慢消费者导致 `$events` 缓冲溢出时，必须识别 continuityLost、退役旧连接并在新代次恢复接收。
+    func testHostEventsSlowConsumerOverflowTriggersContinuityLostRecovery() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeRuntime(stream: stream, bufferCapacity: 2)
+        let store = HarnessInteractionStore()
+        let observer = HarnessHostEventObserver(
+            runtime: runtime,
+            interactionStore: store,
+            recovery: HarnessRecoveryCoordinator(random: { 0 }, sleep: { _ in })
+        )
+        var connectedCount = 0
+        var overflowInjected = false
+        var firstEventsID = ""
+        observer.onStatus = { status in
+            guard case .connected = status else { return }
+            connectedCount += 1
+            if connectedCount == 1, !overflowInjected {
+                overflowInjected = true
+                // 在 @MainActor 同步回调内塞满容量为 2 的缓冲并等待后台 reader 落盘溢出，
+                // 确定性复现慢消费者丢帧而不依赖时间竞态。
+                for index in 0..<6 {
+                    stream.push(self.carrierValue(streamID: firstEventsID, value: .object([
+                        "type": .string(HarnessWireFrame.waterfall),
+                        "eventId": .string("dropped-\(index)"),
+                        "event": .string(HarnessWireWaterfallEvent.approvalRequest),
+                        "agentId": .string(self.sessionB),
+                        "request": .object(["toolName": .string("shell")]),
+                    ])))
+                }
+                let gate = DispatchSemaphore(value: 0)
+                let targetStreamID = firstEventsID
+                Task.detached {
+                    for _ in 0..<400 {
+                        if await runtime.droppedFrameCount(streamID: targetStreamID) > 0 {
+                            gate.signal()
+                            return
+                        }
+                        try? await Task.sleep(for: .milliseconds(1))
+                    }
+                    gate.signal()
+                }
+                _ = gate.wait(timeout: .now() + 2)
+            }
+        }
+
+        observer.start()
+        firstEventsID = try await waitForOpenStream(endpoint: HarnessWireEndpoint.events, stream: stream)
+        let firstGeneration = await runtime.connectionGeneration
+        let framesBeforeOverflow = stream.sentFrames.count
+        stream.push(carrierValue(streamID: firstEventsID, value: .object([
+            "type": .string(HarnessWireFrame.ready),
+        ])))
+
+        let secondEventsID = try await waitForOpenStream(
+            endpoint: HarnessWireEndpoint.events,
+            stream: stream,
+            after: framesBeforeOverflow
+        )
+        let secondGeneration = await runtime.connectionGeneration
+        XCTAssertNotEqual(firstEventsID, secondEventsID)
+        XCTAssertGreaterThan(secondGeneration, firstGeneration, "丢帧恢复必须切换至新连接代次")
+        XCTAssertEqual(stream.closeCount, 1, "丢帧恢复必须退役旧连接")
+
+        stream.push(carrierValue(streamID: secondEventsID, value: .object([
+            "type": .string(HarnessWireFrame.ready),
+        ])))
+        stream.push(carrierValue(streamID: secondEventsID, value: .object([
+            "type": .string(HarnessWireFrame.waterfall),
+            "eventId": .string("approval-after-recovery"),
+            "event": .string(HarnessWireWaterfallEvent.approvalRequest),
+            "agentId": .string(sessionB),
+            "request": .object(["toolName": .string("shell")]),
+        ])))
+        await waitFor { store.interaction(eventID: "approval-after-recovery") != nil }
+        XCTAssertNotNil(store.interaction(eventID: "approval-after-recovery"))
+
+        await observer.stop()
+        await runtime.shutdown()
+    }
+
+    /// 传输层直接断开（EOF）必须立刻唤醒挂起中的 `$events` 观察者并完成重连恢复。
+    func testHostEventsDisconnectWakesWaiterAndReconnects() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeRuntime(stream: stream)
+        let observer = HarnessHostEventObserver(
+            runtime: runtime,
+            interactionStore: HarnessInteractionStore(),
+            recovery: HarnessRecoveryCoordinator(random: { 0 }, sleep: { _ in })
+        )
+        var connectedCount = 0
+        observer.onStatus = { status in
+            if case .connected = status { connectedCount += 1 }
+        }
+
+        observer.start()
+        let firstEventsID = try await waitForOpenStream(endpoint: HarnessWireEndpoint.events, stream: stream)
+        stream.push(carrierValue(streamID: firstEventsID, value: .object([
+            "type": .string(HarnessWireFrame.ready),
+        ])))
+        await waitFor { connectedCount == 1 }
+        let parked = await waitForRuntime { await runtime.pendingWaiterCount(streamID: firstEventsID) == 1 }
+        XCTAssertTrue(parked)
+
+        let framesBeforeEOF = stream.sentFrames.count
+        stream.releasePendingWaiters()
+
+        let secondEventsID = try await waitForOpenStream(
+            endpoint: HarnessWireEndpoint.events,
+            stream: stream,
+            after: framesBeforeEOF
+        )
+        stream.push(carrierValue(streamID: secondEventsID, value: .object([
+            "type": .string(HarnessWireFrame.ready),
+        ])))
+        await waitFor { connectedCount == 2 }
+        XCTAssertEqual(connectedCount, 2)
+        XCTAssertNotEqual(firstEventsID, secondEventsID)
+
+        await observer.stop()
+        await runtime.shutdown()
+    }
+
     // MARK: - 支撑
 
     private func installHostClient<Client: HarnessSessionClient>(
@@ -722,11 +913,15 @@ final class HarnessHostEventObserverTests: XCTestCase {
 
 
 
-    private func makeRuntime(stream: FakeHarnessStreamTransport) -> HarnessSessionRuntime {
+    private func makeRuntime(
+        stream: FakeHarnessStreamTransport,
+        bufferCapacity: Int = 256
+    ) -> HarnessSessionRuntime {
         HarnessSessionRuntime(
             configuration: HarnessSessionRuntime.Configuration(
                 endpoint: "http://127.0.0.1:8787",
                 token: "fixture",
+                bufferCapacity: bufferCapacity,
                 pingInterval: .seconds(30)
             ),
             transports: HarnessSessionRuntime.TransportPair(
@@ -780,6 +975,17 @@ final class HarnessHostEventObserverTests: XCTestCase {
             if condition() { return }
             try? await Task.sleep(for: .milliseconds(1))
         }
+    }
+
+    private func waitForRuntime(
+        _ condition: @escaping () async -> Bool,
+        iterations: Int = 400
+    ) async -> Bool {
+        for _ in 0..<iterations {
+            if await condition() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return await condition()
     }
 }
 
