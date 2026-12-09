@@ -515,6 +515,7 @@ struct WorkspaceRootView: View {
         }
         .onDisappear {
             dragSignpostTracker.endIfActive(selectedID: selectedWorkspaceID)
+            sessionStore.setWorkspaceHorizontalScrollActive(false)
             sessionRefreshOwner.deactivate()
             cancelManualCatalogRefresh()
         }
@@ -870,8 +871,10 @@ struct WorkspaceRootView: View {
                     MimiHaptics.prepare(.snap)
                 }
                 pagerSelectionIsUserDriven = true
+                sessionStore.setWorkspaceHorizontalScrollActive(true)
             case .idle:
                 pagerSelectionIsUserDriven = false
+                sessionStore.setWorkspaceHorizontalScrollActive(false)
             case .animating:
                 // 系统分页可能在手势后进入动画阶段；保留来源直到真正停止。
                 break

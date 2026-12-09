@@ -3036,6 +3036,8 @@ extension SessionStore {
         sessionLibraryIndexRefreshJob?.task.cancel()
         sessionLibraryIndexRefreshJob = nil
         lastSessionLibraryIndexRefreshAt = nil
+        deferredSessionLibraryCommits.removeAll()
+        isWorkspaceHorizontalScrollActive = false
         sessionListReconciliationTasksByProjectID.values.forEach { $0.cancel() }
         sessionListReconciliationTasksByProjectID = [:]
         missingRunningSessionReconciliationTasksByID.values.forEach { $0.cancel() }

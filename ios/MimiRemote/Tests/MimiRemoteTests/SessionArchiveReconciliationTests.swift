@@ -71,7 +71,8 @@ final class SessionArchiveReconciliationTests: XCTestCase {
         assertArchived(f)
         f.client.pageHandler = { throw MockError.unimplemented }
         do {
-            _ = try await refresh(f.store, project: f.project)
+            // 手动强制刷新（restartFromFirst: true）绕过 2s 首屏短缓存，验证网络失败必须继续上抛。
+            _ = try await refresh(f.store, project: f.project, restartFromFirst: true)
             XCTFail("请求失败必须继续上抛")
         } catch {}
         assertArchived(f)
@@ -204,8 +205,19 @@ final class SessionArchiveReconciliationTests: XCTestCase {
         return store
     }
 
-    private func refresh(_ store: SessionStore, project: AgentProject, limit: Int = 20) async throws -> SessionsPage {
-        try await store.workspaceRuntimeSessionsPage(projectID: project.id, runtimeProvider: "codex", cursor: nil, limit: limit)
+    private func refresh(
+        _ store: SessionStore,
+        project: AgentProject,
+        limit: Int = 20,
+        restartFromFirst: Bool = false
+    ) async throws -> SessionsPage {
+        try await store.workspaceRuntimeSessionsPage(
+            projectID: project.id,
+            runtimeProvider: "codex",
+            cursor: nil,
+            limit: limit,
+            restartFromFirst: restartFromFirst
+        )
     }
 
     private func assertArchived(_ f: Fixture, file: StaticString = #filePath, line: UInt = #line) {

@@ -70,6 +70,208 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         )
     }
 
+    /// PR-6b：多工作区 × 多运行时目录轮询必须批量收集后一次落库，仅触发单次索引重建；
+    /// 数据未变化时后续轮询零发布、零重建。
+    func testDirectoryLibraryRefreshBatchesMultipleWorkspacesAndRuntimesIntoSingleIndexRebuild() async {
+        let previousCounters = WorkspaceSwipeSignpost.isCountersEnabled
+        WorkspaceSwipeSignpost.setCountersEnabled(true)
+        WorkspaceSwipeSignpost.resetCounters()
+        defer {
+            WorkspaceSwipeSignpost.setCountersEnabled(previousCounters)
+            WorkspaceSwipeSignpost.resetCounters()
+        }
+
+        let workspaces = ["batch-ws-1", "batch-ws-2", "batch-ws-3", "batch-ws-4"].map {
+            AgentWorkspace(project: makeProject(id: $0))
+        }
+        var pagesByWorkspaceID: [String: SessionsPage] = [:]
+        var expectedIDs: Set<SessionID> = []
+        for workspace in workspaces {
+            let codex = makeBudgetSession("codex-\(workspace.id)", projectID: workspace.id, source: "codex")
+            let claude = makeBudgetSession("claude-\(workspace.id)", projectID: workspace.id, source: "claude")
+            pagesByWorkspaceID[workspace.id] = SessionsPage(sessions: [codex, claude])
+            expectedIDs.insert(codex.id)
+            expectedIDs.insert(claude.id)
+        }
+        let client = MockSessionStoreClient(
+            projects: workspaces.map(\.project),
+            sessions: [],
+            workspacePages: pagesByWorkspaceID,
+            runtimeChannelAvailability: ["codex": true, "claude": true],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.recentWorkspaces = workspaces
+
+        var sessionsPublishCount = 0
+        var cancellables: Set<AnyCancellable> = []
+        store.$sessions
+            .dropFirst()
+            .sink { _ in sessionsPublishCount += 1 }
+            .store(in: &cancellables)
+
+        await store.refreshSessionLibraryIndex()
+
+        XCTAssertEqual(Set(store.sessions.map(\.id)), expectedIDs)
+        XCTAssertEqual(
+            sessionsPublishCount,
+            1,
+            "4 个工作区 × 2 个运行时共 8 张目录页应合并为单次 sessions 发布"
+        )
+        XCTAssertEqual(
+            WorkspaceSwipeSignpost.snapshot().indexRebuildCount,
+            1,
+            "整批目录落库应仅触发 1 次 session_store_index_rebuild"
+        )
+
+        // 数据未变化时再次刷新：应零新增发布、零新增索引重建。
+        await store.refreshSessionLibraryIndex()
+        XCTAssertEqual(sessionsPublishCount, 1, "无变化轮询不应重复发布 sessions")
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().indexRebuildCount, 1, "无变化轮询不应重复重建索引")
+    }
+
+    /// PR-6b：工作区横向拖动期必须延后 30s 目录与全局发现/撤权落库，停稳后一次性提交。
+    func testDirectoryLibraryRefreshDefersCommitWhileWorkspaceDraggingAndCommitsOnIdle() async {
+        let previousCounters = WorkspaceSwipeSignpost.isCountersEnabled
+        WorkspaceSwipeSignpost.setCountersEnabled(true)
+        WorkspaceSwipeSignpost.resetCounters()
+        defer {
+            WorkspaceSwipeSignpost.setCountersEnabled(previousCounters)
+            WorkspaceSwipeSignpost.resetCounters()
+        }
+
+        let workspace = AgentWorkspace(project: makeProject(id: "drag-defer-ws"))
+        let keptDir = makeBudgetSession("drag-dir-kept", projectID: workspace.id, source: "codex")
+        let revokedGlobal = makeBudgetSession("drag-global-revoked", projectID: workspace.id, source: "codex")
+        let discoveredGlobal = makeBudgetSession("drag-global-new", projectID: workspace.id, source: "codex")
+        let client = MockSessionStoreClient(
+            projects: [workspace.project],
+            sessions: [],
+            workspacePages: [workspace.id: SessionsPage(sessions: [keptDir])],
+            controlledGlobalSessionsByRuntimeHandler: { runtime, _, _ in
+                runtime == "codex"
+                    ? SessionsPage(sessions: [discoveredGlobal])
+                    : SessionsPage(sessions: [])
+            }
+        )
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.recentWorkspaces = [workspace]
+        store.sessions = [revokedGlobal]
+        store.controlledGlobalSessionIDs = [revokedGlobal.id]
+
+        var sessionsPublishCount = 0
+        var cancellables: Set<AnyCancellable> = []
+        store.$sessions
+            .dropFirst()
+            .sink { _ in sessionsPublishCount += 1 }
+            .store(in: &cancellables)
+        WorkspaceSwipeSignpost.resetCounters()
+
+        store.setWorkspaceHorizontalScrollActive(true)
+        await store.refreshSessionLibraryIndex()
+
+        XCTAssertEqual(sessionsPublishCount, 0, "活跃横向拖动期间不得写 sessions 触发主线程抖动")
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().indexRebuildCount, 0, "拖动期间不得触发索引重建")
+        XCTAssertFalse(store.deferredSessionLibraryCommits.isEmpty, "待落库批次应暂存于延迟队列")
+        XCTAssertEqual(store.sessions.map(\.id), [revokedGlobal.id], "拖动期间不改写现有列表")
+
+        store.setWorkspaceHorizontalScrollActive(false)
+
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty, "停稳后延迟队列必须清空")
+        XCTAssertEqual(
+            Set(store.sessions.map(\.id)),
+            [keptDir.id, discoveredGlobal.id],
+            "停稳后必须完整落库目录会话、新全局会话并同步清理已撤权会话"
+        )
+        XCTAssertFalse(store.controlledGlobalSessionIDs.contains(revokedGlobal.id))
+        XCTAssertEqual(
+            store.directoryScopedSessions(workspaceID: workspace.id, runtimeProvider: "codex").map(\.id),
+            [keptDir.id]
+        )
+    }
+
+    /// PR-6b：拖动期暂缓的旧 Host 批次在切换 Host 后必须彻底丢弃，绝不污染新 Host。
+    func testDeferredLibraryCommitIsDiscardedAcrossHostSwitch() async throws {
+        let workspace = AgentWorkspace(project: makeProject(id: "cross-host-ws"))
+        let hostASession = makeBudgetSession("host-a-only", projectID: workspace.id, source: "codex")
+        let client = MockSessionStoreClient(
+            projects: [workspace.project],
+            sessions: [],
+            workspacePages: [workspace.id: SessionsPage(sessions: [hostASession])],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.recentWorkspaces = [workspace]
+
+        store.setWorkspaceHorizontalScrollActive(true)
+        await store.refreshSessionLibraryIndex()
+        XCTAssertFalse(store.deferredSessionLibraryCommits.isEmpty)
+
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://other-host.local:8787",
+            token: "other-host-token"
+        ))
+        store.clearConnectionData()
+        store.setWorkspaceHorizontalScrollActive(false)
+
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
+        XCTAssertTrue(store.sessions.isEmpty, "切 Host 后旧延迟批次不得落地污染新 Host")
+    }
+
+    /// PR-6b：批量收集期间单个工作区失败不得阻塞其余健康工作区的一次性落库。
+    func testDirectoryLibraryBatchHandlesPartialWorkspaceFailureWithoutBlockingHealthyWorkspaces() async {
+        let ws1 = AgentWorkspace(project: makeProject(id: "partial-ok-1"))
+        let wsFailed = AgentWorkspace(project: makeProject(id: "partial-fail"))
+        let ws3 = AgentWorkspace(project: makeProject(id: "partial-ok-3"))
+        let s1 = makeBudgetSession("s1", projectID: ws1.id, source: "codex")
+        let s3 = makeBudgetSession("s3", projectID: ws3.id, source: "codex")
+        let client = MockSessionStoreClient(
+            projects: [ws1.project, wsFailed.project, ws3.project],
+            sessions: [],
+            workspacePages: [
+                ws1.id: SessionsPage(sessions: [s1]),
+                ws3.id: SessionsPage(sessions: [s3]),
+            ],
+            workspaceSessionsError: [wsFailed.id: MockError.unimplemented],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.recentWorkspaces = [ws1, wsFailed, ws3]
+
+        var sessionsPublishCount = 0
+        var cancellables: Set<AnyCancellable> = []
+        store.$sessions
+            .dropFirst()
+            .sink { _ in sessionsPublishCount += 1 }
+            .store(in: &cancellables)
+
+        await store.refreshSessionLibraryIndex()
+
+        XCTAssertEqual(Set(store.sessions.map(\.id)), [s1.id, s3.id])
+        XCTAssertEqual(sessionsPublishCount, 1, "部分失败后健康工作区仍应合并为单次发布")
+    }
+
     private func makeBudgetSession(_ id: String, projectID: String, source: String) -> AgentSession {
         makeSession(
             id: id,

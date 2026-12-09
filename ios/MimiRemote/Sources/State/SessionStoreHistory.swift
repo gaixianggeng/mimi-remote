@@ -2414,7 +2414,9 @@ extension SessionStore {
                 ?? cachedSessionListEntry(
                     workspace: workspace,
                     runtimeProvider: runtimeProvider,
-                    minimumLimit: limit
+                    minimumLimit: limit,
+                    consistency: consistency,
+                    hostScope: hostScope
                 ),
            now.timeIntervalSince(cached.loadedAt) < sessionListFirstPageCacheTTL {
             SessionListDiagnostics.completed(
@@ -2884,17 +2886,22 @@ extension SessionStore {
     func cachedSessionListEntry(
         workspace: AgentWorkspace,
         runtimeProvider: String,
-        minimumLimit: Int
+        minimumLimit: Int,
+        consistency: SessionListConsistency = .fastIndexed,
+        hostScope: HostScope? = nil
     ) -> SessionListFirstPageCacheEntry? {
-        sessionListFirstPageCacheByKey
+        let resolvedHostScope = hostScope ?? appStore.activeHostScope
+        let resolvedGeneration = Int(truncatingIfNeeded: resolvedHostScope.generation)
+        return sessionListFirstPageCacheByKey
             .filter { entry in
-                entry.key.profileID == appStore.activeHostScope.profileID
-                    && entry.key.connectionGeneration == appStore.connectionGeneration
+                entry.key.profileID == resolvedHostScope.profileID
+                    && entry.key.connectionGeneration == resolvedGeneration
                     && entry.key.workspaceID == workspace.id
                     && entry.key.workspacePath == workspace.path
                     && entry.key.runtimeProvider == runtimeProvider
                     && entry.key.cursor == nil
                     && entry.key.limit >= minimumLimit
+                    && (consistency != .authoritative || entry.key.consistency == .authoritative)
             }
             .max { $0.value.loadedAt < $1.value.loadedAt }?
             .value
