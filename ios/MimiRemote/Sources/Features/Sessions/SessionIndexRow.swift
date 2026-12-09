@@ -262,8 +262,9 @@ struct SessionRowStateGlyph: View {
                     .foregroundStyle(tokens.warning)
             case .running:
                 // 旋转角度只由当前时间决定，不从 onAppear 反复提交 repeatForever。
-                // 行视图即使被列表重复复用，也始终只有一个动画时间源，不会叠加加速。
-                TimelineView(.animation(paused: !animatesRunningRing)) { context in
+                // 行视图即使被列表重复复用，也始终只有一个动画时间源，不会叠加加速；
+                // 按 D7 限频 30fps（对齐 ConversationLiveStatusRow），降低运行态列表重绘频率。
+                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animatesRunningRing)) { context in
                     Circle()
                         .trim(from: 0.08, to: 0.86)
                         .stroke(
