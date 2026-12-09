@@ -748,4 +748,277 @@ extension ConversationDataFlowTests {
             .compact
         )
     }
+
+    func testSingleRuntimeProjectionCacheHitsAndInvalidatesAcrossAllInputs() async throws {
+        let appStore = makeIsolatedAppStore()
+        let suiteName = "SingleRuntimeProjectionCache.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            sessionHistoryReadStateStore: SessionHistoryReadStateStore(defaults: defaults),
+            clientFactory: { DelayedCreateSessionClient(projects: [], sessions: []) }
+        )
+        let project = makeProject(id: "cache-proj")
+        let workspace = AgentWorkspace(project: project)
+        store.projects = [project]
+        store.recentWorkspaces = [workspace]
+
+        let s1 = makeSession(
+            id: "s-1",
+            projectID: project.id,
+            title: "第一条",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex",
+            updatedAt: Date(timeIntervalSince1970: 2_000)
+        )
+        let s2 = makeSession(
+            id: "s-2",
+            projectID: project.id,
+            title: "第二条",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex",
+            updatedAt: Date(timeIntervalSince1970: 1_000)
+        )
+        store.sessions = [s1, s2]
+
+        // 1. directoryScopedSessions 相同输入连续命中缓存
+        let firstDir = store.directoryScopedSessions(workspaceID: project.id, runtimeProvider: "codex")
+        let secondDir = store.directoryScopedSessions(workspaceID: project.id, runtimeProvider: "codex")
+        XCTAssertEqual(firstDir.map(\.id), ["s-1", "s-2"])
+        XCTAssertEqual(secondDir, firstDir)
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.singleRuntimeDirectoryMissCount, 1)
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.singleRuntimeDirectoryHitCount, 1)
+
+        // 2. 原地修改 sessions（触发 Swift CoW）必须失效 sessionsRevision 并返回新标题
+        store.sessions[0].title = "第一条-已更新"
+        let updatedDir = store.directoryScopedSessions(workspaceID: project.id, runtimeProvider: "codex")
+        XCTAssertEqual(updatedDir.first?.title, "第一条-已更新")
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.singleRuntimeDirectoryMissCount, 2)
+
+        // 3. cachedSingleRuntimeProjection 缓存 reconciledSessions 与 visibleLimit 切片
+        var pageState = WorkspaceRuntimeSessionPageState()
+        pageState.replace(
+            with: SessionsPage(sessions: [store.sessions[0]], nextCursor: "cursor-1", hasMore: true),
+            canonicalSessionIDsBeforeLoad: [s1.id, s2.id]
+        )
+        let proj1 = store.cachedSingleRuntimeProjection(
+            workspaceID: project.id,
+            runtimeProvider: "codex",
+            pageState: pageState,
+            visibleLimit: 1
+        )
+        let proj2 = store.cachedSingleRuntimeProjection(
+            workspaceID: project.id,
+            runtimeProvider: "codex",
+            pageState: pageState,
+            visibleLimit: 1
+        )
+        XCTAssertEqual(proj1, proj2)
+        XCTAssertEqual(proj1.visibleSessions.map(\.id), ["s-1"])
+        XCTAssertTrue(proj1.canLoadMore)
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.singleRuntimeReconciledMissCount, 1)
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.singleRuntimeReconciledHitCount, 1)
+
+        // 4. 分页游标 / append 变化必须失效缓存
+        pageState.append(SessionsPage(sessions: [store.sessions[1]], nextCursor: nil, hasMore: false))
+        let afterAppend = store.cachedSingleRuntimeProjection(
+            workspaceID: project.id,
+            runtimeProvider: "codex",
+            pageState: pageState,
+            visibleLimit: 1
+        )
+        XCTAssertEqual(afterAppend.reconciledSessions.map(\.id), ["s-1", "s-2"])
+        XCTAssertEqual(afterAppend.visibleSessions.map(\.id), ["s-1"])
+        XCTAssertTrue(afterAppend.canLoadMore)
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.singleRuntimeReconciledMissCount, 2)
+
+        // 5. visibleLimit 变化必须失效缓存
+        let expanded = store.cachedSingleRuntimeProjection(
+            workspaceID: project.id,
+            runtimeProvider: "codex",
+            pageState: pageState,
+            visibleLimit: 2
+        )
+        XCTAssertEqual(expanded.visibleSessions.map(\.id), ["s-1", "s-2"])
+        XCTAssertFalse(expanded.canLoadMore)
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.singleRuntimeReconciledMissCount, 3)
+
+        // 6. unreadHistorySessionIDs 变化必须失效缓存
+        store.markHistorySessionUnread(s1.id)
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains(s1.id))
+        _ = store.cachedSingleRuntimeProjection(
+            workspaceID: project.id,
+            runtimeProvider: "codex",
+            pageState: pageState,
+            visibleLimit: 2
+        )
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.singleRuntimeReconciledMissCount, 4)
+
+        // 7. hostScope 变化必须失效缓存
+        let previousHostScope = appStore.activeHostScope
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://100.64.0.20:8787",
+            token: "token-b",
+            profileTarget: .newProfile(id: "host-b", displayName: "Host B"),
+            installationID: "installation-b"
+        ))
+        XCTAssertNotEqual(appStore.activeHostScope, previousHostScope)
+        _ = store.cachedSingleRuntimeProjection(
+            workspaceID: project.id,
+            runtimeProvider: "codex",
+            pageState: pageState,
+            visibleLimit: 2
+        )
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.singleRuntimeReconciledMissCount, 5)
+
+        // 8. knownSubagentOwnershipByCanonicalKey 命中缓存并在子会话归属更新后失效
+        let hostScope = appStore.activeHostScope
+        let ownership1 = store.knownSubagentOwnershipByCanonicalKey(hostScope: hostScope)
+        let ownership2 = store.knownSubagentOwnershipByCanonicalKey(hostScope: hostScope)
+        XCTAssertTrue(ownership1.isEmpty)
+        XCTAssertEqual(ownership1, ownership2)
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.subagentOwnershipMissCount, 1)
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.subagentOwnershipHitCount, 1)
+
+        store.sessions[1].parentThreadID = s1.id
+        store.sessions[1].isSubagent = true
+        let ownership3 = store.knownSubagentOwnershipByCanonicalKey(hostScope: hostScope)
+        XCTAssertEqual(ownership3.count, 1)
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.subagentOwnershipMissCount, 2)
+        let dirAfterSubagent = store.directoryScopedSessions(workspaceID: project.id, runtimeProvider: "codex")
+        XCTAssertEqual(dirAfterSubagent.map(\.id), ["s-1"], "子会话归属生效后必须从顶层列表过滤")
+    }
+
+    func testWorkspaceDetailGroupingCacheCovers12hBoundaryCalendarBucketPinnedAndUnread() {
+        let cache = WorkspaceDetailGroupingCache()
+        let baseDate = Date(timeIntervalSince1970: 1_785_105_600)
+        var utcCalendar = Calendar(identifier: .gregorian)
+        let utc = TimeZone(secondsFromGMT: 0)!
+        utcCalendar.timeZone = utc
+
+        let failedSession = makeSession(
+            id: "failed-1",
+            projectID: "proj-1",
+            title: "失败会话",
+            status: SessionStatus.failed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            updatedAt: baseDate
+        )
+        let freshRecent = makeSession(
+            id: "recent-fresh",
+            projectID: "proj-1",
+            title: "较新会话",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            updatedAt: baseDate.addingTimeInterval(6 * 3_600)
+        )
+        let olderRecent = makeSession(
+            id: "recent-older",
+            projectID: "proj-1",
+            title: "临界旧会话",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            updatedAt: baseDate
+        )
+        let sessions = [failedSession, freshRecent, olderRecent]
+        let beforeExpiry = baseDate.addingTimeInterval(11 * 3_600)
+
+        let snap1 = cache.snapshot(
+            recentSessions: sessions,
+            pinnedSessionIDs: [],
+            unreadHistorySessionIDs: [],
+            attentionNow: beforeExpiry,
+            boundaryNow: beforeExpiry,
+            calendar: utcCalendar,
+            timeZone: utc
+        )
+        XCTAssertEqual(snap1.sections.map(\.key), [.needsAttention, .recent])
+        XCTAssertEqual(snap1.sectionCountsByGroup[.needsAttention], 1)
+        XCTAssertEqual(snap1.sectionCountsByGroup[.recent], 2)
+        XCTAssertNil(snap1.recentFirstStaleIndex)
+        XCTAssertEqual(snap1.nextAttentionExpiry, baseDate.addingTimeInterval(12 * 3_600))
+        XCTAssertEqual(cache.missCount, 1)
+        XCTAssertEqual(cache.hitCount, 0)
+
+        // 传入等价的新数组切片（模拟单运行时 Array(prefix)），同一时间窗内应直接命中缓存
+        let slicedCopy = Array(sessions.prefix(3))
+        let snap2 = cache.snapshot(
+            recentSessions: slicedCopy,
+            pinnedSessionIDs: [],
+            unreadHistorySessionIDs: [],
+            attentionNow: beforeExpiry.addingTimeInterval(60),
+            boundaryNow: beforeExpiry.addingTimeInterval(60),
+            calendar: utcCalendar,
+            timeZone: utc
+        )
+        XCTAssertEqual(snap2.sections.map(\.key), [.needsAttention, .recent])
+        XCTAssertEqual(cache.hitCount, 1)
+        XCTAssertEqual(cache.missCount, 1)
+
+        // 跨过 12h 失败到期与 12h 最近会话分界：缓存必须精准失效并重新分组
+        let afterExpiry = baseDate.addingTimeInterval(12 * 3_600 + 1)
+        let snap3 = cache.snapshot(
+            recentSessions: sessions,
+            pinnedSessionIDs: [],
+            unreadHistorySessionIDs: [],
+            attentionNow: afterExpiry,
+            boundaryNow: afterExpiry,
+            calendar: utcCalendar,
+            timeZone: utc
+        )
+        XCTAssertEqual(snap3.sections.map(\.key), [.recent])
+        XCTAssertEqual(snap3.sectionCountsByGroup[.recent], 3)
+        XCTAssertNil(snap3.nextAttentionExpiry)
+        XCTAssertNotNil(snap3.recentFirstStaleIndex, "跨过 12h 后旧会话应落到分界线下方")
+        XCTAssertEqual(cache.missCount, 2)
+
+        // 置顶全部旧会话后，12h 分界线应消失且缓存失效
+        let snap4 = cache.snapshot(
+            recentSessions: sessions,
+            pinnedSessionIDs: [failedSession.id, olderRecent.id],
+            unreadHistorySessionIDs: [],
+            attentionNow: afterExpiry,
+            boundaryNow: afterExpiry,
+            calendar: utcCalendar,
+            timeZone: utc
+        )
+        XCTAssertNil(snap4.recentFirstStaleIndex)
+        XCTAssertEqual(cache.missCount, 3)
+
+        // 未读集合变化必须失效缓存
+        _ = cache.snapshot(
+            recentSessions: sessions,
+            pinnedSessionIDs: [failedSession.id, olderRecent.id],
+            unreadHistorySessionIDs: [freshRecent.id],
+            attentionNow: afterExpiry,
+            boundaryNow: afterExpiry,
+            calendar: utcCalendar,
+            timeZone: utc
+        )
+        XCTAssertEqual(cache.missCount, 4)
+
+        // 时区 / 日历桶变化必须失效缓存
+        let shanghai = TimeZone(identifier: "Asia/Shanghai")!
+        var shanghaiCalendar = Calendar(identifier: .gregorian)
+        shanghaiCalendar.timeZone = shanghai
+        _ = cache.snapshot(
+            recentSessions: sessions,
+            pinnedSessionIDs: [failedSession.id, olderRecent.id],
+            unreadHistorySessionIDs: [freshRecent.id],
+            attentionNow: afterExpiry,
+            boundaryNow: afterExpiry,
+            calendar: shanghaiCalendar,
+            timeZone: shanghai
+        )
+        XCTAssertEqual(cache.missCount, 5)
+    }
 }
