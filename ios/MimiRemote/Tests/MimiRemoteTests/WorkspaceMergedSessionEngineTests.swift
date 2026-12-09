@@ -1190,6 +1190,184 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         _ = coordinator.projection(for: key, sessionStore: store)
         XCTAssertEqual(coordinator.projectionCacheMissCount, 8)
     }
+
+    @MainActor
+    func testCancelActiveRefreshBlocksLateMergedResponseFromFlashingIntoPreviousWorkspace() async {
+        let projectA = AgentProject(id: "ws-a", name: "Alpha", path: "/Users/dev/alpha")
+        let projectB = AgentProject(id: "ws-b", name: "Beta", path: "/Users/dev/beta")
+        let lateDate = Date(timeIntervalSince1970: 1_700_000_500)
+        let freshDate = Date(timeIntervalSince1970: 1_700_000_600)
+        let lateSessionA = AgentSession(
+            id: "late-a",
+            projectID: projectA.id,
+            project: projectA.name,
+            dir: projectA.path,
+            title: "codex-late-a",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "late-a",
+            createdAt: lateDate,
+            updatedAt: lateDate
+        )
+        let freshSessionB = AgentSession(
+            id: "fresh-b",
+            projectID: projectB.id,
+            project: projectB.name,
+            dir: projectB.path,
+            title: "codex-fresh-b",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "fresh-b",
+            createdAt: freshDate,
+            updatedAt: freshDate
+        )
+
+        let startedA = expectation(description: "ws-a merged request entered transport")
+        let gate = AsyncReleaseGate()
+        let client = AsyncMergedCoordinatorTestClient(
+            projects: [projectA, projectB]
+        ) { workspace, _, _ in
+            if workspace.id == projectA.id {
+                startedA.fulfill()
+                await gate.wait()
+                return .success(SessionsPage(
+                    sessions: [lateSessionA],
+                    nextCursor: nil,
+                    hasMore: false,
+                    rawSortEvidenceBySessionID: [lateSessionA.id: .epochMs(1_700_000_500_000)]
+                ))
+            }
+            return .success(SessionsPage(
+                sessions: [freshSessionB],
+                nextCursor: nil,
+                hasMore: false,
+                rawSortEvidenceBySessionID: [freshSessionB.id: .epochMs(1_700_000_600_000)]
+            ))
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [projectA, projectB]
+        store.availableRuntimeProviders = ["codex"]
+
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let keyA = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope,
+            workspaceID: projectA.id,
+            workspacePath: projectA.path,
+            enabledRuntimes: [.codex]
+        )
+        let keyB = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope,
+            workspaceID: projectB.id,
+            workspacePath: projectB.path,
+            enabledRuntimes: [.codex]
+        )
+        let slotA = coordinator.observationSlot(for: keyA)
+        let slotB = coordinator.observationSlot(for: keyB)
+
+        let refreshATask = Task { @MainActor in
+            await coordinator.refresh(project: projectA, key: keyA, sessionStore: store, reason: .swipe)
+        }
+        await fulfillment(of: [startedA], timeout: 2.0)
+        XCTAssertEqual(coordinator.loadState(for: keyA), .loading)
+        let revisionBeforeCancelA = slotA.revision
+        let revisionBeforeCancelB = slotB.revision
+
+        // 切页到 ws-b：撤销 ws-a 在途刷新提交权、通知 ws-a 退出 loading（不波及 ws-b）并取消任务。
+        coordinator.cancelActiveRefresh(forWorkspaceID: projectA.id)
+        refreshATask.cancel()
+        XCTAssertNotEqual(coordinator.loadState(for: keyA), .loading)
+        XCTAssertGreaterThan(slotA.revision, revisionBeforeCancelA, "撤销 ws-a 刷新应推进本页观察槽修订")
+        XCTAssertEqual(slotB.revision, revisionBeforeCancelB, "撤销 ws-a 刷新不得波及非目标页 ws-b 观察槽")
+
+        // 放行 ws-a 迟到响应：不得写回 ws-a 槽位造成闪现。
+        await gate.release()
+        await refreshATask.value
+        XCTAssertFalse(coordinator.hasLoadedFirstPage(for: keyA), "被切页取消的上一页迟到结果不得落盘")
+        XCTAssertTrue(
+            coordinator.projection(for: keyA, sessionStore: store).visibleSessions.isEmpty,
+            "上一页迟到会话不得闪现"
+        )
+
+        // 目标页 ws-b 正常刷新不受影响。
+        await coordinator.refresh(project: projectB, key: keyB, sessionStore: store, reason: .swipe)
+        XCTAssertTrue(coordinator.hasLoadedFirstPage(for: keyB))
+        XCTAssertEqual(
+            coordinator.projection(for: keyB, sessionStore: store).visibleSessions.map(\.id),
+            ["fresh-b"]
+        )
+    }
+}
+
+private actor AsyncReleaseGate {
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        released = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+}
+
+private final class AsyncMergedCoordinatorTestClient: SessionStoreAPIClient {
+    private let projectsResult: [AgentProject]
+    private let handler: @Sendable (AgentWorkspace, String, String?) async -> Result<SessionsPage, Error>
+
+    init(
+        projects: [AgentProject],
+        handler: @escaping @Sendable (AgentWorkspace, String, String?) async -> Result<SessionsPage, Error>
+    ) {
+        self.projectsResult = projects
+        self.handler = handler
+    }
+
+    func projects() async throws -> [AgentProject] { projectsResult }
+    func sessions(projectID: String?, cursor: String?, limit: Int?) async throws -> [AgentSession] { [] }
+    func sessionsPage(projectID: String?, cursor: String?, limit: Int?) async throws -> SessionsPage {
+        SessionsPage(sessions: [])
+    }
+
+    func sessionsPage(
+        workspace: AgentWorkspace,
+        runtimeProvider: String,
+        cursor: String?,
+        limit: Int?,
+        consistency: SessionListConsistency
+    ) async throws -> SessionsPage {
+        try await handler(workspace, runtimeProvider, cursor).get()
+    }
+
+    func session(id: String, afterSeq: EventSequence?) async throws -> SessionResponse {
+        throw MockError.unimplemented
+    }
+
+    func createSession(_ payload: CreateSessionRequest) async throws -> CreateSessionResponse {
+        throw MockError.unimplemented
+    }
+
+    func stopSession(id: String) async throws {
+        throw MockError.unimplemented
+    }
+
+    func messages(sessionID: String, before: String?, limit: Int?) async throws -> [CodexHistoryMessage] { [] }
 }
 
 private final class MergedCoordinatorTestClient: SessionStoreAPIClient {

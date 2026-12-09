@@ -321,6 +321,11 @@ struct WorkspaceRootView: View {
     /// D2 宽度 B：拖动期冻结胶囊展开与材质，停稳回到 `.idle` 后再以 spring 展开新选中项。
     @State private var presentedChipWorkspaceID: String?
     @State private var chipExpansionController: WorkspaceChipExpansionController
+    /// D3 = (c)：横滑满足「≥180ms 且 .idle」后才放行首屏请求，邻页预取再晚 300ms；
+    /// 点胶囊、首次进入与目录恢复直接放行。
+    @State private var gatedFetchWorkspaceID: String?
+    @State private var gatedPrefetchWorkspaceID: String?
+    @State private var swipeFetchGateController: WorkspaceSwipeFetchGateController
     @Binding private var browseScope: WorkspaceSessionBrowseScope
     @State private var catalogLoad = WorkspaceCatalogLoadCoordinator()
     @State private var manualCatalogRefreshTask: Task<Void, Never>?
@@ -388,6 +393,11 @@ struct WorkspaceRootView: View {
         _stripCenteringController = State(
             initialValue: WorkspaceStripCenteringController(initialWorkspaceID: initialWorkspaceID)
         )
+        _gatedFetchWorkspaceID = State(initialValue: initialWorkspaceID)
+        _gatedPrefetchWorkspaceID = State(initialValue: nil)
+        _swipeFetchGateController = State(
+            initialValue: WorkspaceSwipeFetchGateController(initialWorkspaceID: initialWorkspaceID)
+        )
     }
 
     init(
@@ -453,9 +463,12 @@ struct WorkspaceRootView: View {
             credentialsSuspended: appStore.isCredentialMemorySuspended,
             hasNoConfiguredHost: isInNoHostEmptyState
         )
+        let gatedSelectedProject = gatedFetchWorkspaceID.flatMap { targetID in
+            sessionStore.sidebarProjects.first { $0.id == targetID }
+        }
         let selectedSessionPresentationKey = browseScope.isAll
             ? nil
-            : selectedProject.map(workspaceSessionPresentationKey(for:))
+            : gatedSelectedProject.map(workspaceSessionPresentationKey(for:))
         let sessionRefreshScope = WorkspaceSessionRefreshScope(
             presentationKey: selectedSessionPresentationKey,
             needsInitialLoad: selectedSessionPresentationKey.map {
@@ -464,7 +477,7 @@ struct WorkspaceRootView: View {
             hasNoConfiguredHost: isInNoHostEmptyState
         )
         let selectedMergedKey = browseScope.isAll
-            ? selectedProject.map(workspaceMergedPresentationKey(for:))
+            ? gatedSelectedProject.map(workspaceMergedPresentationKey(for:))
             : nil
         let mergedRefreshScope = WorkspaceMergedSessionRefreshScope(
             key: selectedMergedKey,
@@ -487,7 +500,14 @@ struct WorkspaceRootView: View {
                 navigationContent(tokens: tokens)
             }
         }
-        .onAppear { sessionRefreshOwner.activate() }
+        .onAppear {
+            sessionRefreshOwner.activate()
+            swipeFetchGateController.scheduleInitialNeighborPrefetchIfNeeded(
+                selectedWorkspaceID: selectedWorkspaceID,
+                onTargetCommit: { gatedFetchWorkspaceID = $0 },
+                onPrefetchCommit: { gatedPrefetchWorkspaceID = $0 }
+            )
+        }
         .task(id: catalogRefreshScope) {
             // 后台会主动清空内存凭据；恢复完成发布 false 后，完整 scope 会确定性触发一次新刷新。
             guard !catalogRefreshScope.credentialsSuspended,
@@ -503,6 +523,9 @@ struct WorkspaceRootView: View {
         }
         .onChange(of: appStore.activeHostScope) { _, _ in
             sessionRefreshOwner.cancelAll(cause: .hostChange)
+            swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
+            gatedFetchWorkspaceID = selectedWorkspaceID
+            gatedPrefetchWorkspaceID = nil
             cancelManualCatalogRefresh()
             gitInspectionTarget = nil
             mergedCoordinator.resetAll()
@@ -510,6 +533,9 @@ struct WorkspaceRootView: View {
         .onChange(of: appStore.hasNoConfiguredHost) { _, hasNoHost in
             if hasNoHost {
                 sessionRefreshOwner.cancelAll(cause: .hostChange)
+                swipeFetchGateController.cancelAndReset(preservingSelectedID: nil)
+                gatedFetchWorkspaceID = nil
+                gatedPrefetchWorkspaceID = nil
                 cancelManualCatalogRefresh()
                 catalogLoad.reset()
                 mergedCoordinator.resetAll()
@@ -518,22 +544,33 @@ struct WorkspaceRootView: View {
         .onChange(of: appStore.isCredentialMemorySuspended) { _, isSuspended in
             if isSuspended {
                 sessionRefreshOwner.cancelAll(cause: .hostChange)
+                swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
+                gatedPrefetchWorkspaceID = nil
                 cancelManualCatalogRefresh()
             }
         }
         .onChange(of: selectedWorkspaceID) { previousID, selectedID in
-            let cancelledKeys = sessionRefreshOwner.cancelForSelectionChange(
-                previousWorkspaceID: previousID,
-                retainingPrefetchKeys: retainedNeighborPrefetchKeys(
-                    selectedWorkspaceID: selectedID,
-                    excludingWorkspaceID: previousID
-                ),
-                cause: .scopeChange
+            swipeFetchGateController.handleSelectionChange(
+                previousID: previousID,
+                selectedID: selectedID,
+                onCancelPrevious: { cancelledWorkspaceID in
+                    let cancelledKeys = sessionRefreshOwner.cancelForSelectionChange(
+                        previousWorkspaceID: cancelledWorkspaceID,
+                        retainingPrefetchKeys: retainedNeighborPrefetchKeys(
+                            selectedWorkspaceID: selectedID,
+                            excludingWorkspaceID: cancelledWorkspaceID
+                        ),
+                        cause: .scopeChange
+                    )
+                    let cancelledSet = Set(cancelledKeys)
+                    sessionLoadInvocationTokens.remove {
+                        cancelledSet.contains($0) || $0.workspaceID == cancelledWorkspaceID
+                    }
+                    mergedCoordinator.cancelActiveRefresh(forWorkspaceID: cancelledWorkspaceID)
+                },
+                onTargetCommit: { gatedFetchWorkspaceID = $0 },
+                onPrefetchCommit: { gatedPrefetchWorkspaceID = $0 }
             )
-            if !cancelledKeys.isEmpty {
-                let cancelledSet = Set(cancelledKeys)
-                sessionLoadInvocationTokens.remove { cancelledSet.contains($0) }
-            }
             applyPresentedChipWorkspaceUpdate(
                 chipExpansionController.handleSelectionChange(
                     previousID: previousID,
@@ -559,6 +596,8 @@ struct WorkspaceRootView: View {
             )
             stripCenteringController.cancelPending()
             deferredStripCenteringRequest = nil
+            swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
+            gatedPrefetchWorkspaceID = nil
             sessionRefreshOwner.deactivate()
             cancelManualCatalogRefresh()
         }
@@ -616,7 +655,9 @@ struct WorkspaceRootView: View {
         .task(id: neighborPrefetchScope) {
             // 「全部」视图每切一个工作区都会并发请求多个运行时；不预先拉取左右相邻工作区，
             // 避免首屏进入或紧接着下拉刷新时消耗网关 thread/list 预算。
-            guard !isInNoHostEmptyState, !browseScope.isAll else { return }
+            guard !isInNoHostEmptyState,
+                  !browseScope.isAll,
+                  gatedPrefetchWorkspaceID != nil else { return }
             // 当前页优先：等它自己的 task 先占住 single-flight，再补相邻页。
             for project in neighborWorkspaceProjects {
                 guard !Task.isCancelled else { return }
@@ -920,6 +961,11 @@ struct WorkspaceRootView: View {
                 // `.animating` 中途再次触屏时取消待执行的居中请求，等最终 `.idle` 一次居中。
                 deferredStripCenteringRequest = nil
             }
+            swipeFetchGateController.handleScrollPhaseChange(
+                phaseTag,
+                onTargetCommit: { gatedFetchWorkspaceID = $0 },
+                onPrefetchCommit: { gatedPrefetchWorkspaceID = $0 }
+            )
             switch phase {
             case .tracking, .interacting, .decelerating:
                 if !pagerSelectionIsUserDriven {
@@ -1343,6 +1389,8 @@ struct WorkspaceRootView: View {
         guard selectedWorkspaceID != id else { return }
         stripCenteringController.markExplicitSelection(workspaceID: id)
         deferredStripCenteringRequest = nil
+        // 硬规则：点胶囊或显式打开目录切换必须立刻请求，不等防抖。
+        swipeFetchGateController.markExplicitTap(workspaceID: id)
         if providesHaptic {
             dragSignpostTracker.markExplicitTap(id: id)
             pendingHapticWorkspaceID = id
@@ -1381,6 +1429,7 @@ struct WorkspaceRootView: View {
         guard selectedWorkspaceID != id else { return }
         stripCenteringController.markRestoreSelection(workspaceID: id)
         deferredStripCenteringRequest = nil
+        swipeFetchGateController.markRestore(workspaceID: id)
         pendingHapticWorkspaceID = nil
         suppressedHapticWorkspaceID = id
         var transaction = Transaction(animation: nil)
@@ -1580,7 +1629,8 @@ struct WorkspaceRootView: View {
     /// 只取紧邻的前后各一页，且只取当前浏览范围——不做整库预热。
     private var neighborWorkspaceProjects: [AgentProject] {
         let projects = sessionStore.sidebarProjects
-        guard let index = projects.firstIndex(where: { $0.id == selectedWorkspaceID }) else {
+        guard let targetID = gatedPrefetchWorkspaceID,
+              let index = projects.firstIndex(where: { $0.id == targetID }) else {
             return []
         }
         return [index - 1, index + 1]
@@ -1594,7 +1644,7 @@ struct WorkspaceRootView: View {
              appStore.hasNoConfiguredHost ? "no-host" : "host",
              browseScope.id,
              enabledRuntimesRawValue,
-             selectedWorkspaceID ?? ""]
+             gatedPrefetchWorkspaceID ?? ""]
                 + neighborWorkspaceProjects.map(\.id)
         ).joined(separator: "|")
     }
