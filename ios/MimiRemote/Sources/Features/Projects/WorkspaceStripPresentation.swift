@@ -259,11 +259,13 @@ final class WorkspacePagerTransitionState {
         }
         guard currentPagePosition != pagePosition else { return }
         currentPagePosition = pagePosition
-        // 几何值已经是系统滚动的呈现帧；禁止再套动画，否则胶囊会落后于手指。
-        var transaction = Transaction(animation: nil)
-        transaction.disablesAnimations = true
-        withTransaction(transaction) {
-            syncSlots(for: pagePosition)
+        if !slotsByIndex.isEmpty {
+            // 几何值已经是系统滚动的呈现帧；禁止再套动画，否则胶囊会落后于手指。
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                syncSlots(for: pagePosition)
+            }
         }
         WorkspaceSwipeSignpost.recordGeometryTick(pagePosition.map(Double.init))
     }
@@ -301,5 +303,132 @@ extension WorkspaceSwipeSignpost.ScrollPhaseTag {
         case .decelerating: self = .decelerating
         case .animating: self = .animating
         }
+    }
+}
+
+/// D2 材质 A 与容器策略：仅选中胶囊保留完整玻璃与阴影，非选中胶囊使用无模糊无阴影的轻量底板；
+/// iOS 26+ 玻璃模式下使用 `GlassEffectContainer` 包裹整条顶栏胶囊。
+enum WorkspaceStripChipChromePolicy {
+    enum SurfaceMode: Equatable {
+        case fullGlass
+        case lightweightBackdrop
+    }
+
+    static func surfaceMode(isSelected: Bool) -> SurfaceMode {
+        isSelected ? .fullGlass : .lightweightBackdrop
+    }
+
+    static func usesGlassEffectContainer(
+        interfaceStyle: ThemeInterfaceStyle,
+        reduceTransparency: Bool,
+        increasedContrast: Bool,
+        supportsLiquidGlass: Bool
+    ) -> Bool {
+        WorkbenchGlassChromeStyle.resolve(
+            interfaceStyle: interfaceStyle,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: increasedContrast,
+            supportsLiquidGlass: supportsLiquidGlass
+        ) == .liquidGlass
+    }
+}
+
+/// D2（宽度 B + 材质 A）胶囊展开与选中呈现状态机：
+/// - 横滑拖动/减速/系统落定动画期间冻结已呈现胶囊，不随每帧滚动几何改宽或重排；
+/// - 滚动停稳回到 `.idle` 后提交最新目标并以 spring 展开名称；
+/// - 显式点胶囊或无动画恢复不受拖动冻结影响。
+struct WorkspaceChipExpansionCoordinator: Equatable {
+    enum UpdateAnimation: Equatable {
+        case none
+        case spring
+    }
+
+    private(set) var presentedWorkspaceID: String?
+    private(set) var pendingWorkspaceID: String?
+    private(set) var isPagerDragging: Bool = false
+
+    init(initialWorkspaceID: String? = nil) {
+        self.presentedWorkspaceID = initialWorkspaceID
+        self.pendingWorkspaceID = initialWorkspaceID
+    }
+
+    @discardableResult
+    mutating func handleScrollPhaseChange(
+        _ phase: WorkspaceSwipeSignpost.ScrollPhaseTag,
+        selectedWorkspaceID: String?
+    ) -> UpdateAnimation? {
+        switch phase {
+        case .tracking, .interacting, .decelerating:
+            isPagerDragging = true
+            pendingWorkspaceID = selectedWorkspaceID
+            return nil
+        case .animating:
+            // 用户拖动手势触发的分页落定动画继续保持冻结，直到彻底回到 `.idle`；
+            // 点击胶囊触发的程序化滚页（`isPagerDragging == false`）保持立即展开态。
+            if isPagerDragging {
+                pendingWorkspaceID = selectedWorkspaceID
+            }
+            return nil
+        case .idle:
+            let wasDragging = isPagerDragging
+            isPagerDragging = false
+            pendingWorkspaceID = selectedWorkspaceID
+            guard presentedWorkspaceID != selectedWorkspaceID else {
+                return nil
+            }
+            presentedWorkspaceID = selectedWorkspaceID
+            return wasDragging ? .spring : .none
+        }
+    }
+
+    @discardableResult
+    mutating func handleSelectionChange(
+        previousID: String?,
+        selectedID: String?,
+        isRestore: Bool = false
+    ) -> UpdateAnimation? {
+        pendingWorkspaceID = selectedID
+        if isRestore {
+            isPagerDragging = false
+            guard presentedWorkspaceID != selectedID else { return nil }
+            presentedWorkspaceID = selectedID
+            return .none
+        }
+        if isPagerDragging {
+            return nil
+        }
+        guard presentedWorkspaceID != selectedID else { return nil }
+        presentedWorkspaceID = selectedID
+        return previousID == nil ? .none : .spring
+    }
+}
+
+/// 非发布包装盒子：只在 `presentedWorkspaceID` 真正需要切换时通知视图更新，
+/// 避免仅切换 `isPagerDragging` 或记录拖动期中间目标时触发 `WorkspaceRootView.body` 失效。
+@MainActor
+final class WorkspaceChipExpansionController {
+    private(set) var coordinator: WorkspaceChipExpansionCoordinator
+
+    init(initialWorkspaceID: String?) {
+        self.coordinator = WorkspaceChipExpansionCoordinator(initialWorkspaceID: initialWorkspaceID)
+    }
+
+    func handleScrollPhaseChange(
+        _ phase: WorkspaceSwipeSignpost.ScrollPhaseTag,
+        selectedWorkspaceID: String?
+    ) -> WorkspaceChipExpansionCoordinator.UpdateAnimation? {
+        coordinator.handleScrollPhaseChange(phase, selectedWorkspaceID: selectedWorkspaceID)
+    }
+
+    func handleSelectionChange(
+        previousID: String?,
+        selectedID: String?,
+        isRestore: Bool = false
+    ) -> WorkspaceChipExpansionCoordinator.UpdateAnimation? {
+        coordinator.handleSelectionChange(
+            previousID: previousID,
+            selectedID: selectedID,
+            isRestore: isRestore
+        )
     }
 }
