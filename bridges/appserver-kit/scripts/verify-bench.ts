@@ -10,12 +10,32 @@ import path from "node:path";
 
 const PINNED_BUN = "1.2.22";
 const OFFICIAL_SEED = 20260410;
+const OFFICIAL_CS_RUNS = 10;
+const OFFICIAL_CS_WARMUP = 1;
+const OFFICIAL_CS_RSS_RUNS = 3;
 const MIN_BINARY_BYTES = 10 * 1024 * 1024;
 const MAX_BODY_CHARS = 60_000;
 const MAX_COMMENT_CHARS = 50_000;
 const CHUNK_PAYLOAD_CHARS = 44_000;
+const DARWIN_MAGIC_HEX = new Set([
+  "cffaedfe", "feedfacf", "cefaedfe", "feedface", "cafebabe", "bebafeca", "cafebabf", "bfbafeca",
+]);
+const LINUX_MAGIC_HEX = new Set(["7f454c46"]);
+const VALID_SOURCES = ["compiled_isolated_run", "compiled_smoke_dirty", "reused_verified_cache", "diagnostic_explicit_path"] as const;
+const VALID_DISK_STATES = ["post_build_warm_page_cache", "reused_unpurged_page_cache", "diagnostic_unpurged_page_cache"] as const;
+const COMMENT_URL_RE = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/(?:pull|issues)\/\d+#issuecomment-\d+$/;
+const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const BUN_REV_RE = /^\d+\.\d+\.\d+\+[0-9A-Za-z._-]+$/;
+const OS_VER_RE = /^[0-9A-Za-z._-]{1,64}$/;
+const CPU_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9 ._@()+,-]{0,127}$/;
+const SENSITIVE_TEXT_RE = /(?:\/Users\/|\/home\/|\/private\/(?:tmp|var)\/|~\/|[A-Za-z]:\\|github_pat_|gh[pousr]_|sk-|AKIA|PRIVATE KEY|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/;
 
 type AdapterKey = "claude" | "agy";
+const ADAPTER_DIRS: Record<AdapterKey, { dir: string; binName: string; minMethods: number; defaultVer: string }> = {
+  claude: { dir: "claude-sdk", binName: "mimi-claude-adapter", minMethods: 17, defaultVer: "0.3.0" },
+  agy: { dir: "agy-acp", binName: "mimi-agy-adapter", minMethods: 15, defaultVer: "0.1.0" },
+};
 const MODES = ["version", "capabilities", "socket"] as const;
 const METRIC_KEYS = ["versionMs", "capabilitiesMs", "socketReadyMs", "initializeReadyMs"] as const;
 const EXPECTED_SCENARIOS = [
@@ -51,6 +71,155 @@ const isBool = (v: unknown): v is boolean => typeof v === "boolean";
 const isStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 const approx = (a: number, b: number, rel = 1e-9): boolean => Math.abs(a - b) <= rel * Math.max(1, Math.abs(b));
 const sha256Text = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
+const sha256Bytes = (b: Uint8Array): string => createHash("sha256").update(b).digest("hex");
+
+function assertMatch(v: unknown, re: RegExp, label: string, code = "UNSAFE_STRING"): string {
+  if (!isStr(v)) throw new VerifyError("TYPE_VIOLATION", `${label}: 必须为非空字符串`);
+  if (!re.test(v) || SENSITIVE_TEXT_RE.test(v)) {
+    throw new VerifyError(code, `${label}: 字符串不符合安全白名单格式`);
+  }
+  return v;
+}
+
+function assertNoSensitiveText(text: string, label: string): void {
+  if (SENSITIVE_TEXT_RE.test(text)) {
+    throw new VerifyError("UNSAFE_STRING", `${label}: 检测到疑似本机路径或敏感凭据模式`);
+  }
+}
+
+function expectedBuildTarget(osName: string, arch: string): string | null {
+  const tOs = osName === "Darwin" ? "darwin" : osName === "Linux" ? "linux" : null;
+  const tArch = arch === "arm64" || arch === "aarch64" ? "arm64" : arch === "x86_64" || arch === "amd64" || arch === "x64" ? "x64" : null;
+  return tOs && tArch ? `bun-${tOs}-${tArch}` : null;
+}
+
+/** 严格扫描 RFC 8259 JSON 文本，解码转义后拒绝任意对象层级内的重复键。 */
+function rejectDuplicateJsonKeys(raw: string, label: string): void {
+  const n = raw.length;
+  let i = 0;
+  const skipWs = () => { while (i < n && (raw[i] === " " || raw[i] === "\t" || raw[i] === "\r" || raw[i] === "\n")) i += 1; };
+  const readString = (): string => {
+    const start = i;
+    i += 1; // '"'
+    while (i < n) {
+      const ch = raw[i];
+      if (ch === "\\") { i += 2; continue; }
+      if (ch === '"') {
+        i += 1;
+        try { return JSON.parse(raw.slice(start, i)) as string; } catch {
+          throw new VerifyError("INVALID_JSON", `${label}: 非法 JSON 字符串`);
+        }
+      }
+      i += 1;
+    }
+    throw new VerifyError("INVALID_JSON", `${label}: 未闭合 JSON 字符串`);
+  };
+  const scanValue = (): void => {
+    skipWs();
+    if (i >= n) throw new VerifyError("INVALID_JSON", `${label}: 非法 JSON 结尾`);
+    const ch = raw[i];
+    if (ch === "{") {
+      i += 1;
+      const seen = new Set<string>();
+      skipWs();
+      if (raw[i] === "}") { i += 1; return; }
+      while (true) {
+        skipWs();
+        if (raw[i] !== '"') throw new VerifyError("INVALID_JSON", `${label}: 对象键必须为字符串`);
+        const key = readString();
+        if (seen.has(key)) throw new VerifyError("DUPLICATE_JSON_KEY", `${label}: 检测到重复 JSON 键 "${key}"`);
+        seen.add(key);
+        skipWs();
+        if (raw[i] !== ":") throw new VerifyError("INVALID_JSON", `${label}: 对象键后缺少冒号`);
+        i += 1;
+        scanValue();
+        skipWs();
+        if (raw[i] === ",") { i += 1; continue; }
+        if (raw[i] === "}") { i += 1; return; }
+        throw new VerifyError("INVALID_JSON", `${label}: 对象分隔符非法`);
+      }
+    } else if (ch === "[") {
+      i += 1;
+      skipWs();
+      if (raw[i] === "]") { i += 1; return; }
+      while (true) {
+        scanValue();
+        skipWs();
+        if (raw[i] === ",") { i += 1; continue; }
+        if (raw[i] === "]") { i += 1; return; }
+        throw new VerifyError("INVALID_JSON", `${label}: 数组分隔符非法`);
+      }
+    } else if (ch === '"') {
+      readString();
+    } else {
+      while (i < n && !",}] \t\r\n".includes(raw[i]!)) i += 1;
+    }
+  };
+  scanValue();
+  skipWs();
+  if (i !== n) throw new VerifyError("INVALID_JSON", `${label}: JSON 后存在多余内容`);
+}
+
+function parseJsonStrict(raw: string, label: string): unknown {
+  if (!raw.trim()) throw new VerifyError("EMPTY_INPUT", `${label}: 空输入`);
+  rejectDuplicateJsonKeys(raw, label);
+  try { return JSON.parse(raw); } catch { throw new VerifyError("INVALID_JSON", `${label}: 非法 JSON`); }
+}
+
+function formatCanonicalRingJson(payload: unknown): string {
+  return `${JSON.stringify(payload, null, 2).replace(
+    /("windowElapsedNs": )\[\n([\s\S]*?)\n(\s*)\]/g,
+    (_, prefix: string, body: string) => `${prefix}[${body.replace(/\s+/g, "")}]`,
+  )}\n`;
+}
+
+function formatCanonicalColdstartJson(payload: unknown): string {
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+function assertValidGateBatches(gateBatches: readonly number[], batches: number, exitCode: number, label: string): void {
+  const code = exitCode === 2 ? "INVALID_ARGS" : "CONTRACT_MISMATCH";
+  if (gateBatches.length === 0) throw new VerifyError(code, `${label}: 门禁批次不能为空`, exitCode);
+  for (let i = 0; i < gateBatches.length; i += 1) {
+    const g = gateBatches[i]!;
+    if (!isPosInt(g) || g > batches) throw new VerifyError(code, `${label}: 门禁批号 ${g} 超出 1..${batches}`, exitCode);
+    if (i > 0 && g <= gateBatches[i - 1]!) {
+      throw new VerifyError(code, `${label}: 门禁批次必须严格递增且无重复`, exitCode);
+    }
+  }
+}
+
+interface CommitAdapterSnapshot {
+  version: string;
+  bunPin: string;
+  lockSha: string;
+}
+
+function readCommitExpectations(sha: string): Record<AdapterKey, CommitAdapterSnapshot> | undefined {
+  const repoRoot = path.resolve(import.meta.dir, "../../..");
+  const probe = Bun.spawnSync(["git", "-C", repoRoot, "cat-file", "-e", `${sha}^{commit}`], { stdout: "ignore", stderr: "ignore" });
+  if (probe.exitCode !== 0) return undefined;
+  const readObj = (rel: string): Uint8Array | undefined => {
+    const r = Bun.spawnSync(["git", "-C", repoRoot, "show", `${sha}:${rel}`], { stdout: "pipe", stderr: "ignore" });
+    return r.exitCode === 0 ? new Uint8Array(r.stdout) : undefined;
+  };
+  const out = {} as Record<AdapterKey, CommitAdapterSnapshot>;
+  for (const key of ["claude", "agy"] as const) {
+    const dir = ADAPTER_DIRS[key].dir;
+    const pkgBytes = readObj(`bridges/${dir}/package.json`);
+    const pinBytes = readObj(`bridges/${dir}/.bun-version`);
+    const lockBytes = readObj(`bridges/${dir}/bun.lock`);
+    if (!pkgBytes || !pinBytes || !lockBytes) return undefined;
+    const pkg = JSON.parse(new TextDecoder().decode(pkgBytes)) as { version?: unknown };
+    if (!isStr(pkg.version)) return undefined;
+    out[key] = {
+      version: pkg.version,
+      bunPin: new TextDecoder().decode(pinBytes).trim(),
+      lockSha: sha256Bytes(lockBytes),
+    };
+  }
+  return out;
+}
 
 function exactKeys(o: unknown, allowed: readonly string[], label: string): Record<string, unknown> {
   if (!isObj(o)) throw new VerifyError("TYPE_VIOLATION", `${label}: 必须为对象`);
@@ -85,18 +254,16 @@ function iqrRatioRaw(vals: readonly number[]): number {
   if (vals.length <= 1) return 0;
   return Number(100n * (BigInt(nrank(vals, 75)) - BigInt(nrank(vals, 25)))) / Number(BigInt(nrank(vals, 50)));
 }
-function parseJsonStrict(raw: string, label: string): unknown {
-  if (!raw.trim()) throw new VerifyError("EMPTY_INPUT", `${label}: 空输入`);
-  try { return JSON.parse(raw); } catch { throw new VerifyError("INVALID_JSON", `${label}: 非法 JSON`); }
-}
 
 interface RingContract {
   official: boolean; seed?: number; batches: number; samples: number; gateBatches: number[];
   allowDirty: boolean; allowNonStrict: boolean; expectedHead?: string; expectExceeded?: string[];
+  commitExpectations?: Record<AdapterKey, CommitAdapterSnapshot>;
 }
 interface ColdstartContract {
   official: boolean; adapters: AdapterKey[]; runs: number; warmup: number; rssRuns: number;
   allowDirty: boolean; expectedHead?: string;
+  commitExpectations?: Record<AdapterKey, CommitAdapterSnapshot>;
 }
 
 interface RingRow {
@@ -104,14 +271,16 @@ interface RingRow {
   gateSpread: number; allSpread: number; iqrPct: number; winMinNs: number; winMaxNs: number; within15: boolean;
 }
 
-function validateRing(raw: string, c: RingContract): { sha: string; env: Record<string, string>; rows: RingRow[]; exceeded: string[] } {
+function validateRing(raw: string, c: RingContract): { sha: string; env: Record<string, string>; rows: RingRow[]; exceeded: string[]; canonicalJson: string } {
+  assertValidGateBatches(c.gateBatches, c.batches, 1, "ring.contract.gateBatches");
   const root = exactKeys(parseJsonStrict(raw, "ring"), [
     "schemaVersion", "benchmark", "timestampUtc", "gitCommitShaBefore", "gitCommitShaAfter",
     "worktreeDirtyBefore", "worktreeDirtyAfter", "environment", "config", "pools", "scenarios", "stability",
   ], "ring");
-  if (root.schemaVersion !== 1 || root.benchmark !== "appserver-kit.replay-ring" || !isStr(root.timestampUtc)) {
+  if (root.schemaVersion !== 1 || root.benchmark !== "appserver-kit.replay-ring") {
     throw new VerifyError("CONTRACT_MISMATCH", "ring: 头部字段无效");
   }
+  assertMatch(root.timestampUtc, ISO_UTC_RE, "ring.timestampUtc", "CONTRACT_MISMATCH");
   if (!isHex(root.gitCommitShaBefore, 40) || !isHex(root.gitCommitShaAfter, 40)) throw new VerifyError("TYPE_VIOLATION", "ring: SHA 格式错误");
   if (root.gitCommitShaBefore !== root.gitCommitShaAfter) throw new VerifyError("SHA_DRIFT", "ring: 采样前后 HEAD 漂移");
   if (c.expectedHead && root.gitCommitShaBefore !== c.expectedHead) throw new VerifyError("CONTRACT_MISMATCH", "ring: HEAD 与 --expected-head 不符");
@@ -119,8 +288,17 @@ function validateRing(raw: string, c: RingContract): { sha: string; env: Record<
   if (!c.allowDirty && (root.worktreeDirtyBefore || root.worktreeDirtyAfter)) throw new VerifyError("CONTRACT_MISMATCH", "ring: 工作区非干净状态");
 
   const env = exactKeys(root.environment, ["bunVersion", "platform", "arch", "cpuModel"], "ring.environment");
-  for (const k of ["bunVersion", "platform", "arch", "cpuModel"]) if (!isStr(env[k])) throw new VerifyError("TYPE_VIOLATION", `ring.environment.${k}`);
-  if (c.official && env.bunVersion !== PINNED_BUN) throw new VerifyError("CONTRACT_MISMATCH", `ring: Bun 版本需为 ${PINNED_BUN}`);
+  const bunVer = assertMatch(env.bunVersion, SEMVER_RE, "ring.environment.bunVersion");
+  const plat = assertMatch(env.platform, /^(?:darwin|linux)$/, "ring.environment.platform", "CONTRACT_MISMATCH");
+  assertMatch(env.arch, /^(?:arm64|aarch64|x64|x86_64)$/, "ring.environment.arch", "CONTRACT_MISMATCH");
+  assertMatch(env.cpuModel, CPU_MODEL_RE, "ring.environment.cpuModel");
+  if (c.official) {
+    if (plat !== "darwin") throw new VerifyError("CONTRACT_MISMATCH", "ring: 正式基线须在 darwin 采集");
+    if (bunVer !== PINNED_BUN) throw new VerifyError("CONTRACT_MISMATCH", `ring: Bun 版本需为 ${PINNED_BUN}`);
+    if (c.commitExpectations && (bunVer !== c.commitExpectations.claude.bunPin || bunVer !== c.commitExpectations.agy.bunPin)) {
+      throw new VerifyError("CONTRACT_MISMATCH", "ring: Bun 版本与受检提交 .bun-version 不符");
+    }
+  }
 
   const cfg = exactKeys(root.config, ["seed", "batches", "gateBatches", "samplesPerBatch", "ringMaxFrames", "ringMaxBytes", "framePoolSize", "scenarioOrder"], "ring.config");
   if (!isNonNegInt(cfg.seed)) throw new VerifyError("TYPE_VIOLATION", "ring.config.seed");
@@ -128,7 +306,9 @@ function validateRing(raw: string, c: RingContract): { sha: string; env: Record<
   if (!isPosInt(cfg.batches) || !isPosInt(cfg.samplesPerBatch)) throw new VerifyError("TYPE_VIOLATION", "ring.config.batches/samples");
   if (cfg.batches !== c.batches || cfg.samplesPerBatch !== c.samples) throw new VerifyError("CONTRACT_MISMATCH", "ring: batches/samples 不匹配契约");
   if (cfg.ringMaxFrames !== 2048 || cfg.ringMaxBytes !== 16_777_216 || cfg.framePoolSize !== 4096) throw new VerifyError("CONTRACT_MISMATCH", "ring: 环配置常量不匹配");
-  if (!Array.isArray(cfg.gateBatches) || JSON.stringify(cfg.gateBatches) !== JSON.stringify(c.gateBatches)) throw new VerifyError("CONTRACT_MISMATCH", "ring: gateBatches 不匹配");
+  if (!Array.isArray(cfg.gateBatches) || !cfg.gateBatches.every(isPosInt)) throw new VerifyError("TYPE_VIOLATION", "ring.config.gateBatches");
+  assertValidGateBatches(cfg.gateBatches, c.batches, 1, "ring.config.gateBatches");
+  if (JSON.stringify(cfg.gateBatches) !== JSON.stringify(c.gateBatches)) throw new VerifyError("CONTRACT_MISMATCH", "ring: gateBatches 不匹配");
   const expectedOrder = EXPECTED_SCENARIOS.map((s) => s.name);
   if (!Array.isArray(cfg.scenarioOrder) || JSON.stringify(cfg.scenarioOrder) !== JSON.stringify(expectedOrder)) throw new VerifyError("CONTRACT_MISMATCH", "ring: scenarioOrder 不匹配");
 
@@ -247,7 +427,9 @@ function validateRing(raw: string, c: RingContract): { sha: string; env: Record<
   if (!c.allowNonStrict && exceeded.length > 0) {
     throw new VerifyError("RING_VARIANCE_THRESHOLD_EXCEEDED", `前 ${c.gateBatches.length} 批精确 BigInt 波动 >= 15%: ${exceeded.join(",")}`, 3);
   }
-  return { sha: root.gitCommitShaBefore, env: env as Record<string, string>, rows, exceeded };
+  const canonicalJson = formatCanonicalRingJson(root);
+  assertNoSensitiveText(canonicalJson, "ring.canonical");
+  return { sha: root.gitCommitShaBefore, env: env as Record<string, string>, rows, exceeded, canonicalJson };
 }
 
 function validateRssBlock(raw: unknown, expRuns: number, label: string, nullable: boolean): { median: number; max: number } | null {
@@ -261,12 +443,13 @@ function validateRssBlock(raw: unknown, expRuns: number, label: string, nullable
   return { median: med, max: mx };
 }
 
-function validateColdstart(raw: string, c: ColdstartContract): Record<string, unknown> {
+function validateColdstart(raw: string, c: ColdstartContract): { root: Record<string, unknown>; canonicalJson: string } {
   const root = exactKeys(parseJsonStrict(raw, "coldstart"), [
     "schemaVersion", "benchmark", "timestampUtc", "gitCommitShaBefore", "gitCommitShaAfter",
     "worktreeDirtyBefore", "worktreeDirtyAfter", "eligibleForOfficialBaseline", "environment", "config", "adapters",
   ], "coldstart");
-  if (root.schemaVersion !== 1 || root.benchmark !== "adapters.coldstart" || !isStr(root.timestampUtc)) throw new VerifyError("CONTRACT_MISMATCH", "coldstart: 头部无效");
+  if (root.schemaVersion !== 1 || root.benchmark !== "adapters.coldstart") throw new VerifyError("CONTRACT_MISMATCH", "coldstart: 头部无效");
+  assertMatch(root.timestampUtc, ISO_UTC_RE, "coldstart.timestampUtc", "CONTRACT_MISMATCH");
   if (!isHex(root.gitCommitShaBefore, 40) || !isHex(root.gitCommitShaAfter, 40)) throw new VerifyError("TYPE_VIOLATION", "coldstart: SHA 无效");
   if (root.gitCommitShaBefore !== root.gitCommitShaAfter) throw new VerifyError("SHA_DRIFT", "coldstart: 采样前后 HEAD 漂移");
   if (c.expectedHead && root.gitCommitShaBefore !== c.expectedHead) throw new VerifyError("CONTRACT_MISMATCH", "coldstart: HEAD 与 --expected-head 不符");
@@ -274,9 +457,24 @@ function validateColdstart(raw: string, c: ColdstartContract): Record<string, un
   if (!c.allowDirty && (root.worktreeDirtyBefore || root.worktreeDirtyAfter)) throw new VerifyError("CONTRACT_MISMATCH", "coldstart: 工作区非干净状态");
 
   const env = exactKeys(root.environment, ["os", "osVersion", "arch", "cpuModel", "bunVersion", "bunRevision", "rssTool"], "coldstart.env");
-  for (const k of ["os", "osVersion", "arch", "cpuModel", "bunVersion", "bunRevision"]) if (!isStr(env[k])) throw new VerifyError("TYPE_VIOLATION", `coldstart.env.${k}`);
+  const osName = assertMatch(env.os, /^(?:Darwin|Linux)$/, "coldstart.env.os", "CONTRACT_MISMATCH");
+  assertMatch(env.osVersion, OS_VER_RE, "coldstart.env.osVersion");
+  const arch = assertMatch(env.arch, /^(?:arm64|aarch64|x64|x86_64)$/, "coldstart.env.arch", "CONTRACT_MISMATCH");
+  assertMatch(env.cpuModel, CPU_MODEL_RE, "coldstart.env.cpuModel");
+  const envBunVer = assertMatch(env.bunVersion, SEMVER_RE, "coldstart.env.bunVersion");
+  const envBunRev = assertMatch(env.bunRevision, BUN_REV_RE, "coldstart.env.bunRevision");
   if (env.rssTool !== "bsd_time_l" && env.rssTool !== "gnu_time_v") throw new VerifyError("CONTRACT_MISMATCH", "coldstart: rssTool 无效");
-  if (c.official && env.bunVersion !== PINNED_BUN) throw new VerifyError("CONTRACT_MISMATCH", `coldstart: Bun 需为 ${PINNED_BUN}`);
+  if ((osName === "Darwin" && env.rssTool !== "bsd_time_l") || (osName === "Linux" && env.rssTool !== "gnu_time_v")) {
+    throw new VerifyError("CONTRACT_MISMATCH", `coldstart: os=${osName} 与 rssTool=${String(env.rssTool)} 矛盾`);
+  }
+  if (c.official) {
+    if (osName !== "Darwin" || env.rssTool !== "bsd_time_l") {
+      throw new VerifyError("CONTRACT_MISMATCH", "coldstart: 正式基线必须为 macOS Darwin + bsd_time_l（拒绝 Linux gnu_time_v）");
+    }
+    if (envBunVer !== PINNED_BUN) throw new VerifyError("CONTRACT_MISMATCH", `coldstart: Bun 需为 ${PINNED_BUN}`);
+  }
+  const expTarget = expectedBuildTarget(osName, arch);
+  if (!expTarget) throw new VerifyError("CONTRACT_MISMATCH", "coldstart: 不支持的 os/arch 组合");
 
   const cfg = exactKeys(root.config, ["runs", "warmup", "rssRuns", "pollMs", "timeoutMs", "rpcTimeoutMs", "socketPathLimitBytes", "modeOrder"], "coldstart.config");
   if (!isPosInt(cfg.runs) || !isNonNegInt(cfg.warmup) || !isPosInt(cfg.rssRuns) || !isPosFloat(cfg.pollMs) || !isPosInt(cfg.timeoutMs) || !isPosInt(cfg.rpcTimeoutMs)) throw new VerifyError("TYPE_VIOLATION", "coldstart.config");
@@ -285,33 +483,91 @@ function validateColdstart(raw: string, c: ColdstartContract): Record<string, un
   }
 
   const adapters = exactKeys(root.adapters, c.adapters, "coldstart.adapters");
-  let derivedEligible = !root.worktreeDirtyBefore && !root.worktreeDirtyAfter && c.adapters.length === 2;
+  let derivedEligible =
+    !root.worktreeDirtyBefore && !root.worktreeDirtyAfter
+    && osName === "Darwin" && env.rssTool === "bsd_time_l"
+    && cfg.runs === OFFICIAL_CS_RUNS && cfg.warmup === OFFICIAL_CS_WARMUP && cfg.rssRuns === OFFICIAL_CS_RSS_RUNS
+    && c.adapters.length === 2
+    && envBunVer === PINNED_BUN;
+
   for (const key of c.adapters) {
+    const meta = ADAPTER_DIRS[key];
     const a = exactKeys(adapters[key], [
       "name", "version", "expectedVersion", "versionMatchesPackageJson", "bunVersionPinned", "bunVersionMatchesPinned",
       "bunRevision", "buildTarget", "lockfileSha256", "binaryLabel", "source", "reuseVerified", "diskCacheState",
       "buildDurationMs", "binarySizeBytes", "sha256Before", "sha256After", "declaredMethodCount", "verification", "metrics", "memory",
     ], `coldstart.${key}`);
-    if (!isStr(a.name) || !isStr(a.version) || !isStr(a.expectedVersion) || !isStr(a.bunVersionPinned) || !isStr(a.bunRevision) || !isStr(a.buildTarget) || !isStr(a.binaryLabel)) {
-      throw new VerifyError("TYPE_VIOLATION", `coldstart.${key}: 字符串字段非法`);
-    }
-    const validSources = ["compiled_isolated_run", "compiled_smoke_dirty", "reused_verified_cache", "diagnostic_explicit_path"];
-    const validDiskStates = ["post_build_warm_page_cache", "reused_unpurged_page_cache", "diagnostic_unpurged_page_cache"];
-    if (typeof a.source !== "string" || !validSources.includes(a.source)) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: source 非法`);
-    if (typeof a.diskCacheState !== "string" || !validDiskStates.includes(a.diskCacheState)) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: diskCacheState 非法`);
-    if (a.binaryLabel.includes("/Users/") || a.binaryLabel.includes("~/code/")) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: binaryLabel 含本机路径`);
+    if (a.name !== meta.binName) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: name 须为 ${meta.binName}`);
+    const adVer = assertMatch(a.version, SEMVER_RE, `coldstart.${key}.version`);
+    const adExpVer = assertMatch(a.expectedVersion, SEMVER_RE, `coldstart.${key}.expectedVersion`);
+    const adBunPin = assertMatch(a.bunVersionPinned, SEMVER_RE, `coldstart.${key}.bunVersionPinned`);
+    const adBunRev = assertMatch(a.bunRevision, BUN_REV_RE, `coldstart.${key}.bunRevision`);
+    const adTarget = assertMatch(a.buildTarget, /^bun-(?:darwin|linux)-(?:arm64|x64)$/, `coldstart.${key}.buildTarget`, "CONTRACT_MISMATCH");
+    const labelRe = new RegExp(`^(?:isolated-run|isolated-smoke|smoke-cache|diagnostic):${meta.binName}$`);
+    assertMatch(a.binaryLabel, labelRe, `coldstart.${key}.binaryLabel`);
+    if (adTarget !== expTarget) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: buildTarget=${adTarget} 与环境 ${expTarget} 不一致`);
+    if (adBunRev !== envBunRev) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: bunRevision 与顶层 environment 不一致`);
+
+    if (typeof a.source !== "string" || !(VALID_SOURCES as readonly string[]).includes(a.source)) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: source 非法`);
+    if (typeof a.diskCacheState !== "string" || !(VALID_DISK_STATES as readonly string[]).includes(a.diskCacheState)) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: diskCacheState 非法`);
     if (!isHex(a.lockfileSha256, 64) || !isHex(a.sha256Before, 64) || !isHex(a.sha256After, 64)) throw new VerifyError("TYPE_VIOLATION", `coldstart.${key}: sha256 非法`);
     if (a.sha256Before !== a.sha256After) throw new VerifyError("SHA_DRIFT", `coldstart.${key}: 二进制 SHA-256 漂移`);
     if (!isPosInt(a.binarySizeBytes) || a.binarySizeBytes < MIN_BINARY_BYTES) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: 二进制体积低于 10 MiB`);
     if (a.buildDurationMs !== null && !isPosFloat(a.buildDurationMs)) throw new VerifyError("TYPE_VIOLATION", `coldstart.${key}: buildDurationMs 非法`);
     if (!isBool(a.versionMatchesPackageJson) || !isBool(a.bunVersionMatchesPinned) || !isBool(a.reuseVerified)) throw new VerifyError("TYPE_VIOLATION", `coldstart.${key}: 布尔字段非法`);
-    const minMethods = key === "claude" ? 17 : 15;
-    if (!isPosInt(a.declaredMethodCount) || a.declaredMethodCount < minMethods) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: declaredMethodCount 不足`);
+
+    // 校验版本匹配标志与原始版本字符串严格一致，杜绝矛盾声明
+    if (a.versionMatchesPackageJson !== (adVer === adExpVer)) {
+      throw new VerifyError("RECALC_MISMATCH", `coldstart.${key}: versionMatchesPackageJson 与 version/expectedVersion 矛盾`);
+    }
+    if (a.bunVersionMatchesPinned !== (envBunVer === adBunPin)) {
+      throw new VerifyError("RECALC_MISMATCH", `coldstart.${key}: bunVersionMatchesPinned 与 environment.bunVersion/bunVersionPinned 矛盾`);
+    }
+
+    // 校验构建来源与 reuseVerified / diskCacheState / buildDurationMs / binaryLabel 语义一致
+    if (a.source === "compiled_isolated_run") {
+      if (a.reuseVerified !== false || a.diskCacheState !== "post_build_warm_page_cache" || !isPosFloat(a.buildDurationMs) || a.binaryLabel !== `isolated-run:${meta.binName}`) {
+        throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: compiled_isolated_run 与 reuseVerified/diskCacheState/buildDurationMs/binaryLabel 矛盾`);
+      }
+      if (root.worktreeDirtyBefore || root.worktreeDirtyAfter) {
+        throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: compiled_isolated_run 禁止在脏工作区声明`);
+      }
+    } else if (a.source === "compiled_smoke_dirty") {
+      if (a.reuseVerified !== false || a.diskCacheState !== "post_build_warm_page_cache" || !isPosFloat(a.buildDurationMs)) {
+        throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: compiled_smoke_dirty 与构建元数据矛盾`);
+      }
+    } else if (a.source === "reused_verified_cache") {
+      const okHit = a.reuseVerified === true && a.diskCacheState === "reused_unpurged_page_cache" && a.buildDurationMs === null;
+      const okFill = a.reuseVerified === false && a.diskCacheState === "post_build_warm_page_cache" && isPosFloat(a.buildDurationMs);
+      if (!okHit && !okFill) {
+        throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: reused_verified_cache 与 reuseVerified/diskCacheState/buildDurationMs 矛盾`);
+      }
+    } else if (a.source === "diagnostic_explicit_path") {
+      if (a.reuseVerified !== false || a.diskCacheState !== "diagnostic_unpurged_page_cache" || a.buildDurationMs !== null) {
+        throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: diagnostic_explicit_path 与构建元数据矛盾`);
+      }
+    }
+
+    // 对受检提交存在且非脏工作区时，使用 git 不可变提交对象的独立预期值核对版本与锁文件摘要
+    const snap = c.commitExpectations?.[key];
+    if (snap && (c.official || (!root.worktreeDirtyBefore && !root.worktreeDirtyAfter))) {
+      if (adExpVer !== snap.version || adBunPin !== snap.bunPin || a.lockfileSha256 !== snap.lockSha) {
+        throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: expectedVersion/bunVersionPinned/lockfileSha256 与受检提交快照不符`);
+      }
+    }
+    if (c.official) {
+      if (adVer !== adExpVer || !a.versionMatchesPackageJson) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: 正式模式版本与 package.json 不一致`);
+      if (adBunPin !== PINNED_BUN || !a.bunVersionMatchesPinned) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: 正式模式 bunVersionPinned 须为 ${PINNED_BUN}`);
+    }
+
+    if (!isPosInt(a.declaredMethodCount) || a.declaredMethodCount < meta.minMethods) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: declaredMethodCount 不足`);
     const v = exactKeys(a.verification, [
       "magicHex", "shebangRejected", "sizeCheckPassed", "versionChecksPassed",
       "capabilitiesChecksPassed", "initializeRpcChecksPassed", "privateMethodHidden", "allGracefulExitZero",
     ], `coldstart.${key}.verification`);
-    if (!isStr(v.magicHex)) throw new VerifyError("TYPE_VIOLATION", `coldstart.${key}.magicHex`);
+    if (!isHex(v.magicHex, 8)) throw new VerifyError("TYPE_VIOLATION", `coldstart.${key}.magicHex`);
+    const allowedMagics = osName === "Darwin" ? DARWIN_MAGIC_HEX : LINUX_MAGIC_HEX;
+    if (!allowedMagics.has(v.magicHex)) throw new VerifyError("CONTRACT_MISMATCH", `coldstart.${key}: magicHex 与 ${osName} 不符`);
     const allChecks = ["shebangRejected", "sizeCheckPassed", "versionChecksPassed", "capabilitiesChecksPassed", "initializeRpcChecksPassed", "privateMethodHidden", "allGracefulExitZero"]
       .every((bk) => { if (!isBool(v[bk])) throw new VerifyError("TYPE_VIOLATION", `coldstart.${key}.${bk}`); return v[bk] === true; });
 
@@ -350,39 +606,49 @@ function validateColdstart(raw: string, c: ColdstartContract): Record<string, un
       validateRssBlock(mm.startupPeakRssBytes, c.rssRuns, `${key}.memory.${md}.rss`, false);
       validateRssBlock(mm.startupPeakFootprintBytes, c.rssRuns, `${key}.memory.${md}.footprint`, true);
     }
-    derivedEligible = derivedEligible && a.source === "compiled_isolated_run" && a.bunVersionMatchesPinned && a.versionMatchesPackageJson && allChecks;
+    derivedEligible =
+      derivedEligible
+      && a.source === "compiled_isolated_run"
+      && a.reuseVerified === false
+      && a.diskCacheState === "post_build_warm_page_cache"
+      && isPosFloat(a.buildDurationMs)
+      && a.bunVersionMatchesPinned && adBunPin === envBunVer
+      && a.versionMatchesPackageJson && adVer === adExpVer
+      && allChecks;
   }
   if (root.eligibleForOfficialBaseline !== derivedEligible) throw new VerifyError("ELIGIBILITY_MISMATCH", `eligibleForOfficialBaseline 应为 ${derivedEligible}`);
   if (c.official && !derivedEligible) throw new VerifyError("ELIGIBILITY_MISMATCH", "不满足正式基线资格");
-  return root;
+  const canonicalJson = formatCanonicalColdstartJson(root);
+  assertNoSensitiveText(canonicalJson, "coldstart.canonical");
+  return { root, canonicalJson };
 }
 
 const f3 = (n: number): string => n.toFixed(3);
 
-function splitChunks(label: "ring" | "coldstart", raw: string): string[] {
+function splitChunks(label: "ring" | "coldstart", canonical: string): string[] {
   const parts: string[] = [];
-  for (let i = 0; i < raw.length; i += CHUNK_PAYLOAD_CHARS) parts.push(raw.slice(i, i + CHUNK_PAYLOAD_CHARS));
+  for (let i = 0; i < canonical.length; i += CHUNK_PAYLOAD_CHARS) parts.push(canonical.slice(i, i + CHUNK_PAYLOAD_CHARS));
+  const sha = sha256Text(canonical);
   return parts.map((chunk, idx) => [
-    `<!-- m02-chunk file=${label} index=${idx + 1} total=${parts.length} sha256=${sha256Text(raw)} -->`,
-    `### M0.2 原始脱敏 JSON：\`${label}\`（第 ${idx + 1}/${parts.length} 部分）`,
+    `<!-- m02-chunk file=${label} index=${idx + 1} total=${parts.length} sha256=${sha} -->`,
+    `### M0.2 原始脱敏规范化 JSON：\`${label}\`（第 ${idx + 1}/${parts.length} 部分）`,
     "", "```json", chunk, "```", "",
   ].join("\n"));
 }
 
 function renderMarkdown(
-  ringRes: { sha: string; env: Record<string, string>; rows: RingRow[] },
-  csRoot: Record<string, unknown>,
-  ringRaw: string,
-  csRaw: string,
+  ringRes: { sha: string; env: Record<string, string>; rows: RingRow[]; canonicalJson: string },
+  csRes: { root: Record<string, unknown>; canonicalJson: string },
   bodyPath: string,
   commentPrefix?: string,
   commentUrls?: string[],
 ): void {
-  const ringSha = sha256Text(ringRaw), csSha = sha256Text(csRaw);
+  const ringCanon = ringRes.canonicalJson, csCanon = csRes.canonicalJson;
+  const ringSha = sha256Text(ringCanon), csSha = sha256Text(csCanon);
   const ringRowsMd = ringRes.rows.map((r) =>
     `| \`${r.name}\` | ${r.innerOps} | ${f3(r.medP50)} | ${f3(r.pooledP95)} | ${f3(r.gateSpread)}% | ${f3(r.allSpread)}% | ${f3(r.iqrPct)}% | ${r.winMinNs}–${r.winMaxNs} | ${r.within15 ? "PASS" : "FAIL"} |`,
   ).join("\n");
-  const adMap = csRoot.adapters as Record<string, Record<string, any>>;
+  const adMap = csRes.root.adapters as Record<string, Record<string, any>>;
   const csRowsMd = (["claude", "agy"] as const).map((k) => {
     const a = adMap[k]!;
     const sk = a.metrics.socketReadyMs, ini = a.metrics.initializeReadyMs, ver = a.metrics.versionMs, cap = a.metrics.capabilitiesMs;
@@ -395,10 +661,11 @@ function renderMarkdown(
     "## 背景与目标", "",
     "按架构优化方案 v3 的 `M0.2` 切片，为 `bridges/appserver-kit` 补齐独立单测、`ReplayRing` 离线微基准、双 JSON 外部契约校验/建表入口与 Adapter 冷启动基准脚本。零生产代码改动，沿用 `#744` 性能基线范围，本 PR 合并时保持父 Issue `#1221` 开放。", "",
     `- 受检提交：\`${ringRes.sha}\`（Bun \`${ringRes.env.bunVersion}\`，${ringRes.env.cpuModel}，${ringRes.env.platform}/${ringRes.env.arch}）`,
-    "- 原始 JSON SHA-256：",
+    "- 规范化脱敏 JSON SHA-256（由通过校验的解析对象重新序列化）：",
     `  - \`ring\`: \`${ringSha}\``,
     `  - \`coldstart\`: \`${csSha}\``, "",
     "## `ReplayRing` 5 批主表（展示保留 3 位小数；前 3 批精确 BigInt `< 15%` 门禁）", "",
+    "> 当前 `ReplayRing` 仍使用数组实现，3 组 `wrapped` 游标（`2043`/`1029`/`15`）均跨过序号 `2048 → 2049` 的逻辑边界，物理环形缓冲跨界将在 `M1.4a` 生效。", "",
     "| 场景 | `innerOps` | 5 批 P50 中位 (`ns/op`) | 合并窗口 P95 (`ns/op`) | 前 3 批波动 | 全 5 批波动 | 诊断 IQR% | 窗口时长 (`ns`) | 门禁 |",
     "| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | :---: |",
     ringRowsMd, "",
@@ -412,25 +679,40 @@ function renderMarkdown(
   ].join("\n");
 
   const inlineBlock = [
-    "## 脱敏原始 JSON", "",
-    "<details><summary>bench-ring.json</summary>\n\n```json", ringRaw.trimEnd(), "```\n\n</details>", "",
-    "<details><summary>bench-coldstart.json</summary>\n\n```json", csRaw.trimEnd(), "```\n\n</details>", "",
+    "## 脱敏规范化 JSON", "",
+    "<details><summary>bench-ring.json</summary>\n\n```json", ringCanon.trimEnd(), "```\n\n</details>", "",
+    "<details><summary>bench-coldstart.json</summary>\n\n```json", csCanon.trimEnd(), "```\n\n</details>", "",
   ].join("\n");
 
   let finalBody = `${core}${inlineBlock}`;
-  if (finalBody.length > MAX_BODY_CHARS || (commentUrls && commentUrls.length > 0)) {
-    const comments = [...splitChunks("ring", ringRaw), ...splitChunks("coldstart", csRaw)];
+  if (finalBody.length > MAX_BODY_CHARS || commentUrls !== undefined) {
+    const comments = [...splitChunks("ring", ringCanon), ...splitChunks("coldstart", csCanon)];
+    if (commentUrls !== undefined) {
+      if (commentUrls.length !== comments.length) {
+        throw new VerifyError("CONTRACT_MISMATCH", `--comment-urls 数量 (${commentUrls.length}) 与分片评论数 (${comments.length}) 不一致`);
+      }
+      const seenUrl = new Set<string>();
+      for (const u of commentUrls) {
+        if (!COMMENT_URL_RE.test(u) || seenUrl.has(u)) {
+          throw new VerifyError("CONTRACT_MISMATCH", `无效或重复的评论链接: ${u}`);
+        }
+        seenUrl.add(u);
+      }
+    }
     for (let i = 0; i < comments.length; i += 1) {
-      if (comments[i]!.length > MAX_COMMENT_CHARS) throw new VerifyError("CONTRACT_MISMATCH", `评论 #${i + 1} 超过 ${MAX_COMMENT_CHARS} 字符`);
+      const cText = comments[i]!;
+      assertNoSensitiveText(cText, `comment#${i + 1}`);
+      if (cText.length > MAX_COMMENT_CHARS) throw new VerifyError("CONTRACT_MISMATCH", `评论 #${i + 1} 超过 ${MAX_COMMENT_CHARS} 字符`);
       if (commentPrefix) {
         const fp = `${commentPrefix}${String(i + 1).padStart(2, "0")}.md`;
         mkdirSync(path.dirname(path.resolve(fp)), { recursive: true });
-        writeFileSync(fp, comments[i]!, "utf8");
+        writeFileSync(fp, cText, "utf8");
       }
     }
-    const links = comments.map((_, i) => `- 评论 ${i + 1}/${comments.length}：${commentUrls?.[i] ?? `<待回填评论 ${i + 1} 链接>`}`).join("\n");
-    finalBody = `${core}## 脱敏原始 JSON（拆至本 PR 编号评论）\n\n${links}\n`;
+    const links = comments.map((_, i) => `- 评论 ${i + 1}/${comments.length}：${commentUrls ? commentUrls[i]! : `<待回填评论 ${i + 1} 链接>`}`).join("\n");
+    finalBody = `${core}## 脱敏规范化 JSON（拆至本 PR 编号评论）\n\n${links}\n`;
   }
+  assertNoSensitiveText(finalBody, "pr-body");
   if (finalBody.length > MAX_BODY_CHARS) throw new VerifyError("CONTRACT_MISMATCH", `PR 正文超过 ${MAX_BODY_CHARS} 字符: ${finalBody.length}`);
   mkdirSync(path.dirname(path.resolve(bodyPath)), { recursive: true });
   writeFileSync(bodyPath, finalBody, "utf8");
@@ -441,33 +723,49 @@ function verifyReassembly(ringPath: string, csPath: string, prefix: string): voi
   const base = path.basename(prefix);
   const files = readdirSync(dir).filter((f) => f.startsWith(base) && f.endsWith(".md")).sort();
   if (files.length === 0) throw new VerifyError("REASSEMBLY_MISMATCH", "未找到编号评论文件");
-  const buckets: Record<string, Map<number, { total: number; sha: string; body: string }>> = { ring: new Map(), coldstart: new Map() };
+  const buckets: Record<"ring" | "coldstart", Map<number, { total: number; sha: string; body: string }>> = { ring: new Map(), coldstart: new Map() };
   for (const f of files) {
     const text = readFileSync(path.join(dir, f), "utf8");
+    assertNoSensitiveText(text, f);
     if (text.length > MAX_COMMENT_CHARS) throw new VerifyError("REASSEMBLY_MISMATCH", `${f} 超过 ${MAX_COMMENT_CHARS} 字符`);
     const m = /^<!-- m02-chunk file=(ring|coldstart) index=(\d+) total=(\d+) sha256=([0-9a-f]{64}) -->\n[\s\S]*?\n```json\n([\s\S]*?)\n```\s*$/.exec(text);
     if (!m) throw new VerifyError("REASSEMBLY_MISMATCH", `${f}: 分片标记格式无效`);
-    buckets[m[1]!]!.set(Number(m[2]), { total: Number(m[3]), sha: m[4]!, body: m[5]! });
+    const label = m[1] as "ring" | "coldstart";
+    const idx = Number(m[2]), total = Number(m[3]);
+    if (!isPosInt(idx) || !isPosInt(total) || idx > total) throw new VerifyError("REASSEMBLY_MISMATCH", `${f}: 分片编号越界`);
+    const bucket = buckets[label];
+    if (bucket.has(idx)) throw new VerifyError("REASSEMBLY_MISMATCH", `${f}: 检测到重复分片 ${label}#${idx}`);
+    bucket.set(idx, { total, sha: m[4]!, body: m[5]! });
   }
-  for (const [label, fp] of [["ring", ringPath], ["coldstart", csPath]] as const) {
-    const map = buckets[label]!;
+  const expected: Array<["ring" | "coldstart", string]> = [
+    ["ring", formatCanonicalRingJson(parseJsonStrict(readFileSync(ringPath, "utf8"), "ring"))],
+    ["coldstart", formatCanonicalColdstartJson(parseJsonStrict(readFileSync(csPath, "utf8"), "coldstart"))],
+  ];
+  for (const [label, canonical] of expected) {
+    const map = buckets[label];
     if (map.size === 0) throw new VerifyError("REASSEMBLY_MISMATCH", `缺少 ${label} 分片`);
     const total = map.get(1)?.total ?? 0;
     if (map.size !== total) throw new VerifyError("REASSEMBLY_MISMATCH", `${label}: 分片数不完整`);
-    const orig = readFileSync(fp, "utf8");
-    const origSha = sha256Text(orig);
+    const origSha = sha256Text(canonical);
     let joined = "";
     for (let i = 1; i <= total; i += 1) {
       const part = map.get(i);
       if (!part || part.total !== total || part.sha !== origSha) throw new VerifyError("REASSEMBLY_MISMATCH", `${label}: 分片 ${i} 缺失或头摘要不符`);
       joined += part.body;
     }
-    if (sha256Text(joined) !== origSha || joined !== orig) throw new VerifyError("REASSEMBLY_MISMATCH", `${label}: 重组内容与原文件 SHA-256 不符`);
+    assertNoSensitiveText(joined, `${label}.reassembled`);
+    if (sha256Text(joined) !== origSha || joined !== canonical) throw new VerifyError("REASSEMBLY_MISMATCH", `${label}: 重组内容与规范化 JSON SHA-256 不符`);
   }
   process.stdout.write(`REASSEMBLY_OK files=${files.length}\n`);
 }
 
-function buildOfficialFixtures(sha: string, overrideN16?: [number, number, number, number, number]) {
+function buildOfficialFixtures(
+  sha: string,
+  overrideN16?: [number, number, number, number, number],
+  gateOverride?: number[],
+  snapMap?: Record<AdapterKey, CommitAdapterSnapshot>,
+) {
+  const gateBatches = gateOverride ?? [1, 2, 3];
   const scenarios: Record<string, any> = {};
   const exceeded: string[] = [];
   for (const s of EXPECTED_SCENARIOS) {
@@ -480,7 +778,8 @@ function buildOfficialFixtures(sha: string, overrideN16?: [number, number, numbe
       minNsPerOp: w / s.inner, maxNsPerOp: w / s.inner, allocHeapDeltaBytes: -128, retainedHeapDeltaBytes: 0,
       deliveredCount: 40 * s.inner * mult, checksum: -((i + 1) * w),
     }));
-    const gP50 = pat.slice(0, 3), ok = within15Exact(gP50);
+    const gP50 = gateBatches.map((g) => pat[g - 1]!);
+    const ok = within15Exact(gP50);
     if (!ok) exceeded.push(s.name);
     scenarios[s.name] = {
       group: s.group, payloadKind: s.payloadKind, wrapped: s.wrapped, initialPushedFrames: s.init, cursor: s.cursor,
@@ -488,7 +787,7 @@ function buildOfficialFixtures(sha: string, overrideN16?: [number, number, numbe
       samplesPerBatch: 40, batches,
       summary: {
         allBatches: { batchCount: 5, medianOfBatchP50NsPerOp: nrank(pat, 50) / s.inner, meanOfBatchP50NsPerOp: Number(sumBig(pat)) / (5 * s.inner), pooledP50NsPerOp: nrank(pat, 50) / s.inner, pooledP95NsPerOp: nrank(pat, 95) / s.inner, p50SpreadPct: spreadRaw(pat), p95SpreadPct: spreadRaw(pat), p50IqrRatioPct: iqrRatioRaw(pat), medianAllocHeapDeltaBytes: -128, medianRetainedHeapDeltaBytes: 0 },
-        gateSubset: { batchIndices: [1, 2, 3], batchCount: 3, medianOfBatchP50NsPerOp: nrank(gP50, 50) / s.inner, meanOfBatchP50NsPerOp: Number(sumBig(gP50)) / (3 * s.inner), pooledP50NsPerOp: nrank(gP50, 50) / s.inner, pooledP95NsPerOp: nrank(gP50, 95) / s.inner, p50SpreadPct: spreadRaw(gP50), p95SpreadPct: spreadRaw(gP50), within15Pct: ok },
+        gateSubset: { batchIndices: [...gateBatches], batchCount: gateBatches.length, medianOfBatchP50NsPerOp: nrank(gP50, 50) / s.inner, meanOfBatchP50NsPerOp: Number(sumBig(gP50)) / (gP50.length * s.inner), pooledP50NsPerOp: nrank(gP50, 50) / s.inner, pooledP95NsPerOp: nrank(gP50, 95) / s.inner, p50SpreadPct: spreadRaw(gP50), p95SpreadPct: spreadRaw(gP50), within15Pct: ok },
       },
     };
   }
@@ -496,23 +795,29 @@ function buildOfficialFixtures(sha: string, overrideN16?: [number, number, numbe
     schemaVersion: 1, benchmark: "appserver-kit.replay-ring", timestampUtc: "2026-12-09T00:00:00.000Z",
     gitCommitShaBefore: sha, gitCommitShaAfter: sha, worktreeDirtyBefore: false, worktreeDirtyAfter: false,
     environment: { bunVersion: PINNED_BUN, platform: "darwin", arch: "arm64", cpuModel: "Synthetic CPU" },
-    config: { seed: OFFICIAL_SEED, batches: 5, gateBatches: [1, 2, 3], samplesPerBatch: 40, ringMaxFrames: 2048, ringMaxBytes: 16_777_216, framePoolSize: 4096, scenarioOrder: EXPECTED_SCENARIOS.map((s): string => s.name) },
+    config: { seed: OFFICIAL_SEED, batches: 5, gateBatches: [...gateBatches], samplesPerBatch: 40, ringMaxFrames: 2048, ringMaxBytes: 16_777_216, framePoolSize: 4096, scenarioOrder: EXPECTED_SCENARIOS.map((s): string => s.name) },
     pools: { delta: { count: 4096, minBytes: 240, meanBytes: 280, maxBytes: 320 }, statusBroadcast: { count: 4096, minBytes: 260, meanBytes: 360, maxBytes: 440, variants: { busy: 1024, waitingApproval: 1024, waitingInput: 1024, released: 1024 } } },
-    scenarios, stability: { thresholdPct: 15, operator: "<", metric: "exact_bigint_gate_p50_spread_pct", gateBatches: [1, 2, 3], allWithinThreshold: exceeded.length === 0, exceededScenarios: exceeded },
+    scenarios, stability: { thresholdPct: 15, operator: "<", metric: "exact_bigint_gate_p50_spread_pct", gateBatches: [...gateBatches], allWithinThreshold: exceeded.length === 0, exceededScenarios: exceeded },
   };
-  const mkMetric = (v: number) => ({ warmupSamplesMs: [v + 1], firstRunMs: v + 1, runs: 10, samplesMs: Array(10).fill(v), meanMs: v, p50Ms: v, p95Ms: v, minMs: v, maxMs: v, iqrMs: 0, p95Rank1Based: 10, p95EqualsMax: true });
-  const mkAd = (key: AdapterKey) => ({
-    name: key === "claude" ? "mimi-claude-adapter" : "mimi-agy-adapter", version: key === "claude" ? "0.3.0" : "0.1.0",
-    expectedVersion: key === "claude" ? "0.3.0" : "0.1.0", versionMatchesPackageJson: true,
-    bunVersionPinned: PINNED_BUN, bunVersionMatchesPinned: true, bunRevision: `${PINNED_BUN}+test`,
-    buildTarget: "bun-darwin-arm64", lockfileSha256: "a".repeat(64), binaryLabel: `<run>/bin/mimi-${key}-adapter`,
-    source: "compiled_isolated_run", reuseVerified: false, diskCacheState: "post_build_warm_page_cache",
-    buildDurationMs: 1200.5, binarySizeBytes: 60_000_000, sha256Before: "b".repeat(64), sha256After: "b".repeat(64),
-    declaredMethodCount: key === "claude" ? 17 : 15,
-    verification: { magicHex: "cffaedfe", shebangRejected: true, sizeCheckPassed: true, versionChecksPassed: true, capabilitiesChecksPassed: true, initializeRpcChecksPassed: true, privateMethodHidden: true, allGracefulExitZero: true },
-    metrics: { versionMs: mkMetric(10), capabilitiesMs: mkMetric(18), socketReadyMs: mkMetric(35), initializeReadyMs: mkMetric(38) },
-    memory: { memoryScope: "startup_to_initialize_and_exit_peak_rss_not_steady_idle", rssUnit: "bytes", version: { rssRuns: 3, startupPeakRssBytes: { samples: [40_000_000, 41_000_000, 42_000_000], medianBytes: 41_000_000, maxBytes: 42_000_000 }, startupPeakFootprintBytes: null }, capabilities: { rssRuns: 3, startupPeakRssBytes: { samples: [45_000_000, 46_000_000, 47_000_000], medianBytes: 46_000_000, maxBytes: 47_000_000 }, startupPeakFootprintBytes: null }, socket: { rssRuns: 3, startupPeakRssBytes: { samples: [55_000_000, 56_000_000, 57_000_000], medianBytes: 56_000_000, maxBytes: 57_000_000 }, startupPeakFootprintBytes: { samples: [48_000_000, 49_000_000, 50_000_000], medianBytes: 49_000_000, maxBytes: 50_000_000 } } },
-  });
+  const mkMetric = (v: number, runs = 10) => ({ warmupSamplesMs: [v + 1], firstRunMs: v + 1, runs, samplesMs: Array(runs).fill(v), meanMs: v, p50Ms: v, p95Ms: v, minMs: v, maxMs: v, iqrMs: 0, p95Rank1Based: Math.ceil(0.95 * runs), p95EqualsMax: Math.ceil(0.95 * runs) === runs });
+  const mkAd = (key: AdapterKey) => {
+    const info = ADAPTER_DIRS[key];
+    const snap = snapMap?.[key];
+    const ver = snap?.version ?? info.defaultVer;
+    const pin = snap?.bunPin ?? PINNED_BUN;
+    const lockSha = snap?.lockSha ?? "a".repeat(64);
+    return {
+      name: info.binName, version: ver, expectedVersion: ver, versionMatchesPackageJson: true,
+      bunVersionPinned: pin, bunVersionMatchesPinned: true, bunRevision: `${PINNED_BUN}+test`,
+      buildTarget: "bun-darwin-arm64", lockfileSha256: lockSha, binaryLabel: `isolated-run:${info.binName}`,
+      source: "compiled_isolated_run", reuseVerified: false, diskCacheState: "post_build_warm_page_cache",
+      buildDurationMs: 1200.5, binarySizeBytes: 60_000_000, sha256Before: "b".repeat(64), sha256After: "b".repeat(64),
+      declaredMethodCount: info.minMethods,
+      verification: { magicHex: "cffaedfe", shebangRejected: true, sizeCheckPassed: true, versionChecksPassed: true, capabilitiesChecksPassed: true, initializeRpcChecksPassed: true, privateMethodHidden: true, allGracefulExitZero: true },
+      metrics: { versionMs: mkMetric(10), capabilitiesMs: mkMetric(18), socketReadyMs: mkMetric(35), initializeReadyMs: mkMetric(38) },
+      memory: { memoryScope: "startup_to_initialize_and_exit_peak_rss_not_steady_idle", rssUnit: "bytes", version: { rssRuns: 3, startupPeakRssBytes: { samples: [40_000_000, 41_000_000, 42_000_000], medianBytes: 41_000_000, maxBytes: 42_000_000 }, startupPeakFootprintBytes: null }, capabilities: { rssRuns: 3, startupPeakRssBytes: { samples: [45_000_000, 46_000_000, 47_000_000], medianBytes: 46_000_000, maxBytes: 47_000_000 }, startupPeakFootprintBytes: null }, socket: { rssRuns: 3, startupPeakRssBytes: { samples: [55_000_000, 56_000_000, 57_000_000], medianBytes: 56_000_000, maxBytes: 57_000_000 }, startupPeakFootprintBytes: { samples: [48_000_000, 49_000_000, 50_000_000], medianBytes: 49_000_000, maxBytes: 50_000_000 } } },
+    };
+  };
   const cs = {
     schemaVersion: 1, benchmark: "adapters.coldstart", timestampUtc: "2026-12-09T00:00:00.000Z",
     gitCommitShaBefore: sha, gitCommitShaAfter: sha, worktreeDirtyBefore: false, worktreeDirtyAfter: false,
@@ -527,66 +832,158 @@ function buildOfficialFixtures(sha: string, overrideN16?: [number, number, numbe
 function runSelfTest(): void {
   const dir = mkdtempSync(path.join(os.tmpdir(), "m02-verify-selftest-"));
   const selfPath = path.join(import.meta.dir, "verify-bench.ts");
+  const benchRingPath = path.join(import.meta.dir, "bench-ring.ts");
   const sha = "68fdfac4fd9dac2b48b40cb4e64cc0c0f991541b";
+  const snapMap = readCommitExpectations(sha);
+  const mkBase = (ov?: [number, number, number, number, number], g?: number[]) => buildOfficialFixtures(sha, ov, g, snapMap);
   const invoke = (args: string[]) => Bun.spawnSync([process.execPath, selfPath, ...args], { stdout: "pipe", stderr: "pipe" });
   const runPair = (ringText: string, csText: string, extra: string[] = []) => {
     const rp = path.join(dir, "r.json"), cp = path.join(dir, "c.json");
     writeFileSync(rp, ringText, "utf8"); writeFileSync(cp, csText, "utf8");
     return invoke(["--mode", "official", "--expected-head", sha, "--ring", rp, "--coldstart", cp, ...extra]);
   };
+  const expectFail = (label: string, res: ReturnType<typeof invoke>, expCode: number, expTag: string) => {
+    const err = res.stderr.toString();
+    if (res.exitCode !== expCode || !err.includes(`ERROR_CODE=${expTag}`)) {
+      throw new Error(`self-test ${label}: expected rc=${expCode} ${expTag}, got rc=${res.exitCode} stderr=${err.trim()}`);
+    }
+  };
+  let positives = 0;
+  let negatives = 0;
   try {
-    const base = buildOfficialFixtures(sha);
+    const base = mkBase();
     const bodyOut = path.join(dir, "body.md"), cPrefix = path.join(dir, "c-");
+    // 正例 1：同 SHA 完整双 JSON 正式模式 + 阶段 1 渲染
     const ok = runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--render-comment-prefix", cPrefix]);
     if (ok.exitCode !== 0) throw new Error(`base official failed: ${ok.stderr.toString()}`);
     const bodyText = readFileSync(bodyOut, "utf8");
     if (bodyText.split("\n")[0]?.trim() !== "Refs #1221" || bodyText.length > MAX_BODY_CHARS) throw new Error("bad rendered PR body");
-    // 强制测试两阶段评论拆分与重组校验（含真实输出的尾随 LF）
-    const paddedUrl = runPair(`${JSON.stringify(base.ring, null, 2)}\n`, `${JSON.stringify(base.cs, null, 2)}\n`, ["--render-pr-body", bodyOut, "--render-comment-prefix", cPrefix, "--comment-urls", "https://github.com/example/repo/pull/1#issuecomment-1,https://github.com/example/repo/pull/1#issuecomment-2"]);
-    if (paddedUrl.exitCode !== 0) throw new Error(`comment render failed: ${paddedUrl.stderr.toString()}`);
+    positives += 1;
+
+    // 正例 2：两阶段评论拆分、精确数量链接回填与规范化重组 SHA-256 校验（含尾随 LF）
+    const cFiles = readdirSync(dir).filter((f) => f.startsWith("c-") && f.endsWith(".md")).sort();
+    const chunkUrls = cFiles.map((_, idx) => `https://github.com/example/repo/pull/1#issuecomment-${idx + 1}`);
+    const phase2 = runPair(`${JSON.stringify(base.ring, null, 2)}\n`, `${JSON.stringify(base.cs, null, 2)}\n`, [
+      "--render-pr-body", bodyOut, "--render-comment-prefix", cPrefix, "--comment-urls", chunkUrls.join(","),
+    ]);
+    if (phase2.exitCode !== 0) throw new Error(`comment phase2 render failed: ${phase2.stderr.toString()}`);
+    if (readFileSync(bodyOut, "utf8").includes("<待回填")) throw new Error("phase2 still contains placeholder");
     const reasm = invoke(["--verify-reassembly", "--ring", path.join(dir, "r.json"), "--coldstart", path.join(dir, "c.json"), "--comment-prefix", cPrefix]);
     if (reasm.exitCode !== 0) throw new Error(`reassembly failed: ${reasm.stderr.toString()}`);
+    positives += 1;
 
-    const below = buildOfficialFixtures(sha, [1110001, 1200000, 1290000, 1200000, 1200000]);
+    // 正例 3：略低于 15% 精确 BigInt 边界通过
+    const below = mkBase([1110001, 1200000, 1290000, 1200000, 1200000]);
     if (runPair(JSON.stringify(below.ring), JSON.stringify(below.cs)).exitCode !== 0) throw new Error("just_below_15pct should pass");
+    positives += 1;
 
-    const cases: Array<[string, () => [string, string], number, string]> = [
-      ["empty_ring", () => ["", JSON.stringify(base.cs)], 1, "EMPTY_INPUT"],
-      ["missing_sample", () => { const f = buildOfficialFixtures(sha); f.ring.scenarios.push_full_2048.batches[0].windowElapsedNs.pop(); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
-      ["bool_window", () => { const f = buildOfficialFixtures(sha); f.ring.scenarios.push_full_2048.batches[0].windowElapsedNs[0] = true; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "TYPE_VIOLATION"],
-      ["bool_innerOps", () => { const f = buildOfficialFixtures(sha); f.ring.scenarios.push_full_2048.innerOps = true; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "TYPE_VIOLATION"],
-      ["fake_13_scenarios", () => { const f = buildOfficialFixtures(sha); f.ring.config.scenarioOrder = Array.from({ length: 13 }, (_, i) => `fake_${i}`); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
-      ["swapped_order", () => { const f = buildOfficialFixtures(sha); [f.ring.config.scenarioOrder[0], f.ring.config.scenarioOrder[1]] = [f.ring.config.scenarioOrder[1]!, f.ring.config.scenarioOrder[0]!]; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
-      ["unsafe_int", () => { const f = buildOfficialFixtures(sha); f.ring.scenarios.push_full_2048.batches[0].windowElapsedNs[0] = 9007199254740992; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "TYPE_VIOLATION"],
-      ["extra_key_ring", () => { const f = buildOfficialFixtures(sha); (f.ring as any).rawEnv = {}; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "SCHEMA_KEY_MISMATCH"],
-      ["tampered_p50", () => { const f = buildOfficialFixtures(sha); f.ring.scenarios.push_full_2048.batches[0].p50NsPerOp += 1; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
-      ["tampered_gate_16pct", () => { const f = buildOfficialFixtures(sha, [92, 100, 108, 100, 100]); f.ring.stability = { ...f.ring.stability, allWithinThreshold: true, exceededScenarios: [] }; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
-      ["exact_15pct_threshold", () => { const f = buildOfficialFixtures(sha, [111, 120, 129, 120, 120]); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 3, "RING_VARIANCE_THRESHOLD_EXCEEDED"],
-      ["exact_15pct_forged_true", () => { const f = buildOfficialFixtures(sha, [111, 120, 129, 120, 120]); f.ring.scenarios.publishAll_noop_n16.summary.gateSubset.within15Pct = true; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
-      ["cs_bool_latency", () => { const f = buildOfficialFixtures(sha); f.cs.adapters.claude.metrics.socketReadyMs.samplesMs[0] = true as any; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "TYPE_VIOLATION"],
-      ["cs_missing_rss_mode", () => { const f = buildOfficialFixtures(sha); delete (f.cs.adapters.agy.memory as any).capabilities; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "SCHEMA_KEY_MISMATCH"],
-      ["cs_tampered_rss_med", () => { const f = buildOfficialFixtures(sha); f.cs.adapters.claude.memory.socket.startupPeakRssBytes.medianBytes = 1; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
-      ["cs_init_before_socket", () => { const f = buildOfficialFixtures(sha); f.cs.adapters.claude.metrics.initializeReadyMs = { ...f.cs.adapters.claude.metrics.socketReadyMs, samplesMs: Array(10).fill(30), meanMs: 30, p50Ms: 30, p95Ms: 30, minMs: 30, maxMs: 30 }; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "ORDERING_VIOLATION"],
-      ["cs_sha_drifted", () => { const f = buildOfficialFixtures(sha); f.cs.adapters.claude.sha256After = "c".repeat(64); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "SHA_DRIFT"],
-      ["cs_forged_eligible", () => { const f = buildOfficialFixtures(sha); f.cs.adapters.claude.source = "reused_verified_cache"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "ELIGIBILITY_MISMATCH"],
-      ["cs_extra_stderr_key", () => { const f = buildOfficialFixtures(sha); (f.cs.adapters.agy as any).stderr = "x"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "SCHEMA_KEY_MISMATCH"],
-      ["cs_head_mismatch", () => { const f = buildOfficialFixtures(sha); f.cs.gitCommitShaBefore = f.cs.gitCommitShaAfter = "f".repeat(40); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
-    ];
-    for (const [label, mk, expCode, expTag] of cases) {
-      const [rt, ct] = mk();
-      const res = runPair(rt, ct);
-      const err = res.stderr.toString();
-      if (res.exitCode !== expCode || !err.includes(`ERROR_CODE=${expTag}`)) {
-        throw new Error(`self-test ${label}: expected rc=${expCode} ${expTag}, got rc=${res.exitCode} stderr=${err.trim()}`);
-      }
-    }
-    // 同一恰好 15% 文件在非严格烟测下可读且仍标超标
-    const ex15 = buildOfficialFixtures(sha, [111, 120, 129, 120, 120]);
+    // 正例 4：恰好 15% 在非严格烟测下可读且标超标
+    const ex15 = mkBase([111, 120, 129, 120, 120]);
     const ex15Path = path.join(dir, "ex15.json");
     writeFileSync(ex15Path, JSON.stringify(ex15.ring), "utf8");
     const nonStrict = invoke(["--mode", "smoke", "--ring", ex15Path, "--batches", "5", "--samples", "40", "--gate-batches", "1,2,3", "--allow-non-strict", "--expect-exceeded", "publishAll_noop_n16"]);
     if (nonStrict.exitCode !== 0) throw new Error(`non-strict exact 15 failed: ${nonStrict.stderr.toString()}`);
-    process.stdout.write(`VERIFY_BENCH_SELFTEST_OK positives=4 negatives=${cases.length}\n`);
+    positives += 1;
+
+    // 正例 5（P3-6）：bench-ring --self-test-gate 无 --json-out 时 stdout 完整写出 (>64 KiB) 且可过非严格烟测
+    const gateProc = Bun.spawnSync([process.execPath, benchRingPath, "--self-test-gate"], { stdout: "pipe", stderr: "pipe" });
+    if (gateProc.exitCode !== 1 || !gateProc.stderr.toString().includes("ERROR_CODE=RING_VARIANCE_THRESHOLD_EXCEEDED")) {
+      throw new Error(`bench-ring stdout gate failed: rc=${gateProc.exitCode} err=${gateProc.stderr.toString()}`);
+    }
+    const gateStdout = gateProc.stdout.toString();
+    if (Buffer.byteLength(gateStdout, "utf8") <= 65536) throw new Error(`bench-ring stdout unexpectedly small: ${gateStdout.length}`);
+    const gatePipeFile = path.join(dir, "gate-stdout.json");
+    writeFileSync(gatePipeFile, gateStdout, "utf8");
+    const gateSmoke = invoke(["--mode", "smoke", "--ring", gatePipeFile, "--batches", "5", "--samples", "40", "--gate-batches", "1,2,3", "--allow-dirty", "--allow-non-strict", "--expect-exceeded", "publishAll_noop_n16"]);
+    if (gateSmoke.exitCode !== 0) throw new Error(`bench-ring stdout smoke verify failed: ${gateSmoke.stderr.toString()}`);
+    positives += 1;
+
+    // 反例（官方双 JSON 单条件篡改）
+    const pairCases: Array<[string, () => [string, string], number, string, string[]?]> = [
+      ["empty_ring", () => ["", JSON.stringify(base.cs)], 1, "EMPTY_INPUT"],
+      ["missing_sample", () => { const f = mkBase(); f.ring.scenarios.push_full_2048.batches[0].windowElapsedNs.pop(); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      ["bool_window", () => { const f = mkBase(); f.ring.scenarios.push_full_2048.batches[0].windowElapsedNs[0] = true; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "TYPE_VIOLATION"],
+      ["bool_innerOps", () => { const f = mkBase(); f.ring.scenarios.push_full_2048.innerOps = true; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "TYPE_VIOLATION"],
+      ["fake_13_scenarios", () => { const f = mkBase(); f.ring.config.scenarioOrder = Array.from({ length: 13 }, (_, i) => `fake_${i}`); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      ["swapped_order", () => { const f = mkBase(); [f.ring.config.scenarioOrder[0], f.ring.config.scenarioOrder[1]] = [f.ring.config.scenarioOrder[1]!, f.ring.config.scenarioOrder[0]!]; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      ["unsafe_int", () => { const f = mkBase(); f.ring.scenarios.push_full_2048.batches[0].windowElapsedNs[0] = 9007199254740992; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "TYPE_VIOLATION"],
+      ["extra_key_ring", () => { const f = mkBase(); (f.ring as any).rawEnv = {}; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "SCHEMA_KEY_MISMATCH"],
+      ["tampered_p50", () => { const f = mkBase(); f.ring.scenarios.push_full_2048.batches[0].p50NsPerOp += 1; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
+      ["tampered_gate_16pct", () => { const f = mkBase([92, 100, 108, 100, 100]); f.ring.stability = { ...f.ring.stability, allWithinThreshold: true, exceededScenarios: [] }; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
+      ["exact_15pct_threshold", () => { const f = mkBase([111, 120, 129, 120, 120]); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 3, "RING_VARIANCE_THRESHOLD_EXCEEDED"],
+      ["exact_15pct_forged_true", () => { const f = mkBase([111, 120, 129, 120, 120]); f.ring.scenarios.publishAll_noop_n16.summary.gateSubset.within15Pct = true; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
+      ["cs_bool_latency", () => { const f = mkBase(); f.cs.adapters.claude.metrics.socketReadyMs.samplesMs[0] = true as any; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "TYPE_VIOLATION"],
+      ["cs_missing_rss_mode", () => { const f = mkBase(); delete (f.cs.adapters.agy.memory as any).capabilities; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "SCHEMA_KEY_MISMATCH"],
+      ["cs_tampered_rss_med", () => { const f = mkBase(); f.cs.adapters.claude.memory.socket.startupPeakRssBytes.medianBytes = 1; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
+      ["cs_init_before_socket", () => { const f = mkBase(); f.cs.adapters.claude.metrics.initializeReadyMs = { ...f.cs.adapters.claude.metrics.socketReadyMs, samplesMs: Array(10).fill(30), meanMs: 30, p50Ms: 30, p95Ms: 30, minMs: 30, maxMs: 30 }; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "ORDERING_VIOLATION"],
+      ["cs_sha_drifted", () => { const f = mkBase(); f.cs.adapters.claude.sha256After = "c".repeat(64); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "SHA_DRIFT"],
+      ["cs_forged_eligible", () => { const f = mkBase(); f.cs.adapters.claude.source = "reused_verified_cache"; f.cs.adapters.claude.reuseVerified = true; f.cs.adapters.claude.diskCacheState = "reused_unpurged_page_cache"; f.cs.adapters.claude.buildDurationMs = null as any; f.cs.adapters.claude.binaryLabel = "smoke-cache:mimi-claude-adapter"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "ELIGIBILITY_MISMATCH"],
+      ["cs_extra_stderr_key", () => { const f = mkBase(); (f.cs.adapters.agy as any).stderr = "x"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "SCHEMA_KEY_MISMATCH"],
+      ["cs_head_mismatch", () => { const f = mkBase(); f.cs.gitCommitShaBefore = f.cs.gitCommitShaAfter = "f".repeat(40); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      // P2-1 新增反例
+      ["cs_official_linux_gnu_time", () => { const f = mkBase(); f.cs.environment.os = "Linux"; f.cs.environment.rssTool = "gnu_time_v"; f.cs.adapters.claude.buildTarget = f.cs.adapters.agy.buildTarget = "bun-linux-arm64"; f.cs.adapters.claude.verification.magicHex = f.cs.adapters.agy.verification.magicHex = "7f454c46"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      ["cs_bun_pinned_contradiction", () => { const f = mkBase(); f.cs.adapters.claude.bunVersionPinned = "1.2.21"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
+      ["cs_expected_version_contradiction", () => { const f = mkBase(); f.cs.adapters.claude.expectedVersion = "0.2.9"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "RECALC_MISMATCH"],
+      ["cs_isolated_reuse_true", () => { const f = mkBase(); f.cs.adapters.claude.reuseVerified = true; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      ["cs_isolated_build_null", () => { const f = mkBase(); f.cs.adapters.claude.buildDurationMs = null as any; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      ["cs_target_arch_mismatch", () => { const f = mkBase(); f.cs.adapters.agy.buildTarget = "bun-darwin-x64"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      ["cs_bun_revision_mismatch", () => { const f = mkBase(); f.cs.adapters.agy.bunRevision = `${PINNED_BUN}+other`; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"],
+      // P2-2 新增反例（含发布入口 --render-pr-body）
+      ["ring_dup_key_shadow_env", () => { const raw = JSON.stringify(base.ring).replace('"environment":{', '"environment":{"leaked":"x"},"environment":{'); return [raw, JSON.stringify(base.cs)]; }, 1, "DUPLICATE_JSON_KEY", ["--render-pr-body", path.join(dir, "bad1.md")]],
+      ["ring_dup_key_unicode_escape", () => { const raw = JSON.stringify(base.ring).replace('"seed":', '"\\u0073eed":1,"seed":'); return [raw, JSON.stringify(base.cs)]; }, 1, "DUPLICATE_JSON_KEY"],
+      ["cs_dup_key_shadow", () => { const raw = JSON.stringify(base.cs).replace('"rssTool":"bsd_time_l"', '"rssTool":"gnu_time_v","rssTool":"bsd_time_l"'); return [JSON.stringify(base.ring), raw]; }, 1, "DUPLICATE_JSON_KEY"],
+      ["ring_cpu_model_local_path", () => { const f = mkBase(); f.ring.environment.cpuModel = "/Users/demo/secret"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "UNSAFE_STRING", ["--render-pr-body", path.join(dir, "bad2.md")]],
+      ["cs_cpu_model_tilde_path", () => { const f = mkBase(); f.cs.environment.cpuModel = "~/code/host"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "UNSAFE_STRING", ["--render-pr-body", path.join(dir, "bad3.md")]],
+    ];
+    if (snapMap) {
+      pairCases.push(["cs_lockfile_sha_mismatch_commit", () => { const f = mkBase(); f.cs.adapters.claude.lockfileSha256 = "0".repeat(64); return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"]);
+      pairCases.push(["cs_version_mismatch_commit", () => { const f = mkBase(); f.cs.adapters.claude.version = f.cs.adapters.claude.expectedVersion = "9.9.9"; return [JSON.stringify(f.ring), JSON.stringify(f.cs)]; }, 1, "CONTRACT_MISMATCH"]);
+    }
+    for (const [label, mk, expCode, expTag, extra] of pairCases) {
+      const [rt, ct] = mk();
+      expectFail(label, runPair(rt, ct, extra ?? []), expCode, expTag);
+      negatives += 1;
+    }
+
+    // P2-1 烟测规模却伪造 eligibleForOfficialBaseline=true
+    const lowRuns = mkBase();
+    lowRuns.cs.config.runs = 2;
+    for (const k of ["claude", "agy"] as const) {
+      for (const mk of METRIC_KEYS) {
+        const m = lowRuns.cs.adapters[k].metrics[mk];
+        m.runs = 2; m.samplesMs = m.samplesMs.slice(0, 2); m.p95Rank1Based = 2; m.p95EqualsMax = true;
+      }
+    }
+    const lowPath = path.join(dir, "low-runs.json");
+    writeFileSync(lowPath, JSON.stringify(lowRuns.cs), "utf8");
+    expectFail("cs_smoke_forged_eligible_low_runs", invoke(["--mode", "smoke", "--coldstart", lowPath, "--adapters", "claude,agy", "--runs", "2", "--warmup", "1", "--rss-runs", "3"]), 1, "ELIGIBILITY_MISMATCH");
+    negatives += 1;
+
+    // P3-7：16% 波动数据 + 匹配 [1,1] 汇总，严格烟测拒绝重复/越界/乱序门禁批次
+    const dupGate = mkBase([92, 100, 108, 100, 100], [1, 1]);
+    const dupGatePath = path.join(dir, "dup-gate.json");
+    writeFileSync(dupGatePath, JSON.stringify(dupGate.ring), "utf8");
+    expectFail("smoke_gate_dup_1_1", invoke(["--mode", "smoke", "--ring", dupGatePath, "--batches", "5", "--samples", "40", "--gate-batches", "1,1"]), 2, "INVALID_ARGS");
+    negatives += 1;
+    expectFail("smoke_gate_oob_high", invoke(["--mode", "smoke", "--ring", ex15Path, "--batches", "5", "--samples", "40", "--gate-batches", "1,6"]), 2, "INVALID_ARGS");
+    negatives += 1;
+    expectFail("smoke_gate_oob_zero", invoke(["--mode", "smoke", "--ring", ex15Path, "--batches", "5", "--samples", "40", "--gate-batches", "0,1"]), 2, "INVALID_ARGS");
+    negatives += 1;
+    expectFail("smoke_gate_unsorted", invoke(["--mode", "smoke", "--ring", ex15Path, "--batches", "5", "--samples", "40", "--gate-batches", "2,1"]), 2, "INVALID_ARGS");
+    negatives += 1;
+
+    // P3-8：评论链接数量不符、重复链接、重复分片文件
+    expectFail("comment_urls_too_few", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.slice(0, -1).join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    expectFail("comment_urls_too_many", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", [...chunkUrls, "https://github.com/example/repo/pull/1#issuecomment-999"].join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    expectFail("comment_urls_duplicate", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.map(() => chunkUrls[0]!).join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    writeFileSync(path.join(dir, "c-99.md"), readFileSync(path.join(dir, cFiles[0]!), "utf8"), "utf8");
+    expectFail("reassembly_duplicate_chunk", invoke(["--verify-reassembly", "--ring", path.join(dir, "r.json"), "--coldstart", path.join(dir, "c.json"), "--comment-prefix", cPrefix]), 1, "REASSEMBLY_MISMATCH");
+    negatives += 1;
+
+    process.stdout.write(`VERIFY_BENCH_SELFTEST_OK positives=${positives} negatives=${negatives}\n`);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -621,47 +1018,61 @@ function main(): void {
     throw new VerifyError("INVALID_ARGS", "official 模式必须同时提供 --ring、--coldstart 与 40 位 --expected-head", 2);
   }
   if (!ringPath && !csPath) throw new VerifyError("INVALID_ARGS", "至少提供 --ring 或 --coldstart", 2);
+  const commitExpectations = expectedHead && isHex(expectedHead, 40) ? readCommitExpectations(expectedHead) : undefined;
 
   let ringRes: ReturnType<typeof validateRing> | undefined;
-  let ringRaw = "";
   if (ringPath) {
-    ringRaw = readFileSync(ringPath, "utf8");
+    const ringRaw = readFileSync(ringPath, "utf8");
     const batches = mode === "official" ? 5 : intFlag("--batches", 1);
     const samples = mode === "official" ? 40 : intFlag("--samples", 1);
     const gateBatches = mode === "official" ? [1, 2, 3] : (get("--gate-batches") ?? "").split(",").filter(Boolean).map((x) => {
       if (!/^\d+$/.test(x)) throw new VerifyError("INVALID_ARGS", "--gate-batches 格式非法", 2);
       return Number(x);
     });
-    if (gateBatches.length === 0) throw new VerifyError("INVALID_ARGS", "缺少 --gate-batches", 2);
+    assertValidGateBatches(gateBatches, batches, 2, "--gate-batches");
     const seed = mode === "official" ? OFFICIAL_SEED : (get("--seed") !== undefined ? intFlag("--seed", 0) : undefined);
     const expectExceeded = get("--expect-exceeded")?.split(",").filter(Boolean);
     ringRes = validateRing(ringRaw, {
       official: mode === "official", ...(seed !== undefined ? { seed } : {}), batches, samples, gateBatches,
       allowDirty: mode === "smoke" && has("--allow-dirty"), allowNonStrict: mode === "smoke" && has("--allow-non-strict"),
       ...(expectedHead ? { expectedHead } : {}), ...(expectExceeded ? { expectExceeded } : {}),
+      ...(commitExpectations ? { commitExpectations } : {}),
     });
   }
-  let csRoot: Record<string, unknown> | undefined;
-  let csRaw = "";
+  let csRes: ReturnType<typeof validateColdstart> | undefined;
   if (csPath) {
-    csRaw = readFileSync(csPath, "utf8");
+    const csRaw = readFileSync(csPath, "utf8");
     const adapters = (mode === "official" ? ["claude", "agy"] : (get("--adapters") ?? "").split(",").filter(Boolean)) as AdapterKey[];
-    if (adapters.length === 0 || adapters.some((a) => a !== "claude" && a !== "agy")) throw new VerifyError("INVALID_ARGS", "--adapters 须为 claude,agy 子集", 2);
-    csRoot = validateColdstart(csRaw, {
+    if (adapters.length === 0 || adapters.some((a) => a !== "claude" && a !== "agy") || new Set(adapters).size !== adapters.length) {
+      throw new VerifyError("INVALID_ARGS", "--adapters 须为无重复的 claude,agy 子集", 2);
+    }
+    csRes = validateColdstart(csRaw, {
       official: mode === "official", adapters,
-      runs: mode === "official" ? 10 : intFlag("--runs", 1),
-      warmup: mode === "official" ? 1 : intFlag("--warmup", 0),
-      rssRuns: mode === "official" ? 3 : intFlag("--rss-runs", 1),
+      runs: mode === "official" ? OFFICIAL_CS_RUNS : intFlag("--runs", 1),
+      warmup: mode === "official" ? OFFICIAL_CS_WARMUP : intFlag("--warmup", 0),
+      rssRuns: mode === "official" ? OFFICIAL_CS_RSS_RUNS : intFlag("--rss-runs", 1),
       allowDirty: mode === "smoke" && has("--allow-dirty"), ...(expectedHead ? { expectedHead } : {}),
+      ...(commitExpectations ? { commitExpectations } : {}),
     });
+  }
+  if (mode === "official" && ringRes && csRes) {
+    const csEnv = csRes.root.environment as Record<string, string>;
+    if (ringRes.sha !== csRes.root.gitCommitShaBefore || ringRes.env.bunVersion !== csEnv.bunVersion) {
+      throw new VerifyError("CONTRACT_MISMATCH", "official: ring 与 coldstart 的 HEAD 或 Bun 版本不一致");
+    }
   }
   const renderBody = get("--render-pr-body");
   if (renderBody) {
-    if (!ringRes || !csRoot) throw new VerifyError("INVALID_ARGS", "--render-pr-body 需要同时校验 --ring 与 --coldstart", 2);
-    const urls = get("--comment-urls")?.split(",").filter(Boolean);
-    renderMarkdown(ringRes, csRoot, ringRaw, csRaw, renderBody, get("--render-comment-prefix"), urls);
+    if (!ringRes || !csRes) throw new VerifyError("INVALID_ARGS", "--render-pr-body 需要同时校验 --ring 与 --coldstart", 2);
+    let urls: string[] | undefined;
+    if (has("--comment-urls")) {
+      const rawUrls = get("--comment-urls");
+      if (rawUrls === undefined || !rawUrls.trim()) throw new VerifyError("INVALID_ARGS", "--comment-urls 不能为空", 2);
+      urls = rawUrls.split(",").map((s) => s.trim());
+    }
+    renderMarkdown(ringRes, csRes, renderBody, get("--render-comment-prefix"), urls);
   }
-  process.stdout.write(`VERIFY_OK mode=${mode}${ringRes ? ` ringExceeded=${ringRes.exceeded.length}` : ""}${csRoot ? " coldstart=ok" : ""}\n`);
+  process.stdout.write(`VERIFY_OK mode=${mode}${ringRes ? ` ringExceeded=${ringRes.exceeded.length}` : ""}${csRes ? " coldstart=ok" : ""}\n`);
 }
 
 try {

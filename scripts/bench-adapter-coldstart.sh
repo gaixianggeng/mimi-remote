@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # M0.2 Adapter 冷启动与启动峰值 RSS 基准脚本（零生产代码修改）。
-# 正式模式：从固定 HEAD 的 git archive 快照在仓库外独占目录新装锁定依赖并显式 --target 编译。
+# 正式模式：按采样前解析的一次性 sha_before 执行 git archive，在仓库外独占目录新装锁定依赖并显式 --target 编译。
 # 烟测模式：--reuse 读写独立 smoke-cache[-dirty]/ 并强校验 .meta.json 与实测 SHA-256。
 set -euo pipefail
 
@@ -10,7 +10,9 @@ command -v python3 >/dev/null 2>&1 || { printf 'ERROR_CODE=INVALID_ARGS: 缺少 
 exec python3 - "$ROOT_DIR" "$@" <<'PY'
 from __future__ import annotations
 
+import atexit
 import hashlib
+import io
 import json
 import math
 import os
@@ -22,13 +24,22 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from contextlib import redirect_stderr
 from datetime import datetime, timezone
 from pathlib import Path
 
+OFFICIAL_RUNS = 10
+OFFICIAL_WARMUP = 1
+OFFICIAL_RSS_RUNS = 3
 MIN_BINARY_BYTES = 10 * 1024 * 1024
 SOCKET_LIMIT = 100
+SOCKET_DIR_PREFIX = "mimi-cs."
+MKDTEMP_RANDOM_LEN = 8  # CPython tempfile.mkdtemp 固定生成 8 字符随机后缀
 MAX_RPC_LINE_BYTES = 65536
+ARCHIVE_TIMEOUT_S = 120.0
+BUILD_TIMEOUT_S = 300.0
 PRIVATE_AGY_METHOD = "mimi/internal/agy/account-probe"
 DARWIN_MAGICS = {
     b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce",
@@ -39,6 +50,9 @@ ADAPTER_META = {
     "agy": ("agy-acp", "mimi-agy-adapter", 15),
 }
 MY_PGID = os.getpgrp()
+_TRACK_LOCK = threading.Lock()
+ACTIVE_PGIDS: set[int] = set()
+ACTIVE_DIRS: set[str] = set()
 
 USAGE = """用法: bash ./scripts/bench-adapter-coldstart.sh [选项]
   --runs <int>                正式延迟采样轮数（默认 10）
@@ -54,7 +68,7 @@ USAGE = """用法: bash ./scripts/bench-adapter-coldstart.sh [选项]
   --rpc-timeout-ms <int>      initialize RPC 超时毫秒（默认 5000）
   --poll-ms <float>           socket 轮询间隔毫秒（默认 1）
   --json-out <path>           写入脱敏 JSON（省略则写 stdout）
-  --self-test-cleanup         演练快速 CLI RSS 正例与双通道超时 killpg 清理
+  --self-test-cleanup         演练 CLI RSS、双通道/组长先退/构建后代清理、100B→102B 边界与 40ms CLI 计时偏差
   -h, --help                  显示此帮助
 """
 
@@ -64,12 +78,148 @@ def fail(code: str, msg: str, rc: int = 1) -> None:
     raise SystemExit(rc)
 
 
+def kill_pg(run_pgid: int) -> None:
+    if run_pgid <= 0 or run_pgid == MY_PGID:
+        return
+    try:
+        os.killpg(run_pgid, signal.SIGKILL)
+        return
+    except ProcessLookupError:
+        return
+    except PermissionError:
+        # macOS XNU 在进程组仅剩僵尸/刚退出成员时 killpg 可能返回 EPERM；
+        # 仅按本轮 run_pgid 与当前 uid 精准枚举存活非僵尸成员补发 SIGKILL。
+        pass
+    try:
+        out = subprocess.check_output(["/bin/ps", "-ax", "-o", "pid=,pgid=,uid=,state="], text=True)
+    except Exception:
+        return
+    my_uid = os.getuid()
+    for ln in out.splitlines():
+        parts = ln.split()
+        if len(parts) < 4:
+            continue
+        try:
+            pid, pgid, uid = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        state = parts[3]
+        if pgid == run_pgid and uid == my_uid and pid != os.getpid() and not state.startswith("Z"):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+
+
+def register_pg(pgid: int) -> None:
+    if pgid > 0 and pgid != MY_PGID:
+        with _TRACK_LOCK:
+            ACTIVE_PGIDS.add(pgid)
+
+
+def unregister_pg(pgid: int) -> None:
+    with _TRACK_LOCK:
+        ACTIVE_PGIDS.discard(pgid)
+
+
+def mk_tracked_dir(prefix: str, parent: str | None = None) -> str:
+    d = tempfile.mkdtemp(prefix=prefix, dir=parent)
+    with _TRACK_LOCK:
+        ACTIVE_DIRS.add(d)
+    return d
+
+
+def rm_tracked_dir(d: str | None) -> None:
+    if not d:
+        return
+    try:
+        shutil.rmtree(d, ignore_errors=True)
+    finally:
+        with _TRACK_LOCK:
+            ACTIVE_DIRS.discard(d)
+
+
+def _cleanup_all() -> None:
+    with _TRACK_LOCK:
+        pgs = list(ACTIVE_PGIDS)
+        dirs = list(ACTIVE_DIRS)
+        ACTIVE_PGIDS.clear()
+        ACTIVE_DIRS.clear()
+    for pg in pgs:
+        kill_pg(pg)
+    for d in dirs:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def _sig_abort(signum: int, _frame: object) -> None:
+    with _TRACK_LOCK:
+        pgs = list(ACTIVE_PGIDS)
+    for pg in pgs:
+        kill_pg(pg)
     raise SystemExit(128 + signum)
 
 
+atexit.register(_cleanup_all)
 signal.signal(signal.SIGTERM, _sig_abort)
 signal.signal(signal.SIGINT, _sig_abort)
+
+
+def wait_reap(proc: subprocess.Popen | None, run_pgid: int) -> None:
+    """无条件回收整组（即使组长已先退出，也清理同组残留后代）并 reap 组长。"""
+    try:
+        kill_pg(run_pgid)
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                kill_pg(run_pgid)
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    pass
+    finally:
+        unregister_pg(run_pgid)
+
+
+def wait_blocking_with_watchdog(proc: subprocess.Popen, run_pgid: int, timeout_s: float) -> tuple[int, bool]:
+    """用无 timeout 的阻塞 waitpid 获取即时退出通知，避免 macOS Python 3.9 限时 wait 的轮询退避抖动。"""
+    done = False
+    timed_out = False
+    lock = threading.Lock()
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        with lock:
+            if done:
+                return
+            timed_out = True
+        kill_pg(run_pgid)
+
+    timer = threading.Timer(timeout_s, _on_timeout)
+    timer.daemon = True
+    timer.start()
+    try:
+        rc = proc.wait()
+    finally:
+        with lock:
+            done = True
+        timer.cancel()
+    return rc, timed_out
+
+
+def run_pg_cmd(cmd: list[str], cwd: str, timeout_s: float, label: str, stdout_target: object = None) -> None:
+    out_stream = sys.stderr if stdout_target is None else stdout_target
+    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=out_stream, start_new_session=True)
+    pg = p.pid
+    register_pg(pg)
+    try:
+        rc, timed_out = wait_blocking_with_watchdog(p, pg, timeout_s)
+        if timed_out:
+            fail("BUILD_TIMEOUT", f"{label} 执行超时 ({timeout_s}s)", 1)
+        if rc != 0:
+            fail("BUILD_FAILED", f"{label} 失败 rc={rc}", 1)
+    finally:
+        wait_reap(p, pg)
 
 
 def parse_uint(flag: str, raw: str, min_val: int) -> int:
@@ -83,7 +233,7 @@ def parse_uint(flag: str, raw: str, min_val: int) -> int:
 
 def parse_args(argv: list[str]) -> dict:
     cfg = {
-        "runs": 10, "warmup": 1, "rss_runs": 3, "adapter": "all",
+        "runs": OFFICIAL_RUNS, "warmup": OFFICIAL_WARMUP, "rss_runs": OFFICIAL_RSS_RUNS, "adapter": "all",
         "reuse": False, "allow_dirty": False, "claude_bin": "", "agy_bin": "",
         "socket_dir": "/tmp", "timeout_ms": 10000, "rpc_timeout_ms": 5000,
         "poll_ms": 1.0, "json_out": "", "self_test_cleanup": False,
@@ -128,6 +278,10 @@ def parse_args(argv: list[str]) -> dict:
     return cfg
 
 
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 def sha256_file(fp: str) -> str:
     h = hashlib.sha256()
     with open(fp, "rb") as f:
@@ -139,9 +293,10 @@ def sha256_file(fp: str) -> str:
 def check_socket_limit(sock_dir: str, concrete: str = "") -> None:
     if not os.path.isdir(sock_dir):
         fail("INVALID_ARGS", "socket-dir 不是已存在的目录", 2)
+    sample_leaf = f"{SOCKET_DIR_PREFIX}{'X' * MKDTEMP_RANDOM_LEN}"
     probes = [concrete, os.path.realpath(concrete)] if concrete else [
-        os.path.join(sock_dir, "mimi-cs.XXXXXX", "a.sock"),
-        os.path.join(os.path.realpath(sock_dir), "mimi-cs.XXXXXX", "a.sock"),
+        os.path.join(sock_dir, sample_leaf, "a.sock"),
+        os.path.join(os.path.realpath(sock_dir), sample_leaf, "a.sock"),
     ]
     for p in probes:
         n = len(p.encode("utf-8"))
@@ -166,23 +321,6 @@ def preflight_binary(bin_path: str) -> tuple[str, str, int, str]:
     return real, head.hex(), size, sha256_file(real)
 
 
-def kill_pg(run_pgid: int) -> None:
-    if run_pgid > 0 and run_pgid != MY_PGID:
-        try:
-            os.killpg(run_pgid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-
-def wait_reap(proc: subprocess.Popen, run_pgid: int) -> None:
-    if proc.poll() is None:
-        kill_pg(run_pgid)
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            pass
-
-
 def pid_gone(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -191,6 +329,16 @@ def pid_gone(pid: int) -> bool:
         return True
     except PermissionError:
         return False
+
+
+def wait_pids_gone(pids: list[int], timeout_s: float = 1.0) -> bool:
+    dl = time.monotonic_ns() + int(timeout_s * 1e9)
+    while True:
+        if all(pid_gone(pid) for pid in pids):
+            return True
+        if time.monotonic_ns() >= dl:
+            return False
+        time.sleep(0.01)
 
 
 def find_adapter_pid(wrapper_pid: int, run_pgid: int, wrapped: bool, deadline_ns: int) -> int:
@@ -244,71 +392,6 @@ def parse_rss(tool: str, text: str) -> tuple[int, int | None]:
     return rss, fp
 
 
-def run_self_test_cleanup() -> None:
-    tool, prefix = rss_prefix()
-    # 1) 快速退出 CLI 自然退出 RSS 正例（不查 ps，避免竞态）
-    cli_dir = tempfile.mkdtemp(prefix="mimi-st-cli.")
-    try:
-        out_f, err_f = os.path.join(cli_dir, "out"), os.path.join(cli_dir, "err")
-        with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
-            p = subprocess.Popen(
-                prefix + [sys.executable, "-c", "pass"],
-                cwd=cli_dir, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=True,
-            )
-            try:
-                rc = p.wait(timeout=5.0)
-            finally:
-                wait_reap(p, p.pid)
-        if rc != 0:
-            fail("RSS_PARSE_FAILED", f"自检 CLI 退出码 {rc}", 1)
-        rss, _ = parse_rss(tool, Path(err_f).read_text(encoding="utf-8", errors="replace"))
-    finally:
-        shutil.rmtree(cli_dir, ignore_errors=True)
-    if os.path.exists(cli_dir):
-        fail("SHUTDOWN_TIMEOUT", "自检 CLI 临时目录未清理", 1)
-
-    # 2) 直接通道与 time 包装器通道：忽略 SIGTERM 子进程超时 killpg 回收
-    stub = (
-        "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-        "sys.stdout.write('R\\n'); sys.stdout.flush(); time.sleep(30)"
-    )
-    for label, wrapped in (("direct", False), ("wrapper", True)):
-        td = tempfile.mkdtemp(prefix=f"mimi-st-{label}.")
-        wrapper_pid = adapter_pid = -1
-        try:
-            out_f, err_f = os.path.join(td, "out"), os.path.join(td, "err")
-            with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
-                cmd = (prefix if wrapped else []) + [sys.executable, "-c", stub]
-                p = subprocess.Popen(cmd, cwd=td, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=True)
-                wrapper_pid = run_pgid = p.pid
-                try:
-                    dl = time.monotonic_ns() + 3_000_000_000
-                    while os.path.getsize(out_f) == 0:
-                        if time.monotonic_ns() >= dl or p.poll() is not None:
-                            fail("SHUTDOWN_TIMEOUT", f"自检 {label} 子进程未就绪", 1)
-                        time.sleep(0.01)
-                    adapter_pid = find_adapter_pid(wrapper_pid, run_pgid, wrapped, time.monotonic_ns() + 2_000_000_000)
-                    os.kill(adapter_pid, signal.SIGTERM)
-                    try:
-                        p.wait(timeout=0.15)
-                        fail("SHUTDOWN_TIMEOUT", f"自检 {label} 未按预期触发 SIGTERM 超时", 1)
-                    except subprocess.TimeoutExpired:
-                        pass
-                    kill_pg(run_pgid)
-                    p.wait(timeout=2.0)
-                finally:
-                    wait_reap(p, run_pgid)
-        finally:
-            shutil.rmtree(td, ignore_errors=True)
-        for _ in range(50):
-            if pid_gone(wrapper_pid) and pid_gone(adapter_pid):
-                break
-            time.sleep(0.01)
-        if not (pid_gone(wrapper_pid) and pid_gone(adapter_pid)) or os.getpgrp() != MY_PGID or os.path.exists(td):
-            fail("SHUTDOWN_TIMEOUT", f"自检 {label} 进程组或临时目录清理失败", 1)
-    sys.stdout.write(f"SELF_TEST_CLEANUP_OK tool={tool} cli_rss_bytes={rss} direct=ok wrapper=ok\n")
-
-
 def make_sandbox_env(key: str, sandbox: str) -> tuple[dict[str, str], str]:
     home, tmp, state = (os.path.join(sandbox, d) for d in ("home", "tmp", "state"))
     for d in (home, tmp, state):
@@ -358,41 +441,47 @@ def verify_cli_output(key: str, mode: str, text: str, exp_name: str, exp_ver: st
 
 def run_cli_once(key: str, mode: str, real_bin: str, exp_name: str, exp_ver: str, timeout_ms: int, with_rss: bool):
     tool, prefix = rss_prefix()
-    sandbox = tempfile.mkdtemp(prefix=f"mimi-sb-{key}-{mode}.")
+    sandbox: str | None = None
     try:
+        sandbox = mk_tracked_dir(prefix=f"mimi-sb-{key}-{mode}.")
         env, _ = make_sandbox_env(key, sandbox)
         out_f, err_f = os.path.join(sandbox, "out.log"), os.path.join(sandbox, "err.log")
         cmd = (prefix if with_rss else []) + [real_bin, f"--{mode}"]
+        p: subprocess.Popen | None = None
+        pg = -1
         t0 = time.monotonic_ns()
-        with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
-            p = subprocess.Popen(cmd, cwd=sandbox, env=env, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=True)
-            try:
-                try:
-                    rc = p.wait(timeout=timeout_ms / 1000.0)
-                except subprocess.TimeoutExpired:
-                    wait_reap(p, p.pid)
-                    fail("SHUTDOWN_TIMEOUT", f"{key} --{mode} 执行超时", 1)
-            finally:
-                wait_reap(p, p.pid)
-        out_text = Path(out_f).read_text(encoding="utf-8", errors="replace")
-        t1 = time.monotonic_ns()
+        try:
+            with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
+                p = subprocess.Popen(cmd, cwd=sandbox, env=env, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=True)
+                pg = p.pid
+                register_pg(pg)
+                rc, timed_out = wait_blocking_with_watchdog(p, pg, timeout_ms / 1000.0)
+            out_text = Path(out_f).read_text(encoding="utf-8", errors="replace")
+            t1 = time.monotonic_ns()
+        finally:
+            if pg > 0:
+                wait_reap(p, pg)
+        if timed_out:
+            fail("SHUTDOWN_TIMEOUT", f"{key} --{mode} 执行超时", 1)
         if rc != 0:
             fail("BINARY_STUB_REJECTED", f"{key} --{mode} 退出码 {rc}", 1)
         cnt = verify_cli_output(key, mode, out_text, exp_name, exp_ver)
         rss_pair = parse_rss(tool, Path(err_f).read_text(encoding="utf-8", errors="replace")) if with_rss else None
         return max(t1 - t0, 1) / 1e6, cnt, rss_pair
     finally:
-        shutil.rmtree(sandbox, ignore_errors=True)
+        rm_tracked_dir(sandbox)
 
 
 def run_socket_once(key: str, real_bin: str, exp_name: str, exp_ver: str, cfg: dict, with_rss: bool):
     tool, prefix = rss_prefix()
-    sandbox = tempfile.mkdtemp(prefix=f"mimi-sb-{key}-sock.")
-    sock_dir = tempfile.mkdtemp(prefix="mimi-cs.", dir=cfg["socket_dir"])
-    sock_path = os.path.join(sock_dir, "a.sock")
-    check_socket_limit(cfg["socket_dir"], sock_path)
-    cli_sock = None
+    sandbox: str | None = None
+    sock_dir: str | None = None
+    cli_sock: socket.socket | None = None
     try:
+        sandbox = mk_tracked_dir(prefix=f"mimi-sb-{key}-sock.")
+        sock_dir = mk_tracked_dir(prefix=SOCKET_DIR_PREFIX, parent=cfg["socket_dir"])
+        sock_path = os.path.join(sock_dir, "a.sock")
+        check_socket_limit(cfg["socket_dir"], sock_path)
         env, state_dir = make_sandbox_env(key, sandbox)
         out_f, err_f = os.path.join(sandbox, "out.log"), os.path.join(sandbox, "err.log")
         cmd = (prefix if with_rss else []) + [real_bin, "--socket", sock_path]
@@ -401,6 +490,7 @@ def run_socket_once(key: str, real_bin: str, exp_name: str, exp_ver: str, cfg: d
         with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
             p = subprocess.Popen(cmd, cwd=sandbox, env=env, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=True)
             wrapper_pid = run_pgid = p.pid
+            register_pg(run_pgid)
             try:
                 while True:
                     if p.poll() is not None:
@@ -470,10 +560,8 @@ def run_socket_once(key: str, real_bin: str, exp_name: str, exp_ver: str, cfg: d
                 cli_sock.close(); cli_sock = None
                 adapter_pid = find_adapter_pid(wrapper_pid, run_pgid, with_rss, time.monotonic_ns() + 1_000_000_000)
                 os.kill(adapter_pid, signal.SIGTERM)
-                try:
-                    rc = p.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
-                    wait_reap(p, run_pgid)
+                rc, timed_out = wait_blocking_with_watchdog(p, run_pgid, 2.0)
+                if timed_out:
                     fail("SHUTDOWN_TIMEOUT", f"{key} SIGTERM 关闭超时", 1)
                 if rc != 0:
                     fail("SHUTDOWN_TIMEOUT", f"{key} SIGTERM 非零退出 rc={rc}", 1)
@@ -485,13 +573,252 @@ def run_socket_once(key: str, real_bin: str, exp_name: str, exp_ver: str, cfg: d
         rss_pair = parse_rss(tool, Path(err_f).read_text(encoding="utf-8", errors="replace")) if with_rss else None
         return max(t_sock - t0, 1) / 1e6, max(t_init - t0, 1) / 1e6, rss_pair
     finally:
-        shutil.rmtree(sock_dir, ignore_errors=True)
-        shutil.rmtree(sandbox, ignore_errors=True)
+        rm_tracked_dir(sock_dir)
+        rm_tracked_dir(sandbox)
 
 
 def nrank(vals: list, p: int):
     s = sorted(vals)
     return s[max(0, min(len(s) - 1, math.ceil((p / 100.0) * len(s)) - 1))]
+
+
+def run_self_test_cleanup() -> None:
+    tool, prefix = rss_prefix()
+    # 1) 快速退出 CLI 自然退出 RSS 正例（阻塞 waitpid，不查 ps）
+    cli_dir = mk_tracked_dir(prefix="mimi-st-cli.")
+    try:
+        out_f, err_f = os.path.join(cli_dir, "out"), os.path.join(cli_dir, "err")
+        with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
+            p = subprocess.Popen(prefix + [sys.executable, "-c", "pass"], cwd=cli_dir, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=True)
+            register_pg(p.pid)
+            try:
+                rc, timed_out = wait_blocking_with_watchdog(p, p.pid, 5.0)
+            finally:
+                wait_reap(p, p.pid)
+        if timed_out or rc != 0:
+            fail("RSS_PARSE_FAILED", f"自检 CLI 异常 rc={rc} timed_out={timed_out}", 1)
+        rss, _ = parse_rss(tool, Path(err_f).read_text(encoding="utf-8", errors="replace"))
+    finally:
+        rm_tracked_dir(cli_dir)
+    if os.path.exists(cli_dir):
+        fail("SHUTDOWN_TIMEOUT", "自检 CLI 临时目录未清理", 1)
+
+    # 2) 直接通道与 time 包装器通道：忽略 SIGTERM 子进程超时 killpg 回收
+    stub = (
+        "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "sys.stdout.write('R\\n'); sys.stdout.flush(); time.sleep(30)"
+    )
+    for label, wrapped in (("direct", False), ("wrapper", True)):
+        td = mk_tracked_dir(prefix=f"mimi-st-{label}.")
+        wrapper_pid = adapter_pid = -1
+        try:
+            out_f, err_f = os.path.join(td, "out"), os.path.join(td, "err")
+            with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
+                cmd = (prefix if wrapped else []) + [sys.executable, "-c", stub]
+                p = subprocess.Popen(cmd, cwd=td, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=True)
+                wrapper_pid = run_pgid = p.pid
+                register_pg(run_pgid)
+                try:
+                    dl = time.monotonic_ns() + 3_000_000_000
+                    while os.path.getsize(out_f) == 0:
+                        if time.monotonic_ns() >= dl or p.poll() is not None:
+                            fail("SHUTDOWN_TIMEOUT", f"自检 {label} 子进程未就绪", 1)
+                        time.sleep(0.01)
+                    adapter_pid = find_adapter_pid(wrapper_pid, run_pgid, wrapped, time.monotonic_ns() + 2_000_000_000)
+                    os.kill(adapter_pid, signal.SIGTERM)
+                    _, timed_out = wait_blocking_with_watchdog(p, run_pgid, 0.15)
+                    if not timed_out:
+                        fail("SHUTDOWN_TIMEOUT", f"自检 {label} 未按预期触发 SIGTERM 超时", 1)
+                finally:
+                    wait_reap(p, run_pgid)
+        finally:
+            rm_tracked_dir(td)
+        if not wait_pids_gone([wrapper_pid, adapter_pid]) or os.getpgrp() != MY_PGID or os.path.exists(td):
+            fail("SHUTDOWN_TIMEOUT", f"自检 {label} 进程组或临时目录清理失败", 1)
+
+    # 3) 组长先退出但同组孙进程存活：wait_reap 必须仍回收整组（P2-4）
+    ld = mk_tracked_dir(prefix="mimi-st-leader.")
+    gc_pid = -1
+    try:
+        pid_file = os.path.join(ld, "gc.pid")
+        leader_code = (
+            "import os, pathlib, subprocess, sys; "
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], stdin=subprocess.DEVNULL); "
+            "pathlib.Path(sys.argv[1]).write_text(str(c.pid)); os._exit(0)"
+        )
+        p = subprocess.Popen([sys.executable, "-c", leader_code, pid_file], cwd=ld, stdin=subprocess.DEVNULL, start_new_session=True)
+        run_pgid = p.pid
+        register_pg(run_pgid)
+        try:
+            rc = p.wait()
+            if rc != 0 or not os.path.isfile(pid_file):
+                fail("SHUTDOWN_TIMEOUT", "自检 leader-exit 未写出孙进程 PID", 1)
+            gc_pid = int(Path(pid_file).read_text().strip())
+            if pid_gone(gc_pid):
+                fail("SHUTDOWN_TIMEOUT", "自检 leader-exit 孙进程在 wait_reap 前已退出", 1)
+        finally:
+            wait_reap(p, run_pgid)
+    finally:
+        rm_tracked_dir(ld)
+    if not wait_pids_gone([gc_pid]) or os.getpgrp() != MY_PGID or os.path.exists(ld):
+        fail("SHUTDOWN_TIMEOUT", "自检 leader-exit 孙进程未被回收", 1)
+
+    # 4) 构建/归档通道后代进程组超时回收（P2-4）
+    bd = mk_tracked_dir(prefix="mimi-st-build.")
+    bg_pid = -1
+    try:
+        pid_file = os.path.join(bd, "bg.pid")
+        b_code = (
+            "import pathlib, subprocess, sys, time; "
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], stdin=subprocess.DEVNULL); "
+            "pathlib.Path(sys.argv[1]).write_text(str(c.pid)); time.sleep(30)"
+        )
+        buf = io.StringIO()
+        try:
+            with redirect_stderr(buf):
+                run_pg_cmd([sys.executable, "-c", b_code, pid_file], bd, 0.25, "selftest-build", stdout_target=subprocess.DEVNULL)
+            fail("SHUTDOWN_TIMEOUT", "自检 build-pg 未触发超时", 1)
+        except SystemExit as exc:
+            if exc.code != 1 or "ERROR_CODE=BUILD_TIMEOUT" not in buf.getvalue():
+                fail("SHUTDOWN_TIMEOUT", f"自检 build-pg 错误码异常: {exc.code} {buf.getvalue()}", 1)
+        if os.path.isfile(pid_file):
+            bg_pid = int(Path(pid_file).read_text().strip())
+    finally:
+        rm_tracked_dir(bd)
+    if (bg_pid > 0 and not wait_pids_gone([bg_pid])) or os.path.exists(bd):
+        fail("SHUTDOWN_TIMEOUT", "自检 build-pg 后代进程未被回收", 1)
+
+    # 5) 预检 100 B（旧 6 字符模板）、实际 102 B（8 字符 mkdtemp）边界回归：确认预检拒绝且两个临时目录均回收（P2-4）
+    boundary_root = mk_tracked_dir(prefix="mimi-st-b100.", parent="/tmp")
+    iso_tmp = mk_tracked_dir(prefix="mimi-st-tmp.", parent="/tmp")
+    old_tmpdir = tempfile.tempdir
+    try:
+        real_root = os.path.realpath(boundary_root)
+        # 使 len(real_base + "/mimi-cs.XXXXXX/a.sock") == 100 => 实际 8 字符 mkdtemp 为 102 B
+        old_suffix_len = len("/mimi-cs.XXXXXX/a.sock")
+        need_pad = SOCKET_LIMIT - old_suffix_len - len(real_root) - 1
+        base = os.path.join(boundary_root, "p" * need_pad)
+        os.makedirs(base, exist_ok=True)
+        assert len(os.path.join(os.path.realpath(base), "mimi-cs.XXXXXX", "a.sock").encode("utf-8")) == 100
+        assert len(os.path.join(os.path.realpath(base), f"{SOCKET_DIR_PREFIX}{'X' * MKDTEMP_RANDOM_LEN}", "a.sock").encode("utf-8")) == 102
+        err_pre = io.StringIO()
+        try:
+            with redirect_stderr(err_pre):
+                check_socket_limit(base)
+            fail("SOCKET_PATH_TOO_LONG", "自检 100B->102B 新预检未拒绝", 1)
+        except SystemExit as exc:
+            if exc.code != 2 or "ERROR_CODE=SOCKET_PATH_TOO_LONG" not in err_pre.getvalue():
+                fail("SHUTDOWN_TIMEOUT", "自检 100B->102B 预检错误码异常", 1)
+        # 绕过外层预检直接调用 run_socket_once，验证实际 102 B 触发失败后 sandbox 与 sock_dir 两个临时目录均被回收
+        tempfile.tempdir = iso_tmp
+        err_run = io.StringIO()
+        try:
+            with redirect_stderr(err_run):
+                run_socket_once("claude", "/usr/bin/false", "mimi-claude-adapter", "0.3.0", {"socket_dir": base, "timeout_ms": 500, "rpc_timeout_ms": 500, "poll_ms": 1.0}, False)
+            fail("SOCKET_PATH_TOO_LONG", "自检 run_socket_once 102B 未拒绝", 1)
+        except SystemExit as exc:
+            if exc.code != 2 or "ERROR_CODE=SOCKET_PATH_TOO_LONG" not in err_run.getvalue():
+                fail("SHUTDOWN_TIMEOUT", "自检 run_socket_once 102B 错误码异常", 1)
+        finally:
+            tempfile.tempdir = old_tmpdir
+        if os.listdir(base) or os.listdir(iso_tmp):
+            fail("SHUTDOWN_TIMEOUT", f"自检 100B->102B 残留临时目录 sock={os.listdir(base)} sb={os.listdir(iso_tmp)}", 1)
+    finally:
+        tempfile.tempdir = old_tmpdir
+        rm_tracked_dir(iso_tmp)
+        rm_tracked_dir(boundary_root)
+
+    # 6) 40 ms 受控子进程 CLI 计时偏差对照自检（P2-5：无轮询阻塞 waitpid vs 限时 wait）
+    # 使用系统级 CLOCK_MONOTONIC（Python 3.9 macOS 的 time.monotonic_ns 相对各进程启动归零，不可跨进程相减）
+    td_tm = mk_tracked_dir(prefix="mimi-st-time.")
+    try:
+        out_f, err_f = os.path.join(td_tm, "out"), os.path.join(td_tm, "err")
+        child_40 = "import sys, time; time.sleep(0.04); sys.stdout.write(str(time.clock_gettime_ns(time.CLOCK_MONOTONIC))); sys.stdout.flush()"
+        blocking_lags: list[float] = []
+        poll_lags: list[float] = []
+        sleep_cmd = shutil.which("sleep", path="/bin:/usr/bin")
+        sleep40_ms: list[float] = []
+        for idx in range(6):  # 第 0 轮预热
+            p: subprocess.Popen | None = None
+            pg = -1
+            try:
+                with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
+                    p = subprocess.Popen([sys.executable, "-c", child_40], cwd=td_tm, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=True)
+                    pg = p.pid; register_pg(pg)
+                    rc, timed_out = wait_blocking_with_watchdog(p, pg, 5.0)
+                child_ns = int(Path(out_f).read_text().strip())
+                t1 = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            finally:
+                if pg > 0:
+                    wait_reap(p, pg)
+            if timed_out or rc != 0:
+                fail("SHUTDOWN_TIMEOUT", "自检 40ms CLI 子进程异常", 1)
+            if idx >= 1:
+                blocking_lags.append((t1 - child_ns) / 1e6)
+            if sleep_cmd:
+                ps: subprocess.Popen | None = None
+                pgs = -1
+                ts0 = time.monotonic_ns()
+                try:
+                    with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
+                        ps = subprocess.Popen([sleep_cmd, "0.04"], cwd=td_tm, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=True)
+                        pgs = ps.pid; register_pg(pgs)
+                        rc_s, to_s = wait_blocking_with_watchdog(ps, pgs, 5.0)
+                    ts1 = time.monotonic_ns()
+                finally:
+                    if pgs > 0:
+                        wait_reap(ps, pgs)
+                if not to_s and rc_s == 0 and idx >= 1:
+                    sleep40_ms.append((ts1 - ts0) / 1e6)
+        sleep40_poll_ms: list[float] = []
+        for _ in range(3):
+            pp: subprocess.Popen | None = None
+            pgp = -1
+            try:
+                with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
+                    pp = subprocess.Popen([sys.executable, "-c", child_40], cwd=td_tm, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=True)
+                    pgp = pp.pid; register_pg(pgp)
+                    pp.wait(timeout=5.0)
+                child_ns = int(Path(out_f).read_text().strip())
+                t1 = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            finally:
+                if pgp > 0:
+                    wait_reap(pp, pgp)
+            poll_lags.append((t1 - child_ns) / 1e6)
+            if sleep_cmd:
+                ps2: subprocess.Popen | None = None
+                pgs2 = -1
+                tp0 = time.monotonic_ns()
+                try:
+                    with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
+                        ps2 = subprocess.Popen([sleep_cmd, "0.04"], cwd=td_tm, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, start_new_session=True)
+                        pgs2 = ps2.pid; register_pg(pgs2)
+                        ps2.wait(timeout=5.0)
+                    tp1 = time.monotonic_ns()
+                finally:
+                    if pgs2 > 0:
+                        wait_reap(ps2, pgs2)
+                sleep40_poll_ms.append((tp1 - tp0) / 1e6)
+        blk_med = nrank(blocking_lags, 50)
+        pol_med = nrank(poll_lags, 50)
+        if blk_med < 0 or blk_med >= 10.0:
+            fail("SHUTDOWN_TIMEOUT", f"自检 40ms 阻塞 wait 唤醒偏差过大: {blk_med:.2f}ms", 1)
+        slp_str = ""
+        if sleep40_ms:
+            slp_med = nrank(sleep40_ms, 50)
+            if slp_med < 35.0 or slp_med > 75.0:
+                fail("SHUTDOWN_TIMEOUT", f"自检 sleep 40ms 中位耗时越界: {slp_med:.2f}ms", 1)
+            slp_str = f" sleep40_blocking_med_ms={slp_med:.2f}"
+            if sleep40_poll_ms:
+                slp_str += f" sleep40_poll_med_ms={nrank(sleep40_poll_ms, 50):.2f}"
+    finally:
+        rm_tracked_dir(td_tm)
+
+    sys.stdout.write(
+        f"SELF_TEST_CLEANUP_OK tool={tool} cli_rss_bytes={rss} direct=ok wrapper=ok "
+        f"leader_exit=ok build_pg=ok boundary_100_102=ok "
+        f"cli40_blocking_lag_ms={blk_med:.2f} cli40_poll_lag_ms={pol_med:.2f}{slp_str}\n"
+    )
 
 
 def summarize_ms(warm: list[float], samp: list[float]) -> dict:
@@ -511,9 +838,27 @@ def summarize_rss(vals: list[int]) -> dict:
 
 
 def git_state(root_dir: str) -> tuple[str, bool]:
-    sha = subprocess.check_output(["git", "-C", root_dir, "rev-parse", "HEAD"], text=True).strip()
+    sha = subprocess.check_output(["git", "-C", root_dir, "rev-parse", "--verify", "HEAD"], text=True).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        fail("INVALID_ARGS", "无法解析 40 位 git HEAD SHA", 2)
     dirty = bool(subprocess.check_output(["git", "-C", root_dir, "status", "--porcelain"], text=True).strip())
     return sha, dirty
+
+
+def read_meta_from_dir(bridge_dir: str) -> tuple[str, str, str]:
+    pkg_ver = json.loads(Path(bridge_dir, "package.json").read_text(encoding="utf-8"))["version"]
+    bun_pin = Path(bridge_dir, ".bun-version").read_text(encoding="utf-8").strip()
+    lock_sha = sha256_file(os.path.join(bridge_dir, "bun.lock"))
+    return pkg_ver, bun_pin, lock_sha
+
+
+def read_meta_from_commit(root_dir: str, sha: str, dir_name: str) -> tuple[str, str, str]:
+    def show(rel: str) -> bytes:
+        return subprocess.check_output(["git", "-C", root_dir, "show", f"{sha}:bridges/{dir_name}/{rel}"])
+    pkg_ver = json.loads(show("package.json").decode("utf-8"))["version"]
+    bun_pin = show(".bun-version").decode("utf-8").strip()
+    lock_sha = sha256_bytes(show("bun.lock"))
+    return pkg_ver, bun_pin, lock_sha
 
 
 def check_reuse_meta(bin_path: str, meta_path: str, expected: dict) -> None:
@@ -551,7 +896,8 @@ def main() -> None:
         fail("INVALID_ARGS", "不支持的操作系统或 CPU 架构", 2)
     build_target = f"bun-{t_os}-{t_arch}"
     selected = ["claude", "agy"] if cfg["adapter"] == "all" else [cfg["adapter"]]
-    is_official = not (cfg["reuse"] or cfg["allow_dirty"] or cfg["claude_bin"] or cfg["agy_bin"])
+    is_isolated_clean = not (cfg["reuse"] or cfg["allow_dirty"] or cfg["claude_bin"] or cfg["agy_bin"])
+    use_commit_snapshot = is_isolated_clean or (not dirty_before)
 
     # 显式诊断路径提前做只读前置校验（零启动、不依赖编译）
     for k in selected:
@@ -559,19 +905,20 @@ def main() -> None:
         if p:
             preflight_binary(p)
 
-    bun_bin = shutil.which("bun")
-    if not bun_bin:
+    # 解析一次 Bun 的绝对真实路径并全程复用（P2-3）
+    bun_raw = shutil.which("bun")
+    if not bun_raw:
         fail("BUN_VERSION_MISMATCH", "PATH 中未找到 bun", 2)
+    bun_bin = os.path.realpath(bun_raw)
+    if not os.path.isfile(bun_bin) or not os.access(bun_bin, os.X_OK):
+        fail("BUN_VERSION_MISMATCH", "解析后的 bun 不是可执行普通文件", 2)
     bun_ver = subprocess.check_output([bun_bin, "--version"], text=True).strip()
     bun_rev = subprocess.check_output([bun_bin, "--revision"], text=True).strip()
-    pins = {k: Path(root_dir, "bridges", ADAPTER_META[k][0], ".bun-version").read_text(encoding="utf-8").strip() for k in ("claude", "agy")}
-    if is_official and (bun_ver != pins["claude"] or bun_ver != pins["agy"]):
-        fail("BUN_VERSION_MISMATCH", f"Bun 版本 {bun_ver} 与锁定版本不一致", 2)
 
     cache_root = subprocess.check_output(["bash", os.path.join(root_dir, "scripts", "development-cache-path.sh"), "adapter-bench"], text=True).strip()
     os.makedirs(os.path.join(cache_root, "runs"), exist_ok=True)
     run_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_dir = tempfile.mkdtemp(prefix=f"run-{run_tag}-{os.getpid()}.", dir=os.path.join(cache_root, "runs"))
+    run_dir = mk_tracked_dir(prefix=f"run-{run_tag}-{os.getpid()}.", parent=os.path.join(cache_root, "runs"))
     src_ready = False
 
     def prepare_src() -> str:
@@ -580,15 +927,48 @@ def main() -> None:
         if not src_ready:
             os.makedirs(src_dir, exist_ok=True)
             paths = ["bridges/appserver-kit", "bridges/claude-sdk", "bridges/agy-acp"]
-            if is_official or not dirty_before:
-                cmd = ["git", "-C", root_dir, "archive", "--format=tar", "HEAD", *paths]
+            if use_commit_snapshot:
+                # 固定使用采样前解析的 sha_before 归档，杜绝并发切换 HEAD 漂移（P2-3）
+                cmd = ["git", "-C", root_dir, "archive", "--format=tar", sha_before, *paths]
             else:
                 cmd = ["tar", "-C", root_dir, "--exclude=node_modules", "--exclude=dist", "-cf", "-", *paths]
-            p1 = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-            p2 = subprocess.Popen(["tar", "-x", "-C", src_dir], stdin=p1.stdout)
-            p1.stdout.close()
-            if p2.wait() != 0 or p1.wait() != 0:
-                fail("INVALID_ARGS", "导出构建源码快照失败", 1)
+            p1: subprocess.Popen | None = None
+            p2: subprocess.Popen | None = None
+            pg1 = pg2 = -1
+            done = False
+            timed_out = False
+            lock = threading.Lock()
+            def _abort_pipe() -> None:
+                nonlocal timed_out
+                with lock:
+                    if done:
+                        return
+                    timed_out = True
+                if pg1 > 0: kill_pg(pg1)
+                if pg2 > 0: kill_pg(pg2)
+            timer = threading.Timer(ARCHIVE_TIMEOUT_S, _abort_pipe)
+            timer.daemon = True
+            try:
+                p1 = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, start_new_session=True)
+                pg1 = p1.pid; register_pg(pg1)
+                p2 = subprocess.Popen(["tar", "-x", "-C", src_dir], stdin=p1.stdout, start_new_session=True)
+                pg2 = p2.pid; register_pg(pg2)
+                assert p1.stdout is not None
+                p1.stdout.close()
+                timer.start()
+                rc2 = p2.wait()
+                rc1 = p1.wait()
+            finally:
+                with lock:
+                    done = True
+                timer.cancel()
+                if p1 is not None and p1.stdout is not None and not p1.stdout.closed:
+                    try: p1.stdout.close()
+                    except OSError: pass
+                if pg2 > 0: wait_reap(p2, pg2)
+                if pg1 > 0: wait_reap(p1, pg1)
+            if timed_out or rc2 != 0 or rc1 != 0:
+                fail("BUILD_FAILED", f"导出构建源码快照失败 (timeout={timed_out}, rc1={rc1}, rc2={rc2})", 1)
             src_ready = True
         return src_dir
 
@@ -596,21 +976,38 @@ def main() -> None:
         src_dir = prepare_src()
         cwd = os.path.join(src_dir, "bridges", dir_name)
         t0 = time.monotonic_ns()
-        subprocess.run([bun_bin, "install", "--frozen-lockfile", "--omit", "optional"], cwd=cwd, stdout=sys.stderr, check=True)
-        subprocess.run([bun_bin, "build", "--compile", "--minify", f"--target={build_target}", "src/main.ts", "--outfile", out_bin], cwd=cwd, stdout=sys.stderr, check=True)
+        run_pg_cmd([bun_bin, "install", "--frozen-lockfile", "--omit", "optional"], cwd, BUILD_TIMEOUT_S, f"{dir_name} bun install")
+        run_pg_cmd([bun_bin, "build", "--compile", "--minify", f"--target={build_target}", "src/main.ts", "--outfile", out_bin], cwd, BUILD_TIMEOUT_S, f"{dir_name} bun build")
         return max(time.monotonic_ns() - t0, 1) / 1e6
 
     try:
         os.makedirs(os.path.join(run_dir, "bin"), exist_ok=True)
+        # 干净独立构建提前导出 sha_before 快照，所有元数据均从同一快照读取（P2-3）
+        if is_isolated_clean:
+            snap_root = prepare_src()
+            snap_meta = {k: read_meta_from_dir(os.path.join(snap_root, "bridges", ADAPTER_META[k][0])) for k in ("claude", "agy")}
+            if bun_ver != snap_meta["claude"][1] or bun_ver != snap_meta["agy"][1]:
+                fail("BUN_VERSION_MISMATCH", f"Bun 版本 {bun_ver} 与提交 {sha_before[:12]} 锁定版本不一致", 2)
+        elif use_commit_snapshot:
+            snap_meta = {k: read_meta_from_commit(root_dir, sha_before, ADAPTER_META[k][0]) for k in ("claude", "agy")}
+        else:
+            snap_meta = {k: read_meta_from_dir(os.path.join(root_dir, "bridges", ADAPTER_META[k][0])) for k in ("claude", "agy")}
+
         tool, _ = rss_prefix()
         adapters_out = {}
-        derived_eligible = (not dirty_before) and (len(selected) == 2)
+        # 正式资格与 verify-bench.ts 严格对齐：Darwin + bsd_time_l + 正式采样规模 10/1/3 + 双适配器 + 干净（P2-1）
+        derived_eligible = (
+            (not dirty_before)
+            and platform.system() == "Darwin" and tool == "bsd_time_l"
+            and cfg["runs"] == OFFICIAL_RUNS
+            and cfg["warmup"] == OFFICIAL_WARMUP
+            and cfg["rss_runs"] == OFFICIAL_RSS_RUNS
+            and len(selected) == 2
+        )
         for k in selected:
             dir_name, bin_name, _ = ADAPTER_META[k]
             exp_bin = cfg[f"{k}_bin"]
-            wt_bridge = os.path.join(root_dir, "bridges", dir_name)
-            pkg_ver = json.loads(Path(wt_bridge, "package.json").read_text(encoding="utf-8"))["version"]
-            lock_sha = sha256_file(os.path.join(wt_bridge, "bun.lock"))
+            pkg_ver, pin_ver, lock_sha = snap_meta[k]
             build_ms, reuse_verified = None, False
             if exp_bin:
                 final_bin, src_kind = exp_bin, "diagnostic_explicit_path"
@@ -628,6 +1025,9 @@ def main() -> None:
                     os.makedirs(cdir, exist_ok=True)
                     tmp_bin = os.path.join(run_dir, "bin", bin_name)
                     build_ms = build_one(dir_name, tmp_bin)
+                    # 统一从实际编译所用快照重读元数据，确保与编译产物同源
+                    pkg_ver, pin_ver, lock_sha = read_meta_from_dir(os.path.join(run_dir, "src", "bridges", dir_name))
+                    exp_meta["lockfileSha256"] = lock_sha
                     meta_doc = {**exp_meta, "binarySha256": sha256_file(tmp_bin)}
                     os.replace(tmp_bin, cbin)
                     tmp_meta = f"{cmeta}.tmp.{os.getpid()}"
@@ -638,12 +1038,10 @@ def main() -> None:
             else:
                 final_bin = os.path.join(run_dir, "bin", bin_name)
                 build_ms = build_one(dir_name, final_bin)
-                snap_bridge = os.path.join(run_dir, "src", "bridges", dir_name)
-                pkg_ver = json.loads(Path(snap_bridge, "package.json").read_text(encoding="utf-8"))["version"]
-                lock_sha = sha256_file(os.path.join(snap_bridge, "bun.lock"))
+                pkg_ver, pin_ver, lock_sha = read_meta_from_dir(os.path.join(run_dir, "src", "bridges", dir_name))
                 disk_state = "post_build_warm_page_cache"
-                src_kind = "compiled_isolated_run" if is_official else "compiled_smoke_dirty"
-                label = f"{'isolated-run' if is_official else 'isolated-smoke'}:{bin_name}"
+                src_kind = "compiled_isolated_run" if is_isolated_clean else "compiled_smoke_dirty"
+                label = f"{'isolated-run' if is_isolated_clean else 'isolated-smoke'}:{bin_name}"
 
             real_bin, magic_hex, size_b, sha_bin_before = preflight_binary(final_bin)
             warm, runs, rss_runs = cfg["warmup"], cfg["runs"], cfg["rss_runs"]
@@ -672,10 +1070,10 @@ def main() -> None:
             sha_bin_after = sha256_file(real_bin)
             if sha_bin_before != sha_bin_after:
                 fail("SHA_DRIFT", f"{k} 采样期间二进制 SHA-256 漂移", 1)
-            bun_match = bun_ver == pins[k]
+            bun_match = bun_ver == pin_ver
             adapters_out[k] = {
                 "name": bin_name, "version": pkg_ver, "expectedVersion": pkg_ver, "versionMatchesPackageJson": True,
-                "bunVersionPinned": pins[k], "bunVersionMatchesPinned": bun_match, "bunRevision": bun_rev,
+                "bunVersionPinned": pin_ver, "bunVersionMatchesPinned": bun_match, "bunRevision": bun_rev,
                 "buildTarget": build_target, "lockfileSha256": lock_sha, "binaryLabel": label, "source": src_kind,
                 "reuseVerified": reuse_verified, "diskCacheState": disk_state, "buildDurationMs": build_ms,
                 "binarySizeBytes": size_b, "sha256Before": sha_bin_before, "sha256After": sha_bin_after,
@@ -687,7 +1085,14 @@ def main() -> None:
                 "metrics": {"versionMs": summarize_ms(vw, vs), "capabilitiesMs": summarize_ms(cw, cs), "socketReadyMs": summarize_ms(skw, sks), "initializeReadyMs": summarize_ms(inw, ins)},
                 "memory": mem,
             }
-            derived_eligible = derived_eligible and src_kind == "compiled_isolated_run" and bun_match
+            derived_eligible = (
+                derived_eligible
+                and src_kind == "compiled_isolated_run"
+                and (not reuse_verified)
+                and disk_state == "post_build_warm_page_cache"
+                and (build_ms is not None and build_ms > 0)
+                and bun_match
+            )
 
         sha_after, dirty_after = git_state(root_dir)
         if sha_after != sha_before:
@@ -723,8 +1128,9 @@ def main() -> None:
             Path(cfg["json_out"]).write_text(out, encoding="utf-8")
         else:
             sys.stdout.write(out)
+            sys.stdout.flush()
     finally:
-        shutil.rmtree(run_dir, ignore_errors=True)
+        rm_tracked_dir(run_dir)
 
 
 main()

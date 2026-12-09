@@ -5,7 +5,7 @@
  */
 import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync, writeSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { notificationFrame, type OutboundFrame } from "../src/rpc/frames.ts";
@@ -530,13 +530,33 @@ function formatCompactJson(payload: unknown): string {
   )}\n`;
 }
 
+/** 同步循环写完整个 UTF-8 缓冲，避免严格失败立即退出时截断 >64 KiB 的管道 stdout。 */
+function writeAllSync(fd: number, text: string): void {
+  const buf = Buffer.from(text, "utf8");
+  let offset = 0;
+  while (offset < buf.length) {
+    try {
+      const written = writeSync(fd, buf, offset, buf.length - offset);
+      if (written <= 0) throw new Error(`short write to fd ${fd}`);
+      offset += written;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === "EAGAIN" || code === "EINTR" || code === "EWOULDBLOCK") {
+        Bun.sleepSync(1);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 function writeOut(jsonOut: string | undefined, payload: unknown): void {
   const serialized = formatCompactJson(payload);
   if (jsonOut) {
     mkdirSync(path.dirname(path.resolve(jsonOut)), { recursive: true });
     writeFileSync(jsonOut, serialized, "utf8");
   } else {
-    process.stdout.write(serialized);
+    writeAllSync(1, serialized);
   }
 }
 
@@ -645,12 +665,13 @@ function main(): void {
   // 严格模式失败时也先落盘完整合法原始数据，再退出 1。
   writeOut(opts.jsonOut, payload);
   if (opts.jsonOut) {
-    process.stdout.write(
+    writeAllSync(
+      1,
       `bench-ring: batches=${batches} samples=${samples} gate=[${gateBatches.join(",")}] allWithin15Pct=${exceededScenarios.length === 0}\n`,
     );
   }
   if ((opts.strictVariance || opts.selfTestGate) && exceededScenarios.length > 0) {
-    process.stderr.write(`ERROR_CODE=RING_VARIANCE_THRESHOLD_EXCEEDED exceeded=${exceededScenarios.join(",")}\n`);
+    writeAllSync(2, `ERROR_CODE=RING_VARIANCE_THRESHOLD_EXCEEDED exceeded=${exceededScenarios.join(",")}\n`);
     process.exit(1);
   }
 }
