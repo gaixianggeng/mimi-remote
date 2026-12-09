@@ -1190,6 +1190,7 @@ extension SessionStore {
         let orderedWorkspaces = (priorityWorkspace.map { [$0] } ?? [])
             + workspaces.filter { $0.id != priorityWorkspace?.id }
         var directoryPhaseSessionIDs: Set<SessionID> = []
+        var collectedDirectoryEntries: [SessionLibraryDirectoryBatchEntry] = []
         for workspace in orderedWorkspaces {
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !Task.isCancelled else { return }
@@ -1201,17 +1202,24 @@ extension SessionStore {
                 primaryRuntimeProvider: primaryRuntimeProvider,
                 client: client,
                 hostScope: hostScope,
-                generation: generation
+                generation: generation,
+                deferCommit: true
             )
             directoryPhaseSessionIDs.formUnion(outcome.fetchedSessionIDs)
+            collectedDirectoryEntries.append(contentsOf: outcome.collectedEntries)
             succeededRequestCount += outcome.succeededRequestCount
         }
         guard appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation, !Task.isCancelled else { return }
 
-        if succeededRequestCount > 0 {
-            settleInitialSessionLibrary(profileID: hostScope.profileID)
-        }
+        commitOrDeferSessionLibraryDirectoryBatch(
+            collectedDirectoryEntries,
+            hostScope: hostScope,
+            generation: generation,
+            consistency: consistency,
+            restartsFromFirst: authoritative,
+            settlesInitialLibraryProfileID: succeededRequestCount > 0 ? hostScope.profileID : nil
+        )
 
         // 再用最多 4 页、每页 50 条的有界全局发现补齐外部 Worktree。
         // agentd 返回的每一项都已经过项目、browse_root 与 git common-dir 裁剪；
@@ -1330,14 +1338,22 @@ extension SessionStore {
                 pendingRuntimes = continuingRuntimes
                 if round == 0, !pendingRuntimes.isEmpty {
                     // 首屏仅增加已确认的结果。删除旧会话仍在各渠道完整遍历后统一结算。
-                    publishControlledGlobalSessions(discoveredSessions, ids: discoveredSessionIDs)
+                    commitOrDeferControlledGlobalSessions(
+                        discoveredSessions,
+                        ids: discoveredSessionIDs,
+                        revokedSessionIDs: [],
+                        settledControlledGlobalIDs: nil,
+                        hostScope: hostScope,
+                        generation: generation
+                    )
                 }
                 round += 1
             }
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation,
                   !Task.isCancelled else { return }
-            publishControlledGlobalSessions(discoveredSessions, ids: discoveredSessionIDs)
+            var revokedSessionIDs: Set<SessionID> = []
+            var settledIDs: Set<SessionID>?
             if !completedRuntimes.isEmpty {
                 // 完整遍历是删除旧授权 ID 的唯一证据；分页上限、重复 cursor 或错误时
                 // 只合并本次已见项，避免把尚未扫到的外部 Worktree 从列表误删。
@@ -1357,46 +1373,22 @@ extension SessionStore {
                 }
                 // 全局发现资格仍撤销；本轮目录返回或主渠道复用的行继续按工作区展示。
                 // 目录补查前移后必须保留这份结果，不能再请求一次来恢复它。
-                let revokedSessionIDs = revokedGlobalSessionIDs.subtracting(directoryPhaseSessionIDs)
-                if !revokedSessionIDs.isEmpty {
-                    removeWorkspaceDirectorySessionIDs(Set(revokedSessionIDs))
-                    let retainedSessions = sessions.filter { !revokedSessionIDs.contains($0.id) }
-                    if retainedSessions != sessions {
-                        // 授权撤销与列表删除必须在同一轮完成。不能等待精确 cwd 刷新：
-                        // Host 可能没有工作区，外部 Worktree 也可能已经被删除。
-                        sessions = retainedSessions
-                    }
-                    // 远端搜索是独立于 canonical sessions 的增强缓存。若不同时清理，
-                    // 激活搜索后会把已撤权的外部 Worktree Thread 再投影回完整列表。
-                    let retainedRemoteSearchResults = remoteSessionSearchResults.filter {
-                        !revokedSessionIDs.contains($0.id)
-                    }
-                    if retainedRemoteSearchResults != remoteSessionSearchResults {
-                        remoteSessionSearchResults = retainedRemoteSearchResults
-                    }
-                    for sessionID in revokedSessionIDs {
-                        remoteSessionSearchSnippetByID.removeValue(forKey: sessionID)
-                    }
-                }
+                revokedSessionIDs = revokedGlobalSessionIDs.subtracting(directoryPhaseSessionIDs)
                 let retainedFromUnsettledRuntimes = controlledIDsBeforeTraversal
                     .subtracting(revokedGlobalSessionIDs)
-                let settledIDs = discoveredSessionIDs.union(retainedFromUnsettledRuntimes)
-                if controlledGlobalSessionIDs != settledIDs {
-                    controlledGlobalSessionIDs = settledIDs
-                }
+                settledIDs = discoveredSessionIDs.union(retainedFromUnsettledRuntimes)
             }
+            commitOrDeferControlledGlobalSessions(
+                discoveredSessions,
+                ids: discoveredSessionIDs,
+                revokedSessionIDs: revokedSessionIDs,
+                settledControlledGlobalIDs: settledIDs,
+                hostScope: hostScope,
+                generation: generation
+            )
         }
 
 
-    }
-
-    private func publishControlledGlobalSessions(_ discovered: [AgentSession], ids: Set<SessionID>) {
-        // 先发布授权 ID，再合并会话；工作区归属只沿用已被精确 cwd 查询确认的 identity。
-        let expandedIDs = controlledGlobalSessionIDs.union(ids)
-        if expandedIDs != controlledGlobalSessionIDs {
-            controlledGlobalSessionIDs = expandedIDs
-        }
-        mergeSessionPage(discovered.map(alignGlobalSessionToKnownDirectoryScope))
     }
 
     func isControlledGlobalDiscoveryUnavailable(_ error: Error) -> Bool {

@@ -571,6 +571,10 @@ final class SessionStore: ObservableObject {
     var sessionLibraryIndexRefreshJob: SessionLibraryIndexRefreshJob?
     /// 浏览工作区与已打开会话的项目不同；后台补齐只按当前 Host 的浏览来源排序。
     var sessionLibraryPriorityScope: WorkspaceDirectorySessionScopeKey?
+    /// 工作区横向分页是否处于活跃拖动/减速期（非 `@Published`，避免滚动起停触发全量广播）。
+    var isWorkspaceHorizontalScrollActive = false
+    /// 横向拖动期间暂缓落库的会话库目录与全局发现批次（停稳后按序提交，切 Host 时丢弃）。
+    var deferredSessionLibraryCommits: [DeferredSessionLibraryCommit] = []
     var sessionSearchTask: Task<Void, Never>?
     var sessionSearchLoadMoreTask: Task<Void, Never>?
     var sessionSearchGeneration = 0
