@@ -19,5 +19,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src", "test", "scripts", "../appserver-kit/src"]
+  "include": ["src", "test", "scripts", "../appserver-kit/src", "../appserver-kit/test", "../appserver-kit/scripts"]
 }
