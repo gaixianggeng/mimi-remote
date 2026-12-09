@@ -54,7 +54,7 @@ struct UnifiedWorkbenchShell: View {
     @AppStorage(WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey)
     private var defaultShowAllWorkspaceRuntimes = false
     @State private var workspaceRuntimeSelection = WorkspaceRuntimeSelectionState()
-    @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionState()
+    @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionBox()
     @State var sessionHistory = WorkbenchSessionHistory()
     @State var isSessionJumpPanelPresented = false
 
@@ -1216,7 +1216,7 @@ struct UnifiedWorkbenchShell: View {
                 set: { workspaceRuntimeSelection.setBrowseScope($0) }
             ),
             preferredRuntime: preferredRuntime,
-            browseSelection: $workspaceBrowseSelection
+            browseSelection: workspaceBrowseSelection
         )
     }
 
