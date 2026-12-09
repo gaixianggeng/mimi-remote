@@ -273,12 +273,9 @@ final class WorkspacePullRefreshTests: XCTestCase {
         client.holdNextSessionPage(with: sessionGate)
         client.holdNextProjects(with: manualCatalogGate, returning: [manualProject])
         // 让摘要过期，确保“不请求 Git”确实来自下拉语义，而不是碰巧命中 TTL。
+        // workspaceGitSummaryUpdatedAtByPath 已去 @Published 且 SessionStore 不再转发 Git 变更，
+        // 写入该时间戳不会触发 SwiftUI 视图重建或取消下拉手势。
         store.workspaceGitSummaryUpdatedAtByPath[workspacePath] = .distantPast
-        // Store 的发布会更新 refreshable 环境。必须先等视图提交，避免刚发出的
-        // UIKit action 被尚未提交的旧视图更新取消，连会话请求都未开始就退出。
-        try await waitForRefreshUI("SwiftUI 未提交过期的 Git 摘要状态") {
-            viewObservation.gitSummaryUpdatedAt == .distantPast
-        }
         client.publish(SessionsPage(sessions: [refreshedSession, initialSession]))
         let refreshControl = try XCTUnwrap(findRefreshControl(in: host.view))
         try triggerPullRefresh(refreshControl)

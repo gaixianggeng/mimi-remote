@@ -316,7 +316,6 @@ final class SessionStore: ObservableObject {
 
     let appStore: AppStore
     let workspaceGitStore: WorkspaceGitStore
-    private var workspaceGitObservation: AnyCancellable?
     let tailcatExperimentController: TailcatExperimentController?
     @Published var isActivatingMimiRelay = false
     @Published var isSwitchingToFreeRelay = false
@@ -856,10 +855,6 @@ final class SessionStore: ObservableObject {
         self.sessionSearchDebounceNanoseconds = sessionSearchDebounceNanoseconds
         self.sessionSearchSleep = sessionSearchSleep
         self.dismissedHistorySavingsNoticeEndpoints = self.historySavingsNoticeStore.loadDismissedEndpoints()
-        // 旧页面暂时仍观察 SessionStore；仅转发变更通知，不复制 Git 数据。
-        workspaceGitObservation = workspaceGitStore.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
         reloadSessionListPreferences()
         reloadHistoryReadStates()
         reloadSessionControlStates()
@@ -1673,44 +1668,38 @@ final class SessionStore: ObservableObject {
     }
 
     func gitStatus(for path: String?) -> GitStatusResponse? {
-        normalizedGitStatePath(path).flatMap { gitStatusByPath[$0] }
+        workspaceGitStore.gitStatus(for: path)
     }
 
     func gitStatusError(for path: String?) -> String? {
-        normalizedGitStatePath(path).flatMap { gitStatusErrorByPath[$0] }
+        workspaceGitStore.gitStatusError(for: path)
     }
 
     func gitActionError(for path: String?) -> String? {
-        normalizedGitStatePath(path).flatMap { gitActionErrorByPath[$0] }
+        workspaceGitStore.gitActionError(for: path)
     }
 
     func gitQuickPublishResult(for path: String?) -> GitQuickPublishResponse? {
-        normalizedGitStatePath(path).flatMap { gitQuickPublishResultByPath[$0] }
+        workspaceGitStore.gitQuickPublishResult(for: path)
     }
 
     func gitTestFlightStatus(for path: String?) -> GitTestFlightStatusResponse? {
-        normalizedGitStatePath(path).flatMap { gitTestFlightStatusByPath[$0] }
+        workspaceGitStore.gitTestFlightStatus(for: path)
     }
 
     func gitTestFlightError(for path: String?) -> String? {
-        normalizedGitStatePath(path).flatMap { gitTestFlightErrorByPath[$0] }
+        workspaceGitStore.gitTestFlightError(for: path)
     }
 
     func pullRequestURL(for path: String?) -> String? {
-        guard let path = normalizedGitStatePath(path) else { return nil }
-        return pullRequestStatusByPath[path]?.url ?? pullRequestURLByPath[path]
+        workspaceGitStore.pullRequestURL(for: path)
     }
 
     func pullRequestStatus(for path: String?) -> GitPullRequestStatusResponse? {
-        normalizedGitStatePath(path).flatMap { pullRequestStatusByPath[$0] }
+        workspaceGitStore.pullRequestStatus(for: path)
     }
 
     func pullRequestStatusError(for path: String?) -> String? {
-        normalizedGitStatePath(path).flatMap { pullRequestStatusErrorByPath[$0] }
-    }
-
-    private func normalizedGitStatePath(_ path: String?) -> String? {
-        let normalized = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return normalized.isEmpty ? nil : normalized
+        workspaceGitStore.pullRequestStatusError(for: path)
     }
 }
