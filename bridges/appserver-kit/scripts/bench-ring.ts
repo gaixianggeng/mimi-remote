@@ -69,6 +69,7 @@ interface CliOptions {
   strictVariance: boolean;
   allowBusy: boolean;
   selfTestGate: boolean;
+  selfTestProbe: boolean;
 }
 
 function usage(): string {
@@ -82,6 +83,7 @@ function usage(): string {
     "  --strict-variance       前 3 批精确 BigInt < 15% 门禁（失败时仍先落盘再退出 1）",
     "  --allow-busy            仅限烟测：允许非空闲宿主（永不具正式资格）",
     "  --self-test-gate        生成恰好 15% 的完整 13x5x40 JSON，写盘后退出 1",
+    "  --self-test-probe       用 mock 进程表自检含空格 Xcode 路径、xctest 与 codex exec 探测",
     "  -h, --help              显示此帮助",
   ].join("\n");
 }
@@ -107,6 +109,7 @@ function parseArgs(argv: string[]): CliOptions {
   let strictVariance = false;
   let allowBusy = false;
   let selfTestGate = false;
+  let selfTestProbe = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -131,6 +134,8 @@ function parseArgs(argv: string[]): CliOptions {
       allowBusy = true;
     } else if (arg === "--self-test-gate") {
       selfTestGate = true;
+    } else if (arg === "--self-test-probe") {
+      selfTestProbe = true;
     } else {
       failUsage(`未知参数：${arg}`);
     }
@@ -140,7 +145,7 @@ function parseArgs(argv: string[]): CliOptions {
   }
   const batches = batchesArg ?? runsArg ?? DEFAULT_BATCHES;
   if (strictVariance && batches < 2) failUsage("--strict-variance 要求 --batches >= 2");
-  return { seed, batches, samples, ...(jsonOut ? { jsonOut } : {}), strictVariance, allowBusy, selfTestGate };
+  return { seed, batches, samples, ...(jsonOut ? { jsonOut } : {}), strictVariance, allowBusy, selfTestGate, selfTestProbe };
 }
 
 interface HostLoadPoint {
@@ -149,43 +154,113 @@ interface HostLoadPoint {
   hasXcodebuild: boolean;
 }
 
-/** 采样 1 分钟负载均值与是否存在 codex exec / xcodebuild 进程（仅布尔值，不记录命令行/路径）。 */
+function readPsArgsForPid(pid: number): string {
+  try {
+    return execFileSync("/bin/ps", ["-p", String(pid), "-o", "args="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+/** 剥离 comm 路径前缀后仅按精确单词匹配 exec 子命令（防止含空格/含 exec 目录路径误报）。 */
+function argsHasCodexExec(comm: string, argsLine: string): boolean {
+  const s = argsLine.trim();
+  if (!s) return false;
+  let tokens: string[];
+  if (comm && s.startsWith(comm) && (s.length === comm.length || /\s/.test(s[comm.length]!))) {
+    const tail = s.slice(comm.length).trim();
+    tokens = tail ? tail.split(/\s+/) : [];
+  } else {
+    const parts = s.split(/\s+/);
+    tokens = parts.length >= 2 ? parts.slice(1) : [];
+  }
+  return tokens.includes("exec");
+}
+
+/**
+ * 基于独立可执行文件名字段（ps -ax -o pid=,comm=）识别 xcodebuild/xctest/codex：
+ * 保留含空格的完整可执行路径后取 basename；仅在识别到 codex（或 xcrun）时按 PID 读参数，绝不记录命令行或路径。
+ */
+function detectBusyProcesses(
+  commTable: string,
+  selfPid: number,
+  readArgsForPid: (pid: number) => string,
+): { hasCodexExec: boolean; hasXcodebuild: boolean } {
+  let hasCodexExec = false;
+  let hasXcodebuild = false;
+  for (const line of commTable.split("\n")) {
+    const m = /^\s*(\d+)\s+(.+?)\s*$/.exec(line);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    if (!Number.isSafeInteger(pid) || pid === selfPid) continue;
+    const comm = m[2]!;
+    const exe = path.basename(comm);
+    if (exe === "ps") continue;
+    if (exe === "xcodebuild" || exe === "xctest") {
+      hasXcodebuild = true;
+    } else if (exe === "codex" && !hasCodexExec) {
+      if (argsHasCodexExec(comm, readArgsForPid(pid))) hasCodexExec = true;
+    } else if (exe === "xcrun" && !hasXcodebuild) {
+      const a = readArgsForPid(pid).trim();
+      const tail = a.startsWith(comm) ? a.slice(comm.length).trim() : a.split(/\s+/).slice(1).join(" ");
+      const toks = tail ? tail.split(/\s+/) : [];
+      if (toks.some((t) => !t.startsWith("-") && (path.basename(t) === "xcodebuild" || path.basename(t) === "xctest"))) {
+        hasXcodebuild = true;
+      }
+    }
+    if (hasCodexExec && hasXcodebuild) break;
+  }
+  return { hasCodexExec, hasXcodebuild };
+}
+
+function runSelfTestProbe(): void {
+  const queried: number[] = [];
+  const mkReader = (map: Record<number, string>) => (pid: number) => {
+    queried.push(pid);
+    return map[pid] ?? "";
+  };
+  const check = (cond: boolean, label: string) => {
+    if (!cond) {
+      writeAllSync(2, `ERROR_CODE=PROBE_SELFTEST_FAILED ${label}\n`);
+      process.exit(1);
+    }
+  };
+  const r1 = detectBusyProcesses("1001 /Applications/Xcode 16.2.app/Contents/Developer/usr/bin/xcodebuild\n", 9999, mkReader({}));
+  check(!r1.hasCodexExec && r1.hasXcodebuild && queried.length === 0, "spaced xcodebuild");
+  const r2 = detectBusyProcesses("1002 /Applications/Xcode Beta 2.app/Contents/Developer/usr/bin/xctest\n", 9999, mkReader({}));
+  check(!r2.hasCodexExec && r2.hasXcodebuild && queried.length === 0, "spaced xctest");
+  const r3 = detectBusyProcesses("1003 /opt/My Tools/exec dir/codex\n", 9999, mkReader({ 1003: "/opt/My Tools/exec dir/codex --version" }));
+  check(!r3.hasCodexExec && !r3.hasXcodebuild && queried.length === 1 && queried[0] === 1003, "codex path with exec dir");
+  queried.length = 0;
+  const r4 = detectBusyProcesses("1004 /opt/My Tools/codex\n", 9999, mkReader({ 1004: "/opt/My Tools/codex --sandbox read-only exec task" }));
+  check(r4.hasCodexExec && !r4.hasXcodebuild && queried.length === 1 && queried[0] === 1004, "codex exec word");
+  queried.length = 0;
+  const r5 = detectBusyProcesses("1005 /opt/My Tools/codex\n", 9999, mkReader({ 1005: "/opt/My Tools/codex executor" }));
+  check(!r5.hasCodexExec && !r5.hasXcodebuild, "codex executor substring");
+  const r6 = detectBusyProcesses("9999 /Applications/Xcode 16.app/Contents/Developer/usr/bin/xcodebuild\n", 9999, mkReader({}));
+  check(!r6.hasCodexExec && !r6.hasXcodebuild, "ignore self pid");
+  writeAllSync(1, "BENCH_RING_PROBE_SELFTEST_OK cases=6\n");
+}
+
+/** 采样 1 分钟负载均值与是否存在 codex exec / xcodebuild(xctest) 进程（仅布尔值，不记录命令行/路径）。 */
 function sampleHostLoad(): HostLoadPoint {
   const rawLoad = os.loadavg()[0] ?? NaN;
   const loadAvg1m = Math.round(rawLoad * 10_000) / 10_000;
   if (!Number.isFinite(loadAvg1m) || loadAvg1m < 0) {
-    process.stderr.write("ERROR_CODE=HOST_LOAD_PROBE_FAILED 无法读取有效 1 分钟负载均值\n");
+    writeAllSync(2, "ERROR_CODE=HOST_LOAD_PROBE_FAILED 无法读取有效 1 分钟负载均值\n");
     process.exit(1);
   }
-  let out: string;
+  let commTable: string;
   try {
-    out = execFileSync("/bin/ps", ["-ax", "-o", "pid=,args="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    commTable = execFileSync("/bin/ps", ["-ax", "-o", "pid=,comm="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
   } catch {
-    process.stderr.write("ERROR_CODE=HOST_LOAD_PROBE_FAILED 无法通过 /bin/ps 探测后台重负载进程\n");
+    writeAllSync(2, "ERROR_CODE=HOST_LOAD_PROBE_FAILED 无法通过 /bin/ps 探测后台重负载进程\n");
     process.exit(1);
   }
-  const selfPid = process.pid;
-  let hasCodexExec = false;
-  let hasXcodebuild = false;
-  for (const line of out.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const parts = trimmed.split(/\s+/);
-    if (parts.length < 2) continue;
-    const pid = Number(parts[0]);
-    if (!Number.isSafeInteger(pid) || pid === selfPid) continue;
-    const args = parts.slice(1);
-    const b0 = path.basename(args[0]!);
-    if (b0 === "ps") continue;
-    if (b0 === "codex" && args.slice(1).includes("exec")) hasCodexExec = true;
-    else if ((b0 === "node" || b0 === "bun") && args.length >= 3 && path.basename(args[1]!) === "codex" && args.slice(2).includes("exec")) {
-      hasCodexExec = true;
-    }
-    if (b0 === "xcodebuild" || (b0 === "xcrun" && args.length >= 2 && path.basename(args[1]!) === "xcodebuild")) {
-      hasXcodebuild = true;
-    }
-    if (hasCodexExec && hasXcodebuild) break;
-  }
+  const { hasCodexExec, hasXcodebuild } = detectBusyProcesses(commTable, process.pid, readPsArgsForPid);
   return { loadAvg1m, hasCodexExec, hasXcodebuild };
 }
 
@@ -616,6 +691,10 @@ function writeOut(jsonOut: string | undefined, payload: unknown): void {
 
 function main(): void {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.selfTestProbe) {
+    runSelfTestProbe();
+    return;
+  }
   const repoRoot = path.resolve(import.meta.dir, "../../..");
   const gitBefore = readGitState(repoRoot);
   const hostLoadBefore: HostLoadPoint = opts.selfTestGate

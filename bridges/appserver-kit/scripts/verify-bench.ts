@@ -847,12 +847,15 @@ function renderMarkdown(
   if (finalBody.length > MAX_BODY_CHARS || commentUrls !== undefined) {
     const comments = [...splitChunks("ring", ringCanon), ...splitChunks("coldstart", csCanon)];
     if (commentUrls !== undefined) {
+      if (!prConstraint?.repo || !prConstraint?.prNumber) {
+        throw new VerifyError("CONTRACT_MISMATCH", "使用 --comment-urls 回填链接时必须提供目标仓库与 PR 编号（--pr-repo + --pr-number 或 --pr-url / --pr-url-prefix）");
+      }
       if (commentUrls.length !== comments.length) {
         throw new VerifyError("CONTRACT_MISMATCH", `--comment-urls 数量 (${commentUrls.length}) 与分片评论数 (${comments.length}) 不一致`);
       }
       const seenUrl = new Set<string>();
-      let batchRepo: string | undefined = prConstraint?.repo;
-      let batchPr: number | undefined = prConstraint?.prNumber;
+      const targetRepo = prConstraint.repo;
+      const targetPr = prConstraint.prNumber;
       for (const u of commentUrls) {
         const um = COMMENT_URL_RE.exec(u);
         if (!um || seenUrl.has(u)) {
@@ -860,10 +863,8 @@ function renderMarkdown(
         }
         const uRepo = um[1]!;
         const uPr = Number(um[2]!);
-        if (batchRepo === undefined) batchRepo = uRepo;
-        if (batchPr === undefined) batchPr = uPr;
-        if (uRepo !== batchRepo || uPr !== batchPr) {
-          throw new VerifyError("CONTRACT_MISMATCH", `评论链接 ${u} 不属于目标 PR ${batchRepo}#${batchPr}`);
+        if (uRepo !== targetRepo || uPr !== targetPr) {
+          throw new VerifyError("CONTRACT_MISMATCH", `评论链接 ${u} 不属于目标 PR ${targetRepo}#${targetPr}`);
         }
         seenUrl.add(u);
       }
@@ -1081,6 +1082,13 @@ function runSelfTest(): void {
     if (gateSmoke.exitCode !== 0) throw new Error(`bench-ring stdout smoke verify failed: ${gateSmoke.stderr.toString()}`);
     positives += 1;
 
+    // 正例 6（r3 P2-3）：bench-ring --self-test-probe 验证含空格 Xcode 路径、xctest 与 codex exec 独立 comm 探测
+    const probeProc = Bun.spawnSync([process.execPath, benchRingPath, "--self-test-probe"], { stdout: "pipe", stderr: "pipe" });
+    if (probeProc.exitCode !== 0 || !probeProc.stdout.toString().includes("BENCH_RING_PROBE_SELFTEST_OK")) {
+      throw new Error(`bench-ring probe self-test failed: rc=${probeProc.exitCode} err=${probeProc.stderr.toString()}`);
+    }
+    positives += 1;
+
     // 反例（官方双 JSON 单条件篡改）
     const pairCases: Array<[string, () => [string, string], number, string, string[]?]> = [
       ["empty_ring", () => ["", JSON.stringify(base.cs)], 1, "EMPTY_INPUT"],
@@ -1180,16 +1188,29 @@ function runSelfTest(): void {
     expectFail("smoke_gate_unsorted", invoke(["--mode", "smoke", "--ring", ex15Path, "--batches", "5", "--samples", "40", "--gate-batches", "2,1"]), 2, "INVALID_ARGS");
     negatives += 1;
 
-    // P3-8 & r2 P2-4：评论链接数量/重复/Issue/跨PR/错PR号，以及重组重复分片/额外字段/邮箱形态
-    expectFail("comment_urls_too_few", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.slice(0, -1).join(",")]), 1, "CONTRACT_MISMATCH");
+    // P3-8 & r2/r3 P2-4：评论链接目标必填、数量/重复/Issue/跨PR/整组错PR/错仓库，以及重组重复分片/额外字段/邮箱形态
+    const prTarget = ["--pr-repo", "example/repo", "--pr-number", "1"];
+    expectFail("comment_urls_missing_target", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.join(",")]), 2, "INVALID_ARGS");
     negatives += 1;
-    expectFail("comment_urls_too_many", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", [...chunkUrls, "https://github.com/example/repo/pull/1#issuecomment-999"].join(",")]), 1, "CONTRACT_MISMATCH");
+    expectFail("comment_urls_missing_pr_number", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--pr-repo", "example/repo", "--comment-urls", chunkUrls.join(",")]), 2, "INVALID_ARGS");
     negatives += 1;
-    expectFail("comment_urls_duplicate", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.map(() => chunkUrls[0]!).join(",")]), 1, "CONTRACT_MISMATCH");
+    expectFail("comment_urls_missing_pr_repo", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--pr-number", "1", "--comment-urls", chunkUrls.join(",")]), 2, "INVALID_ARGS");
     negatives += 1;
-    expectFail("comment_urls_issue_link", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.map((u, i) => (i === 0 ? u.replace("/pull/1", "/issues/1") : u)).join(",")]), 1, "CONTRACT_MISMATCH");
+    expectFail("comment_urls_all_other_pr_without_target", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.map((u) => u.replace("/pull/1", "/pull/999")).join(",")]), 2, "INVALID_ARGS");
     negatives += 1;
-    expectFail("comment_urls_mixed_pr", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--comment-urls", chunkUrls.map((u, i) => (i === 1 ? u.replace("/pull/1", "/pull/2") : u)).join(",")]), 1, "CONTRACT_MISMATCH");
+    expectFail("comment_urls_all_wrong_pr_via_url", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--pr-url", "https://github.com/example/repo/pull/1275", "--comment-urls", chunkUrls.join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    expectFail("comment_urls_all_wrong_repo", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, ...prTarget, "--comment-urls", chunkUrls.map((u) => u.replace("example/repo", "other/repo")).join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    expectFail("comment_urls_too_few", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, ...prTarget, "--comment-urls", chunkUrls.slice(0, -1).join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    expectFail("comment_urls_too_many", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, ...prTarget, "--comment-urls", [...chunkUrls, "https://github.com/example/repo/pull/1#issuecomment-999"].join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    expectFail("comment_urls_duplicate", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, ...prTarget, "--comment-urls", chunkUrls.map(() => chunkUrls[0]!).join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    expectFail("comment_urls_issue_link", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, ...prTarget, "--comment-urls", chunkUrls.map((u, i) => (i === 0 ? u.replace("/pull/1", "/issues/1") : u)).join(",")]), 1, "CONTRACT_MISMATCH");
+    negatives += 1;
+    expectFail("comment_urls_mixed_pr", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, ...prTarget, "--comment-urls", chunkUrls.map((u, i) => (i === 1 ? u.replace("/pull/1", "/pull/2") : u)).join(",")]), 1, "CONTRACT_MISMATCH");
     negatives += 1;
     expectFail("comment_urls_wrong_pr_number", runPair(JSON.stringify(base.ring), JSON.stringify(base.cs), ["--render-pr-body", bodyOut, "--pr-repo", "example/repo", "--pr-number", "1275", "--comment-urls", chunkUrls.join(",")]), 1, "CONTRACT_MISMATCH");
     negatives += 1;
@@ -1319,23 +1340,31 @@ function main(): void {
       urls = rawUrls.split(",").map((s) => s.trim());
     }
     const prConstraint: PrUrlConstraint = {};
-    const prPrefix = get("--pr-url-prefix");
+    const prUrlArg = get("--pr-url");
+    const prPrefixArg = get("--pr-url-prefix");
+    if (prUrlArg !== undefined && prPrefixArg !== undefined && prUrlArg.trim().replace(/\/$/, "") !== prPrefixArg.trim().replace(/\/$/, "")) {
+      throw new VerifyError("INVALID_ARGS", "--pr-url 与 --pr-url-prefix 冲突", 2);
+    }
+    const prPrefix = prUrlArg ?? prPrefixArg;
     if (prPrefix !== undefined) {
       const pm = PR_URL_PREFIX_RE.exec(prPrefix.trim());
-      if (!pm) throw new VerifyError("INVALID_ARGS", "--pr-url-prefix 须形如 https://github.com/<owner>/<repo>/pull/<num>", 2);
+      if (!pm) throw new VerifyError("INVALID_ARGS", "--pr-url / --pr-url-prefix 须形如 https://github.com/<owner>/<repo>/pull/<num>", 2);
       prConstraint.repo = pm[1]!;
       prConstraint.prNumber = Number(pm[2]!);
     }
     const prRepo = get("--pr-repo");
     if (prRepo !== undefined) {
       if (!PR_REPO_RE.test(prRepo.trim())) throw new VerifyError("INVALID_ARGS", "--pr-repo 须形如 <owner>/<repo>", 2);
-      if (prConstraint.repo && prConstraint.repo !== prRepo.trim()) throw new VerifyError("INVALID_ARGS", "--pr-repo 与 --pr-url-prefix 冲突", 2);
+      if (prConstraint.repo && prConstraint.repo !== prRepo.trim()) throw new VerifyError("INVALID_ARGS", "--pr-repo 与目标 PR URL 冲突", 2);
       prConstraint.repo = prRepo.trim();
     }
     if (has("--pr-number")) {
       const pn = intFlag("--pr-number", 1);
-      if (prConstraint.prNumber && prConstraint.prNumber !== pn) throw new VerifyError("INVALID_ARGS", "--pr-number 与 --pr-url-prefix 冲突", 2);
+      if (prConstraint.prNumber && prConstraint.prNumber !== pn) throw new VerifyError("INVALID_ARGS", "--pr-number 与目标 PR URL 冲突", 2);
       prConstraint.prNumber = pn;
+    }
+    if (urls !== undefined && (!prConstraint.repo || !prConstraint.prNumber)) {
+      throw new VerifyError("INVALID_ARGS", "使用 --comment-urls 时必须同时提供 --pr-repo 与 --pr-number（或 --pr-url / --pr-url-prefix）", 2);
     }
     renderMarkdown(ringRes, csRes, renderBody, get("--render-comment-prefix"), urls, prConstraint);
   }

@@ -57,7 +57,9 @@ ADAPTER_META = {
 MY_PGID = os.getpgrp()
 _TRACK_LOCK = threading.RLock()
 _IN_CRITICAL_SECTION = 0
+_IN_FINAL_CLEANUP = False
 _CANCEL_SIGNAL = 0
+_PENDING_EXIT_SIGNAL = 0
 ACTIVE_LEASES: set[ProcessGroupLease] = set()
 ACTIVE_DIRS: set[str] = set()
 
@@ -87,7 +89,12 @@ def fail(code: str, msg: str, rc: int = 1) -> None:
 
 
 def _check_cancelled() -> None:
-    global _CANCEL_SIGNAL
+    global _CANCEL_SIGNAL, _PENDING_EXIT_SIGNAL
+    if _IN_FINAL_CLEANUP:
+        if _CANCEL_SIGNAL:
+            _PENDING_EXIT_SIGNAL = _CANCEL_SIGNAL
+            _CANCEL_SIGNAL = 0
+        return
     if _CANCEL_SIGNAL and _IN_CRITICAL_SECTION == 0:
         sig = _CANCEL_SIGNAL
         _CANCEL_SIGNAL = 0
@@ -110,45 +117,26 @@ def _critical_section():
 
 
 def _sig_abort(signum: int, _frame: object) -> None:
-    """异步信号安全处理器：绝不获取锁，仅置取消标志；临界区外立即抛 SystemExit 走统一退出清理。"""
-    global _CANCEL_SIGNAL
+    """异步信号安全处理器：绝不获取锁；最终清理期间只记录取消状态不提前中断，其余在临界区外抛 SystemExit。"""
+    global _CANCEL_SIGNAL, _PENDING_EXIT_SIGNAL
     _CANCEL_SIGNAL = signum
+    if _IN_FINAL_CLEANUP:
+        _PENDING_EXIT_SIGNAL = signum
+        return
     if _IN_CRITICAL_SECTION == 0:
         _CANCEL_SIGNAL = 0
         raise SystemExit(128 + signum)
 
 
-def kill_pg(run_pgid: int) -> None:
+def kill_pg(run_pgid: int, sig: int = signal.SIGKILL) -> None:
+    """仅向调用方通过未回收组长租约锁定归属的专属进程组发信号；绝不按 ps 快照逐 PID 回退发信号。"""
     if run_pgid <= 0 or run_pgid == MY_PGID:
         return
     try:
-        os.killpg(run_pgid, signal.SIGKILL)
-        return
-    except ProcessLookupError:
-        return
-    except PermissionError:
-        # macOS XNU 在进程组仅剩僵尸/刚退出成员时 killpg 可能返回 EPERM；
-        # 仅在调用方保证组长尚未 reap（PGID 未被复用）的前提下按 pgid+uid 补杀非僵尸成员。
+        os.killpg(run_pgid, sig)
+    except (ProcessLookupError, PermissionError):
+        # ESRCH：组已空；macOS XNU 在组内仅剩 zombie 组长（无存活成员）时返回 EPERM。
         pass
-    try:
-        out = subprocess.check_output(["/bin/ps", "-ax", "-o", "pid=,pgid=,uid=,state="], text=True)
-    except Exception:
-        return
-    my_uid = os.getuid()
-    for ln in out.splitlines():
-        parts = ln.split()
-        if len(parts) < 4:
-            continue
-        try:
-            pid, pgid, uid = int(parts[0]), int(parts[1]), int(parts[2])
-        except ValueError:
-            continue
-        state = parts[3]
-        if pgid == run_pgid and uid == my_uid and pid != os.getpid() and not state.startswith("Z"):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
 
 
 def _wait_pid_exit_no_reap(pid: int, timeout_s: float) -> bool:
@@ -208,12 +196,21 @@ def _wait_pid_exit_no_reap(pid: int, timeout_s: float) -> bool:
 class ProcessGroupLease:
     """绑定单个独立进程组组长生命周期的租约：仅在组长尚未被 wait() 回收时才允许向该 PGID 发信号。"""
 
-    def __init__(self, proc: subprocess.Popen, kill_fn: Callable[[int], None] | None = None) -> None:
+    def __init__(self, proc: subprocess.Popen, kill_fn: Callable[..., None] | None = None) -> None:
         self.proc = proc
         self.pgid = proc.pid
         self.reaped = proc.returncode is not None
         self._lock = threading.RLock()
         self._kill_fn = kill_fn or kill_pg
+
+    def _emit_pg(self, sig: int) -> None:
+        if self._kill_fn is kill_pg:
+            kill_pg(self.pgid, sig)
+        else:
+            try:
+                self._kill_fn(self.pgid, sig)
+            except TypeError:
+                self._kill_fn(self.pgid)
 
     def has_exited_without_reap(self) -> bool:
         if self.reaped or self.proc.returncode is not None:
@@ -225,13 +222,13 @@ class ProcessGroupLease:
             return True
         return _wait_pid_exit_no_reap(self.proc.pid, timeout_s)
 
-    def signal_group_if_unreaped(self) -> bool:
+    def signal_group_if_unreaped(self, sig: int = signal.SIGKILL) -> bool:
         with _critical_section():
             with self._lock:
                 if self.reaped or self.proc.returncode is not None:
                     self.reaped = True
                     return False
-                self._kill_fn(self.pgid)
+                self._emit_pg(sig)
                 return True
 
     def kill_and_reap(self) -> int | None:
@@ -242,12 +239,12 @@ class ProcessGroupLease:
                     self.reaped = True
                     unregister_lease(self)
                     return self.proc.returncode
-                self._kill_fn(self.pgid)
+                self._emit_pg(signal.SIGKILL)
                 try:
                     self.proc.wait(timeout=2.0)
                 except subprocess.TimeoutExpired:
                     if self.proc.returncode is None:
-                        self._kill_fn(self.pgid)
+                        self._emit_pg(signal.SIGKILL)
                         try:
                             self.proc.wait(timeout=1.0)
                         except subprocess.TimeoutExpired:
@@ -305,18 +302,54 @@ def rm_tracked_dir(d: str | None) -> None:
                 ACTIVE_DIRS.discard(d)
 
 
-def _cleanup_all() -> None:
-    global _CANCEL_SIGNAL
-    _CANCEL_SIGNAL = 0
-    with _TRACK_LOCK:
-        leases = list(ACTIVE_LEASES)
-        dirs = list(ACTIVE_DIRS)
-    for lease in leases:
-        lease.kill_and_reap()
-    for d in dirs:
-        shutil.rmtree(d, ignore_errors=True)
-        with _TRACK_LOCK:
-            ACTIVE_DIRS.discard(d)
+def _cleanup_all(raise_if_signaled: bool = False) -> None:
+    """最终清理屏蔽后续 SIGINT/SIGTERM 抛出的 SystemExit，确保所有租约与目录回收完成后才退出。"""
+    global _IN_FINAL_CLEANUP, _CANCEL_SIGNAL, _PENDING_EXIT_SIGNAL
+    prev = _IN_FINAL_CLEANUP
+    _IN_FINAL_CLEANUP = True
+    if _CANCEL_SIGNAL:
+        _PENDING_EXIT_SIGNAL = _CANCEL_SIGNAL
+        _CANCEL_SIGNAL = 0
+    try:
+        while True:
+            with _TRACK_LOCK:
+                leases = list(ACTIVE_LEASES)
+                dirs = list(ACTIVE_DIRS)
+            if not leases and not dirs:
+                break
+            for lease in leases:
+                try:
+                    lease.kill_and_reap()
+                except Exception:
+                    unregister_lease(lease)
+            for d in dirs:
+                try:
+                    shutil.rmtree(d, ignore_errors=True)
+                finally:
+                    with _TRACK_LOCK:
+                        ACTIVE_DIRS.discard(d)
+    finally:
+        _IN_FINAL_CLEANUP = prev
+    if raise_if_signaled and not _IN_FINAL_CLEANUP and _PENDING_EXIT_SIGNAL:
+        sig = _PENDING_EXIT_SIGNAL
+        _PENDING_EXIT_SIGNAL = 0
+        raise SystemExit(128 + sig)
+
+
+def graceful_shutdown_lease(lease: ProcessGroupLease, with_rss: bool, timeout_s: float = 2.0) -> tuple[bool, int | None]:
+    """
+    仅向本轮持有租约且组长尚未 reap 的专属进程组发优雅终止信号（绝不按 ps 查子 PID 调 os.kill）：
+    - 直接通道：SIGTERM；
+    - time -l/-v 包装器通道：SIGINT（BSD/GNU time 原生忽略 SIGINT，等待适配器优雅退出 0 后打印完整 RSS 并自然退出）。
+    """
+    if lease.reaped or lease.proc.returncode is not None:
+        return True, lease.proc.returncode
+    sig = signal.SIGINT if with_rss else signal.SIGTERM
+    if not lease.signal_group_if_unreaped(sig):
+        return True, lease.proc.returncode
+    exited = lease.wait_exit_without_reap(timeout_s)
+    rc = lease.kill_and_reap()
+    return exited, rc
 
 
 atexit.register(_cleanup_all)
@@ -341,43 +374,72 @@ def run_pg_cmd(cmd: list[str], cwd: str, timeout_s: float, label: str, stdout_ta
         fail("BUILD_FAILED", f"{label} 失败 rc={rc}", 1)
 
 
+def _read_ps_args_for_pid(pid: int) -> str:
+    try:
+        return subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "args="], text=True, stderr=subprocess.DEVNULL).strip()
+    except Exception:
+        return ""
+
+
+def _args_has_codex_exec(comm: str, args_line: str) -> bool:
+    """在剥离 comm 可执行路径前缀后，仅按精确单词匹配 exec 子命令（防止含空格/含 exec 目录路径误报）。"""
+    s = args_line.strip()
+    if not s:
+        return False
+    if comm and s.startswith(comm) and (len(s) == len(comm) or s[len(comm)].isspace()):
+        tail = s[len(comm):].strip()
+        tokens = tail.split() if tail else []
+    else:
+        parts = s.split()
+        tokens = parts[1:] if len(parts) >= 2 else []
+    return "exec" in tokens
+
+
+def detect_busy_processes(comm_table: str, self_pid: int, read_args_for_pid: Callable[[int], str]) -> tuple[bool, bool]:
+    """
+    基于独立可执行文件名字段（ps -ax -o pid=,comm=）识别 xcodebuild/xctest/codex：
+    - 保留含空格的完整可执行路径后取 basename；
+    - 仅在识别到 codex（或 xcrun）时才按 PID 读取参数，不记录或输出任何命令行/路径。
+    """
+    has_codex_exec = False
+    has_xcodebuild = False
+    for ln in comm_table.splitlines():
+        m = re.match(r"^\s*(\d+)\s+(.+?)\s*$", ln)
+        if not m:
+            continue
+        pid = int(m.group(1))
+        if pid == self_pid:
+            continue
+        comm = m.group(2)
+        exe = os.path.basename(comm)
+        if exe == "ps":
+            continue
+        if exe in ("xcodebuild", "xctest"):
+            has_xcodebuild = True
+        elif exe == "codex" and not has_codex_exec:
+            if _args_has_codex_exec(comm, read_args_for_pid(pid)):
+                has_codex_exec = True
+        elif exe == "xcrun" and not has_xcodebuild:
+            args_line = read_args_for_pid(pid).strip()
+            tail = args_line[len(comm):].strip() if args_line.startswith(comm) else " ".join(args_line.split()[1:])
+            toks = tail.split() if tail else []
+            if any(os.path.basename(t) in ("xcodebuild", "xctest") for t in toks if not t.startswith("-")):
+                has_xcodebuild = True
+        if has_codex_exec and has_xcodebuild:
+            break
+    return has_codex_exec, has_xcodebuild
+
+
 def sample_host_load() -> dict:
-    """采样 1 分钟负载均值与是否存在 codex exec / xcodebuild 进程（仅返回布尔值，绝不记录命令行或路径）。"""
+    """采样 1 分钟负载均值与是否存在 codex exec / xcodebuild(xctest) 进程（仅返回布尔值，绝不记录命令行或路径）。"""
     load_1m = round(float(os.getloadavg()[0]), 4)
     if not math.isfinite(load_1m) or load_1m < 0:
         fail("HOST_LOAD_PROBE_FAILED", "无法读取有效 1 分钟负载均值", 1)
     try:
-        out = subprocess.check_output(["/bin/ps", "-ax", "-o", "pid=,args="], text=True, stderr=subprocess.DEVNULL)
+        comm_table = subprocess.check_output(["/bin/ps", "-ax", "-o", "pid=,comm="], text=True, stderr=subprocess.DEVNULL)
     except Exception:
         fail("HOST_LOAD_PROBE_FAILED", "无法通过 /bin/ps 探测后台重负载进程", 1)
-    self_pid = os.getpid()
-    has_codex_exec = False
-    has_xcodebuild = False
-    for ln in out.splitlines():
-        s = ln.strip()
-        if not s:
-            continue
-        parts = s.split()
-        if len(parts) < 2:
-            continue
-        try:
-            pid = int(parts[0])
-        except ValueError:
-            continue
-        if pid == self_pid:
-            continue
-        args = parts[1:]
-        b0 = os.path.basename(args[0])
-        if b0 == "ps":
-            continue
-        if b0 == "codex" and "exec" in args[1:]:
-            has_codex_exec = True
-        elif b0 in ("node", "bun") and len(args) >= 3 and os.path.basename(args[1]) == "codex" and "exec" in args[2:]:
-            has_codex_exec = True
-        if b0 == "xcodebuild" or (b0 == "xcrun" and len(args) >= 2 and os.path.basename(args[1]) == "xcodebuild"):
-            has_xcodebuild = True
-        if has_codex_exec and has_xcodebuild:
-            break
+    has_codex_exec, has_xcodebuild = detect_busy_processes(comm_table, os.getpid(), _read_ps_args_for_pid)
     return {"loadAvg1m": load_1m, "hasCodexExec": has_codex_exec, "hasXcodebuild": has_xcodebuild}
 
 
@@ -519,32 +581,6 @@ def wait_pids_gone(pids: list[int], timeout_s: float = 1.0) -> bool:
             return True
         if time.monotonic_ns() >= dl:
             return False
-        time.sleep(0.01)
-
-
-def find_adapter_pid(wrapper_pid: int, run_pgid: int, wrapped: bool, deadline_ns: int) -> int:
-    if run_pgid <= 0 or run_pgid == MY_PGID:
-        fail("SHUTDOWN_TIMEOUT", "进程组隔离校验失败", 1)
-    if not wrapped:
-        try:
-            if os.getpgid(wrapper_pid) != run_pgid:
-                fail("SHUTDOWN_TIMEOUT", "适配器进程不在本轮专属进程组内", 1)
-        except ProcessLookupError:
-            fail("SHUTDOWN_TIMEOUT", "适配器在关闭前已意外退出", 1)
-        return wrapper_pid
-    while True:
-        out = subprocess.check_output(["/bin/ps", "-ax", "-o", "pid=,ppid=,pgid="], text=True)
-        hits = []
-        for ln in out.splitlines():
-            parts = ln.split()
-            if len(parts) == 3:
-                pid, ppid, pgid = int(parts[0]), int(parts[1]), int(parts[2])
-                if ppid == wrapper_pid and pgid == run_pgid and pid != wrapper_pid:
-                    hits.append(pid)
-        if len(hits) == 1:
-            return hits[0]
-        if len(hits) > 1 or time.monotonic_ns() >= deadline_ns:
-            fail("SHUTDOWN_TIMEOUT", f"无法唯一归属 time 包装器子进程 (hits={len(hits)})", 1)
         time.sleep(0.01)
 
 
@@ -743,14 +779,11 @@ def run_socket_once(key: str, real_bin: str, exp_name: str, exp_ver: str, cfg: d
                 if lease.has_exited_without_reap():
                     fail("SHUTDOWN_TIMEOUT", f"{key} 握手后意外退出", 1)
                 cli_sock.close(); cli_sock = None
-                adapter_pid = find_adapter_pid(wrapper_pid, run_pgid, with_rss, time.monotonic_ns() + 1_000_000_000)
-                os.kill(adapter_pid, signal.SIGTERM)
-                exited = lease.wait_exit_without_reap(2.0)
-                rc = lease.kill_and_reap()
+                exited, rc = graceful_shutdown_lease(lease, with_rss, 2.0)
                 if not exited:
-                    fail("SHUTDOWN_TIMEOUT", f"{key} SIGTERM 关闭超时", 1)
+                    fail("SHUTDOWN_TIMEOUT", f"{key} 优雅关闭超时", 1)
                 if rc != 0:
-                    fail("SHUTDOWN_TIMEOUT", f"{key} SIGTERM 非零退出 rc={rc}", 1)
+                    fail("SHUTDOWN_TIMEOUT", f"{key} 优雅关闭非零退出 rc={rc}", 1)
             finally:
                 if cli_sock is not None:
                     try: cli_sock.close()
@@ -789,35 +822,62 @@ def run_self_test_cleanup() -> None:
     if os.path.exists(cli_dir):
         fail("SHUTDOWN_TIMEOUT", "自检 CLI 临时目录未清理", 1)
 
-    # 2) 直接通道与 time 包装器通道：忽略 SIGTERM 子进程超时 killpg 回收（组长未 reap 前杀整组）
+    # 2) 直接通道（SIGTERM）与 time 包装器通道（SIGINT，time 原生忽略并自然收尾）：
+    # 2a) 包装器自然收尾正例（捕获 SIGINT 退出 0 并产出 RSS）
+    wd_ok = mk_tracked_dir(prefix="mimi-st-wrapok.")
+    try:
+        out_f, err_f = os.path.join(wd_ok, "out"), os.path.join(wd_ok, "err")
+        graceful_stub = (
+            "import signal, sys, time; signal.signal(signal.SIGINT, lambda s, f: sys.exit(0)); "
+            "sys.stdout.write('R\\n'); sys.stdout.flush(); time.sleep(30)"
+        )
+        with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
+            lease = spawn_pg_lease(prefix + [sys.executable, "-c", graceful_stub], cwd=wd_ok, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe)
+            try:
+                dl = time.monotonic_ns() + 3_000_000_000
+                while os.path.getsize(out_f) == 0:
+                    if time.monotonic_ns() >= dl or lease.has_exited_without_reap():
+                        fail("SHUTDOWN_TIMEOUT", "自检 wrapper-graceful 子进程未就绪", 1)
+                    time.sleep(0.01)
+                exited_g, rc_g = graceful_shutdown_lease(lease, True, 2.0)
+            finally:
+                lease.kill_and_reap()
+        if (not exited_g) or rc_g != 0:
+            fail("SHUTDOWN_TIMEOUT", f"自检 wrapper-graceful 未自然退出 exited={exited_g} rc={rc_g}", 1)
+        parse_rss(tool, Path(err_f).read_text(encoding="utf-8", errors="replace"))
+    finally:
+        rm_tracked_dir(wd_ok)
+
+    # 2b) 忽略 SIGINT+SIGTERM 子进程超时整组 killpg 回收（绝不按 ps 查子 PID 调 os.kill）
     stub = (
-        "import signal, sys, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-        "sys.stdout.write('R\\n'); sys.stdout.flush(); time.sleep(30)"
+        "import os, signal, sys, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); signal.signal(signal.SIGINT, signal.SIG_IGN); "
+        "sys.stdout.write(str(os.getpid()) + '\\n'); sys.stdout.flush(); time.sleep(30)"
     )
     for label, wrapped in (("direct", False), ("wrapper", True)):
         td = mk_tracked_dir(prefix=f"mimi-st-{label}.")
-        wrapper_pid = adapter_pid = -1
+        wrapper_pid = child_pid = -1
         try:
             out_f, err_f = os.path.join(td, "out"), os.path.join(td, "err")
             with open(out_f, "wb") as fo, open(err_f, "wb") as fe:
                 cmd = (prefix if wrapped else []) + [sys.executable, "-c", stub]
                 lease = spawn_pg_lease(cmd, cwd=td, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe)
-                wrapper_pid = run_pgid = lease.pgid
+                wrapper_pid = lease.pgid
                 try:
                     dl = time.monotonic_ns() + 3_000_000_000
-                    while os.path.getsize(out_f) == 0:
+                    while b"\n" not in Path(out_f).read_bytes():
                         if time.monotonic_ns() >= dl or lease.has_exited_without_reap():
                             fail("SHUTDOWN_TIMEOUT", f"自检 {label} 子进程未就绪", 1)
                         time.sleep(0.01)
-                    adapter_pid = find_adapter_pid(wrapper_pid, run_pgid, wrapped, time.monotonic_ns() + 2_000_000_000)
-                    os.kill(adapter_pid, signal.SIGTERM)
-                    if lease.wait_exit_without_reap(0.15):
-                        fail("SHUTDOWN_TIMEOUT", f"自检 {label} 未按预期触发 SIGTERM 超时", 1)
+                    child_pid = int(Path(out_f).read_text().strip())
+                    exited_t, _ = graceful_shutdown_lease(lease, wrapped, 0.15)
+                    if exited_t:
+                        fail("SHUTDOWN_TIMEOUT", f"自检 {label} 未按预期触发关闭超时", 1)
                 finally:
                     lease.kill_and_reap()
         finally:
             rm_tracked_dir(td)
-        if not wait_pids_gone([wrapper_pid, adapter_pid]) or os.getpgrp() != MY_PGID or os.path.exists(td):
+        if not wait_pids_gone([wrapper_pid, child_pid]) or os.getpgrp() != MY_PGID or os.path.exists(td):
             fail("SHUTDOWN_TIMEOUT", f"自检 {label} 进程组或临时目录清理失败", 1)
 
     # 3) 组长先退出但同组孙进程存活：保持组长未 reap 锁住 PGID，kill_and_reap 先杀整组再 reap（r2 P2-1）
@@ -876,6 +936,105 @@ def run_self_test_cleanup() -> None:
     fl2.kill_and_reap()
     if signaled2 != [999991]:
         fail("SHUTDOWN_TIMEOUT", f"自检 pgid-reuse 正常 reap 后信号次数异常: {signaled2}", 1)
+
+    # 3b-2) r3 P2-1 内存夹具：包装器子进程退出/PID 复用及 killpg EPERM 时，绝不调用 os.kill 向旧子 PID 发信号
+    pid_kills: list[tuple[int, int]] = []
+    pg_kills: list[tuple[int, int]] = []
+    orig_os_kill = os.kill
+    orig_os_killpg = os.killpg
+    try:
+        os.kill = lambda pid, sig: pid_kills.append((pid, int(sig)))  # type: ignore[assignment]
+        # 情况 A：包装器子进程在查询后已退出、子 PID 被复用，仅向未回收租约组长 PGID 发 SIGINT，绝不向旧子 PID 发 os.kill
+        fp_wrap = _FakeReapedProc()
+        fp_wrap.pid = 999992
+        fl_wrap = ProcessGroupLease(fp_wrap, kill_fn=lambda pg, sig: pg_kills.append((pg, int(sig))))  # type: ignore[arg-type]
+        fl_wrap.wait_exit_without_reap = lambda _t: True  # type: ignore[method-assign]
+        graceful_shutdown_lease(fl_wrap, True, 0.1)
+        # 情况 B：包装器自身也已被 wait() 回收（PID/PGID 均可能复用），零信号
+        pg_before_reaped = len(pg_kills)
+        graceful_shutdown_lease(fl_wrap, True, 0.1)
+        # 情况 C：kill_pg 遇 EPERM 时直接返回，绝不按 ps 快照逐 PID 调用 os.kill
+        def _raise_eperm(_pg: int, _sig: int) -> None:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        os.killpg = _raise_eperm  # type: ignore[assignment]
+        kill_pg(999993, signal.SIGKILL)
+    finally:
+        os.kill = orig_os_kill
+        os.killpg = orig_os_killpg
+    if pid_kills:
+        fail("SHUTDOWN_TIMEOUT", f"自检 wrapper-pid-reuse 不得调用 os.kill 逐 PID 发信号: {pid_kills}", 1)
+    if pg_kills != [(999992, int(signal.SIGINT)), (999992, int(signal.SIGKILL))] or len(pg_kills) != pg_before_reaped:
+        fail("SHUTDOWN_TIMEOUT", f"自检 wrapper-pid-reuse 进程组信号序列异常: {pg_kills}", 1)
+
+    # 3d) r3 P2-2 内存夹具：最终清理屏蔽第二次 SIGINT/SIGTERM，两个租约与一个目录全部回收后才退出
+    global _PENDING_EXIT_SIGNAL
+    dup_reaped: list[int] = []
+    class _CleanProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self.returncode: int | None = None
+        def wait(self, timeout: float | None = None) -> int:
+            self.returncode = 0
+            return 0
+    def _kill_first_and_resignal(pg: int, _sig: int = int(signal.SIGKILL)) -> None:
+        dup_reaped.append(pg)
+        _sig_abort(signal.SIGINT, None)  # 在清理第一个租约时触发第二次信号
+    la = ProcessGroupLease(_CleanProc(999994), kill_fn=_kill_first_and_resignal)  # type: ignore[arg-type]
+    lb = ProcessGroupLease(_CleanProc(999995), kill_fn=lambda pg, _sig=0: dup_reaped.append(pg))  # type: ignore[arg-type]
+    dup_dir = mk_tracked_dir(prefix="mimi-st-dupsig.")
+    register_lease(la)
+    register_lease(lb)
+    caught_double_sig = False
+    try:
+        _cleanup_all(raise_if_signaled=True)
+    except SystemExit as exc:
+        caught_double_sig = exc.code == 128 + signal.SIGINT
+    finally:
+        _CANCEL_SIGNAL = 0
+        _PENDING_EXIT_SIGNAL = 0
+        if os.path.exists(dup_dir):
+            shutil.rmtree(dup_dir, ignore_errors=True)
+    if (not caught_double_sig or sorted(dup_reaped) != [999994, 999995]
+            or (not la.reaped) or (not lb.reaped) or os.path.exists(dup_dir)
+            or la in ACTIVE_LEASES or lb in ACTIVE_LEASES or dup_dir in ACTIVE_DIRS):
+        fail("SHUTDOWN_TIMEOUT", f"自检 double-sig-cleanup 未完整回收: caught={caught_double_sig} reaped={dup_reaped}", 1)
+
+    # 3e) r3 P2-3 内存夹具：独立 comm 字段探测（含空格 Xcode 应用路径、xctest、codex exec 精确单词）
+    args_queried: list[int] = []
+    def _mock_args(mapping: dict[int, str]):
+        def _fn(pid: int) -> str:
+            args_queried.append(pid)
+            return mapping.get(pid, "")
+        return _fn
+    c_xc, h_xc = detect_busy_processes("1001 /Applications/Xcode 16.2.app/Contents/Developer/usr/bin/xcodebuild\n", 9999, _mock_args({}))
+    if c_xc or (not h_xc) or args_queried:
+        fail("SHUTDOWN_TIMEOUT", "自检 host-probe 含空格 xcodebuild 路径漏报或多余读参", 1)
+    c_xt, h_xt = detect_busy_processes("1002 /Applications/Xcode Beta 2.app/Contents/Developer/usr/bin/xctest\n", 9999, _mock_args({}))
+    if c_xt or (not h_xt) or args_queried:
+        fail("SHUTDOWN_TIMEOUT", "自检 host-probe 含空格 xctest 路径漏报或多余读参", 1)
+    c_dir, h_dir = detect_busy_processes(
+        "1003 /opt/My Tools/exec dir/codex\n", 9999,
+        _mock_args({1003: "/opt/My Tools/exec dir/codex --version"}),
+    )
+    if c_dir or h_dir or args_queried != [1003]:
+        fail("SHUTDOWN_TIMEOUT", "自检 host-probe codex 路径含 exec 误报", 1)
+    args_queried.clear()
+    c_ex, h_ex = detect_busy_processes(
+        "1004 /opt/My Tools/codex\n", 9999,
+        _mock_args({1004: "/opt/My Tools/codex --sandbox read-only exec task"}),
+    )
+    if (not c_ex) or h_ex or args_queried != [1004]:
+        fail("SHUTDOWN_TIMEOUT", "自检 host-probe codex exec 漏报", 1)
+    args_queried.clear()
+    c_sub, h_sub = detect_busy_processes(
+        "1005 /opt/My Tools/codex\n", 9999,
+        _mock_args({1005: "/opt/My Tools/codex executor"}),
+    )
+    if c_sub or h_sub:
+        fail("SHUTDOWN_TIMEOUT", "自检 host-probe codex executor 误报为 exec", 1)
+    c_self, h_self = detect_busy_processes("9999 /Applications/Xcode 16.app/Contents/Developer/usr/bin/xcodebuild\n", 9999, _mock_args({}))
+    if c_self or h_self:
+        fail("SHUTDOWN_TIMEOUT", "自检 host-probe 未忽略自身 PID", 1)
 
     # 3c) 无锁信号取消：持锁期间 / Popen 登记交界 / mkdtemp 登记交界触发 SIGTERM 均不死锁且完整回收（r2 P2-2）
     sig_dir = mk_tracked_dir(prefix="mimi-st-sig.")
@@ -1055,8 +1214,9 @@ def run_self_test_cleanup() -> None:
         rm_tracked_dir(td_tm)
 
     sys.stdout.write(
-        f"SELF_TEST_CLEANUP_OK tool={tool} cli_rss_bytes={rss} direct=ok wrapper=ok "
-        f"leader_exit=ok pgid_reuse=ok sig_lock=ok sig_edges=ok build_pg=ok boundary_100_102=ok "
+        f"SELF_TEST_CLEANUP_OK tool={tool} cli_rss_bytes={rss} direct=ok wrapper=ok wrapper_graceful=ok "
+        f"leader_exit=ok pgid_reuse=ok wrapper_pid_reuse=ok sig_lock=ok sig_edges=ok double_sig_cleanup=ok "
+        f"host_probe_spaced=ok build_pg=ok boundary_100_102=ok "
         f"cli40_blocking_lag_ms={blk_med:.2f} cli40_poll_lag_ms={pol_med:.2f}{slp_str}\n"
     )
 
@@ -1369,6 +1529,7 @@ def main() -> None:
             sys.stdout.flush()
     finally:
         rm_tracked_dir(run_dir)
+        _cleanup_all(raise_if_signaled=True)
 
 
 main()
