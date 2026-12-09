@@ -123,6 +123,8 @@ enum WorkspaceSelectionHapticPolicy {
 /// 把分页 ScrollView 的像素偏移转换成项目索引空间。顶部胶囊只消费这个连续值，
 /// 因而 25% 的横滑就是 25% 的收缩/展开，不需要等 selection 在中点切换。
 enum WorkspacePagerTransition {
+    nonisolated static let distanceOpacityStep: Double = 0.16
+
     nonisolated static func pagePosition(
         contentOffsetX: CGFloat,
         leadingInset: CGFloat,
@@ -141,29 +143,152 @@ enum WorkspacePagerTransition {
     ) -> CGFloat {
         min(max(1 - abs(CGFloat(projectIndex) - pagePosition), 0), 1)
     }
+
+    nonisolated static func distanceOpacityFloor(restingNameDisclosure: CGFloat) -> Double {
+        0.42 + 0.26 * Double(restingNameDisclosure)
+    }
+
+    /// 波形透明度衰减触底的最小视觉距离。超过该距离后，`selectionProgress` 恒为 0 且
+    /// 胶囊透明度恒等于 `distanceOpacityFloor`，因此远端胶囊无需继续订阅滚动帧。
+    nonisolated static func maxEffectiveVisualDistance(restingNameDisclosure: CGFloat) -> CGFloat {
+        let floor = distanceOpacityFloor(restingNameDisclosure: restingNameDisclosure)
+        return CGFloat(max(0, (1.0 - floor) / distanceOpacityStep))
+    }
+
+    nonisolated static func clampedVisualDistance(
+        projectIndex: Int,
+        pagePosition: CGFloat,
+        maxVisualDistance: CGFloat
+    ) -> CGFloat {
+        min(abs(CGFloat(projectIndex) - pagePosition), maxVisualDistance)
+    }
+
+    nonisolated static func chipOpacity(
+        visualDistance: CGFloat,
+        restingNameDisclosure: CGFloat
+    ) -> Double {
+        let floor = distanceOpacityFloor(restingNameDisclosure: restingNameDisclosure)
+        return max(floor, 1 - Double(visualDistance) * distanceOpacityStep)
+    }
 }
 
-/// 高频滚动几何只发布给胶囊自身，避免横滑每一帧都重算完整的工作区会话列表。
-/// 使用 `@Observable` 实现属性级订阅：仅读取 `pagePosition` 的 `WorkspaceProjectChip`
-/// 在滚动帧重绘，持有状态但未读取的 `WorkspaceRootView` 不会被每帧失效。
+/// 单个胶囊独立的滚动过渡槽。仅当该胶囊自身的 `selectionProgress` 或
+/// `clampedVisualDistance` 真正变化时才写入属性，避免远端胶囊在滑动期间被高频失效。
+@MainActor
+@Observable
+final class WorkspaceChipTransitionSlot {
+    fileprivate(set) var selectionProgress: CGFloat?
+    fileprivate(set) var clampedVisualDistance: CGFloat?
+
+    init(selectionProgress: CGFloat? = nil, clampedVisualDistance: CGFloat? = nil) {
+        self.selectionProgress = selectionProgress
+        self.clampedVisualDistance = clampedVisualDistance
+    }
+
+    fileprivate func apply(selectionProgress: CGFloat?, clampedVisualDistance: CGFloat?) {
+        if self.selectionProgress != selectionProgress {
+            self.selectionProgress = selectionProgress
+        }
+        if self.clampedVisualDistance != clampedVisualDistance {
+            self.clampedVisualDistance = clampedVisualDistance
+        }
+    }
+}
+
+/// 高频滚动几何只分发到受影响的胶囊槽，避免横滑每一帧都重算完整工作区会话列表或远端胶囊。
+/// 内部容器存储均标记为 `@ObservationIgnored`，读取 `slot(for:)` 不会让父视图订阅滚动帧。
 @MainActor
 @Observable
 final class WorkspacePagerTransitionState {
-    private(set) var pagePosition: CGFloat?
+    @ObservationIgnored private var currentPagePosition: CGFloat?
+    @ObservationIgnored private var currentMaxVisualDistance: CGFloat =
+        WorkspacePagerTransition.maxEffectiveVisualDistance(restingNameDisclosure: 0)
+    @ObservationIgnored private var slotsByIndex: [Int: WorkspaceChipTransitionSlot] = [:]
+
+    var pagePosition: CGFloat? {
+        currentPagePosition
+    }
+
+    func slot(for index: Int) -> WorkspaceChipTransitionSlot {
+        if let existing = slotsByIndex[index] {
+            return existing
+        }
+        let slot: WorkspaceChipTransitionSlot
+        if let currentPagePosition {
+            slot = WorkspaceChipTransitionSlot(
+                selectionProgress: WorkspacePagerTransition.selectionProgress(
+                    projectIndex: index,
+                    pagePosition: currentPagePosition
+                ),
+                clampedVisualDistance: WorkspacePagerTransition.clampedVisualDistance(
+                    projectIndex: index,
+                    pagePosition: currentPagePosition,
+                    maxVisualDistance: currentMaxVisualDistance
+                )
+            )
+        } else {
+            slot = WorkspaceChipTransitionSlot()
+        }
+        slotsByIndex[index] = slot
+        return slot
+    }
+
+    func update(restingNameDisclosure: CGFloat) {
+        let nextMaxDistance = WorkspacePagerTransition.maxEffectiveVisualDistance(
+            restingNameDisclosure: restingNameDisclosure
+        )
+        guard abs(currentMaxVisualDistance - nextMaxDistance) >= 0.0001 else { return }
+        currentMaxVisualDistance = nextMaxDistance
+        guard let currentPagePosition else { return }
+        var transaction = Transaction(animation: nil)
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            syncSlots(for: currentPagePosition)
+        }
+    }
+
+    func pruneSlots(keepingCount count: Int) {
+        guard !slotsByIndex.isEmpty else { return }
+        slotsByIndex = slotsByIndex.filter { $0.key >= 0 && $0.key < count }
+    }
 
     func update(pagePosition: CGFloat?) {
-        if let current = self.pagePosition, let pagePosition,
+        if let current = currentPagePosition, let pagePosition,
            abs(current - pagePosition) < 0.0001 {
             return
         }
-        guard self.pagePosition != pagePosition else { return }
+        guard currentPagePosition != pagePosition else { return }
+        currentPagePosition = pagePosition
         // 几何值已经是系统滚动的呈现帧；禁止再套动画，否则胶囊会落后于手指。
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            self.pagePosition = pagePosition
+            syncSlots(for: pagePosition)
         }
         WorkspaceSwipeSignpost.recordGeometryTick(pagePosition.map(Double.init))
+    }
+
+    private func syncSlots(for pagePosition: CGFloat?) {
+        guard !slotsByIndex.isEmpty else { return }
+        if let pagePosition {
+            for (index, slot) in slotsByIndex {
+                slot.apply(
+                    selectionProgress: WorkspacePagerTransition.selectionProgress(
+                        projectIndex: index,
+                        pagePosition: pagePosition
+                    ),
+                    clampedVisualDistance: WorkspacePagerTransition.clampedVisualDistance(
+                        projectIndex: index,
+                        pagePosition: pagePosition,
+                        maxVisualDistance: currentMaxVisualDistance
+                    )
+                )
+            }
+        } else {
+            for slot in slotsByIndex.values {
+                slot.apply(selectionProgress: nil, clampedVisualDistance: nil)
+            }
+        }
     }
 }
 

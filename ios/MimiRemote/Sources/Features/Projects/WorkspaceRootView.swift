@@ -591,6 +591,13 @@ struct WorkspaceRootView: View {
         }
         .onChange(of: sessionStore.sidebarProjects.map(\.id)) { _, _ in
             pagerTransitionState.update(pagePosition: nil)
+            pagerTransitionState.pruneSlots(keepingCount: sessionStore.sidebarProjects.count)
+            pagerTransitionState.update(
+                restingNameDisclosure: WorkspaceStripLayout.restingNameDisclosure(
+                    viewportWidth: workspaceStripViewportWidth,
+                    projectCount: sessionStore.sidebarProjects.count
+                )
+            )
             synchronizeSelection()
         }
         .sheet(item: $openWorkspacePresenter.presentation) { presentation in
@@ -1054,6 +1061,12 @@ struct WorkspaceRootView: View {
                 } action: { width in
                     guard width > 0, workspaceStripViewportWidth != width else { return }
                     workspaceStripViewportWidth = width
+                    pagerTransitionState.update(
+                        restingNameDisclosure: WorkspaceStripLayout.restingNameDisclosure(
+                            viewportWidth: width,
+                            projectCount: sessionStore.sidebarProjects.count
+                        )
+                    )
                 }
                 .onChange(of: selectedWorkspaceID) { previousID, selectedID in
                     handleWorkspaceSelectionHaptic(previousID: previousID, selectedID: selectedID)
@@ -1111,48 +1124,62 @@ struct WorkspaceRootView: View {
         restingNameDisclosure: CGFloat
     ) -> some View {
         let profileID = appStore.activeHostScope.profileID
-        let projectIDs = sessionStore.sidebarProjects.map(\.id)
+        let projects = sessionStore.sidebarProjects
+        let projectIDs = projects.map(\.id)
         let iconStyle = appearanceStore.style(profileID: profileID)
-        let characterAssignments = appearanceStore.characterAssignments(
-            style: iconStyle,
-            profileID: profileID,
-            projectIDs: projectIDs
-        )
-        let emojiAssignments = appearanceStore.emojiAssignments(
-            profileID: profileID,
-            projectIDs: projectIDs
-        )
-        let selectedIndex = sessionStore.sidebarProjects.firstIndex { $0.id == selectedWorkspaceID }
+        let characterAssignments: [String: WorkspaceCharacterIcon] = iconStyle.usesCharacters
+            ? appearanceStore.characterAssignments(
+                style: iconStyle,
+                profileID: profileID,
+                projectIDs: projectIDs
+            )
+            : [:]
+        let emojiAssignments: [String: String] = iconStyle.usesCharacters
+            ? [:]
+            : appearanceStore.emojiAssignments(
+                profileID: profileID,
+                projectIDs: projectIDs
+            )
+        let selectedIndex = projects.firstIndex { $0.id == selectedWorkspaceID }
 
         // 胶囊数量等于本机工作区数量，且每个都很轻；用 HStack 而不是 LazyHStack，
         // 否则选中项展开时宽度动画会因为懒加载复用而跳变。
         return HStack(spacing: WorkspaceStripLayout.chipSpacing) {
             if (catalogLoad.state == .loading || sessionStore.isEstablishingConnection)
-                && sessionStore.sidebarProjects.isEmpty {
+                && projects.isEmpty {
                 ForEach(0..<4, id: \.self) { index in
+                    let placeholderID = "loading-\(index)"
+                    let placeholderIcon: WorkspaceProjectIconContent = iconStyle.usesCharacters
+                        ? .character(
+                            appearanceStore.character(
+                                style: iconStyle,
+                                profileID: profileID,
+                                projectID: placeholderID
+                            )
+                        )
+                        : .emoji(
+                            appearanceStore.emoji(
+                                profileID: profileID,
+                                projectID: placeholderID
+                            )
+                        )
                     WorkspaceProjectChip(
-                        project: AgentProject(id: "loading-\(index)", name: L10n.text("ui.loading_workspace"), path: "/Users/you/code/project"),
+                        project: AgentProject(
+                            id: placeholderID,
+                            name: L10n.text("ui.loading_workspace"),
+                            path: "/Users/you/code/project"
+                        ),
                         profileID: profileID,
                         appearanceStore: appearanceStore,
                         iconStyle: iconStyle,
-                        displayedCharacter: appearanceStore.character(
-                            style: iconStyle,
-                            profileID: profileID,
-                            projectID: "loading-\(index)"
-                        ),
-                        displayedEmoji: appearanceStore.emoji(
-                            profileID: profileID,
-                            projectID: "loading-\(index)"
-                        ),
-                        unavailableCharacterIDs: [],
-                        unavailableEmoji: [],
+                        displayedIcon: placeholderIcon,
+                        allProjectIDs: [],
                         gitSummary: nil,
                         isUnavailable: false,
                         isSelected: index == 0,
-                        projectIndex: index,
                         distanceFromSelection: index,
                         restingNameDisclosure: restingNameDisclosure,
-                        pagerTransitionState: pagerTransitionState,
+                        transitionSlot: nil,
                         allowsCustomization: false,
                         tokens: tokens,
                         action: {},
@@ -1162,49 +1189,35 @@ struct WorkspaceRootView: View {
                     .redacted(reason: .placeholder)
                 }
             } else {
-                ForEach(sessionStore.sidebarProjects) { project in
-                    let displayedCharacter = characterAssignments[project.id]
-                        ?? appearanceStore.character(
-                            style: iconStyle,
-                            profileID: profileID,
-                            projectID: project.id
+                ForEach(Array(projects.enumerated()), id: \.element.id) { projectIndex, project in
+                    let displayedIcon: WorkspaceProjectIconContent = if iconStyle.usesCharacters {
+                        .character(
+                            characterAssignments[project.id]
+                                ?? appearanceStore.character(
+                                    style: iconStyle,
+                                    profileID: profileID,
+                                    projectID: project.id
+                                )
                         )
-                    let displayedEmoji = emojiAssignments[project.id]
-                        ?? appearanceStore.emoji(profileID: profileID, projectID: project.id)
-                    let projectIndex = projectIDs.firstIndex(of: project.id) ?? 0
-                    let unavailableCharacterIDs: Set<String> =
-                        projectIDs.count
-                            <= WorkspaceAppearanceStore.characters(for: iconStyle).count
-                        ? Set(
-                            characterAssignments.compactMap { otherProjectID, character in
-                                otherProjectID == project.id ? nil : character.id
-                            }
+                    } else {
+                        .emoji(
+                            emojiAssignments[project.id]
+                                ?? appearanceStore.emoji(profileID: profileID, projectID: project.id)
                         )
-                        : []
-                    let unavailableEmoji: Set<String> =
-                        projectIDs.count <= WorkspaceAppearanceStore.builtInEmoji.count
-                        ? Set(
-                            emojiAssignments.compactMap { otherProjectID, emoji in
-                                otherProjectID == project.id ? nil : emoji
-                            }
-                        )
-                        : []
+                    }
                     WorkspaceProjectChip(
                         project: project,
                         profileID: profileID,
                         appearanceStore: appearanceStore,
                         iconStyle: iconStyle,
-                        displayedCharacter: displayedCharacter,
-                        displayedEmoji: displayedEmoji,
-                        unavailableCharacterIDs: unavailableCharacterIDs,
-                        unavailableEmoji: unavailableEmoji,
+                        displayedIcon: displayedIcon,
+                        allProjectIDs: projectIDs,
                         gitSummary: sessionStore.workspaceGitSummaryByPath[project.path],
                         isUnavailable: sessionStore.isWorkspaceUnavailable(project.id),
                         isSelected: selectedWorkspaceID == project.id,
-                        projectIndex: projectIndex,
                         distanceFromSelection: selectedIndex.map { abs($0 - projectIndex) } ?? 0,
                         restingNameDisclosure: restingNameDisclosure,
-                        pagerTransitionState: pagerTransitionState,
+                        transitionSlot: pagerTransitionState.slot(for: projectIndex),
                         allowsCustomization: true,
                         tokens: tokens
                     ) {
@@ -1758,225 +1771,5 @@ struct WorkspaceRootView: View {
 
     private func fallbackSessionLoadState(for key: WorkspaceSessionPresentationKey) -> WorkspaceSessionLoadState {
         runtimeSessionPagesByKey[key]?.hasLoadedFirstPage == true ? .loaded : .idle
-    }
-
-}
-
-/// 44pt 的项目胶囊：选中项展开成带名称的胶囊，其余收缩成头像圆，整行只占一条控件带。
-/// 原来 316×138pt 卡片上有三个可见操作，胶囊只留得下“选中”；Git 变更、换图标和移除目录
-/// 都是低频操作，收进长按菜单。分支与 Git 状态改由页面的状态行承担。
-private struct WorkspaceProjectChip: View {
-    @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let project: AgentProject
-    let profileID: String
-    @ObservedObject var appearanceStore: WorkspaceAppearanceStore
-    let iconStyle: WorkspaceIconStyle
-    let displayedCharacter: WorkspaceCharacterIcon
-    let displayedEmoji: String
-    let unavailableCharacterIDs: Set<String>
-    let unavailableEmoji: Set<String>
-    /// 胶囊本身不再展示 Git 摘要；这里只用来决定“Git 变更”菜单项是否可用。
-    let gitSummary: GitStatusResponse?
-    let isUnavailable: Bool
-    let isSelected: Bool
-    let projectIndex: Int
-    /// 距选中项的档数。只用来做透明度和图标微缩的衰减，不改变行高——
-    /// 行高一旦随选中位置起伏，横向滚动时整条控件带会上下抖动。
-    let distanceFromSelection: Int
-    /// 宽屏信息密度底值。名称可半展开，但选中材质仍只读取分页进度。
-    let restingNameDisclosure: CGFloat
-    let pagerTransitionState: WorkspacePagerTransitionState
-    let allowsCustomization: Bool
-    let tokens: ThemeTokens
-    let action: () -> Void
-    let onOpenGitChanges: () -> Void
-    let onConfirmRemove: () -> Void
-
-    @State private var isPresentingIconPicker = false
-    @State private var isPresentingRemoveConfirmation = false
-    @State private var measuredNameWidth: CGFloat = 0
-
-    var body: some View {
-        let progress = selectionProgress
-        let restingNameWidth = min(
-            measuredNameWidth,
-            WorkspaceStripLayout.restingNameWidth
-        ) * restingNameDisclosure
-        let nameWidth = restingNameWidth + (measuredNameWidth - restingNameWidth) * progress
-        let restingNameOpacity = min(1, restingNameDisclosure * 1.6)
-        let nameOpacity = restingNameOpacity + (1 - restingNameOpacity) * progress
-        let distanceOpacityFloor = 0.42 + 0.26 * Double(restingNameDisclosure)
-
-        Button(action: action) {
-            HStack(spacing: 0) {
-                iconTile
-
-                Text(project.name)
-                    .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                    .foregroundStyle(
-                        tokens.secondaryText.mix(
-                            with: tokens.primaryText,
-                            by: Double(progress)
-                        )
-                    )
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.leading, 8)
-                    .frame(width: nameWidth, alignment: .leading)
-                    .clipped()
-                    .opacity(Double(nameOpacity))
-                    .background {
-                        // 非选中项首帧的可见文字宽度可能为 0；若直接测裁切后的 Text，
-                        // 宽屏底值永远没有机会展开。背景副本固定按完整内容测量，但不参与布局。
-                        Text(project.name)
-                            .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                            .lineLimit(1)
-                            .fixedSize()
-                            .padding(.leading, 8)
-                            .hidden()
-                            .onGeometryChange(for: CGFloat.self) { proxy in
-                                proxy.size.width
-                            } action: { width in
-                                guard width > 0, measuredNameWidth != width else { return }
-                                measuredNameWidth = width
-                            }
-                    }
-            }
-            .padding(.horizontal, 8 + 4 * progress)
-            .frame(height: WorkspaceStripLayout.chipHeight)
-            // 统一使用交互式透明玻璃胶囊；中性提亮和名称宽度读取同一份 0...1 进度，
-            // 旧项目退场与新项目进入同帧发生。
-            .contentShape(Capsule())
-            .workbenchGlassSurface(
-                shape: Capsule(),
-                tokens: tokens,
-                tintLevel: Double(progress),
-                interactive: true
-            )
-            // 波形衰减：越远离选中项越淡。只动透明度，不动行高——
-            // 行高一旦随选中位置起伏，横向滚动时整条控件带会上下抖。
-            .opacity(max(distanceOpacityFloor, 1 - Double(visualDistance) * 0.16))
-        }
-        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .contextMenu { contextActions }
-        .popover(isPresented: $isPresentingIconPicker, arrowEdge: .top) {
-            iconPicker
-        }
-        // iPad 会把 confirmationDialog 适配成 popover；挂在胶囊本身，
-        // 让系统在旋转和分栏宽度变化时按当前位置计算箭头，而不是使用整页根视图。
-        .confirmationDialog(
-            L10n.text("ui.remove_directory"),
-            isPresented: $isPresentingRemoveConfirmation,
-            titleVisibility: .visible
-        ) {
-            Button(L10n.format("ui.remove_directory_value", project.name), role: .destructive) {
-                onConfirmRemove()
-            }
-            .accessibilityIdentifier("workspace.remove.confirm.\(project.id)")
-            Button(L10n.text("ui.cancel"), role: .cancel) {
-                isPresentingRemoveConfirmation = false
-            }
-        } message: {
-            Text(L10n.text("ui.removing_a_directory_only_removes_it_from_the_workspace"))
-        }
-        .accessibilityLabel(accessibilitySummary)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityIdentifier("workspace.card.\(project.id)")
-    }
-    /// Reduce Motion 下只在分页落定后静态切换；正常模式完全读取系统滚动的呈现位置。
-    private var selectionProgress: CGFloat {
-        guard !reduceMotion, let pagePosition = pagerTransitionState.pagePosition else {
-            return isSelected ? 1 : 0
-        }
-        return WorkspacePagerTransition.selectionProgress(
-            projectIndex: projectIndex,
-            pagePosition: pagePosition
-        )
-    }
-    private var visualDistance: CGFloat {
-        guard !reduceMotion, let pagePosition = pagerTransitionState.pagePosition else {
-            return CGFloat(distanceFromSelection)
-        }
-        return abs(CGFloat(projectIndex) - pagePosition)
-    }
-
-    @ViewBuilder
-    private var contextActions: some View {
-        Button(action: onOpenGitChanges) {
-            Label(L10n.text("ui.git_changes"), systemImage: "doc.text.magnifyingglass")
-        }
-        .disabled(gitSummary?.isRepository == false)
-        .accessibilityIdentifier("workspace.card.git.\(project.id)")
-
-        if allowsCustomization {
-            Button {
-                isPresentingIconPicker = true
-            } label: {
-                Label(
-                    L10n.text("ui.workspace_icon"),
-                    systemImage: iconStyle == .emoji ? "face.smiling" : "person.crop.square"
-                )
-            }
-            .accessibilityIdentifier("workspace.card.icon.\(project.id)")
-        }
-
-        Button(role: .destructive) {
-            isPresentingRemoveConfirmation = true
-        } label: {
-            Label(L10n.text("ui.remove_directory"), systemImage: "xmark.circle")
-        }
-        .accessibilityIdentifier("workspace.remove.request.\(project.id)")
-    }
-
-    @ViewBuilder
-    private var iconTile: some View {
-        let size = WorkspaceStripLayout.chipIconSize
-        WorkspaceProjectIconTile(
-            content: iconStyle.usesCharacters
-                ? .character(displayedCharacter)
-                : .emoji(displayedEmoji),
-            size: size,
-            tokens: tokens
-        )
-        .opacity(isUnavailable ? 0.62 : 1)
-    }
-
-    @ViewBuilder
-    private var iconPicker: some View {
-        if iconStyle.usesCharacters {
-            WorkspaceCharacterPicker(
-                project: project,
-                profileID: profileID,
-                appearanceStore: appearanceStore,
-                style: iconStyle,
-                currentCharacterID: displayedCharacter.id,
-                unavailableCharacterIDs: unavailableCharacterIDs,
-                tokens: tokens
-            )
-        } else {
-            WorkspaceEmojiPicker(
-                project: project,
-                profileID: profileID,
-                appearanceStore: appearanceStore,
-                currentEmoji: displayedEmoji,
-                unavailableEmoji: unavailableEmoji,
-                tokens: tokens
-            )
-        }
-    }
-
-    private var accessibilitySummary: String {
-        let status = isUnavailable
-            ? L10n.text("ui.need_to_retry")
-            : L10n.text("ui.git_status_unknown")
-        let selected = isSelected ? L10n.text("ui.selected_b4f8bea5") : ""
-        return L10n.format(
-            "ui.workspace_card_summary",
-            project.name,
-            project.path,
-            status,
-            selected
-        )
     }
 }
