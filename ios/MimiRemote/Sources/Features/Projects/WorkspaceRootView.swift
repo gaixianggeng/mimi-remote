@@ -505,7 +505,18 @@ struct WorkspaceRootView: View {
             }
         }
         .onChange(of: selectedWorkspaceID) { previousID, selectedID in
-            sessionRefreshOwner.cancelAll(cause: .scopeChange)
+            let cancelledKeys = sessionRefreshOwner.cancelForSelectionChange(
+                previousWorkspaceID: previousID,
+                retainingPrefetchKeys: retainedNeighborPrefetchKeys(
+                    selectedWorkspaceID: selectedID,
+                    excludingWorkspaceID: previousID
+                ),
+                cause: .scopeChange
+            )
+            if !cancelledKeys.isEmpty {
+                let cancelledSet = Set(cancelledKeys)
+                sessionLoadInvocationTokens.remove { cancelledSet.contains($0) }
+            }
             dragSignpostTracker.recordSelectionChange(
                 previousID: previousID, nextID: selectedID,
                 isExplicitTap: selectedID != nil && pendingHapticWorkspaceID == selectedID,
@@ -1483,6 +1494,26 @@ struct WorkspaceRootView: View {
         ).joined(separator: "|")
     }
 
+    /// 计算新选中页 `[index - 1, index + 1]` 窗口内允许继续保留的独立邻页预取 key 集合；
+    /// 始终排除 `excludingWorkspaceID`（上一选中页），确保上一页刷新永远被取消。
+    private func retainedNeighborPrefetchKeys(
+        selectedWorkspaceID: String?,
+        excludingWorkspaceID: String?
+    ) -> Set<WorkspaceSessionPresentationKey> {
+        guard !browseScope.isAll, let selectedWorkspaceID else {
+            return []
+        }
+        let projects = sessionStore.sidebarProjects
+        guard let index = projects.firstIndex(where: { $0.id == selectedWorkspaceID }) else {
+            return []
+        }
+        let windowProjects = [index - 1, index, index + 1]
+            .filter { projects.indices.contains($0) }
+            .map { projects[$0] }
+            .filter { $0.id != excludingWorkspaceID }
+        return Set(windowProjects.map(workspaceSessionPresentationKey(for:)))
+    }
+
     private func workspaceSessionPresentationKey(for project: AgentProject) -> WorkspaceSessionPresentationKey {
         WorkspaceSessionPresentationKey(
             hostScope: appStore.activeHostScope,
@@ -1658,7 +1689,15 @@ struct WorkspaceRootView: View {
               sessionStore.sidebarProjects.contains(where: {
                   $0.id == project.id && $0.path == presentationKey.workspacePath
               }) else { return }
-        await sessionRefreshOwner.refresh(key: presentationKey, allowsCancelledWaiter: restartFromFirst) {
+        let kind: WorkspaceSessionRefreshOwner.RefreshKind = (reason == .prefetch)
+            ? .neighborPrefetch
+            : .selectedPage
+        await sessionRefreshOwner.refresh(
+            key: presentationKey,
+            kind: kind,
+            reuseInFlight: !restartFromFirst,
+            allowsCancelledWaiter: restartFromFirst
+        ) {
             await performWorkspaceSessionsRefresh(
                 project: project, presentationKey: presentationKey, restartFromFirst: restartFromFirst, reason: reason
             )
