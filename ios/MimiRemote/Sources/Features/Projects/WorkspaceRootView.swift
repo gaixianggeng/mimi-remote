@@ -333,6 +333,7 @@ struct WorkspaceRootView: View {
     @State private var pagerSelectionIsUserDriven = false
     @State private var pendingHapticWorkspaceID: String?
     @State private var suppressedHapticWorkspaceID: String?
+    @State private var dragSignpostTracker = WorkspacePagerDragSignpostTracker()
 
     init(
         browseScope: Binding<WorkspaceSessionBrowseScope>,
@@ -417,6 +418,16 @@ struct WorkspaceRootView: View {
     }
 
     var body: some View {
+        WorkspaceSwipeSignpost.measureSync(
+            WorkspaceSwipeSignpost.beginRootBody(
+                projectCount: sessionStore.sidebarProjects.count,
+                isAll: browseScope.isAll
+            )
+        ) { rootBodyContent() }
+    }
+
+    @ViewBuilder
+    private func rootBodyContent() -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let isInNoHostEmptyState = appStore.hasNoConfiguredHost
         let catalogRefreshScope = WorkspaceCatalogRefreshScope(
@@ -473,13 +484,13 @@ struct WorkspaceRootView: View {
             synchronizeSelection()
         }
         .onChange(of: appStore.activeHostScope) { _, _ in
-            sessionRefreshOwner.cancelAll()
+            sessionRefreshOwner.cancelAll(cause: .hostChange)
             cancelManualCatalogRefresh()
             mergedCoordinator.resetAll()
         }
         .onChange(of: appStore.hasNoConfiguredHost) { _, hasNoHost in
             if hasNoHost {
-                sessionRefreshOwner.cancelAll()
+                sessionRefreshOwner.cancelAll(cause: .hostChange)
                 cancelManualCatalogRefresh()
                 catalogLoad.reset()
                 mergedCoordinator.resetAll()
@@ -487,15 +498,21 @@ struct WorkspaceRootView: View {
         }
         .onChange(of: appStore.isCredentialMemorySuspended) { _, isSuspended in
             if isSuspended {
-                sessionRefreshOwner.cancelAll()
+                sessionRefreshOwner.cancelAll(cause: .hostChange)
                 cancelManualCatalogRefresh()
             }
         }
-        .onChange(of: selectedWorkspaceID) { _, selectedID in
-            sessionRefreshOwner.cancelAll()
+        .onChange(of: selectedWorkspaceID) { previousID, selectedID in
+            sessionRefreshOwner.cancelAll(cause: .scopeChange)
+            dragSignpostTracker.recordSelectionChange(
+                previousID: previousID, nextID: selectedID,
+                isExplicitTap: selectedID != nil && pendingHapticWorkspaceID == selectedID,
+                isUserPaging: pagerSelectionIsUserDriven
+            )
             onWorkspaceSelectionChange?(selectedID)
         }
         .onDisappear {
+            dragSignpostTracker.endIfActive(selectedID: selectedWorkspaceID)
             sessionRefreshOwner.deactivate()
             cancelManualCatalogRefresh()
         }
@@ -518,7 +535,9 @@ struct WorkspaceRootView: View {
                       $0.id == presentationKey.workspaceID && $0.path == presentationKey.workspacePath
                   })
             else { return }
-            await refreshWorkspaceSessions(project: project, presentationKey: presentationKey)
+            let reason = dragSignpostTracker.refreshReasonForSelection(project.id, isUserPaging: pagerSelectionIsUserDriven)
+            dragSignpostTracker.consumePendingTap(ifMatching: project.id)
+            await refreshWorkspaceSessions(project: project, presentationKey: presentationKey, reason: reason)
         }
         .task(id: mergedRefreshScope) {
             guard !mergedRefreshScope.hasNoConfiguredHost,
@@ -528,11 +547,9 @@ struct WorkspaceRootView: View {
                       $0.id == mergedKey.workspaceID && $0.path == mergedKey.workspacePath
                   })
             else { return }
-            await mergedCoordinator.refresh(
-                project: project,
-                key: mergedKey,
-                sessionStore: sessionStore
-            )
+            let reason = dragSignpostTracker.refreshReasonForSelection(project.id, isUserPaging: pagerSelectionIsUserDriven)
+            dragSignpostTracker.consumePendingTap(ifMatching: project.id)
+            await mergedCoordinator.refresh(project: project, key: mergedKey, sessionStore: sessionStore, reason: reason)
         }
         .task(id: mergedAvailabilityReconcileScope) {
             guard !mergedAvailabilityReconcileScope.hasNoConfiguredHost,
@@ -546,6 +563,9 @@ struct WorkspaceRootView: View {
                 key: mergedKey,
                 sessionStore: sessionStore
             )
+            if Task.isCancelled {
+                WorkspaceSwipeSignpost.recordCancel(layer: .pageTask, mode: .all, workspaceID: mergedKey.workspaceID, runtime: "all", cause: .scopeChange)
+            }
         }
         .task(id: neighborPrefetchScope) {
             // 「全部」视图每切一个工作区都会并发请求多个运行时；不预先拉取左右相邻工作区，
@@ -564,7 +584,8 @@ struct WorkspaceRootView: View {
                 }
                 await refreshWorkspaceSessions(
                     project: project,
-                    presentationKey: presentationKey
+                    presentationKey: presentationKey,
+                    reason: .prefetch
                 )
             }
         }
@@ -828,8 +849,12 @@ struct WorkspaceRootView: View {
             )
         } action: { _, pagePosition in
             pagerTransitionState.update(pagePosition: pagePosition)
+#if DEBUG || MIMI_PERF_SIGNPOST
+            dragSignpostTracker.recordGeometryChanged(selectedID: selectedWorkspaceID)
+#endif
         }
         .onScrollPhaseChange { _, phase in
+            dragSignpostTracker.handlePhaseChange(.init(phase), selectedID: selectedWorkspaceID, browseScope: browseScope.id)
             switch phase {
             case .tracking, .interacting, .decelerating:
                 if !pagerSelectionIsUserDriven {
@@ -844,6 +869,9 @@ struct WorkspaceRootView: View {
             }
         }
         .scrollIndicators(.hidden)
+#if DEBUG
+        .modifier(DebugWorkspacePagerIdentifierModifier())
+#endif
     }
 
     private func workspaceLoadingState(tokens: ThemeTokens) -> some View {
@@ -1210,6 +1238,7 @@ struct WorkspaceRootView: View {
     private func selectWorkspace(id: String, providesHaptic: Bool = false) {
         guard selectedWorkspaceID != id else { return }
         if providesHaptic {
+            dragSignpostTracker.markExplicitTap(id: id)
             pendingHapticWorkspaceID = id
             suppressedHapticWorkspaceID = nil
             MimiHaptics.prepare(.snap)
@@ -1272,11 +1301,13 @@ struct WorkspaceRootView: View {
             let cachedPageState = runtimeSessionPagesByKey[presentationKey]
             // Store 已有首屏时先按当前 Runtime 投影，避免进入工作区或切换筛选后先退回骨架屏；
             // authoritative 请求仍会在后台刷新，并在返回后接管独立 cursor 与 hasMore。
-            let storedRuntimeSessions = sessionStore.directoryScopedSessions(
-                workspaceID: project.id,
-                runtimeProvider: presentationKey.runtimeProvider
-            )
-            let loadedSessions = cachedPageState?.reconciledSessions(with: storedRuntimeSessions) ?? storedRuntimeSessions
+            let (storedRuntimeSessions, loadedSessions): ([AgentSession], [AgentSession]) = {
+                let token = WorkspaceSwipeSignpost.beginDetailProjection(workspaceID: project.id, mode: .single)
+                let stored = sessionStore.directoryScopedSessions(workspaceID: project.id, runtimeProvider: presentationKey.runtimeProvider)
+                let loaded = cachedPageState?.reconciledSessions(with: stored) ?? stored
+                WorkspaceSwipeSignpost.endDetailProjection(token, rawCount: stored.count, visibleCount: loaded.count)
+                return (stored, loaded)
+            }()
             let loadState = sessionLoadState(for: presentationKey)
             let visibleLimit = workspaceSessionVisibleLimit(for: presentationKey)
             WorkspaceDetailView(
@@ -1311,7 +1342,8 @@ struct WorkspaceRootView: View {
                         await refreshWorkspaceSessions(
                             project: project,
                             presentationKey: presentationKey,
-                            restartFromFirst: true
+                            restartFromFirst: true,
+                            reason: .manual
                         )
                     }
                 },
@@ -1475,13 +1507,19 @@ struct WorkspaceRootView: View {
             remoteHasMore: pageState.hasMore
         ) {
             do {
-                let page = try await sessionStore.workspaceRuntimeSessionsPage(
-                    projectID: project.id,
-                    runtimeProvider: presentationKey.runtimeProvider,
-                    cursor: pageState.nextCursor,
-                    limit: SessionStore.expandedSessionPageLimit,
-                    excludingListableSessionIDs: Set(pageState.sessions.map(\.id))
+                let loadMoreContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    workspaceID: project.id, runtime: presentationKey.runtimeProvider,
+                    mode: .single, pageIndex: pageState.observedNextPageIndex, isRetry: false
                 )
+                let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(loadMoreContext) {
+                    try await sessionStore.workspaceRuntimeSessionsPage(
+                        projectID: project.id,
+                        runtimeProvider: presentationKey.runtimeProvider,
+                        cursor: pageState.nextCursor,
+                        limit: SessionStore.expandedSessionPageLimit,
+                        excludingListableSessionIDs: Set(pageState.sessions.map(\.id))
+                    )
+                }
                 pageState.append(page)
                 runtimeSessionPagesByKey[presentationKey] = pageState
                 sessionLoadStates[presentationKey] = .loaded
@@ -1567,7 +1605,8 @@ struct WorkspaceRootView: View {
                 project: project,
                 key: mergedKey,
                 sessionStore: sessionStore,
-                restartFromFirst: true
+                restartFromFirst: true,
+                reason: .manual
             )
         } else {
             let presentationKey = workspaceSessionPresentationKey(for: project)
@@ -1575,7 +1614,8 @@ struct WorkspaceRootView: View {
             await refreshWorkspaceSessions(
                 project: project,
                 presentationKey: presentationKey,
-                restartFromFirst: true
+                restartFromFirst: true,
+                reason: .manual
             )
         }
         // 目录同步要活过这次下拉手势本身，所以不能用 refreshable 任务的取消状态当门槛：
@@ -1589,7 +1629,8 @@ struct WorkspaceRootView: View {
     private func refreshWorkspaceSessions(
         project: AgentProject,
         presentationKey: WorkspaceSessionPresentationKey,
-        restartFromFirst: Bool = false
+        restartFromFirst: Bool = false,
+        reason: WorkspaceSwipeSignpost.RefreshReason = .initial
     ) async {
         // 有效手动操作在进入 owner 前也可能被 SwiftUI 取消等待者。
         // 页面 owner 的活动状态与 Store 的 Host/路径 lease 决定它是否还能启动。
@@ -1601,7 +1642,7 @@ struct WorkspaceRootView: View {
               }) else { return }
         await sessionRefreshOwner.refresh(key: presentationKey, allowsCancelledWaiter: restartFromFirst) {
             await performWorkspaceSessionsRefresh(
-                project: project, presentationKey: presentationKey, restartFromFirst: restartFromFirst
+                project: project, presentationKey: presentationKey, restartFromFirst: restartFromFirst, reason: reason
             )
         }
     }
@@ -1609,8 +1650,14 @@ struct WorkspaceRootView: View {
     private func performWorkspaceSessionsRefresh(
         project: AgentProject,
         presentationKey: WorkspaceSessionPresentationKey,
-        restartFromFirst: Bool
+        restartFromFirst: Bool,
+        reason: WorkspaceSwipeSignpost.RefreshReason = .initial
     ) async {
+        let logicalToken = WorkspaceSwipeSignpost.beginLogicalRefresh(
+            workspaceID: project.id, runtime: presentationKey.runtimeProvider, mode: .single, reason: reason
+        )
+        var logicalOutcome: WorkspaceSwipeSignpost.LogicalOutcome = .cancelled
+        defer { WorkspaceSwipeSignpost.endLogicalRefresh(logicalToken, outcome: logicalOutcome) }
         // 每个 Runtime 独立占有提交 token；切换筛选不会让旧请求覆盖当前 Runtime 的缓存。
         let invocationID = sessionLoadInvocationTokens.begin(for: presentationKey)
         let canonicalSessionIDsBeforeLoad = Set<SessionID>(
@@ -1620,15 +1667,21 @@ struct WorkspaceRootView: View {
             ).map(\.id)
         )
         sessionLoadStates[presentationKey] = .loading
+        let rpcContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: project.id, runtime: presentationKey.runtimeProvider, mode: .single, isRetry: false
+        )
         do {
-            let page = try await sessionStore.workspaceRuntimeSessionsPage(
-                projectID: project.id,
-                runtimeProvider: presentationKey.runtimeProvider,
-                cursor: nil,
-                limit: SessionStore.initialSessionPageLimit,
-                restartFromFirst: restartFromFirst
-            )
+            let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(rpcContext) {
+                try await sessionStore.workspaceRuntimeSessionsPage(
+                    projectID: project.id,
+                    runtimeProvider: presentationKey.runtimeProvider,
+                    cursor: nil,
+                    limit: SessionStore.initialSessionPageLimit,
+                    restartFromFirst: restartFromFirst
+                )
+            }
             guard sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey) else {
+                logicalOutcome = .superseded
                 return
             }
             guard !Task.isCancelled,
@@ -1638,6 +1691,7 @@ struct WorkspaceRootView: View {
                   })
             else {
                 sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
+                logicalOutcome = .cancelled
                 return
             }
             var nextState = WorkspaceRuntimeSessionPageState()
@@ -1648,15 +1702,19 @@ struct WorkspaceRootView: View {
             runtimeSessionPagesByKey[presentationKey] = nextState
             workspaceSessionVisibleLimitByKey[presentationKey] = SessionStore.initialSessionPageLimit
             sessionLoadStates[presentationKey] = .loaded
+            logicalOutcome = .ok
         } catch {
             guard sessionLoadInvocationTokens.isCurrent(invocationID, for: presentationKey) else {
+                logicalOutcome = .superseded
                 return
             }
             switch workspaceSessionLoadFailureDisposition(error) {
             case .cancelled:
                 sessionLoadStates[presentationKey] = fallbackSessionLoadState(for: presentationKey)
+                logicalOutcome = .cancelled
             case .failed(let message):
                 sessionLoadStates[presentationKey] = .failed(message)
+                logicalOutcome = .failed
             }
         }
     }

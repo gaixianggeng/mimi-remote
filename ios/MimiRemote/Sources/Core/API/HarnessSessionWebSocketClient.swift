@@ -479,6 +479,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
                 throw HarnessTransportError.closed
             }
             if !consumed {
+                WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .followBatch)
                 try await Task.sleep(for: .milliseconds(10))
             }
         }
@@ -501,6 +502,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
             guard await runtime.isConnectionCurrent(runtimeGeneration) else {
                 throw HarnessTransportError.closed
             }
+            WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .followNext)
             try await Task.sleep(for: .milliseconds(10))
         }
         throw CancellationError()

@@ -19,7 +19,7 @@ final class WorkspaceSessionRefreshOwner {
 
     func deactivate() {
         isActive = false
-        cancelAll()
+        cancelAll(cause: .disappear)
     }
 
     func refresh(
@@ -28,7 +28,16 @@ final class WorkspaceSessionRefreshOwner {
         operation: @escaping @MainActor () async -> Void
     ) async {
         guard isActive, allowsCancelledWaiter || !Task.isCancelled else { return }
-        tasks[key]?.task.cancel()
+        if let existing = tasks[key] {
+            existing.task.cancel()
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .pageTask,
+                mode: .single,
+                workspaceID: key.workspaceID,
+                runtime: key.runtimeProvider,
+                cause: .sameKeyReplaced
+            )
+        }
         let id = UUID()
         let task = Task { @MainActor in await operation() }
         tasks[key] = (id, task)
@@ -37,8 +46,17 @@ final class WorkspaceSessionRefreshOwner {
         tasks[key] = nil
     }
 
-    func cancelAll() {
-        tasks.values.forEach { $0.task.cancel() }
+    func cancelAll(cause: WorkspaceSwipeSignpost.CancelCause = .scopeChange) {
+        for (key, entry) in tasks {
+            entry.task.cancel()
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .pageTask,
+                mode: .single,
+                workspaceID: key.workspaceID,
+                runtime: key.runtimeProvider,
+                cause: cause
+            )
+        }
         tasks.removeAll()
     }
 }
@@ -48,7 +66,17 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
     var nextCursor: String?
     var hasMore = false
     var hasLoadedFirstPage = false
+    /// 仅观测：下一次单运行时「显示更多」的起始页索引（同页重试不递增，不参与业务判等）。
+    var observedNextPageIndex = 0
     private var canonicalSessionIDsBeforeFirstPage: Set<SessionID> = []
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessions == rhs.sessions
+            && lhs.nextCursor == rhs.nextCursor
+            && lhs.hasMore == rhs.hasMore
+            && lhs.hasLoadedFirstPage == rhs.hasLoadedFirstPage
+            && lhs.canonicalSessionIDsBeforeFirstPage == rhs.canonicalSessionIDsBeforeFirstPage
+    }
 
     mutating func replace(
         with page: SessionsPage,
@@ -59,6 +87,7 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
         hasMore = page.hasMore
         hasLoadedFirstPage = true
         canonicalSessionIDsBeforeFirstPage = canonicalSessionIDsBeforeLoad
+        observedNextPageIndex = Self.advancedPageDelta(for: page)
     }
 
     mutating func append(_ page: SessionsPage) {
@@ -66,6 +95,13 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
         nextCursor = page.nextCursor
         hasMore = page.hasMore
         hasLoadedFirstPage = true
+        observedNextPageIndex &+= Self.advancedPageDelta(for: page)
+    }
+
+    /// 优先使用聚合分页循环带回的实际推进页数（同页重试不计入，但保留此前已推进页数）；
+    /// 原始单页响应（`observedAdvancedPageCount == nil`）回退按 `listMeta` 推导。
+    private static func advancedPageDelta(for page: SessionsPage) -> Int {
+        page.resolvedObservedAdvancedPageCount
     }
 
     func reconciledSessions(with canonicalSessions: [AgentSession]) -> [AgentSession] {

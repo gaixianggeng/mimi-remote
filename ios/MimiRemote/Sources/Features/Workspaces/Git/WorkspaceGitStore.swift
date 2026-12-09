@@ -114,24 +114,61 @@ final class WorkspaceGitStore: ObservableObject {
             return path
         }
 
+        let batchToken = WorkspaceSwipeSignpost.beginGitSummaryBatch(
+            inputCount: workspacePaths.count,
+            dedupedCount: paths.count,
+            force: force
+        )
+        var fetchedCount = 0
+        var skippedTTLCount = 0
+        defer {
+            WorkspaceSwipeSignpost.endGitSummaryBatch(
+                batchToken,
+                fetchedCount: fetchedCount,
+                skippedTTLCount: skippedTTLCount
+            )
+        }
+
         // 每个摘要都会执行少量本地 Git 命令；分批并发既缩短 Tailscale 往返，
         // 又避免最近工作区较多时一次启动过多 git 子进程。
         for start in stride(from: 0, to: paths.count, by: Self.workspaceGitSummaryConcurrencyLimit) {
             guard !Task.isCancelled, currentHostScope() == hostScope else { return }
             let end = min(start + Self.workspaceGitSummaryConcurrencyLimit, paths.count)
             let batch = paths[start..<end]
-            await withTaskGroup(of: Void.self) { group in
+            await withTaskGroup(of: GitSummaryAttemptOutcome.self) { group in
                 for path in batch {
                     group.addTask { @MainActor [weak self] in
-                        guard let self, self.currentHostScope() == hostScope else { return }
-                        await self.refreshWorkspaceGitSummary(path: path, force: force)
+                        guard let self, self.currentHostScope() == hostScope else { return .ignored }
+                        return await self.performRefreshWorkspaceGitSummary(path: path, force: force)
+                    }
+                }
+                for await outcome in group {
+                    guard batchToken != nil else { continue }
+                    switch outcome {
+                    case .fetched: fetchedCount += 1
+                    case .skippedTTL: skippedTTLCount += 1
+                    case .ignored: break
                     }
                 }
             }
         }
     }
 
+    private enum GitSummaryAttemptOutcome: Sendable {
+        case fetched
+        case skippedTTL
+        case ignored
+    }
+
     func refreshWorkspaceGitSummary(path: String, force: Bool = false, now: Date = Date()) async {
+        _ = await performRefreshWorkspaceGitSummary(path: path, force: force, now: now)
+    }
+
+    private func performRefreshWorkspaceGitSummary(
+        path: String,
+        force: Bool = false,
+        now: Date = Date()
+    ) async -> GitSummaryAttemptOutcome {
         let targetPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         // catalog 的子任务可能在主 actor 获得执行机会之前已被页面取消。
         // 不能先启动 Git 再丢弃结果，否则下一次有效刷新还会重复请求。
@@ -139,19 +176,19 @@ final class WorkspaceGitStore: ObservableObject {
               !targetPath.isEmpty,
               !refreshingWorkspaceGitSummaryPaths.contains(targetPath)
         else {
-            return
+            return .ignored
         }
         if !force,
            let updatedAt = workspaceGitSummaryUpdatedAtByPath[targetPath],
            now.timeIntervalSince(updatedAt) < Self.workspaceGitSummaryTTL {
-            return
+            return .skippedTTL
         }
 
         let lease: WorkspaceGitHostLease
         do {
             lease = try captureHostLease()
         } catch {
-            return
+            return .ignored
         }
         refreshingWorkspaceGitSummaryPaths.insert(targetPath)
         defer {
@@ -161,11 +198,13 @@ final class WorkspaceGitStore: ObservableObject {
         }
         do {
             let status = try await lease.client.gitStatusSummary(path: targetPath)
-            guard canApplyResult(lease) else { return }
+            guard canApplyResult(lease) else { return .ignored }
             workspaceGitSummaryByPath[targetPath] = status
             workspaceGitSummaryUpdatedAtByPath[targetPath] = now
+            return .fetched
         } catch {
             // 卡片摘要是渐进增强：失败时保留旧缓存，不把局部 Git 问题提升成页面错误。
+            return .ignored
         }
     }
 

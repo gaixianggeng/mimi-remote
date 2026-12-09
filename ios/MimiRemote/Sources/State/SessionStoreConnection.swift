@@ -2051,6 +2051,9 @@ extension SessionStore {
         if retainedWorkspaceCompletions != workspaceSessionFirstPageCompletionByKey {
             workspaceSessionFirstPageCompletionByKey = retainedWorkspaceCompletions
         }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+            replacements[$0.key.workspaceID] == nil
+        }
 
         let workspacesByID = Dictionary(
             uniqueKeysWithValues: reconciliation.workspaces.map { ($0.id, $0) }
@@ -2113,7 +2116,7 @@ extension SessionStore {
         if loadedSessionWorkspaceIDs != preferences.sessionWorkspaceIDs {
             saveSessionListPreferences()
         }
-        rebuildSessionIndexes()
+        rebuildSessionIndexes(trigger: "preferences_reload")
     }
 
     func saveSessionListPreferences() {
@@ -2551,6 +2554,9 @@ extension SessionStore {
         }
         if retainedWorkspaceCompletions != workspaceSessionFirstPageCompletionByKey {
             workspaceSessionFirstPageCompletionByKey = retainedWorkspaceCompletions
+        }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+            $0.key.workspaceID != project.id
         }
         clearSessionReminders(forProjectID: project.id)
         sessions = sessions.filter { $0.projectID != project.id }
@@ -3023,6 +3029,7 @@ extension SessionStore {
         if !workspaceSessionFirstPageCompletionByKey.isEmpty {
             workspaceSessionFirstPageCompletionByKey = [:]
         }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = [:]
         workspaceDirectorySessionIDsByKey = [:]
         workspaceCreatedSessionIDsByKey = [:]
         sessionListCooldownUntilByBudgetKey = [:]

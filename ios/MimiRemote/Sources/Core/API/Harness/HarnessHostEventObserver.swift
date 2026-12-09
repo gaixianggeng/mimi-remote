@@ -260,6 +260,7 @@ final class HarnessHostEventObserver {
             guard await runtime.isConnectionCurrent(runtimeGeneration) else {
                 throw HarnessTransportError.closed
             }
+            WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .events)
             try await Task.sleep(for: .milliseconds(10))
         }
         throw CancellationError()

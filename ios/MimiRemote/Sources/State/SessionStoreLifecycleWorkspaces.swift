@@ -715,6 +715,9 @@ extension SessionStore {
             if validWorkspaceCompletions != workspaceSessionFirstPageCompletionByKey {
                 workspaceSessionFirstPageCompletionByKey = validWorkspaceCompletions
             }
+            observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+                validProjectIDs.contains($0.key.workspaceID)
+            }
             rebuildProjectSessionListSnapshots()
             let projectID = requestedProjectID.flatMap { id in
                 sidebarProjectsByID[id] == nil ? nil : id
