@@ -45,10 +45,34 @@ final class WorkspaceMergedSessionCoordinator {
         var isLoading: Bool = false
         var activeInvocationID: UUID?
         var errorMessage: String?
+        var revision: UInt64 = 0
     }
+
+    private struct ProjectionCacheKey: Hashable {
+        let sessionStoreID: ObjectIdentifier
+        let presentationKey: WorkspaceMergedPresentationKey
+        let activeHostScope: HostScope
+        let workspaceName: String?
+        let workspacePath: String?
+        let slotRevision: UInt64?
+        let visibleLimit: Int
+        let budgetExhausted: Bool
+        let storeRevisions: WorkspaceProjectionRevisionSnapshot
+    }
+
+    private struct ProjectionCacheEntry {
+        let key: ProjectionCacheKey
+        let projection: WorkspaceMergedProjection
+    }
+
+    private static let maxCachedProjections = 64
 
     private var slots: [WorkspaceMergedPresentationKey: Slot] = [:]
     private var observationSlots: [WorkspaceMergedPresentationKey: WorkspaceMergedPageObservationSlot] = [:]
+    private var nextSlotRevision: UInt64 = 0
+    private var projectionCacheByKey: [WorkspaceMergedPresentationKey: ProjectionCacheEntry] = [:]
+    private(set) var projectionCacheHitCount = 0
+    private(set) var projectionCacheMissCount = 0
 
     /// 返回指定合并页专属的可观察槽位；调用方读取 `slot.revision` 即可仅订阅该页变更。
     func observationSlot(for key: WorkspaceMergedPresentationKey) -> WorkspaceMergedPageObservationSlot {
@@ -61,7 +85,11 @@ final class WorkspaceMergedSessionCoordinator {
     }
 
     private func storeSlot(_ slot: Slot, for key: WorkspaceMergedPresentationKey) {
-        slots[key] = slot
+        var next = slot
+        nextSlotRevision &+= 1
+        next.revision = nextSlotRevision
+        slots[key] = next
+        projectionCacheByKey.removeValue(forKey: key)
         observationSlots[key]?.markChanged()
     }
 
@@ -92,6 +120,28 @@ final class WorkspaceMergedSessionCoordinator {
         for key: WorkspaceMergedPresentationKey,
         sessionStore: SessionStore
     ) -> WorkspaceMergedProjection {
+        let slot = slots[key]
+        let workspace = sessionStore.workspacesByID[key.workspaceID]
+        let storeRevisions = sessionStore.workspaceProjectionRevisionSnapshot()
+        let resolvedVisibleLimit = slot?.visibleLimit ?? SessionStore.initialSessionPageLimit
+        let resolvedBudgetExhausted = slot?.budget.isTotalBudgetExhausted ?? false
+        let cacheKey = ProjectionCacheKey(
+            sessionStoreID: ObjectIdentifier(sessionStore),
+            presentationKey: key,
+            activeHostScope: sessionStore.appStore.activeHostScope,
+            workspaceName: workspace?.name,
+            workspacePath: workspace.map { sessionStore.standardizedSessionListPath($0.path) },
+            slotRevision: slot?.revision,
+            visibleLimit: resolvedVisibleLimit,
+            budgetExhausted: resolvedBudgetExhausted,
+            storeRevisions: storeRevisions
+        )
+        if let cached = projectionCacheByKey[key], cached.key == cacheKey {
+            projectionCacheHitCount &+= 1
+            return cached.projection
+        }
+
+        projectionCacheMissCount &+= 1
         let enabledProviders = key.enabledRuntimes.map(\.runtimeProvider)
         let cachedFallback = sessionStore.directoryScopedSessionsUnsorted(
             workspaceID: key.workspaceID,
@@ -104,7 +154,6 @@ final class WorkspaceMergedSessionCoordinator {
         let knownOwnership = sessionStore.knownSubagentOwnershipByCanonicalKey(
             hostScope: key.hostScope
         )
-        let slot = slots[key]
         let archivedKeys = archivedCanonicalKeys(
             sessionStore: sessionStore,
             hostScope: key.hostScope,
@@ -117,30 +166,36 @@ final class WorkspaceMergedSessionCoordinator {
             sessionStore: sessionStore
         )
 
+        let computed: WorkspaceMergedProjection
         if let slot {
-            return slot.engine.projection(
+            computed = slot.engine.projection(
                 targetVisibleCount: slot.visibleLimit,
                 cachedFallbackSessions: cachedFallback,
                 canonicalByKey: canonicalByKey,
                 knownOwnership: knownOwnership,
                 archivedKeys: archivedKeys,
                 newlyCreatedSessions: createdSessions,
-                budgetExhausted: slot.budget.isTotalBudgetExhausted
+                budgetExhausted: resolvedBudgetExhausted
+            )
+        } else {
+            let transientEngine = WorkspaceMergedSessionEngine(
+                hostScope: key.hostScope,
+                enabledRuntimes: key.enabledRuntimes
+            )
+            computed = transientEngine.projection(
+                targetVisibleCount: SessionStore.initialSessionPageLimit,
+                cachedFallbackSessions: cachedFallback,
+                canonicalByKey: canonicalByKey,
+                knownOwnership: knownOwnership,
+                archivedKeys: archivedKeys,
+                newlyCreatedSessions: createdSessions
             )
         }
-
-        let transientEngine = WorkspaceMergedSessionEngine(
-            hostScope: key.hostScope,
-            enabledRuntimes: key.enabledRuntimes
-        )
-        return transientEngine.projection(
-            targetVisibleCount: SessionStore.initialSessionPageLimit,
-            cachedFallbackSessions: cachedFallback,
-            canonicalByKey: canonicalByKey,
-            knownOwnership: knownOwnership,
-            archivedKeys: archivedKeys,
-            newlyCreatedSessions: createdSessions
-        )
+        if projectionCacheByKey.count >= Self.maxCachedProjections, projectionCacheByKey[key] == nil {
+            projectionCacheByKey.removeAll(keepingCapacity: true)
+        }
+        projectionCacheByKey[key] = ProjectionCacheEntry(key: cacheKey, projection: computed)
+        return computed
     }
 
     func refresh(
@@ -425,14 +480,17 @@ final class WorkspaceMergedSessionCoordinator {
     func removeWorkspace(workspaceID: String) {
         let removedKeys = Set(slots.keys.filter { $0.workspaceID == workspaceID })
             .union(observationSlots.keys.filter { $0.workspaceID == workspaceID })
+            .union(projectionCacheByKey.keys.filter { $0.workspaceID == workspaceID })
         for key in removedKeys {
             slots[key] = nil
+            projectionCacheByKey.removeValue(forKey: key)
             observationSlots.removeValue(forKey: key)?.markChanged()
         }
     }
 
     func resetAll() {
         slots.removeAll()
+        projectionCacheByKey.removeAll()
         let activeObservationSlots = Array(observationSlots.values)
         observationSlots.removeAll()
         for observationSlot in activeObservationSlots {
@@ -443,15 +501,19 @@ final class WorkspaceMergedSessionCoordinator {
     // MARK: - Private
 
     private func pruneStaleEnabledRuntimeSlots(keeping key: WorkspaceMergedPresentationKey) {
-        let staleKeys = Set(slots.keys).union(observationSlots.keys).filter { existingKey in
-            existingKey != key
-                && existingKey.hostScope == key.hostScope
-                && existingKey.workspaceID == key.workspaceID
-                && existingKey.workspacePath == key.workspacePath
-        }
+        let staleKeys = Set(slots.keys)
+            .union(observationSlots.keys)
+            .union(projectionCacheByKey.keys)
+            .filter { existingKey in
+                existingKey != key
+                    && existingKey.hostScope == key.hostScope
+                    && existingKey.workspaceID == key.workspaceID
+                    && existingKey.workspacePath == key.workspacePath
+            }
         guard !staleKeys.isEmpty else { return }
         for staleKey in staleKeys {
             slots[staleKey] = nil
+            projectionCacheByKey.removeValue(forKey: staleKey)
             observationSlots.removeValue(forKey: staleKey)?.markChanged()
         }
     }

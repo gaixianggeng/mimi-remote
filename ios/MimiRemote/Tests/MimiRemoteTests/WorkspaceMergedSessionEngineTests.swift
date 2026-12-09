@@ -1067,6 +1067,129 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         XCTAssertFalse(coordinator.observationSlot(for: keyB) === slotB, "resetAll 后应返回全新观察槽")
         XCTAssertFalse(coordinator.hasLoadedFirstPage(for: keyA))
     }
+
+    @MainActor
+    func testMergedCoordinatorProjectionCacheHitsAndInvalidatesAcrossAllInputs() async throws {
+        let project = AgentProject(id: "ws-1", name: "demo", path: "/Users/dev/demo")
+        let workspace = AgentWorkspace(project: project)
+        let page1Items: [(id: String, epochMs: Int64, parentThreadID: String?, isSubagent: Bool?)] =
+            (1...SessionStore.initialSessionPageLimit).map { idx in
+                ("p1-\(idx)", Int64(10_000 - idx), nil, nil)
+            }
+        let page2Items: [(id: String, epochMs: Int64, parentThreadID: String?, isSubagent: Bool?)] = [
+            ("p2-1", 5_000, nil, nil),
+        ]
+        let page1 = makePage(
+            runtime: "codex",
+            items: page1Items,
+            nextCursor: "cursor-page-2",
+            hasMore: true,
+            listMeta: SessionListMeta(complete: true)
+        )
+        let page2 = makePage(
+            runtime: "codex",
+            items: page2Items,
+            nextCursor: nil,
+            hasMore: false,
+            listMeta: SessionListMeta(complete: true)
+        )
+        let client = MergedCoordinatorTestClient(projects: [project]) { _, cursor in
+            if cursor == nil {
+                return .success(page1)
+            }
+            return .success(page2)
+        }
+        let appStore = makeIsolatedAppStore()
+        let readSuite = "MergedProjectionCacheReadState.\(UUID().uuidString)"
+        let readDefaults = try XCTUnwrap(UserDefaults(suiteName: readSuite))
+        readDefaults.removePersistentDomain(forName: readSuite)
+        addTeardownBlock { readDefaults.removePersistentDomain(forName: readSuite) }
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            sessionHistoryReadStateStore: SessionHistoryReadStateStore(defaults: readDefaults),
+            clientFactory: { client }
+        )
+        store.projects = [project]
+        store.recentWorkspaces = [workspace]
+        store.availableRuntimeProviders = ["codex"]
+
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope,
+            workspaceID: project.id,
+            workspacePath: project.path,
+            enabledRuntimes: [.codex]
+        )
+
+        // 1. 刷新前重复投影命中缓存
+        let empty1 = coordinator.projection(for: key, sessionStore: store)
+        let empty2 = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(empty1, empty2)
+        XCTAssertEqual(coordinator.projectionCacheMissCount, 1)
+        XCTAssertEqual(coordinator.projectionCacheHitCount, 1)
+
+        // 2. 刷新首屏后缓存失效，再次读取命中缓存
+        await coordinator.refresh(project: project, key: key, sessionStore: store, restartFromFirst: true)
+        let afterRefresh1 = coordinator.projection(for: key, sessionStore: store)
+        let afterRefresh2 = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(afterRefresh1, afterRefresh2)
+        XCTAssertEqual(afterRefresh1.visibleSessions.count, SessionStore.initialSessionPageLimit)
+        XCTAssertTrue(afterRefresh1.canLoadMore)
+        XCTAssertEqual(coordinator.projectionCacheMissCount, 2)
+        XCTAssertEqual(coordinator.projectionCacheHitCount, 2)
+
+        // 3. loadMore 推进分页游标与 visibleLimit 后缓存失效并呈现第 2 页
+        await coordinator.loadMore(project: project, key: key, sessionStore: store)
+        let afterLoadMore1 = coordinator.projection(for: key, sessionStore: store)
+        let afterLoadMore2 = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(afterLoadMore1, afterLoadMore2)
+        XCTAssertTrue(afterLoadMore1.visibleSessions.contains { $0.id == "p2-1" })
+        XCTAssertEqual(coordinator.projectionCacheMissCount, 3)
+        XCTAssertEqual(coordinator.projectionCacheHitCount, 3)
+
+        // 4. Store 后续学到子会话归属时必须失效缓存并过滤子会话
+        if let idx = store.sessions.firstIndex(where: { $0.id == "p2-1" }) {
+            store.sessions[idx].parentThreadID = "p1-1"
+            store.sessions[idx].isSubagent = true
+        }
+        let afterSubagent = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertFalse(afterSubagent.visibleSessions.contains { $0.id == "p2-1" })
+        XCTAssertEqual(coordinator.projectionCacheMissCount, 4)
+
+        // 5. 归档会话必须失效缓存并隐藏
+        store.archivedSessionIDs.insert("p1-1")
+        let afterArchive = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertFalse(afterArchive.visibleSessions.contains { $0.id == "p1-1" })
+        XCTAssertEqual(coordinator.projectionCacheMissCount, 5)
+
+        // 6. 未读集合变化必须失效缓存
+        store.markHistorySessionUnread("p1-2")
+        XCTAssertTrue(store.unreadHistorySessionIDs.contains("p1-2"))
+        _ = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(coordinator.projectionCacheMissCount, 6)
+
+        // 7. 本设备新建会话登记必须失效缓存并立即可见
+        let created = makeSession(id: "local-new", projectID: project.id, runtimeProvider: "codex", updatedAtMs: 20_000)
+        store.sessions.insert(created, at: 0)
+        store.recordWorkspaceCreatedSession(created, in: workspace, runtimeProvider: "codex")
+        let afterCreated = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(afterCreated.visibleSessions.first?.id, "local-new")
+        XCTAssertEqual(coordinator.projectionCacheMissCount, 7)
+
+        // 8. hostScope 变化必须失效缓存
+        let previousHostScope = appStore.activeHostScope
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://100.64.0.21:8787",
+            token: "token-merged-b",
+            profileTarget: .newProfile(id: "merged-host-b", displayName: "Merged Host B"),
+            installationID: "merged-installation-b"
+        ))
+        XCTAssertNotEqual(appStore.activeHostScope, previousHostScope)
+        _ = coordinator.projection(for: key, sessionStore: store)
+        XCTAssertEqual(coordinator.projectionCacheMissCount, 8)
+    }
 }
 
 private final class MergedCoordinatorTestClient: SessionStoreAPIClient {

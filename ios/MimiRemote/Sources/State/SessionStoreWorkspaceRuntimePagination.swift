@@ -35,6 +35,274 @@ struct DirectoryScopedLibraryRefreshOutcome {
     var collectedEntries: [SessionLibraryDirectoryBatchEntry] = []
 }
 
+/// `SessionStore` 投影输入的轻量版本快照：
+/// 借助 Swift 值集合的 CoW 缓冲区身份实现 O(1) 无变更判定，任何真实变更均单调递增版本号。
+struct WorkspaceProjectionRevisionSnapshot: Hashable {
+    let sessionsRevision: UInt64
+    let archivedSessionIDsRevision: UInt64
+    let controlledGlobalSessionIDsRevision: UInt64
+    let workspaceDirectorySessionIDsRevision: UInt64
+    let workspaceCreatedSessionIDsRevision: UInt64
+    let unreadHistorySessionIDsRevision: UInt64
+    let pinnedSessionIDsRevision: UInt64
+    let selectedSessionID: SessionID?
+}
+
+struct WorkspaceSingleRuntimeProjection: Equatable {
+    let storedSessions: [AgentSession]
+    let reconciledSessions: [AgentSession]
+    let visibleSessions: [AgentSession]
+    let hasInitialContent: Bool
+    let canLoadMore: Bool
+}
+
+struct WorkspaceProjectionCacheMetrics: Equatable {
+    var singleRuntimeDirectoryHitCount = 0
+    var singleRuntimeDirectoryMissCount = 0
+    var multiRuntimeUnsortedHitCount = 0
+    var multiRuntimeUnsortedMissCount = 0
+    var subagentOwnershipHitCount = 0
+    var subagentOwnershipMissCount = 0
+    var singleRuntimeReconciledHitCount = 0
+    var singleRuntimeReconciledMissCount = 0
+}
+
+@MainActor
+private final class SessionStoreWorkspaceProjectionCache {
+    private static let table = NSMapTable<SessionStore, SessionStoreWorkspaceProjectionCache>.weakToStrongObjects()
+    private static let maxCachedEntriesPerBucket = 64
+
+    static func cache(for store: SessionStore) -> SessionStoreWorkspaceProjectionCache {
+        if let existing = table.object(forKey: store) {
+            return existing
+        }
+        let created = SessionStoreWorkspaceProjectionCache()
+        table.setObject(created, forKey: store)
+        return created
+    }
+
+    struct SingleRuntimeDirectoryKey: Hashable {
+        let hostScope: HostScope
+        let workspaceID: String
+        let workspaceName: String
+        let workspacePath: String
+        let runtimeProvider: String
+        let sessionsRevision: UInt64
+        let archivedSessionIDsRevision: UInt64
+        let controlledGlobalSessionIDsRevision: UInt64
+        let workspaceDirectorySessionIDsRevision: UInt64
+        let selectedSessionID: SessionID?
+    }
+
+    struct MultiRuntimeDirectoryKey: Hashable {
+        let hostScope: HostScope
+        let workspaceID: String
+        let workspaceName: String
+        let workspacePath: String
+        let normalizedProviders: [String]
+        let sessionsRevision: UInt64
+        let archivedSessionIDsRevision: UInt64
+        let controlledGlobalSessionIDsRevision: UInt64
+        let workspaceDirectorySessionIDsRevision: UInt64
+        let selectedSessionID: SessionID?
+    }
+
+    struct SubagentOwnershipKey: Hashable {
+        let hostScope: HostScope
+        let sessionsRevision: UInt64
+    }
+
+    struct SingleRuntimeReconciledKey: Hashable {
+        let directoryKey: SingleRuntimeDirectoryKey
+        let visibleLimit: Int
+        let unreadHistorySessionIDsRevision: UInt64
+    }
+
+    private struct SingleRuntimeReconciledEntry {
+        let pageState: WorkspaceRuntimeSessionPageState?
+        let projection: WorkspaceSingleRuntimeProjection
+    }
+
+    private var hasInitialized = false
+    private var retainedSessions: [AgentSession] = []
+    private var retainedSessionsBaseAddress: UnsafeRawPointer?
+    private var retainedSessionsCount = 0
+    private var sessionsRevision: UInt64 = 0
+
+    private var retainedArchivedSessionIDs: Set<SessionID> = []
+    private var archivedSessionIDsRevision: UInt64 = 0
+
+    private var retainedControlledGlobalSessionIDs: Set<SessionID> = []
+    private var controlledGlobalSessionIDsRevision: UInt64 = 0
+
+    private var retainedWorkspaceDirectorySessionIDsByKey: [WorkspaceDirectorySessionScopeKey: Set<SessionID>] = [:]
+    private var workspaceDirectorySessionIDsRevision: UInt64 = 0
+
+    private var retainedWorkspaceCreatedSessionIDsByKey: [WorkspaceDirectorySessionScopeKey: Set<SessionID>] = [:]
+    private var workspaceCreatedSessionIDsRevision: UInt64 = 0
+
+    private var retainedUnreadHistorySessionIDs: Set<SessionID> = []
+    private var unreadHistorySessionIDsRevision: UInt64 = 0
+
+    private var retainedPinnedSessionIDs: Set<SessionID> = []
+    private var pinnedSessionIDsRevision: UInt64 = 0
+
+    private var singleRuntimeDirectoryCache: [SingleRuntimeDirectoryKey: [AgentSession]] = [:]
+    private var multiRuntimeUnsortedCache: [MultiRuntimeDirectoryKey: [AgentSession]] = [:]
+    private var subagentOwnershipCache: [SubagentOwnershipKey: [CanonicalSessionKey: SubagentOwnershipEvidence]] = [:]
+    private var singleRuntimeReconciledCache: [SingleRuntimeReconciledKey: SingleRuntimeReconciledEntry] = [:]
+
+    var metrics = WorkspaceProjectionCacheMetrics()
+
+    func revisionSnapshot(for store: SessionStore) -> WorkspaceProjectionRevisionSnapshot {
+        var didInvalidateDirectoryCaches = false
+        var didInvalidateSessions = false
+
+        let currentSessions = store.sessions
+        let currentCount = currentSessions.count
+        let currentAddress: UnsafeRawPointer? = currentCount == 0
+            ? nil
+            : currentSessions.withUnsafeBufferPointer { UnsafeRawPointer($0.baseAddress) }
+        if !hasInitialized || currentCount != retainedSessionsCount || currentAddress != retainedSessionsBaseAddress {
+            retainedSessions = currentSessions
+            retainedSessionsCount = currentCount
+            retainedSessionsBaseAddress = currentCount == 0
+                ? nil
+                : retainedSessions.withUnsafeBufferPointer { UnsafeRawPointer($0.baseAddress) }
+            sessionsRevision &+= 1
+            didInvalidateSessions = true
+            didInvalidateDirectoryCaches = true
+        }
+
+        if !hasInitialized || retainedArchivedSessionIDs != store.archivedSessionIDs {
+            retainedArchivedSessionIDs = store.archivedSessionIDs
+            archivedSessionIDsRevision &+= 1
+            didInvalidateDirectoryCaches = true
+        }
+
+        if !hasInitialized || retainedControlledGlobalSessionIDs != store.controlledGlobalSessionIDs {
+            retainedControlledGlobalSessionIDs = store.controlledGlobalSessionIDs
+            controlledGlobalSessionIDsRevision &+= 1
+            didInvalidateDirectoryCaches = true
+        }
+
+        if !hasInitialized || retainedWorkspaceDirectorySessionIDsByKey != store.workspaceDirectorySessionIDsByKey {
+            retainedWorkspaceDirectorySessionIDsByKey = store.workspaceDirectorySessionIDsByKey
+            workspaceDirectorySessionIDsRevision &+= 1
+            didInvalidateDirectoryCaches = true
+        }
+
+        if !hasInitialized || retainedWorkspaceCreatedSessionIDsByKey != store.workspaceCreatedSessionIDsByKey {
+            retainedWorkspaceCreatedSessionIDsByKey = store.workspaceCreatedSessionIDsByKey
+            workspaceCreatedSessionIDsRevision &+= 1
+        }
+
+        if !hasInitialized || retainedUnreadHistorySessionIDs != store.unreadHistorySessionIDs {
+            retainedUnreadHistorySessionIDs = store.unreadHistorySessionIDs
+            unreadHistorySessionIDsRevision &+= 1
+        }
+
+        if !hasInitialized || retainedPinnedSessionIDs != store.pinnedSessionIDs {
+            retainedPinnedSessionIDs = store.pinnedSessionIDs
+            pinnedSessionIDsRevision &+= 1
+        }
+
+        hasInitialized = true
+
+        if didInvalidateSessions {
+            subagentOwnershipCache.removeAll(keepingCapacity: true)
+        }
+        if didInvalidateDirectoryCaches {
+            singleRuntimeDirectoryCache.removeAll(keepingCapacity: true)
+            multiRuntimeUnsortedCache.removeAll(keepingCapacity: true)
+            singleRuntimeReconciledCache.removeAll(keepingCapacity: true)
+        }
+
+        return WorkspaceProjectionRevisionSnapshot(
+            sessionsRevision: sessionsRevision,
+            archivedSessionIDsRevision: archivedSessionIDsRevision,
+            controlledGlobalSessionIDsRevision: controlledGlobalSessionIDsRevision,
+            workspaceDirectorySessionIDsRevision: workspaceDirectorySessionIDsRevision,
+            workspaceCreatedSessionIDsRevision: workspaceCreatedSessionIDsRevision,
+            unreadHistorySessionIDsRevision: unreadHistorySessionIDsRevision,
+            pinnedSessionIDsRevision: pinnedSessionIDsRevision,
+            selectedSessionID: store.selectedSessionID
+        )
+    }
+
+    func singleRuntimeDirectorySessions(
+        key: SingleRuntimeDirectoryKey,
+        compute: () -> [AgentSession]
+    ) -> [AgentSession] {
+        if let cached = singleRuntimeDirectoryCache[key] {
+            metrics.singleRuntimeDirectoryHitCount &+= 1
+            return cached
+        }
+        metrics.singleRuntimeDirectoryMissCount &+= 1
+        let computed = compute()
+        if singleRuntimeDirectoryCache.count >= Self.maxCachedEntriesPerBucket {
+            singleRuntimeDirectoryCache.removeAll(keepingCapacity: true)
+        }
+        singleRuntimeDirectoryCache[key] = computed
+        return computed
+    }
+
+    func multiRuntimeUnsortedSessions(
+        key: MultiRuntimeDirectoryKey,
+        compute: () -> [AgentSession]
+    ) -> [AgentSession] {
+        if let cached = multiRuntimeUnsortedCache[key] {
+            metrics.multiRuntimeUnsortedHitCount &+= 1
+            return cached
+        }
+        metrics.multiRuntimeUnsortedMissCount &+= 1
+        let computed = compute()
+        if multiRuntimeUnsortedCache.count >= Self.maxCachedEntriesPerBucket {
+            multiRuntimeUnsortedCache.removeAll(keepingCapacity: true)
+        }
+        multiRuntimeUnsortedCache[key] = computed
+        return computed
+    }
+
+    func subagentOwnership(
+        key: SubagentOwnershipKey,
+        compute: () -> [CanonicalSessionKey: SubagentOwnershipEvidence]
+    ) -> [CanonicalSessionKey: SubagentOwnershipEvidence] {
+        if let cached = subagentOwnershipCache[key] {
+            metrics.subagentOwnershipHitCount &+= 1
+            return cached
+        }
+        metrics.subagentOwnershipMissCount &+= 1
+        let computed = compute()
+        if subagentOwnershipCache.count >= Self.maxCachedEntriesPerBucket {
+            subagentOwnershipCache.removeAll(keepingCapacity: true)
+        }
+        subagentOwnershipCache[key] = computed
+        return computed
+    }
+
+    func singleRuntimeReconciledProjection(
+        key: SingleRuntimeReconciledKey,
+        pageState: WorkspaceRuntimeSessionPageState?,
+        compute: () -> WorkspaceSingleRuntimeProjection
+    ) -> WorkspaceSingleRuntimeProjection {
+        if let cached = singleRuntimeReconciledCache[key], cached.pageState == pageState {
+            metrics.singleRuntimeReconciledHitCount &+= 1
+            return cached.projection
+        }
+        metrics.singleRuntimeReconciledMissCount &+= 1
+        let computed = compute()
+        if singleRuntimeReconciledCache.count >= Self.maxCachedEntriesPerBucket {
+            singleRuntimeReconciledCache.removeAll(keepingCapacity: true)
+        }
+        singleRuntimeReconciledCache[key] = SingleRuntimeReconciledEntry(
+            pageState: pageState,
+            projection: computed
+        )
+        return computed
+    }
+}
+
 extension SessionStore {
     /// “全部”对应 CLI 的 --all；只有具体工作区才需要精确目录成员确认。
     /// 全局条目已由 gateway 裁剪授权，不能再用“是否打开过该目录”将它隐藏。
@@ -127,27 +395,111 @@ extension SessionStore {
         }
     }
 
+    var workspaceProjectionCacheMetrics: WorkspaceProjectionCacheMetrics {
+        SessionStoreWorkspaceProjectionCache.cache(for: self).metrics
+    }
+
+    func workspaceProjectionRevisionSnapshot() -> WorkspaceProjectionRevisionSnapshot {
+        SessionStoreWorkspaceProjectionCache.cache(for: self).revisionSnapshot(for: self)
+    }
+
     func directoryScopedSessions(
         workspaceID: String,
         runtimeProvider: String
     ) -> [AgentSession] {
         guard let workspace = workspacesByID[workspaceID] else { return [] }
         let runtime = Self.normalizedRuntimeProvider(runtimeProvider)
-        let key = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: runtime)
-        let confirmedGlobalIDs = workspaceDirectorySessionIDsByKey[key] ?? []
-        let scoped = sessions.compactMap { item -> AgentSession? in
-            let belongsToWorkspace = controlledGlobalSessionIDs.contains(item.id)
-                ? confirmedGlobalIDs.contains(item.id)
-                : item.projectID == workspace.id
-            guard isListableSession(item),
-                  Self.normalizedRuntimeProvider(item.runtimeProvider ?? item.source) == runtime,
-                  belongsToWorkspace
-            else {
-                return nil
+        let cache = SessionStoreWorkspaceProjectionCache.cache(for: self)
+        let revisions = cache.revisionSnapshot(for: self)
+        let cacheKey = SessionStoreWorkspaceProjectionCache.SingleRuntimeDirectoryKey(
+            hostScope: appStore.activeHostScope,
+            workspaceID: workspace.id,
+            workspaceName: workspace.name,
+            workspacePath: standardizedSessionListPath(workspace.path),
+            runtimeProvider: runtime,
+            sessionsRevision: revisions.sessionsRevision,
+            archivedSessionIDsRevision: revisions.archivedSessionIDsRevision,
+            controlledGlobalSessionIDsRevision: revisions.controlledGlobalSessionIDsRevision,
+            workspaceDirectorySessionIDsRevision: revisions.workspaceDirectorySessionIDsRevision,
+            selectedSessionID: revisions.selectedSessionID
+        )
+        return cache.singleRuntimeDirectorySessions(key: cacheKey) {
+            let key = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: runtime)
+            let confirmedGlobalIDs = workspaceDirectorySessionIDsByKey[key] ?? []
+            let scoped = sessions.compactMap { item -> AgentSession? in
+                let belongsToWorkspace = controlledGlobalSessionIDs.contains(item.id)
+                    ? confirmedGlobalIDs.contains(item.id)
+                    : item.projectID == workspace.id
+                guard isListableSession(item),
+                      Self.normalizedRuntimeProvider(item.runtimeProvider ?? item.source) == runtime,
+                      belongsToWorkspace
+                else {
+                    return nil
+                }
+                return session(item, in: workspace)
             }
-            return session(item, in: workspace)
+            return Self.sortedSessions(scoped)
         }
-        return Self.sortedSessions(scoped)
+    }
+
+    /// 缓存单运行时工作区的完整投影（`directoryScopedSessions` + `reconciledSessions` + 可见切片），
+    /// 缓存键完整覆盖主机范围、工作区身份、运行时、Store 修订、未读集合、分页状态/游标与 `visibleLimit`。
+    func cachedSingleRuntimeProjection(
+        workspaceID: String,
+        runtimeProvider: String,
+        pageState: WorkspaceRuntimeSessionPageState?,
+        visibleLimit: Int
+    ) -> WorkspaceSingleRuntimeProjection {
+        let clampedLimit = max(1, visibleLimit)
+        guard let workspace = workspacesByID[workspaceID] else {
+            return WorkspaceSingleRuntimeProjection(
+                storedSessions: [],
+                reconciledSessions: [],
+                visibleSessions: [],
+                hasInitialContent: pageState?.hasLoadedFirstPage == true,
+                canLoadMore: WorkspaceSessionPresentation.canLoadMore(
+                    loadedCount: 0,
+                    visibleLimit: clampedLimit,
+                    remoteHasMore: pageState?.hasMore == true
+                )
+            )
+        }
+        let runtime = Self.normalizedRuntimeProvider(runtimeProvider)
+        let cache = SessionStoreWorkspaceProjectionCache.cache(for: self)
+        let revisions = cache.revisionSnapshot(for: self)
+        let directoryKey = SessionStoreWorkspaceProjectionCache.SingleRuntimeDirectoryKey(
+            hostScope: appStore.activeHostScope,
+            workspaceID: workspace.id,
+            workspaceName: workspace.name,
+            workspacePath: standardizedSessionListPath(workspace.path),
+            runtimeProvider: runtime,
+            sessionsRevision: revisions.sessionsRevision,
+            archivedSessionIDsRevision: revisions.archivedSessionIDsRevision,
+            controlledGlobalSessionIDsRevision: revisions.controlledGlobalSessionIDsRevision,
+            workspaceDirectorySessionIDsRevision: revisions.workspaceDirectorySessionIDsRevision,
+            selectedSessionID: revisions.selectedSessionID
+        )
+        let reconciledKey = SessionStoreWorkspaceProjectionCache.SingleRuntimeReconciledKey(
+            directoryKey: directoryKey,
+            visibleLimit: clampedLimit,
+            unreadHistorySessionIDsRevision: revisions.unreadHistorySessionIDsRevision
+        )
+        return cache.singleRuntimeReconciledProjection(key: reconciledKey, pageState: pageState) {
+            let stored = directoryScopedSessions(workspaceID: workspace.id, runtimeProvider: runtime)
+            let reconciled = pageState?.reconciledSessions(with: stored) ?? stored
+            let visible = WorkspaceSessionPresentation.visibleSessions(reconciled, limit: clampedLimit)
+            return WorkspaceSingleRuntimeProjection(
+                storedSessions: stored,
+                reconciledSessions: reconciled,
+                visibleSessions: visible,
+                hasInitialContent: pageState?.hasLoadedFirstPage == true || !stored.isEmpty,
+                canLoadMore: WorkspaceSessionPresentation.canLoadMore(
+                    loadedCount: reconciled.count,
+                    visibleLimit: clampedLimit,
+                    remoteHasMore: pageState?.hasMore == true
+                )
+            )
+        }
     }
 
     /// 单趟扫描并按已启用运行时集合裁剪当前工作区的本地缓存会话（不排序，供高频合并投影复用）。
@@ -161,35 +513,56 @@ extension SessionStore {
         let hostScope = appStore.activeHostScope
         var normalizedProviders = Set<String>()
         normalizedProviders.reserveCapacity(runtimeProviders.count)
-        var confirmedGlobalIDsByRuntime: [String: Set<SessionID>] = [:]
-        confirmedGlobalIDsByRuntime.reserveCapacity(runtimeProviders.count)
+        var orderedNormalizedProviders: [String] = []
+        orderedNormalizedProviders.reserveCapacity(runtimeProviders.count)
         for provider in runtimeProviders {
             let normalized = Self.normalizedRuntimeProvider(provider)
             if normalizedProviders.insert(normalized).inserted {
+                orderedNormalizedProviders.append(normalized)
+            }
+        }
+        let cache = SessionStoreWorkspaceProjectionCache.cache(for: self)
+        let revisions = cache.revisionSnapshot(for: self)
+        let cacheKey = SessionStoreWorkspaceProjectionCache.MultiRuntimeDirectoryKey(
+            hostScope: hostScope,
+            workspaceID: workspace.id,
+            workspaceName: workspace.name,
+            workspacePath: standardizedSessionListPath(workspace.path),
+            normalizedProviders: orderedNormalizedProviders,
+            sessionsRevision: revisions.sessionsRevision,
+            archivedSessionIDsRevision: revisions.archivedSessionIDsRevision,
+            controlledGlobalSessionIDsRevision: revisions.controlledGlobalSessionIDsRevision,
+            workspaceDirectorySessionIDsRevision: revisions.workspaceDirectorySessionIDsRevision,
+            selectedSessionID: revisions.selectedSessionID
+        )
+        return cache.multiRuntimeUnsortedSessions(key: cacheKey) {
+            var confirmedGlobalIDsByRuntime: [String: Set<SessionID>] = [:]
+            confirmedGlobalIDsByRuntime.reserveCapacity(orderedNormalizedProviders.count)
+            for normalized in orderedNormalizedProviders {
                 let key = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: normalized)
                 confirmedGlobalIDsByRuntime[normalized] = workspaceDirectorySessionIDsByKey[key] ?? []
             }
-        }
 
-        var seen: Set<CanonicalSessionKey> = []
-        var combined: [AgentSession] = []
-        for item in sessions {
-            let runtime = Self.normalizedRuntimeProvider(item.runtimeProvider ?? item.source)
-            guard normalizedProviders.contains(runtime) else { continue }
-            let belongsToWorkspace = controlledGlobalSessionIDs.contains(item.id)
-                ? (confirmedGlobalIDsByRuntime[runtime]?.contains(item.id) == true)
-                : item.projectID == workspace.id
-            guard belongsToWorkspace, isListableSession(item) else { continue }
-            let key = CanonicalSessionKey(
-                hostScope: hostScope,
-                runtimeProvider: runtime,
-                sessionID: item.id
-            )
-            if seen.insert(key).inserted {
-                combined.append(session(item, in: workspace))
+            var seen: Set<CanonicalSessionKey> = []
+            var combined: [AgentSession] = []
+            for item in sessions {
+                let runtime = Self.normalizedRuntimeProvider(item.runtimeProvider ?? item.source)
+                guard normalizedProviders.contains(runtime) else { continue }
+                let belongsToWorkspace = controlledGlobalSessionIDs.contains(item.id)
+                    ? (confirmedGlobalIDsByRuntime[runtime]?.contains(item.id) == true)
+                    : item.projectID == workspace.id
+                guard belongsToWorkspace, isListableSession(item) else { continue }
+                let key = CanonicalSessionKey(
+                    hostScope: hostScope,
+                    runtimeProvider: runtime,
+                    sessionID: item.id
+                )
+                if seen.insert(key).inserted {
+                    combined.append(session(item, in: workspace))
+                }
             }
+            return combined
         }
-        return combined
     }
 
     /// 跨已启用运行时投影当前工作区的本地缓存会话（单趟扫描 + 单次排序，按复合键隔离同 ID，不触发网络请求）。
@@ -209,14 +582,22 @@ extension SessionStore {
     func knownSubagentOwnershipByCanonicalKey(
         hostScope: HostScope
     ) -> [CanonicalSessionKey: SubagentOwnershipEvidence] {
-        var map: [CanonicalSessionKey: SubagentOwnershipEvidence] = [:]
-        for item in sessions {
-            let evidence = SubagentOwnershipEvidence(session: item)
-            guard evidence.isSubagent else { continue }
-            let key = CanonicalSessionKey(session: item, hostScope: hostScope)
-            map[key] = evidence.merged(with: map[key])
+        let cache = SessionStoreWorkspaceProjectionCache.cache(for: self)
+        let revisions = cache.revisionSnapshot(for: self)
+        let cacheKey = SessionStoreWorkspaceProjectionCache.SubagentOwnershipKey(
+            hostScope: hostScope,
+            sessionsRevision: revisions.sessionsRevision
+        )
+        return cache.subagentOwnership(key: cacheKey) {
+            var map: [CanonicalSessionKey: SubagentOwnershipEvidence] = [:]
+            for item in sessions {
+                let evidence = SubagentOwnershipEvidence(session: item)
+                guard evidence.isSubagent else { continue }
+                let key = CanonicalSessionKey(session: item, hostScope: hostScope)
+                map[key] = evidence.merged(with: map[key])
+            }
+            return map
         }
-        return map
     }
 
     func alignGlobalSessionToKnownDirectoryScope(_ item: AgentSession) -> AgentSession {
