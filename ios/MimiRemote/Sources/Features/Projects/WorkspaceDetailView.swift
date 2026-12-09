@@ -28,6 +28,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @ScaledMetric(relativeTo: .footnote) private var compactActionFontSize: CGFloat = 13
     @State private var isLoadingMoreSessions = false
+    @StateObject private var sessionActionPresenter = SessionActionSheetPresenter()
 
     let statusLine: StatusLine
     let showsStatusLine: Bool
@@ -107,6 +108,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                         .padding(fabInsets)
                 }
             }
+            .sessionActionSheets(presentation: $sessionActionPresenter.presentation)
         }
     }
 
@@ -388,6 +390,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 let session = row.session
                 let foregroundActivity = sessionStore.foregroundActivity(for: session.id)
                 let isUnread = unreadHistorySessionIDs.contains(session.id)
+                let actionState = SessionRowActionState(session: session, sessionStore: sessionStore)
 
                 Button {
                     onOpenSession(session)
@@ -399,10 +402,10 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                         session: session,
                         foregroundActivity: foregroundActivity,
                         isSelected: session.id == sessionStore.selectedSessionID,
-                        isPinned: sessionStore.isSessionPinned(session.id),
-                        isArchived: sessionStore.isSessionArchived(session.id),
-                        reminder: sessionStore.sessionReminder(for: session.id),
-                        isObserving: sessionStore.isSessionObserving(session),
+                        isPinned: actionState.isPinned,
+                        isArchived: actionState.isArchived,
+                        reminder: actionState.reminder,
+                        isObserving: actionState.isObserving,
                         isUnread: isUnread,
                         density: rowDensity,
                         identityFallback: identityFallback,
@@ -426,7 +429,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                         identityFallback: identityFallback
                     )
                 )
-                .sessionRowActions(session)
+                .sessionRowActions(state: actionState, onAction: handleSessionRowAction)
                 .accessibilityIdentifier("workspace.session.\(session.id)")
                 .sessionHierarchyRow(
                     row,
@@ -444,6 +447,12 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
                 loadMoreButton(tokens: tokens)
             }
+        }
+    }
+
+    private func handleSessionRowAction(_ action: SessionRowAction) {
+        SessionRowActionDispatcher.perform(action, in: sessionStore) { destination in
+            sessionActionPresenter.presentation = destination
         }
     }
 
