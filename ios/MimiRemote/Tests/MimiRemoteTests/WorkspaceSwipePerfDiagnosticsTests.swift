@@ -2397,6 +2397,51 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
         XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().activeIntervalCount, 0)
     }
 
+    func testLibraryIndexRPCModeAndPerfLaunchFlagConsistency() async {
+        var config = DebugWorkspacePerfClientConfig()
+        config.workspaceCount = 1
+        config.sessionsPerWorkspace = 2
+        config.pageDelayMilliseconds = 0
+        let client = DebugWorkspacePerfAPIClient(config: config)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+            logStore: LogStore(), clientFactory: { client }
+        )
+        store.setProjectsIfChanged(client.seededProjects)
+        store.setRecentWorkspacesIfChanged(client.seededWorkspaces)
+        let workspace = client.seededWorkspaces[0]
+
+        WorkspaceSwipeSignpost.resetCounters()
+        _ = await store.sessionLibraryPage(workspace: workspace, runtimeProvider: "codex", consistency: .fastIndexed)
+        _ = await store.sessionLibraryPage(workspace: workspace, runtimeProvider: "claude", consistency: .fastIndexed)
+        let bgSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(bgSnap.rpcSentBackgroundCount, 2, ".libraryIndex 无上游上下文时应归入 background")
+        XCTAssertEqual(bgSnap.rpcSentSingleCount, 0, ".libraryIndex 不得误计入 single")
+        XCTAssertEqual(bgSnap.rpcSentAllCount, 0)
+
+        WorkspaceSwipeSignpost.resetCounters()
+        let singleCtx = WorkspaceSwipeSignpost.RPCContext(workspaceID: workspace.id, runtime: "codex", mode: .single)
+        _ = await WorkspaceSwipeSignpost.$rpcContext.withValue(singleCtx) {
+            await store.sessionLibraryPage(workspace: workspace, runtimeProvider: "codex", consistency: .authoritative)
+        }
+        let allCtx = WorkspaceSwipeSignpost.RPCContext(workspaceID: workspace.id, runtime: "claude", mode: .all)
+        _ = await WorkspaceSwipeSignpost.$rpcContext.withValue(allCtx) {
+            await store.sessionLibraryPage(workspace: workspace, runtimeProvider: "claude", consistency: .authoritative)
+        }
+        let explicitSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(explicitSnap.rpcSentSingleCount, 1, "显式 single 上下文应保留")
+        XCTAssertEqual(explicitSnap.rpcSentAllCount, 1, "显式 all 上下文应保留")
+        XCTAssertEqual(explicitSnap.rpcSentBackgroundCount, 0)
+        XCTAssertEqual(explicitSnap.activeIntervalCount, 0)
+
+        let envOnly = DebugLaunchConfiguration.parse(arguments: [], environment: ["MIMI_DEBUG_SEED_PERF_WORKSPACE_UI": "1"])
+        XCTAssertFalse(envOnly.seedsPerfWorkspaceUI)
+        XCTAssertFalse(envOnly.opensWorkbenchWithoutPairing)
+        XCTAssertFalse(envOnly.seedsStoreScreenshotUI)
+        let argEnabled = DebugLaunchConfiguration.parse(arguments: ["--debug-seed-perf-workspace-ui"], environment: [:])
+        XCTAssertTrue(argEnabled.seedsPerfWorkspaceUI)
+    }
+
     private final class SharedFirstPageGate: @unchecked Sendable {
         private let lock = NSLock()
         private var entered = false

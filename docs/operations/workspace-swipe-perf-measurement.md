@@ -137,7 +137,7 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
 
 | 路径 | 提交 SHA | 设备 / 系统版本 | 界面风格 / 图标风格 | Reduce Motion / Transparency | 总 `sessions` 数 `M` / child 占比 |
 | --- | --- | --- | --- | --- | --- |
-| 模拟器 Debug（E1–E3） | `e237dc4c`（数据采集提交；其后到当前 head 只改了观测页索引、测试与文档说明，UI 性能测试代码未变） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 工作区 × 30 会话（离线合成夹具，含子会话） |
+| 模拟器 Debug（E1–E3） | `e237dc4c`（数据采集提交；其后到当前 head 只改了观测页索引、测试与文档说明，UI 性能测试代码未变） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 个工作区；每工作区、每运行时默认 30 条根会话（离线合成夹具；热页会预填多个运行时的会话；子会话前缀默认关闭，需另加 `--debug-perf-child-dense` 才混入） |
 | 真机 120Hz Release（A–C） | `待真机` | `待真机` | `待真机` | `待真机` | `待真机` |
 
 ### 6.2 模拟器 Debug 离线回归基线（M5，E1–E3 必测回填，非真机 GPU/发热口径）

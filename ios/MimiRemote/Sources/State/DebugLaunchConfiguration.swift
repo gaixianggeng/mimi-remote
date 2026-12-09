@@ -119,7 +119,6 @@ struct DebugLaunchConfiguration {
         let seedsDenseWorkspaceUI = arguments.contains("--debug-seed-dense-workspace-ui")
             || boolValue(environment["MIMI_DEBUG_SEED_DENSE_WORKSPACE_UI"])
         let seedsPerfWorkspaceUI = arguments.contains("--debug-seed-perf-workspace-ui")
-            || boolValue(environment["MIMI_DEBUG_SEED_PERF_WORKSPACE_UI"])
         let hostPlatformPreview = argumentValue(named: "--debug-host-platform", in: arguments)
             .map { HostPlatform(serverValue: $0) }
         return DebugLaunchConfiguration(

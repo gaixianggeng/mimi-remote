@@ -659,12 +659,8 @@ struct DebugWorkspacePerfFixtureView: View {
 /// 仅在 `--debug-seed-perf-workspace-ui` 离线性能夹具路径下为正文分页 `ScrollView` 附加测试标识，
 /// 避免 `workspace.browser` 挂在 `VStack` 上时 `.firstMatch` 误命中顶部 `workspaceStrip` 胶囊条。
 struct DebugWorkspacePagerIdentifierModifier: ViewModifier {
-    private static let isEnabled: Bool = {
-        let args = ProcessInfo.processInfo.arguments
-        let env = ProcessInfo.processInfo.environment
-        return args.contains("--debug-seed-perf-workspace-ui")
-            || env["MIMI_DEBUG_SEED_PERF_WORKSPACE_UI"] == "1"
-    }()
+    private static let isEnabled: Bool = ProcessInfo.processInfo.arguments
+        .contains("--debug-seed-perf-workspace-ui")
 
     @ViewBuilder
     func body(content: Content) -> some View {

@@ -360,7 +360,6 @@ enum WorkspaceSwipeSignpost {
         let args = ProcessInfo.processInfo.arguments
         let env = ProcessInfo.processInfo.environment
         let isPerfFixture = args.contains("--debug-seed-perf-workspace-ui")
-            || isTruthy(env["MIMI_DEBUG_SEED_PERF_WORKSPACE_UI"])
         let explicitSignpostOff = args.contains("--debug-perf-signpost-off")
             || args.contains("--perf-signpost-off")
             || env["MIMI_PERF_SIGNPOST"] == "0"
@@ -387,7 +386,6 @@ enum WorkspaceSwipeSignpost {
             let args = ProcessInfo.processInfo.arguments
             let env = ProcessInfo.processInfo.environment
             let isPerfFixture = args.contains("--debug-seed-perf-workspace-ui")
-                || WorkspaceSwipeSignpost.isTruthy(env["MIMI_DEBUG_SEED_PERF_WORKSPACE_UI"])
             let explicitCountersOff = args.contains("--debug-perf-counters-off")
                 || env["MIMI_PERF_COUNTERS"] == "0"
             let explicitCountersOn = args.contains("--debug-perf-counters")

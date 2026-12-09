@@ -2495,6 +2495,7 @@ extension SessionStore {
         let firstPageRPCContext = WorkspaceSwipeSignpost.derivedRPCContext(
             workspaceID: workspace.id,
             runtime: runtimeProvider,
+            mode: Self.resolvedObservedRPCMode(for: source),
             pageIndex: priorObservedAdvancedPages
         )
         let task = Task {
@@ -2655,6 +2656,7 @@ extension SessionStore {
             let pageContext = WorkspaceSwipeSignpost.derivedRPCContext(
                 workspaceID: workspace.id,
                 runtime: runtimeProvider,
+                mode: Self.resolvedObservedRPCMode(for: source),
                 pageIndex: basePageIndex + observedAdvancedPages
             )
             let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(pageContext) {
@@ -2802,6 +2804,14 @@ extension SessionStore {
             rawSortEvidenceBySessionID: collectedRawSortEvidence,
             observedAdvancedPageCount: observedAdvancedPages
         )
+    }
+
+    /// 仅观测：`.libraryIndex` 后台目录扫描在无上游 RPC 上下文时归入 `.background`，
+    /// 保留上游已显式传入的 `.single` / `.all` 模式。
+    private static func resolvedObservedRPCMode(
+        for source: SessionListRequestSource
+    ) -> WorkspaceSwipeSignpost.BrowseMode {
+        WorkspaceSwipeSignpost.rpcContext?.mode ?? (source == .libraryIndex ? .background : .single)
     }
 
     private static func listMetaIntegritySeverityRank(_ integrity: RuntimeSessionListIntegrity) -> Int {
