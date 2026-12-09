@@ -2233,6 +2233,11 @@ extension SessionStore {
             hostScope: hostScope,
             runtimeProvider: runtimeProvider
         )
+        let completionKey = workspaceSessionFirstPageKey(
+            for: workspace,
+            hostScope: hostScope,
+            runtimeProvider: runtimeProvider
+        )
         let authoritativeProgress = consistency == .authoritative
             && !restartFromFirst
             && effectiveFillsPresentationWindow
@@ -2243,6 +2248,11 @@ extension SessionStore {
             )
             : nil
         let requestedCursor = authoritativeProgress?.continuationCursor
+        // 仅观测：与 requestedCursor 在同一段无 await 的状态读取中捕获，避免等待在途请求或限流冷却期间
+        // 被并发刷新推进/重启后，旧 waiter 用旧游标发出带新 pageIndex 的 RPC。
+        let priorObservedAdvancedPages = authoritativeProgress.map {
+            observedAuthoritativeWorkspaceSessionFirstPageAdvancedPages(for: completionKey, completion: $0)
+        } ?? 0
         let key = SessionListFirstPageRequestKey(
             profileID: hostScope.profileID,
             connectionGeneration: Int(truncatingIfNeeded: hostScope.generation),
@@ -2482,14 +2492,6 @@ extension SessionStore {
             ] = requestLineage
         }
         let traversalControl = SessionListFirstPageTraversalControl()
-        let completionKey = workspaceSessionFirstPageKey(
-            for: workspace,
-            hostScope: hostScope,
-            runtimeProvider: runtimeProvider
-        )
-        let priorObservedAdvancedPages = authoritativeProgress.map {
-            observedAuthoritativeWorkspaceSessionFirstPageAdvancedPages(for: completionKey, completion: $0)
-        } ?? 0
         let firstPageRPCContext = WorkspaceSwipeSignpost.derivedRPCContext(
             workspaceID: workspace.id,
             runtime: runtimeProvider,

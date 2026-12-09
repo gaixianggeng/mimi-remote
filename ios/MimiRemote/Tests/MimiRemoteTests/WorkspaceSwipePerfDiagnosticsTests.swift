@@ -2229,6 +2229,174 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
         )
     }
 
+    func testCodexContinuationCapturesCursorAndObservedPageIndexBeforeAwait() async throws {
+        // 1) 限流冷却等待期间另一轮请求推进首屏（观测页数 2 -> 5），旧 waiter 恢复后仍须用旧游标配旧页索引 2。
+        let project = makeProject(id: "workspace_codex_await_cooldown")
+        let roots = (0..<SessionStore.initialSessionPageLimit).map { idx in
+            makeSession(id: "cd_root_\(idx)", projectID: project.id, title: "C\(idx)", status: "history", source: "codex")
+        }
+        let samePageMeta = SessionListMeta(rawPageDisposition: "same_page_retry", retryReason: "git_ownership_pending")
+        let requestGate = SharedFirstPageGate()
+        let sleepGate = SharedFirstPageGate()
+        defer { sleepGate.release() }
+        var shouldInjectInitialRetry = true
+        let client = MutableSessionPageClient(projects: [project], page: SessionsPage(sessions: []))
+        client.sessionPageHandler = { cursor in
+            requestGate.record(cursor: cursor, pageIndex: WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? -1)
+            switch cursor {
+            case nil:
+                return SessionsPage(sessions: [roots[0]], nextCursor: "cool-c1", hasMore: true)
+            case "cool-c1":
+                return SessionsPage(sessions: [], nextCursor: "cool-c2", hasMore: true)
+            case "cool-c2":
+                let retry: Bool = await MainActor.run {
+                    guard shouldInjectInitialRetry else { return false }
+                    shouldInjectInitialRetry = false
+                    return true
+                }
+                if retry {
+                    return SessionsPage(sessions: [], nextCursor: "cool-c2", hasMore: true, listMeta: samePageMeta)
+                }
+                return SessionsPage(sessions: [roots[1]], nextCursor: "cool-c3", hasMore: true)
+            case "cool-c3":
+                return SessionsPage(sessions: [roots[2]], nextCursor: "cool-c4", hasMore: true)
+            case "cool-c4":
+                return SessionsPage(sessions: Array(roots[3...]), nextCursor: "cool-c5", hasMore: true)
+            default:
+                return SessionsPage(sessions: [], nextCursor: nil, hasMore: false)
+            }
+        }
+        var now = Date(timeIntervalSince1970: 2_000)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            sessionListNow: { now },
+            sessionListSleep: { _ in await sleepGate.markEnteredAndWait() }
+        )
+        store.projects = [project]
+        let workspace = try XCTUnwrap(store.ensureWorkspaceForKnownProjectID(project.id))
+        let completionKey = store.workspaceSessionFirstPageKey(for: workspace)
+
+        try await store.refreshWorkspaceSessions(projectID: project.id, restartFromFirst: false, runtimeProvider: "codex")
+        XCTAssertEqual(store.authoritativeWorkspaceSessionFirstPageContinuationCursor(workspace: workspace), "cool-c2")
+        XCTAssertEqual(store.observedWorkspaceSessionFirstPageAdvancedPagesByKey[completionKey], 2)
+
+        store.sessionListCooldownUntilByBudgetKey[store.sessionListBudgetKey(for: workspace)] = now.addingTimeInterval(10)
+        let staleWaiterTask = Task { @MainActor in
+            try await store.sessionListFirstPage(
+                workspace: workspace,
+                limit: SessionStore.initialSessionPageLimit,
+                reuseRecent: false,
+                consistency: .authoritative,
+                source: .workspaceForeground,
+                restartFromFirst: false,
+                runtimeProvider: "codex"
+            )
+        }
+        for _ in 0..<200 where !sleepGate.hasEntered {
+            await Task.yield()
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertTrue(sleepGate.hasEntered, "旧续跑 waiter 应挂起在限流冷却等待中")
+
+        // 挂起期间另一轮请求推进首屏，将累计观测页数从 2 更新为 5。
+        now = Date(timeIntervalSince1970: 2_020)
+        try await store.refreshWorkspaceSessions(projectID: project.id, restartFromFirst: false, runtimeProvider: "codex")
+        XCTAssertEqual(store.observedWorkspaceSessionFirstPageAdvancedPagesByKey[completionKey], 5)
+        XCTAssertNil(store.authoritativeWorkspaceSessionFirstPageContinuationCursor(workspace: workspace))
+
+        let beforeStaleResume = requestGate.recordedRequests().count
+        sleepGate.release()
+        let staleResult = try await staleWaiterTask.value
+        let staleRequests = Array(requestGate.recordedRequests().dropFirst(beforeStaleResume))
+        XCTAssertEqual(staleResult.requestedCursor, "cool-c2")
+        XCTAssertEqual(staleRequests.map(\.cursor), ["cool-c2", "cool-c3", "cool-c4"])
+        XCTAssertEqual(staleRequests.map(\.pageIndex), [2, 3, 4], "冷却恢复后旧游标必须沿用挂起前捕获的页索引 2")
+        XCTAssertEqual(staleResult.page.observedAdvancedPageCount, 5, "返回值应基于挂起前捕获的基数 2 累加（2+3）")
+        let didApplyStale = store.applyWorkspaceSessionFirstPage(
+            workspace: workspace, page: staleResult.page, runtimeProvider: staleResult.runtimeProvider,
+            consistency: .authoritative, requestedCursor: staleResult.requestedCursor,
+            requestLineage: staleResult.requestLineage
+        )
+        XCTAssertFalse(didApplyStale, "迟到旧游标结果仍应被游标校验拒绝")
+        XCTAssertEqual(store.observedWorkspaceSessionFirstPageAdvancedPagesByKey[completionKey], 5)
+
+        // 2) 排空在途 fastIndexed 弱请求期间另一轮重启将观测页数从 3 改为 1，旧 waiter 恢复后仍须用页索引 3。
+        let drainProject = makeProject(id: "workspace_codex_await_drain")
+        let drainRoots = (0..<SessionStore.initialSessionPageLimit).map { idx in
+            makeSession(id: "dr_root_\(idx)", projectID: drainProject.id, title: "D\(idx)", status: "history", source: "codex")
+        }
+        let weakGate = SharedFirstPageGate()
+        defer { weakGate.release() }
+        let drainClient = MutableSessionPageClient(projects: [drainProject], page: SessionsPage(sessions: []))
+        drainClient.sessionPageHandler = { cursor in
+            weakGate.record(cursor: cursor, pageIndex: WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? -1)
+            if cursor == nil {
+                await weakGate.markEnteredAndWait()
+                return SessionsPage(sessions: [drainRoots[0]], nextCursor: nil, hasMore: false)
+            }
+            return SessionsPage(sessions: Array(drainRoots[1...]), nextCursor: nil, hasMore: false)
+        }
+        let drainStore = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+            logStore: LogStore(), clientFactory: { drainClient }
+        )
+        drainStore.projects = [drainProject]
+        let drainWorkspace = try XCTUnwrap(drainStore.ensureWorkspaceForKnownProjectID(drainProject.id))
+        let drainKey = drainStore.workspaceSessionFirstPageKey(for: drainWorkspace)
+        drainStore.recordWorkspaceSessionFirstPageCompletion(
+            workspace: drainWorkspace,
+            page: SessionsPage(sessions: [drainRoots[0]], nextCursor: "weak-c3", hasMore: true, observedAdvancedPageCount: 3),
+            consistency: .authoritative
+        )
+        XCTAssertEqual(drainStore.observedWorkspaceSessionFirstPageAdvancedPagesByKey[drainKey], 3)
+
+        let weakTask = Task { @MainActor in
+            try await drainStore.sessionListFirstPage(
+                workspace: drainWorkspace, limit: SessionStore.initialSessionPageLimit,
+                reuseRecent: false, consistency: .fastIndexed, source: .bootstrap, runtimeProvider: "codex"
+            )
+        }
+        for _ in 0..<200 where !weakGate.hasEntered {
+            await Task.yield()
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertTrue(weakGate.hasEntered)
+
+        var authStarted = false
+        let authTask = Task { @MainActor in
+            authStarted = true
+            return try await drainStore.sessionListFirstPage(
+                workspace: drainWorkspace, limit: SessionStore.initialSessionPageLimit,
+                reuseRecent: false, consistency: .authoritative, source: .workspaceForeground,
+                restartFromFirst: false, runtimeProvider: "codex"
+            )
+        }
+        for _ in 0..<200 where !authStarted {
+            await Task.yield()
+        }
+        XCTAssertTrue(authStarted)
+
+        // authTask 已在 MainActor 同步捕获 weak-c3 与页数 3 并挂起在排空 weakTask 上；此时模拟重启改写页数为 1。
+        drainStore.recordWorkspaceSessionFirstPageCompletion(
+            workspace: drainWorkspace,
+            page: SessionsPage(sessions: drainRoots, nextCursor: "restarted-c1", hasMore: true, observedAdvancedPageCount: 1),
+            consistency: .authoritative
+        )
+        XCTAssertEqual(drainStore.observedWorkspaceSessionFirstPageAdvancedPagesByKey[drainKey], 1)
+
+        weakGate.release()
+        _ = try await weakTask.value
+        let authResult = try await authTask.value
+        let drainRecords = weakGate.recordedRequests()
+        XCTAssertEqual(drainRecords.map(\.cursor), [nil, "weak-c3"])
+        XCTAssertEqual(drainRecords.map(\.pageIndex), [0, 3], "排空在途弱请求恢复后旧游标必须配挂起前捕获的页索引 3")
+        XCTAssertEqual(authResult.page.observedAdvancedPageCount, 4)
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().activeIntervalCount, 0)
+    }
+
     private final class SharedFirstPageGate: @unchecked Sendable {
         private let lock = NSLock()
         private var entered = false
