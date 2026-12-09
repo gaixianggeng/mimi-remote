@@ -576,6 +576,11 @@ extension SessionStore {
             // 同步写入指定 Profile 后 defer 才释放 pending；这样任何通用偏好保存都仍会
             // 过滤其他未确认事务，同时旧 Profile 的成功不会污染当前 Profile 内存。
             persistSessionArchivePreferenceState(target, key: key)
+            // 归档/取消归档成功后立即失效该 Profile 对应工作区的 2s 首屏短缓存，避免短时间内切回看到归档前旧页。
+            sessionListFirstPageCacheByKey = sessionListFirstPageCacheByKey.filter { entry in
+                guard entry.key.profileID == hostScope.profileID else { return true }
+                return !session.projectID.isEmpty && entry.key.workspaceID != session.projectID
+            }
             return didApplyToCurrentHost
         } catch {
             guard isCurrentSessionArchiveMutation(mutation, key: key) else { return false }
