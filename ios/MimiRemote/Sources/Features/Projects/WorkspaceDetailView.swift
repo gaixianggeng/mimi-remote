@@ -802,11 +802,11 @@ struct WorkspaceUnavailableStatusLine: View {
     }
 }
 
-/// 工作区「全部」汇总详情页：独立订阅 `WorkspaceMergedSessionCoordinator` 与 `SessionStore`，
-/// 避免 `WorkspaceRootView` 在分页滚动时直接计算合并投影。
+/// 工作区「全部」汇总详情页：仅订阅当前 `mergedKey` 对应的逐页观察槽与 `SessionStore`，
+/// 避免单页刷新时令 `WorkspaceRootView` 或其他已挂载的合并页连带重算。
 struct WorkspaceMergedDetailPageView: View {
     @EnvironmentObject private var sessionStore: SessionStore
-    @ObservedObject var mergedCoordinator: WorkspaceMergedSessionCoordinator
+    let mergedCoordinator: WorkspaceMergedSessionCoordinator
     @State private var didObserveLoading = false
 
     let project: AgentProject
@@ -821,6 +821,8 @@ struct WorkspaceMergedDetailPageView: View {
     let bottomContentMargin: CGFloat?
 
     var body: some View {
+        let observationSlot = mergedCoordinator.observationSlot(for: mergedKey)
+        let _ = observationSlot.revision
         let projection: WorkspaceMergedProjection = {
             let token = WorkspaceSwipeSignpost.beginDetailProjection(
                 workspaceID: mergedKey.workspaceID,

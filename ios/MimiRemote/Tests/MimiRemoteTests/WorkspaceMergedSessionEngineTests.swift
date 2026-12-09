@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import XCTest
 @testable import MimiRemote
 
@@ -928,6 +929,143 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         )
         await coordinator.refresh(project: project, key: key, sessionStore: store, restartFromFirst: true)
         XCTAssertEqual(client.callCount(for: "codex"), 13, "1 standalone single-page call + at most 12 budgeted coordinator RPCs")
+    }
+
+    @MainActor
+    func testMergedCoordinatorPerPageObservationIsolatesNonTargetPagesAndHandlesResetAndAvailability() async {
+        final class CounterBox: @unchecked Sendable {
+            var counts: [String: Int] = [:]
+            var armed: Set<String> = []
+        }
+
+        let projectA = AgentProject(id: "ws-obs-a", name: "ObsA", path: "/Users/dev/obs-a")
+        let projectB = AgentProject(id: "ws-obs-b", name: "ObsB", path: "/Users/dev/obs-b")
+        let dateA = Date(timeIntervalSince1970: 1_700_000_100)
+        let dateAClaude = Date(timeIntervalSince1970: 1_700_000_200)
+        let sessionACodex = AgentSession(
+            id: "obs-a-codex",
+            projectID: projectA.id,
+            project: projectA.name,
+            dir: projectA.path,
+            title: "Codex A",
+            status: SessionStatus.completed.rawValue,
+            source: "codex",
+            runtimeProvider: "codex",
+            resumeID: "obs-a-codex",
+            createdAt: dateA,
+            updatedAt: dateA
+        )
+        let sessionAClaude = AgentSession(
+            id: "obs-a-claude",
+            projectID: projectA.id,
+            project: projectA.name,
+            dir: projectA.path,
+            title: "Claude A",
+            status: SessionStatus.completed.rawValue,
+            source: "claude",
+            runtimeProvider: "claude",
+            resumeID: "obs-a-claude",
+            createdAt: dateAClaude,
+            updatedAt: dateAClaude
+        )
+        let client = MergedCoordinatorTestClient(projects: [projectA, projectB]) { runtime, _ in
+            if runtime == "claude" {
+                return .success(SessionsPage(
+                    sessions: [sessionAClaude],
+                    nextCursor: nil,
+                    hasMore: false,
+                    rawSortEvidenceBySessionID: [sessionAClaude.id: .epochMs(1_700_000_200_000)]
+                ))
+            }
+            return .success(SessionsPage(
+                sessions: [sessionACodex],
+                nextCursor: nil,
+                hasMore: false,
+                rawSortEvidenceBySessionID: [sessionACodex.id: .epochMs(1_700_000_100_000)]
+            ))
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [projectA, projectB]
+        store.availableRuntimeProviders = ["codex"]
+
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let keyA = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope,
+            workspaceID: projectA.id,
+            workspacePath: projectA.path,
+            enabledRuntimes: [.codex, .claude]
+        )
+        let keyB = WorkspaceMergedPresentationKey(
+            hostScope: appStore.activeHostScope,
+            workspaceID: projectB.id,
+            workspacePath: projectB.path,
+            enabledRuntimes: [.codex, .claude]
+        )
+
+        let slotA = coordinator.observationSlot(for: keyA)
+        let slotB = coordinator.observationSlot(for: keyB)
+        let counters = CounterBox()
+
+        func arm(_ label: String, slot: WorkspaceMergedPageObservationSlot) {
+            guard counters.armed.insert(label).inserted else { return }
+            withObservationTracking {
+                _ = slot.revision
+            } onChange: {
+                counters.armed.remove(label)
+                counters.counts[label, default: 0] += 1
+            }
+        }
+
+        // 1. 刷新 keyA：仅 slotA 收到通知，非目标页 slotB 零失效。
+        arm("A", slot: slotA)
+        arm("B", slot: slotB)
+        await coordinator.refresh(project: projectA, key: keyA, sessionStore: store)
+        XCTAssertGreaterThan(counters.counts["A", default: 0], 0, "目标页 keyA 刷新应触发本页观察槽失效")
+        XCTAssertEqual(counters.counts["B", default: 0], 0, "刷新 keyA 不得触发非目标页 keyB 失效")
+        XCTAssertEqual(
+            coordinator.projection(for: keyA, sessionStore: store).visibleSessions.map(\.id),
+            ["obs-a-codex"]
+        )
+
+        // 2. 运行时可用性扩展（claude 变为可用）对账 keyA：仅 slotA 失效，slotB 零失效。
+        counters.counts.removeAll()
+        arm("A", slot: slotA)
+        arm("B", slot: slotB)
+        store.availableRuntimeProviders = ["codex", "claude"]
+        await coordinator.reconcileAvailableRuntimeProviders(
+            project: projectA,
+            key: keyA,
+            sessionStore: store
+        )
+        XCTAssertGreaterThan(counters.counts["A", default: 0], 0, "运行时可用性对账应刷新 keyA 观察槽")
+        XCTAssertEqual(counters.counts["B", default: 0], 0, "keyA 对账不得波及 keyB 观察槽")
+        XCTAssertEqual(
+            coordinator.projection(for: keyA, sessionStore: store).visibleSessions.map(\.id),
+            ["obs-a-claude", "obs-a-codex"]
+        )
+
+        // 3. 移除 projectA：通知并回收 slotA，不影响 slotB。
+        counters.counts.removeAll()
+        arm("A", slot: slotA)
+        arm("B", slot: slotB)
+        coordinator.removeWorkspace(workspaceID: projectA.id)
+        XCTAssertEqual(counters.counts["A"], 1)
+        XCTAssertEqual(counters.counts["B", default: 0], 0)
+        XCTAssertFalse(coordinator.observationSlot(for: keyA) === slotA, "移除工作区后旧观察槽应被回收")
+
+        // 4. resetAll()（如 Host 切换）：通知残留 slotB 并清空全部槽位。
+        counters.counts.removeAll()
+        arm("B", slot: slotB)
+        coordinator.resetAll()
+        XCTAssertEqual(counters.counts["B"], 1, "resetAll 必须通知残留页面观察槽")
+        XCTAssertFalse(coordinator.observationSlot(for: keyB) === slotB, "resetAll 后应返回全新观察槽")
+        XCTAssertFalse(coordinator.hasLoadedFirstPage(for: keyA))
     }
 }
 

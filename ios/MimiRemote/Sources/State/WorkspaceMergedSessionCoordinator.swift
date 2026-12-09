@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import SwiftUI
 
 /// 合并浏览工作区会话列表的唯一键（区分主机、工作区路径与已启用运行时集合）。
@@ -16,13 +17,27 @@ struct WorkspaceMergedSessionRefreshScope: Equatable {
     var hasNoConfiguredHost: Bool = false
 }
 
+/// 单个 `WorkspaceMergedPresentationKey` 专属的可观察槽位。
+/// 只有当该 key 对应的槽位数据变化（刷新、续页、运行时可用性对账、移除或 `resetAll()`）时才递增 `revision`，
+/// 将 SwiftUI 视图失效严格隔离在目标合并详情页，避免波及 `WorkspaceRootView` 与其他已挂载页面。
+@MainActor
+@Observable
+final class WorkspaceMergedPageObservationSlot {
+    fileprivate(set) var revision: UInt64 = 0
+
+    fileprivate func markChanged() {
+        revision &+= 1
+    }
+}
+
 /// `@MainActor` 合并工作区会话列表协调器：
 /// - 驱动 `WorkspaceMergedSessionEngine` 与 `SessionListRPCBudgetLedger`；
 /// - 受控并发（`maxConcurrentRPCs = 2`、单路 `<= 12`、总预算 `<= 16`）拉取已启用运行时首屏与续页；
 /// - 复用 `SessionStore.workspaceRuntimeSessionsPage`（保留 Codex canonical single-flight、Claude/Agy WS 与 DeepSeek 原生 HTTP 通道）；
-/// - 隔离单路不可用/失败，不让一个坏通道拖垮「全部」列表。
+/// - 隔离单路不可用/失败，不让一个坏通道拖垮「全部」列表；
+/// - 按 `WorkspaceMergedPresentationKey` 提供逐页 `@Observable` 观察槽，不向根视图或其他页面广播整表变更。
 @MainActor
-final class WorkspaceMergedSessionCoordinator: ObservableObject {
+final class WorkspaceMergedSessionCoordinator {
     private struct Slot {
         var engine: WorkspaceMergedSessionEngine
         var budget: SessionListRPCBudgetLedger
@@ -32,7 +47,23 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         var errorMessage: String?
     }
 
-    @Published private var slots: [WorkspaceMergedPresentationKey: Slot] = [:]
+    private var slots: [WorkspaceMergedPresentationKey: Slot] = [:]
+    private var observationSlots: [WorkspaceMergedPresentationKey: WorkspaceMergedPageObservationSlot] = [:]
+
+    /// 返回指定合并页专属的可观察槽位；调用方读取 `slot.revision` 即可仅订阅该页变更。
+    func observationSlot(for key: WorkspaceMergedPresentationKey) -> WorkspaceMergedPageObservationSlot {
+        if let existing = observationSlots[key] {
+            return existing
+        }
+        let created = WorkspaceMergedPageObservationSlot()
+        observationSlots[key] = created
+        return created
+    }
+
+    private func storeSlot(_ slot: Slot, for key: WorkspaceMergedPresentationKey) {
+        slots[key] = slot
+        observationSlots[key]?.markChanged()
+    }
 
     func hasLoadedFirstPage(for key: WorkspaceMergedPresentationKey) -> Bool {
         guard let slot = slots[key] else { return false }
@@ -147,7 +178,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         slot.isLoading = true
         slot.activeInvocationID = invocationID
         slot.errorMessage = nil
-        slots[key] = slot
+        storeSlot(slot, for: key)
 
         // 仅在主机尚无可用通道或某通道此前发生真实故障时重探可用性；
         // 不在每次下拉刷新时重探主机主动关闭的通道（避免制造多余 503 与延迟）。
@@ -181,7 +212,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         currentSlot.engine.resetForRefresh(availableRuntimeProviders: sessionStore.availableRuntimeProviders)
         currentSlot.budget = SessionListRPCBudgetLedger()
         currentSlot.visibleLimit = SessionStore.initialSessionPageLimit
-        slots[key] = currentSlot
+        storeSlot(currentSlot, for: key)
 
         let pumpSummary = await pumpPages(
             project: project,
@@ -220,7 +251,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             }
         }
         finalSlot.isLoading = false
-        slots[key] = finalSlot
+        storeSlot(finalSlot, for: key)
         let hostChanged = sessionStore.appStore.activeHostScope != key.hostScope
             || pumpSummary.abortedCause == .hostChange
         if Task.isCancelled || hostChanged {
@@ -263,7 +294,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         )
         guard outcome.didMutate else { return }
         guard outcome.didReviveAnyStream else {
-            slots[key] = slot
+            storeSlot(slot, for: key)
             return
         }
 
@@ -271,7 +302,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         let invocationID = UUID()
         slot.activeInvocationID = invocationID
         slot.budget = SessionListRPCBudgetLedger()
-        slots[key] = slot
+        storeSlot(slot, for: key)
 
         await pumpPages(
             project: project,
@@ -284,7 +315,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         guard var finalSlot = slots[key], finalSlot.activeInvocationID == invocationID else { return }
         finalSlot.engine.normalizeLoadingStreams()
         finalSlot.isLoading = false
-        slots[key] = finalSlot
+        storeSlot(finalSlot, for: key)
     }
 
     func loadMore(
@@ -307,7 +338,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         slot.visibleLimit = targetLimit
         slot.activeInvocationID = invocationID
         slot.budget = SessionListRPCBudgetLedger()
-        slots[key] = slot
+        storeSlot(slot, for: key)
 
         await pumpPages(
             project: project,
@@ -352,7 +383,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             target: targetLimit,
             loadedCount: proj.totalLoadedListableCount
         )
-        slots[key] = updated
+        storeSlot(updated, for: key)
     }
 
     func retryUnavailable(
@@ -372,7 +403,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         let invocationID = UUID()
         slot.activeInvocationID = invocationID
         slot.budget = SessionListRPCBudgetLedger()
-        slots[key] = slot
+        storeSlot(slot, for: key)
 
         await pumpPages(
             project: project,
@@ -387,33 +418,41 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         }
         finalSlot.engine.normalizeLoadingStreams()
         finalSlot.isLoading = false
-        slots[key] = finalSlot
+        storeSlot(finalSlot, for: key)
         return true
     }
 
     func removeWorkspace(workspaceID: String) {
-        slots = slots.filter { $0.key.workspaceID != workspaceID }
+        let removedKeys = Set(slots.keys.filter { $0.workspaceID == workspaceID })
+            .union(observationSlots.keys.filter { $0.workspaceID == workspaceID })
+        for key in removedKeys {
+            slots[key] = nil
+            observationSlots.removeValue(forKey: key)?.markChanged()
+        }
     }
 
     func resetAll() {
         slots.removeAll()
+        let activeObservationSlots = Array(observationSlots.values)
+        observationSlots.removeAll()
+        for observationSlot in activeObservationSlots {
+            observationSlot.markChanged()
+        }
     }
 
     // MARK: - Private
 
     private func pruneStaleEnabledRuntimeSlots(keeping key: WorkspaceMergedPresentationKey) {
-        let hasStale = slots.keys.contains { existingKey in
+        let staleKeys = Set(slots.keys).union(observationSlots.keys).filter { existingKey in
             existingKey != key
                 && existingKey.hostScope == key.hostScope
                 && existingKey.workspaceID == key.workspaceID
                 && existingKey.workspacePath == key.workspacePath
         }
-        guard hasStale else { return }
-        slots = slots.filter { existingKey, _ in
-            existingKey == key
-                || existingKey.hostScope != key.hostScope
-                || existingKey.workspaceID != key.workspaceID
-                || existingKey.workspacePath != key.workspacePath
+        guard !staleKeys.isEmpty else { return }
+        for staleKey in staleKeys {
+            slots[staleKey] = nil
+            observationSlots.removeValue(forKey: staleKey)?.markChanged()
         }
     }
 
@@ -550,7 +589,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                     break
                 }
             }
-            slots[key] = slot
+            storeSlot(slot, for: key)
             guard !wave.isEmpty else { return summary }
 
             let budget = slot.budget
@@ -695,7 +734,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             }
             if Task.isCancelled {
                 updatedSlot.engine.normalizeLoadingStreams()
-                slots[key] = updatedSlot
+                storeSlot(updatedSlot, for: key)
                 return summary
             }
 
@@ -774,7 +813,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                     }
                 }
             }
-            slots[key] = updatedSlot
+            storeSlot(updatedSlot, for: key)
         }
         return summary
     }
