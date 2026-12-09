@@ -11,6 +11,25 @@ enum WorkspaceSessionLoadState: Equatable {
     }
 }
 
+enum WorkspaceDetailRowDensityPolicy {
+    /// 仅在容器宽度为正时解析是否满足宽表阈值，避免 0 宽首帧或微小抖动反复写回 `@State`。
+    static func measuredPrefersTable(forContainerWidth width: CGFloat) -> Bool? {
+        guard width > 0 else { return nil }
+        return width >= SessionIndexRowDensity.tableWidthThreshold
+    }
+
+    static func resolved(
+        measuredPrefersTable: Bool?,
+        hasCompactTabBar: Bool,
+        dynamicTypeSize: DynamicTypeSize
+    ) -> SessionIndexRowDensity {
+        SessionIndexRowDensity.resolved(
+            prefersTable: measuredPrefersTable ?? !hasCompactTabBar,
+            dynamicTypeSize: dynamicTypeSize
+        )
+    }
+}
+
 struct WorkspaceDetailView<StatusLine: View>: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
@@ -29,6 +48,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @ScaledMetric(relativeTo: .footnote) private var compactActionFontSize: CGFloat = 13
     @State private var isLoadingMoreSessions = false
     @StateObject private var sessionActionPresenter = SessionActionSheetPresenter()
+    /// 容器实测宽表档位；首帧未测到前按 `hasCompactTabBar` 种子回退，跨过 600pt 阈值才更新。
+    @State private var measuredPrefersTableDensity: Bool?
 
     let statusLine: StatusLine
     let showsStatusLine: Bool
@@ -64,52 +85,58 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             includesFloatingActionButtonAllowance: true
         )
 
-        GeometryReader { geometry in
-            // 与会话页使用同一条可用宽度规则；工作区不能再按页面身份选择另一套行密度。
-            // 阈值由 SessionIndexRowDensity 单独持有，不在这里内联字面量：
-            // 两处各写一个数字时，改了一处另一处会静默保持旧行为。
-            let rowDensity = SessionIndexRowDensity.resolved(
-                availableWidth: geometry.size.width,
-                dynamicTypeSize: dynamicTypeSize
-            )
+        // 与会话页使用同一条可用宽度规则；工作区不能再按页面身份选择另一套行密度。
+        // 阈值由 SessionIndexRowDensity 单独持有，并通过 `.onGeometryChange` 仅在跨阈值时更新，
+        // 移除外层冗余 `GeometryReader` 避免分页容器引入额外布局通道。
+        let rowDensity = WorkspaceDetailRowDensityPolicy.resolved(
+            measuredPrefersTable: measuredPrefersTableDensity,
+            hasCompactTabBar: hasCompactTabBar,
+            dynamicTypeSize: dynamicTypeSize
+        )
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    recentSessionsSection(rowDensity: rowDensity, tokens: tokens)
-                }
-                .padding(
-                    .horizontal,
-                    hasCompactTabBar
-                        ? WorkbenchPageLayout.compactPadding
-                        : WorkbenchPageLayout.regularPadding
-                )
-                // 手机顶部项目条与 Runtime 筛选器属于同一组，少留一档空白。
-                // 宽屏没有第二条筛选行，仍保留原来的内容起始留白。
-                .padding(.top, hasCompactTabBar ? 8 : 16)
-                .frame(maxWidth: WorkspaceStripLayout.maxContentWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .center)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                recentSessionsSection(rowDensity: rowDensity, tokens: tokens)
             }
-            // 与会话页、设置页共用同一套 scrollContent 底部留白规则（#1108）：
-            // iPhone 底部 Tab 栏按 bottomContentMargin 预留；宽屏与 iPadOS 26 顶部 Tab 仅在浮起 FAB 时让位。
-            .contentMargins(.bottom, resolvedBottomContentMargin, for: .scrollContent)
-            .scrollIndicators(.hidden)
-            .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
-            // 底部浮起的按钮和 Tab 栏自己就是玻璃，只该虚化各自盖住的那一块；
-            // 全宽的柔化边缘反而会在它们两侧糊出一条雾带。会话页用的也是同一个 helper。
-            .workbenchClearBottomScrollEdge()
-            // 叠在 ScrollView 之外，否则会跟着内容一起滚走。
-            // 新建会话是本页最高频的动作，右上角在竖屏是最难够的位置；下沉到拇指区。
-            // 使用系统底栏时，新建入口在筛选行右端（见 recentSessionsHeader）。
-            //
-            // 容器提供底部安全区；浮层边距与会话页共用，滚动内容另外留位。
-            .overlay(alignment: .bottomTrailing) {
-                if !hasBottomTabBar {
-                    newSessionButton(tokens: tokens)
-                        .padding(fabInsets)
-                }
-            }
-            .sessionActionSheets(presentation: $sessionActionPresenter.presentation)
+            .padding(
+                .horizontal,
+                hasCompactTabBar
+                    ? WorkbenchPageLayout.compactPadding
+                    : WorkbenchPageLayout.regularPadding
+            )
+            // 手机顶部项目条与 Runtime 筛选器属于同一组，少留一档空白。
+            // 宽屏没有第二条筛选行，仍保留原来的内容起始留白。
+            .padding(.top, hasCompactTabBar ? 8 : 16)
+            .frame(maxWidth: WorkspaceStripLayout.maxContentWidth, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: Bool?.self) { proxy in
+            WorkspaceDetailRowDensityPolicy.measuredPrefersTable(forContainerWidth: proxy.size.width)
+        } action: { newPrefersTable in
+            guard let newPrefersTable, measuredPrefersTableDensity != newPrefersTable else { return }
+            measuredPrefersTableDensity = newPrefersTable
+        }
+        // 与会话页、设置页共用同一套 scrollContent 底部留白规则（#1108）：
+        // iPhone 底部 Tab 栏按 bottomContentMargin 预留；宽屏与 iPadOS 26 顶部 Tab 仅在浮起 FAB 时让位。
+        .contentMargins(.bottom, resolvedBottomContentMargin, for: .scrollContent)
+        .scrollIndicators(.hidden)
+        .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
+        // 底部浮起的按钮和 Tab 栏自己就是玻璃，只该虚化各自盖住的那一块；
+        // 全宽的柔化边缘反而会在它们两侧糊出一条雾带。会话页用的也是同一个 helper。
+        .workbenchClearBottomScrollEdge()
+        // 叠在 ScrollView 之外，否则会跟着内容一起滚走。
+        // 新建会话是本页最高频的动作，右上角在竖屏是最难够的位置；下沉到拇指区。
+        // 使用系统底栏时，新建入口在筛选行右端（见 recentSessionsHeader）。
+        //
+        // 容器提供底部安全区；浮层边距与会话页共用，滚动内容另外留位。
+        .overlay(alignment: .bottomTrailing) {
+            if !hasBottomTabBar {
+                newSessionButton(tokens: tokens)
+                    .padding(fabInsets)
+            }
+        }
+        .sessionActionSheets(presentation: $sessionActionPresenter.presentation)
     }
 
     /// 失败会话在「待你处理」里只留 12 小时；页面一直开着时，在最早到期的那一刻重算一次分组，
@@ -257,30 +284,37 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         // 出现「需要处理 / 正在运行」等多个分段时，标题才真正在区分内容。
         let showsSectionHeaders = sections.count > 1
         let identityFallback = SessionListPresentation.workspaceIdentityFallback(among: recentSessions)
+        let firstSectionKey = sections.first?.key
+        let lastSectionKey = sections.last?.key
 
-        VStack(alignment: .leading, spacing: WorkspaceSessionRowMetrics.sectionBoundarySpacing) {
+        // 使用单一扁平 `LazyVStack(spacing: 0)` 承载所有分段标题、12h 分界线、会话行与加载更多入口，
+        // 避免嵌套懒加载容器引发滚动高度跳变，同时按需 materialize 视口内会话行。
+        LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(sections) { section in
                 let group = section.key
-                VStack(alignment: .leading, spacing: WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing) {
-                    if showsSectionHeaders {
-                        // 计数只数这个状态本身的会话；随家族一起带进来的父子不改变它的含义。
-                        sectionHeader(
-                            group,
-                            count: section.families.flatMap(\.members)
-                                .filter { WorkspaceSessionGroup.of($0, now: now) == group }.count,
-                            rowDensity: rowDensity,
-                            tokens: tokens
-                        )
-                    }
-                    sessionGroupBody(
+                if showsSectionHeaders {
+                    // 计数只数这个状态本身的会话；随家族一起带进来的父子不改变它的含义。
+                    sectionHeader(
                         group,
-                        families: section.families,
-                        identityFallback: identityFallback,
-                        showsLoadMore: group == sections.last?.key,
+                        count: section.families.flatMap(\.members)
+                            .filter { WorkspaceSessionGroup.of($0, now: now) == group }.count,
                         rowDensity: rowDensity,
                         tokens: tokens
                     )
+                    .padding(
+                        .top,
+                        group == firstSectionKey ? 0 : WorkspaceSessionRowMetrics.sectionBoundarySpacing
+                    )
+                    .padding(.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
                 }
+                sessionGroupBody(
+                    group,
+                    families: section.families,
+                    identityFallback: identityFallback,
+                    showsLoadMore: group == lastSectionKey,
+                    rowDensity: rowDensity,
+                    tokens: tokens
+                )
             }
         }
     }
@@ -333,29 +367,27 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             // 它曾经是悬在两张卡片之间的一枚挖空标签——那个形态完全是卡片布局逼出来的：
             // 有了卡，时间标签既不能切进白面，又没有别的地方可去，只好悬空并伪装底色
             // （伪装色还错了一版）。列表扁平之后这些问题一起消失，标签回到它本来的身份。
-            VStack(alignment: .leading, spacing: 0) {
-                if !currentFamilies.isEmpty {
-                    sessionRowsStack(
-                        families: currentFamilies,
-                        identityFallback: identityFallback,
-                        showsLoadMore: false,
-                        rowDensity: rowDensity,
-                        tokens: tokens
-                    )
-                }
-
-                staleBoundaryHeader(rowDensity: rowDensity, tokens: tokens)
-
-                sessionRowsStack(
-                    families: staleFamilies,
+            if !currentFamilies.isEmpty {
+                sessionRowsContent(
+                    families: currentFamilies,
                     identityFallback: identityFallback,
-                    showsLoadMore: showsLoadMore,
+                    showsLoadMore: false,
                     rowDensity: rowDensity,
                     tokens: tokens
                 )
             }
+
+            staleBoundaryHeader(rowDensity: rowDensity, tokens: tokens)
+
+            sessionRowsContent(
+                families: staleFamilies,
+                identityFallback: identityFallback,
+                showsLoadMore: showsLoadMore,
+                rowDensity: rowDensity,
+                tokens: tokens
+            )
         } else {
-            sessionRowsStack(
+            sessionRowsContent(
                 families: families,
                 identityFallback: identityFallback,
                 showsLoadMore: showsLoadMore,
@@ -369,7 +401,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     ///
     /// 工作区身份已在胶囊行出现，会话总览只留标题、状态和一条次要信息。
     /// 分组由小节标题和留白承担，不用卡片或逐行分隔线争夺注意力。
-    private func sessionRowsStack(
+    @ViewBuilder
+    private func sessionRowsContent(
         families: [SessionFamily],
         identityFallback: SessionIndexRowIdentityFallback,
         showsLoadMore: Bool,
@@ -385,68 +418,66 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
         // 行与行之间不再画分隔线，只靠留白分开——逐行横线会把列表读成一张表格。
         // 线只保留在分组边界（小节标题上方的留白）和"显示更多"入口之前。
-        return VStack(spacing: 0) {
-            SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, _ in
-                let session = row.session
-                let foregroundActivity = sessionStore.foregroundActivity(for: session.id)
-                let isUnread = unreadHistorySessionIDs.contains(session.id)
-                let actionState = SessionRowActionState(session: session, sessionStore: sessionStore)
+        SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, _ in
+            let session = row.session
+            let foregroundActivity = sessionStore.foregroundActivity(for: session.id)
+            let isUnread = unreadHistorySessionIDs.contains(session.id)
+            let actionState = SessionRowActionState(session: session, sessionStore: sessionStore)
 
-                Button {
-                    onOpenSession(session)
-                } label: {
-                    // 与会话 tab 同一种单行（#563）：标题 + 时间，宽屏 iPad 多一行摘要；需要处理或
-                    // 仍在运行时，状态文字占据时间的位置。单运行时筛选时每行来源相同不重复画来源图标；
-                    // 「全部」汇总视图下左侧恢复运行时品牌标记，明确每条会话归属。
-                    SessionIndexRow(
-                        session: session,
-                        foregroundActivity: foregroundActivity,
-                        isSelected: session.id == sessionStore.selectedSessionID,
-                        isPinned: actionState.isPinned,
-                        isArchived: actionState.isArchived,
-                        reminder: actionState.reminder,
-                        isObserving: actionState.isObserving,
-                        isUnread: isUnread,
-                        density: rowDensity,
-                        identityFallback: identityFallback,
-                        leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
-                        showsSessionPreview: UIDevice.current.userInterfaceIdiom == .pad && rowDensity == .table,
-                        currentDate: currentDate,
-                        calendar: calendar,
-                        locale: locale,
-                        timeZone: timeZone
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(SessionIndexRowButtonStyle(pressedFill: tokens.selectionFill))
-                .hoverEffect(.highlight)
-                .accessibilityElement(children: .combine)
-                .accessibilityValue(
-                    sessionAccessibilityValue(
-                        for: session,
-                        foregroundActivity: foregroundActivity,
-                        isUnread: isUnread,
-                        identityFallback: identityFallback
-                    )
+            Button {
+                onOpenSession(session)
+            } label: {
+                // 与会话 tab 同一种单行（#563）：标题 + 时间，宽屏 iPad 多一行摘要；需要处理或
+                // 仍在运行时，状态文字占据时间的位置。单运行时筛选时每行来源相同不重复画来源图标；
+                // 「全部」汇总视图下左侧恢复运行时品牌标记，明确每条会话归属。
+                SessionIndexRow(
+                    session: session,
+                    foregroundActivity: foregroundActivity,
+                    isSelected: session.id == sessionStore.selectedSessionID,
+                    isPinned: actionState.isPinned,
+                    isArchived: actionState.isArchived,
+                    reminder: actionState.reminder,
+                    isObserving: actionState.isObserving,
+                    isUnread: isUnread,
+                    density: rowDensity,
+                    identityFallback: identityFallback,
+                    leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
+                    showsSessionPreview: UIDevice.current.userInterfaceIdiom == .pad && rowDensity == .table,
+                    currentDate: currentDate,
+                    calendar: calendar,
+                    locale: locale,
+                    timeZone: timeZone
                 )
-                .sessionRowActions(state: actionState, onAction: handleSessionRowAction)
-                .accessibilityIdentifier("workspace.session.\(session.id)")
-                .sessionHierarchyRow(
-                    row,
-                    expansion: sessionStore.sessionHierarchyExpansion,
-                    guideX: hierarchyGuideX,
-                    contentInset: hierarchyContentInset
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(SessionIndexRowButtonStyle(pressedFill: tokens.selectionFill))
+            .hoverEffect(.highlight)
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(
+                sessionAccessibilityValue(
+                    for: session,
+                    foregroundActivity: foregroundActivity,
+                    isUnread: isUnread,
+                    identityFallback: identityFallback
                 )
-            }
+            )
+            .sessionRowActions(state: actionState, onAction: handleSessionRowAction)
+            .accessibilityIdentifier("workspace.session.\(session.id)")
+            .sessionHierarchyRow(
+                row,
+                expansion: sessionStore.sessionHierarchyExpansion,
+                guideX: hierarchyGuideX,
+                contentInset: hierarchyContentInset
+            )
+        }
 
-            // 加载入口只跟在最后一段的末尾；12 小时边界存在时自然落在旧会话那一段底部。
-            if showsLoadMore, canLoadMoreSessions || isLoadingMoreSessions {
-                Divider()
-                    .overlay(tokens.border.opacity(0.62))
-                    .padding(.horizontal, rowDensity.horizontalPadding)
+        // 加载入口只跟在最后一段的末尾；12 小时边界存在时自然落在旧会话那一段底部。
+        if showsLoadMore, canLoadMoreSessions || isLoadingMoreSessions {
+            Divider()
+                .overlay(tokens.border.opacity(0.62))
+                .padding(.horizontal, rowDensity.horizontalPadding)
 
-                loadMoreButton(tokens: tokens)
-            }
+            loadMoreButton(tokens: tokens)
         }
     }
 

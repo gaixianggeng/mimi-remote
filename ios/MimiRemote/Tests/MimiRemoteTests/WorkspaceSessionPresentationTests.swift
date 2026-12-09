@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -683,5 +684,68 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(projected.canAcceptDirectInput, false)
         XCTAssertEqual(projected.claudeOwner, held.claudeOwner, "工作区投影不得丢掉持有方摘要")
         XCTAssertFalse(projected.allowsDirectInput)
+    }
+
+    func testWorkspaceDetailRowDensityPolicyMatchesGeometryThresholdAndAccessibilityFallback() {
+        XCTAssertNil(WorkspaceDetailRowDensityPolicy.measuredPrefersTable(forContainerWidth: 0))
+        XCTAssertNil(WorkspaceDetailRowDensityPolicy.measuredPrefersTable(forContainerWidth: -10))
+        XCTAssertEqual(
+            WorkspaceDetailRowDensityPolicy.measuredPrefersTable(
+                forContainerWidth: SessionIndexRowDensity.tableWidthThreshold - 0.5
+            ),
+            false
+        )
+        XCTAssertEqual(
+            WorkspaceDetailRowDensityPolicy.measuredPrefersTable(
+                forContainerWidth: SessionIndexRowDensity.tableWidthThreshold
+            ),
+            true
+        )
+
+        // 未完成首次几何测量前，沿用 compact/regular 标签栏形态作为种子
+        XCTAssertEqual(
+            WorkspaceDetailRowDensityPolicy.resolved(
+                measuredPrefersTable: nil,
+                hasCompactTabBar: true,
+                dynamicTypeSize: .large
+            ),
+            .compact
+        )
+        XCTAssertEqual(
+            WorkspaceDetailRowDensityPolicy.resolved(
+                measuredPrefersTable: nil,
+                hasCompactTabBar: false,
+                dynamicTypeSize: .large
+            ),
+            .table
+        )
+
+        // 测量值优先生效（例如 iPad 分屏窄窗 < 600pt 应切回 compact）
+        XCTAssertEqual(
+            WorkspaceDetailRowDensityPolicy.resolved(
+                measuredPrefersTable: false,
+                hasCompactTabBar: false,
+                dynamicTypeSize: .large
+            ),
+            .compact
+        )
+        XCTAssertEqual(
+            WorkspaceDetailRowDensityPolicy.resolved(
+                measuredPrefersTable: true,
+                hasCompactTabBar: true,
+                dynamicTypeSize: .large
+            ),
+            .table
+        )
+
+        // 辅助功能超大字号强制回退 compact，与原 GeometryReader 路径一致
+        XCTAssertEqual(
+            WorkspaceDetailRowDensityPolicy.resolved(
+                measuredPrefersTable: true,
+                hasCompactTabBar: false,
+                dynamicTypeSize: .accessibility3
+            ),
+            .compact
+        )
     }
 }
