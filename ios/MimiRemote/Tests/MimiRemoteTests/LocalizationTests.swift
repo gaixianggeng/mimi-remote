@@ -803,4 +803,102 @@ final class LocalizationTests: XCTestCase {
             XCTAssertTrue(value.contains("agentd pair"), value)
         }
     }
+
+    func testStandardLanguageCacheHitsAndInvalidatesAcrossInAppSwitchesAndFollowSystem() {
+        let defaults = UserDefaults.standard
+        let hadStoredLanguage = defaults.object(forKey: AppLanguage.preferenceKey) != nil
+        let previousLanguage = defaults.string(forKey: AppLanguage.preferenceKey)
+        defer {
+            if hadStoredLanguage {
+                defaults.set(previousLanguage, forKey: AppLanguage.preferenceKey)
+            } else {
+                defaults.removeObject(forKey: AppLanguage.preferenceKey)
+            }
+            AppLanguage.invalidateStoredCache()
+        }
+
+        AppLanguage.store(.english)
+        XCTAssertEqual(AppLanguage.stored(), .english)
+        XCTAssertEqual(L10n.text("ui.settings"), "Settings")
+
+        let readsAfterEnglish = AppLanguage.standardCacheReadCountForTesting
+        for _ in 0..<10 {
+            XCTAssertEqual(AppLanguage.stored(), .english)
+            XCTAssertEqual(L10n.text("ui.settings"), "Settings")
+        }
+        XCTAssertEqual(
+            AppLanguage.standardCacheReadCountForTesting,
+            readsAfterEnglish,
+            "热路径重复读取 L10n 不应穿透访问 UserDefaults"
+        )
+
+        AppLanguage.store(.simplifiedChinese)
+        XCTAssertEqual(AppLanguage.stored(), .simplifiedChinese)
+        XCTAssertEqual(L10n.text("ui.settings"), "设置")
+        XCTAssertEqual(AppLanguage.standardCacheReadCountForTesting, readsAfterEnglish + 1)
+
+        AppLanguage.store(.system)
+        XCTAssertEqual(AppLanguage.stored(), .system)
+        XCTAssertEqual(L10n.text("ui.settings"), L10n.text("ui.settings", language: .system))
+        XCTAssertEqual(AppLanguage.standardCacheReadCountForTesting, readsAfterEnglish + 2)
+    }
+
+    func testLanguageCacheInvalidatesOnExternalDefaultsAndSystemLocaleChanges() {
+        let defaults = UserDefaults.standard
+        let hadStoredLanguage = defaults.object(forKey: AppLanguage.preferenceKey) != nil
+        let previousLanguage = defaults.string(forKey: AppLanguage.preferenceKey)
+        defer {
+            if hadStoredLanguage {
+                defaults.set(previousLanguage, forKey: AppLanguage.preferenceKey)
+            } else {
+                defaults.removeObject(forKey: AppLanguage.preferenceKey)
+            }
+            AppLanguage.invalidateStoredCache()
+        }
+
+        // 模拟 @AppStorage 或外部直接写 UserDefaults.standard，缓存应同步失效。
+        defaults.set(AppLanguage.simplifiedChinese.rawValue, forKey: AppLanguage.preferenceKey)
+        XCTAssertEqual(AppLanguage.stored(), .simplifiedChinese)
+        XCTAssertEqual(L10n.text("ui.settings"), "设置")
+
+        defaults.set(AppLanguage.english.rawValue, forKey: AppLanguage.preferenceKey)
+        XCTAssertEqual(AppLanguage.stored(), .english)
+        XCTAssertEqual(L10n.text("ui.settings"), "Settings")
+
+        defaults.removeObject(forKey: AppLanguage.preferenceKey)
+        XCTAssertEqual(AppLanguage.stored(), .system)
+
+        // 使用隔离的 UserDefaults suite 与 NotificationCenter 验证外部通知及系统语言变化失效语义。
+        let suiteName = "LocalizationTests.Cache.\(UUID().uuidString)"
+        let otherSuiteName = "LocalizationTests.Other.\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: suiteName)!
+        let otherSuite = UserDefaults(suiteName: otherSuiteName)!
+        defer {
+            suite.removePersistentDomain(forName: suiteName)
+            otherSuite.removePersistentDomain(forName: otherSuiteName)
+        }
+        let center = NotificationCenter()
+        let cache = AppLanguageCache(defaults: suite, notificationCenter: center)
+
+        suite.set(AppLanguage.english.rawValue, forKey: AppLanguage.preferenceKey)
+        XCTAssertEqual(cache.language(), .english)
+        XCTAssertEqual(cache.language(), .english)
+        XCTAssertEqual(cache.readCountForTesting, 1)
+
+        // 无关 UserDefaults suite 的变更不应冲刷当前缓存。
+        center.post(name: UserDefaults.didChangeNotification, object: otherSuite)
+        XCTAssertEqual(cache.language(), .english)
+        XCTAssertEqual(cache.readCountForTesting, 1)
+
+        // 外部修改目标偏好并广播 didChangeNotification 后应失效并重新读取。
+        suite.set(AppLanguage.simplifiedChinese.rawValue, forKey: AppLanguage.preferenceKey)
+        center.post(name: UserDefaults.didChangeNotification, object: nil)
+        XCTAssertEqual(cache.language(), .simplifiedChinese)
+        XCTAssertEqual(cache.readCountForTesting, 2)
+
+        // 系统语言/区域变化通知应失效缓存。
+        center.post(name: NSLocale.currentLocaleDidChangeNotification, object: nil)
+        XCTAssertEqual(cache.language(), .simplifiedChinese)
+        XCTAssertEqual(cache.readCountForTesting, 3)
+    }
 }

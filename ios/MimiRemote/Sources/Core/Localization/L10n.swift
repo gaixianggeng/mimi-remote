@@ -29,11 +29,116 @@ enum AppLanguage: String, CaseIterable, Identifiable {
         }
     }
 
+    private static let standardCache = AppLanguageCache(defaults: .standard)
+
     static func stored(in defaults: UserDefaults = .standard) -> AppLanguage {
+        if defaults === UserDefaults.standard {
+            return standardCache.language()
+        }
+        return readStored(in: defaults)
+    }
+
+    /// 显式写入语言偏好并立即失效进程内缓存。
+    static func store(_ language: AppLanguage, in defaults: UserDefaults = .standard) {
+        defaults.set(language.rawValue, forKey: preferenceKey)
+        if defaults === UserDefaults.standard {
+            standardCache.invalidate()
+        }
+    }
+
+    static func invalidateStoredCache() {
+        standardCache.invalidate()
+    }
+
+    static var standardCacheReadCountForTesting: Int {
+        standardCache.readCountForTesting
+    }
+
+    fileprivate static func readStored(in defaults: UserDefaults) -> AppLanguage {
         guard let rawValue = defaults.string(forKey: preferenceKey) else {
             return .system
         }
         return AppLanguage(rawValue: rawValue) ?? .system
+    }
+}
+
+/// 进程内带锁语言偏好缓存：避免高频 `L10n.text(_:)` 每次都穿透读取 `UserDefaults`，
+/// 并在偏好写入、`UserDefaults.didChangeNotification` 与系统区域变化时同步失效。
+final class AppLanguageCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private let defaults: UserDefaults
+    private let notificationCenter: NotificationCenter
+    private var cachedLanguage: AppLanguage?
+    private var generation: UInt64 = 0
+    private var defaultsReadCount = 0
+    private var observers: [NSObjectProtocol] = []
+
+    init(
+        defaults: UserDefaults,
+        notificationCenter: NotificationCenter = .default
+    ) {
+        self.defaults = defaults
+        self.notificationCenter = notificationCenter
+
+        let defaultsObserver = notificationCenter.addObserver(
+            forName: UserDefaults.didChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let self else { return }
+            if let sender = notification.object as AnyObject?, sender !== self.defaults {
+                return
+            }
+            self.invalidate()
+        }
+        let localeObserver = notificationCenter.addObserver(
+            forName: NSLocale.currentLocaleDidChangeNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.invalidate()
+        }
+        observers = [defaultsObserver, localeObserver]
+    }
+
+    deinit {
+        for observer in observers {
+            notificationCenter.removeObserver(observer)
+        }
+    }
+
+    func language() -> AppLanguage {
+        let startGeneration: UInt64
+        lock.lock()
+        if let cachedLanguage {
+            lock.unlock()
+            return cachedLanguage
+        }
+        startGeneration = generation
+        lock.unlock()
+
+        let resolved = AppLanguage.readStored(in: defaults)
+
+        lock.lock()
+        defaultsReadCount += 1
+        if generation == startGeneration {
+            cachedLanguage = resolved
+        }
+        lock.unlock()
+        return resolved
+    }
+
+    func invalidate() {
+        lock.lock()
+        generation &+= 1
+        cachedLanguage = nil
+        lock.unlock()
+    }
+
+    var readCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return defaultsReadCount
     }
 }
 

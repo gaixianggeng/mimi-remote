@@ -837,8 +837,17 @@ final class WorkspaceAppearanceStore: ObservableObject {
         return value
     }
 
+    private static let emojiTintHashCacheLimit = 512
+    private static var emojiTintHashCache: [String: UInt64] = [:]
+    private(set) static var emojiTintHashComputeCountForTesting = 0
+
     static func tintIndex(for emoji: String, count: Int) -> Int {
         stableIndex(for: emoji, count: count)
+    }
+
+    static func resetTintIndexCacheForTesting() {
+        emojiTintHashCache.removeAll(keepingCapacity: false)
+        emojiTintHashComputeCountForTesting = 0
     }
 
     private func preferences(profileID: String) -> WorkspaceAppearancePreferences? {
@@ -899,10 +908,21 @@ final class WorkspaceAppearanceStore: ObservableObject {
 
     private static func stableIndex(for value: String, count: Int) -> Int {
         guard count > 0 else { return 0 }
-        let digest = SHA256.hash(data: Data(value.utf8))
-        var prefix: UInt64 = 0
-        for byte in digest.prefix(8) {
-            prefix = (prefix << 8) | UInt64(byte)
+        let prefix: UInt64
+        if let cached = emojiTintHashCache[value] {
+            prefix = cached
+        } else {
+            let digest = SHA256.hash(data: Data(value.utf8))
+            var computed: UInt64 = 0
+            for byte in digest.prefix(8) {
+                computed = (computed << 8) | UInt64(byte)
+            }
+            if emojiTintHashCache.count >= emojiTintHashCacheLimit {
+                emojiTintHashCache.removeAll(keepingCapacity: true)
+            }
+            emojiTintHashCache[value] = computed
+            emojiTintHashComputeCountForTesting += 1
+            prefix = computed
         }
         return Int(prefix % UInt64(count))
     }
