@@ -517,6 +517,502 @@ final class HarnessSnapshotBaselineTests: XCTestCase {
         await api.shutdownForHostSwitch()
     }
 
+    // MARK: - 事件驱动 follow 与离主线程解码（PR-2b）
+
+    /// `session/follow` 在等待 opening snapshot 与静息等待增量帧期间必须零轮询唤醒
+    /// （`follow_next` 与 `follow_batch` 均归零），并严格按 FIFO 顺序交付事件。
+    func testFollowEventDrivenEmitsZeroPollWakeupsAndPreservesFIFOOrder() async throws {
+        let previousCounters = WorkspaceSwipeSignpost.isCountersEnabled
+        WorkspaceSwipeSignpost.setCountersEnabled(true)
+        WorkspaceSwipeSignpost.resetCounters()
+        defer {
+            WorkspaceSwipeSignpost.setCountersEnabled(previousCounters)
+            WorkspaceSwipeSignpost.resetCounters()
+        }
+
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeFollowRuntime(stream: stream)
+        let sessionID = "h-pr2b-fifo"
+        let client = makeFollowClient(sessionID: sessionID, runtime: runtime)
+        var userTexts: [String] = []
+        var completedAssistants: [String] = []
+        client.onEvent = { event in
+            if case .messageCompleted(let message, _) = event {
+                if message.role == .user {
+                    userTexts.append(message.content)
+                } else if message.role == .assistant {
+                    completedAssistants.append(message.content)
+                }
+            }
+        }
+
+        client.connect(sessionID: sessionID)
+        let followID = try await waitForOpenStream(endpoint: HarnessWireEndpoint.sessionFollow, stream: stream)
+        try await waitForRuntime { await runtime.pendingWaiterCount(streamID: followID) == 1 }
+
+        // 等待 opening snapshot 静息 80ms：follow_next 唤醒计数必须为 0。
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(
+            WorkspaceSwipeSignpost.snapshot().harnessWakeupFollowNextCount,
+            0,
+            "等待 opening snapshot 期间 harness_poll_wakeup(stream=follow_next) 必须归零"
+        )
+
+        stream.push(carrierValue(
+            streamID: followID,
+            value: snapshotValue(sessionID: sessionID, cursor: 5)
+        ))
+        try await waitFor { client.journal?.snapshotCursor == 5 }
+        try await waitForRuntime { await runtime.pendingWaiterCount(streamID: followID) == 1 }
+
+        // 已连上后静息 120ms：follow_batch 唤醒计数必须为 0。
+        try? await Task.sleep(for: .milliseconds(120))
+        let idleSnapshot = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(idleSnapshot.harnessWakeupFollowNextCount, 0)
+        XCTAssertEqual(
+            idleSnapshot.harnessWakeupFollowBatchCount,
+            0,
+            "follow 静息期间 harness_poll_wakeup(stream=follow_batch) 必须归零"
+        )
+
+        // 按序推送 3 条 durable 用户消息与一组 assistant-stream（start -> 2 chunk -> end）。
+        for (offset, text) in ["first", "second", "third"].enumerated() {
+            let seq = 6 + offset
+            stream.push(carrierValue(streamID: followID, value: .object([
+                "type": .string(HarnessWireFrame.durableEvent),
+                "event": .object([
+                    "type": .string(HarnessWireEventType.userMessage),
+                    "seq": .number(Double(seq)),
+                    "data": .object([
+                        "source": .object(["kind": .string("user")]),
+                        "content": .array([.object([
+                            "type": .string("text"),
+                            "text": .string(text),
+                        ])]),
+                    ]),
+                ]),
+            ])))
+        }
+        stream.push(carrierValue(streamID: followID, value: .object([
+            "type": .string(HarnessWireFrame.assistantStream),
+            "frame": .object([
+                "type": .string(HarnessWireAssistantFrame.start),
+                "revision": .number(1),
+                "attemptId": .string("att-pr2b-1"),
+                "turn": .number(1),
+                "step": .number(1),
+                "startedAfterSeq": .number(8),
+            ]),
+        ])))
+        stream.push(carrierValue(streamID: followID, value: .object([
+            "type": .string(HarnessWireFrame.assistantStream),
+            "frame": .object([
+                "type": .string(HarnessWireAssistantFrame.chunk),
+                "revision": .number(2),
+                "index": .number(0),
+                "attemptId": .string("att-pr2b-1"),
+                "chunk": .object([
+                    "type": .string(HarnessWireChunkType.textDelta),
+                    "index": .number(0),
+                    "text": .string("Hello "),
+                ]),
+            ]),
+        ])))
+        stream.push(carrierValue(streamID: followID, value: .object([
+            "type": .string(HarnessWireFrame.assistantStream),
+            "frame": .object([
+                "type": .string(HarnessWireAssistantFrame.chunk),
+                "revision": .number(3),
+                "index": .number(1),
+                "attemptId": .string("att-pr2b-1"),
+                "chunk": .object([
+                    "type": .string(HarnessWireChunkType.textDelta),
+                    "index": .number(0),
+                    "text": .string("world"),
+                ]),
+            ]),
+        ])))
+        stream.push(carrierValue(streamID: followID, value: .object([
+            "type": .string(HarnessWireFrame.assistantStream),
+            "frame": .object([
+                "type": .string(HarnessWireAssistantFrame.end),
+                "revision": .number(4),
+                "attemptId": .string("att-pr2b-1"),
+                "outcome": .object([
+                    "kind": .string("committed"),
+                    "eventType": .string(HarnessWireSettlement.assistantMessage),
+                    "seq": .number(9),
+                ]),
+            ]),
+        ])))
+
+        try await waitFor { userTexts.count == 3 && completedAssistants.count == 1 }
+        XCTAssertEqual(userTexts, ["first", "second", "third"], "事件驱动批量消费必须严格保持 FIFO 顺序")
+        XCTAssertEqual(completedAssistants, ["Hello world"])
+        let finalSnapshot = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(finalSnapshot.harnessWakeupFollowNextCount, 0)
+        XCTAssertEqual(finalSnapshot.harnessWakeupFollowBatchCount, 0)
+
+        client.disconnect()
+        try await waitForRuntime { await runtime.totalPendingWaiterCount() == 0 }
+        await runtime.shutdown()
+    }
+
+    /// opening snapshot、durable event 与 assistant-stream 解码必须实际脱离主线程执行，
+    /// 且 `HarnessJSONValueDecoder` 直接解码结果与标准 JSON 编解码语义完全一致。
+    func testFollowDecodingRunsOffMainActorAndMatchesJSONDecoderFidelity() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeFollowRuntime(stream: stream)
+        let lock = NSLock()
+        var mainThreadFlags: [Bool] = []
+        let decoder = HarnessFrameDecoder(onDecodeInvocation: {
+            let isMain = Thread.isMainThread
+            lock.withLock { mainThreadFlags.append(isMain) }
+        })
+        let sessionID = "h-pr2b-offmain"
+        let client = makeFollowClient(sessionID: sessionID, runtime: runtime, frameDecoder: decoder)
+        var receivedDeltaTexts: [String] = []
+        client.onEvent = { event in
+            if case .assistantDelta(let delta, _) = event {
+                receivedDeltaTexts.append(delta.text)
+            }
+        }
+
+        let complexSnapshot: HarnessJSONValue = .object([
+            "type": .string(HarnessWireFrame.snapshot),
+            "header": .object([
+                "version": .number(1),
+                "id": .string(sessionID),
+                "createdAt": .number(1_700_000_000),
+                "cwd": .string("/tmp/pr2b"),
+                "isSeeded": .bool(false),
+                "agentPreset": .string("default"),
+            ]),
+            "cursor": .number(12),
+            "records": .array([
+                .object([
+                    "type": .string("event"),
+                    "event": .object([
+                        "type": .string(HarnessWireEventType.userMessage),
+                        "seq": .number(12),
+                        "time": .number(1_700_000_001),
+                        "data": .object([
+                            "source": .object(["kind": .string("user")]),
+                            "content": .array([.object([
+                                "type": .string("text"),
+                                "text": .string("baseline prompt"),
+                            ])]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+            "hasMore": .bool(true),
+            "projections": .object(["custom": .string("kept")]),
+            "assistantStream": .object([
+                "revision": .number(2),
+                "activeAttempt": .object([
+                    "attemptId": .string("att-baseline"),
+                    "startedAfterSeq": .number(12),
+                    "turn": .number(1),
+                    "step": .number(1),
+                    "nextIndex": .number(2),
+                    "stream": .array([
+                        .object([
+                            "type": .string("text-chunks"),
+                            "time0": .number(100),
+                            "index": .number(0),
+                            "dt": .array([.number(5)]),
+                            "texts": .array([.string("Hi "), .string("there")]),
+                        ]),
+                    ]),
+                ]),
+            ]),
+        ])
+
+        // 1. 直接对比 HarnessJSONValueDecoder 与参考 JSONDecoder 的精确一致性。
+        let directSnapshot = try HarnessJSONValueDecoder.decode(
+            HarnessSnapshot.self,
+            from: complexSnapshot,
+            label: "opening snapshot"
+        )
+        let referenceSnapshot = try JSONDecoder().decode(
+            HarnessSnapshot.self,
+            from: JSONEncoder().encode(complexSnapshot)
+        )
+        XCTAssertEqual(directSnapshot, referenceSnapshot, "直接解码结果必须与 JSONDecoder 完全一致")
+
+        // 2. 验证非法整数字段（小数）被显式拒绝为 malformedResponse。
+        let invalidCursor: HarnessJSONValue = .object(["cursor": .number(12.5)])
+        XCTAssertThrowsError(
+            try HarnessJSONValueDecoder.decode(HarnessSnapshot.self, from: invalidCursor, label: "opening snapshot")
+        ) { error in
+            guard case HarnessTransportError.malformedResponse = error else {
+                return XCTFail("非整数 cursor 应抛出 malformedResponse，实际 \(error)")
+            }
+        }
+
+        // 3. 端到端验证 opening snapshot + live chunk 解码全部在非主线程执行。
+        client.connect(sessionID: sessionID)
+        let followID = try await waitForOpenStream(endpoint: HarnessWireEndpoint.sessionFollow, stream: stream)
+        stream.push(carrierValue(streamID: followID, value: complexSnapshot))
+        try await waitFor { client.journal?.snapshotCursor == 12 }
+
+        stream.push(carrierValue(streamID: followID, value: .object([
+            "type": .string(HarnessWireFrame.assistantStream),
+            "frame": .object([
+                "type": .string(HarnessWireAssistantFrame.chunk),
+                "revision": .number(3),
+                "index": .number(2),
+                "attemptId": .string("att-baseline"),
+                "chunk": .object([
+                    "type": .string(HarnessWireChunkType.textDelta),
+                    "index": .number(0),
+                    "text": .string("!"),
+                ]),
+            ]),
+        ])))
+        try await waitFor { receivedDeltaTexts.contains("!") }
+
+        let recorded = lock.withLock { mainThreadFlags }
+        XCTAssertGreaterThanOrEqual(recorded.count, 2, "snapshot 与后续 live 帧均须经后台解码器")
+        XCTAssertTrue(
+            recorded.allSatisfy { !$0 },
+            "follow 帧解码必须实际脱离主线程，实际 mainThreadFlags=\(recorded)"
+        )
+
+        client.disconnect()
+        await runtime.shutdown()
+    }
+
+    /// 本地缓冲发生慢消费者丢帧时，follow 客户端必须触发 `continuityLost`、退订旧流并重开新 follow。
+    func testFollowSlowConsumerOverflowTriggersContinuityLostAndReopensFollow() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeFollowRuntime(stream: stream, bufferCapacity: 2)
+        let sessionID = "h-pr2b-overflow"
+        let client = makeFollowClient(sessionID: sessionID, runtime: runtime)
+
+        var firstFollowID = ""
+        var connectedCount = 0
+        var overflowInjected = false
+        client.onStatus = { status in
+            guard case .connected = status else { return }
+            connectedCount += 1
+            if connectedCount == 1, !overflowInjected {
+                overflowInjected = true
+                for seq in 11...16 {
+                    stream.push(self.carrierValue(streamID: firstFollowID, value: .object([
+                        "type": .string(HarnessWireFrame.durableEvent),
+                        "event": .object([
+                            "type": .string(HarnessWireEventType.userMessage),
+                            "seq": .number(Double(seq)),
+                            "data": .object([
+                                "source": .object(["kind": .string("user")]),
+                                "content": .array([.object([
+                                    "type": .string("text"),
+                                    "text": .string("msg-\(seq)"),
+                                ])]),
+                            ]),
+                        ]),
+                    ])))
+                }
+                let gate = DispatchSemaphore(value: 0)
+                let targetID = firstFollowID
+                Task.detached {
+                    for _ in 0..<400 {
+                        if await runtime.droppedFrameCount(streamID: targetID) > 0 {
+                            gate.signal()
+                            return
+                        }
+                        try? await Task.sleep(for: .milliseconds(1))
+                    }
+                    gate.signal()
+                }
+                _ = gate.wait(timeout: .now() + 2)
+            }
+        }
+
+        client.connect(sessionID: sessionID)
+        firstFollowID = try await waitForOpenStream(endpoint: HarnessWireEndpoint.sessionFollow, stream: stream)
+        let framesBeforeOverflow = stream.sentFrames.count
+        stream.push(carrierValue(
+            streamID: firstFollowID,
+            value: snapshotValue(sessionID: sessionID, cursor: 10)
+        ))
+
+        let secondFollowID = try await waitForOpenStream(
+            endpoint: HarnessWireEndpoint.sessionFollow,
+            stream: stream,
+            after: framesBeforeOverflow
+        )
+        XCTAssertNotEqual(firstFollowID, secondFollowID)
+        XCTAssertTrue(stream.sentFrames.contains { frame in
+            if case .cancel(let streamID) = frame { return streamID == firstFollowID }
+            return false
+        }, "continuityLost 恢复前必须退订旧 follow")
+
+        stream.push(carrierValue(
+            streamID: secondFollowID,
+            value: snapshotValue(sessionID: sessionID, cursor: 25)
+        ))
+        try await waitFor { client.journal?.snapshotCursor == 25 && connectedCount >= 2 }
+        XCTAssertEqual(client.journal?.snapshotCursor, 25)
+
+        client.disconnect()
+        await runtime.shutdown()
+    }
+
+    /// 切换会话（旧 lease 失效）与主动 disconnect 必须取消旧等待者、不污染新会话且不残留续体。
+    func testFollowLeaseSwitchAndDisconnectInterceptStaleFramesAndCleanUpWaiters() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeFollowRuntime(stream: stream)
+        let client = makeFollowClient(sessionID: "h-pr2b-session-a", runtime: runtime)
+        var events: [AgentEvent] = []
+        client.onEvent = { events.append($0) }
+
+        client.connect(sessionID: "h-pr2b-session-a")
+        let followA = try await waitForOpenStream(endpoint: HarnessWireEndpoint.sessionFollow, stream: stream)
+        stream.push(carrierValue(
+            streamID: followA,
+            value: snapshotValue(sessionID: "h-pr2b-session-a", cursor: 5)
+        ))
+        try await waitFor { client.journal?.snapshotCursor == 5 }
+        try await waitForRuntime { await runtime.pendingWaiterCount(streamID: followA) == 1 }
+
+        // 切到会话 B：旧 lease 立即作废。
+        let framesBeforeSwitch = stream.sentFrames.count
+        client.connect(sessionID: "h-pr2b-session-b")
+        let followB = try await waitForOpenStream(
+            endpoint: HarnessWireEndpoint.sessionFollow,
+            stream: stream,
+            after: framesBeforeSwitch
+        )
+        // 向旧 followA 推送迟到帧，绝不能污染会话 B。
+        stream.push(carrierValue(streamID: followA, value: .object([
+            "type": .string(HarnessWireFrame.durableEvent),
+            "event": .object([
+                "type": .string(HarnessWireEventType.userMessage),
+                "seq": .number(99),
+                "data": .object([
+                    "source": .object(["kind": .string("user")]),
+                    "content": .array([.object([
+                        "type": .string("text"),
+                        "text": .string("stale-session-a-payload"),
+                    ])]),
+                ]),
+            ]),
+        ])))
+        stream.push(carrierValue(
+            streamID: followB,
+            value: snapshotValue(sessionID: "h-pr2b-session-b", cursor: 9)
+        ))
+        try await waitFor { client.journal?.snapshotCursor == 9 }
+        try await waitForRuntime { await runtime.pendingWaiterCount(streamID: followB) == 1 }
+
+        XCTAssertFalse(events.contains { event in
+            guard case .messageCompleted(let message, _) = event else { return false }
+            return message.content == "stale-session-a-payload"
+        }, "旧 lease 的迟到帧不得污染新会话")
+
+        // 主动断开：必须退订 followB 且所有挂起等待者归零。
+        client.disconnect()
+        try await waitFor {
+            stream.sentFrames.contains { frame in
+                if case .cancel(let streamID) = frame { return streamID == followB }
+                return false
+            }
+        }
+        try await waitForRuntime { await runtime.totalPendingWaiterCount() == 0 }
+        await runtime.shutdown()
+    }
+
+    /// 传输层断连（EOF）必须立即唤醒事件驱动中的 follow 消费者并重连至新代次。
+    func testFollowTransportEOFWakesWaiterAndReconnects() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeFollowRuntime(stream: stream)
+        let sessionID = "h-pr2b-eof"
+        let client = makeFollowClient(sessionID: sessionID, runtime: runtime)
+        var connectedCount = 0
+        client.onStatus = { status in
+            if case .connected = status { connectedCount += 1 }
+        }
+
+        client.connect(sessionID: sessionID)
+        let firstFollowID = try await waitForOpenStream(endpoint: HarnessWireEndpoint.sessionFollow, stream: stream)
+        stream.push(carrierValue(
+            streamID: firstFollowID,
+            value: snapshotValue(sessionID: sessionID, cursor: 7)
+        ))
+        try await waitFor { connectedCount == 1 }
+        try await waitForRuntime { await runtime.pendingWaiterCount(streamID: firstFollowID) == 1 }
+
+        let framesBeforeEOF = stream.sentFrames.count
+        stream.releasePendingWaiters()
+
+        let secondFollowID = try await waitForOpenStream(
+            endpoint: HarnessWireEndpoint.sessionFollow,
+            stream: stream,
+            after: framesBeforeEOF
+        )
+        XCTAssertNotEqual(firstFollowID, secondFollowID)
+        XCTAssertGreaterThanOrEqual(stream.connectCount, 2)
+
+        stream.push(carrierValue(
+            streamID: secondFollowID,
+            value: snapshotValue(sessionID: sessionID, cursor: 14)
+        ))
+        try await waitFor { connectedCount == 2 && client.journal?.snapshotCursor == 14 }
+        XCTAssertEqual(client.journal?.snapshotCursor, 14)
+
+        client.disconnect()
+        await runtime.shutdown()
+    }
+
+    private func makeFollowRuntime(
+        stream: FakeHarnessStreamTransport,
+        bufferCapacity: Int = 256
+    ) -> HarnessSessionRuntime {
+        HarnessSessionRuntime(
+            configuration: HarnessSessionRuntime.Configuration(
+                endpoint: "http://127.0.0.1:8787",
+                token: "fixture",
+                bufferCapacity: bufferCapacity,
+                pingInterval: .seconds(30)
+            ),
+            transports: HarnessSessionRuntime.TransportPair(
+                rpc: FakeHarnessRPCTransport(),
+                stream: stream
+            )
+        )
+    }
+
+    private func makeFollowClient(
+        sessionID: SessionID,
+        runtime: HarnessSessionRuntime,
+        frameDecoder: HarnessFrameDecoder = HarnessFrameDecoder()
+    ) -> HarnessSessionWebSocketClient {
+        HarnessSessionWebSocketClient(
+            endpoint: "http://127.0.0.1:8787",
+            token: "fixture",
+            sessionID: sessionID,
+            submission: HarnessSubmissionController(sendPrompt: { _, _, _ in }, sendCancel: { _ in }),
+            runtime: runtime,
+            interactionStore: HarnessInteractionStore(),
+            recovery: HarnessRecoveryCoordinator(random: { 0 }, sleep: { _ in }),
+            frameDecoder: frameDecoder
+        )
+    }
+
+    private func waitForRuntime(
+        _ condition: @escaping () async -> Bool,
+        iterations: Int = 200
+    ) async throws {
+        for _ in 0..<iterations {
+            if await condition() { return }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        throw HarnessTransportError.timedOut
+    }
+
     // MARK: - 支撑
 
     private func waitForOpenStream(

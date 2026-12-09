@@ -851,6 +851,53 @@ final class HarnessHostEventObserverTests: XCTestCase {
         await runtime.shutdown()
     }
 
+    /// 宿主流帧解码必须经后台 actor 脱离主线程执行，不能通过同步 nonisolated 留在主线程。
+    func testHostEventsDecodingRunsOffMainActor() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = makeRuntime(stream: stream)
+        let store = HarnessInteractionStore()
+        let lock = NSLock()
+        var mainThreadFlags: [Bool] = []
+        let decoder = HarnessFrameDecoder(onDecodeInvocation: {
+            let isMain = Thread.isMainThread
+            lock.withLock { mainThreadFlags.append(isMain) }
+        })
+        let observer = HarnessHostEventObserver(
+            runtime: runtime,
+            interactionStore: store,
+            recovery: HarnessRecoveryCoordinator(random: { 0 }, sleep: { _ in }),
+            frameDecoder: decoder
+        )
+
+        observer.start()
+        let eventsID = try await waitForOpenStream(endpoint: HarnessWireEndpoint.events, stream: stream)
+        stream.push(carrierValue(streamID: eventsID, value: .object([
+            "type": .string(HarnessWireFrame.ready),
+        ])))
+        stream.push(carrierValue(streamID: eventsID, value: .object([
+            "type": .string(HarnessWireFrame.waterfall),
+            "eventId": .string("approval-off-main"),
+            "event": .string(HarnessWireWaterfallEvent.approvalRequest),
+            "agentId": .string(sessionB),
+            "request": .object([
+                "toolName": .string("shell"),
+                "callId": .string("call-off-main"),
+                "reason": .string("run command"),
+            ]),
+        ])))
+
+        await waitFor { store.interaction(eventID: "approval-off-main") != nil }
+        let recorded = lock.withLock { mainThreadFlags }
+        XCTAssertGreaterThanOrEqual(recorded.count, 2, "ready 与 waterfall 均应经过后台解码器")
+        XCTAssertTrue(
+            recorded.allSatisfy { !$0 },
+            "Harness 宿主流帧解码必须实际运行在非主线程，实际 mainThreadFlags=\(recorded)"
+        )
+
+        await observer.stop()
+        await runtime.shutdown()
+    }
+
     // MARK: - 支撑
 
     private func installHostClient<Client: HarnessSessionClient>(
