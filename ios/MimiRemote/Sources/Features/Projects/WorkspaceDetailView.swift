@@ -851,7 +851,8 @@ struct WorkspaceMergedDetailPageView: View {
                         project: project,
                         key: mergedKey,
                         sessionStore: sessionStore,
-                        restartFromFirst: true
+                        restartFromFirst: true,
+                        reason: .manual
                     )
                 }
             },

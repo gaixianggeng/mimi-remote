@@ -323,6 +323,23 @@ private enum PendingCodexAppServerResponsePhase {
     case writeStarted
 }
 
+/// 仅观测：`thread/list` RPC 的发送与归因状态盒子（仅在编码成功进入 `transport.send` 时创建，
+/// 由 `pendingResponses` 与 `sendEncodedRequest` 共同持有，随两者生命周期自动释放，无需持久化字典）。
+private final class ThreadListObservationBox {
+    enum State {
+        case sendingInFlight
+        case sendCompleted
+        case awaitingSendResult
+        case settled
+    }
+
+    var state: State
+
+    init(state: State) {
+        self.state = state
+    }
+}
+
 private struct PendingCodexAppServerResponse {
     let method: String
     let continuation: CheckedContinuation<CodexAppServerJSONValue?, Error>
@@ -333,6 +350,8 @@ private struct PendingCodexAppServerResponse {
     var acknowledgedResponse: CodexAppServerResponse? = nil
     var rpcContext: WorkspaceSwipeSignpost.RPCContext? = nil
     var rpcSignpostToken: WorkspaceSwipeSignpost.IntervalToken? = nil
+    /// `nil` 表示尚未真正进入 `transport.send`（未发送）。
+    var threadListObservation: ThreadListObservationBox? = nil
 }
 
 /// JSON-RPC 请求 id 的全进程分配器：每条连接都从上一条连接用完的地方继续，
@@ -364,24 +383,16 @@ actor CodexAppServerConnection {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
     private let requestTimeoutNanoseconds: UInt64
-    /// 仅观测：记录 `thread/list` 在 `transport.send` 挂起期间被提前移除 pending 的收口来源，
-    /// 避免接收循环或主动断连先收口时漏记底层 `transport` 取消，或与 `local_wait`/响应重复计数。
-    private enum ThreadListPendingSettlement {
-        case response
-        case localWaitCancelled
-        case timedOut
-        case connectionAborted(Error)
-    }
-
     private var pendingResponses: [CodexAppServerRequestID: PendingCodexAppServerResponse] = [:]
-    private var inFlightThreadListSendIDs: Set<CodexAppServerRequestID> = []
-    private var settledThreadListPendingByID: [CodexAppServerRequestID: ThreadListPendingSettlement] = [:]
     private var confirmedThreadSettings: [String: [String: CodexAppServerJSONValue]] = [:]
     private var receiveTask: Task<Void, Never>?
     private var isConnected = false
     private var isInitialized = false
     private var notificationContinuation: AsyncStream<CodexAppServerNotification>.Continuation?
     private var serverRequestContinuation: AsyncStream<CodexAppServerServerRequest>.Continuation?
+    #if DEBUG
+    private var beforeBeginSendingHookForTesting: (@Sendable () async -> Void)?
+    #endif
 
     init(
         transport: CodexAppServerTransport = URLSessionCodexAppServerTransport(),
@@ -526,6 +537,12 @@ actor CodexAppServerConnection {
         handleInboundText(text)
     }
 
+    #if DEBUG
+    func setBeforeBeginSendingHookForTesting(_ hook: (@Sendable () async -> Void)?) {
+        beforeBeginSendingHookForTesting = hook
+    }
+    #endif
+
     private func receiveLoop() async {
         while !Task.isCancelled {
             do {
@@ -606,6 +623,11 @@ actor CodexAppServerConnection {
                     return
                 }
                 Task {
+                    #if DEBUG
+                    if let hook = self.beforeBeginSendingHookForTesting {
+                        await hook()
+                    }
+                    #endif
                     guard self.beginSendingRequest(id: request.id) else {
                         return
                     }
@@ -640,25 +662,27 @@ actor CodexAppServerConnection {
     ) -> (
         token: WorkspaceSwipeSignpost.IntervalToken?,
         rpcContext: WorkspaceSwipeSignpost.RPCContext?,
-        attachedToPending: Bool
+        observationBox: ThreadListObservationBox?
     ) {
-        guard method == "thread/list" else { return (nil, nil, false) }
+        guard method == "thread/list" else { return (nil, nil, nil) }
         if var pending = pendingResponses[id] {
             let token = WorkspaceSwipeSignpost.beginRPC(
                 method: pending.method,
                 context: pending.rpcContext,
                 fallbackRuntime: "unknown"
             )
+            let box = ThreadListObservationBox(state: .sendingInFlight)
             pending.rpcSignpostToken = token
+            pending.threadListObservation = box
             pendingResponses[id] = pending
-            return (token, pending.rpcContext, true)
+            return (token, pending.rpcContext, box)
         }
         let token = WorkspaceSwipeSignpost.beginRPC(
             method: method,
             context: nil,
             fallbackRuntime: "unknown"
         )
-        return (token, nil, false)
+        return (token, nil, nil)
     }
 
     private static func underlyingCancellationError(from error: Error) -> Error? {
@@ -687,15 +711,30 @@ actor CodexAppServerConnection {
         WorkspaceSwipeSignpost.endRPC(token, outcome: .transportCancelled)
     }
 
+    private static func recordThreadListDeferredTransportCancel(
+        token: WorkspaceSwipeSignpost.IntervalToken?,
+        context: WorkspaceSwipeSignpost.RPCContext?,
+        cancellationError: Error
+    ) {
+        guard WorkspaceSwipeSignpost.recordDeferredRPCOutcome(token, outcome: .transportCancelled) else {
+            return
+        }
+        WorkspaceSwipeSignpost.recordCancel(
+            layer: .transport,
+            mode: context?.mode,
+            workspaceID: context?.workspaceID,
+            runtime: context?.runtime ?? "unknown",
+            cause: cancellationError is CancellationError ? .requestCancelled : .transportAborted
+        )
+    }
+
     private func cancelPendingRequest(id: CodexAppServerRequestID) {
         guard let pending = pendingResponses.removeValue(forKey: id) else {
             return
         }
         pending.timeoutTask.cancel()
-        if pending.method == "thread/list" {
-            if inFlightThreadListSendIDs.contains(id) {
-                settledThreadListPendingByID[id] = .localWaitCancelled
-            }
+        if pending.method == "thread/list", pending.threadListObservation?.state != .settled {
+            pending.threadListObservation?.state = .settled
             // 仅移除本地 pending 并恢复等待者，未取消底层 `transport.send` 任务，故归类为 `local_wait`。
             let wasWriteStarted = pending.phase == .writeStarted
             WorkspaceSwipeSignpost.recordCancel(
@@ -725,54 +764,29 @@ actor CodexAppServerConnection {
         // 仅在编码成功、真正调用 `transport.send` 时计入实发 RPC，编码失败不得计入。
         let isThreadList = request.method == "thread/list"
         let sendMark = markThreadListRPCSending(id: request.id, method: request.method)
-        if isThreadList {
-            inFlightThreadListSendIDs.insert(request.id)
-        }
-        defer {
-            if isThreadList {
-                inFlightThreadListSendIDs.remove(request.id)
-                settledThreadListPendingByID.removeValue(forKey: request.id)
-            }
-        }
         do {
             try await transport.send(payload)
             guard isThreadList else { return }
-            if let settlement = settledThreadListPendingByID.removeValue(forKey: request.id) {
-                if case .connectionAborted(let abortError) = settlement {
-                    if let cancelError = Self.underlyingCancellationError(from: abortError) {
-                        Self.recordThreadListTransportCancel(
-                            token: sendMark.token,
-                            context: sendMark.rpcContext,
-                            cancellationError: cancelError
-                        )
-                    } else {
-                        WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .err)
-                    }
+            if let box = sendMark.observationBox {
+                switch box.state {
+                case .sendingInFlight:
+                    box.state = .sendCompleted
+                case .awaitingSendResult:
+                    // 连接已因非取消错误先收口并结束区间；send 正常返回时补记普通错误一次。
+                    box.state = .settled
+                    WorkspaceSwipeSignpost.recordDeferredRPCOutcome(sendMark.token, outcome: .err)
+                case .sendCompleted, .settled:
+                    break
                 }
-            } else if !sendMark.attachedToPending {
+            } else {
                 WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .localWaitCancelled)
             }
         } catch {
             if isThreadList {
-                let settlement = settledThreadListPendingByID.removeValue(forKey: request.id)
-                switch settlement {
-                case .response, .localWaitCancelled, .timedOut:
-                    // 已由响应、cancelPendingRequest（local_wait）或超时收口，不得覆写或重复计数。
-                    break
-                case .connectionAborted(let abortError):
-                    // 接收循环或主动断连先移除 pending 时，结合发送结果一次性归因。
-                    if let cancelError = Self.underlyingCancellationError(from: error)
-                        ?? Self.underlyingCancellationError(from: abortError) {
-                        Self.recordThreadListTransportCancel(
-                            token: sendMark.token,
-                            context: sendMark.rpcContext,
-                            cancellationError: cancelError
-                        )
-                    } else {
-                        WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .err)
-                    }
-                case nil:
-                    if sendMark.attachedToPending, pendingResponses[request.id] != nil {
+                if let box = sendMark.observationBox {
+                    switch box.state {
+                    case .sendingInFlight:
+                        box.state = .settled
                         if let cancelError = Self.underlyingCancellationError(from: error) {
                             Self.recordThreadListTransportCancel(
                                 token: sendMark.token,
@@ -782,9 +796,25 @@ actor CodexAppServerConnection {
                         } else {
                             WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .err)
                         }
-                    } else {
-                        WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .localWaitCancelled)
+                    case .awaitingSendResult:
+                        // 连接已因非取消错误先收口并立即结束区间（activeIntervalCount 已归零）；
+                        // 结合 send 的最终结果一次性补记归因，不再次结束区间。
+                        box.state = .settled
+                        if let cancelError = Self.underlyingCancellationError(from: error) {
+                            Self.recordThreadListDeferredTransportCancel(
+                                token: sendMark.token,
+                                context: sendMark.rpcContext,
+                                cancellationError: cancelError
+                            )
+                        } else {
+                            WorkspaceSwipeSignpost.recordDeferredRPCOutcome(sendMark.token, outcome: .err)
+                        }
+                    case .sendCompleted, .settled:
+                        // 已由响应、超时、local_wait 或明确取消断连收口，不得覆写或重复计数。
+                        break
                     }
+                } else {
+                    WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .localWaitCancelled)
                 }
             } else {
                 WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .err)
@@ -878,9 +908,7 @@ actor CodexAppServerConnection {
             return
         }
         pendingResponses.removeValue(forKey: response.id)
-        if pending.method == "thread/list", inFlightThreadListSendIDs.contains(response.id) {
-            settledThreadListPendingByID[response.id] = .response
-        }
+        pending.threadListObservation?.state = .settled
         pending.timeoutTask.cancel()
         if let error = response.error {
             WorkspaceSwipeSignpost.endRPC(
@@ -946,9 +974,7 @@ actor CodexAppServerConnection {
         guard let pending = pendingResponses.removeValue(forKey: id) else {
             return
         }
-        if pending.method == "thread/list", inFlightThreadListSendIDs.contains(id) {
-            settledThreadListPendingByID[id] = .timedOut
-        }
+        pending.threadListObservation?.state = .settled
         WorkspaceSwipeSignpost.endRPC(pending.rpcSignpostToken, outcome: .err)
         switch pending.phase {
         case .registered:
@@ -966,6 +992,7 @@ actor CodexAppServerConnection {
         guard let pending = pendingResponses.removeValue(forKey: id) else {
             return
         }
+        pending.threadListObservation?.state = .settled
         pending.timeoutTask.cancel()
         WorkspaceSwipeSignpost.endRPC(pending.rpcSignpostToken, outcome: .err)
         pending.continuation.resume(throwing: failureForPending(pending, id: id, underlying: error))
@@ -978,17 +1005,52 @@ actor CodexAppServerConnection {
         for (id, item) in pending {
             item.timeoutTask.cancel()
             if item.method == "thread/list" {
-                if inFlightThreadListSendIDs.contains(id) {
-                    // 发送仍在 transport.send 中，暂缓结束 RPC interval，交由 sendEncodedRequest 一次性归因。
-                    settledThreadListPendingByID[id] = .connectionAborted(error)
-                } else if let cancelError = Self.underlyingCancellationError(from: error) {
-                    Self.recordThreadListTransportCancel(
-                        token: item.rpcSignpostToken,
-                        context: item.rpcContext,
-                        cancellationError: cancelError
-                    )
-                } else {
-                    WorkspaceSwipeSignpost.endRPC(item.rpcSignpostToken, outcome: .err)
+                guard let box = item.threadListObservation else {
+                    // 尚未进入 `transport.send`（实发数为 0），不得记 `transport` 取消，亦不误报 `page_task`；
+                    // 明确取消错误按发送前取消（`cancelled_before_send`）归类并以非 transport 结果收口。
+                    if Self.underlyingCancellationError(from: error) != nil {
+                        WorkspaceSwipeSignpost.recordCancel(
+                            layer: .localWait,
+                            mode: item.rpcContext?.mode,
+                            workspaceID: item.rpcContext?.workspaceID,
+                            runtime: item.rpcContext?.runtime ?? "unknown",
+                            cause: .cancelledBeforeSend
+                        )
+                        WorkspaceSwipeSignpost.endRPC(item.rpcSignpostToken, outcome: .localWaitCancelled)
+                    } else {
+                        WorkspaceSwipeSignpost.endRPC(item.rpcSignpostToken, outcome: .err)
+                    }
+                    item.continuation.resume(throwing: failureForPending(item, id: id, underlying: error))
+                    continue
+                }
+                switch box.state {
+                case .sendingInFlight:
+                    if let cancelError = Self.underlyingCancellationError(from: error) {
+                        box.state = .settled
+                        Self.recordThreadListTransportCancel(
+                            token: item.rpcSignpostToken,
+                            context: item.rpcContext,
+                            cancellationError: cancelError
+                        )
+                    } else {
+                        // 发送仍在途且断连错误非取消：立即结束区间（activeIntervalCount 归零），
+                        // 暂不累加结果计数，待 send 返回/抛错后通过共享盒子一次性归因。
+                        box.state = .awaitingSendResult
+                        WorkspaceSwipeSignpost.endRPCDeferringOutcome(item.rpcSignpostToken)
+                    }
+                case .sendCompleted:
+                    box.state = .settled
+                    if let cancelError = Self.underlyingCancellationError(from: error) {
+                        Self.recordThreadListTransportCancel(
+                            token: item.rpcSignpostToken,
+                            context: item.rpcContext,
+                            cancellationError: cancelError
+                        )
+                    } else {
+                        WorkspaceSwipeSignpost.endRPC(item.rpcSignpostToken, outcome: .err)
+                    }
+                case .awaitingSendResult, .settled:
+                    break
                 }
             } else {
                 WorkspaceSwipeSignpost.endRPC(item.rpcSignpostToken, outcome: .err)

@@ -194,6 +194,7 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
 
         guard var finalSlot = slots[key], finalSlot.activeInvocationID == invocationID else {
             let hostChanged = sessionStore.appStore.activeHostScope != key.hostScope
+                || pumpSummary.abortedCause == .hostChange
             let (outcome, cause) = Self.staleSlotOutcomeAndCause(
                 isTaskCancelled: Task.isCancelled,
                 hostChanged: hostChanged
@@ -220,14 +221,25 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         }
         finalSlot.isLoading = false
         slots[key] = finalSlot
-        if Task.isCancelled {
+        let hostChanged = sessionStore.appStore.activeHostScope != key.hostScope
+            || pumpSummary.abortedCause == .hostChange
+        if Task.isCancelled || hostChanged {
             logicalOutcome = .cancelled
             WorkspaceSwipeSignpost.recordCancel(
                 layer: .pageTask,
                 mode: .all,
                 workspaceID: key.workspaceID,
                 runtime: "all",
-                cause: sessionStore.appStore.activeHostScope != key.hostScope ? .hostChange : .scopeChange
+                cause: hostChanged ? .hostChange : .scopeChange
+            )
+        } else if pumpSummary.abortedCause == .invocationSuperseded {
+            logicalOutcome = .superseded
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .pageTask,
+                mode: .all,
+                workspaceID: key.workspaceID,
+                runtime: "all",
+                cause: .invocationSuperseded
             )
         } else {
             logicalOutcome = Self.resolvedLogicalOutcome(
@@ -409,6 +421,9 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
         var succeededCount = 0
         var failedCount = 0
         var cancelledCount = 0
+        /// 仅观测：记录因 Host 变化或 slot 被新调用取代而提前退出波次循环的原因，
+        /// 避免外层对空汇总误记 `.ok` 或漏记取消。
+        var abortedCause: WorkspaceSwipeSignpost.CancelCause? = nil
     }
 
     private static func staleSlotOutcomeAndCause(
@@ -463,6 +478,9 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             guard sessionStore.appStore.activeHostScope == key.hostScope,
                   var slot = slots[key],
                   slot.activeInvocationID == invocationID else {
+                summary.abortedCause = sessionStore.appStore.activeHostScope != key.hostScope
+                    ? .hostChange
+                    : .invocationSuperseded
                 return summary
             }
 
@@ -670,6 +688,9 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
             guard sessionStore.appStore.activeHostScope == key.hostScope,
                   var updatedSlot = slots[key],
                   updatedSlot.activeInvocationID == invocationID else {
+                summary.abortedCause = sessionStore.appStore.activeHostScope != key.hostScope
+                    ? .hostChange
+                    : .invocationSuperseded
                 return summary
             }
             if Task.isCancelled {
@@ -699,9 +720,13 @@ final class WorkspaceMergedSessionCoordinator: ObservableObject {
                         // 且页面任务仍活跃、范围未变时，不再额外误报 `page_task/scope_change`。
                         let hostChanged = sessionStore.appStore.activeHostScope != key.hostScope
                         let superseded = slots[key]?.activeInvocationID != invocationID
-                        let workspaceChanged = sessionStore.workspacesByID[key.workspaceID].map {
-                            !sessionStore.isCurrentWorkspaceIdentity($0, hostScope: key.hostScope)
-                        } ?? true
+                        let workspaceChanged: Bool
+                        if let currentWorkspace = sessionStore.workspacesByID[key.workspaceID] {
+                            workspaceChanged = sessionStore.standardizedSessionListPath(currentWorkspace.path)
+                                != sessionStore.standardizedSessionListPath(key.workspacePath)
+                        } else {
+                            workspaceChanged = true
+                        }
                         if Task.isCancelled || hostChanged || superseded || workspaceChanged {
                             let cause: WorkspaceSwipeSignpost.CancelCause = hostChanged
                                 ? .hostChange

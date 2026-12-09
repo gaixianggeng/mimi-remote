@@ -76,7 +76,7 @@
 
 ## 4. 运行命令与用例清单（固定 `iPad Pro 13-inch (M5)`）
 
-诊断单元测试位于整类 `MimiRemoteTests/WorkspaceSwipePerfDiagnosticsTests`（已登记在 `scripts/test-conversation-regressions.sh`；直接依赖 `#if DEBUG` 夹具与内存计数器的用例受 `#if DEBUG` 保护，Release 编译测试 target 不缺类型）。
+诊断单元测试位于两个整类：`MimiRemoteTests/WorkspaceSwipePerfDiagnosticsTests` 与归因用例类 `MimiRemoteTests/WorkspaceSwipePerfAttributionTests`（均已登记在 `scripts/test-workspace-swipe-perf.sh` 与 `scripts/test-conversation-regressions.sh`；直接依赖 `#if DEBUG` 夹具与内存计数器的用例受 `#if DEBUG` 保护，Release 编译测试 target 不缺类型）。
 
 UI 性能测试位于 `MimiRemoteUITests/WorkspaceSwipePerformanceUITests`（每个测试方法最多记录 1 组 XCTest metrics；计时用例均使用 `invocationOptions = [.manuallyStart, .manuallyStop]`）：
 
@@ -137,7 +137,7 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
 
 | 路径 | 提交 SHA | 设备 / 系统版本 | 界面风格 / 图标风格 | Reduce Motion / Transparency | 总 `sessions` 数 `M` / child 占比 |
 | --- | --- | --- | --- | --- | --- |
-| 模拟器 Debug（E1–E3） | `e237dc4c`（数据采集提交；其后到当前 head 只改了观测页索引、RPC 观测模式归类（后台目录索引归 `background`）、Debug 性能夹具启动判断（去掉环境变量入口）、Codex 底层传输取消的观测归因、选择来源标签与高频埋点的 Debug 限定、测试与文档说明，UI 性能测试代码未变） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 个工作区；每工作区、每运行时默认 30 条根会话（离线合成夹具；热页会预填多个运行时的会话；子会话前缀默认关闭，需另加 `--debug-perf-child-dense` 才混入） |
+| 模拟器 Debug（E1–E3） | `e237dc4c`（数据采集提交；其后到当前 head 只改了观测页索引、RPC 观测模式归类（后台目录索引归 `background`）、Debug 性能夹具启动判断（去掉环境变量入口）、Codex 底层传输取消与连接中止收口的观测归因、「全部」模式取消归因（`page_task` 判定与成功加单路取消记 `partial`）、单运行时刷新结果标签（校验通过后才记 `ok`）、选择来源标签与高频埋点的 Debug 限定、测试与文档说明，UI 性能测试代码未变） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 个工作区；每工作区、每运行时默认 30 条根会话（离线合成夹具；热页会预填多个运行时的会话；子会话前缀默认关闭，需另加 `--debug-perf-child-dense` 才混入） |
 | 真机 120Hz Release（A–C） | `待真机` | `待真机` | `待真机` | `待真机` | `待真机` |
 
 ### 6.2 模拟器 Debug 离线回归基线（M5，E1–E3 必测回填，非真机 GPU/发热口径）

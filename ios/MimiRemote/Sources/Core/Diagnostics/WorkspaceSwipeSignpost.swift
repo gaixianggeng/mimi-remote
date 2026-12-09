@@ -970,6 +970,38 @@ enum WorkspaceSwipeSignpost {
         }
     }
 
+    /// 立即结束 RPC signpost 区间并从 `activeTokens` 移除（`activeIntervalCount` 立即归零），
+    /// 但暂不累加结果计数；供连接先收口而 `transport.send` 仍在途时使用，
+    /// 待发送结束再通过 `recordDeferredRPCOutcome` 一次性补记。
+    static func endRPCDeferringOutcome(_ token: IntervalToken?) {
+        guard let token else { return }
+        endInterval(token, workspaceID: "", publicMetadata: "outcome=pending_send_result")
+    }
+
+    /// 为已通过 `endRPCDeferringOutcome` 结束区间的 RPC 补记一次最终结果计数（不再次结束区间）。
+    /// 返回 `false` 表示 token 为空或 DEBUG 计数器期间已重置，调用方应跳过关联 `recordCancel`。
+    @discardableResult
+    static func recordDeferredRPCOutcome(_ token: IntervalToken?, outcome: RPCOutcome) -> Bool {
+        guard let token else { return false }
+#if DEBUG
+        guard token.tracksCounter else { return true }
+        return storage.withLock { store in
+            guard store.seenTokenIDs.contains(token.tokenID) else { return false }
+            switch outcome {
+            case .ok: break
+            case .rateLimited: store.snapshot.rpcRateLimitedCount &+= 1
+            case .localWaitCancelled: store.snapshot.rpcLocalWaitCancelledCount &+= 1
+            case .transportCancelled: store.snapshot.rpcTransportCancelledCount &+= 1
+            case .err: store.snapshot.rpcErrorCount &+= 1
+            }
+            return true
+        }
+#else
+        _ = outcome
+        return true
+#endif
+    }
+
     /// 记录三类取消**事件**（`page_task` / `local_wait` / `transport`，非去重任务数），覆盖单运行时与「全部」模式。
     /// 注：同一被取消任务可能在 owner 层与下游发送前/响应后检查点各产生一条 `page_task` 事件。
     static func recordCancel(

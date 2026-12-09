@@ -3,10 +3,13 @@ import Foundation
 import XCTest
 @testable import MimiRemote
 
-/// 验证 Codex r9 观测归因契约（仅观测，不改业务行为）：
-/// 1. Codex WebSocket 连接中止（接收循环先失败 / 主动断连）与 `transport.send` 取消竞争时，
-///    准确归因 `layer=transport` 一次，不抬高普通 RPC 错误，不与 `local_wait`/响应/超时重复计数；
+/// 验证 Codex r9 / r10 观测归因契约（仅观测，不改业务行为）：
+/// 1. Codex WebSocket 连接中止先收口时立即结束 RPC interval（不等挂起 `transport.send`）：
+///    断连错误本身为明确取消时立即记 `layer=transport` 一次；断连为非取消错误且 `send` 仍在途时，
+///    先归零区间、待 `send` 返回或抛错后一次性结合发送结果归因（取消记 `transport`，其余记 `err`）；
+///    未进入 `transport.send` 的 pending 不误记 `transport` 取消，不与 `local_wait`/响应/超时重复计数；
 /// 2. 「全部」模式下 Harness 底层传输取消不误报 `page_task/scope_change`，单路取消与成功并存记 `.partial`；
+///    同 ID 路径迁移、Host 变化与调用被取代均准确归因取消/取代而非误记 `.ok`；
 /// 3. 单运行时 `workspaceRuntimeSessionsPage` 尝试结果标签覆盖回写前 Host 租约与请求代次校验。
 @MainActor
 final class WorkspaceSwipePerfAttributionTests: XCTestCase {
@@ -35,7 +38,8 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
         let singleCtx = WorkspaceSwipeSignpost.RPCContext(workspaceID: "ws-attr", runtime: "codex", mode: .single)
 
         // 1) 接收循环先抛断连错误（failAllPending 先收口），随后 transport.send 抛 URLError.cancelled：
-        //    必须计入 layer=transport 一次，普通 RPC 错误与 local_wait 均为 0，activeIntervalCount 归零。
+        //    不释放 sendGate 时区间已立即归零且暂不累加结果计数；send 抛取消后计入 layer=transport 一次，
+        //    普通 RPC 错误与 local_wait 均为 0，activeIntervalCount 归零。
         do {
             let sendGate = AttributionGate()
             defer { sendGate.release() }
@@ -56,8 +60,21 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
                 XCTFail("接收循环断连应使在途请求抛 outcomeUnknown")
             } catch CodexAppServerConnectionError.outcomeUnknown {}
 
+            // r10：不释放发送门闩时，activeIntervalCount 必须已立即归零；非取消断连暂不提前记 err。
+            XCTAssertFalse(transport.didFinishThreadListSend, "前置条件：transport.send 仍应处于挂起状态")
+            let pendingSnap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(pendingSnap.activeIntervalCount, 0, "连接先收口后不得等 send 返回才归零区间")
+            XCTAssertEqual(pendingSnap.intervalBeginCount, pendingSnap.intervalEndCount)
+            XCTAssertEqual(pendingSnap.rpcErrorCount, 0)
+            XCTAssertEqual(pendingSnap.cancelTransportCount, 0)
+            XCTAssertEqual(pendingSnap.rpcTransportCancelledCount, 0)
+
             sendGate.release()
-            try await waitUntil { transport.didFinishThreadListSend && WorkspaceSwipeSignpost.snapshot().activeIntervalCount == 0 }
+            try await waitUntil {
+                transport.didFinishThreadListSend
+                    && WorkspaceSwipeSignpost.snapshot().cancelTransportCount == 1
+                    && WorkspaceSwipeSignpost.snapshot().activeIntervalCount == 0
+            }
             let snap = WorkspaceSwipeSignpost.snapshot()
             XCTAssertEqual(snap.rpcSentCount, 1)
             XCTAssertEqual(snap.cancelTransportCount, 1, "接收循环先收口后 send 抛取消仍须记 transport 一次")
@@ -66,6 +83,7 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
             XCTAssertEqual(snap.rpcErrorCount, 0, "不得抬高普通 RPC 错误计数")
             XCTAssertEqual(snap.cancelLocalWaitCount, 0)
             XCTAssertEqual(snap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.transportAborted.rawValue], 1)
+            XCTAssertEqual(snap.intervalBeginCount, snap.intervalEndCount, "补记结果不得二次结束区间")
             XCTAssertEqual(snap.activeIntervalCount, 0)
             await conn.disconnect()
         }
@@ -119,8 +137,18 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
                 XCTFail("主动断连应使在途请求抛 outcomeUnknown")
             } catch CodexAppServerConnectionError.outcomeUnknown {}
 
+            XCTAssertFalse(transport.didFinishThreadListSend)
+            let pendingSnap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(pendingSnap.activeIntervalCount, 0, "主动断连先收口后不得等 send 返回才归零区间")
+            XCTAssertEqual(pendingSnap.rpcErrorCount, 0)
+            XCTAssertEqual(pendingSnap.cancelTransportCount, 0)
+
             sendGate.release()
-            try await waitUntil { transport.didFinishThreadListSend && WorkspaceSwipeSignpost.snapshot().activeIntervalCount == 0 }
+            try await waitUntil {
+                transport.didFinishThreadListSend
+                    && WorkspaceSwipeSignpost.snapshot().cancelTransportCount == 1
+                    && WorkspaceSwipeSignpost.snapshot().activeIntervalCount == 0
+            }
             let snap = WorkspaceSwipeSignpost.snapshot()
             XCTAssertEqual(snap.cancelTransportCount, 1, "主动断连先收口后 send 抛取消应记 transport 一次")
             XCTAssertEqual(snap.rpcTransportCancelledCount, 1)
@@ -151,8 +179,18 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
                 XCTFail("主动断连应抛 outcomeUnknown")
             } catch CodexAppServerConnectionError.outcomeUnknown {}
 
+            XCTAssertFalse(transport.didFinishThreadListSend)
+            let pendingSnap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(pendingSnap.activeIntervalCount, 0, "主动断连先收口后不得等 send 返回才归零区间")
+            XCTAssertEqual(pendingSnap.rpcErrorCount, 0)
+            XCTAssertEqual(pendingSnap.cancelTransportCount, 0)
+
             sendGate.release()
-            try await waitUntil { transport.didFinishThreadListSend && WorkspaceSwipeSignpost.snapshot().activeIntervalCount == 0 }
+            try await waitUntil {
+                transport.didFinishThreadListSend
+                    && WorkspaceSwipeSignpost.snapshot().rpcErrorCount == 1
+                    && WorkspaceSwipeSignpost.snapshot().activeIntervalCount == 0
+            }
             let snap = WorkspaceSwipeSignpost.snapshot()
             XCTAssertEqual(snap.rpcErrorCount, 1)
             XCTAssertEqual(snap.cancelTransportCount, 0)
@@ -251,6 +289,204 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
             XCTAssertEqual(localSnap.cancelTransportCount, 0)
             XCTAssertEqual(localSnap.rpcErrorCount, 0)
             XCTAssertEqual(localSnap.activeIntervalCount, 0)
+        }
+
+        // 7) 接收循环先抛明确取消 URLError.cancelled 且 send 仍挂起：
+        //    不释放 sendGate 即立即归零区间并记 transport 1 次；随后 send 抛取消不得重复计数。
+        do {
+            let sendGate = AttributionGate()
+            defer { sendGate.release() }
+            let transport = ControllableCodexTransport(sendGate: sendGate, sendError: URLError(.cancelled))
+            let conn = CodexAppServerConnection(transport: transport, requestTimeout: 2)
+            try await connectControllable(conn, transport: transport)
+            WorkspaceSwipeSignpost.resetCounters()
+
+            let sendTask = Task {
+                try await WorkspaceSwipeSignpost.$rpcContext.withValue(singleCtx) {
+                    try await conn.send(CodexAppServerRequestSpec(method: "thread/list"))
+                }
+            }
+            try await waitUntil { sendGate.hasEntered }
+            transport.failReceive(URLError(.cancelled))
+            do {
+                _ = try await sendTask.value
+                XCTFail("接收循环取消应抛 outcomeUnknown")
+            } catch CodexAppServerConnectionError.outcomeUnknown {}
+
+            XCTAssertFalse(transport.didFinishThreadListSend)
+            let immediateSnap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(immediateSnap.cancelTransportCount, 1)
+            XCTAssertEqual(immediateSnap.rpcTransportCancelledCount, 1)
+            XCTAssertEqual(immediateSnap.rpcErrorCount, 0)
+            XCTAssertEqual(immediateSnap.activeIntervalCount, 0)
+
+            sendGate.release()
+            try await waitUntil { transport.didFinishThreadListSend }
+            try await Task.sleep(for: .milliseconds(10))
+            await conn.disconnect()
+            let afterSnap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(afterSnap.cancelTransportCount, 1, "已因明确取消断连收口后不得重复记 transport")
+            XCTAssertEqual(afterSnap.rpcTransportCancelledCount, 1)
+            XCTAssertEqual(afterSnap.rpcErrorCount, 0)
+            XCTAssertEqual(afterSnap.activeIntervalCount, 0)
+        }
+
+        // 8) 主动 disconnect() 先收口且 send 仍挂起，随后 send 正常返回（未抛错）-> 补记普通错误 1 次、不记 transport。
+        do {
+            let sendGate = AttributionGate()
+            defer { sendGate.release() }
+            let transport = ControllableCodexTransport(sendGate: sendGate, sendError: nil)
+            let conn = CodexAppServerConnection(transport: transport, requestTimeout: 2)
+            try await connectControllable(conn, transport: transport)
+            WorkspaceSwipeSignpost.resetCounters()
+
+            let sendTask = Task {
+                try await WorkspaceSwipeSignpost.$rpcContext.withValue(singleCtx) {
+                    try await conn.send(CodexAppServerRequestSpec(method: "thread/list"))
+                }
+            }
+            try await waitUntil { sendGate.hasEntered }
+            await conn.disconnect()
+            do {
+                _ = try await sendTask.value
+                XCTFail("主动断连应抛 outcomeUnknown")
+            } catch CodexAppServerConnectionError.outcomeUnknown {}
+
+            XCTAssertFalse(transport.didFinishThreadListSend)
+            let pendingSnap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(pendingSnap.activeIntervalCount, 0)
+            XCTAssertEqual(pendingSnap.rpcErrorCount, 0)
+            XCTAssertEqual(pendingSnap.cancelTransportCount, 0)
+
+            sendGate.release()
+            try await waitUntil {
+                transport.didFinishThreadListSend
+                    && WorkspaceSwipeSignpost.snapshot().rpcErrorCount == 1
+            }
+            let snap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(snap.rpcErrorCount, 1)
+            XCTAssertEqual(snap.cancelTransportCount, 0)
+            XCTAssertEqual(snap.rpcTransportCancelledCount, 0)
+            XCTAssertEqual(snap.intervalBeginCount, snap.intervalEndCount)
+            XCTAssertEqual(snap.activeIntervalCount, 0)
+        }
+
+        // 9) send 已正常返回（等待响应中），接收循环抛非取消断连 -> 立即记普通错误 1 次、区间归零。
+        do {
+            let transport = ControllableCodexTransport()
+            let conn = CodexAppServerConnection(transport: transport, requestTimeout: 2)
+            try await connectControllable(conn, transport: transport)
+            WorkspaceSwipeSignpost.resetCounters()
+
+            let sendTask = Task {
+                try await WorkspaceSwipeSignpost.$rpcContext.withValue(singleCtx) {
+                    try await conn.send(CodexAppServerRequestSpec(method: "thread/list"))
+                }
+            }
+            try await waitUntil { transport.didFinishThreadListSend }
+            try await Task.sleep(for: .milliseconds(5))
+            await conn.setBeforeBeginSendingHookForTesting(nil)
+            transport.failReceive(URLError(.networkConnectionLost))
+            do {
+                _ = try await sendTask.value
+                XCTFail("接收循环断连应抛 outcomeUnknown")
+            } catch CodexAppServerConnectionError.outcomeUnknown {}
+
+            let snap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(snap.rpcErrorCount, 1)
+            XCTAssertEqual(snap.cancelTransportCount, 0)
+            XCTAssertEqual(snap.rpcTransportCancelledCount, 0)
+            XCTAssertEqual(snap.activeIntervalCount, 0)
+            await conn.disconnect()
+        }
+    }
+
+    func testCodexUnstartedPendingAbortDoesNotRecordTransportCancel() async throws {
+        let singleCtx = WorkspaceSwipeSignpost.RPCContext(workspaceID: "ws-unsent", runtime: "codex", mode: .single)
+
+        // 1) pending 已注册（.registered）但发送任务尚未调用 beginSendingRequest，接收循环抛 URLError.cancelled：
+        //    实发数为 0，不得记 transport 取消，应按 cancelled_before_send 归类且区间为 0。
+        do {
+            let preSendGate = AttributionGate()
+            defer { preSendGate.release() }
+            let transport = ControllableCodexTransport()
+            let conn = CodexAppServerConnection(transport: transport, requestTimeout: 2)
+            try await connectControllable(conn, transport: transport)
+            await conn.setBeforeBeginSendingHookForTesting {
+                await preSendGate.markEnteredAndWait()
+            }
+            WorkspaceSwipeSignpost.resetCounters()
+
+            let sendTask = Task {
+                try await WorkspaceSwipeSignpost.$rpcContext.withValue(singleCtx) {
+                    try await conn.send(CodexAppServerRequestSpec(method: "thread/list"))
+                }
+            }
+            try await waitUntil(message: "等待发送任务停在 beginSendingRequest 之前超时") { preSendGate.hasEntered }
+            transport.failReceive(URLError(.cancelled))
+            do {
+                _ = try await sendTask.value
+                XCTFail("未发送即连接中止应原样抛出 transport 错误")
+            } catch CodexAppServerConnectionError.transport {}
+
+            let snap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(snap.rpcSentCount, 0, "未进入 transport.send 时实发数必须为 0")
+            XCTAssertEqual(snap.cancelTransportCount, 0, "未发送的 pending 不得记 transport 取消")
+            XCTAssertEqual(snap.rpcTransportCancelledCount, 0)
+            XCTAssertEqual(snap.rpcErrorCount, 0)
+            XCTAssertEqual(snap.cancelPageTaskCount, 0)
+            XCTAssertEqual(snap.cancelLocalWaitCount, 1)
+            XCTAssertEqual(snap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.cancelledBeforeSend.rawValue], 1)
+            XCTAssertEqual(snap.activeIntervalCount, 0)
+
+            preSendGate.release()
+            try await Task.sleep(for: .milliseconds(10))
+            await conn.setBeforeBeginSendingHookForTesting(nil)
+            await conn.disconnect()
+            XCTAssertFalse(transport.didFinishThreadListSend, "pending 已被移除，发送任务不得继续调用 transport.send")
+            let afterSnap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(afterSnap.rpcSentCount, 0)
+            XCTAssertEqual(afterSnap.cancelTransportCount, 0)
+            XCTAssertEqual(afterSnap.cancelLocalWaitCount, 1)
+            XCTAssertEqual(afterSnap.activeIntervalCount, 0)
+        }
+
+        // 2) 同一未发送窗口接收循环抛普通断连错误 -> 不记 transport，也不虚增 rpcErrorCount。
+        do {
+            let preSendGate = AttributionGate()
+            defer { preSendGate.release() }
+            let transport = ControllableCodexTransport()
+            let conn = CodexAppServerConnection(transport: transport, requestTimeout: 2)
+            try await connectControllable(conn, transport: transport)
+            await conn.setBeforeBeginSendingHookForTesting {
+                await preSendGate.markEnteredAndWait()
+            }
+            WorkspaceSwipeSignpost.resetCounters()
+
+            let sendTask = Task {
+                try await WorkspaceSwipeSignpost.$rpcContext.withValue(singleCtx) {
+                    try await conn.send(CodexAppServerRequestSpec(method: "thread/list"))
+                }
+            }
+            try await waitUntil(message: "等待发送任务停在 beginSendingRequest 之前超时") { preSendGate.hasEntered }
+            transport.failReceive(URLError(.networkConnectionLost))
+            do {
+                _ = try await sendTask.value
+                XCTFail("未发送即连接断连应抛出 transport 错误")
+            } catch CodexAppServerConnectionError.transport {}
+
+            let snap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(snap.rpcSentCount, 0)
+            XCTAssertEqual(snap.cancelTransportCount, 0)
+            XCTAssertEqual(snap.cancelLocalWaitCount, 0)
+            XCTAssertEqual(snap.rpcErrorCount, 0)
+            XCTAssertEqual(snap.activeIntervalCount, 0)
+
+            preSendGate.release()
+            try await Task.sleep(for: .milliseconds(10))
+            await conn.setBeforeBeginSendingHookForTesting(nil)
+            await conn.disconnect()
+            XCTAssertFalse(transport.didFinishThreadListSend)
         }
     }
 
@@ -384,6 +620,167 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
         let scopeSnap = WorkspaceSwipeSignpost.snapshot()
         XCTAssertGreaterThanOrEqual(scopeSnap.cancelPageTaskAllCount, 1, "工作区范围变化导致的取消仍应记 page_task")
         XCTAssertEqual(scopeSnap.activeIntervalCount, 0)
+    }
+
+    func testMergedAllModeStaleScopePathMigrationAndHostChangeAttribution() async throws {
+        let project = makeProject(id: "workspace_merged_stale_scope")
+        let workspace = AgentWorkspace(project: project)
+        let codexSession = makeSession(
+            id: "merged_stale_codex_0",
+            projectID: project.id,
+            title: "Codex Stale Check",
+            status: "history",
+            source: "codex"
+        )
+
+        // 1) 同 ID 路径迁移：workspacesByID[id] 仍存在但 path 已变 -> 必须记 page_task/scope_change。
+        do {
+            let migratedProject = AgentProject(
+                id: project.id,
+                name: project.name,
+                path: "/tmp/\(project.id)_migrated"
+            )
+            let migratedWorkspace = AgentWorkspace(project: migratedProject)
+            let appStore = makeIsolatedAppStore()
+            let migrateClient = AttributionRuntimeClient(projects: [project]) { _, runtime in
+                if runtime == "deepseek" {
+                    throw CancellationError()
+                }
+                return SessionsPage(sessions: [codexSession], nextCursor: nil, hasMore: false)
+            }
+            let store = SessionStore(
+                appStore: appStore,
+                conversationStore: ConversationStore(),
+                logStore: LogStore(),
+                clientFactory: { migrateClient }
+            )
+            store.setProjectsIfChanged([project])
+            store.setRecentWorkspacesIfChanged([workspace])
+            store.availableRuntimeProviders = ["codex", "deepseek"]
+            migrateClient.onRequest = { runtime in
+                if runtime == "deepseek" {
+                    await MainActor.run {
+                        store.setProjectsIfChanged([migratedProject])
+                        store.setRecentWorkspacesIfChanged([migratedWorkspace])
+                        store.workspacesByID[project.id] = migratedWorkspace
+                    }
+                }
+            }
+            let key = WorkspaceMergedPresentationKey(
+                hostScope: appStore.activeHostScope,
+                workspaceID: project.id,
+                workspacePath: project.path,
+                enabledRuntimes: [.codex, .deepseek]
+            )
+            let coord = WorkspaceMergedSessionCoordinator()
+            WorkspaceSwipeSignpost.resetCounters()
+            await coord.refresh(project: project, key: key, sessionStore: store, reason: .swipe)
+            XCTAssertEqual(store.workspacesByID[project.id]?.path, migratedProject.path, "前置条件：工作区同 ID 迁移至新路径")
+            let snap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertGreaterThanOrEqual(snap.cancelPageTaskAllCount, 1, "同 ID 路径迁移导致的取消必须记 page_task")
+            XCTAssertGreaterThanOrEqual(snap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.scopeChange.rawValue] ?? 0, 1)
+            XCTAssertEqual(snap.cancelTransportCount, 0)
+            XCTAssertEqual(snap.activeIntervalCount, 0)
+        }
+
+        // 2) Host 变化且旧 slots[key] 尚未被界面清理、父任务未被取消：
+        //    pumpPages 在结果循环前退出返回空 summary，外层必须记 cancelled/host_change 而非 ok。
+        do {
+            let hostAppStore = makeIsolatedAppStore()
+            let initialScope = hostAppStore.activeHostScope
+            let holdGate = AttributionGate()
+            defer { holdGate.release() }
+            let hostClient = AttributionRuntimeClient(projects: [project]) { _, _ in
+                await holdGate.markEnteredAndWait()
+                return SessionsPage(sessions: [codexSession], nextCursor: nil, hasMore: false)
+            }
+            let hostStore = SessionStore(
+                appStore: hostAppStore,
+                conversationStore: ConversationStore(),
+                logStore: LogStore(),
+                clientFactory: { hostClient }
+            )
+            hostStore.setProjectsIfChanged([project])
+            hostStore.setRecentWorkspacesIfChanged([workspace])
+            hostStore.availableRuntimeProviders = ["codex", "deepseek"]
+            let key = WorkspaceMergedPresentationKey(
+                hostScope: initialScope,
+                workspaceID: project.id,
+                workspacePath: project.path,
+                enabledRuntimes: [.codex, .deepseek]
+            )
+            let hostCoord = WorkspaceMergedSessionCoordinator()
+
+            WorkspaceSwipeSignpost.resetCounters()
+            let refreshTask = Task { @MainActor in
+                await hostCoord.refresh(project: project, key: key, sessionStore: hostStore, reason: .swipe)
+            }
+            try await waitUntil(message: "等待 Host 变化测试进入请求门闩超时") { holdGate.hasEntered }
+            _ = try await hostAppStore.commitConnectionSettings(PreparedConnectionSettings(
+                endpoint: "http://localhost:8789",
+                token: "test-token-host-c",
+                profileTarget: .newProfile(id: "attr-host-c", displayName: "Host C"),
+                installationID: "attr-installation-c"
+            ))
+            XCTAssertNotEqual(hostAppStore.activeHostScope, initialScope)
+            holdGate.release()
+            await refreshTask.value
+
+            let snap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(snap.logicalRefreshOutcomeCounts["cancelled"], 1, "Host 变化提前退出不得把空 summary 记成 ok")
+            XCTAssertNil(snap.logicalRefreshOutcomeCounts["ok"])
+            XCTAssertGreaterThanOrEqual(snap.cancelPageTaskAllCount, 1)
+            XCTAssertGreaterThanOrEqual(snap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.hostChange.rawValue] ?? 0, 1)
+            XCTAssertEqual(snap.activeIntervalCount, 0)
+        }
+
+        // 3) 同一 slot 被新调用取代（invocationSuperseded）-> 旧调用记 superseded + invocation_superseded，新调用记 ok。
+        do {
+            let supAppStore = makeIsolatedAppStore()
+            let firstGate = AttributionGate()
+            defer { firstGate.release() }
+            let supClient = AttributionRuntimeClient(projects: [project]) { _, _ in
+                await firstGate.markEnteredAndWait()
+                return SessionsPage(sessions: [codexSession], nextCursor: nil, hasMore: false)
+            }
+            let supStore = SessionStore(
+                appStore: supAppStore,
+                conversationStore: ConversationStore(),
+                logStore: LogStore(),
+                clientFactory: { supClient }
+            )
+            supStore.setProjectsIfChanged([project])
+            supStore.setRecentWorkspacesIfChanged([workspace])
+            supStore.availableRuntimeProviders = ["codex", "deepseek"]
+            let key = WorkspaceMergedPresentationKey(
+                hostScope: supAppStore.activeHostScope,
+                workspaceID: project.id,
+                workspacePath: project.path,
+                enabledRuntimes: [.codex, .deepseek]
+            )
+            let supCoord = WorkspaceMergedSessionCoordinator()
+
+            WorkspaceSwipeSignpost.resetCounters()
+            let firstTask = Task { @MainActor in
+                await supCoord.refresh(project: project, key: key, sessionStore: supStore, reason: .swipe)
+            }
+            try await waitUntil(message: "等待首次合并刷新进入门闩超时") { firstGate.hasEntered }
+            let secondTask = Task { @MainActor in
+                await supCoord.refresh(project: project, key: key, sessionStore: supStore, restartFromFirst: true, reason: .manual)
+            }
+            try await waitUntil(message: "等待第二次合并刷新接管 slot 超时") {
+                WorkspaceSwipeSignpost.snapshot().logicalRefreshCount == 2
+            }
+            firstGate.release()
+            await secondTask.value
+            await firstTask.value
+
+            let snap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(snap.logicalRefreshOutcomeCounts["superseded"], 1, "被新调用取代的旧合并刷新必须记 superseded")
+            XCTAssertEqual(snap.logicalRefreshOutcomeCounts["ok"], 1)
+            XCTAssertEqual(snap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.invocationSuperseded.rawValue], 1)
+            XCTAssertEqual(snap.activeIntervalCount, 0)
+        }
     }
 
     // MARK: - C. 单运行时尝试结果覆盖回写前校验

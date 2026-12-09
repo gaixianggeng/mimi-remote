@@ -1342,7 +1342,8 @@ struct WorkspaceRootView: View {
                         await refreshWorkspaceSessions(
                             project: project,
                             presentationKey: presentationKey,
-                            restartFromFirst: true
+                            restartFromFirst: true,
+                            reason: .manual
                         )
                     }
                 },
