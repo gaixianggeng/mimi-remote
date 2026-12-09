@@ -342,6 +342,9 @@ struct WorkspaceRootView: View {
     @State private var pendingHapticWorkspaceID: String?
     @State private var suppressedHapticWorkspaceID: String?
     @State private var dragSignpostTracker = WorkspacePagerDragSignpostTracker()
+    /// D4：横滑居中推迟到 `.idle` 停稳后执行；点胶囊与首次恢复仍立即居中。
+    @State private var stripCenteringController: WorkspaceStripCenteringController
+    @State private var deferredStripCenteringRequest: WorkspaceStripCenteringRequest?
 
     init(
         browseScope: Binding<WorkspaceSessionBrowseScope>,
@@ -381,6 +384,9 @@ struct WorkspaceRootView: View {
         _presentedChipWorkspaceID = State(initialValue: initialWorkspaceID)
         _chipExpansionController = State(
             initialValue: WorkspaceChipExpansionController(initialWorkspaceID: initialWorkspaceID)
+        )
+        _stripCenteringController = State(
+            initialValue: WorkspaceStripCenteringController(initialWorkspaceID: initialWorkspaceID)
         )
     }
 
@@ -551,6 +557,8 @@ struct WorkspaceRootView: View {
                     isRestore: true
                 )
             )
+            stripCenteringController.cancelPending()
+            deferredStripCenteringRequest = nil
             sessionRefreshOwner.deactivate()
             cancelManualCatalogRefresh()
         }
@@ -900,6 +908,18 @@ struct WorkspaceRootView: View {
                     selectedWorkspaceID: selectedWorkspaceID
                 )
             )
+            if let command = stripCenteringController.handleScrollPhaseChange(
+                phaseTag,
+                selectedWorkspaceID: selectedWorkspaceID
+            ) {
+                deferredStripCenteringRequest = WorkspaceStripCenteringRequest(
+                    workspaceID: command.workspaceID,
+                    animated: command.animated
+                )
+            } else if phaseTag == .tracking || phaseTag == .interacting {
+                // `.animating` 中途再次触屏时取消待执行的居中请求，等最终 `.idle` 一次居中。
+                deferredStripCenteringRequest = nil
+            }
             switch phase {
             case .tracking, .interacting, .decelerating:
                 if !pagerSelectionIsUserDriven {
@@ -1110,11 +1130,26 @@ struct WorkspaceRootView: View {
                 }
                 .onChange(of: selectedWorkspaceID) { previousID, selectedID in
                     handleWorkspaceSelectionHaptic(previousID: previousID, selectedID: selectedID)
-                    guard let selectedID else { return }
-                    // 首次恢复选择直接定位，避免页面刚出现就自行滑动；后续切换与正文分页
-                    // 共用同一个临界阻尼 token，快速反向点击会从当前画面连续改向。
-                    withAnimation(previousID == nil ? nil : workspaceSelectionAnimation) {
-                        proxy.scrollTo(selectedID, anchor: .center)
+                    guard let command = stripCenteringController.handleSelectionChange(
+                        previousID: previousID,
+                        selectedID: selectedID
+                    ) else {
+                        return
+                    }
+                    // 首次恢复选择直接定位，避免页面刚出现就自行滑动；点击胶囊立即居中并
+                    // 与正文分页共用临界阻尼 token，Reduce Motion 下 `workspaceSelectionAnimation` 为 nil。
+                    withAnimation(command.animated ? workspaceSelectionAnimation : nil) {
+                        proxy.scrollTo(command.workspaceID, anchor: .center)
+                    }
+                }
+                .onChange(of: deferredStripCenteringRequest) { _, request in
+                    guard let request,
+                          !stripCenteringController.coordinator.isSwipeInFlight,
+                          request.workspaceID == selectedWorkspaceID else {
+                        return
+                    }
+                    withAnimation(request.animated ? workspaceSelectionAnimation : nil) {
+                        proxy.scrollTo(request.workspaceID, anchor: .center)
                     }
                 }
                 .onAppear {
@@ -1306,6 +1341,8 @@ struct WorkspaceRootView: View {
     }
     private func selectWorkspace(id: String, providesHaptic: Bool = false) {
         guard selectedWorkspaceID != id else { return }
+        stripCenteringController.markExplicitSelection(workspaceID: id)
+        deferredStripCenteringRequest = nil
         if providesHaptic {
             dragSignpostTracker.markExplicitTap(id: id)
             pendingHapticWorkspaceID = id
@@ -1342,6 +1379,8 @@ struct WorkspaceRootView: View {
         )
         applyPresentedChipWorkspaceUpdate(chipUpdate)
         guard selectedWorkspaceID != id else { return }
+        stripCenteringController.markRestoreSelection(workspaceID: id)
+        deferredStripCenteringRequest = nil
         pendingHapticWorkspaceID = nil
         suppressedHapticWorkspaceID = id
         var transaction = Transaction(animation: nil)

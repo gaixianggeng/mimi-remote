@@ -60,6 +60,64 @@ final class WorkspacePullRefreshTests: XCTestCase {
         try await assertRefreshOwnerCancellation(cancelsOwner: false, changesPath: true)
     }
 
+    func testWorkspaceStripCenteringCoordinatorDefersSwipeAndCentersImmediatelyOnTapOrRestore() {
+        var coordinator = WorkspaceStripCenteringCoordinator(initialWorkspaceID: nil)
+
+        // 1. 首次恢复（previousID == nil）：立即无动画居中。
+        XCTAssertEqual(
+            coordinator.handleSelectionChange(previousID: nil, selectedID: "ws-1"),
+            .init(workspaceID: "ws-1", animated: false)
+        )
+
+        // 2. 点胶囊：立即带动画居中；随后的程序化 .animating/.idle 不重复触发。
+        coordinator.markExplicitSelection(workspaceID: "ws-2")
+        XCTAssertEqual(
+            coordinator.handleSelectionChange(previousID: "ws-1", selectedID: "ws-2"),
+            .init(workspaceID: "ws-2", animated: true)
+        )
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.animating, selectedWorkspaceID: "ws-2"))
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-2"))
+
+        // 3. 单页横滑：拖动/减速/系统落定动画期间推迟居中，回到 .idle 后触发一次居中。
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-2"))
+        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-2", selectedID: "ws-3"))
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.decelerating, selectedWorkspaceID: "ws-3"))
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.animating, selectedWorkspaceID: "ws-3"))
+        XCTAssertEqual(
+            coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-3"),
+            .init(workspaceID: "ws-3", animated: true)
+        )
+
+        // 4. 快速连滑且在 .animating 中途再次触屏打断：取消中间目标，仅在最终 .idle 居中一次。
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.interacting, selectedWorkspaceID: "ws-3"))
+        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-3", selectedID: "ws-4"))
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.animating, selectedWorkspaceID: "ws-4"))
+        // 中途再次触屏继续滑到 ws-6
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-4"))
+        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-4", selectedID: "ws-5"))
+        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-5", selectedID: "ws-6"))
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.decelerating, selectedWorkspaceID: "ws-6"))
+        XCTAssertEqual(
+            coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-6"),
+            .init(workspaceID: "ws-6", animated: true)
+        )
+
+        // 5. 拖过中点后撤回原页：停稳后与已居中页相同，不发出多余居中命令。
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-6"))
+        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-6", selectedID: "ws-5"))
+        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-5", selectedID: "ws-6"))
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-6"))
+
+        // 6. 显式恢复选择（目录同步等）：立即无动画居中并清除拖动状态。
+        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-6"))
+        coordinator.markRestoreSelection(workspaceID: "ws-1")
+        XCTAssertEqual(
+            coordinator.handleSelectionChange(previousID: "ws-6", selectedID: "ws-1"),
+            .init(workspaceID: "ws-1", animated: false)
+        )
+        XCTAssertFalse(coordinator.isSwipeInFlight)
+    }
+
     private func assertRefreshOwnerCancellation(
         cancelsOwner: Bool, changesHost: Bool = false, changesPath: Bool = false,
         waiterCancelledBeforeStart: Bool = false
