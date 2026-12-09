@@ -140,7 +140,7 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
 | 路径 | 提交 SHA | 设备 / 系统版本 | 界面风格 / 图标风格 | Reduce Motion / Transparency | 总 `sessions` 数 `M` / child 占比 |
 | --- | --- | --- | --- | --- | --- |
 | 模拟器 Debug（E1–E3） | `e237dc4c`（数据采集提交；其后到当前 head 只改了观测页索引、RPC 观测模式归类（后台目录索引归 `background`）、Debug 性能夹具启动判断（去掉环境变量入口）、Codex 底层传输取消与连接中止收口的观测归因、「全部」模式取消归因（`page_task` 判定与成功加单路取消记 `partial`）、单运行时刷新结果标签（校验通过后才记 `ok`）、Harness 实发计数与取消归因改按 `URLSession.data(for:)` 调用边界、Codex 连接先收口后延迟结果的 signpost 关联事件（`workspace_session_rpc_final`）、「重新加载」按钮的观测原因 `manual`（`WorkspaceRootView` / `WorkspaceDetailView` 仅改了该观测参数）、索引重建触发来源标签、普通传输取消跨计数重置的孤立计数修正、选择来源标签与高频埋点的 Debug 限定、测试与文档说明，UI 性能测试代码未变） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 个工作区；每工作区、每运行时默认 30 条根会话（离线合成夹具；热页会预填多个运行时的会话；子会话前缀默认关闭，需另加 `--debug-perf-child-dense` 才混入） |
-| 真机 120Hz Release（A–C） | `待真机` | `待真机` | `待真机` | `待真机` | `待真机` |
+| 真机 120Hz Release（A–B 已测；C 待补测） | `17031357`（PR #1274，已合并至 `9a032d9c`；`Release` 构建，不含 `MIMI_PERF_SIGNPOST` 高频埋点） | `iPhone 17 Pro` (120Hz ProMotion) / iOS 27.3 (24C5049d)，USB 有线 | Dark Mode + Liquid Glass / 角色 PNG 图标 | Reduce Motion 关 / Reduce Transparency 关 / 低电量模式关 | 手机端 5 个工作区（宿主机共 48 项目，启用 `codex` + `agy` 两个运行时；`claude` 与 `deepseek` Harness 关闭）；采集驱动为独立进程 XCUITest 手势驱动（录制期关闭截图稳定检测，实测驱动自身 CPU `0.08%–1.39%`） |
 
 ### 6.2 模拟器 Debug 离线回归基线（M5，E1–E3 必测回填，非真机 GPU/发热口径）
 
@@ -169,17 +169,30 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
 
 > 6.3 说明：样本数已按 XCTest 指标与 `CADisplayLink` 帧附件分开标注（「总执行 3」含首轮热身）。本表来自 `e237dc4c` 上的一次完整运行，开 / 关两侧 XCTest 与帧附件均为 2 个正式样本（取中位数）；此前一次运行中开启侧只产出 1 个 XCTest Clock / 滚动时长样本（11.8077s / 1.3997s），说明模拟器上 XCTest 样本数可能波动。模拟器上 Clock 与 hitch 的轮间波动很大，这组数字只证明对照流程可产出数值型帧指标，**不能据此判断高频埋点的开销大小**；开销结论需真机多轮采集。
 
-### 6.4 真机 Release / Profile 基线（A–C 组 120Hz 必测，当前状态：待真机）
+### 6.4 真机 Release / Profile 基线（A–C 组 120Hz 必测，当前状态：A–B 组已回填，C 组待配置 Harness 后补测）
 
 | 组别与设备 | 模式 / 负载维度（冷热 · 流式 · Harness） | 动作类型 | HTR (`ms/s`) | 帧耗时 P50/P95/Max (`ms`) | Commit / GPU 归因 | Main / Proc CPU % | Energy / 热态 | 逻辑刷新 / 复用 / 实发 RPC / **取消事件数**（`page_task`·`local_wait`·`transport`） | 内存增量 (`MB`) | 状态 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **A1** 真机 120Hz | 单运行时 · 冷页 · 静息 · Harness 关 | 首次进入 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 |
-| **A2** 真机 120Hz | 单运行时 · 冷页 · 静息 · Harness 关 | 单页滑 / 连滑 10 页 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 |
-| **A3** 真机 120Hz | 单运行时 · 热页 · 静息 · Harness 关 | 单页滑 / 连滑 10 页 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 |
-| **A4** 真机 120Hz | 单运行时 · 静息 · Harness 关 | 静置 60s | N/A | N/A | N/A | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 |
-| **B1** 真机 120Hz | 「全部」模式 · 冷页 · 静息 · Harness 关 | 单页滑 / 连滑 10 页 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 |
-| **B2** 真机 120Hz | 「全部」模式 · 热页 · 静息 · Harness 关 | 单页滑 / 连滑 10 页 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 |
-| **C1** 真机 120Hz | 单运行时 · 热页 · 静息 · **Harness 开** | 静置 60s / 连滑 10 页 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 |
-| **C2** 真机 120Hz | 单运行时 · 热页 · **后台流式** · Harness 开 | 连滑 10 页 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 |
-| **C3** 真机 120Hz | 「全部」模式 · 冷页 · **后台流式** · Harness 开 | 连滑 10 页 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 |
-| **D1（可选）** 真机 60Hz | 单运行时 · 冷/热页 · 静息 · Harness 关 | 首次进入 / 连滑 10 页 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 待真机 | 可选 / 待真机 |
+| **A1-all** 真机 120Hz | 「全部」模式（默认） · 冷页 · 静息 · Harness 关 | 首次进入（`restore=1`） | 78.93（全程） | 16.63 / 116.69 / 400.06 | Commit **67.8%**（P95 361.8ms）/ Render 23.1% / GPU 9.1%（offscreen `143/143` 帧，avg 27.2，**max 73**） | 22.5% / 24.5% | Nominal（USB 供电，未测拔线 Energy） | 1 / 0 / 9 / 0·0·0（含 Git batch 880.8ms, fetched=5） | N/A（未挂 Allocations） | 已回填（120Hz Release） |
+| **A2** 真机 120Hz | 单运行时（Codex） · 冷页 · 静息 · Harness 关 | 单页滑 1 次 + 连滑 10 页（实切 **13** 页） | **963.16**（拖动）/ 243.77（全程） | 25.01 / 50.02 / 225.04（100% >8.33ms） | Commit **57.7%**（P95 82.8ms）/ Render 23.5% / GPU 18.8%（offscreen `432/432` 帧，avg 39.6，**max 57**） | 13.6% / 14.5%（拖动 **44.1% / 45.4%**） | Nominal（USB） | 3 / 0 / 7 / 0·0·0 | N/A | 已回填（120Hz Release） |
+| **A3** 真机 120Hz | 单运行时（Codex） · 热页 · 静息 · Harness 关 | 单页滑 1 次 + 连滑 10 页（实切 **11** 页） | **338.52**（拖动）/ 95.13（全程） | 25.01 / 41.67 / 150.03（100% >8.33ms） | Commit **49.5%**（P95 22.4ms）/ **Render 29.4%（P95 9.42ms）** / GPU 21.1%（offscreen `598/598` 帧，avg 36.2，**max 58**） | 16.7% / 17.2%（拖动 **60.3% / 61.7%**） | Nominal（USB） | 0 / 0 / 1 / 0·0·0 | N/A | 已回填（120Hz Release） |
+| **A4** 真机 120Hz | 单运行时（Codex） · 静息 · Harness 关 | 静置 60s（零操作，驱动 CPU 0.08%） | 0.00（全程） | 16.63 / 33.34 / 75.08 | Render 88.6% / GPU 11.4%（offscreen avg 8.4） | **3.91% / 5.00%** | Nominal（USB） | 0 / 0 / 1 / 0·0·0（入站 162.7 KB） | N/A | 已回填（120Hz Release） |
+| **B1** 真机 120Hz | 「全部」模式（Codex+Agy） · 冷页 · 静息 · Harness 关 | 单页滑 1 次 + 连滑 10 页（实切 **13** 页） | **948.04**（拖动）/ 263.92（全程） | 25.01 / 79.18 / 250.05（94.7% >16.67ms） | Commit **66.5%**（P95 103.1ms）/ Render 17.9% / GPU 15.6%（offscreen `377/377` 帧，avg 42.2，**max 52**） | 25.2% / 26.7%（拖动 **69.4% / 71.5%**） | Nominal（USB） | 4 / 0 / 13 / 0·0·0 | N/A | 已回填（120Hz Release） |
+| **B2** 真机 120Hz | 「全部」模式（Codex+Agy） · 热页 · 静息 · Harness 关 | 单页滑 1 次 + 连滑 10 页（实切 **11** 页） | **404.60**（拖动）/ 107.13（全程） | 25.01 / 50.02 / 141.69（94.7% >16.67ms） | Commit **59.7%**（P95 97.3ms）/ Render 21.8%（P95 9.44ms）/ GPU 18.4%（offscreen `432/432` 帧，avg 41.6，**max 52**） | 20.0% / 21.4%（拖动 **63.1% / 64.7%**） | Nominal（USB） | 0 / 0 / 5 / 0·0·0 | N/A | 已回填（120Hz Release） |
+| **C1** 真机 120Hz | 单运行时 · 热页 · 静息 · **Harness 开** | 静置 60s / 连滑 10 页 | 待补测 | 待补测 | 待补测 | 待补测 | 待补测 | 待补测 | 待补测 | 待配置 DeepSeek Harness 后补测 |
+| **C2** 真机 120Hz | 单运行时 · 热页 · **后台流式** · Harness 开 | 连滑 10 页 | 待补测 | 待补测 | 待补测 | 待补测 | 待补测 | 待补测 | 待补测 | 待配置 DeepSeek Harness 后补测 |
+| **C3** 真机 120Hz | 「全部」模式 · 冷页 · **后台流式** · Harness 开 | 连滑 10 页 | 待补测 | 待补测 | 待补测 | 待补测 | 待补测 | 待补测 | 待补测 | 待配置 DeepSeek Harness 后补测 |
+| **D1（可选）** 真机 60Hz | 单运行时 · 冷/热页 · 静息 · Harness 关 | 首次进入 / 连滑 10 页 | N/A | N/A | N/A | N/A | N/A | N/A | N/A | 未测（无 60Hz 设备） |
+
+> **6.4 真机采集口径与热点归因摘要（`Animation Hitches` + `Time Profiler 1ms` + `os_signpost` + `Network` + `Thermal State` 及 `A3-swiftui` 专项）**：
+> - **A1-all 说明**：被测设备默认开启 `workspace.defaultShowAllRuntimes`，冷启首次进入工作区 Tab 处于「全部」模式（`A1-all`）；期间产生 `27` 次 `>33ms` 潜在挂起（max `509.75ms`，总计 `3,193ms`）、`1` 次 `workspace_git_summary_batch`（`880.77ms`, `fetched=5`）与 `8` 次 `session_store_index_rebuild`。
+> - **双主因卡顿（Commit 失效风暴 + 离屏渲染爆表）**：
+>   - **主线程 Commit / AttributeGraph**：在 `A2`/`A3`/`B1`/`B2` 中 Commit 占帧管线 `49.5%–66.5%`；23s 滑动期间 `AG::Graph::UpdateStack::update` + `propagate_dirty` + `Subgraph::update` 独占 `461–1,048ms`；伴随 `12–40` 次 `>33ms` 潜在挂起（`B1` 峰值 `217.1ms`）。
+>   - **Render Server / GPU 离屏**：所有滑动帧 `100%` 存在离屏 pass（均值 `36.2–42.2`、峰值 `52–58`，`A1-all` 峰值 `73`）；在零逻辑刷新的纯热页 `A3` 中，Render Server + GPU 合计占 `50.5%`（Render Server 单独 P95 `9.42ms` 已超过 120Hz `8.33ms` 帧预算），Instruments 直接报告 `Potentially expensive render, 39 offscreen passes`。
+> - **后台「会话」Tab 连带重绘与 `SwiftUI` View Body（`A3-swiftui` 20s 专项）**：
+>   - `A3-swiftui` 20s 内累计产生 `32,343` 次 SwiftUI 视图更新（`24,487` 次 Update + `3,868` 次 Creation + `3,988` 次 Skipped），`root-causes` 因果链指向 `UnifiedWorkbenchShell` → `AnyViewChild<WorkspaceWorkbenchRootView>` → `WorkspaceRootView` → `ScrollTransitionModifier` / `GeometryReader`。
+>   - 业务侧高频更新包括 `SessionHierarchyForEach`（277 Update / 7 Creation）、`WorkspaceRuntimePopoverPicker`（257 Update / 6 Creation）、`WorkspaceDetailView`（187 Update）、`SessionActionsContextMenuModifier`（97 Update / 52 Creation）、`SessionActionSheetsModifier`（69 Creation）、`SessionIndexRow`（69 Creation）。
+>   - Time Profiler 主线程 Top App 符号在全部场景稳定集中在：`SessionHierarchyForEach.body`（`123–434ms`）、`SessionListView.sessionRows`（`95–348ms`）、`L10n.text(_:)`（`152–300ms`）、`WorkspaceProjectChip.body`（`109–202ms`）、`WorkspaceMergedDetailPageView.body` / `WorkspaceMergedSessionCoordinator.projection`（`121–186ms`）、`AgentSession.__derived_struct_equals`（`71–239ms`）；单次 23s 滑动内 `workspace_detail_projection` 触发 `313–623` 次、`workspace_detail_grouping` 触发 `252–464` 次。
+> - **拖动中切页回写与冷热差**：`A2`/`A3`/`B1`/`B2` 共 `48` 次 `workspace_selection_commit` 全部发生在 `scrollPhase=interacting`；冷页拖动 HTR（`948–963 ms/s`）为热页（`338–405 ms/s`）的 `2.4–2.8×`。
+> - **静置底噪（`A4` 60s）**：无操作且关闭 Harness 时整进程 CPU `5.00%`（主线程 `3.91%`），仍出现 `24` 次 `>33ms` 潜在挂起（max `123.76ms`，总计 `2,152ms`），主线程主要消耗在 `SessionStore.performSessionLibraryIndexRefresh`（`166ms`）引发的 `SessionHierarchyForEach` / `SessionListView`（`285ms`）与 `L10n.text(_:)`（`164ms`）重算。
+> - **待补测项**：`C1–C3` 需配置测试主机的 DeepSeek Harness（`base_url` 与 `token_file`）后补录；拔充电线无线 `Energy Log` 与 `Allocations` 内存增量按需专项补采。
