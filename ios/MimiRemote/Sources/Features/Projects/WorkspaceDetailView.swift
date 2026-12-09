@@ -28,7 +28,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @ScaledMetric(relativeTo: .footnote) private var compactActionFontSize: CGFloat = 13
     @State private var isLoadingMoreSessions = false
-    @State private var sessionActionPresentation: SessionActionPresentation?
+    @StateObject private var sessionActionPresenter = SessionActionSheetPresenter()
 
     let statusLine: StatusLine
     let showsStatusLine: Bool
@@ -108,7 +108,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                         .padding(fabInsets)
                 }
             }
-            .sessionActionSheets(presentation: $sessionActionPresentation)
+            .sessionActionSheets(presentation: $sessionActionPresenter.presentation)
         }
     }
 
@@ -452,7 +452,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
     private func handleSessionRowAction(_ action: SessionRowAction) {
         SessionRowActionDispatcher.perform(action, in: sessionStore) { destination in
-            sessionActionPresentation = destination
+            sessionActionPresenter.presentation = destination
         }
     }
 

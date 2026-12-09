@@ -312,6 +312,14 @@ enum SessionActionPresentation: Identifiable, Equatable {
     }
 }
 
+/// 页面级共享 Sheet 路由持有者（引用类型）：
+/// 避免在 `SessionListView` / `WorkspaceDetailView` 顶层值结构内联存储含 `AgentSession` 的 `@State`，
+/// 守住壳层导航目标的 SwiftUI 元数据与主线程栈预算（`WorkbenchShellMetadataBudgetTests`）。
+@MainActor
+final class SessionActionSheetPresenter: ObservableObject {
+    @Published var presentation: SessionActionPresentation?
+}
+
 /// 纯值类型驱动的会话菜单内容，不持有 `@EnvironmentObject sessionStore` 或独立 `.sheet`。
 struct SessionActionMenuBody: View {
     let state: SessionRowActionState
