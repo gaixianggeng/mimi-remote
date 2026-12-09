@@ -1512,242 +1512,128 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
         XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().activeIntervalCount, 0)
     }
 
-    func testMergedAllModeReusingMultiPageFirstLoadPageIndices() async throws {
-        let advanceMeta = SessionListMeta(rawPageDisposition: "advance")
-        let samePageMeta = SessionListMeta(rawPageDisposition: "same_page_retry", retryReason: "git_ownership_pending")
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<200 where !condition() {
+            await Task.yield()
+            try await Task.sleep(for: .milliseconds(2))
+        }
+    }
 
-        // 1) 端到端 sharedInFlight：单运行时 Codex 首屏推进 3 页仍在途时，「全部」模式加入同一聚合任务，
-        //    随后「全部」模式加载下一页必须标为 pageIndex=3（而非 1）。
-        let project = makeProject(id: "workspace_merged_shared_3pages")
-        let roots = (0...SessionStore.initialSessionPageLimit).map { idx in
+    private func assertMergedAllModeReusesThreePageFirstLoad(
+        projectID: String,
+        prefix: String,
+        baseTimestamp: Double,
+        singleLimit: Int,
+        expectLargerReuse: Bool,
+        advanceMeta: SessionListMeta
+    ) async throws {
+        let project = makeProject(id: projectID)
+        let roots = (0...singleLimit).map { idx in
             makeSession(
-                id: "shared_root_\(idx)",
+                id: "\(prefix)_root_\(idx)",
                 projectID: project.id,
-                title: "S\(idx)",
+                title: "\(prefix)-\(idx)",
                 status: "history",
                 source: "codex",
-                updatedAt: Date(timeIntervalSince1970: Double(10_000 - idx * 10))
+                updatedAt: Date(timeIntervalSince1970: baseTimestamp - Double(idx * 10))
             )
         }
-        let sharedGate = SharedFirstPageGate()
-        defer { sharedGate.release() }
+        let gate = SharedFirstPageGate()
+        defer { gate.release() }
         let client = MutableSessionPageClient(projects: [project], page: SessionsPage(sessions: []))
         client.sessionPageHandler = { cursor in
-            let pageIndex = WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? -1
-            sharedGate.record(cursor: cursor, pageIndex: pageIndex)
+            gate.record(cursor: cursor, pageIndex: WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? -1)
             switch cursor {
             case nil:
-                await sharedGate.markEnteredAndWait()
+                await gate.markEnteredAndWait()
                 return SessionsPage(
-                    sessions: [roots[0], makeSubagentSession(id: "shared_child_0", projectID: project.id, parentThreadID: roots[0].id)],
-                    nextCursor: "shared-c1",
-                    hasMore: true,
-                    listMeta: advanceMeta
+                    sessions: [roots[0], makeSubagentSession(id: "\(prefix)_child_0", projectID: project.id, parentThreadID: roots[0].id)],
+                    nextCursor: "\(prefix)-c1", hasMore: true, listMeta: advanceMeta
                 )
-            case "shared-c1":
+            case "\(prefix)-c1":
                 return SessionsPage(
-                    sessions: [makeSubagentSession(id: "shared_child_1", projectID: project.id, parentThreadID: roots[0].id)],
-                    nextCursor: "shared-c2",
-                    hasMore: true,
-                    listMeta: advanceMeta
+                    sessions: [makeSubagentSession(id: "\(prefix)_child_1", projectID: project.id, parentThreadID: roots[0].id)],
+                    nextCursor: "\(prefix)-c2", hasMore: true, listMeta: advanceMeta
                 )
-            case "shared-c2":
+            case "\(prefix)-c2":
                 return SessionsPage(
-                    sessions: Array(roots[1..<SessionStore.initialSessionPageLimit]),
-                    nextCursor: "shared-c3",
-                    hasMore: true,
-                    listMeta: advanceMeta
+                    sessions: Array(roots[1..<singleLimit]),
+                    nextCursor: "\(prefix)-c3", hasMore: true, listMeta: advanceMeta
                 )
-            case "shared-c3":
-                return SessionsPage(
-                    sessions: [roots[SessionStore.initialSessionPageLimit]],
-                    nextCursor: nil,
-                    hasMore: false,
-                    listMeta: advanceMeta
-                )
+            case "\(prefix)-c3":
+                return SessionsPage(sessions: [roots[singleLimit]], nextCursor: nil, hasMore: false, listMeta: advanceMeta)
             default:
                 return SessionsPage(sessions: [], nextCursor: nil, hasMore: false, listMeta: advanceMeta)
             }
         }
         let appStore = makeIsolatedAppStore()
         let store = SessionStore(
-            appStore: appStore,
-            conversationStore: ConversationStore(),
-            logStore: LogStore(),
-            clientFactory: { client }
+            appStore: appStore, conversationStore: ConversationStore(),
+            logStore: LogStore(), clientFactory: { client }
         )
         store.projects = [project]
         store.availableRuntimeProviders = ["codex"]
 
         let coordinator = WorkspaceMergedSessionCoordinator()
         let mergedKey = WorkspaceMergedPresentationKey(
-            hostScope: appStore.activeHostScope,
-            workspaceID: project.id,
-            workspacePath: project.path,
-            enabledRuntimes: [.codex]
+            hostScope: appStore.activeHostScope, workspaceID: project.id,
+            workspacePath: project.path, enabledRuntimes: [.codex]
         )
 
         WorkspaceSwipeSignpost.resetCounters()
         let singleTask = Task { @MainActor in
             try await store.workspaceRuntimeSessionsPage(
-                projectID: project.id,
-                runtimeProvider: "codex",
-                cursor: nil,
-                limit: SessionStore.initialSessionPageLimit,
-                fillsPresentationWindow: true
+                projectID: project.id, runtimeProvider: "codex", cursor: nil,
+                limit: singleLimit, fillsPresentationWindow: true
             )
         }
-        for _ in 0..<200 where !sharedGate.hasEntered {
-            await Task.yield()
-            try await Task.sleep(for: .milliseconds(2))
-        }
-        XCTAssertTrue(sharedGate.hasEntered, "单运行时 Codex 首屏应已进入在途状态")
+        try await waitUntil { gate.hasEntered }
+        XCTAssertTrue(gate.hasEntered, "单运行时 Codex 首屏应已进入在途状态")
 
         let mergedTask = Task { @MainActor in
             await coordinator.refresh(
-                project: project,
-                key: mergedKey,
-                sessionStore: store,
-                restartFromFirst: false,
-                reason: .swipe
+                project: project, key: mergedKey, sessionStore: store,
+                restartFromFirst: false, reason: .swipe
             )
         }
-        for _ in 0..<200 where WorkspaceSwipeSignpost.snapshot().reuseSharedInFlightCount == 0 {
-            await Task.yield()
-            try await Task.sleep(for: .milliseconds(2))
+        let reuseCount: () -> Int = {
+            let snap = WorkspaceSwipeSignpost.snapshot()
+            return expectLargerReuse ? snap.reuseLargerInFlightCount : snap.reuseSharedInFlightCount
         }
-        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().reuseSharedInFlightCount, 1, "「全部」模式应加入共享在途首屏")
+        try await waitUntil { reuseCount() > 0 }
+        XCTAssertEqual(reuseCount(), 1, "「全部」模式应命中预期 single-flight 复用")
 
-        sharedGate.release()
+        gate.release()
         let singlePage = try await singleTask.value
         await mergedTask.value
         XCTAssertEqual(singlePage.observedAdvancedPageCount, 3)
-        XCTAssertEqual(sharedGate.recordedRequests().map(\.pageIndex), [0, 1, 2])
+        XCTAssertEqual(gate.recordedRequests().map(\.pageIndex), [0, 1, 2])
 
         await coordinator.loadMore(project: project, key: mergedKey, sessionStore: store)
-        let sharedRecords = sharedGate.recordedRequests()
-        XCTAssertEqual(sharedRecords.map(\.cursor), [nil, "shared-c1", "shared-c2", "shared-c3"])
-        XCTAssertEqual(
-            sharedRecords.map(\.pageIndex),
-            [0, 1, 2, 3],
-            "「全部」模式复用推进 3 页的共享首屏后，下一页必须标为 3"
-        )
+        let records = gate.recordedRequests()
+        XCTAssertEqual(records.map(\.cursor), [nil, "\(prefix)-c1", "\(prefix)-c2", "\(prefix)-c3"])
+        XCTAssertEqual(records.map(\.pageIndex), [0, 1, 2, 3], "「全部」模式复用推进 3 页的共享首屏后，下一页必须标为 3")
         XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().activeIntervalCount, 0)
+    }
 
-        // 2) 端到端 largerInFlight：单运行时 limit 更大且推进 3 页，「全部」模式复用后下一页同样标为 3。
-        let largerLimit = SessionStore.initialSessionPageLimit + 10
-        let largerProject = makeProject(id: "workspace_merged_larger_3pages")
-        let largerRoots = (0...largerLimit).map { idx in
-            makeSession(
-                id: "larger_root_\(idx)",
-                projectID: largerProject.id,
-                title: "L\(idx)",
-                status: "history",
-                source: "codex",
-                updatedAt: Date(timeIntervalSince1970: Double(20_000 - idx * 10))
-            )
-        }
-        let largerGate = SharedFirstPageGate()
-        defer { largerGate.release() }
-        let largerClient = MutableSessionPageClient(projects: [largerProject], page: SessionsPage(sessions: []))
-        largerClient.sessionPageHandler = { cursor in
-            let pageIndex = WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? -1
-            largerGate.record(cursor: cursor, pageIndex: pageIndex)
-            switch cursor {
-            case nil:
-                await largerGate.markEnteredAndWait()
-                return SessionsPage(
-                    sessions: [largerRoots[0], makeSubagentSession(id: "larger_child_0", projectID: largerProject.id, parentThreadID: largerRoots[0].id)],
-                    nextCursor: "larger-c1",
-                    hasMore: true,
-                    listMeta: advanceMeta
-                )
-            case "larger-c1":
-                return SessionsPage(
-                    sessions: [makeSubagentSession(id: "larger_child_1", projectID: largerProject.id, parentThreadID: largerRoots[0].id)],
-                    nextCursor: "larger-c2",
-                    hasMore: true,
-                    listMeta: advanceMeta
-                )
-            case "larger-c2":
-                return SessionsPage(
-                    sessions: Array(largerRoots[1..<largerLimit]),
-                    nextCursor: "larger-c3",
-                    hasMore: true,
-                    listMeta: advanceMeta
-                )
-            case "larger-c3":
-                return SessionsPage(
-                    sessions: [largerRoots[largerLimit]],
-                    nextCursor: nil,
-                    hasMore: false,
-                    listMeta: advanceMeta
-                )
-            default:
-                return SessionsPage(sessions: [], nextCursor: nil, hasMore: false, listMeta: advanceMeta)
-            }
-        }
-        let largerAppStore = makeIsolatedAppStore()
-        let largerStore = SessionStore(
-            appStore: largerAppStore,
-            conversationStore: ConversationStore(),
-            logStore: LogStore(),
-            clientFactory: { largerClient }
+    func testMergedAllModeReusingMultiPageFirstLoadPageIndices() async throws {
+        let advanceMeta = SessionListMeta(rawPageDisposition: "advance")
+        let samePageMeta = SessionListMeta(rawPageDisposition: "same_page_retry", retryReason: "git_ownership_pending")
+
+        // 1) 端到端 sharedInFlight 与 2) largerInFlight：复用推进 3 页的在途首屏后，下一页必须标为 3。
+        try await assertMergedAllModeReusesThreePageFirstLoad(
+            projectID: "workspace_merged_shared_3pages", prefix: "shared",
+            baseTimestamp: 10_000, singleLimit: SessionStore.initialSessionPageLimit,
+            expectLargerReuse: false, advanceMeta: advanceMeta
         )
-        largerStore.projects = [largerProject]
-        largerStore.availableRuntimeProviders = ["codex"]
-
-        let largerCoordinator = WorkspaceMergedSessionCoordinator()
-        let largerKey = WorkspaceMergedPresentationKey(
-            hostScope: largerAppStore.activeHostScope,
-            workspaceID: largerProject.id,
-            workspacePath: largerProject.path,
-            enabledRuntimes: [.codex]
+        try await assertMergedAllModeReusesThreePageFirstLoad(
+            projectID: "workspace_merged_larger_3pages", prefix: "larger",
+            baseTimestamp: 20_000, singleLimit: SessionStore.initialSessionPageLimit + 10,
+            expectLargerReuse: true, advanceMeta: advanceMeta
         )
-
-        WorkspaceSwipeSignpost.resetCounters()
-        let largerSingleTask = Task { @MainActor in
-            try await largerStore.workspaceRuntimeSessionsPage(
-                projectID: largerProject.id,
-                runtimeProvider: "codex",
-                cursor: nil,
-                limit: largerLimit,
-                fillsPresentationWindow: true
-            )
-        }
-        for _ in 0..<200 where !largerGate.hasEntered {
-            await Task.yield()
-            try await Task.sleep(for: .milliseconds(2))
-        }
-        XCTAssertTrue(largerGate.hasEntered)
-
-        let largerMergedTask = Task { @MainActor in
-            await largerCoordinator.refresh(
-                project: largerProject,
-                key: largerKey,
-                sessionStore: largerStore,
-                restartFromFirst: false,
-                reason: .swipe
-            )
-        }
-        for _ in 0..<200 where WorkspaceSwipeSignpost.snapshot().reuseLargerInFlightCount == 0 {
-            await Task.yield()
-            try await Task.sleep(for: .milliseconds(2))
-        }
-        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().reuseLargerInFlightCount, 1, "「全部」模式应命中 largerInFlight 复用")
-
-        largerGate.release()
-        let largerSinglePage = try await largerSingleTask.value
-        await largerMergedTask.value
-        XCTAssertEqual(largerSinglePage.observedAdvancedPageCount, 3)
-
-        await largerCoordinator.loadMore(project: largerProject, key: largerKey, sessionStore: largerStore)
-        let largerRecords = largerGate.recordedRequests()
-        XCTAssertEqual(largerRecords.map(\.cursor), [nil, "larger-c1", "larger-c2", "larger-c3"])
-        XCTAssertEqual(largerRecords.map(\.pageIndex), [0, 1, 2, 3])
-        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().activeIntervalCount, 0)
 
         // 3) 引擎边界：共享多页 advance、先推进再 same_page_retry、单页重试、原始单页回退、unverifiedGlobalDisposition 与判等排除。
+        let appStore = makeIsolatedAppStore()
         var engine = WorkspaceMergedSessionEngine(
             hostScope: appStore.activeHostScope,
             enabledRuntimes: [.codex]
@@ -2440,6 +2326,125 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
         XCTAssertFalse(envOnly.seedsStoreScreenshotUI)
         let argEnabled = DebugLaunchConfiguration.parse(arguments: ["--debug-seed-perf-workspace-ui"], environment: [:])
         XCTAssertTrue(argEnabled.seedsPerfWorkspaceUI)
+    }
+
+    func testCodexTransportSendCancellationAndEmptySelectionSource() async throws {
+        let singleCtx = WorkspaceSwipeSignpost.RPCContext(workspaceID: "ws-cancel", runtime: "codex", mode: .single)
+
+        func runSendFailure(_ injectedError: Error) async throws -> WorkspaceSwipeSignpost.Snapshot {
+            let inner = FakeCodexAppServerTransport()
+            let transport = SendFailingCodexAppServerTransport(inner: inner, error: injectedError)
+            let conn = CodexAppServerConnection(transport: transport, requestTimeout: 2)
+            try await connectFakeAppServer(conn, transport: inner)
+            WorkspaceSwipeSignpost.resetCounters()
+            do {
+                _ = try await WorkspaceSwipeSignpost.$rpcContext.withValue(singleCtx) {
+                    try await conn.send(CodexAppServerRequestSpec(method: "thread/list"))
+                }
+                XCTFail("底层发送失败应传播 outcomeUnknown")
+            } catch CodexAppServerConnectionError.outcomeUnknown {}
+            let snap = WorkspaceSwipeSignpost.snapshot()
+            await conn.disconnect()
+            return snap
+        }
+
+        // 1) URLError.cancelled 与 CancellationError -> 计入 transport 取消，不抬高普通 RPC 错误计数，原错误传播不变。
+        for (injectedError, expectedCause) in [
+            (URLError(.cancelled) as Error, WorkspaceSwipeSignpost.CancelCause.transportAborted),
+            (CancellationError() as Error, WorkspaceSwipeSignpost.CancelCause.requestCancelled),
+        ] {
+            let snap = try await runSendFailure(injectedError)
+            XCTAssertEqual(snap.rpcSentCount, 1)
+            XCTAssertEqual(snap.cancelTransportCount, 1, "底层明确取消应计入 transport 取消")
+            XCTAssertEqual(snap.cancelTransportSingleCount, 1)
+            XCTAssertEqual(snap.rpcTransportCancelledCount, 1)
+            XCTAssertEqual(snap.rpcErrorCount, 0, "底层明确取消不得计入普通 RPC 错误")
+            XCTAssertEqual(snap.cancelLocalWaitCount, 0)
+            XCTAssertEqual(snap.cancelByCause[expectedCause.rawValue], 1)
+            XCTAssertEqual(snap.activeIntervalCount, 0)
+        }
+
+        // 2) 非取消发送错误仍计入 rpcErrorCount，不误记 transport 取消。
+        let errSnap = try await runSendFailure(URLError(.timedOut))
+        XCTAssertEqual(errSnap.rpcErrorCount, 1)
+        XCTAssertEqual(errSnap.cancelTransportCount, 0)
+        XCTAssertEqual(errSnap.rpcTransportCancelledCount, 0)
+        XCTAssertEqual(errSnap.activeIntervalCount, 0)
+
+        // 3) cancelPendingRequest 已按 local_wait 收口后，底层 send 再抛 URLError.cancelled 不得重复记 transport。
+        let gate = SharedFirstPageGate()
+        defer { gate.release() }
+        let raceInner = FakeCodexAppServerTransport()
+        let raceTransport = SendFailingCodexAppServerTransport(inner: raceInner, error: URLError(.cancelled), gate: gate)
+        let raceConn = CodexAppServerConnection(transport: raceTransport, requestTimeout: 2)
+        try await connectFakeAppServer(raceConn, transport: raceInner)
+        WorkspaceSwipeSignpost.resetCounters()
+        let sendTask = Task {
+            try await WorkspaceSwipeSignpost.$rpcContext.withValue(singleCtx) {
+                try await raceConn.send(CodexAppServerRequestSpec(method: "thread/list"))
+            }
+        }
+        try await waitUntil { gate.hasEntered }
+        XCTAssertTrue(gate.hasEntered)
+        sendTask.cancel()
+        do {
+            _ = try await sendTask.value
+            XCTFail("取消本地等待应抛 outcomeUnknown")
+        } catch CodexAppServerConnectionError.outcomeUnknown {}
+        gate.release()
+        try await waitUntil { raceTransport.didThrow }
+        await raceConn.disconnect()
+        let raceSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(raceSnap.cancelLocalWaitCount, 1)
+        XCTAssertEqual(raceSnap.rpcLocalWaitCancelledCount, 1)
+        XCTAssertEqual(raceSnap.cancelTransportCount, 0, "已按 local_wait 收口后不得重复记 transport")
+        XCTAssertEqual(raceSnap.rpcTransportCancelledCount, 0)
+        XCTAssertEqual(raceSnap.rpcErrorCount, 0)
+        XCTAssertEqual(raceSnap.activeIntervalCount, 0)
+
+        // 4) 目录清空（nextID == nil）不得记为 tap。
+        let tracker = WorkspacePagerDragSignpostTracker()
+        XCTAssertEqual(
+            tracker.recordSelectionChange(previousID: "ws-0", nextID: nil, isExplicitTap: true, isUserPaging: false),
+            .restore, "清空选择不得标为 tap"
+        )
+        XCTAssertEqual(
+            tracker.recordSelectionChange(previousID: "ws-0", nextID: nil, isExplicitTap: false, isUserPaging: true),
+            .swipe
+        )
+        XCTAssertEqual(
+            tracker.recordSelectionChange(previousID: "ws-0", nextID: "ws-1", isExplicitTap: true, isUserPaging: false),
+            .tap
+        )
+    }
+
+    private final class SendFailingCodexAppServerTransport: CodexAppServerTransport, @unchecked Sendable {
+        private let inner: FakeCodexAppServerTransport
+        private let error: Error
+        private let gate: SharedFirstPageGate?
+        private let lock = NSLock()
+        private var thrown = false
+
+        var didThrow: Bool { lock.withLock { thrown } }
+
+        init(inner: FakeCodexAppServerTransport, error: Error, gate: SharedFirstPageGate? = nil) {
+            self.inner = inner
+            self.error = error
+            self.gate = gate
+        }
+
+        func connect(url: URL, token: String) async throws { try await inner.connect(url: url, token: token) }
+        func receive() async throws -> String? { try await inner.receive() }
+        func close() async { await inner.close() }
+
+        func send(_ text: String) async throws {
+            if let request = try? decodeAppServerRequest(text), request.method == "thread/list" {
+                if let gate { await gate.markEnteredAndWait() }
+                lock.withLock { thrown = true }
+                throw error
+            }
+            try await inner.send(text)
+        }
     }
 
     private final class SharedFirstPageGate: @unchecked Sendable {

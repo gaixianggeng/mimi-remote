@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | **目标设备** | 严格固定 **`iPad Pro 13-inch (M5)` Simulator**（设备忙时等待租约，禁止回退其他机型；显式 iPhone 布局兼容按需用 `iPhone 17 Pro`） | 可达 iOS / iPadOS 真机：**120Hz ProMotion 真机（A–C 组）为必测回填项**；**60Hz 真机（D 组 / D1）为可选补测**（无可用 60Hz 真机时在状态栏标注「未测（无 60Hz 设备）」，不阻塞门禁） |
 | **构建与 Scheme** | 单测：`MimiRemote`（Debug）；UI 性能测试：`MimiRemotePhysicalUITests`（Debug） | `Release` / `Profile`（`-O`） |
-| **数据夹具** | `#if DEBUG` 离线可控夹具（`--debug-seed-perf-workspace-ui`，12 工作区 × 30 会话，含可控分页响应与连续事件流，不连外网） | 可复跑受控测试主机（非生产目录，12 工作区 × 30 会话，含子会话、多运行时、1 个非 Git 目录，每轮前复位） |
+| **数据夹具** | `#if DEBUG` 离线可控夹具（`--debug-seed-perf-workspace-ui`，12 个工作区；每工作区、每运行时默认 30 条根会话；子会话前缀默认关闭，需另加 `--debug-perf-child-dense` 或 `MIMI_DEBUG_PERF_CHILD_DENSE`；含可控分页响应与连续事件流，不连外网） | 可复跑受控测试主机（非生产目录，12 工作区 × 30 会话，含子会话、多运行时、1 个非 Git 目录，每轮前复位） |
 | **采集职责** | 断言实际切页数、每轮复位、body 与分层网络/取消事件计数、signpost 配对、滚动帧/hitch（含 Debug `CADisplayLink` 采样）与结构回归 | 权威采集 HTR、帧耗时（Commit vs Render/GPU）、CPU、唤醒频次、Energy Impact（拔充电线）、热状态、实际 RPC 与 Offscreen Yellow |
 
 > **收益对比口径**：所有行为优化 PR 均受 PR-1 必测基线门槛约束。**单个 PR 的收益用该 PR 的直接前后版本衡量，`PR-1` 基线用于观察累计变化。**
@@ -51,7 +51,7 @@
 ### 2.3 观测口径与已知限制
 
 - **取消计数为「取消事件数」（非去重任务数）**：快照中的 `cancelPageTaskCount`（别名 `cancelPageTaskEventCount`）、`cancelLocalWaitCount`（别名 `cancelLocalWaitEventCount`）与 `cancelTransportCount`（别名 `cancelTransportEventCount`）统计的是 `workspace_session_cancel` **事件发生次数**。同一被取消任务在 owner 取消时记 1 次，下游分页循环在发送前或收到响应后观察到 `Task.isCancelled` 时可能再记 1 次（无跨层任务 ID 去重），因此 `page_task` 事件数可能大于被取消的任务个数；做前后版本对比时须按同口径比较事件数。
-- **拖动看门狗 `8s` 拆分说明**：`WorkspacePagerDragSignpostTracker` 在 `.tracking` / `.interacting` 相位保留 `8s` 静止兜底看门狗（松手 `.decelerating` / `.animating` 为 `600ms`）。若用户手指按住静止超过 `8s` 后再继续拖动，首段 `workspace_pager_drag` interval 会在第 `8s` 被兜底结束，恢复移动时会自动补开一个新的独立 `workspace_pager_drag` interval（两段均严格成对结束）。超长停顿手势可能被拆成两段，基线对比时需注意。
+- **拖动看门狗 `8s` 拆分说明**：`WorkspacePagerDragSignpostTracker` 在 `.tracking` / `.interacting` 相位保留 `8s` 静止兜底看门狗（松手 `.decelerating` / `.animating` 为 `600ms`）。若用户手指按住静止超过 `8s` 后再继续拖动，首段 `workspace_pager_drag` interval 会在第 `8s` 被兜底结束，在 Debug 或启用 `MIMI_PERF_SIGNPOST` 的构建中，恢复移动时会由几何回调补开一个新的独立 `workspace_pager_drag` interval（两段均严格成对结束）；普通 Release 剔除了该几何回调，同一相位内恢复移动时不会立即补开，要等下一次滚动相位变化才可能开始新段。超长停顿手势可能被拆成两段，基线对比时需注意。
 - **分页页索引口径**：
   - 单运行时「显示更多」通过 `WorkspaceRuntimeSessionPageState.observedNextPageIndex`（仅观测字段，不参与业务判等）传递起始页索引，接续 `SessionsPage.observedAdvancedPageCount` 带回的**实际推进远端页数**（同批补多页时连续递增；先推进再遇 `.samePageRetry` 时保留已推进页数、重试页不递增；原始单页响应为 `nil` 时回退按 `listMeta` 推导）。
   - 「全部」模式通过 `WorkspaceMergedSessionEngine.StreamState.observedPageIndex`（仅观测字段，保留业务 `rpcCount` 原语义）传递页索引，`.advance`（及推进游标的 `.unverifiedGlobalDisposition`）递增，`.samePageRetry` 不递增。
@@ -59,7 +59,7 @@
 
 ## 3. `#if DEBUG` 离线可控夹具参数
 
-`--debug-seed-perf-workspace-ui` 挂载 `DebugWorkspacePerfFixtureView`（通过 `VStack(spacing: 0)` 包裹真实 `UnifiedWorkbenchShell` 与独立居中底栏探针条，不与侧栏交互式玻璃胶囊或 `+` 按钮重叠），注入合成 12 工作区 × 30 会话（第 12 个工作区固定为非 Git 目录），通过 `DebugWorkspacePerfAPIClient` 与 `DebugWorkspacePerfEventStreamDriver` 提供**可控分页响应**与**连续事件流**（不连外部网络）：
+`--debug-seed-perf-workspace-ui` 挂载 `DebugWorkspacePerfFixtureView`（通过 `VStack(spacing: 0)` 包裹真实 `UnifiedWorkbenchShell` 与独立居中底栏探针条，不与侧栏交互式玻璃胶囊或 `+` 按钮重叠），注入合成的 12 个工作区；每工作区、每运行时默认 30 条根会话（默认热页初始预填 12 × 2 × 30 + 1 = 721 条，冷页初始只有后台流式夹具会话、随后按需加载；热页预填始终关闭子会话前缀；第 12 个工作区固定为非 Git 目录），通过 `DebugWorkspacePerfAPIClient` 与 `DebugWorkspacePerfEventStreamDriver` 提供**可控分页响应**与**连续事件流**（不连外部网络）：
 
 - `-workspace.defaultShowAllRuntimes 1|0`：控制界面单运行时 / 「全部」浏览模式（`UserDefaults` volatile `NSArgumentDomain`，不污染持久偏好）
 - `-workspace.enabledRuntimes codex,claude,deepseek` / `-workspace.preferredRuntime codex`：指定启用与首选运行时
@@ -137,7 +137,7 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
 
 | 路径 | 提交 SHA | 设备 / 系统版本 | 界面风格 / 图标风格 | Reduce Motion / Transparency | 总 `sessions` 数 `M` / child 占比 |
 | --- | --- | --- | --- | --- | --- |
-| 模拟器 Debug（E1–E3） | `e237dc4c`（数据采集提交；其后到当前 head 只改了观测页索引、测试与文档说明，UI 性能测试代码未变） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 个工作区；每工作区、每运行时默认 30 条根会话（离线合成夹具；热页会预填多个运行时的会话；子会话前缀默认关闭，需另加 `--debug-perf-child-dense` 才混入） |
+| 模拟器 Debug（E1–E3） | `e237dc4c`（数据采集提交；其后到当前 head 只改了观测页索引、RPC 观测模式归类（后台目录索引归 `background`）、Debug 性能夹具启动判断（去掉环境变量入口）、Codex 底层传输取消的观测归因、选择来源标签与高频埋点的 Debug 限定、测试与文档说明，UI 性能测试代码未变） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 个工作区；每工作区、每运行时默认 30 条根会话（离线合成夹具；热页会预填多个运行时的会话；子会话前缀默认关闭，需另加 `--debug-perf-child-dense` 才混入） |
 | 真机 120Hz Release（A–C） | `待真机` | `待真机` | `待真机` | `待真机` | `待真机` |
 
 ### 6.2 模拟器 Debug 离线回归基线（M5，E1–E3 必测回填，非真机 GPU/发热口径）

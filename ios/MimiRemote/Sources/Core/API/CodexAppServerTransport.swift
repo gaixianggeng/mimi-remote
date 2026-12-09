@@ -626,8 +626,12 @@ actor CodexAppServerConnection {
     private func markThreadListRPCSending(
         id: CodexAppServerRequestID,
         method: String
-    ) -> (token: WorkspaceSwipeSignpost.IntervalToken?, attachedToPending: Bool) {
-        guard method == "thread/list" else { return (nil, false) }
+    ) -> (
+        token: WorkspaceSwipeSignpost.IntervalToken?,
+        rpcContext: WorkspaceSwipeSignpost.RPCContext?,
+        attachedToPending: Bool
+    ) {
+        guard method == "thread/list" else { return (nil, nil, false) }
         if var pending = pendingResponses[id] {
             let token = WorkspaceSwipeSignpost.beginRPC(
                 method: pending.method,
@@ -636,14 +640,14 @@ actor CodexAppServerConnection {
             )
             pending.rpcSignpostToken = token
             pendingResponses[id] = pending
-            return (token, true)
+            return (token, pending.rpcContext, true)
         }
         let token = WorkspaceSwipeSignpost.beginRPC(
             method: method,
             context: nil,
             fallbackRuntime: "unknown"
         )
-        return (token, false)
+        return (token, nil, false)
     }
 
     private func cancelPendingRequest(id: CodexAppServerRequestID) {
@@ -686,7 +690,24 @@ actor CodexAppServerConnection {
                 WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .localWaitCancelled)
             }
         } catch {
-            WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .err)
+            if request.method == "thread/list", isCancellationError(error) {
+                // 仅在 pending 仍活跃（未被 cancelPendingRequest 以 local_wait 先收口）时记为底层 transport 取消，
+                // 避免重复计数；错误传播与 cancelPendingRequest 的 local_wait 语义保持不变。
+                if sendMark.attachedToPending, pendingResponses[request.id] != nil {
+                    WorkspaceSwipeSignpost.recordCancel(
+                        layer: .transport,
+                        mode: sendMark.rpcContext?.mode,
+                        workspaceID: sendMark.rpcContext?.workspaceID,
+                        runtime: sendMark.rpcContext?.runtime ?? "unknown",
+                        cause: error is CancellationError ? .requestCancelled : .transportAborted
+                    )
+                    WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .transportCancelled)
+                } else {
+                    WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .localWaitCancelled)
+                }
+            } else {
+                WorkspaceSwipeSignpost.endRPC(sendMark.token, outcome: .err)
+            }
             throw error
         }
     }

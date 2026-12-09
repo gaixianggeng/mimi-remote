@@ -506,7 +506,7 @@ struct WorkspaceRootView: View {
             sessionRefreshOwner.cancelAll(cause: .scopeChange)
             dragSignpostTracker.recordSelectionChange(
                 previousID: previousID, nextID: selectedID,
-                isExplicitTap: pendingHapticWorkspaceID == selectedID,
+                isExplicitTap: selectedID != nil && pendingHapticWorkspaceID == selectedID,
                 isUserPaging: pagerSelectionIsUserDriven
             )
             onWorkspaceSelectionChange?(selectedID)

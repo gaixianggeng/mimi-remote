@@ -359,7 +359,11 @@ enum WorkspaceSwipeSignpost {
     private static func defaultHighFrequencyEnabled() -> Bool {
         let args = ProcessInfo.processInfo.arguments
         let env = ProcessInfo.processInfo.environment
+#if DEBUG
         let isPerfFixture = args.contains("--debug-seed-perf-workspace-ui")
+#else
+        let isPerfFixture = false
+#endif
         let explicitSignpostOff = args.contains("--debug-perf-signpost-off")
             || args.contains("--perf-signpost-off")
             || env["MIMI_PERF_SIGNPOST"] == "0"
@@ -1355,19 +1359,20 @@ final class WorkspacePagerDragSignpostTracker {
         }
     }
 
+    @discardableResult
     func recordSelectionChange(
         previousID: String?,
         nextID: String?,
         isExplicitTap: Bool,
         isUserPaging: Bool
-    ) {
+    ) -> WorkspaceSwipeSignpost.SelectionSource {
         if activeToken != nil, nextID != lastSelectedID {
             pagesCrossed &+= 1
             lastSelectedID = nextID
             lastActivityUptimeNanoseconds = DispatchTime.now().uptimeNanoseconds
             syncCleanupState()
         }
-        let tapped = isExplicitTap || (nextID != nil && pendingTapWorkspaceID == nextID)
+        let tapped = nextID != nil && (isExplicitTap || pendingTapWorkspaceID == nextID)
         if !tapped {
             pendingTapWorkspaceID = nil
         }
@@ -1385,6 +1390,7 @@ final class WorkspacePagerDragSignpostTracker {
             source: source,
             scrollPhase: currentPhase
         )
+        return source
     }
 
     func consumePendingTap(ifMatching workspaceID: String) {
