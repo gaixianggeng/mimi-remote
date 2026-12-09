@@ -36,6 +36,8 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
     private let interactionStore: HarnessInteractionStore?
     /// 只做恢复决策，不拥有传输或第二条 reader。
     private let recovery: HarnessRecoveryCoordinator?
+    /// 脱离 `@MainActor` 执行载体与 DTO 解码的后台 actor。
+    private let frameDecoder: HarnessFrameDecoder
     /// 发送前应用模型/档位选择。生产走原生 `session/selectModel`。
     private let selectModel: (@MainActor (String, String, String, String?) async throws -> Void)?
     /// 权威历史 opening snapshot 请求开始前登记宿主级读取上下文。
@@ -119,7 +121,8 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
             (@MainActor (SessionID, HarnessAssistantAttemptObservation) -> [HarnessAssistantAttemptRetirement])? = nil,
         settleAssistantIdentity: (@MainActor (SessionID, Int, MessageID) -> MessageID)? = nil,
         coveredDurableSequence: (@MainActor (SessionID) -> Int?)? = nil,
-        reportCoveredDurableSequence: (@MainActor (SessionID, Int) -> Void)? = nil
+        reportCoveredDurableSequence: (@MainActor (SessionID, Int) -> Void)? = nil,
+        frameDecoder: HarnessFrameDecoder = HarnessFrameDecoder()
     ) {
         self.endpoint = endpoint
         self.token = token
@@ -137,6 +140,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         self.settleAssistantIdentity = settleAssistantIdentity
         self.coveredDurableSequence = coveredDurableSequence
         self.reportCoveredDurableSequence = reportCoveredDurableSequence
+        self.frameDecoder = frameDecoder
     }
 
     // MARK: - 连接
@@ -429,27 +433,24 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         sessionID: SessionID,
         lease: UInt64
     ) async throws -> HarnessSnapshot {
-        let frame = try await nextRuntimeFrame(
-            streamID: streamID,
-            runtimeGeneration: runtimeGeneration,
-            sessionID: sessionID,
-            lease: lease
-        )
-        switch frame {
-        case .value(let value) where value.type == HarnessWireFrame.snapshot:
-            return try Self.decode(HarnessSnapshot.self, from: value.raw, label: "opening snapshot")
-        case .value(let value):
-            throw HarnessTransportError.malformedResponse(
-                "session/follow first frame is \(value.type), expected snapshot"
-            )
-        case .carrierError(let remote):
-            throw HarnessTransportError.carrier(remote)
-        case .carrierEnd:
+        guard let runtime else { throw HarnessTransportError.notConnected }
+        try requireCurrentObservation(sessionID: sessionID, lease: lease)
+        switch try await runtime.nextFrame(streamID: streamID, expectedGeneration: runtimeGeneration) {
+        case .frame(let carrier):
+            try requireCurrentObservation(sessionID: sessionID, lease: lease)
+            let snapshot = try await frameDecoder.decodeOpeningSnapshot(carrier: carrier)
+            try requireCurrentObservation(sessionID: sessionID, lease: lease)
+            return snapshot
+        case .continuityLost:
+            throw HarnessTransportError.continuityLost("dropped frames on \(streamID)")
+        case .closed:
+            try requireCurrentObservation(sessionID: sessionID, lease: lease)
             throw HarnessTransportError.closed
         }
     }
 
-    /// 轮询的是 runtime 的有界邮箱；WebSocket 读取仍由 runtime 唯一 reader 完成。
+    /// 事件驱动地从 runtime 有界邮箱批量取帧，并在后台 actor 脱离主线程完成解码。
+    /// WebSocket 读取仍由 runtime 唯一 reader 完成。
     private func consumeRuntimeFrames(
         followStreamID: String,
         runtimeGeneration: UInt64,
@@ -458,94 +459,47 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
     ) async throws {
         guard let runtime else { throw HarnessTransportError.notConnected }
         while isCurrentObservation(sessionID: sessionID, lease: lease), !Task.isCancelled {
-            try await ensureNoDroppedFrames(streamIDs: [followStreamID], runtime: runtime)
-            try requireCurrentObservation(sessionID: sessionID, lease: lease)
-            var consumed = false
-            while let carrier = await runtime.pollFrame(streamID: followStreamID) {
-                // actor 读取是挂起点；旧任务醒来时不能把帧应用到新会话的 journal。
+            switch try await runtime.nextFrameBatch(
+                streamID: followStreamID,
+                expectedGeneration: runtimeGeneration
+            ) {
+            case .frames(let carriers):
                 try requireCurrentObservation(sessionID: sessionID, lease: lease)
-                consumed = true
-                let frame = try Self.decodeCarrier(carrier)
-                switch frame {
-                case .value(let value):
-                    try processFollowValue(value)
-                case .carrierError(let remote):
-                    throw HarnessTransportError.carrier(remote)
-                case .carrierEnd:
-                    throw HarnessTransportError.closed
+                let decodedItems = await frameDecoder.decodeFollowBatch(carriers: carriers)
+                for item in decodedItems {
+                    // 解码与回调均可能跨越挂起点；旧任务醒来时绝不能把帧应用到新会话的 journal。
+                    try requireCurrentObservation(sessionID: sessionID, lease: lease)
+                    switch item {
+                    case .failure(let error):
+                        throw error
+                    case .frame(.durableEvent(let event)):
+                        _ = apply(durableEvent: event)
+                    case .frame(.assistantStream(let frame)):
+                        if let rejection = apply(assistantStream: frame) {
+                            // revision 断档 / index 不连续：重开 follow 就拿到新基线，
+                            // 属于可恢复的连续性丢失（契约 §2.7「跳号即载体失败，必须重开 follow」）。
+                            throw HarnessTransportError.continuityLost(rejection.diagnosticSummary)
+                        }
+                        if frame.type == HarnessWireAssistantFrame.end {
+                            settleActiveAttempt()
+                        }
+                    case .frame(.carrierError(let remote)):
+                        throw HarnessTransportError.carrier(remote)
+                    case .frame(.carrierEnd):
+                        throw HarnessTransportError.closed
+                    }
                 }
-            }
-            guard await runtime.isConnectionCurrent(runtimeGeneration) else {
-                throw HarnessTransportError.closed
-            }
-            if !consumed {
-                WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .followBatch)
-                try await Task.sleep(for: .milliseconds(10))
-            }
-        }
-        throw CancellationError()
-    }
-
-    private func nextRuntimeFrame(
-        streamID: String,
-        runtimeGeneration: UInt64,
-        sessionID: SessionID,
-        lease: UInt64
-    ) async throws -> HarnessStreamFrame {
-        guard let runtime else { throw HarnessTransportError.notConnected }
-        while isCurrentObservation(sessionID: sessionID, lease: lease), !Task.isCancelled {
-            try await ensureNoDroppedFrames(streamIDs: [streamID], runtime: runtime)
-            if let carrier = await runtime.pollFrame(streamID: streamID) {
+            case .continuityLost:
+                // 本地缓冲丢弃让这一段的原生顺序不再完整。重开 follow 会拿到新的
+                // opening snapshot 与 revision 基线，丢的那段由 snapshot + 历史补回，
+                // 因此归为**可恢复**的连续性丢失，而不是解析不了的协议错误。
+                throw HarnessTransportError.continuityLost("dropped frames on \(followStreamID)")
+            case .closed:
                 try requireCurrentObservation(sessionID: sessionID, lease: lease)
-                return try Self.decodeCarrier(carrier)
-            }
-            guard await runtime.isConnectionCurrent(runtimeGeneration) else {
                 throw HarnessTransportError.closed
             }
-            WorkspaceSwipeSignpost.recordHarnessPollWakeup(stream: .followNext)
-            try await Task.sleep(for: .milliseconds(10))
         }
         throw CancellationError()
-    }
-
-    private func ensureNoDroppedFrames(
-        streamIDs: [String],
-        runtime: HarnessSessionRuntime
-    ) async throws {
-        for streamID in streamIDs where await runtime.droppedFrameCount(streamID: streamID) > 0 {
-            // 本地缓冲丢弃让这一段的原生顺序不再完整。重开 follow 会拿到新的
-            // opening snapshot 与 revision 基线，丢的那段由 snapshot + 历史补回，
-            // 因此归为**可恢复**的连续性丢失，而不是解析不了的协议错误。
-            throw HarnessTransportError.continuityLost("dropped frames on \(streamID)")
-        }
-    }
-
-    private func processFollowValue(_ value: HarnessStreamValue) throws {
-        switch value.type {
-        case HarnessWireFrame.durableEvent:
-            guard let event = value.raw["event"] else {
-                throw HarnessTransportError.malformedResponse("durable frame is missing event")
-            }
-            _ = apply(durableEvent: try Self.decode(
-                HarnessDurableEvent.self,
-                from: event,
-                label: "durable event"
-            ))
-        case HarnessWireFrame.assistantStream:
-            let frame = try HarnessAssistantStreamFrame.decode(from: value)
-            if let rejection = apply(assistantStream: frame) {
-                // revision 断档 / index 不连续：重开 follow 就拿到新基线，
-                // 属于可恢复的连续性丢失（契约 §2.7「跳号即载体失败，必须重开 follow」）。
-                throw HarnessTransportError.continuityLost(rejection.diagnosticSummary)
-            }
-            if frame.type == HarnessWireAssistantFrame.end {
-                settleActiveAttempt()
-            }
-        default:
-            throw HarnessTransportError.malformedResponse(
-                "unsupported session/follow value: \(value.type)"
-            )
-        }
     }
 
     /// 退订本页面的 follow。`$events` 不在这里——它归宿主。
@@ -562,25 +516,6 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
     private func requireCurrentObservation(sessionID: SessionID, lease: UInt64) throws {
         guard isCurrentObservation(sessionID: sessionID, lease: lease), !Task.isCancelled else {
             throw CancellationError()
-        }
-    }
-
-    private static func decodeCarrier(_ carrier: HarnessCarrierFrame) throws -> HarnessStreamFrame {
-        guard let decoded = try HarnessCarrierDecoder.decode(frame: carrier) else {
-            throw HarnessTransportError.malformedResponse("unattributable Harness carrier frame")
-        }
-        return decoded.frame
-    }
-
-    private static func decode<T: Decodable>(
-        _ type: T.Type,
-        from value: HarnessJSONValue,
-        label: String
-    ) throws -> T {
-        do {
-            return try JSONDecoder().decode(T.self, from: JSONEncoder().encode(value))
-        } catch {
-            throw HarnessTransportError.malformedResponse("\(label) is invalid: \(error)")
         }
     }
 
