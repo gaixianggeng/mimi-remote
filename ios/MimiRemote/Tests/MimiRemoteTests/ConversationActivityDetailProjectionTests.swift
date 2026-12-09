@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -784,5 +785,203 @@ extension ConversationActivityDetailProjectionTests {
         CodexAppServerNotification(method: "turn/completed", params: .object([
             "threadId": .string("thread-failure-reason"), "turn": .object(turn)
         ]))
+    }
+
+    func testO21ToolOutputFoldingBoundariesAndRoundTrip() {
+        let exact20Lines = (1...20).map { "line-\($0)" }.joined(separator: "\n")
+        let exact20LinesTrailingNewline = exact20Lines + "\n"
+        let folded20 = ConversationOutputFoldingPolicy.evaluate(exact20Lines, kind: .toolOutput)
+        XCTAssertFalse(folded20.isFoldable, "工具输出恰好 20 行不应折叠")
+        XCTAssertEqual(folded20.displayedText(isExpanded: false), exact20Lines)
+        XCTAssertFalse(
+            ConversationOutputFoldingPolicy.evaluate(exact20LinesTrailingNewline, kind: .toolOutput).isFoldable,
+            "带结尾换行的 20 行工具输出不应折叠"
+        )
+
+        let lines21 = (1...21).map { "line-\($0)" }.joined(separator: "\n")
+        let folded21 = ConversationOutputFoldingPolicy.evaluate(lines21, kind: .toolOutput)
+        XCTAssertTrue(folded21.isFoldable, "工具输出 21 行应默认折叠")
+        XCTAssertEqual(folded21.collapsedText, exact20Lines)
+        XCTAssertEqual(folded21.hiddenLineCount, 1)
+        XCTAssertFalse(folded21.collapsedText.contains("line-21"), "禁止首尾拼贴，不得包含尾行")
+        XCTAssertEqual(folded21.displayedText(isExpanded: false), exact20Lines)
+        XCTAssertEqual(folded21.displayedText(isExpanded: true), lines21)
+        XCTAssertEqual(folded21.displayedText(isExpanded: false), exact20Lines)
+
+        let exact2000Chars = String(repeating: "a", count: 2_000)
+        XCTAssertFalse(
+            ConversationOutputFoldingPolicy.evaluate(exact2000Chars, kind: .toolOutput).isFoldable,
+            "工具输出恰好 2,000 字符不应折叠"
+        )
+
+        let chars2001 = String(repeating: "a", count: 2_000) + "Z"
+        let foldedChars = ConversationOutputFoldingPolicy.evaluate(chars2001, kind: .toolOutput)
+        XCTAssertTrue(foldedChars.isFoldable, "工具输出 2,001 字符应默认折叠")
+        XCTAssertEqual(foldedChars.collapsedText.count, 2_000)
+        XCTAssertEqual(foldedChars.hiddenCharacterCount, 1)
+        XCTAssertFalse(foldedChars.collapsedText.contains("Z"), "超字符折叠应为纯前缀裁剪")
+        XCTAssertEqual(foldedChars.displayedText(isExpanded: true), chars2001)
+        XCTAssertEqual(foldedChars.displayedText(isExpanded: false), exact2000Chars)
+
+        let longLinesAndChars = (1...25).map { "L\($0)-" + String(repeating: "x", count: 150) }.joined(separator: "\n")
+        let foldedBoth = ConversationOutputFoldingPolicy.evaluate(longLinesAndChars, kind: .toolOutput)
+        XCTAssertTrue(foldedBoth.isFoldable)
+        XCTAssertLessThanOrEqual(ConversationOutputFoldingPolicy.logicalLines(in: foldedBoth.collapsedText).count, 20)
+        XCTAssertLessThanOrEqual(foldedBoth.collapsedText.count, 2_000)
+    }
+
+    func testO21ReasoningFoldingBoundariesAndRoundTrip() {
+        // 30 行且超过 2,000 字符：reasoning 按 30 行阈值判定，不应用工具输出的 2,000 字符阈值。
+        let exact30Lines = (1...30).map { "step-\($0)-" + String(repeating: "思", count: 80) }.joined(separator: "\n")
+        let folded30 = ConversationOutputFoldingPolicy.evaluate(exact30Lines, kind: .reasoning)
+        XCTAssertFalse(folded30.isFoldable, "reasoning 恰好 30 行不应折叠")
+        XCTAssertEqual(folded30.displayedText(isExpanded: false), exact30Lines)
+
+        let lines31 = exact30Lines + "\nstep-31-tail"
+        let folded31 = ConversationOutputFoldingPolicy.evaluate(lines31, kind: .reasoning)
+        XCTAssertTrue(folded31.isFoldable, "reasoning 31 行应默认折叠（严格 O21 30 行，非 60 行）")
+        XCTAssertEqual(folded31.collapsedText, exact30Lines)
+        XCTAssertEqual(folded31.hiddenLineCount, 1)
+        XCTAssertFalse(folded31.collapsedText.contains("step-31-tail"), "禁止首尾拼贴")
+        XCTAssertEqual(folded31.displayedText(isExpanded: true), lines31)
+        XCTAssertEqual(folded31.displayedText(isExpanded: false), exact30Lines)
+    }
+
+    func testO21SingleHunkAndMultiHunkFoldingBoundariesAndRoundTrip() {
+        func makeHunk(index: Int, bodyLineCount: Int) -> String {
+            let body = (1...bodyLineCount).map { "+h\(index)-line-\($0)" }.joined(separator: "\n")
+            return "@@ -\(index * 100),\(bodyLineCount) +\(index * 100),\(bodyLineCount) @@\n\(body)"
+        }
+
+        // 单 hunk 恰好 40 行：不折叠
+        let exact40Hunk = "sample.swift\n" + makeHunk(index: 1, bodyLineCount: 40)
+        let folded40 = ConversationOutputFoldingPolicy.evaluate(exact40Hunk, kind: .diff)
+        XCTAssertFalse(folded40.isFoldable, "单 hunk 恰好 40 行不应折叠")
+        XCTAssertEqual(folded40.totalHunkCount, 1)
+        XCTAssertEqual(folded40.hiddenHunkCount, 0)
+
+        // 单 hunk 41 行：折叠并保留前 40 行
+        let lines41Hunk = "sample.swift\n" + makeHunk(index: 1, bodyLineCount: 41)
+        let folded41 = ConversationOutputFoldingPolicy.evaluate(lines41Hunk, kind: .diff)
+        XCTAssertTrue(folded41.isFoldable, "单 hunk 41 行应默认折叠")
+        XCTAssertEqual(folded41.totalHunkCount, 1)
+        XCTAssertEqual(folded41.hiddenHunkCount, 0)
+        XCTAssertEqual(folded41.hiddenLineCount, 1)
+        XCTAssertTrue(folded41.collapsedText.contains("+h1-line-40"))
+        XCTAssertFalse(folded41.collapsedText.contains("+h1-line-41"))
+        XCTAssertEqual(folded41.displayedText(isExpanded: true), lines41Hunk)
+        XCTAssertEqual(folded41.displayedText(isExpanded: false), folded41.collapsedText)
+
+        // multi-hunk 恰好 3 个 hunk（每个 40 行）：不折叠
+        let exact3Hunks = "multi.swift\n" + (1...3).map { makeHunk(index: $0, bodyLineCount: 40) }.joined(separator: "\n")
+        let folded3 = ConversationOutputFoldingPolicy.evaluate(exact3Hunks, kind: .diff)
+        XCTAssertFalse(folded3.isFoldable, "multi-hunk 恰好 3 个 hunk 且均 <=40 行不应折叠")
+        XCTAssertEqual(folded3.totalHunkCount, 3)
+        XCTAssertEqual(folded3.hiddenHunkCount, 0)
+
+        // multi-hunk 3 个 hunk 但第 2 个 hunk 41 行：折叠超长 hunk
+        let threeHunksOneLong = "multi.swift\n" + [
+            makeHunk(index: 1, bodyLineCount: 5),
+            makeHunk(index: 2, bodyLineCount: 41),
+            makeHunk(index: 3, bodyLineCount: 5),
+        ].joined(separator: "\n")
+        let foldedThreeOneLong = ConversationOutputFoldingPolicy.evaluate(threeHunksOneLong, kind: .diff)
+        XCTAssertTrue(foldedThreeOneLong.isFoldable)
+        XCTAssertEqual(foldedThreeOneLong.totalHunkCount, 3)
+        XCTAssertEqual(foldedThreeOneLong.hiddenHunkCount, 0)
+        XCTAssertEqual(foldedThreeOneLong.hiddenLineCount, 1)
+        XCTAssertTrue(foldedThreeOneLong.collapsedText.contains("+h2-line-40"))
+        XCTAssertFalse(foldedThreeOneLong.collapsedText.contains("+h2-line-41"))
+        XCTAssertTrue(foldedThreeOneLong.collapsedText.contains("+h3-line-5"))
+
+        // multi-hunk 4 个 hunk（跨两文件）：仅展示前 3 个 hunk，且第 4 个 hunk 的文件头不泄露
+        let fourHunksMultiFile = [
+            "diff --git a/First.swift b/First.swift",
+            "--- a/First.swift",
+            "+++ b/First.swift",
+            makeHunk(index: 1, bodyLineCount: 3),
+            makeHunk(index: 2, bodyLineCount: 3),
+            makeHunk(index: 3, bodyLineCount: 3),
+            "diff --git a/Second.swift b/Second.swift",
+            "--- a/Second.swift",
+            "+++ b/Second.swift",
+            makeHunk(index: 4, bodyLineCount: 3),
+        ].joined(separator: "\n")
+        let folded4 = ConversationOutputFoldingPolicy.evaluate(fourHunksMultiFile, kind: .diff)
+        XCTAssertTrue(folded4.isFoldable, "multi-hunk 4 个 hunk 应默认仅展示前 3 个")
+        XCTAssertEqual(folded4.totalHunkCount, 4)
+        XCTAssertEqual(folded4.hiddenHunkCount, 1)
+        XCTAssertTrue(folded4.collapsedText.contains("+h3-line-3"))
+        XCTAssertFalse(folded4.collapsedText.contains("+h4-line-1"))
+        XCTAssertFalse(folded4.collapsedText.contains("Second.swift"), "隐藏的第 4 个 hunk 所属文件头不应残留在折叠态")
+        XCTAssertEqual(folded4.displayedText(isExpanded: true), fourHunksMultiFile)
+        XCTAssertEqual(folded4.displayedText(isExpanded: false), folded4.collapsedText)
+    }
+
+    func testO21MessageTextDocumentFoldedDiffCodeBlockAndKindClassification() {
+        let tokens = ThemeStore().tokens(for: .light)
+        let style = MessageTextStyle(
+            markdown: MarkdownStyle.make(role: .assistant, colorScheme: .light, fontScale: 1, tokens: tokens)
+        )
+
+        let swiftBlock = MarkdownBlock(
+            id: 1,
+            sourceByteRange: nil,
+            kind: .codeBlock(language: "swift", code: (1...50).map { "let v\($0) = \($0)" }.joined(separator: "\n"))
+        )
+        XCTAssertNil(MessageTextDocument.foldableDiffBlock(for: swiftBlock), "普通非 diff 代码块不走 diff hunk 折叠")
+
+        let shortDiff = "@@ -1,3 +1,3 @@\n-a\n+b\n c"
+        let shortDiffBlock = MarkdownBlock(id: 2, sourceByteRange: nil, kind: .codeBlock(language: "diff", code: shortDiff))
+        XCTAssertNil(MessageTextDocument.foldableDiffBlock(for: shortDiffBlock))
+
+        let longDiff = (1...4).map { idx in
+            "@@ -\(idx),2 +\(idx),2 @@\n-old-\(idx)\n+new-\(idx)"
+        }.joined(separator: "\n")
+        let longDiffBlock = MarkdownBlock(id: 3, sourceByteRange: nil, kind: .codeBlock(language: "diff", code: longDiff))
+        let foldable = MessageTextDocument.foldableDiffBlock(for: longDiffBlock)
+        XCTAssertNotNil(foldable)
+        XCTAssertEqual(foldable?.folding.totalHunkCount, 4)
+        XCTAssertEqual(foldable?.folding.hiddenHunkCount, 1)
+
+        let collapsedDoc = MessageTextDocument.foldedDiffCodeBlock(
+            language: "diff",
+            code: longDiff,
+            isExpanded: false,
+            style: style
+        )
+        let expandedDoc = MessageTextDocument.foldedDiffCodeBlock(
+            language: "diff",
+            code: longDiff,
+            isExpanded: true,
+            style: style
+        )
+        XCTAssertTrue(collapsedDoc.folding.isFoldable)
+        XCTAssertLessThan(collapsedDoc.document.text.length, expandedDoc.document.text.length)
+        XCTAssertFalse(collapsedDoc.document.text.string.contains("+new-4"))
+        XCTAssertTrue(expandedDoc.document.text.string.contains("+new-4"))
+
+        let reasoningMessage = ConversationMessage(
+            role: .system,
+            kind: .reasoningSummary,
+            content: "thinking",
+            activityPayload: ConversationActivityPayload(category: .thinking, displayTitle: "Thinking")
+        )
+        let diffMessage = ConversationMessage(
+            role: .system,
+            kind: .fileChangeSummary,
+            content: shortDiff,
+            activityPayload: ConversationActivityPayload(category: .editFile, displayTitle: "Edit")
+        )
+        let commandMessage = ConversationMessage(
+            role: .system,
+            kind: .commandSummary,
+            content: "stdout",
+            activityPayload: ConversationActivityPayload(category: .runCommand, displayTitle: "Run")
+        )
+        XCTAssertEqual(ConversationOutputFoldingPolicy.kind(for: reasoningMessage, text: "thinking"), .reasoning)
+        XCTAssertEqual(ConversationOutputFoldingPolicy.kind(for: diffMessage, text: shortDiff), .diff)
+        XCTAssertEqual(ConversationOutputFoldingPolicy.kind(for: commandMessage, text: "stdout"), .toolOutput)
+        XCTAssertEqual(ConversationOutputFoldingPolicy.kind(for: commandMessage, text: shortDiff), .diff)
     }
 }

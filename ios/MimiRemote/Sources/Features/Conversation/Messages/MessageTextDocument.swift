@@ -31,6 +31,12 @@ struct MessageTextDocument {
         let language: String?
     }
 
+    struct FoldableDiffBlock: Equatable {
+        let blockID: Int
+        let language: String?
+        let folding: ConversationFoldedOutput
+    }
+
     let text: NSAttributedString
     let codeBlocks: [CodeBlock]
 
@@ -42,6 +48,35 @@ struct MessageTextDocument {
         var builder = MessageTextDocumentBuilder(style: style)
         builder.append(blocks)
         return Self(text: builder.text, codeBlocks: builder.codeBlocks)
+    }
+
+    static func foldableDiffBlock(for block: MarkdownBlock) -> FoldableDiffBlock? {
+        guard case .codeBlock(let language, let code) = block.kind,
+              ConversationOutputFoldingPolicy.isDiffLanguage(language)
+                  || ConversationOutputFoldingPolicy.containsUnifiedDiffHunk(code) else {
+            return nil
+        }
+        let folding = ConversationOutputFoldingPolicy.evaluate(code, kind: .diff)
+        guard folding.isFoldable else {
+            return nil
+        }
+        return FoldableDiffBlock(blockID: block.id, language: language, folding: folding)
+    }
+
+    static func foldedDiffCodeBlock(
+        language: String?,
+        code: String,
+        isExpanded: Bool,
+        style: MessageTextStyle
+    ) -> (document: Self, folding: ConversationFoldedOutput) {
+        let folding = ConversationOutputFoldingPolicy.evaluate(code, kind: .diff)
+        let displayedCode = folding.displayedText(isExpanded: isExpanded)
+        let block = MarkdownBlock(
+            id: 0,
+            sourceByteRange: nil,
+            kind: .codeBlock(language: language, code: displayedCode)
+        )
+        return (markdown([block], style: style), folding)
     }
 }
 
