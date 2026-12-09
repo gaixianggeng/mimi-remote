@@ -2191,6 +2191,158 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     }
 
     @MainActor
+    func testRefreshOwnerCancelsPreviousSelectedPageEvenWhenAdjacentWhileRetainingInWindowPrefetch() async {
+        let owner = WorkspaceSessionRefreshOwner()
+        let hostScope = HostScope(profileID: "host-a", installationID: "inst-a", generation: 1)
+        func makeKey(_ id: String, runtime: String = "codex") -> WorkspaceSessionPresentationKey {
+            WorkspaceSessionPresentationKey(
+                hostScope: hostScope,
+                workspaceID: id,
+                workspacePath: "/code/\(id)",
+                runtimeProvider: runtime
+            )
+        }
+
+        let keyPrev = makeKey("ws-1")      // 上一选中页（切到 ws-2 后仍位于 index - 1）
+        let keyNext = makeKey("ws-2")      // 独立邻页预取（切到 ws-2 后成为新选中页，应保留并复用）
+        let keyOut = makeKey("ws-0")       // 离开 [index-1, index+1] 窗口的旧邻页预取（应取消）
+        let keyOtherRuntime = makeKey("ws-2", runtime: "claude") // 不同 runtime 的预取（应取消）
+
+        var cancelledByID: [String: Bool] = [:]
+        var executionCounts: [WorkspaceSessionPresentationKey: Int] = [:]
+        let allStarted = expectation(description: "all four tasks started")
+        allStarted.expectedFulfillmentCount = 4
+
+        final class GateBox: @unchecked Sendable {
+            var release = false
+        }
+        let gate = GateBox()
+
+        func launch(
+            key: WorkspaceSessionPresentationKey,
+            kind: WorkspaceSessionRefreshOwner.RefreshKind,
+            label: String
+        ) -> Task<Void, Never> {
+            Task { @MainActor in
+                await owner.refresh(key: key, kind: kind, reuseInFlight: true) {
+                    executionCounts[key, default: 0] += 1
+                    allStarted.fulfill()
+                    while !gate.release && !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                    cancelledByID[label] = Task.isCancelled
+                }
+            }
+        }
+
+        let tPrev = launch(key: keyPrev, kind: .selectedPage, label: "prev-selected")
+        let tNext = launch(key: keyNext, kind: .neighborPrefetch, label: "next-prefetch")
+        let tOut = launch(key: keyOut, kind: .neighborPrefetch, label: "out-prefetch")
+        let tOtherRuntime = launch(key: keyOtherRuntime, kind: .neighborPrefetch, label: "other-runtime-prefetch")
+        await fulfillment(of: [allStarted], timeout: 2.0)
+
+        // 从 ws-1 切到 ws-2：即使 ws-1 处于新选中页邻域 [index-1, index+1] 内，上一选中页刷新也必须被取消。
+        let cancelledKeys = owner.cancelForSelectionChange(
+            previousWorkspaceID: "ws-1",
+            retainingPrefetchKeys: [keyNext, makeKey("ws-3")]
+        )
+        let cancelledSet = Set(cancelledKeys)
+        XCTAssertTrue(cancelledSet.contains(keyPrev), "上一选中页刷新绝不可按邻域距离保留")
+        XCTAssertTrue(cancelledSet.contains(keyOut), "离开窗口的旧邻页预取必须取消")
+        XCTAssertTrue(cancelledSet.contains(keyOtherRuntime), "不同 runtime 的预取必须取消")
+        XCTAssertFalse(cancelledSet.contains(keyNext), "新选中页命中的独立邻页预取应保留在途")
+
+        await tPrev.value
+        await tOut.value
+        await tOtherRuntime.value
+        XCTAssertEqual(cancelledByID["prev-selected"], true)
+        XCTAssertEqual(cancelledByID["out-prefetch"], true)
+        XCTAssertEqual(cancelledByID["other-runtime-prefetch"], true)
+
+        // 新选中页 ws-2 发起非强刷同 key 请求：应复用在途预取而不重复启动，并升级为 .selectedPage。
+        let reusedWaiter = Task { @MainActor in
+            await owner.refresh(key: keyNext, kind: .selectedPage, reuseInFlight: true) {
+                executionCounts[keyNext, default: 0] += 1
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(executionCounts[keyNext], 1, "同 key 非强刷必须复用在途任务，不得重复启动")
+
+        // 随后用户再次从 ws-2 切走至 ws-3：已升级为 .selectedPage 的 ws-2 必须被取消（即使 ws-2 在 ws-3 邻域内）。
+        let secondCancelled = owner.cancelForSelectionChange(
+            previousWorkspaceID: "ws-2",
+            retainingPrefetchKeys: [keyNext, makeKey("ws-3")]
+        )
+        XCTAssertEqual(secondCancelled, [keyNext], "升级为选中页后的任务在再次切页时必须被取消")
+        gate.release = true
+        await tNext.value
+        await reusedWaiter.value
+        XCTAssertEqual(cancelledByID["next-prefetch"], true)
+    }
+
+    @MainActor
+    func testRefreshOwnerManualForceRestartReplacesInFlightAndDeactivateCancelsAll() async {
+        let owner = WorkspaceSessionRefreshOwner()
+        let hostScope = HostScope(profileID: "host-a", installationID: "inst-a", generation: 1)
+        let key = WorkspaceSessionPresentationKey(
+            hostScope: hostScope,
+            workspaceID: "ws-1",
+            workspacePath: "/code/ws-1",
+            runtimeProvider: "codex"
+        )
+        let prefetchKey = WorkspaceSessionPresentationKey(
+            hostScope: hostScope,
+            workspaceID: "ws-2",
+            workspacePath: "/code/ws-2",
+            runtimeProvider: "codex"
+        )
+
+        let firstStarted = expectation(description: "first refresh started")
+        var firstWasCancelled = false
+        let firstTask = Task { @MainActor in
+            await owner.refresh(key: key, kind: .selectedPage, reuseInFlight: true) {
+                firstStarted.fulfill()
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                firstWasCancelled = true
+            }
+        }
+        await fulfillment(of: [firstStarted], timeout: 2.0)
+
+        // 手动强刷（reuseInFlight: false, allowsCancelledWaiter: true）必须取消并替换在途任务。
+        var secondExecuted = false
+        await owner.refresh(
+            key: key,
+            kind: .selectedPage,
+            reuseInFlight: false,
+            allowsCancelledWaiter: true
+        ) {
+            secondExecuted = true
+        }
+        await firstTask.value
+        XCTAssertTrue(firstWasCancelled, "手动强刷应取消同 key 旧任务")
+        XCTAssertTrue(secondExecuted, "手动强刷应执行新请求")
+
+        // 离开页面 deactivate() 必须彻底取消独立邻页预取。
+        let prefetchStarted = expectation(description: "prefetch started")
+        var prefetchCancelled = false
+        let prefetchTask = Task { @MainActor in
+            await owner.refresh(key: prefetchKey, kind: .neighborPrefetch, reuseInFlight: true) {
+                prefetchStarted.fulfill()
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                prefetchCancelled = true
+            }
+        }
+        await fulfillment(of: [prefetchStarted], timeout: 2.0)
+        owner.deactivate()
+        await prefetchTask.value
+        XCTAssertTrue(prefetchCancelled, "页面离开时邻页预取也必须彻底取消")
+    }
+
+    @MainActor
     private func waitUntil(
         timeout: Duration,
         pollInterval: Duration = .milliseconds(25),
