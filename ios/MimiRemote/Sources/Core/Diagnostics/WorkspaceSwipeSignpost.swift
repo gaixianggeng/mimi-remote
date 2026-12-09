@@ -981,9 +981,11 @@ enum WorkspaceSwipeSignpost {
     }
 
     /// 原子结束在途 RPC 区间（`outcome=transport_cancelled`）并记录传输取消事件：
-    /// 在 `#if DEBUG` 下借助 `endInterval` 的单次锁与 `seenTokenIDs` / `activeTokens` 校验，
-    /// 同时累加 `rpcTransportCancelledCount` 与 `transport` 取消事件计数，避免旧请求跨越 `resetCounters()`
-    /// 留下孤立的 `cancelTransportCount`；重复结束受 `claimEnd()` 幂等拦截。
+    /// - `token == nil`（请求开始时观测关闭）：委托 `recordCancel(layer: .transport, ...)` 按当前开关与上下文发出/计数独立事件；
+    /// - `token != nil` 首次结束：结束系统 interval；`#if DEBUG` 下于单次锁内按 `seenTokenIDs` / `activeTokens` 校验，
+    ///   仅当 token 仍属于当前计数轮时同时累加 `rpcTransportCancelledCount` 与 `transport` 取消事件计数；
+    ///   系统 `workspace_session_cancel` 事件与计数轮有效性解耦，在 `signposter.isEnabled` 时照常关联原 `signpostID` 发出；
+    /// - `token != nil` 重复结束：由 `claimEnd()` 拦截，完全静默。
     static func recordTransportCancelEndingRPC(
         token: IntervalToken?,
         mode: BrowseMode? = nil,
@@ -991,7 +993,16 @@ enum WorkspaceSwipeSignpost {
         runtime: String? = nil,
         cause: CancelCause
     ) {
-        guard let token else { return }
+        guard let token else {
+            recordCancel(
+                layer: .transport,
+                mode: mode,
+                workspaceID: workspaceID,
+                runtime: runtime,
+                cause: cause
+            )
+            return
+        }
         let inherited = rpcContext
         let resolvedMode = mode ?? token.mode ?? inherited?.mode ?? .background
         let resolvedWorkspaceID = workspaceID ?? inherited?.workspaceID ?? ""
@@ -999,7 +1010,7 @@ enum WorkspaceSwipeSignpost {
             ?? (token.runtime?.isEmpty == false ? token.runtime : nil)
             ?? inherited?.runtime
             ?? "unknown"
-        let didEnd = endInterval(
+        let isFirstEnd = endInterval(
             token,
             workspaceID: "",
             publicMetadata: "outcome=\(RPCOutcome.transportCancelled.rawValue)"
@@ -1009,7 +1020,7 @@ enum WorkspaceSwipeSignpost {
             applyCancelCounter(to: &snapshot, layer: .transport, mode: resolvedMode, cause: cause)
 #endif
         }
-        guard didEnd else { return }
+        guard isFirstEnd else { return }
         emitCancelEvent(
             layer: .transport,
             mode: resolvedMode,
@@ -1265,6 +1276,7 @@ enum WorkspaceSwipeSignpost {
         )
     }
 
+    /// 返回值仅表示本次是否通过 `claimEnd()` 完成了该 token 的首次结束（与 DEBUG 计数轮有效性解耦）。
     @discardableResult
     private static func endInterval(
         _ token: IntervalToken,
@@ -1284,17 +1296,16 @@ enum WorkspaceSwipeSignpost {
             let elapsedMs: Double = token.beginUptimeNanoseconds > 0 && endUptimeNanoseconds >= token.beginUptimeNanoseconds
                 ? Double(endUptimeNanoseconds - token.beginUptimeNanoseconds) / 1_000_000.0
                 : 0
-            return storage.withLock { store in
+            storage.withLock { store in
                 guard store.seenTokenIDs.contains(token.tokenID),
                       store.activeTokens.removeValue(forKey: token.tokenID) != nil else {
-                    return false
+                    return
                 }
                 store.snapshot.intervalEndCount &+= 1
                 if token.beginUptimeNanoseconds > 0 {
                     store.intervalDurationsMsByKind[token.kind, default: []].append(elapsedMs)
                 }
                 mutateCounter?(&store.snapshot)
-                return true
             }
         }
 #else

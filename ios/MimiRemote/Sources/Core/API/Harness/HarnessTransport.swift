@@ -243,13 +243,14 @@ final class URLSessionHarnessRPCTransport: HarnessRPCTransport {
         } catch let urlError as URLError {
             if isSessionListRPC, urlError.code == .cancelled {
                 rpcOutcome = .transportCancelled
-                // 与 `defer { endRPC(...) }` 共用 `claimEnd()` 幂等守卫，在单次 token 校验锁内同时写入两项计数。
+                // 与 `defer { endRPC(...) }` 共用 `claimEnd()` 幂等守卫，在单次 token 校验锁内同时写入两项计数；
+                // 取消原因统一按调用方 `Task.isCancelled` 归类，不随底层错误包装类型变化。
                 WorkspaceSwipeSignpost.recordTransportCancelEndingRPC(
                     token: rpcToken,
                     mode: rpcContext?.mode,
                     workspaceID: rpcContext?.workspaceID,
                     runtime: rpcContext?.runtime ?? "deepseek",
-                    cause: .transportAborted
+                    cause: Task.isCancelled ? .requestCancelled : .transportAborted
                 )
             }
             throw Self.mapped(urlError)
@@ -261,7 +262,7 @@ final class URLSessionHarnessRPCTransport: HarnessRPCTransport {
                     mode: rpcContext?.mode,
                     workspaceID: rpcContext?.workspaceID,
                     runtime: rpcContext?.runtime ?? "deepseek",
-                    cause: .requestCancelled
+                    cause: Task.isCancelled ? .requestCancelled : .transportAborted
                 )
             }
             throw HarnessTransportError.server(status: 0, message: "\(error)")

@@ -732,6 +732,22 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
         XCTAssertEqual(snap.rpcTransportCancelledCount, 1)
         XCTAssertEqual(snap.intervalBeginCount, snap.intervalEndCount)
         XCTAssertEqual(snap.activeIntervalCount, 0)
+
+        // 4) beginRPC 时观测关闭产生 nil token，取消时观测已开启 -> 回退 recordCancel 记录独立传输取消事件。
+        WorkspaceSwipeSignpost.resetCounters()
+        WorkspaceSwipeSignpost.recordTransportCancelEndingRPC(
+            token: nil,
+            mode: .single,
+            workspaceID: "ws-nil-token",
+            runtime: "codex",
+            cause: .transportAborted
+        )
+        let nilTokenSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(nilTokenSnap.cancelTransportCount, 1)
+        XCTAssertEqual(nilTokenSnap.cancelTransportSingleCount, 1)
+        XCTAssertEqual(nilTokenSnap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.transportAborted.rawValue], 1)
+        XCTAssertEqual(nilTokenSnap.rpcTransportCancelledCount, 0)
+        XCTAssertEqual(nilTokenSnap.activeIntervalCount, 0)
     }
 
     func testHarnessPreCancelledTaskStillCountsSentAndAttributesTransport() async throws {
@@ -781,6 +797,8 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
         XCTAssertEqual(snap.cancelTransportAllCount, 1)
         XCTAssertEqual(snap.cancelPageTaskCount, 0, "不得再标为 page_task/cancelled_before_send")
         XCTAssertNil(snap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.cancelledBeforeSend.rawValue])
+        XCTAssertEqual(snap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.requestCancelled.rawValue], 1, "调用方 Task 已取消时应统一标为 request_cancelled")
+        XCTAssertNil(snap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.transportAborted.rawValue], "调用方 Task 已取消时不得标为 transport_aborted")
         XCTAssertEqual(snap.rpcTransportCancelledCount, 1)
         XCTAssertEqual(snap.rpcErrorCount, 0)
         XCTAssertEqual(snap.activeIntervalCount, 0)
@@ -847,6 +865,8 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
         XCTAssertNil(partialSnap.logicalRefreshOutcomeCounts["ok"], "不得忽略单路取消直接记 ok")
         XCTAssertEqual(partialSnap.cancelTransportCount, 1, "Harness 底层传输取消应记 transport 1 次")
         XCTAssertEqual(partialSnap.cancelTransportAllCount, 1)
+        XCTAssertEqual(partialSnap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.transportAborted.rawValue], 1, "页面任务未取消时 Harness 传输取消应标为 transport_aborted")
+        XCTAssertNil(partialSnap.cancelByCause[WorkspaceSwipeSignpost.CancelCause.requestCancelled.rawValue])
         XCTAssertEqual(partialSnap.rpcTransportCancelledCount, 1)
         XCTAssertEqual(partialSnap.cancelPageTaskCount, 0, "页面任务活跃且范围未变时不得误报 page_task")
         XCTAssertEqual(partialSnap.cancelPageTaskAllCount, 0)
