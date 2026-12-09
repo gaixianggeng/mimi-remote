@@ -2116,7 +2116,7 @@ extension SessionStore {
         if loadedSessionWorkspaceIDs != preferences.sessionWorkspaceIDs {
             saveSessionListPreferences()
         }
-        rebuildSessionIndexes()
+        rebuildSessionIndexes(trigger: "preferences_reload")
     }
 
     func saveSessionListPreferences() {

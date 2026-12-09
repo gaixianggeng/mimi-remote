@@ -3794,10 +3794,10 @@ extension SessionStore {
         setSidebarProjectsIfChanged(recentWorkspaces.map(\.project))
     }
 
-    func rebuildSessionIndexes() {
+    func rebuildSessionIndexes(trigger: String = "sessions_did_set") {
         let rebuildToken = WorkspaceSwipeSignpost.beginIndexRebuild(
             sessionCount: sessions.count,
-            trigger: "sessions_did_set"
+            trigger: trigger
         )
         defer { WorkspaceSwipeSignpost.end(rebuildToken) }
         var byID: [SessionID: AgentSession] = [:]

@@ -481,7 +481,7 @@ extension SessionStore {
             setStatusMessage(L10n.format("ui.pinned_value", session.title))
         }
         saveSessionListPreferences()
-        rebuildSessionIndexes()
+        rebuildSessionIndexes(trigger: "pin_toggle")
     }
 
     func toggleSessionArchived(_ session: AgentSession) {
@@ -665,7 +665,7 @@ extension SessionStore {
         if persist {
             saveSessionListPreferences()
         }
-        rebuildSessionIndexes()
+        rebuildSessionIndexes(trigger: "archive_preference_apply")
     }
 
     private func canApplySessionArchiveMutation(

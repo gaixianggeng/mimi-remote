@@ -225,8 +225,8 @@ final class URLSessionHarnessRPCTransport: HarnessRPCTransport {
 
         let isSessionListRPC = request.method == HarnessWireMethod.sessionList
         let rpcContext = isSessionListRPC ? WorkspaceSwipeSignpost.rpcContext : nil
-        let cancelledBeforeSend = isSessionListRPC && Task.isCancelled
-        let rpcToken: WorkspaceSwipeSignpost.IntervalToken? = (isSessionListRPC && !cancelledBeforeSend)
+        // 按 `URLSession.data(for:)` 真实调用边界计数与归因，不以 `Task.isCancelled` 跳过实发统计。
+        let rpcToken: WorkspaceSwipeSignpost.IntervalToken? = isSessionListRPC
             ? WorkspaceSwipeSignpost.beginRPC(
                 method: request.method,
                 context: rpcContext,
@@ -244,11 +244,11 @@ final class URLSessionHarnessRPCTransport: HarnessRPCTransport {
             if isSessionListRPC, urlError.code == .cancelled {
                 rpcOutcome = .transportCancelled
                 WorkspaceSwipeSignpost.recordCancel(
-                    layer: cancelledBeforeSend ? .pageTask : .transport,
+                    layer: .transport,
                     mode: rpcContext?.mode,
                     workspaceID: rpcContext?.workspaceID,
                     runtime: rpcContext?.runtime ?? "deepseek",
-                    cause: cancelledBeforeSend ? .cancelledBeforeSend : .transportAborted
+                    cause: .transportAborted
                 )
             }
             throw Self.mapped(urlError)
@@ -256,11 +256,11 @@ final class URLSessionHarnessRPCTransport: HarnessRPCTransport {
             if isSessionListRPC, error is CancellationError {
                 rpcOutcome = .transportCancelled
                 WorkspaceSwipeSignpost.recordCancel(
-                    layer: cancelledBeforeSend ? .pageTask : .transport,
+                    layer: .transport,
                     mode: rpcContext?.mode,
                     workspaceID: rpcContext?.workspaceID,
                     runtime: rpcContext?.runtime ?? "deepseek",
-                    cause: cancelledBeforeSend ? .cancelledBeforeSend : .requestCancelled
+                    cause: .requestCancelled
                 )
             }
             throw HarnessTransportError.server(status: 0, message: "\(error)")

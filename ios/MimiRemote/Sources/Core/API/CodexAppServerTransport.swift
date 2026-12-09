@@ -716,11 +716,8 @@ actor CodexAppServerConnection {
         context: WorkspaceSwipeSignpost.RPCContext?,
         cancellationError: Error
     ) {
-        guard WorkspaceSwipeSignpost.recordDeferredRPCOutcome(token, outcome: .transportCancelled) else {
-            return
-        }
-        WorkspaceSwipeSignpost.recordCancel(
-            layer: .transport,
+        WorkspaceSwipeSignpost.recordDeferredTransportCancel(
+            token: token,
             mode: context?.mode,
             workspaceID: context?.workspaceID,
             runtime: context?.runtime ?? "unknown",

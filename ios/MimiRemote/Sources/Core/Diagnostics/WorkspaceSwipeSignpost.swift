@@ -193,6 +193,7 @@ enum WorkspaceSwipeSignpost {
         let mode: BrowseMode?
         let runtime: String?
         private let ended = OSAllocatedUnfairLock(initialState: false)
+        private let deferredOutcomeRecorded = OSAllocatedUnfairLock(initialState: false)
 
         init(
             tokenID: UInt64,
@@ -219,6 +220,15 @@ enum WorkspaceSwipeSignpost {
             ended.withLock { alreadyEnded in
                 guard !alreadyEnded else { return false }
                 alreadyEnded = true
+                return true
+            }
+        }
+
+        /// 原子声明延迟 RPC 最终结果记账所有权；防止同一 token 重复补记计数或重复发出关联事件。
+        func claimDeferredOutcome() -> Bool {
+            deferredOutcomeRecorded.withLock { alreadyRecorded in
+                guard !alreadyRecorded else { return false }
+                alreadyRecorded = true
                 return true
             }
         }
@@ -978,28 +988,73 @@ enum WorkspaceSwipeSignpost {
         endInterval(token, workspaceID: "", publicMetadata: "outcome=pending_send_result")
     }
 
-    /// 为已通过 `endRPCDeferringOutcome` 结束区间的 RPC 补记一次最终结果计数（不再次结束区间）。
-    /// 返回 `false` 表示 token 为空或 DEBUG 计数器期间已重置，调用方应跳过关联 `recordCancel`。
+    /// 为已通过 `endRPCDeferringOutcome` 结束区间的 RPC 补记一次最终结果（不再次结束区间），
+    /// 并复用原 RPC 区间的 `signpostID` 发出 `workspace_session_rpc_final` 事件以便 Instruments 关联。
+    /// 返回 `false` 表示 token 为空、已补记过，或 DEBUG 计数器期间已重置。
     @discardableResult
     static func recordDeferredRPCOutcome(_ token: IntervalToken?, outcome: RPCOutcome) -> Bool {
-        guard let token else { return false }
+        guard let token, token.claimDeferredOutcome() else { return false }
 #if DEBUG
-        guard token.tracksCounter else { return true }
-        return storage.withLock { store in
-            guard store.seenTokenIDs.contains(token.tokenID) else { return false }
-            switch outcome {
-            case .ok: break
-            case .rateLimited: store.snapshot.rpcRateLimitedCount &+= 1
-            case .localWaitCancelled: store.snapshot.rpcLocalWaitCancelledCount &+= 1
-            case .transportCancelled: store.snapshot.rpcTransportCancelledCount &+= 1
-            case .err: store.snapshot.rpcErrorCount &+= 1
+        if token.tracksCounter {
+            let valid = storage.withLock { store -> Bool in
+                guard store.seenTokenIDs.contains(token.tokenID) else { return false }
+                switch outcome {
+                case .ok: break
+                case .rateLimited: store.snapshot.rpcRateLimitedCount &+= 1
+                case .localWaitCancelled: store.snapshot.rpcLocalWaitCancelledCount &+= 1
+                case .transportCancelled: store.snapshot.rpcTransportCancelledCount &+= 1
+                case .err: store.snapshot.rpcErrorCount &+= 1
+                }
+                return true
             }
-            return true
+            guard valid else { return false }
         }
-#else
-        _ = outcome
-        return true
 #endif
+        emitDeferredRPCFinalEvent(token: token, outcome: outcome)
+        return true
+    }
+
+    /// 为已通过 `endRPCDeferringOutcome` 结束区间的 RPC 原子补记延迟传输取消：
+    /// 在同一次锁内校验 `seenTokenIDs` 并同时累加 RPC 取消结果计数与 `transport` 取消事件计数，
+    /// 避免跨越 `resetCounters()` 出现孤立计数；随后复用原 RPC 的 `signpostID` 发出
+    /// `workspace_session_rpc_final` 与 `workspace_session_cancel` 事件。
+    @discardableResult
+    static func recordDeferredTransportCancel(
+        token: IntervalToken?,
+        mode: BrowseMode? = nil,
+        workspaceID: String? = nil,
+        runtime: String? = nil,
+        cause: CancelCause
+    ) -> Bool {
+        guard let token, token.claimDeferredOutcome() else { return false }
+        let inherited = rpcContext
+        let resolvedMode = mode ?? token.mode ?? inherited?.mode ?? .background
+        let resolvedWorkspaceID = workspaceID ?? inherited?.workspaceID ?? ""
+        let resolvedRuntime = (runtime?.isEmpty == false ? runtime : nil)
+            ?? (token.runtime?.isEmpty == false ? token.runtime : nil)
+            ?? inherited?.runtime
+            ?? "unknown"
+#if DEBUG
+        if token.tracksCounter {
+            let valid = storage.withLock { store -> Bool in
+                guard store.seenTokenIDs.contains(token.tokenID) else { return false }
+                store.snapshot.rpcTransportCancelledCount &+= 1
+                applyCancelCounter(to: &store.snapshot, layer: .transport, mode: resolvedMode, cause: cause)
+                return true
+            }
+            guard valid else { return false }
+        }
+#endif
+        emitDeferredRPCFinalEvent(token: token, outcome: .transportCancelled)
+        emitCancelEvent(
+            layer: .transport,
+            mode: resolvedMode,
+            workspaceID: resolvedWorkspaceID,
+            runtime: resolvedRuntime,
+            cause: cause,
+            correlatedWith: token
+        )
+        return true
     }
 
     /// 记录三类取消**事件**（`page_task` / `local_wait` / `transport`，非去重任务数），覆盖单运行时与「全部」模式。
@@ -1009,7 +1064,8 @@ enum WorkspaceSwipeSignpost {
         mode: BrowseMode? = nil,
         workspaceID: String? = nil,
         runtime: String? = nil,
-        cause: CancelCause
+        cause: CancelCause,
+        correlatedWith token: IntervalToken? = nil
     ) {
         let emitSignpost = signposter.isEnabled
         let count = isCountersEnabled
@@ -1021,38 +1077,89 @@ enum WorkspaceSwipeSignpost {
 #if DEBUG
         if count {
             storage.withLock { state in
-                state.snapshot.cancelByCause[cause.rawValue, default: 0] &+= 1
-                switch layer {
-                case .pageTask:
-                    state.snapshot.cancelPageTaskCount &+= 1
-                    if resolvedMode == .single { state.snapshot.cancelPageTaskSingleCount &+= 1 }
-                    if resolvedMode == .all { state.snapshot.cancelPageTaskAllCount &+= 1 }
-                case .localWait:
-                    state.snapshot.cancelLocalWaitCount &+= 1
-                    if resolvedMode == .single { state.snapshot.cancelLocalWaitSingleCount &+= 1 }
-                    if resolvedMode == .all { state.snapshot.cancelLocalWaitAllCount &+= 1 }
-                case .transport:
-                    state.snapshot.cancelTransportCount &+= 1
-                    if resolvedMode == .single { state.snapshot.cancelTransportSingleCount &+= 1 }
-                    if resolvedMode == .all { state.snapshot.cancelTransportAllCount &+= 1 }
-                }
+                applyCancelCounter(to: &state.snapshot, layer: layer, mode: resolvedMode, cause: cause)
             }
         }
 #endif
         guard emitSignpost else { return }
-        let id = signposter.makeSignpostID()
-        let meta = "layer=\(layer.rawValue) mode=\(resolvedMode.rawValue) runtime=\(resolvedRuntime) cause=\(cause.rawValue)"
+        emitCancelEvent(
+            layer: layer,
+            mode: resolvedMode,
+            workspaceID: resolvedWorkspaceID,
+            runtime: resolvedRuntime,
+            cause: cause,
+            correlatedWith: token
+        )
+    }
+
+#if DEBUG
+    private static func applyCancelCounter(
+        to snapshot: inout Snapshot,
+        layer: CancelLayer,
+        mode: BrowseMode,
+        cause: CancelCause
+    ) {
+        snapshot.cancelByCause[cause.rawValue, default: 0] &+= 1
+        switch layer {
+        case .pageTask:
+            snapshot.cancelPageTaskCount &+= 1
+            if mode == .single { snapshot.cancelPageTaskSingleCount &+= 1 }
+            if mode == .all { snapshot.cancelPageTaskAllCount &+= 1 }
+        case .localWait:
+            snapshot.cancelLocalWaitCount &+= 1
+            if mode == .single { snapshot.cancelLocalWaitSingleCount &+= 1 }
+            if mode == .all { snapshot.cancelLocalWaitAllCount &+= 1 }
+        case .transport:
+            snapshot.cancelTransportCount &+= 1
+            if mode == .single { snapshot.cancelTransportSingleCount &+= 1 }
+            if mode == .all { snapshot.cancelTransportAllCount &+= 1 }
+        }
+    }
+#endif
+
+    private static func resolveSignpostID(correlatedWith token: IntervalToken?) -> OSSignpostID {
+        if let signpostID = token?.signpostID, signpostID != .null, signpostID != .invalid {
+            return signpostID
+        }
+        return signposter.makeSignpostID()
+    }
+
+    private static func emitDeferredRPCFinalEvent(token: IntervalToken, outcome: RPCOutcome) {
+        guard signposter.isEnabled,
+              token.signpostID != .null,
+              token.signpostID != .invalid else { return }
+        let mode = (token.mode ?? .background).rawValue
+        let runtime = (token.runtime?.isEmpty == false ? token.runtime : nil) ?? "unknown"
+        let meta = "outcome=\(outcome.rawValue) runtime=\(runtime) mode=\(mode)"
+        signposter.emitEvent(
+            "workspace_session_rpc_final",
+            id: token.signpostID,
+            "\(meta, privacy: .public)"
+        )
+    }
+
+    private static func emitCancelEvent(
+        layer: CancelLayer,
+        mode: BrowseMode,
+        workspaceID: String,
+        runtime: String,
+        cause: CancelCause,
+        correlatedWith token: IntervalToken?
+    ) {
+        guard signposter.isEnabled else { return }
+        let id = resolveSignpostID(correlatedWith: token)
+        let meta = "layer=\(layer.rawValue) mode=\(mode.rawValue) runtime=\(runtime) cause=\(cause.rawValue)"
 #if DEBUG
         signposter.emitEvent(
             "workspace_session_cancel",
             id: id,
-            "workspaceID=\(resolvedWorkspaceID, privacy: .public) \(meta, privacy: .public)"
+            "workspaceID=\(workspaceID, privacy: .public) \(meta, privacy: .public)"
         )
 #else
         signposter.emitEvent(
             "workspace_session_cancel",
             id: id,
-            "workspaceID=\(resolvedWorkspaceID, privacy: .private) \(meta, privacy: .public)"
+            "workspaceID=\(workspaceID, privacy: .private) \(meta, privacy: .public)"
         )
 #endif
     }
