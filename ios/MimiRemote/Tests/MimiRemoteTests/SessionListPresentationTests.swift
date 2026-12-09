@@ -1185,6 +1185,45 @@ final class SessionListPresentationTests: XCTestCase {
         )
     }
 
+    func testDirectoryTailHandlesMultipleSlashesEmptyAndUnicodePaths() {
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "multi-root", project: "Fallback", dir: "///")
+            ),
+            "///"
+        )
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "whitespace", project: "   ", dir: " \n ")
+            ),
+            ""
+        )
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "nested-slashes", project: "Fallback", dir: "/Users/me//nested///app///")
+            ),
+            "app"
+        )
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "unicode-path", project: "Fallback", dir: "/Users/me/工作区/café-🚀///")
+            ),
+            "café-🚀"
+        )
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "unicode-combining", project: "Fallback", dir: "/Users/me/cafe\u{0301}//")
+            ),
+            "cafe\u{0301}"
+        )
+        XCTAssertEqual(
+            SessionListPresentation.directoryTail(
+                for: makeSession(id: "single-unicode", project: "", dir: "单目录///")
+            ),
+            "单目录"
+        )
+    }
+
     func testTableDensityFallsBackAtAccessibilitySizes() {
         XCTAssertEqual(
             SessionIndexRowDensity.resolved(prefersTable: true, dynamicTypeSize: .large),
