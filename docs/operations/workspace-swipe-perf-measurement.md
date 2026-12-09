@@ -138,7 +138,7 @@ bash ./scripts/test-workspace-swipe-perf.sh ui \
 
 | 路径 | 提交 SHA | 设备 / 系统版本 | 界面风格 / 图标风格 | Reduce Motion / Transparency | 总 `sessions` 数 `M` / child 占比 |
 | --- | --- | --- | --- | --- | --- |
-| 模拟器 Debug（E1–E3） | `e237dc4c`（数据采集提交；其后到当前 head 只改了观测页索引、RPC 观测模式归类（后台目录索引归 `background`）、Debug 性能夹具启动判断（去掉环境变量入口）、Codex 底层传输取消与连接中止收口的观测归因、「全部」模式取消归因（`page_task` 判定与成功加单路取消记 `partial`）、单运行时刷新结果标签（校验通过后才记 `ok`）、Harness 实发计数与取消归因改按 `URLSession.data(for:)` 调用边界、Codex 连接先收口后延迟结果的 signpost 关联事件（`workspace_session_rpc_final`）、「重新加载」按钮的观测原因 `manual`（`WorkspaceRootView` / `WorkspaceDetailView` 仅改了该观测参数）、索引重建触发来源标签、选择来源标签与高频埋点的 Debug 限定、测试与文档说明，UI 性能测试代码未变） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 个工作区；每工作区、每运行时默认 30 条根会话（离线合成夹具；热页会预填多个运行时的会话；子会话前缀默认关闭，需另加 `--debug-perf-child-dense` 才混入） |
+| 模拟器 Debug（E1–E3） | `e237dc4c`（数据采集提交；其后到当前 head 只改了观测页索引、RPC 观测模式归类（后台目录索引归 `background`）、Debug 性能夹具启动判断（去掉环境变量入口）、Codex 底层传输取消与连接中止收口的观测归因、「全部」模式取消归因（`page_task` 判定与成功加单路取消记 `partial`）、单运行时刷新结果标签（校验通过后才记 `ok`）、Harness 实发计数与取消归因改按 `URLSession.data(for:)` 调用边界、Codex 连接先收口后延迟结果的 signpost 关联事件（`workspace_session_rpc_final`）、「重新加载」按钮的观测原因 `manual`（`WorkspaceRootView` / `WorkspaceDetailView` 仅改了该观测参数）、索引重建触发来源标签、普通传输取消跨计数重置的孤立计数修正、选择来源标签与高频埋点的 Debug 限定、测试与文档说明，UI 性能测试代码未变） | `iPad Pro 13-inch (M5)` Simulator / iOS 27.2 (24B5084k) | 模拟器默认设置（未调整） | 默认（未开启） | 12 个工作区；每工作区、每运行时默认 30 条根会话（离线合成夹具；热页会预填多个运行时的会话；子会话前缀默认关闭，需另加 `--debug-perf-child-dense` 才混入） |
 | 真机 120Hz Release（A–C） | `待真机` | `待真机` | `待真机` | `待真机` | `待真机` |
 
 ### 6.2 模拟器 Debug 离线回归基线（M5，E1–E3 必测回填，非真机 GPU/发热口径）
