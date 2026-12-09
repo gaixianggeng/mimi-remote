@@ -296,7 +296,9 @@ struct WorkspaceRootView: View {
     @ScaledMetric(relativeTo: .title3) private var emptyTitleSize: CGFloat = 20
     @StateObject private var appearanceStore: WorkspaceAppearanceStore
     @State private var pagerTransitionState = WorkspacePagerTransitionState()
-    @StateObject private var mergedCoordinator = WorkspaceMergedSessionCoordinator()
+    /// 非发布持有：由各 `WorkspaceMergedDetailPageView` 按 `WorkspaceMergedPresentationKey` 逐页订阅，
+    /// 避免单页刷新时令 `WorkspaceRootView.body` 与其他已挂载页面连带失效。
+    @State private var mergedCoordinator = WorkspaceMergedSessionCoordinator()
 
     let onStartSession: (AgentProject, WorkspaceSessionRuntimeChoice) -> Void
     let onOpenSession: (AgentSession) -> Void
