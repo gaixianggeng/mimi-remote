@@ -17,6 +17,14 @@ struct DiffPanelView: View {
             workspacePath: workspacePath
         )
     }
+
+    static var nonGitRepositoryEmptyStateText: String {
+        L10n.text("ui.the_current_workspace_is_not_a_git_repository")
+    }
+
+    static func nonGitRepositoryEmptyStateText(language: AppLanguage) -> String {
+        L10n.text("ui.the_current_workspace_is_not_a_git_repository", language: language)
+    }
 }
 
 private struct DiffPanelContentView: View {
@@ -105,7 +113,7 @@ private struct DiffPanelContentView: View {
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
         }
-        .task(id: gitPath) {
+        .task(id: gitInspectionTaskKey) {
             commitMessage = ""
             lastGeneratedCommitMessage = ""
             guard let gitPath else { return }
@@ -209,9 +217,10 @@ private struct DiffPanelContentView: View {
 
             if let status = gitStatus {
                 if !status.isRepository {
-                    ContentUnavailableView(L10n.text("ui.the_current_workspace_is_not_a_git_repository"), systemImage: "folder")
+                    ContentUnavailableView(DiffPanelView.nonGitRepositoryEmptyStateText, systemImage: "folder")
                         .font(themeStore.uiFont(.caption))
                         .padding(.top, 48)
+                        .accessibilityIdentifier("diffPanel.notGitRepository")
                 } else {
                     InspectorSummaryCard(
                         symbolName: "checklist",
@@ -584,6 +593,18 @@ private struct DiffPanelContentView: View {
             commitMessage = next
         }
         lastGeneratedCommitMessage = next
+    }
+
+    private struct GitInspectionTaskKey: Equatable {
+        let hostScope: HostScope
+        let path: String?
+    }
+
+    private var gitInspectionTaskKey: GitInspectionTaskKey {
+        GitInspectionTaskKey(
+            hostScope: sessionStore.appStore.activeHostScope,
+            path: gitPath
+        )
     }
 
     private var gitPath: String? {

@@ -60,9 +60,6 @@ struct WorkspaceProjectChip: View {
     let iconStyle: WorkspaceIconStyle
     let displayedIcon: WorkspaceProjectIconContent
     let allProjectIDs: [String]
-    /// 胶囊本身不再展示 Git 摘要；直接观察 WorkspaceGitStore 决定“Git 变更”菜单项是否可用，
-    /// 不再通过 SessionStore 广播牵连整个工作区与详情页重算。
-    @ObservedObject var gitStore: WorkspaceGitStore
     let isUnavailable: Bool
     let isSelected: Bool
     /// 距选中项的档数。只用来做透明度和图标微缩的衰减，不改变行高——
@@ -194,7 +191,6 @@ struct WorkspaceProjectChip: View {
         Button(action: onOpenGitChanges) {
             Label(L10n.text("ui.git_changes"), systemImage: "doc.text.magnifyingglass")
         }
-        .disabled(gitStore.workspaceGitSummaryByPath[project.path]?.isRepository == false)
         .accessibilityIdentifier("workspace.card.git.\(project.id)")
 
         if allowsCustomization {

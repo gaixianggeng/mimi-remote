@@ -243,24 +243,22 @@ final class WorkspacePullRefreshTests: XCTestCase {
         }
         host.view.frame = window.bounds
 
-        // 首屏稳定：会话已提交，目录 Git 摘要已按 TTL 落一次，刷新控件已挂上。
+        // 首屏稳定：会话与目录已提交，刷新控件已挂上；按 D5 不再批量触发 Git 摘要探测。
         try await waitForRefreshUI(
             "首屏未稳定：sessions=\(store.sessionsByID.keys.sorted())"
-                + " branch=\(store.workspaceGitSummaryByPath[workspacePath]?.branch ?? "nil")"
                 + " inFlight=\(store.sessionListFirstPageInFlightByKey.count)"
                 + " refreshControl=\(findRefreshControl(in: host.view) != nil)"
         ) {
             host.view.layoutIfNeeded()
             return store.sessionsByID[initialSession.id] != nil
                 && store.sessionsByID[refreshedSession.id] == nil
-                && store.workspaceGitSummaryByPath[workspacePath]?.branch == "initial"
+                && catalogProbe.hasCompleted("initial")
                 && store.sessionListFirstPageInFlightByKey.isEmpty
                 && findRefreshControl(in: host.view) != nil
         }
         let sessionRequestCountBeforePull = client.sessionPageCallCount
-        let gitRequestCountBeforePull = gitProbe.requestCount
         let projectRequestCountBeforePull = client.projectsCallCount
-        XCTAssertGreaterThan(gitRequestCountBeforePull, 0, "首屏应至少取过一次 Git 摘要，后面的断言才有意义")
+        XCTAssertEqual(gitProbe.requestCount, 0, "D5：进入工作区 Tab 不得批量请求 Git 摘要")
 
         let sessionGate = PullRefreshRequestGate()
         gitProbe.phase = "pull"
@@ -272,7 +270,7 @@ final class WorkspacePullRefreshTests: XCTestCase {
         let manualProject = AgentProject(id: project.id, name: "manual-catalog", path: project.path)
         client.holdNextSessionPage(with: sessionGate)
         client.holdNextProjects(with: manualCatalogGate, returning: [manualProject])
-        // 让摘要过期，确保“不请求 Git”确实来自下拉语义，而不是碰巧命中 TTL。
+        // 即使摘要时间戳已过期，下拉也不应请求 Git 摘要；
         // workspaceGitSummaryUpdatedAtByPath 已去 @Published 且 SessionStore 不再转发 Git 变更，
         // 写入该时间戳不会触发 SwiftUI 视图重建或取消下拉手势。
         store.workspaceGitSummaryUpdatedAtByPath[workspacePath] = .distantPast
@@ -321,16 +319,17 @@ final class WorkspacePullRefreshTests: XCTestCase {
         }
         XCTAssertEqual(
             gitProbe.requestCount,
-            gitRequestCountBeforePull,
-            "下拉不得请求工作区 Git 摘要：每个仓库都要在 Mac 上启动一组 git 子进程"
+            0,
+            "D5：下拉不得请求工作区 Git 摘要"
         )
 
         let foregroundCatalogGate = PullRefreshRequestGate()
-        gitProbe.phase = "foreground-fresh"
-        catalogProbe.phase = "foreground-fresh"
+        gitProbe.phase = "foreground-expired"
+        catalogProbe.phase = "foreground-expired"
         defer { foregroundCatalogGate.release() }
         let foregroundProject = AgentProject(id: project.id, name: "foreground-catalog", path: project.path)
         client.holdNextProjects(with: foregroundCatalogGate, returning: [foregroundProject])
+        store.workspaceGitSummaryUpdatedAtByPath[workspacePath] = .distantPast
         appStore.suspendCredentialsForBackground()
         XCTAssertTrue(appStore.isCredentialMemorySuspended)
         try await waitForRefreshUI("SwiftUI 未观察到后台凭据挂起") {
@@ -341,45 +340,17 @@ final class WorkspacePullRefreshTests: XCTestCase {
         try await waitForRefreshUI("恢复前台未触发目录同步") {
             foregroundCatalogGate.hasStarted
         }
-        // 紧邻响应放行设置时间，前面的 UI 调度耗时不能把这一轮的 TTL 耗尽。
-        store.workspaceGitSummaryUpdatedAtByPath[workspacePath] = Date()
         foregroundCatalogGate.release()
-        // projects 发布后 catalog 仍可能在调度 Git 子任务。必须等完整调用结束，
-        // 再改变 TTL 或取消页面任务，否则本用例会人为制造一次合法的取消后重试。
-        try await waitForRefreshUI("恢复前台目录及 Git TTL 检查未结束") {
+        try await waitForRefreshUI("恢复前台目录同步未结束") {
             foregroundCatalogGate.hasCompleted && store.projects == [foregroundProject]
                 && viewObservation.isSuspended == false
-                && catalogProbe.hasCompleted("foreground-fresh")
+                && catalogProbe.hasCompleted("foreground-expired")
         }
         XCTAssertEqual(
             gitProbe.requestCount,
-            gitRequestCountBeforePull,
-            "恢复前台的普通 catalog task 应命中 Git TTL"
+            0,
+            "D5：即使 TTL 已过期，前台恢复目录同步也不再批量请求工作区 Git 摘要：\(gitProbe.trace)"
         )
-
-        let expiredCatalogGate = PullRefreshRequestGate()
-        gitProbe.phase = "foreground-expired"
-        catalogProbe.phase = "foreground-expired"
-        defer { expiredCatalogGate.release() }
-        client.holdNextProjects(with: expiredCatalogGate, returning: [project])
-        store.workspaceGitSummaryUpdatedAtByPath[workspacePath] = .distantPast
-        appStore.suspendCredentialsForBackground()
-        try await waitForRefreshUI("SwiftUI 未观察到第二次凭据挂起") {
-            viewObservation.isSuspended == true
-        }
-        try await appStore.restoreCredentialsForForeground()
-        try await waitForRefreshUI("TTL 过期后的前台恢复未请求目录") {
-            expiredCatalogGate.hasStarted
-        }
-        expiredCatalogGate.release()
-        try await waitForRefreshUI("TTL 过期后的前台恢复未更新 Git 摘要") {
-            expiredCatalogGate.hasCompleted && store.projects == [project]
-                && catalogProbe.hasCompleted("foreground-expired")
-                && gitProbe.requestCount > gitRequestCountBeforePull
-                && store.refreshingWorkspaceGitSummaryPaths.isEmpty
-                && store.workspaceGitSummaryUpdatedAtByPath[workspacePath] != .distantPast
-        }
-        XCTAssertEqual(gitProbe.requestCount, gitRequestCountBeforePull + 1, "TTL 过期前台恢复：\(gitProbe.trace)")
     }
 
 }

@@ -488,6 +488,7 @@ struct WorkspaceRootView: View {
         .onChange(of: appStore.activeHostScope) { _, _ in
             sessionRefreshOwner.cancelAll(cause: .hostChange)
             cancelManualCatalogRefresh()
+            gitInspectionTarget = nil
             mergedCoordinator.resetAll()
         }
         .onChange(of: appStore.hasNoConfiguredHost) { _, hasNoHost in
@@ -1190,7 +1191,6 @@ struct WorkspaceRootView: View {
                         iconStyle: iconStyle,
                         displayedIcon: placeholderIcon,
                         allProjectIDs: [],
-                        gitStore: sessionStore.workspaceGitStore,
                         isUnavailable: false,
                         isSelected: index == 0,
                         distanceFromSelection: index,
@@ -1228,7 +1228,6 @@ struct WorkspaceRootView: View {
                         iconStyle: iconStyle,
                         displayedIcon: displayedIcon,
                         allProjectIDs: projectIDs,
-                        gitStore: sessionStore.workspaceGitStore,
                         isUnavailable: sessionStore.isWorkspaceUnavailable(project.id),
                         isSelected: selectedWorkspaceID == project.id,
                         distanceFromSelection: selectedIndex.map { abs($0 - projectIndex) } ?? 0,
@@ -1591,7 +1590,7 @@ struct WorkspaceRootView: View {
         )
     }
 
-    private func refreshCatalog(refreshesGitSummaries: Bool = true) async {
+    private func refreshCatalog() async {
         guard !appStore.hasNoConfiguredHost else { return }
         let invocationID = catalogLoad.begin()
         onCatalogRefreshEvent?(invocationID, false)
@@ -1609,19 +1608,12 @@ struct WorkspaceRootView: View {
                 )
                 return
             }
+            // D5：进入工作区 Tab 与目录同步不再批量探测所有目录的 Git 摘要，
+            // 改由用户点开「Git 变更」按需探测，避免每次进页触发 N×(5~6) 个只读 git 子进程。
             catalogLoad.complete(
                 invocationID,
                 result: .loaded,
                 hasCachedProjects: !sessionStore.sidebarProjects.isEmpty
-            )
-            // 下拉只服务会话列表，不碰 Git。每个工作区的摘要都要在 Mac 上启动
-            // 5~6 个 git 子进程，其中 `status --porcelain` 还要遍历整个工作树；
-            // 放进下拉路径就会和用户随后的“加载更多”抢同一个 agentd 与同一条链路。
-            // 变更数由回合结束后的定向刷新负责，工作区页重新出现时仍按 TTL 补齐。
-            guard refreshesGitSummaries else { return }
-            await sessionStore.refreshWorkspaceGitSummaries(
-                for: sessionStore.sidebarProjects,
-                force: false
             )
         } catch {
             catalogLoad.complete(
@@ -1795,7 +1787,7 @@ struct WorkspaceRootView: View {
                 manualCatalogRefreshInvocationID = nil
                 return
             }
-            await refreshCatalog(refreshesGitSummaries: false)
+            await refreshCatalog()
             // 被取消的旧任务可能晚于新任务返回，只允许当前 owner 清理句柄。
             guard manualCatalogRefreshInvocationID == invocationID else { return }
             manualCatalogRefreshTask = nil
