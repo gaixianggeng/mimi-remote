@@ -980,6 +980,46 @@ enum WorkspaceSwipeSignpost {
         }
     }
 
+    /// 原子结束在途 RPC 区间（`outcome=transport_cancelled`）并记录传输取消事件：
+    /// 在 `#if DEBUG` 下借助 `endInterval` 的单次锁与 `seenTokenIDs` / `activeTokens` 校验，
+    /// 同时累加 `rpcTransportCancelledCount` 与 `transport` 取消事件计数，避免旧请求跨越 `resetCounters()`
+    /// 留下孤立的 `cancelTransportCount`；重复结束受 `claimEnd()` 幂等拦截。
+    static func recordTransportCancelEndingRPC(
+        token: IntervalToken?,
+        mode: BrowseMode? = nil,
+        workspaceID: String? = nil,
+        runtime: String? = nil,
+        cause: CancelCause
+    ) {
+        guard let token else { return }
+        let inherited = rpcContext
+        let resolvedMode = mode ?? token.mode ?? inherited?.mode ?? .background
+        let resolvedWorkspaceID = workspaceID ?? inherited?.workspaceID ?? ""
+        let resolvedRuntime = (runtime?.isEmpty == false ? runtime : nil)
+            ?? (token.runtime?.isEmpty == false ? token.runtime : nil)
+            ?? inherited?.runtime
+            ?? "unknown"
+        let didEnd = endInterval(
+            token,
+            workspaceID: "",
+            publicMetadata: "outcome=\(RPCOutcome.transportCancelled.rawValue)"
+        ) { snapshot in
+#if DEBUG
+            snapshot.rpcTransportCancelledCount &+= 1
+            applyCancelCounter(to: &snapshot, layer: .transport, mode: resolvedMode, cause: cause)
+#endif
+        }
+        guard didEnd else { return }
+        emitCancelEvent(
+            layer: .transport,
+            mode: resolvedMode,
+            workspaceID: resolvedWorkspaceID,
+            runtime: resolvedRuntime,
+            cause: cause,
+            correlatedWith: token
+        )
+    }
+
     /// 立即结束 RPC signpost 区间并从 `activeTokens` 移除（`activeIntervalCount` 立即归零），
     /// 但暂不累加结果计数；供连接先收口而 `transport.send` 仍在途时使用，
     /// 待发送结束再通过 `recordDeferredRPCOutcome` 一次性补记。
@@ -1225,15 +1265,16 @@ enum WorkspaceSwipeSignpost {
         )
     }
 
+    @discardableResult
     private static func endInterval(
         _ token: IntervalToken,
         workspaceID: String,
         publicMetadata: String,
         mutateCounter: ((inout Snapshot) -> Void)? = nil
-    ) {
+    ) -> Bool {
         // 幂等守卫：必须先于 `OSSignposter.endInterval` 与计数累加执行，
         // 防止对同一 `OSSignpostIntervalState` 二次 end 触发 `[Error] Interval already ended` 断言。
-        guard token.claimEnd() else { return }
+        guard token.claimEnd() else { return false }
         if let state = token.state {
             emitEnd(kind: token.kind, state: state, workspaceID: workspaceID, meta: publicMetadata)
         }
@@ -1243,18 +1284,23 @@ enum WorkspaceSwipeSignpost {
             let elapsedMs: Double = token.beginUptimeNanoseconds > 0 && endUptimeNanoseconds >= token.beginUptimeNanoseconds
                 ? Double(endUptimeNanoseconds - token.beginUptimeNanoseconds) / 1_000_000.0
                 : 0
-            storage.withLock { store in
-                guard store.activeTokens.removeValue(forKey: token.tokenID) != nil else { return }
+            return storage.withLock { store in
+                guard store.seenTokenIDs.contains(token.tokenID),
+                      store.activeTokens.removeValue(forKey: token.tokenID) != nil else {
+                    return false
+                }
                 store.snapshot.intervalEndCount &+= 1
                 if token.beginUptimeNanoseconds > 0 {
                     store.intervalDurationsMsByKind[token.kind, default: []].append(elapsedMs)
                 }
                 mutateCounter?(&store.snapshot)
+                return true
             }
         }
 #else
         _ = mutateCounter
 #endif
+        return true
     }
 
     private static func emitBegin(

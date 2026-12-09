@@ -29,7 +29,7 @@
   - `--debug-perf-counters` / `MIMI_PERF_COUNTERS=1`（仅 `DEBUG`，开启内存计数器快照）；`--debug-perf-counters-off` / `MIMI_PERF_COUNTERS=0`（关闭）
   - 启用 `--debug-seed-perf-workspace-ui` 时默认同时开启两者（除非显式传入 `*-off`）。
 
-### 2.2 14 个 Signpost 名称与网络/取消事件口径
+### 2.2 15 个 Signpost 名称与网络/取消事件口径
 
 | Signpost 名称 | 类型 | 埋点位置（相对路径） | 说明 |
 | --- | --- | --- | --- |
@@ -52,7 +52,7 @@
 ### 2.3 观测口径与已知限制
 
 - **取消计数为「取消事件数」（非去重任务数）**：快照中的 `cancelPageTaskCount`（别名 `cancelPageTaskEventCount`）、`cancelLocalWaitCount`（别名 `cancelLocalWaitEventCount`）与 `cancelTransportCount`（别名 `cancelTransportEventCount`）统计的是 `workspace_session_cancel` **事件发生次数**。同一被取消任务在 owner 取消时记 1 次，下游分页循环在发送前或收到响应后观察到 `Task.isCancelled` 时可能再记 1 次（无跨层任务 ID 去重），因此 `page_task` 事件数可能大于被取消的任务个数；做前后版本对比时须按同口径比较事件数。
-- **拖动看门狗 `8s` 拆分说明**：`WorkspacePagerDragSignpostTracker` 在 `.tracking` / `.interacting` 相位保留 `8s` 静止兜底看门狗（松手 `.decelerating` / `.animating` 为 `600ms`）。若用户手指按住静止超过 `8s` 后再继续拖动，首段 `workspace_pager_drag` interval 会在第 `8s` 被兜底结束，在 Debug 或启用 `MIMI_PERF_SIGNPOST` 的构建中，恢复移动时会由几何回调补开一个新的独立 `workspace_pager_drag` interval（两段均严格成对结束）；普通 Release 剔除了该几何回调，同一相位内恢复移动时不会立即补开，要等下一次滚动相位变化才可能开始新段。超长停顿手势可能被拆成两段，基线对比时需注意。
+- **拖动看门狗 `8s` 拆分说明**：`WorkspacePagerDragSignpostTracker` 在 `.tracking` / `.interacting` 相位保留 `8s` 静止兜底看门狗（松手 `.decelerating` / `.animating` 为 `600ms`）。若用户手指按住静止超过 `8s` 后再继续拖动，首段 `workspace_pager_drag` interval 会在第 `8s` 被兜底结束，在 Debug 或启用 `MIMI_PERF_SIGNPOST` 的构建中，恢复移动时会由几何回调补开一个新的独立 `workspace_pager_drag` interval（两段均严格成对结束）；几何回调本身在所有构建中都会执行并更新分页位置，只是其中对 `dragSignpostTracker.recordGeometryChanged` 的调用在普通 Release 被编译剔除，同一相位内恢复移动时不会立即补开，要等下一次滚动相位变化才可能开始新段。超长停顿手势可能被拆成两段，基线对比时需注意。
 - **分页页索引口径**：
   - 单运行时「显示更多」通过 `WorkspaceRuntimeSessionPageState.observedNextPageIndex`（仅观测字段，不参与业务判等）传递起始页索引，接续 `SessionsPage.observedAdvancedPageCount` 带回的**实际推进远端页数**（同批补多页时连续递增；先推进再遇 `.samePageRetry` 时保留已推进页数、重试页不递增；原始单页响应为 `nil` 时回退按 `listMeta` 推导）。
   - 「全部」模式通过 `WorkspaceMergedSessionEngine.StreamState.observedPageIndex`（仅观测字段，保留业务 `rpcCount` 原语义）传递页索引，`.advance`（及推进游标的 `.unverifiedGlobalDisposition`）递增，`.samePageRetry` 不递增。

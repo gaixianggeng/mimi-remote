@@ -497,10 +497,12 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
         //    新一轮采样不得收到旧请求的 cancelTransportCount / rpcTransportCancelledCount / rpcErrorCount。
         do {
             let sendGate = AttributionGate()
+            let sendHandledGate = AttributionGate()
             defer { sendGate.release() }
             let transport = ControllableCodexTransport(sendGate: sendGate, sendError: URLError(.cancelled))
             let conn = CodexAppServerConnection(transport: transport, requestTimeout: 2)
             try await connectControllable(conn, transport: transport)
+            await conn.setOnThreadListSendHandledForTesting { sendHandledGate.release() }
             WorkspaceSwipeSignpost.resetCounters()
 
             let sendTask = Task {
@@ -521,8 +523,9 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
 
             WorkspaceSwipeSignpost.resetCounters()
             sendGate.release()
-            try await waitUntil { transport.didFinishThreadListSend }
-            try await Task.sleep(for: .milliseconds(10))
+            try await waitUntil(message: "等待 Codex 延迟取消收口处理完成超时") {
+                transport.didFinishThreadListSend && sendHandledGate.isReleased
+            }
             await conn.disconnect()
 
             let afterResetSnap = WorkspaceSwipeSignpost.snapshot()
@@ -537,10 +540,12 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
         // 2) awaitingSendResult 期间执行 resetCounters()，随后 send 抛普通错误 URLError.timedOut -> 新一轮计数保持为 0。
         do {
             let sendGate = AttributionGate()
+            let sendHandledGate = AttributionGate()
             defer { sendGate.release() }
             let transport = ControllableCodexTransport(sendGate: sendGate, sendError: URLError(.timedOut))
             let conn = CodexAppServerConnection(transport: transport, requestTimeout: 2)
             try await connectControllable(conn, transport: transport)
+            await conn.setOnThreadListSendHandledForTesting { sendHandledGate.release() }
             WorkspaceSwipeSignpost.resetCounters()
 
             let sendTask = Task {
@@ -557,8 +562,9 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
 
             WorkspaceSwipeSignpost.resetCounters()
             sendGate.release()
-            try await waitUntil { transport.didFinishThreadListSend }
-            try await Task.sleep(for: .milliseconds(10))
+            try await waitUntil(message: "等待 Codex 延迟普通错误收口处理完成超时") {
+                transport.didFinishThreadListSend && sendHandledGate.isReleased
+            }
             await conn.disconnect()
 
             let afterResetSnap = WorkspaceSwipeSignpost.snapshot()
@@ -620,6 +626,112 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
         XCTAssertEqual(staleSnap.rpcTransportCancelledCount, 0)
         XCTAssertEqual(staleSnap.cancelTransportCount, 0)
         XCTAssertTrue(staleSnap.cancelByCause.isEmpty)
+
+        WorkspaceSwipeSignpost.resetCounters()
+        let staleErrToken = WorkspaceSwipeSignpost.beginRPC(method: "thread/list", context: singleCtx)
+        WorkspaceSwipeSignpost.endRPCDeferringOutcome(staleErrToken)
+        WorkspaceSwipeSignpost.resetCounters()
+        XCTAssertFalse(WorkspaceSwipeSignpost.recordDeferredRPCOutcome(staleErrToken, outcome: .err))
+        XCTAssertEqual(WorkspaceSwipeSignpost.snapshot().rpcErrorCount, 0)
+    }
+
+    func testImmediateTransportCancelIgnoredAfterResetCounters() async throws {
+        let singleCtx = WorkspaceSwipeSignpost.RPCContext(workspaceID: "ws-immediate-reset", runtime: "codex", mode: .single)
+
+        // 1) Codex 即时发送取消跨越 resetCounters()：两项计数均不得写入新一轮采样。
+        do {
+            let sendGate = AttributionGate()
+            let sendHandledGate = AttributionGate()
+            defer { sendGate.release() }
+            let transport = ControllableCodexTransport(sendGate: sendGate, sendError: URLError(.cancelled))
+            let conn = CodexAppServerConnection(transport: transport, requestTimeout: 2)
+            try await connectControllable(conn, transport: transport)
+            await conn.setOnThreadListSendHandledForTesting { sendHandledGate.release() }
+            WorkspaceSwipeSignpost.resetCounters()
+
+            let sendTask = Task {
+                try await WorkspaceSwipeSignpost.$rpcContext.withValue(singleCtx) {
+                    try await conn.send(CodexAppServerRequestSpec(method: "thread/list"))
+                }
+            }
+            try await waitUntil { sendGate.hasEntered }
+            WorkspaceSwipeSignpost.resetCounters()
+            sendGate.release()
+            do {
+                _ = try await sendTask.value
+                XCTFail("发送抛取消应使请求抛 outcomeUnknown")
+            } catch CodexAppServerConnectionError.outcomeUnknown {}
+            try await waitUntil(message: "等待 Codex 即时取消收口处理完成超时") { sendHandledGate.isReleased }
+            await conn.disconnect()
+
+            let snap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(snap.cancelTransportCount, 0, "Codex 即时取消跨 resetCounters 不得留下孤立 cancelTransportCount")
+            XCTAssertEqual(snap.cancelTransportSingleCount, 0)
+            XCTAssertEqual(snap.rpcTransportCancelledCount, 0)
+            XCTAssertTrue(snap.cancelByCause.isEmpty)
+            XCTAssertEqual(snap.activeIntervalCount, 0)
+        }
+
+        // 2) Harness 传输取消跨越 resetCounters()：两项计数均不得写入新一轮采样。
+        do {
+            let sessionConfig = URLSessionConfiguration.ephemeral
+            sessionConfig.protocolClasses = [ResettingCancellingHarnessURLProtocol.self]
+            let urlSession = URLSession(configuration: sessionConfig)
+            defer { urlSession.invalidateAndCancel() }
+            let harnessTransport = URLSessionHarnessRPCTransport(
+                baseURL: try XCTUnwrap(URL(string: "http://127.0.0.1:7777")),
+                token: "test-token",
+                session: urlSession
+            )
+            let allCtx = WorkspaceSwipeSignpost.RPCContext(
+                workspaceID: "ws-harness-reset",
+                runtime: "deepseek",
+                mode: .all
+            )
+            WorkspaceSwipeSignpost.resetCounters()
+            do {
+                _ = try await WorkspaceSwipeSignpost.$rpcContext.withValue(allCtx) {
+                    try await harnessTransport.call(HarnessRPCRequest(
+                        rpcId: "attr-reset-1",
+                        method: HarnessWireMethod.sessionList,
+                        args: nil,
+                        cwd: "/tmp/ws-harness-reset"
+                    ))
+                }
+                XCTFail("预期 Harness 返回 cancelled")
+            } catch HarnessTransportError.cancelled {}
+
+            let snap = WorkspaceSwipeSignpost.snapshot()
+            XCTAssertEqual(snap.cancelTransportCount, 0, "Harness 取消跨 resetCounters 不得留下孤立 cancelTransportCount")
+            XCTAssertEqual(snap.cancelTransportAllCount, 0)
+            XCTAssertEqual(snap.rpcTransportCancelledCount, 0)
+            XCTAssertTrue(snap.cancelByCause.isEmpty)
+            XCTAssertEqual(snap.activeIntervalCount, 0)
+        }
+
+        // 3) 同一 token 重复调用 recordTransportCancelEndingRPC + endRPC 保持幂等（只记一次）。
+        WorkspaceSwipeSignpost.resetCounters()
+        let token = WorkspaceSwipeSignpost.beginRPC(method: "thread/list", context: singleCtx)
+        WorkspaceSwipeSignpost.recordTransportCancelEndingRPC(
+            token: token,
+            mode: .single,
+            workspaceID: "ws-immediate-reset",
+            runtime: "codex",
+            cause: .transportAborted
+        )
+        WorkspaceSwipeSignpost.recordTransportCancelEndingRPC(
+            token: token,
+            mode: .single,
+            workspaceID: "ws-immediate-reset",
+            runtime: "codex",
+            cause: .transportAborted
+        )
+        WorkspaceSwipeSignpost.endRPC(token, outcome: .transportCancelled)
+        let snap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(snap.cancelTransportCount, 1)
+        XCTAssertEqual(snap.rpcTransportCancelledCount, 1)
+        XCTAssertEqual(snap.intervalBeginCount, snap.intervalEndCount)
+        XCTAssertEqual(snap.activeIntervalCount, 0)
     }
 
     func testHarnessPreCancelledTaskStillCountsSentAndAttributesTransport() async throws {
@@ -1143,6 +1255,7 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
         private var continuations: [CheckedContinuation<Void, Never>] = []
 
         var hasEntered: Bool { lock.withLock { entered } }
+        var isReleased: Bool { lock.withLock { released } }
 
         func markEnteredAndWait() async {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -1226,6 +1339,18 @@ final class WorkspaceSwipePerfAttributionTests: XCTestCase {
         override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
         override func startLoading() {
+            client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+        }
+
+        override func stopLoading() {}
+    }
+
+    private final class ResettingCancellingHarnessURLProtocol: URLProtocol {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+        override func startLoading() {
+            WorkspaceSwipeSignpost.resetCounters()
             client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
         }
 

@@ -243,8 +243,9 @@ final class URLSessionHarnessRPCTransport: HarnessRPCTransport {
         } catch let urlError as URLError {
             if isSessionListRPC, urlError.code == .cancelled {
                 rpcOutcome = .transportCancelled
-                WorkspaceSwipeSignpost.recordCancel(
-                    layer: .transport,
+                // 与 `defer { endRPC(...) }` 共用 `claimEnd()` 幂等守卫，在单次 token 校验锁内同时写入两项计数。
+                WorkspaceSwipeSignpost.recordTransportCancelEndingRPC(
+                    token: rpcToken,
                     mode: rpcContext?.mode,
                     workspaceID: rpcContext?.workspaceID,
                     runtime: rpcContext?.runtime ?? "deepseek",
@@ -255,8 +256,8 @@ final class URLSessionHarnessRPCTransport: HarnessRPCTransport {
         } catch {
             if isSessionListRPC, error is CancellationError {
                 rpcOutcome = .transportCancelled
-                WorkspaceSwipeSignpost.recordCancel(
-                    layer: .transport,
+                WorkspaceSwipeSignpost.recordTransportCancelEndingRPC(
+                    token: rpcToken,
                     mode: rpcContext?.mode,
                     workspaceID: rpcContext?.workspaceID,
                     runtime: rpcContext?.runtime ?? "deepseek",

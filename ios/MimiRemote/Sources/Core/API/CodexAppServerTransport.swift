@@ -392,6 +392,7 @@ actor CodexAppServerConnection {
     private var serverRequestContinuation: AsyncStream<CodexAppServerServerRequest>.Continuation?
     #if DEBUG
     private var beforeBeginSendingHookForTesting: (@Sendable () async -> Void)?
+    private var onThreadListSendHandledForTesting: (@Sendable () -> Void)?
     #endif
 
     init(
@@ -540,6 +541,10 @@ actor CodexAppServerConnection {
     #if DEBUG
     func setBeforeBeginSendingHookForTesting(_ hook: (@Sendable () async -> Void)?) {
         beforeBeginSendingHookForTesting = hook
+    }
+
+    func setOnThreadListSendHandledForTesting(_ hook: (@Sendable () -> Void)?) {
+        onThreadListSendHandledForTesting = hook
     }
     #endif
 
@@ -701,14 +706,13 @@ actor CodexAppServerConnection {
         context: WorkspaceSwipeSignpost.RPCContext?,
         cancellationError: Error
     ) {
-        WorkspaceSwipeSignpost.recordCancel(
-            layer: .transport,
+        WorkspaceSwipeSignpost.recordTransportCancelEndingRPC(
+            token: token,
             mode: context?.mode,
             workspaceID: context?.workspaceID,
             runtime: context?.runtime ?? "unknown",
             cause: cancellationError is CancellationError ? .requestCancelled : .transportAborted
         )
-        WorkspaceSwipeSignpost.endRPC(token, outcome: .transportCancelled)
     }
 
     private static func recordThreadListDeferredTransportCancel(
@@ -761,6 +765,13 @@ actor CodexAppServerConnection {
         // 仅在编码成功、真正调用 `transport.send` 时计入实发 RPC，编码失败不得计入。
         let isThreadList = request.method == "thread/list"
         let sendMark = markThreadListRPCSending(id: request.id, method: request.method)
+        #if DEBUG
+        defer {
+            if isThreadList {
+                onThreadListSendHandledForTesting?()
+            }
+        }
+        #endif
         do {
             try await transport.send(payload)
             guard isThreadList else { return }
