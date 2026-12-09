@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MimiRemote
 
@@ -267,5 +268,242 @@ private actor ArchiveReconciliationGate<Value> {
     func resolve(_ value: Value) {
         continuation?.resume(returning: value)
         continuation = nil
+    }
+}
+
+@MainActor
+extension SessionArchiveReconciliationTests {
+    private func makeSharedActionsStore(
+        project: AgentProject,
+        sessions: [AgentSession],
+        client: ArchiveReconciliationClient? = nil,
+        reminderScheduler: FakeSessionReminderScheduler = FakeSessionReminderScheduler()
+    ) throws -> (store: SessionStore, client: ArchiveReconciliationClient, scheduler: FakeSessionReminderScheduler) {
+        let appStore = makeIsolatedAppStore()
+        let suiteName = "SessionRowSharedActions.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        let preferences = SessionListPreferenceStore(defaults: defaults)
+        let readStateStore = SessionHistoryReadStateStore(defaults: defaults)
+        let resolvedClient = client ?? ArchiveReconciliationClient(
+            project: project,
+            page: SessionsPage(sessions: sessions)
+        )
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            sessionListPreferenceStore: preferences,
+            sessionHistoryReadStateStore: readStateStore,
+            sessionReminderStore: makeSessionReminderStore(),
+            sessionReminderScheduler: reminderScheduler,
+            clientFactory: { resolvedClient }
+        )
+        store.projects = [project]
+        store.recentWorkspaces = [AgentWorkspace(project: project)]
+        store.sessions = sessions
+        store.selectedSessionID = nil
+        store.reloadSessionListPreferences()
+        return (store, resolvedClient, reminderScheduler)
+    }
+
+    func testSharedRowActionSnapshotCapturesCapabilitiesAndVoiceOverActions() throws {
+        let project = makeProject(id: "shared-actions-project")
+        let codexSession = makeSession(
+            id: "codex-row",
+            projectID: project.id,
+            title: "Codex 行",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        let deepSeekSession = makeSession(
+            id: "deepseek-row",
+            projectID: project.id,
+            title: "DeepSeek 行",
+            status: "history",
+            source: "deepseek",
+            runtimeProvider: "deepseek"
+        )
+        let (store, _, _) = try makeSharedActionsStore(
+            project: project,
+            sessions: [codexSession, deepSeekSession]
+        )
+        store.toggleSessionPinned(codexSession)
+        store.markHistorySessionUnread(codexSession.id)
+
+        let codexState = SessionRowActionState(session: codexSession, sessionStore: store)
+        XCTAssertTrue(codexState.isPinned)
+        XCTAssertFalse(codexState.isArchived)
+        XCTAssertTrue(codexState.isUnread)
+        XCTAssertTrue(codexState.canChangePinState)
+        XCTAssertTrue(codexState.canChangeReadState)
+        XCTAssertTrue(codexState.supportsArchive)
+        XCTAssertTrue(codexState.canChangeArchiveState)
+        XCTAssertEqual(
+            codexState.accessibilityActions,
+            [
+                SessionRowAccessibilityAction(
+                    title: codexState.pinTitle,
+                    isDisabled: false,
+                    action: .togglePinned(codexSession)
+                ),
+                SessionRowAccessibilityAction(
+                    title: codexState.readTitle,
+                    isDisabled: false,
+                    action: .toggleReadState(codexSession)
+                ),
+                SessionRowAccessibilityAction(
+                    title: codexState.archiveTitle,
+                    isDisabled: false,
+                    action: .toggleArchived(codexSession)
+                ),
+            ]
+        )
+
+        let deepSeekState = SessionRowActionState(session: deepSeekSession, sessionStore: store)
+        XCTAssertFalse(deepSeekState.supportsArchive)
+        XCTAssertFalse(deepSeekState.canChangeArchiveState)
+        XCTAssertEqual(
+            deepSeekState.accessibilityActions.map(\.action),
+            [.togglePinned(deepSeekSession), .toggleReadState(deepSeekSession)]
+        )
+
+        let archivedSnapshot = SessionRowActionState(
+            session: codexSession,
+            isPinned: false,
+            isArchived: true,
+            canChangeReadState: true
+        )
+        XCTAssertFalse(archivedSnapshot.canChangePinState)
+        XCTAssertEqual(archivedSnapshot.accessibilityActions.first?.isDisabled, true)
+    }
+
+    func testSharedRowActionDispatcherRoutesSheetAndMutatesTargetSessionOnly() async throws {
+        let project = makeProject(id: "shared-dispatch-project")
+        let rowA = makeSession(
+            id: "row-a",
+            projectID: project.id,
+            title: "会话 A",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        let rowB = makeSession(
+            id: "row-b",
+            projectID: project.id,
+            title: "会话 B",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        let archiveGate = ArchiveReconciliationGate<Void>()
+        let client = ArchiveReconciliationClient(
+            project: project,
+            page: SessionsPage(sessions: [rowA, rowB])
+        )
+        client.archiveHandler = {
+            try await archiveGate.response()
+        }
+        let (store, _, scheduler) = try makeSharedActionsStore(
+            project: project,
+            sessions: [rowA, rowB],
+            client: client
+        )
+
+        var sharedPresentation: SessionActionPresentation?
+        let dispatch: (SessionRowAction) -> Void = { action in
+            SessionRowActionDispatcher.perform(action, in: store) { destination in
+                sharedPresentation = destination
+            }
+        }
+
+        // 1. 共享 Sheet 精准绑定目标行归属（Rename -> rowA, Review -> rowB）
+        dispatch(.presentRename(rowA))
+        XCTAssertEqual(sharedPresentation, .rename(rowA))
+        XCTAssertEqual(sharedPresentation?.id, "rename:row-a")
+
+        dispatch(.presentReview(rowB))
+        XCTAssertEqual(sharedPresentation, .review(rowB))
+        XCTAssertEqual(sharedPresentation?.id, "review:row-b")
+
+        // 2. 置顶仅作用于目标行
+        dispatch(.togglePinned(rowA))
+        XCTAssertTrue(store.isSessionPinned(rowA.id))
+        XCTAssertFalse(store.isSessionPinned(rowB.id))
+        dispatch(.togglePinned(rowA))
+        XCTAssertFalse(store.isSessionPinned(rowA.id))
+
+        // 3. 已读/未读仅作用于目标行
+        dispatch(.toggleReadState(rowB))
+        XCTAssertTrue(store.isHistorySessionUnread(rowB))
+        XCTAssertFalse(store.isHistorySessionUnread(rowA))
+        dispatch(.toggleReadState(rowB))
+        XCTAssertFalse(store.isHistorySessionUnread(rowB))
+
+        // 4. 提醒创建与清除仅作用于目标行
+        dispatch(.scheduleReminder(rowA, after: 30 * 60))
+        for _ in 0..<50 {
+            if store.sessionReminder(for: rowA.id) != nil && !scheduler.scheduled.isEmpty {
+                break
+            }
+            await Task.yield()
+        }
+        XCTAssertEqual(store.sessionReminder(for: rowA.id)?.sessionID, rowA.id)
+        XCTAssertNil(store.sessionReminder(for: rowB.id))
+        XCTAssertEqual(scheduler.scheduled.map(\.sessionID), [rowA.id])
+
+        dispatch(.clearReminder(rowA))
+        XCTAssertNil(store.sessionReminder(for: rowA.id))
+
+        // 5. 异步归档仅作用于目标行且在途期间保持 pending 守卫
+        dispatch(.toggleArchived(rowA))
+        await archiveGate.waitUntilRequested()
+        let pendingSnapshot = SessionRowActionState(session: rowA, sessionStore: store)
+        XCTAssertTrue(pendingSnapshot.isArchiveMutationPending)
+        XCTAssertFalse(pendingSnapshot.canChangeArchiveState)
+        XCTAssertFalse(pendingSnapshot.canChangePinState)
+        await archiveGate.resolve(())
+        for _ in 0..<50 {
+            if store.isSessionArchived(rowA.id) { break }
+            await Task.yield()
+        }
+        XCTAssertTrue(store.isSessionArchived(rowA.id))
+        XCTAssertFalse(store.isSessionArchived(rowB.id))
+    }
+
+    func testSharedRowModifiersDoNotRetainEnvironmentSessionStoreOrPerRowSheet() {
+        let session = makeSession(
+            id: "mirror-row",
+            projectID: "mirror-project",
+            title: "结构守卫",
+            status: "history",
+            source: "codex",
+            runtimeProvider: "codex"
+        )
+        let state = SessionRowActionState(session: session)
+        let rowModifier = SessionRowSharedActionsModifier(state: state, onAction: { _ in })
+        let menuBody = SessionActionMenuBody(state: state, onAction: { _ in })
+        let tokens = ThemeStore().tokens(for: .light)
+        let swipeModifier = SessionRowSharedSwipeActionsModifier(
+            state: state,
+            tokens: tokens,
+            onAction: { _ in }
+        )
+
+        for subject in [rowModifier as Any, menuBody as Any, swipeModifier as Any] {
+            let childTypeNames = Mirror(reflecting: subject).children.map {
+                String(describing: type(of: $0.value))
+            }
+            XCTAssertFalse(
+                childTypeNames.contains { $0.contains("EnvironmentObject<SessionStore>") },
+                "行级共享动作修饰符不得再订阅 @EnvironmentObject SessionStore: \(childTypeNames)"
+            )
+            XCTAssertFalse(
+                childTypeNames.contains { $0.contains("State<Optional<SessionActionPresentation>>") },
+                "行级共享动作修饰符不得再持有每行独立 @State SessionActionPresentation: \(childTypeNames)"
+            )
+        }
     }
 }

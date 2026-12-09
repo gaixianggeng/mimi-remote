@@ -194,6 +194,7 @@ struct SessionListView: View {
     @State private var selectedStatus: SessionLibraryStatusFilter = .all
     @State private var keyboardSelectionID: SessionID?
     @State private var isNativeDirectoryListVisible = false
+    @State private var sessionActionPresentation: SessionActionPresentation?
     /// 空态「打开其他文件夹…」直接在会话页弹出目录浏览，不先跳去工作区页（#554）。
     @StateObject private var openWorkspacePresenter = OpenWorkspaceSheetPresenter()
     /// 列表实际可用宽度。nil 表示还没测到，此时暂用 Shell 注入的页面身份作为种子。
@@ -386,6 +387,7 @@ struct SessionListView: View {
                     )
                 }
                 .animation(sessionRegroupAnimation, value: lifecycleCoordinator.membership)
+                .sessionActionSheets(presentation: $sessionActionPresentation)
             }
         }
         .sheet(item: $openWorkspacePresenter.presentation) { presentation in
@@ -1123,7 +1125,8 @@ struct SessionListView: View {
         SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, _ in
             let session = row.session
             let foregroundActivity = sessionStore.foregroundActivity(for: session.id)
-            let isUnread = sessionStore.isHistorySessionUnread(session)
+            let actionState = SessionRowActionState(session: session, sessionStore: sessionStore)
+            let isUnread = actionState.isUnread
 
             Button {
                 dismissSessionSearchKeyboard()
@@ -1134,10 +1137,10 @@ struct SessionListView: View {
                     session: session,
                     foregroundActivity: foregroundActivity,
                     isSelected: session.id == highlightedSessionID,
-                    isPinned: sessionStore.isSessionPinned(session.id),
-                    isArchived: sessionStore.isSessionArchived(session.id),
-                    reminder: sessionStore.sessionReminder(for: session.id),
-                    isObserving: sessionStore.isSessionObserving(session),
+                    isPinned: actionState.isPinned,
+                    isArchived: actionState.isArchived,
+                    reminder: actionState.reminder,
+                    isObserving: actionState.isObserving,
                     isUnread: isUnread,
                     density: rowDensity,
                     searchSnippet: sessionStore.sessionSearchSnippet(for: session.id),
@@ -1163,14 +1166,18 @@ struct SessionListView: View {
                 )
             )
             .accessibilityIdentifier("sessions.row.\(session.id)")
-            .sessionRowActions(session)
+            .sessionRowActions(state: actionState, onAction: handleSessionRowAction)
             .sessionHierarchyRow(
                 row,
                 expansion: sessionStore.sessionHierarchyExpansion,
                 guideX: rowDensity.horizontalPadding + rowDensity.stateGutterWidth / 2,
                 contentInset: rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
             )
-            .sessionRowSwipeActions(session)
+            .sessionRowSwipeActions(
+                state: actionState,
+                tokens: tokens,
+                onAction: handleSessionRowAction
+            )
             .listRowInsets(
                 .init(
                     top: 0,
@@ -1181,6 +1188,12 @@ struct SessionListView: View {
             )
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
+        }
+    }
+
+    private func handleSessionRowAction(_ action: SessionRowAction) {
+        SessionRowActionDispatcher.perform(action, in: sessionStore) { destination in
+            sessionActionPresentation = destination
         }
     }
 

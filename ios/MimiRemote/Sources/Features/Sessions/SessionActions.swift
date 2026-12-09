@@ -1,6 +1,232 @@
 import SwiftUI
 import UIKit
 
+/// 会话行动作的值类型状态快照：由页面层从 `SessionStore` 一次性采集并传给行修饰符，
+/// 避免每条会话行各自通过 `@EnvironmentObject` 订阅整个 `SessionStore` 并挂载独立 `.sheet`。
+struct SessionRowActionState: Equatable {
+    let session: AgentSession
+    let isPinned: Bool
+    let isArchived: Bool
+    let isUnread: Bool
+    let isArchiveMutationPending: Bool
+    let canChangeReadState: Bool
+    let isProtocolReadOnly: Bool
+    let isObserving: Bool
+    let supportsCodexThreadManagement: Bool
+    let isDuplicating: Bool
+    let isCreatingWorktree: Bool
+    let reminder: SessionReminder?
+    let claudeComputerHandoff: ClaudeComputerHandoffDetails?
+
+    init(
+        session: AgentSession,
+        isPinned: Bool = false,
+        isArchived: Bool = false,
+        isUnread: Bool = false,
+        isArchiveMutationPending: Bool = false,
+        canChangeReadState: Bool = false,
+        isProtocolReadOnly: Bool = false,
+        isObserving: Bool = false,
+        supportsCodexThreadManagement: Bool = false,
+        isDuplicating: Bool = false,
+        isCreatingWorktree: Bool = false,
+        reminder: SessionReminder? = nil,
+        claudeComputerHandoff: ClaudeComputerHandoffDetails? = nil
+    ) {
+        self.session = session
+        self.isPinned = isPinned
+        self.isArchived = isArchived
+        self.isUnread = isUnread
+        self.isArchiveMutationPending = isArchiveMutationPending
+        self.canChangeReadState = canChangeReadState
+        self.isProtocolReadOnly = isProtocolReadOnly
+        self.isObserving = isObserving
+        self.supportsCodexThreadManagement = supportsCodexThreadManagement
+        self.isDuplicating = isDuplicating
+        self.isCreatingWorktree = isCreatingWorktree
+        self.reminder = reminder
+        self.claudeComputerHandoff = claudeComputerHandoff
+    }
+
+    @MainActor
+    init(session: AgentSession, sessionStore: SessionStore) {
+        self.init(
+            session: session,
+            isPinned: sessionStore.isSessionPinned(session.id),
+            isArchived: sessionStore.isSessionArchived(session.id),
+            isUnread: sessionStore.isHistorySessionUnread(session),
+            isArchiveMutationPending: sessionStore.isSessionArchiveMutationPending(session.id),
+            canChangeReadState: sessionStore.canChangeHistoryReadState(session),
+            isProtocolReadOnly: sessionStore.isProtocolReadOnlySession(session),
+            isObserving: sessionStore.isSessionObserving(session),
+            supportsCodexThreadManagement: sessionStore.supportsCodexThreadManagement(session),
+            isDuplicating: sessionStore.duplicatingSessionIDs.contains(session.id),
+            isCreatingWorktree: sessionStore.isCreatingWorktree,
+            reminder: sessionStore.sessionReminder(for: session.id),
+            claudeComputerHandoff: sessionStore.claudeComputerHandoffDetails(for: session)
+        )
+    }
+
+    var supportsArchive: Bool {
+        RuntimeFeatureSupport.supportsArchive(
+            for: CodexAppServerSessionRuntime.normalizedRuntimeProvider(
+                session.runtimeProvider ?? session.source
+            )
+        )
+    }
+
+    var canChangePinState: Bool {
+        !isArchived && !isArchiveMutationPending
+    }
+
+    var canChangeArchiveState: Bool {
+        supportsArchive && !isProtocolReadOnly && !isArchiveMutationPending
+    }
+
+    var fullDirectoryPath: String {
+        session.dir.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var pinTitle: String {
+        isPinned ? L10n.text("ui.unpin") : L10n.text("ui.pin_to_top")
+    }
+
+    var pinSystemImage: String {
+        isPinned ? "pin.slash.fill" : "pin.fill"
+    }
+
+    var readTitle: String {
+        isUnread ? L10n.text("ui.mark_as_read") : L10n.text("ui.mark_as_unread")
+    }
+
+    var readSystemImage: String {
+        isUnread ? "envelope.open.fill" : "envelope.badge.fill"
+    }
+
+    var archiveTitle: String {
+        isArchived ? L10n.text("ui.unarchive") : L10n.text("ui.archive")
+    }
+
+    var archiveSystemImage: String {
+        isArchived ? "archivebox.fill" : "archivebox"
+    }
+
+    var canDuplicate: Bool {
+        !session.isRunning && !isDuplicating
+    }
+
+    var canCompactContext: Bool {
+        !session.isRunning
+    }
+
+    var canStartReview: Bool {
+        !session.isRunning
+    }
+
+    var canHandoffToWorktree: Bool {
+        !session.isRunning && !isCreatingWorktree
+    }
+
+    /// 与 `.accessibilityActions` 一一对应的描述符，供单测直接核验 VoiceOver 动作、禁用态和目标会话归属。
+    var accessibilityActions: [SessionRowAccessibilityAction] {
+        var items: [SessionRowAccessibilityAction] = [
+            SessionRowAccessibilityAction(
+                title: pinTitle,
+                isDisabled: !canChangePinState,
+                action: .togglePinned(session)
+            )
+        ]
+        if canChangeReadState {
+            items.append(
+                SessionRowAccessibilityAction(
+                    title: readTitle,
+                    isDisabled: false,
+                    action: .toggleReadState(session)
+                )
+            )
+        }
+        if supportsArchive {
+            items.append(
+                SessionRowAccessibilityAction(
+                    title: archiveTitle,
+                    isDisabled: !canChangeArchiveState,
+                    action: .toggleArchived(session)
+                )
+            )
+        }
+        return items
+    }
+}
+
+struct SessionRowAccessibilityAction: Equatable {
+    let title: String
+    let isDisabled: Bool
+    let action: SessionRowAction
+}
+
+/// 会话行上下文菜单、滑动动作与 VoiceOver 自定义动作的统一意图枚举，由页面层共享执行器消费。
+enum SessionRowAction: Equatable {
+    case copyPath(String)
+    case copySessionID(SessionID)
+    case copyClaudeTerminalRecoveryCommand(ClaudeComputerHandoffDetails, isRunning: Bool)
+    case copyClaudeSlashResumeCommand(ClaudeComputerHandoffDetails, isRunning: Bool)
+    case togglePinned(AgentSession)
+    case toggleReadState(AgentSession)
+    case toggleArchived(AgentSession)
+    case takeOver(AgentSession)
+    case presentRename(AgentSession)
+    case duplicate(AgentSession)
+    case compactContext(AgentSession)
+    case presentReview(AgentSession)
+    case handoffToWorktree(AgentSession)
+    case scheduleReminder(AgentSession, after: TimeInterval)
+    case clearReminder(AgentSession)
+}
+
+/// 页面层共享动作执行器：执行变更类动作时从 `SessionStore` 读取最新状态，
+/// 防止菜单打开后状态发生变化或异步归档被重复触发。
+@MainActor
+enum SessionRowActionDispatcher {
+    static func perform(
+        _ action: SessionRowAction,
+        in sessionStore: SessionStore,
+        present: (SessionActionPresentation) -> Void
+    ) {
+        switch action {
+        case let .copyPath(path):
+            UIPasteboard.general.string = path
+        case let .copySessionID(sessionID):
+            UIPasteboard.general.string = sessionID
+        case let .copyClaudeTerminalRecoveryCommand(handoff, isRunning):
+            sessionStore.copyClaudeTerminalRecoveryCommand(handoff, isRunning: isRunning)
+        case let .copyClaudeSlashResumeCommand(handoff, isRunning):
+            sessionStore.copyClaudeSlashResumeCommand(handoff, isRunning: isRunning)
+        case let .togglePinned(session):
+            SessionRowActionController(sessionStore: sessionStore, session: session).togglePinned()
+        case let .toggleReadState(session):
+            SessionRowActionController(sessionStore: sessionStore, session: session).toggleReadState()
+        case let .toggleArchived(session):
+            SessionRowActionController(sessionStore: sessionStore, session: session).toggleArchived()
+        case let .takeOver(session):
+            sessionStore.takeOverSession(session)
+        case let .presentRename(session):
+            present(.rename(session))
+        case let .duplicate(session):
+            Task { await sessionStore.duplicateSessionInCurrentWorkspace(session) }
+        case let .compactContext(session):
+            Task { await sessionStore.compactSessionContext(session) }
+        case let .presentReview(session):
+            present(.review(session))
+        case let .handoffToWorktree(session):
+            Task { await sessionStore.handoffSessionToWorktree(session) }
+        case let .scheduleReminder(session, interval):
+            Task { await sessionStore.scheduleSessionReminder(session, after: interval) }
+        case let .clearReminder(session):
+            sessionStore.clearSessionReminder(session)
+        }
+    }
+}
+
 /// 会话行的快捷动作统一从这里读取当前状态并提交，避免菜单、滑动和 VoiceOver
 /// 分别维护 toggle 逻辑，尤其防止异步归档因重复 Task 回到旧状态。
 @MainActor
@@ -42,30 +268,6 @@ private struct SessionRowActionController {
         )
     }
 
-    var pinTitle: String {
-        isPinned ? L10n.text("ui.unpin") : L10n.text("ui.pin_to_top")
-    }
-
-    var pinSystemImage: String {
-        isPinned ? "pin.slash.fill" : "pin.fill"
-    }
-
-    var readTitle: String {
-        isUnread ? L10n.text("ui.mark_as_read") : L10n.text("ui.mark_as_unread")
-    }
-
-    var readSystemImage: String {
-        isUnread ? "envelope.open.fill" : "envelope.badge.fill"
-    }
-
-    var archiveTitle: String {
-        isArchived ? L10n.text("ui.unarchive") : L10n.text("ui.archive")
-    }
-
-    var archiveSystemImage: String {
-        isArchived ? "archivebox.fill" : "archivebox"
-    }
-
     func togglePinned() {
         guard canChangePinState else { return }
         sessionStore.toggleSessionPinned(session)
@@ -96,7 +298,7 @@ private struct SessionRowActionController {
 }
 
 /// 会话管理 Sheet 使用单一枚举路由，避免重命名和 Review 各自维护布尔状态。
-enum SessionActionPresentation: Identifiable {
+enum SessionActionPresentation: Identifiable, Equatable {
     case rename(AgentSession)
     case review(AgentSession)
 
@@ -106,6 +308,194 @@ enum SessionActionPresentation: Identifiable {
             return "rename:\(session.id)"
         case .review(let session):
             return "review:\(session.id)"
+        }
+    }
+}
+
+/// 纯值类型驱动的会话菜单内容，不持有 `@EnvironmentObject sessionStore` 或独立 `.sheet`。
+struct SessionActionMenuBody: View {
+    let state: SessionRowActionState
+    let onAction: (SessionRowAction) -> Void
+
+    var body: some View {
+        let session = state.session
+        let fullDirectoryPath = state.fullDirectoryPath
+
+        Group {
+            Button {
+                onAction(.copyPath(fullDirectoryPath))
+            } label: {
+                Label(L10n.text("ui.copy_path"), systemImage: "folder")
+            }
+            .disabled(fullDirectoryPath.isEmpty)
+            .accessibilityValue(fullDirectoryPath)
+
+            Button {
+                onAction(.copySessionID(session.id))
+            } label: {
+                Label(L10n.text("ui.copy_session_id"), systemImage: "number")
+            }
+            .accessibilityValue(session.id)
+
+            if let handoff = state.claudeComputerHandoff {
+                claudeComputerHandoffMenu(handoff, isRunning: session.isRunning)
+            }
+
+            Divider()
+
+            Button {
+                onAction(.togglePinned(session))
+            } label: {
+                Label(
+                    state.pinTitle,
+                    systemImage: state.pinSystemImage
+                )
+            }
+            .disabled(!state.canChangePinState)
+
+            // 条件动作留在子菜单，保持顶层条数稳定，降低按记忆位置点击时误触归档的风险。
+            Menu {
+                managementActions(session: session)
+            } label: {
+                Label(L10n.text("ui.more_actions"), systemImage: "ellipsis")
+            }
+            .menuOrder(.fixed)
+
+            if state.supportsArchive {
+                Divider()
+
+                Button(role: state.isArchived ? nil : .destructive) {
+                    onAction(.toggleArchived(session))
+                } label: {
+                    Label(state.archiveTitle, systemImage: state.archiveSystemImage)
+                }
+                .disabled(!state.canChangeArchiveState)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func claudeComputerHandoffMenu(
+        _ handoff: ClaudeComputerHandoffDetails,
+        isRunning: Bool
+    ) -> some View {
+        Menu {
+            Button {
+                onAction(.copyClaudeTerminalRecoveryCommand(handoff, isRunning: isRunning))
+            } label: {
+                Label(L10n.text("ui.copy_claude_recovery_command"), systemImage: "terminal")
+            }
+            .accessibilityValue(handoff.terminalCommand)
+            .accessibilityIdentifier("sessionActions.claudeHandoff.copyTerminalCommand")
+
+            Button {
+                onAction(.copyClaudeSlashResumeCommand(handoff, isRunning: isRunning))
+            } label: {
+                Label(L10n.text("ui.copy_claude_slash_resume_command"), systemImage: "doc.on.doc")
+            }
+            .accessibilityValue(handoff.slashResumeCommand)
+            .accessibilityIdentifier("sessionActions.claudeHandoff.copySlashResume")
+        } label: {
+            Label(L10n.text("ui.continue_on_computer"), systemImage: "desktopcomputer")
+        }
+        .menuOrder(.fixed)
+        .accessibilityIdentifier("sessionActions.claudeHandoff")
+    }
+
+    @ViewBuilder
+    private func managementActions(session: AgentSession) -> some View {
+        Group {
+            if state.isObserving {
+                Button {
+                    onAction(.takeOver(session))
+                } label: {
+                    Label(L10n.text("ui.take_over_to_ipad"), systemImage: "hand.raised.fill")
+                }
+            }
+
+            if state.canChangeReadState {
+                Button {
+                    onAction(.toggleReadState(session))
+                } label: {
+                    Label(state.readTitle, systemImage: state.readSystemImage)
+                }
+            }
+
+            if state.supportsCodexThreadManagement {
+                Divider()
+
+                Button {
+                    onAction(.presentRename(session))
+                } label: {
+                    Label(L10n.text("ui.rename"), systemImage: "pencil")
+                }
+
+                Button {
+                    onAction(.duplicate(session))
+                } label: {
+                    Label(L10n.text("ui.duplicate_session"), systemImage: "doc.on.doc")
+                }
+                .disabled(!state.canDuplicate)
+
+                Button {
+                    onAction(.compactContext(session))
+                } label: {
+                    Label(
+                        L10n.text("ui.compression_context"),
+                        systemImage: "arrow.down.right.and.arrow.up.left"
+                    )
+                }
+                .disabled(!state.canCompactContext)
+
+                Button {
+                    onAction(.presentReview(session))
+                } label: {
+                    Label(L10n.text("ui.start_code_review"), systemImage: "checklist.checked")
+                }
+                .disabled(!state.canStartReview)
+            }
+
+            Divider()
+
+            Button {
+                onAction(.handoffToWorktree(session))
+            } label: {
+                Label(
+                    L10n.text("ui.go_to_the_new_git_worktree"),
+                    systemImage: "arrow.triangle.branch"
+                )
+            }
+            .disabled(!state.canHandoffToWorktree)
+
+            Menu {
+                Button {
+                    onAction(.scheduleReminder(session, after: 30 * 60))
+                } label: {
+                    Label(L10n.text("ui.30_minutes_later"), systemImage: "timer")
+                }
+                Button {
+                    onAction(.scheduleReminder(session, after: 2 * 60 * 60))
+                } label: {
+                    Label(L10n.text("ui.2_hours_later"), systemImage: "clock")
+                }
+                Button {
+                    onAction(.scheduleReminder(session, after: 24 * 60 * 60))
+                } label: {
+                    Label(L10n.text("ui.tomorrow"), systemImage: "calendar")
+                }
+                if state.reminder != nil {
+                    Button(role: .destructive) {
+                        onAction(.clearReminder(session))
+                    } label: {
+                        Label(L10n.text("ui.clear_reminder"), systemImage: "bell.slash")
+                    }
+                }
+            } label: {
+                Label(
+                    L10n.text("ui.reminder"),
+                    systemImage: state.reminder == nil ? "bell" : "bell.fill"
+                )
+            }
         }
     }
 }
@@ -120,183 +510,11 @@ struct SessionActionMenuContent: View {
     @Binding var presentation: SessionActionPresentation?
 
     var body: some View {
-        let actions = SessionRowActionController(sessionStore: sessionStore, session: session)
-        let reminder = sessionStore.sessionReminder(for: session.id)
-        let fullDirectoryPath = session.dir.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        Group {
-            Button {
-                UIPasteboard.general.string = fullDirectoryPath
-            } label: {
-                Label(L10n.text("ui.copy_path"), systemImage: "folder")
-            }
-            .disabled(fullDirectoryPath.isEmpty)
-            .accessibilityValue(fullDirectoryPath)
-
-            Button {
-                UIPasteboard.general.string = session.id
-            } label: {
-                Label(L10n.text("ui.copy_session_id"), systemImage: "number")
-            }
-            .accessibilityValue(session.id)
-
-            if let handoff = sessionStore.claudeComputerHandoffDetails(for: session) {
-                claudeComputerHandoffMenu(handoff)
-            }
-
-            Divider()
-
-            Button {
-                actions.togglePinned()
-            } label: {
-                Label(
-                    actions.pinTitle,
-                    systemImage: actions.pinSystemImage
-                )
-            }
-            .disabled(!actions.canChangePinState)
-
-            // 条件动作留在子菜单，保持顶层条数稳定，降低按记忆位置点击时误触归档的风险。
-            Menu {
-                managementActions(actions: actions, reminder: reminder)
-            } label: {
-                Label(L10n.text("ui.more_actions"), systemImage: "ellipsis")
-            }
-            .menuOrder(.fixed)
-
-            if actions.supportsArchive {
-                Divider()
-
-                Button(role: actions.isArchived ? nil : .destructive) {
-                    actions.toggleArchived()
-                } label: {
-                    Label(actions.archiveTitle, systemImage: actions.archiveSystemImage)
-                }
-                .disabled(!actions.canChangeArchiveState)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func claudeComputerHandoffMenu(_ handoff: ClaudeComputerHandoffDetails) -> some View {
-        Menu {
-            Button {
-                sessionStore.copyClaudeTerminalRecoveryCommand(handoff, isRunning: session.isRunning)
-            } label: {
-                Label(L10n.text("ui.copy_claude_recovery_command"), systemImage: "terminal")
-            }
-            .accessibilityValue(handoff.terminalCommand)
-            .accessibilityIdentifier("sessionActions.claudeHandoff.copyTerminalCommand")
-
-            Button {
-                sessionStore.copyClaudeSlashResumeCommand(handoff, isRunning: session.isRunning)
-            } label: {
-                Label(L10n.text("ui.copy_claude_slash_resume_command"), systemImage: "doc.on.doc")
-            }
-            .accessibilityValue(handoff.slashResumeCommand)
-            .accessibilityIdentifier("sessionActions.claudeHandoff.copySlashResume")
-        } label: {
-            Label(L10n.text("ui.continue_on_computer"), systemImage: "desktopcomputer")
-        }
-        .menuOrder(.fixed)
-        .accessibilityIdentifier("sessionActions.claudeHandoff")
-    }
-
-    @ViewBuilder
-    private func managementActions(actions: SessionRowActionController, reminder: SessionReminder?) -> some View {
-        Group {
-            if sessionStore.isSessionObserving(session) {
-                Button {
-                    sessionStore.takeOverSession(session)
-                } label: {
-                    Label(L10n.text("ui.take_over_to_ipad"), systemImage: "hand.raised.fill")
-                }
-            }
-
-            if actions.canChangeReadState {
-                Button {
-                    actions.toggleReadState()
-                } label: {
-                    Label(actions.readTitle, systemImage: actions.readSystemImage)
-                }
-            }
-
-            if sessionStore.supportsCodexThreadManagement(session) {
-                Divider()
-
-                Button {
-                    presentation = .rename(session)
-                } label: {
-                    Label(L10n.text("ui.rename"), systemImage: "pencil")
-                }
-
-                Button {
-                    Task { await sessionStore.duplicateSessionInCurrentWorkspace(session) }
-                } label: {
-                    Label(L10n.text("ui.duplicate_session"), systemImage: "doc.on.doc")
-                }
-                .disabled(
-                    session.isRunning || sessionStore.duplicatingSessionIDs.contains(session.id)
-                )
-
-                Button {
-                    Task { await sessionStore.compactSessionContext(session) }
-                } label: {
-                    Label(
-                        L10n.text("ui.compression_context"),
-                        systemImage: "arrow.down.right.and.arrow.up.left"
-                    )
-                }
-                .disabled(session.isRunning)
-
-                Button {
-                    presentation = .review(session)
-                } label: {
-                    Label(L10n.text("ui.start_code_review"), systemImage: "checklist.checked")
-                }
-                .disabled(session.isRunning)
-            }
-
-            Divider()
-
-            Button {
-                Task { await sessionStore.handoffSessionToWorktree(session) }
-            } label: {
-                Label(
-                    L10n.text("ui.go_to_the_new_git_worktree"),
-                    systemImage: "arrow.triangle.branch"
-                )
-            }
-            .disabled(session.isRunning || sessionStore.isCreatingWorktree)
-
-            Menu {
-                Button {
-                    Task { await sessionStore.scheduleSessionReminder(session, after: 30 * 60) }
-                } label: {
-                    Label(L10n.text("ui.30_minutes_later"), systemImage: "timer")
-                }
-                Button {
-                    Task { await sessionStore.scheduleSessionReminder(session, after: 2 * 60 * 60) }
-                } label: {
-                    Label(L10n.text("ui.2_hours_later"), systemImage: "clock")
-                }
-                Button {
-                    Task { await sessionStore.scheduleSessionReminder(session, after: 24 * 60 * 60) }
-                } label: {
-                    Label(L10n.text("ui.tomorrow"), systemImage: "calendar")
-                }
-                if reminder != nil {
-                    Button(role: .destructive) {
-                        sessionStore.clearSessionReminder(session)
-                    } label: {
-                        Label(L10n.text("ui.clear_reminder"), systemImage: "bell.slash")
-                    }
-                }
-            } label: {
-                Label(
-                    L10n.text("ui.reminder"),
-                    systemImage: reminder == nil ? "bell" : "bell.fill"
-                )
+        SessionActionMenuBody(
+            state: SessionRowActionState(session: session, sessionStore: sessionStore)
+        ) { action in
+            SessionRowActionDispatcher.perform(action, in: sessionStore) { destination in
+                presentation = destination
             }
         }
     }
@@ -331,79 +549,92 @@ private struct SessionActionSheetsModifier: ViewModifier {
     }
 }
 
+/// 行级轻量动作修饰符：仅消费页面传入的值类型快照与共享回调，
+/// 彻底移除每行的 `@EnvironmentObject sessionStore` 订阅与独立 `.sheet`。
+struct SessionRowSharedActionsModifier: ViewModifier {
+    let state: SessionRowActionState
+    let onAction: (SessionRowAction) -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .contextMenu {
+                SessionActionMenuBody(state: state, onAction: onAction)
+            }
+            // 自定义动作与上下文菜单使用同一份快照与页面共享处理器；标签始终反映当前状态，
+            // regular iPad 即使不启用 swipe 也保留完整的 VoiceOver 等价入口。
+            .accessibilityActions {
+                Button(state.pinTitle) {
+                    onAction(.togglePinned(state.session))
+                }
+                .disabled(!state.canChangePinState)
+
+                if state.canChangeReadState {
+                    Button(state.readTitle) {
+                        onAction(.toggleReadState(state.session))
+                    }
+                }
+
+                if state.supportsArchive {
+                    Button(state.archiveTitle) {
+                        onAction(.toggleArchived(state.session))
+                    }
+                    .disabled(!state.canChangeArchiveState)
+                }
+            }
+    }
+}
+
+/// 兼容旧调用方（侧栏等未上提共享 Sheet 的页面）的包装修饰符。
 private struct SessionActionsContextMenuModifier: ViewModifier {
     @EnvironmentObject private var sessionStore: SessionStore
     @State private var presentation: SessionActionPresentation?
     let session: AgentSession
 
     func body(content: Content) -> some View {
-        let actions = SessionRowActionController(sessionStore: sessionStore, session: session)
+        let state = SessionRowActionState(session: session, sessionStore: sessionStore)
 
         content
-            .contextMenu {
-                SessionActionMenuContent(
-                    session: session,
-                    presentation: $presentation
-                )
-            }
-            // 自定义动作与上下文菜单使用同一控制器；标签始终反映当前状态，
-            // regular iPad 即使不启用 swipe 也保留完整的 VoiceOver 等价入口。
-            .accessibilityActions {
-                Button(actions.pinTitle) {
-                    actions.togglePinned()
-                }
-                .disabled(!actions.canChangePinState)
-
-                if actions.canChangeReadState {
-                    Button(actions.readTitle) {
-                        actions.toggleReadState()
+            .modifier(
+                SessionRowSharedActionsModifier(state: state) { action in
+                    SessionRowActionDispatcher.perform(action, in: sessionStore) { destination in
+                        presentation = destination
                     }
                 }
-
-                if actions.supportsArchive {
-                    Button(actions.archiveTitle) {
-                        actions.toggleArchived()
-                    }
-                    .disabled(!actions.canChangeArchiveState)
-                }
-            }
+            )
             .sessionActionSheets(presentation: $presentation)
     }
 }
 
-private struct SessionRowSwipeActionsModifier: ViewModifier {
-    @EnvironmentObject private var sessionStore: SessionStore
-    @EnvironmentObject private var themeStore: ThemeStore
+/// 轻量滑动动作修饰符：消费页面层快照与主题 Token，避免每行订阅 `SessionStore` 与 `ThemeStore`。
+struct SessionRowSharedSwipeActionsModifier: ViewModifier {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.colorScheme) private var colorScheme
 
-    let session: AgentSession
+    let state: SessionRowActionState
+    let tokens: ThemeTokens
+    let onAction: (SessionRowAction) -> Void
 
     @ViewBuilder
     func body(content: Content) -> some View {
         if horizontalSizeClass == .compact {
-            let actions = SessionRowActionController(sessionStore: sessionStore, session: session)
-            let tokens = themeStore.tokens(for: colorScheme)
-
             content
                 // LTR 下从左向右滑动揭示 leading；显式禁止 full swipe，避免误提交状态。
                 .swipeActions(edge: .leading, allowsFullSwipe: false) {
                     Button {
-                        actions.togglePinned()
+                        onAction(.togglePinned(state.session))
                     } label: {
-                        Label(actions.pinTitle, systemImage: actions.pinSystemImage)
+                        Label(state.pinTitle, systemImage: state.pinSystemImage)
                     }
-                    .tint(actions.isPinned ? tokens.sessionUnpinActionTint : tokens.sessionPinActionTint)
-                    .disabled(!actions.canChangePinState)
+                    .tint(state.isPinned ? tokens.sessionUnpinActionTint : tokens.sessionPinActionTint)
+                    .disabled(!state.canChangePinState)
 
-                    if actions.canChangeReadState {
+                    if state.canChangeReadState {
                         Button {
-                            actions.toggleReadState()
+                            onAction(.toggleReadState(state.session))
                         } label: {
-                            Label(actions.readTitle, systemImage: actions.readSystemImage)
+                            Label(state.readTitle, systemImage: state.readSystemImage)
                         }
                         .tint(
-                            actions.isUnread
+                            state.isUnread
                                 ? tokens.sessionMarkReadActionTint
                                 : tokens.sessionMarkUnreadActionTint
                         )
@@ -411,19 +642,38 @@ private struct SessionRowSwipeActionsModifier: ViewModifier {
                 }
                 // LTR 下从右向左滑动揭示 trailing；永久删除、停止和取消不进入滑动入口。
                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                    if actions.supportsArchive {
-                        Button(role: actions.isArchived ? nil : .destructive) {
-                            actions.toggleArchived()
+                    if state.supportsArchive {
+                        Button(role: state.isArchived ? nil : .destructive) {
+                            onAction(.toggleArchived(state.session))
                         } label: {
-                            Label(actions.archiveTitle, systemImage: actions.archiveSystemImage)
+                            Label(state.archiveTitle, systemImage: state.archiveSystemImage)
                         }
-                        .tint(actions.isArchived ? Color.blue : Color.red)
-                        .disabled(!actions.canChangeArchiveState)
+                        .tint(state.isArchived ? Color.blue : Color.red)
+                        .disabled(!state.canChangeArchiveState)
                     }
                 }
         } else {
             content
         }
+    }
+}
+
+private struct SessionRowSwipeActionsModifier: ViewModifier {
+    @EnvironmentObject private var sessionStore: SessionStore
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    let session: AgentSession
+
+    func body(content: Content) -> some View {
+        let state = SessionRowActionState(session: session, sessionStore: sessionStore)
+        let tokens = themeStore.tokens(for: colorScheme)
+
+        content.modifier(
+            SessionRowSharedSwipeActionsModifier(state: state, tokens: tokens) { action in
+                SessionRowActionDispatcher.perform(action, in: sessionStore) { _ in }
+            }
+        )
     }
 }
 
@@ -434,8 +684,23 @@ extension View {
         modifier(SessionActionSheetsModifier(presentation: presentation))
     }
 
+    func sessionRowActions(
+        state: SessionRowActionState,
+        onAction: @escaping (SessionRowAction) -> Void
+    ) -> some View {
+        modifier(SessionRowSharedActionsModifier(state: state, onAction: onAction))
+    }
+
     func sessionRowActions(_ session: AgentSession) -> some View {
         modifier(SessionActionsContextMenuModifier(session: session))
+    }
+
+    func sessionRowSwipeActions(
+        state: SessionRowActionState,
+        tokens: ThemeTokens,
+        onAction: @escaping (SessionRowAction) -> Void
+    ) -> some View {
+        modifier(SessionRowSharedSwipeActionsModifier(state: state, tokens: tokens, onAction: onAction))
     }
 
     func sessionRowSwipeActions(_ session: AgentSession) -> some View {
