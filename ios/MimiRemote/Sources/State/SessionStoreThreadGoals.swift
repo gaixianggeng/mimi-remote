@@ -92,9 +92,13 @@ extension SessionStore {
         }
     }
 
+    var canCheckRuntimeAvailability: Bool {
+        !isAppInBackground && !appStore.isCredentialMemorySuspended
+    }
+
     var confirmedRuntimeProviders: Set<String> {
         guard runtimeCapabilityProbeHistory.hostScope == appStore.activeHostScope,
-              !isAppInBackground, !appStore.isCredentialMemorySuspended else { return [] }
+              canCheckRuntimeAvailability else { return [] }
         return availableRuntimeProviders.filter { runtimeCapabilityProbeHistory.hasAvailability(for: $0, since: 1) }
     }
 
@@ -111,9 +115,9 @@ extension SessionStore {
         expectedHostScope: HostScope,
         now: Date
     ) async -> RuntimeAvailabilityCheck {
-        guard !Task.isCancelled, appStore.activeHostScope == expectedHostScope else { return .cancelledOrStale }
+        guard !Task.isCancelled, canCheckRuntimeAvailability,
+              appStore.activeHostScope == expectedHostScope else { return .cancelledOrStale }
         let preflight = beginRuntimeCapabilityProbe(hostScope: expectedHostScope)
-        guard isCurrentRuntimeCapabilityProbe(preflight) else { return .cancelledOrStale }
         guard let client = try? clientFactory() else { return .failed }
         do {
             try await client.refreshRuntimeConfiguration()
@@ -228,7 +232,7 @@ extension SessionStore {
     }
 
     private func isCurrentRuntimeCapabilityProbe(_ probe: RuntimeCapabilityProbe) -> Bool {
-        !Task.isCancelled && !isAppInBackground && !appStore.isCredentialMemorySuspended
+        !Task.isCancelled && canCheckRuntimeAvailability
             && appStore.activeHostScope == probe.hostScope
             && runtimeCapabilityProbeHistory.isActive(probe.revision)
     }

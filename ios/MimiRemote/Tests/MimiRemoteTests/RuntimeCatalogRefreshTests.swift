@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -5,6 +6,48 @@ import XCTest
 /// 不能把可用通道标成不可用（#777），也不能让菜单落到内置兜底（#778）。
 @MainActor
 final class RuntimeCatalogRefreshTests: XCTestCase {
+    func testNewSessionAvailabilityWaitsForForegroundAfterCredentialsAreReady() async throws {
+        let project = AgentProject(id: "work", name: "Work", path: "/tmp/test-work")
+        let client = MockSessionStoreClient(projects: [project], sessions: [], runtimeChannelAvailability: ["deepseek": true])
+        let store = makeStore(client: client)
+        _ = try await store.appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://192.0.2.20:8787", token: "test-token",
+            profileTarget: .newProfile(id: "mac-a", displayName: "Mac A"),
+            installationID: "installation-a"
+        ))
+        store.sidebarProjects = [project]
+        store.networkReachabilityStatus = .unsatisfied
+        let initialRequest = NewSessionSheet.RuntimeCheckRequest(sessionStore: store, retryCount: 0)
+        XCTAssertTrue(initialRequest.canCheck)
+        let initialCheck = await store.checkRuntimeAvailability(expectedHostScope: initialRequest.hostScope, now: Date())
+        guard case .checked = initialCheck else { return XCTFail("Expected a completed check before suspension") }
+
+        var foregroundTransitions: [Bool] = []
+        let lifetime = store.$isAppInBackground.sink { foregroundTransitions.append($0) }
+        defer { lifetime.cancel() }
+
+        store.suspendForBackground()
+        store.appStore.suspendCredentialsForBackground()
+        XCTAssertTrue(store.appStore.isCredentialMemorySuspended)
+        try await store.appStore.restoreCredentialsForForeground()
+        XCTAssertTrue(store.appStore.isConfigured)
+        XCTAssertFalse(store.appStore.isCredentialMemorySuspended)
+        let beforeResume = NewSessionSheet.RuntimeCheckRequest(sessionStore: store, retryCount: 0)
+        XCTAssertFalse(beforeResume.canCheck, "Restored credentials alone do not make the host ready")
+
+        await store.resumeFromForeground()
+        let afterResume = NewSessionSheet.RuntimeCheckRequest(sessionStore: store, retryCount: 0)
+        XCTAssertEqual(foregroundTransitions, [false, true, false], "The view must observe readiness without another credential change")
+        XCTAssertEqual(afterResume.hostScope, beforeResume.hostScope)
+        XCTAssertNotEqual(afterResume, beforeResume, "Recovery must restart the sheet task without manual retry")
+        XCTAssertNotEqual(afterResume, initialRequest, "An earlier result cannot reappear while the renewed check is pending")
+        XCTAssertTrue(afterResume.canCheck)
+
+        let check = await store.checkRuntimeAvailability(expectedHostScope: afterResume.hostScope, now: Date())
+        guard case .checked(let observation) = check else { return XCTFail("Expected an observed DeepSeek channel") }
+        XCTAssertEqual(store.runtimeAvailability(since: observation)["deepseek"], true)
+    }
+
     func testDirectCreationConfirmsEverySingleRuntimeAndAnExplicitEmptyHost() async {
         for available in RuntimeFeatureSupport.runtimeProviders.map({ [$0] }) + [[]] {
             let client = MockSessionStoreClient(projects: [], sessions: [])

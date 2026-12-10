@@ -453,6 +453,8 @@ struct WorkspaceRootView: View {
             credentialsSuspended: appStore.isCredentialMemorySuspended,
             hasNoConfiguredHost: isInNoHostEmptyState
         )
+        let runtimeAvailabilityHostScope = !isInNoHostEmptyState && sessionStore.canCheckRuntimeAvailability
+            ? appStore.activeHostScope : nil
         let gatedSelectedProject = gatedFetchWorkspaceID.flatMap { targetID in
             sessionStore.sidebarProjects.first { $0.id == targetID }
         }
@@ -608,12 +610,12 @@ struct WorkspaceRootView: View {
             // 当前 Profile 一旦成为唯一匹配，就应立即恢复旧版自定义图标值。
             migrateLegacyWorkspaceAppearance()
         }
-        .task(id: catalogRefreshScope) {
-            guard !catalogRefreshScope.hasNoConfiguredHost, !catalogRefreshScope.credentialsSuspended else { return }
+        .task(id: runtimeAvailabilityHostScope) {
+            guard let runtimeAvailabilityHostScope else { return }
             let now = currentDate()
-            await sessionStore.refreshWorkspaceRuntimeAvailability(expectedHostScope: catalogRefreshScope.hostScope, now: now)
+            await sessionStore.refreshWorkspaceRuntimeAvailability(expectedHostScope: runtimeAvailabilityHostScope, now: now)
             await sessionStore.refreshAppServerModelOptions(
-                expectedHostScope: catalogRefreshScope.hostScope,
+                expectedHostScope: runtimeAvailabilityHostScope,
                 refreshRuntimeCapabilities: false,
                 now: now
             )

@@ -21,10 +21,19 @@ struct NewSessionSheet: View {
     @State private var runtimeRetryCount = 0
     @State private var runtimeCheck: (request: RuntimeCheckRequest, result: SessionStore.RuntimeAvailabilityCheck)?
 
-    private struct RuntimeCheckRequest: Equatable {
+    struct RuntimeCheckRequest: Equatable {
         let hostScope: HostScope
+        let credentialGeneration: UInt64
         let canCheck: Bool
         let retryCount: Int
+
+        @MainActor
+        init(sessionStore: SessionStore, retryCount: Int) {
+            hostScope = sessionStore.appStore.activeHostScope
+            credentialGeneration = sessionStore.appStore.credentialLifecycleGeneration
+            canCheck = sessionStore.canCheckRuntimeAvailability && !sessionStore.sidebarProjects.isEmpty
+            self.retryCount = retryCount
+        }
     }
 
     let onCreated: (SessionID) -> Void
@@ -34,6 +43,7 @@ struct NewSessionSheet: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let request = runtimeCheckRequest
 
         NavigationStack {
             Group {
@@ -114,8 +124,8 @@ struct NewSessionSheet: View {
         .onAppear {
             synchronizeWorkspaceSelection()
         }
-        .task(id: runtimeCheckRequest) {
-            await checkRuntimeAvailability(runtimeCheckRequest)
+        .task(id: request) {
+            await checkRuntimeAvailability(request)
         }
         .onChange(of: sessionStore.sidebarProjects.map(\.id)) { _, _ in
             synchronizeWorkspaceSelection()
@@ -458,18 +468,21 @@ struct NewSessionSheet: View {
     }
 
     private var runtimeCheckRequest: RuntimeCheckRequest {
-        RuntimeCheckRequest(
-            hostScope: appStore.activeHostScope,
-            canCheck: !appStore.isCredentialMemorySuspended && !sessionStore.sidebarProjects.isEmpty,
-            retryCount: runtimeRetryCount
-        )
+        RuntimeCheckRequest(sessionStore: sessionStore, retryCount: runtimeRetryCount)
     }
 
     private func checkRuntimeAvailability(_ request: RuntimeCheckRequest) async {
+        guard !Task.isCancelled, request == runtimeCheckRequest else { return }
+        runtimeCheck = nil
         guard request.canCheck else { return }
         let result = await sessionStore.checkRuntimeAvailability(expectedHostScope: request.hostScope, now: Date())
         guard !Task.isCancelled, request == runtimeCheckRequest else { return }
-        runtimeCheck = (request, result)
+        switch result {
+        case .cancelledOrStale:
+            break
+        case .failed, .checked:
+            runtimeCheck = (request, result)
+        }
     }
 
     private func leaveSheetForCreatedSession(_ sessionID: SessionID) {
