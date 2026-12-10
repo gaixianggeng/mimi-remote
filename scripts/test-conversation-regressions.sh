@@ -275,6 +275,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testStaleInterruptRuntimeClearsPendingReplayAndRejectsLateRequests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testStaleInterruptRuntimePreservesSupersedingTurn \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testNonStaleInterruptRuntimeFailureKeepsActiveTurn \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testLateInterruptFailuresDoNotReplaceNewerTurnStopFeedback \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testCurrentAndThreadLevelInterruptFailuresStillReportRejection \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testStaleStopRealAPIClientsCloseRuntimeWithoutReleasingNextTurn \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testStaleStopRealAPIClientDoesNotCloseSupersedingTurn \
   -only-testing:MimiRemoteTests/CodexTurnInterruptBeforeStartTests \

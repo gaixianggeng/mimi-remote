@@ -427,6 +427,10 @@ extension SessionStore {
                     )
                     return
                 }
+                if let expectedTurnID = failure.expectedTurnID,
+                   self.sessionsByID[session.id]?.activeTurnID != expectedTurnID {
+                    return
+                }
                 if self.statusMessage == L10n.text("ui.stopping_current_reply") {
                     self.setStatusMessage(nil)
                 }
@@ -710,16 +714,14 @@ extension SessionStore {
         hostScope: HostScope,
         expectedTurnID: TurnID? = nil
     ) async {
-        let activeTurnID = sessionsByID[sessionID]?.activeTurnID
-        let stillTargetsActiveTurn = activeTurnID != nil
-            && (expectedTurnID == nil || expectedTurnID == activeTurnID)
-        guard stillTargetsActiveTurn, let turnID = activeTurnID else {
-            // 已经没有需要收敛的活跃轮次（或活跃轮次已经换成别的），只剩可能残留的停止提示要收掉。
+        guard let turnID = sessionsByID[sessionID]?.activeTurnID else {
+            // 没有活跃轮次时，只清理可能残留的停止提示。
             if statusMessage == L10n.text("ui.stopping_current_reply") {
                 setStatusMessage(nil)
             }
             return
         }
+        guard expectedTurnID == nil || expectedTurnID == turnID else { return }
         await applyRuntimeEvent(
             .turnCompleted(AgentEventMetadata(
                 seq: nil,

@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -316,6 +317,79 @@ extension ConversationDataFlowTests {
         )
         XCTAssertEqual(store.selectedSession?.status, SessionStatus.running.rawValue)
         XCTAssertNil(store.errorMessage)
+    }
+
+    func testLateInterruptFailuresDoNotReplaceNewerTurnStopFeedback() async throws {
+        let lateFailures = [
+            ControlCommandFailure.classify(
+                AgentAPIError.server(status: 403, message: "Original stop rejected"),
+                expectedTurnID: "turn-old"
+            ),
+            ControlCommandFailure(kind: .staleTarget, message: "turn not found", expectedTurnID: "turn-old")
+        ]
+        for failure in lateFailures {
+            let harness = try await makeInterruptHarness(
+                projectID: "project-interrupt-feedback",
+                sessionID: "session-interrupt-feedback",
+                activeTurnID: "turn-old"
+            )
+            let store = harness.store
+            let stopping = L10n.text("ui.stopping_current_reply")
+            store.interruptSelectedTurn()
+            store.updateSession(harness.session.id) { $0.activeTurnID = "turn-new" }
+            store.interruptSelectedTurn()
+            XCTAssertEqual(harness.socket.sentCtrlCTurnIDs, ["turn-old", "turn-new"])
+            XCTAssertEqual(store.statusMessage, stopping)
+
+            let unexpectedFeedback = expectation(description: "Superseded \(failure.kind) stop changes current feedback")
+            unexpectedFeedback.isInverted = true
+            unexpectedFeedback.assertForOverFulfill = false
+            let statusObservation = store.$statusMessage.dropFirst().sink { _ in
+                unexpectedFeedback.fulfill()
+            }
+            let errorObservation = store.$errorPresentation.dropFirst().sink { _ in
+                unexpectedFeedback.fulfill()
+            }
+            harness.socket.emitControlFailure(failure)
+
+            await fulfillment(of: [unexpectedFeedback], timeout: 0.3)
+            statusObservation.cancel()
+            errorObservation.cancel()
+            XCTAssertEqual(store.selectedSession?.activeTurnID, "turn-new")
+            XCTAssertEqual(store.statusMessage, stopping)
+            XCTAssertNil(store.errorPresentation)
+        }
+    }
+
+    func testCurrentAndThreadLevelInterruptFailuresStillReportRejection() async throws {
+        for expectedTurnID in ["turn-current", nil] as [TurnID?] {
+            let harness = try await makeInterruptHarness(
+                projectID: "project-current-interrupt-feedback",
+                sessionID: "session-current-interrupt-feedback",
+                activeTurnID: "turn-current"
+            )
+            let store = harness.store
+            store.interruptSelectedTurn()
+            XCTAssertEqual(harness.socket.sentCtrlCTurnIDs, ["turn-current"])
+            XCTAssertEqual(store.statusMessage, L10n.text("ui.stopping_current_reply"))
+            let didReportError = expectation(description: "Current stop failure is visible")
+            let observation = store.$errorPresentation.dropFirst().sink { failure in
+                if failure != nil {
+                    didReportError.fulfill()
+                }
+            }
+            let rejection = AgentAPIError.server(status: 403, message: "Current stop rejected")
+            harness.socket.emitControlFailure(ControlCommandFailure.classify(rejection, expectedTurnID: expectedTurnID))
+
+            await fulfillment(of: [didReportError], timeout: 3)
+            observation.cancel()
+            XCTAssertEqual(store.selectedSession?.activeTurnID, "turn-current")
+            XCTAssertNil(store.statusMessage)
+            XCTAssertEqual(store.errorMessage, L10n.format(
+                "ui.failed_to_send_control_command_value",
+                rejection.localizedDescription
+            ))
+        }
     }
 
     /// 以 thread 为目标的陈旧失败不带具体轮次：仍然收敛当前活跃轮次（gh-509）。
