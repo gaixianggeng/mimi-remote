@@ -89,6 +89,11 @@ struct SessionLibraryDirectoryBatchEntry {
     let requestLineage: UUID?
 }
 
+enum SessionLibraryDirectorySettlement: Equatable {
+    case firstUsablePage
+    case completedDirectoryPhase
+}
+
 enum DeferredSessionLibraryCommit {
     case directoryBatch(
         entries: [SessionLibraryDirectoryBatchEntry],
@@ -96,7 +101,7 @@ enum DeferredSessionLibraryCommit {
         generation: Int,
         consistency: SessionListConsistency,
         restartsFromFirst: Bool,
-        settlesInitialLibraryProfileID: String?
+        settlement: SessionLibraryDirectorySettlement?
     )
     case controlledGlobal(
         discovered: [AgentSession],
@@ -988,7 +993,7 @@ extension SessionStore {
                 generation,
                 consistency,
                 restartsFromFirst,
-                settlesInitialLibraryProfileID
+                settlement
             ):
                 commitSessionLibraryDirectoryBatch(
                     entries,
@@ -996,7 +1001,7 @@ extension SessionStore {
                     generation: generation,
                     consistency: consistency,
                     restartsFromFirst: restartsFromFirst,
-                    settlesInitialLibraryProfileID: settlesInitialLibraryProfileID
+                    settlement: settlement
                 )
             case let .controlledGlobal(
                 discovered,
@@ -1018,6 +1023,29 @@ extension SessionStore {
         }
     }
 
+    func hasCurrentDeferredFirstDirectoryPage(hostScope: HostScope, generation: Int) -> Bool {
+        deferredSessionLibraryCommits.contains { commit in
+            guard case let .directoryBatch(entries, queuedHost, queuedGeneration, _, _, settlement) = commit,
+                  queuedHost == hostScope, queuedGeneration == generation, settlement == .firstUsablePage else {
+                return false
+            }
+            return entries.contains { hasListableSessionLibraryPage($0) }
+        }
+    }
+
+    func hasListableSessionLibraryPage(_ entry: SessionLibraryDirectoryBatchEntry) -> Bool {
+        guard isCurrentWorkspaceIdentity(entry.workspace) else { return false }
+        let runtime = Self.normalizedRuntimeProvider(entry.runtimeProvider)
+        if let lineage = entry.requestLineage,
+           !isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace, runtimeProvider: runtime) {
+            return false
+        }
+        return entry.page.sessions.contains { session in
+            Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == runtime
+                && isListableSession(session)
+        }
+    }
+
     /// 目录阶段批量提交：若正处于工作区横向拖动期则暂缓至停稳，否则立刻一次合并写入 `sessions`。
     func commitOrDeferSessionLibraryDirectoryBatch(
         _ entries: [SessionLibraryDirectoryBatchEntry],
@@ -1025,7 +1053,7 @@ extension SessionStore {
         generation: Int,
         consistency: SessionListConsistency,
         restartsFromFirst: Bool,
-        settlesInitialLibraryProfileID: String?
+        settlement: SessionLibraryDirectorySettlement?
     ) {
         guard appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation else {
@@ -1038,7 +1066,7 @@ extension SessionStore {
                 generation: generation,
                 consistency: consistency,
                 restartsFromFirst: restartsFromFirst,
-                settlesInitialLibraryProfileID: settlesInitialLibraryProfileID
+                settlement: settlement
             ))
             return
         }
@@ -1048,7 +1076,7 @@ extension SessionStore {
             generation: generation,
             consistency: consistency,
             restartsFromFirst: restartsFromFirst,
-            settlesInitialLibraryProfileID: settlesInitialLibraryProfileID
+            settlement: settlement
         )
     }
 
@@ -1059,7 +1087,7 @@ extension SessionStore {
         generation: Int,
         consistency: SessionListConsistency,
         restartsFromFirst: Bool,
-        settlesInitialLibraryProfileID: String?
+        settlement: SessionLibraryDirectorySettlement?
     ) {
         guard appStore.activeHostScope == hostScope,
               appStore.connectionGeneration == generation else {
@@ -1070,6 +1098,7 @@ extension SessionStore {
         var nextIndexByID = sessionIndexByID
         var allPreparedSessions: [AgentSession] = []
         var acceptedEntries: [(entry: SessionLibraryDirectoryBatchEntry, normalizedRuntime: String)] = []
+        var acceptedListablePage = false
 
         for entry in entries {
             guard isCurrentWorkspaceIdentity(entry.workspace) else { continue }
@@ -1125,6 +1154,9 @@ extension SessionStore {
                 resolvedPageSessions = pageSessions
             }
             let prepared = resolvedPageSessions.map(sessionPreparedForStorage)
+            if settlement == .firstUsablePage, !acceptedListablePage {
+                acceptedListablePage = prepared.contains { pageIDs.contains($0.id) && isListableSession($0) }
+            }
             if !prepared.isEmpty {
                 allPreparedSessions.append(contentsOf: prepared)
                 for session in prepared {
@@ -1167,8 +1199,8 @@ extension SessionStore {
             }
             clearWorkspaceUnavailable(entry.workspace.id)
         }
-        if let profileID = settlesInitialLibraryProfileID {
-            settleInitialSessionLibrary(profileID: profileID)
+        if settlement == .completedDirectoryPhase || acceptedListablePage {
+            settleInitialSessionLibrary(profileID: hostScope.profileID)
         }
     }
 

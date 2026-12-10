@@ -284,6 +284,111 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         await verifyEarlyDirectoryPublication(hasExistingHistory: true, pausesPublication: true)
     }
 
+    func testColdLibrarySettlesWhenCurrentDeferredDirectoryPublishes() async {
+        await verifyDeferredDirectoryPublication(flushAfterNextArrives: true, invalidate: nil)
+    }
+
+    func testColdLibraryWaitsForCurrentDirectoryAfterDeferredWorkspaceRemap() async {
+        await verifyDeferredDirectoryPublication(invalidate: remapDeferredWorkspace)
+    }
+
+    func testColdLibraryQueuesReplacementWhenDeferredWorkspaceRemapsDuringDrag() async {
+        await verifyDeferredDirectoryPublication(flushAfterNextArrives: true, invalidate: remapDeferredWorkspace)
+    }
+
+    func testColdLibraryWaitsForCurrentDirectoryAfterDeferredLineageChanges() async {
+        await verifyDeferredDirectoryPublication { store, workspace in
+            let key = store.workspaceSessionFirstPageKey(for: workspace)
+            let previousLineage = store.sessionListRequestLineageByWorkspaceKey[key]
+            XCTAssertNotNil(previousLineage)
+            store.sessionListRequestLineageByWorkspaceKey[key] = UUID()
+            XCTAssertNotEqual(store.sessionListRequestLineageByWorkspaceKey[key], previousLineage)
+            XCTAssertTrue(store.isCurrentWorkspaceIdentity(workspace))
+        }
+    }
+
+    private func remapDeferredWorkspace(_ store: SessionStore, _ workspace: AgentWorkspace) {
+        guard let index = store.recentWorkspaces.firstIndex(where: { $0.id == workspace.id }) else {
+            return XCTFail("Expected the workspace to exist before remapping it")
+        }
+        store.recentWorkspaces[index] = AgentWorkspace(project: AgentProject(
+            id: workspace.id, name: workspace.project.name, path: "/tmp/remapped-directory"
+        ))
+        XCTAssertFalse(store.isCurrentWorkspaceIdentity(workspace))
+    }
+
+    private func verifyDeferredDirectoryPublication(
+        flushAfterNextArrives: Bool = false,
+        invalidate: ((SessionStore, AgentWorkspace) -> Void)?
+    ) async {
+        let empty = AgentWorkspace(project: makeProject(id: "empty-before-deferred-directory"))
+        let first = AgentWorkspace(project: makeProject(id: "first-deferred-directory"))
+        let next = AgentWorkspace(project: makeProject(id: "next-current-directory"))
+        let slow = AgentWorkspace(project: makeProject(id: "still-pending-directory"))
+        let workspaces = [empty, first, next, slow]
+        let nextRequest = InitialLibrarySleepGate()
+        let slowRequest = InitialLibrarySleepGate()
+        let emptyStateTimeout = InitialLibrarySleepGate()
+        let client = MockSessionStoreClient(
+            projects: workspaces.map(\.project), sessions: [],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        client.workspacePageHandler = { workspace, _ in
+            if workspace.id == empty.id { return SessionsPage(sessions: []) }
+            if workspace.id == next.id { await nextRequest.wait(0) }
+            if workspace.id == slow.id { await slowRequest.wait(0) }
+            return SessionsPage(sessions: [self.makeBudgetSession(workspace.id, projectID: workspace.id, source: "codex")])
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, sessionListSleep: { await emptyStateTimeout.wait($0) }
+        )
+        let profileID = appStore.activeHostScope.profileID
+        store.recentWorkspaces = workspaces
+        store.setWorkspaceHorizontalScrollActive(true)
+
+        let refresh = Task { await store.refreshSessionLibraryIndex() }
+        await nextRequest.waitUntilStarted()
+        XCTAssertEqual(store.deferredSessionLibraryCommits.count, 1)
+        XCTAssertTrue(store.sessionLibrarySessions.isEmpty)
+        XCTAssertFalse(store.settledInitialSessionLibraryProfileIDs.contains(profileID))
+
+        invalidate?(store, first)
+        let firstIsCurrent = invalidate == nil
+        if flushAfterNextArrives {
+            await nextRequest.release()
+            await slowRequest.waitUntilStarted()
+            XCTAssertTrue(store.sessionLibrarySessions.isEmpty)
+            if firstIsCurrent {
+                XCTAssertEqual(store.deferredSessionLibraryCommits.count, 1, "A valid queued first page is enough while dragging")
+            }
+        }
+        store.setWorkspaceHorizontalScrollActive(false)
+        let expectedAtIdle = firstIsCurrent ? [first.id] : (flushAfterNextArrives ? [next.id] : [])
+        XCTAssertEqual(store.sessionLibrarySessions.map(\.id), expectedAtIdle)
+        XCTAssertEqual(
+            store.settledInitialSessionLibraryProfileIDs.contains(profileID), !expectedAtIdle.isEmpty,
+            "Dropping an obsolete deferred page must not settle the initial library"
+        )
+
+        if !flushAfterNextArrives {
+            await nextRequest.release()
+            await slowRequest.waitUntilStarted()
+        }
+        XCTAssertEqual(
+            store.sessionLibrarySessions.map(\.id), firstIsCurrent ? [first.id] : [next.id],
+            "If the first result was dropped, the next usable directory must publish while another is pending"
+        )
+        XCTAssertTrue(store.settledInitialSessionLibraryProfileIDs.contains(profileID))
+        XCTAssertTrue(client.requestedControlledGlobalRuntimes.isEmpty)
+
+        await slowRequest.release()
+        await refresh.value
+        await emptyStateTimeout.release()
+        XCTAssertEqual(Set(store.sessionLibrarySessions.map(\.id)), Set(firstIsCurrent ? [first.id, next.id, slow.id] : [next.id, slow.id]))
+    }
+
     func testColdLibraryPublishesBeforeSlowRuntimeInSameDirectoryReturns() async {
         let workspace = AgentWorkspace(project: makeProject(id: "directory-with-two-runtimes"))
         let ready = makeBudgetSession("ready-codex", projectID: workspace.id, source: "codex")
