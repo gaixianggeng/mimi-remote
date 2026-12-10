@@ -130,6 +130,7 @@ extension SessionStore {
            nativeHarnessAvailabilityObservation?.hostScope != hostScope {
             interruptedNativeHarnessProbeScope = hostScope
         }
+        cancelNativeHarnessRecovery()
         appServerModelRefreshLease = nil
         runtimeCapabilityProbeHistory.retire()
     }

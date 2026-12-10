@@ -65,19 +65,45 @@ extension SessionStore {
             restoreNativeHarnessHostEvents(now: now)
             return
         }
-        guard interruptedNativeHarnessProbeScope == hostScope
+        guard nativeHarnessRecovery == nil,
+              interruptedNativeHarnessProbeScope == hostScope
                 || nativeHarnessAvailabilityObservation?.hostScope == hostScope else { return }
         let credentialGeneration = appStore.credentialLifecycleGeneration
-        Task { @MainActor [weak self] in
-            guard let self, !self.isAppInBackground,
-                  self.appStore.activeHostScope == hostScope,
-                  self.appStore.credentialLifecycleGeneration == credentialGeneration else { return }
+        let recoveryID = UUID()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.nativeHarnessRecovery?.id == recoveryID { self.nativeHarnessRecovery = nil }
+            }
+            @MainActor func needsObservation() -> Bool {
+                !Task.isCancelled && self.nativeHarnessRecovery?.id == recoveryID
+                    && self.appStore.activeHostScope == hostScope
+                    && self.appStore.credentialLifecycleGeneration == credentialGeneration
+                    && !self.isAppInBackground && !self.isNetworkUnavailable
+                    && self.connectionTermination == nil && !self.appStore.requiresRePairing
+                    && !self.hasFreshNativeHarnessAvailability(for: hostScope, at: self.sessionListNow())
+            }
+            guard needsObservation() else { return }
             await self.refreshAppServerModelOptions(
                 expectedHostScope: hostScope,
                 channelCapabilityCooldown: Self.runtimeChannelCapabilityRefreshCooldown,
                 now: self.sessionListNow()
             )
+            // 通道探测的瞬时错误与工作区列表是否成功无关。沿用前台恢复的短退避，
+            // 后续只重探 Harness；明确启用或禁用都会结束本轮恢复。
+            for delay in [UInt64(300_000_000), 900_000_000] {
+                guard needsObservation() else { return }
+                await self.sessionListSleep(delay)
+                guard needsObservation() else { return }
+                _ = await self.retryRuntimeAvailability(Self.nativeHarnessRuntimeProvider)
+            }
         }
+        nativeHarnessRecovery = (recoveryID, task)
+    }
+
+    func cancelNativeHarnessRecovery() {
+        nativeHarnessRecovery?.task.cancel()
+        nativeHarnessRecovery = nil
     }
 
     func restoreNativeHarnessHostEvents(now: Date) {
@@ -125,6 +151,7 @@ extension SessionStore {
     func stopNativeHarnessHostEvents(onlyIfUnavailable: Bool = false) {
         guard !onlyIfUnavailable || !isNativeHarnessDirectoryEnabled else { return }
         if !onlyIfUnavailable {
+            cancelNativeHarnessRecovery()
             nativeHarnessAvailabilityObservation = nil
         }
         guard let client = appStore.activeRuntimeBundle?.harness else { return }

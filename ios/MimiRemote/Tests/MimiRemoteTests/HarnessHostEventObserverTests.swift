@@ -808,6 +808,58 @@ final class HarnessHostEventObserverTests: XCTestCase {
         XCTAssertEqual(clients.count, 1, "后台期间关闭的通道不能重新打开")
     }
 
+    func testForegroundRetriesUnknownExpiredHarnessAvailabilityAndStartsOneReplacementStream() async throws {
+        var clients: [FakeHarnessSessionClient] = []
+        let appStore = makeIsolatedAppStoreForHarnessHostEvents { _, _ in
+            let client = FakeHarnessSessionClient()
+            clients.append(client)
+            return client
+        }
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://retry-harness.example.invalid", token: "fixture"
+        ))
+        let catalog = MockSessionStoreClient(
+            projects: [], sessions: [], runtimeChannelAvailability: ["codex": true, "deepseek": true]
+        )
+        var now = Date(timeIntervalSince1970: 4_000)
+        let retryDelay = PreparedConnectionGate()
+        defer { Task { await retryDelay.release() } }
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { catalog }, sessionListNow: { now },
+            sessionListSleep: { delay in
+                if delay == 300_000_000 {
+                    await retryDelay.wait()
+                }
+            }
+        )
+        let ttl = SessionStore.runtimeChannelCapabilityRefreshCooldown
+        await store.refreshAppServerModelOptions(channelCapabilityCooldown: ttl, now: now)
+        XCTAssertEqual(clients.first?.startHostEventsCallCount, 1)
+
+        store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        now = now.addingTimeInterval(ttl + 1)
+        catalog.runtimeChannelErrors = ["deepseek"]
+        var observations = 0
+        catalog.runtimeChannelDiagnosticsHandler = { [weak catalog] in
+            observations += 1
+            catalog?.runtimeChannelErrors = []
+            return [:]
+        }
+        try await appStore.restoreCredentialsForForeground()
+        await store.resumeFromForeground()
+        await retryDelay.waitUntilStarted()
+        XCTAssertEqual(observations, 1)
+        XCTAssertEqual(clients.count, 1, "过期能力在瞬时未知时不能先开流")
+
+        await retryDelay.release()
+        await waitFor { observations == 2 && store.nativeHarnessRecovery == nil }
+        XCTAssertEqual(observations, 2, "无需回工作区，由前台恢复补一次定向探测")
+        XCTAssertEqual(clients.count, 2)
+        XCTAssertEqual(clients.last?.startHostEventsCallCount, 1)
+    }
+
     func testForegroundRetriesAnInterruptedFirstWorkspaceProbeWithoutReopeningTheTab() async throws {
         let harness = FakeHarnessSessionClient()
         let appStore = makeIsolatedAppStoreForHarnessHostEvents { _, _ in harness }

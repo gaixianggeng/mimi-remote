@@ -3092,6 +3092,7 @@ extension SessionStore {
         permissionProfilesRefreshGeneration += 1
         permissionProfilesRefreshRequestedCWD = nil
         isRefreshingPermissionProfiles = false
+        cancelNativeHarnessRecovery()
         runtimeCapabilityProbeHistory.retire()
         interruptedNativeHarnessProbeScope = nil
         nativeHarnessAvailabilityObservation = nil
