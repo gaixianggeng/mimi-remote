@@ -630,11 +630,13 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         let prepared = await fixture.controller.prepareRoute(appStore: fixture.store)
         let usedFallback = await fixture.controller.useSavedRouteOnce(.tailscale, appStore: fixture.store)
         let recovered = await fixture.controller.recoverRouteFromForeground(appStore: fixture.store)
+        let refresh = await fixture.controller.refreshPathDiagnostic(appStore: fixture.store, reconnectIfNeeded: true)
         let startCallCount = await fixture.runtime.startCallCount()
 
         XCTAssertTrue(prepared)
         XCTAssertTrue(usedFallback)
         XCTAssertTrue(recovered)
+        XCTAssertNil(refresh)
         XCTAssertEqual(startCallCount, 1)
         XCTAssertEqual(fixture.controller.state, .usingTemporaryRoute(.tailscale))
         XCTAssertFalse(fixture.store.isTailcatExperimentModeEnabled)

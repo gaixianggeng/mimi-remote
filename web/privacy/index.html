@@ -1,0 +1,425 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Mimi Remote 隐私政策 / Privacy Policy</title>
+  <meta name="description" content="Mimi Remote 隐私政策：说明客户端本地数据、自建 Tailcat、可选 Mimi 中转订阅、消息通知、实时活动与系统权限的数据处理方式。Privacy Policy for Mimi Remote." />
+  <meta name="color-scheme" content="light dark" />
+
+  <link rel="canonical" href="https://remote.code89757.com/privacy/" />
+  <link rel="alternate" hreflang="en" href="https://remote.code89757.com/privacy/" />
+  <link rel="alternate" hreflang="zh-Hans" href="https://remote.code89757.com/privacy/?lang=zh" />
+  <link rel="alternate" hreflang="x-default" href="https://remote.code89757.com/privacy/" />
+
+  <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png" />
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png" />
+
+  <!-- 首屏绘制前同步确定主题与语言，避免闪烁；与首页共用同一套偏好优先级。 -->
+  <script>
+    (function () {
+      var d = document.documentElement, t, l, q, i, list, canon;
+      try { t = localStorage.getItem("mimi-theme"); l = localStorage.getItem("mimi-lang"); } catch (e) {}
+      list = /[?&]lang=(en|zh)\b/.exec(location.search);
+      if (list) l = q = list[1];
+      if (q === "zh") {
+        canon = document.querySelector('link[rel="canonical"]');
+        if (canon) canon.setAttribute("href", "https://remote.code89757.com/privacy/?lang=zh");
+      }
+      if (t !== "light" && t !== "dark") {
+        t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+      if (l !== "en" && l !== "zh") {
+        l = "en";
+        list = navigator.languages || [navigator.language || "en"];
+        for (i = 0; i < list.length; i++) {
+          if (/^zh\b/i.test(list[i])) { l = "zh"; break; }
+          if (/^en\b/i.test(list[i])) break;
+        }
+      }
+      d.setAttribute("data-js", "1");
+      d.setAttribute("data-theme", t);
+      d.setAttribute("data-lang", l);
+      d.lang = l === "zh" ? "zh-Hans" : "en";
+    })();
+  </script>
+  <link rel="stylesheet" href="/styles.css?v=20261209-1" />
+  <link rel="stylesheet" href="/legal.css?v=20261209-1" />
+</head>
+<body
+  class="legal-page"
+  data-title-zh="Mimi Remote — 隐私政策"
+  data-title-en="Mimi Remote — Privacy Policy"
+  data-desc-zh="Mimi Remote 隐私政策：说明 iPhone、iPad 与 Mac Catalyst 客户端如何处理本地数据、自建 Tailcat、可选 Mimi 中转订阅、消息通知、实时活动与系统权限。"
+  data-desc-en="Mimi Remote Privacy Policy: how the iPhone, iPad, and Mac Catalyst client handles local data, self-hosted Tailcat, optional Mimi Relay, notifications, Live Activities, and system permissions."
+>
+  <a class="skip" href="#main">
+    <span data-lang-panel="zh" lang="zh-Hans">跳到正文</span>
+    <span class="legal-bilingual-sep" aria-hidden="true"> / </span>
+    <span data-lang-panel="en" lang="en">Skip to content</span>
+  </a>
+
+  <header class="header" data-header>
+    <div class="wrap header__inner">
+      <a class="brand" href="/" data-preserve-lang aria-label="Mimi Remote">
+        <img src="/assets/app-icon-256.webp" width="28" height="28" alt="" />
+        <span>Mimi Remote</span>
+      </a>
+
+      <nav class="header__nav" aria-label="页面导航" data-label-zh="页面导航" data-label-en="Primary">
+        <a href="/" data-preserve-lang>
+          <span data-lang-panel="zh" lang="zh-Hans">首页</span>
+          <span class="legal-bilingual-sep" aria-hidden="true"> / </span>
+          <span data-lang-panel="en" lang="en">Home</span>
+        </a>
+        <a href="/terms" data-preserve-lang>
+          <span data-lang-panel="zh" lang="zh-Hans">使用条款</span>
+          <span class="legal-bilingual-sep" aria-hidden="true"> / </span>
+          <span data-lang-panel="en" lang="en">Terms</span>
+        </a>
+        <a href="/privacy" data-preserve-lang aria-current="page">
+          <span data-lang-panel="zh" lang="zh-Hans">隐私政策</span>
+          <span class="legal-bilingual-sep" aria-hidden="true"> / </span>
+          <span data-lang-panel="en" lang="en">Privacy</span>
+        </a>
+      </nav>
+
+      <div class="header__actions">
+        <button type="button" class="icon-btn legal-js-only" data-theme-toggle aria-label="Switch to dark appearance">
+          <svg class="i-moon" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" d="M16.4 12.6A6.9 6.9 0 0 1 7.4 3.6a6.9 6.9 0 1 0 9 9Z"/></svg>
+          <svg class="i-sun" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="3.4" fill="none" stroke="currentColor" stroke-width="1.5"/><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M10 2.5v1.8M10 15.7v1.8M17.5 10h-1.8M4.3 10H2.5M15.3 4.7l-1.3 1.3M6 14l-1.3 1.3M15.3 15.3 14 14M6 6 4.7 4.7"/></svg>
+        </button>
+        <button type="button" class="text-btn legal-js-only" data-lang-toggle aria-label="Switch to English">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" class="legal-main">
+    <div class="wrap">
+      <header class="legal-hero">
+        <p class="legal-hero__eyebrow">
+          <span data-lang-panel="zh" lang="zh-Hans">法律文件</span>
+          <span class="legal-bilingual-sep" aria-hidden="true"> · </span>
+          <span data-lang-panel="en" lang="en">Legal</span>
+        </p>
+        <h1 class="legal-hero__title">
+          <span data-lang-panel="zh" lang="zh-Hans">Mimi Remote 隐私政策</span>
+          <span class="legal-bilingual-sep" aria-hidden="true"> / </span>
+          <span data-lang-panel="en" lang="en">Mimi Remote Privacy Policy</span>
+        </h1>
+        <p class="legal-hero__meta">
+          <span data-lang-panel="zh" lang="zh-Hans">生效日期：<time datetime="2026-12-09">2026-12-09</time></span>
+          <span data-lang-panel="zh" lang="zh-Hans">运营者：苏州盖庚科技有限公司（Suzhou Gaigeng Technology Co., Ltd）</span>
+          <span data-lang-panel="en" lang="en">Effective date: <time datetime="2026-12-09">2026-12-09</time></span>
+          <span data-lang-panel="en" lang="en">Operator: Suzhou Gaigeng Technology Co., Ltd (苏州盖庚科技有限公司)</span>
+          <span><a href="mailto:gaixg94@gmail.com">gaixg94@gmail.com</a></span>
+        </p>
+        <nav class="legal-mobile-nav" aria-label="站内链接" data-label-zh="站内链接" data-label-en="Site links">
+          <a href="/" data-preserve-lang>
+            <span data-lang-panel="zh" lang="zh-Hans">返回首页</span>
+            <span class="legal-bilingual-sep" aria-hidden="true"> / </span>
+            <span data-lang-panel="en" lang="en">Home</span>
+          </a>
+          <a href="/terms" data-preserve-lang>
+            <span data-lang-panel="zh" lang="zh-Hans">使用条款</span>
+            <span class="legal-bilingual-sep" aria-hidden="true"> / </span>
+            <span data-lang-panel="en" lang="en">Terms of Use</span>
+          </a>
+          <a href="/privacy" data-preserve-lang aria-current="page">
+            <span data-lang-panel="zh" lang="zh-Hans">隐私政策</span>
+            <span class="legal-bilingual-sep" aria-hidden="true"> / </span>
+            <span data-lang-panel="en" lang="en">Privacy Policy</span>
+          </a>
+        </nav>
+        <nav class="legal-noscript-jump" aria-label="语言跳转 / Language jump">
+          <a href="#doc-zh" lang="zh-Hans">中文正文</a>
+          <span aria-hidden="true">·</span>
+          <a href="#doc-en" lang="en">English Version</a>
+        </nav>
+      </header>
+
+      <!-- 中文完整正文（与 docs/privacy-policy.md 数据声明保持一致） -->
+      <article class="legal-doc" id="doc-zh" lang="zh-Hans" data-lang-panel="zh">
+        <nav class="legal-toc" aria-label="目录">
+          <p class="legal-toc__title">目录</p>
+          <ol>
+            <li><a href="#zh-purpose">1. 目标与适用范围</a></li>
+            <li><a href="#zh-overview">2. 总体原则与本地数据</a></li>
+            <li><a href="#zh-host">3. 用户配置的电脑与外部工具</a></li>
+            <li><a href="#zh-tailcat">4. 自建 Tailcat 连接</a></li>
+            <li><a href="#zh-relay">5. Mimi 中转（可选订阅）</a></li>
+            <li><a href="#zh-notifications">6. 消息通知</a></li>
+            <li><a href="#zh-live-activities">7. 锁屏与灵动岛实时活动</a></li>
+            <li><a href="#zh-permissions">8. 系统权限</a></li>
+            <li><a href="#zh-retention">9. 保留、删除与撤回权限</a></li>
+            <li><a href="#zh-updates">10. 安全提示、变更与联系</a></li>
+          </ol>
+        </nav>
+
+        <div class="legal-body">
+          <section id="zh-purpose">
+            <h2>1. 目标与适用范围</h2>
+            <p>本政策说明 Mimi Remote iPhone、iPad 与 Mac Catalyst 客户端如何处理数据。Mimi Remote 是连接用户自有或获授权电脑（macOS、Windows 或 Linux）开发环境的独立第三方开发者工具，不提供 AI 模型、AI 订阅、云端代码执行、VPN 或开发者运营的项目托管服务。</p>
+          </section>
+
+          <section id="zh-overview">
+            <h2>2. 总体原则与本地数据</h2>
+            <p>Mimi Remote 不需要 Mimi 账号，不收集邮箱、密码或手机号。App 与电脑端免费开源；局域网、Tailscale 和自建 Tailcat 连接继续免费。可选付费的「Mimi 中转」和消息通知服务由开发者运营，仅处理提供相应功能所需的数据。App 不包含广告或第三方分析 SDK，不出售数据，不将数据用于跨 App 或网站追踪。</p>
+            <p>App 仅在完成用户明确请求时处理以下数据：</p>
+            <ul>
+              <li><strong>连接资料：</strong>用户配置的 <code>agentd</code> 地址、连接名称与访问 Token。Token 保存在系统 Keychain 中。使用 Tailcat 连接时，本机 Tailcat 客户端密钥与连接地址也保存在 Keychain 中。</li>
+              <li><strong>本地状态：</strong>语言、外观、权限偏好、最近工作区、会话索引、恢复路由、待发送草稿及诊断历史。</li>
+              <li><strong>开发内容：</strong>提示词、会话、代码、Diff、图片、日志和工具结果仅供设备与用户配置的电脑处理。托管中继可能转发其端到端加密数据包，开发者无法读取内容。</li>
+              <li><strong>本地通知：</strong>仅保存打开指定连接、项目和会话所需的路由标识，不包含 Token、消息正文或工作目录。</li>
+            </ul>
+          </section>
+
+          <section id="zh-host">
+            <h2>3. 用户配置的电脑与外部工具</h2>
+            <p>Mimi Remote 直接连接用户手动输入或扫码导入的 <code>agentd</code>。<code>agentd</code> 在用户控制的计算机上调用用户自行安装、配置并登录的兼容开发运行时。相关工具可能按照用户与其提供方之间的条款处理提示词、代码和输出。Mimi Remote 开发者不接收这些内容，也不托管第三方账号凭据。</p>
+            <p>连接可使用局域网、Tailscale 等私有网络、自建 Tailcat、Mimi 中转或用户配置的 HTTPS 地址。Mimi Remote 运营的托管中继仅转发端到端加密的数据包，不解密、查看或保存工作内容。其他网络基础设施提供方可能按照其自身政策处理加密连接所必需的网络元数据。</p>
+          </section>
+
+          <section id="zh-tailcat">
+            <h2>4. 自建 Tailcat 连接（可选，默认关闭）</h2>
+            <p>App 内置 Tailcat 客户端。Tailcat 是 Tailscale 发布的开源点对点连接库。只有用户在电脑端的 Mimi Remote 中开启 Tailcat 并扫码配对后，App 才会使用这条连接。</p>
+            <ul>
+              <li>连接经 WireGuard 端到端加密。每次连接都会先通过 DERP 中继服务器发现对端并完成初始握手，随后在网络允许时将加密流量切换为设备与电脑的点对点直连；无法直连时继续经中继转发。</li>
+              <li>默认中继是 Tailcat 上游提供、由 Tailscale 运营的公共中继；用户也可以在电脑端改为自己配置的中继。Mimi Remote 开发者不运营默认中继，也不接收经中继转发的内容。</li>
+              <li>中继服务器无法读取连接内容，但会处理建立连接及转发所需的网络元数据，例如双方 IP 地址、连接公钥、连接时间和流量大小，并按其运营方的政策处理。即使流量随后转为直连，初始连接阶段也会联系中继并产生这些网络元数据。</li>
+            </ul>
+          </section>
+
+          <section id="zh-relay">
+            <h2>5. Mimi 中转（可选订阅）</h2>
+            <p>Mimi 中转（Mimi Relay）让不在同一 Wi-Fi 的设备连接自己的电脑，无需安装其他联网工具。它包含开发者运营的控制面（核验订阅和管理设备授权的服务）与 DERP 中继。</p>
+            <p>订阅销售范围仅为中国大陆 App Store（含通过 Apple 官方优惠码兑换获得的订阅）。在正式提交 App Store 审核前夕及正式上架后，新增开通与新设备接入一律以有效订阅为准；早期 TestFlight 内测阶段曾向内测用户发放少量自定义内测兑换码（这不代表在其他店面销售订阅），其首次开通将随之停止。首次开通关闭后，在有限过渡期内，已绑定设备的旧内测凭据仅用于既有设备的权益续签以及查看或移除已绑定设备，不用于新设备开通或新增电脑配对；过渡期结束后停止使用。使用或续签旧内测兑换码时，App 会将其保存在设备 Keychain 中，并在验证或管理已绑定设备时发送给控制面；控制面只保存兑换码的 SHA-256 散列、备注批次、到期、撤销和首次使用时间，不记录使用者身份。控制面与中继部署在中国大陆的云服务器上。</p>
+            <p>购买、恢复购买和刷新权益时，App 向控制面发送 Apple 签名的 App 交易与订阅交易数据。控制面验证签名后保存 App 交易标识的 SHA-256 散列、订阅商品与交易标识、购买环境、权益状态、到期与撤销时间，以及状态更新和签名时间。Apple 订阅通知还会留下通知标识、类型、子类型、签名时间与处理结果，用于更新权益和防止重复处理。购买与扣款由 Apple 处理；开发者不接收支付卡资料或 Apple ID 登录凭据。</p>
+            <p>同一 Apple ID 可以恢复订阅权益。恢复购买不恢复或同步电脑连接地址、Tailcat 私钥或 <code>agentd</code> Token；新手机或平板需要对每台电脑重新接入。</p>
+            <p>登记、配对和管理设备时，控制面处理随机安装编号、设备类型、设备与主机编号、双方连接公钥（包括临时配对节点公钥）、配对请求与会话编号，以及专用于托管连接的授权凭据。保存的安装编号与授权凭据为 SHA-256 散列；控制面还保存登记、配对、授权关系、策略版本和相关创建、到期、完成或撤销时间。这些记录可关联同一订阅及其设备，不等于无法关联个人的数据。控制面不接收 Tailcat 私钥、完整连接地址、<code>agentd</code> Token、提示词、代码、对话或文件内容。</p>
+            <p>为诊断连接可用性，App 发送随机事件编号、连接路径、成功或失败、耗时区间、粗粒度错误分类、适用时的中继区域代码和 App 版本。控制面记录接收时间；事件记录不保存订阅编号、设备编号或 IP 地址。中继区域代码表示中继位置，不是设备定位。事件按 30 天保留窗口每日清理，超过窗口的记录在下一次清理时删除。</p>
+            <p>数据连接使用 Tailcat，通过 WireGuard 端到端加密。能直连时点对点传输，否则由 Mimi 运营的 DERP 中继转发。中继无法读取内容，但会处理双方 IP 地址、连接公钥、连接时间和流量大小。官方中继只接受有效订阅（含通过 Apple 官方优惠码兑换的订阅）下已登记并获授权的设备节点（包括有效配对期间的临时节点）；在有限过渡期内，也接受首次开通关闭前已绑定且仍有效的旧内测凭据名下既有授权节点。</p>
+            <p>控制面应用关闭常规请求日志，但会记录服务错误用于排障。设备、主机、配对、白名单和授权凭据散列在权益到期后保留 90 天；权益被退款或撤销时，从撤销生效时间计算。超出窗口的记录在下一次每日清理时删除。Apple 通知去重记录从接收起保留 90 天。超过保留期后再次开通，需要重新登记并启用中转；这不会删除电脑或手机上保存的免费连接。</p>
+            <p>匿名权益状态、交易核验字段及节点归属保留最小核验记录，用于恢复购买、防止旧退款交易重放和防止他人冒用已登记的节点。这些最小记录没有固定的自动删除期限。你可以通过本政策末尾的邮箱申请查阅、更正或删除；开发者验证权益或节点控制权后处理申请，不要求提交连接私钥或电脑访问 Token。目前没有一键删除全部服务记录的功能。运维备份仅用于恢复，受访问限制；从备份恢复服务后会再次执行到期清理。</p>
+            <p>在 App 的「Mimi 中转」设备列表中移除设备，会撤销其托管授权并释放名额，相关电脑授权在策略更新或现有策略失效后停止生效。移除不会抹除控制面的登记和配对历史，也不会删除电脑上的项目或会话。建议在订阅有效期内移除不再使用的设备；权益到期或撤销后，当前设备管理功能也不可用。</p>
+            <p>取消自动续费不会立即删除记录或立即终止已付费期间的权益。权益到期且无有效宽限期，或权益被撤销后，控制面停止提供托管授权；历史记录仍按上述方式保留。卸载 App、忘记本地电脑连接或取消订阅均不等于删除控制面记录。需要就这些记录提出隐私或删除请求时，请通过本政策末尾的邮箱联系开发者；目前没有一键删除全部控制面历史的功能。</p>
+          </section>
+
+          <section id="zh-notifications">
+            <h2>6. 消息通知</h2>
+            <p>消息通知默认开启。首次成功连接电脑后，App 请求系统通知权限；允许后注册通知服务。用户可以在 App 设置关闭消息通知，也可以在系统设置管理通知权限。旧版明确关闭的选择会保留。</p>
+            <p>官方通知服务不需要额外授权弹窗。自定义服务需要确认具体服务地址，地址变化后重新确认。开启后，实时发送给该服务的字段仅限：</p>
+            <ul>
+              <li><strong>签发推送凭据时：</strong>协议版本（<code>version</code>）、APNs 环境（<code>environment</code>：<code>production</code> 或 <code>sandbox</code>）、凭据类型（<code>kind</code>）、本次安装的 APNs 设备 Token（<code>device_token</code>），以及随机安装标识（<code>installation</code>）。服务将设备 Token、安装标识的加盐 SHA-256 摘要、Topic、环境与到期时间封装为加密的不透明推送凭据（<code>ticket</code>）返回，由你的电脑保存。撤销凭据时仅发送协议版本与该加密凭据。</li>
+              <li><strong>投递通知时：</strong>协议版本（<code>version</code>）、加密推送凭据（<code>ticket</code>，仅供服务实时解密出 APNs Token 与环境，不写入转发给 Apple 的通知负载）、随机安装/设备标识（<code>device_id</code>）、一次性通知/动作编号（<code>action_id</code>，另取其加盐 SHA-256 摘要作为 APNs 折叠标识）、连接档案标识（<code>profile_id</code>，由电脑端 <code>agentd</code> 安装标识经加盐 SHA-256 取前 16 位十六进制生成，用于在 App 内路由到对应连接档案）、电脑与会话的匿名短标签（<code>host_tag</code>、<code>session_tag</code>，加盐 SHA-256 大写十六进制摘要）、运行时类型枚举（<code>runtime</code>：<code>codex</code>、<code>claude</code> 或 <code>deepseek</code>；其中 <code>deepseek</code> 仅在经 Mimi 提交的回合结束时发送完成、失败或中断提醒）、事件类型枚举（<code>event</code>：待审批、审批已处理、回合完成、回合失败、回合中断，以及仅限 <code>claude</code> 的等待提醒）、审批类型枚举（<code>approval_kind</code>，仅审批事件携带：命令、补丁、权限、用户输入或信息征询；消息提醒为空），以及请求过期时间（<code>expires_at</code>）。</li>
+              <li><strong>不会离开用户设备：</strong>提示词、回复、模型输出、完整命令、文件路径、diff、源码、文件内容、会话历史、主机名、项目名、会话标题，以及 <code>agentd</code> 访问 Token。</li>
+              <li><strong>审批动作直连电脑：</strong>用户的「允许」与「拒绝」不经过该服务，仍由设备通过私有网络直接提交给自己的 <code>agentd</code>。</li>
+            </ul>
+            <p>该提醒服务由 Mimi Remote 开发者运营，实时处理与服务端持久保存严格区分：</p>
+            <ul>
+              <li><strong>实时处理与短暂内存状态（不持久落盘）：</strong>服务仅在签发、投递与进程内限速期间短暂处理请求来源 IP、从 <code>ticket</code> 解密出的 APNs 设备 Token，以及上述通知路由与枚举字段（含 <code>profile_id</code>、<code>device_id</code>、<code>action_id</code>、<code>host_tag</code>、<code>session_tag</code>）；进程内另统计不含 Token、凭据、<code>action_id</code> 或请求体的聚合计数、APNs 状态码与平均延迟。</li>
+              <li><strong>服务端持久保存的数据：</strong>服务数据库不保存 APNs 设备 Token、原始安装标识、通知负载、<code>profile_id</code>、<code>device_id</code> 或 <code>action_id</code>；仅持久保存已撤销（或经 APNs 回报已失效）推送凭据的随机标识（<code>ticket_id</code>）及其原到期时间（通知与实时活动启动凭据最长 30 天，实时活动更新凭据最长 24 小时），到期后由周期清理任务删除。此外，运维侧保留不含请求体的结构化错误日志（7 天）与聚合成功率、延迟指标（30 天）。</li>
+            </ul>
+            <p>关闭开关后，App 立即停止本地自动任务通知，并注销远程通知。远程注销失败时保留必要凭据以便重试，设置页显示“远程通知关闭未完成”。关闭不会影响会话内审批，也不会取消用户主动设置的定时会话提醒。</p>
+          </section>
+
+          <section id="zh-live-activities">
+            <h2>7. 锁屏与灵动岛实时活动</h2>
+            <p>实时活动默认关闭，需要在 App 设置里手动开启；它跟随消息通知，消息通知关闭时实时活动不会启动或更新。开启后：</p>
+            <ul>
+              <li>实时发送给通知服务的字段仅限：系统为实时活动分配的启动或更新推送 Token（签发流程同上，换取加密推送凭据 <code>ticket</code> 后由电脑保存）、协议版本（<code>version</code>）、活动事件枚举（<code>event</code>：启动、更新或结束）、状态枚举（<code>status</code>：运行中、待你处理、已完成或失败）、运行中与待你处理的会话数（<code>running_count</code>、<code>needs_you_count</code>）、本轮开始时间（<code>started_at</code>）、匿名焦点会话短标签（<code>focus_session_tag</code>），启动时的属性类型（<code>attributes_type</code>）与匿名电脑短标签（<code>attributes.host_tag</code>），以及过期时间（<code>expires_at</code>）和适用时的失效/移除时间（<code>stale_date</code>、<code>dismissal_date</code>）。连续的更新或结束请求会在通知服务内存的 5 秒合并窗口内短暂暂存，以便仅发出最新状态。</li>
+              <li>会话标题、项目名和电脑名从设备上的本机缓存读取，只在本机显示，不发送给通知服务或 Apple。</li>
+              <li>关闭开关、关闭消息通知或删除对应的电脑时，App 会结束锁屏上的实时活动，并撤销相关推送凭据。</li>
+            </ul>
+            <p>通知服务实时处理与持久保存这些请求的方式与消息通知相同。</p>
+          </section>
+
+          <section id="zh-permissions">
+            <h2>8. 系统权限</h2>
+            <ul>
+              <li><strong>相机：</strong>仅在用户打开配对扫码页，或在消息输入框中明确选择“相机”时使用。拍摄的照片会先在设备上重新编码并作为消息附件处理，不会自动保存到系统照片图库，也不会在后台使用相机。</li>
+              <li><strong>麦克风与语音识别：</strong>仅在用户主动录入语音时使用。用户可以选择设备端或 Codex 转写。设备端模式使用系统 SpeechAnalyzer 实时处理；系统可能下载并维护语言模型，但录音不会发送到模型提供方。Codex 模式会把录音发送到用户配置的主机，再由 <code>agentd</code> 使用用户自己的 Codex 登录态请求转写；相关处理受用户与服务提供方之间的条款约束。Mimi Remote 开发者不接收这些录音。</li>
+              <li><strong>照片与文件：</strong>仅处理用户通过系统选择器明确选择的内容；内容随后按用户指令发送到其电脑上的运行时。</li>
+              <li><strong>添加到照片图库：</strong>仅在用户于「加入用户群」页点击保存时，把开发者微信二维码写入照片图库。App 只申请添加权限，不读取图库内容。</li>
+            </ul>
+            <p>拒绝上述权限不会阻止用户通过手动输入、键盘输入或其他不需要该权限的方式使用对应核心功能。</p>
+          </section>
+
+          <section id="zh-retention">
+            <h2>9. 保留、删除与撤回权限</h2>
+            <ul>
+              <li>在 App 的「设备」页（或设置中的「电脑连接」）选择「忘记这台电脑」或删除连接档案，会删除对应本地配置和 Keychain Token。</li>
+              <li>用户可以在系统设置中随时撤回相机、麦克风、语音识别、照片和本地网络权限。</li>
+              <li>删除 App 会删除其沙盒中的配置和缓存。为确保连接凭据被明确删除，建议先在 App 内忘记所有连接；Keychain 项在卸载后的保留行为由 Apple 操作系统决定。</li>
+              <li>Mimi Remote 不托管工作内容。托管连接的服务记录与移除设备的处理见上文；本地删除不会自动删除这些服务记录。</li>
+            </ul>
+          </section>
+
+          <section id="zh-updates">
+            <h2>10. 安全提示、变更与联系</h2>
+            <p>用户应只连接自己拥有或获授权访问的电脑，并保护连接 Token、审核凭据、项目内容和日志。不要把 Token、真实 Tailnet 地址或私有代码提交到公开 Issue。</p>
+            <p>如果未来加入账号、云同步、其他遥测、崩溃上报或远程推送正文，本政策和 App Store 隐私披露会在功能上线前同步更新。</p>
+            <p>运营者为苏州盖庚科技有限公司（Suzhou Gaigeng Technology Co., Ltd）。隐私问题和数据请求请联系：<a href="mailto:gaixg94@gmail.com">gaixg94@gmail.com</a>。相关订阅与服务条款请见<a href="/terms" data-preserve-lang>使用条款</a>。</p>
+          </section>
+        </div>
+      </article>
+
+      <!-- English full text (matches docs/privacy-policy.md data disclosures) -->
+      <article class="legal-doc" id="doc-en" lang="en" data-lang-panel="en">
+        <nav class="legal-toc" aria-label="Contents">
+          <p class="legal-toc__title">Contents</p>
+          <ol>
+            <li><a href="#en-purpose">1. Purpose &amp; Scope</a></li>
+            <li><a href="#en-overview">2. Overview &amp; Local Data</a></li>
+            <li><a href="#en-host">3. Your Computer &amp; External Tools</a></li>
+            <li><a href="#en-tailcat">4. Self-Hosted Tailcat Connection</a></li>
+            <li><a href="#en-relay">5. Mimi Relay (Optional Subscription)</a></li>
+            <li><a href="#en-notifications">6. Message Notifications</a></li>
+            <li><a href="#en-live-activities">7. Live Activities</a></li>
+            <li><a href="#en-permissions">8. System Permissions</a></li>
+            <li><a href="#en-retention">9. Retention, Deletion &amp; Withdrawal</a></li>
+            <li><a href="#en-updates">10. Security, Changes &amp; Contact</a></li>
+          </ol>
+        </nav>
+
+        <div class="legal-body">
+          <section id="en-purpose">
+            <h2>1. Purpose &amp; Scope</h2>
+            <p>This policy explains how the Mimi Remote client for iPhone, iPad, and Mac Catalyst handles data. Mimi Remote is an independent third-party developer tool that connects to a computer (macOS, Windows, or Linux) you own or are authorized to use. It does not provide AI models, AI subscriptions, cloud code execution, a VPN, or developer-operated project hosting.</p>
+          </section>
+
+          <section id="en-overview">
+            <h2>2. Overview &amp; Local Data</h2>
+            <p>Mimi Remote requires no Mimi account and does not collect email addresses, passwords, or phone numbers. The app and computer software are free and open source; local-network, Tailscale, and self-hosted Tailcat connections remain free. The optional paid Mimi Relay and message notification service are operated by the developer and process data needed for those features. The app contains no advertising or third-party analytics SDK, does not sell data, and does not use data for tracking across apps or websites.</p>
+            <p>The app processes the following data only to perform actions you request:</p>
+            <ul>
+              <li><strong>Connection data:</strong> the <code>agentd</code> address, connection name, and access token you configure. Tokens are stored in the system Keychain. When you use the Tailcat connection, the app's Tailcat client key and connection address are also stored in the Keychain.</li>
+              <li><strong>Local state:</strong> language, appearance and permission preferences, recent workspaces, session indexes, restoration routes, queued drafts, and diagnostic history.</li>
+              <li><strong>Development content:</strong> prompts, conversations, code, diffs, images, logs, and tool results are processed only by your device and the computer you configure. The managed relay may forward their end-to-end encrypted packets; the developer cannot read the content.</li>
+              <li><strong>Local notifications:</strong> only routing identifiers needed to open a connection, project, and session are stored. Tokens, message bodies, and working-directory paths are excluded.</li>
+            </ul>
+          </section>
+
+          <section id="en-host">
+            <h2>3. Your Computer &amp; External Tools</h2>
+            <p>Mimi Remote connects directly to an <code>agentd</code> endpoint that you enter or import by QR code. On your computer, <code>agentd</code> invokes compatible developer runtimes that you install, configure, and authenticate. Those tools may process prompts, code, and output under the terms between you and their providers. The developer of Mimi Remote does not receive this content or host third-party account credentials.</p>
+            <p>Connections may use a local network, a private network such as Tailscale, self-hosted Tailcat, Mimi Relay, or an HTTPS endpoint you configure. Mimi Remote's managed relay only forwards end-to-end encrypted packets; it does not decrypt, view, or store your work content. Other network infrastructure providers may process metadata needed for encrypted connections under their own policies.</p>
+          </section>
+
+          <section id="en-tailcat">
+            <h2>4. Self-Hosted Tailcat Connection (Optional, Off by Default)</h2>
+            <p>The app includes a Tailcat client. Tailcat is an open-source peer-to-peer connection library published by Tailscale. The app uses this connection only after you turn on Tailcat in Mimi Remote on your computer and pair by scanning its QR code.</p>
+            <ul>
+              <li>The connection is end-to-end encrypted with WireGuard. Every connection first uses a DERP relay server for peer discovery and the initial handshake, then switches encrypted traffic to a direct peer-to-peer path when available. Otherwise, the relay continues forwarding that traffic.</li>
+              <li>By default, the relay is the public relay provided by the Tailcat project and operated by Tailscale. You can switch to a relay you configure on your computer. The developer of Mimi Remote does not operate the default relay and does not receive content forwarded through it.</li>
+              <li>Relay servers cannot read the connection content, but they process network metadata needed to establish and relay the connection, such as both peers' IP addresses, connection public keys, connection times, and traffic volume, under their operator's policies. The initial connection phase contacts the relay and produces this metadata even when traffic later moves to a direct path.</li>
+            </ul>
+          </section>
+
+          <section id="en-relay">
+            <h2>5. Mimi Relay (Optional Subscription)</h2>
+            <p>Mimi Relay lets your devices connect to your own computer when they are on different Wi-Fi networks, without installing another networking tool. It includes a developer-operated control service for subscription verification and device authorization, and a DERP relay.</p>
+            <p>Subscriptions are sold only in the mainland China App Store (including subscriptions redeemed through Apple Offer Codes). Ahead of App Store submission for paid subscriptions and after launch, new activations and new device bindings require a valid subscription; first-time activation of custom legacy beta redemption codes issued to early TestFlight testers (which do not make subscriptions available for sale in other storefronts) will close. Once new activations close, during a limited transition period, legacy beta credentials on already-bound devices remain usable only for renewing existing entitlements and viewing or removing bound devices—not for activating new devices or pairing new computers—and will stop working when the transition period ends. When a legacy redemption code is used or renewed, the app keeps it in the device Keychain and sends it to the control plane during entitlement checks or management of bound devices. The control plane stores only its SHA-256 hash, a batch label, and its expiry, revocation, and first-use times, and does not record who used it. The control plane and relay run on cloud servers in mainland China.</p>
+            <p>When purchasing, restoring purchases, or refreshing entitlements, the app sends Apple-signed app and subscription transaction data to the control service. After verifying the signatures, the service stores a SHA-256 hash of the app transaction identifier, subscription product and transaction identifiers, purchase environment, entitlement status, expiry and revocation times, and state update and signature times. Apple subscription notifications also produce records of notification identifiers, types, subtypes, signature times, and processing outcomes to update entitlements and prevent duplicate processing. Apple handles purchases and billing; the developer does not receive payment card details or Apple ID sign-in credentials.</p>
+            <p>You can restore subscription entitlements with the same Apple ID. Restoring purchases does not restore or sync computer connection addresses, Tailcat private keys, or <code>agentd</code> tokens. A new phone or tablet must connect to each computer again.</p>
+            <p>During device registration, pairing, and management, the control service processes random installation identifiers, device types, device and host identifiers, both peers' connection public keys (including temporary pairing node public keys), pairing request and session identifiers, and credentials dedicated to managed connection authorization. Stored installation identifiers and authorization credentials are SHA-256 hashes. The service also stores registration, pairing and authorization relationships, policy versions, and related creation, expiry, completion, or revocation times. These records can link the same subscription and its devices; they are not unlinked personal data. The control service does not receive Tailcat private keys, complete connection addresses, <code>agentd</code> tokens, prompts, code, conversations, or file contents.</p>
+            <p>To diagnose connection availability, the app sends a random event identifier, connection path, success or failure, duration range, coarse error category, relay region code when applicable, and app version. The control service records receipt times; event records do not store subscription identifiers, device identifiers, or IP addresses. The relay region code describes the relay's location, not the device's location. Events use a 30-day retention window with daily cleanup; records outside that window are deleted on the next cleanup run.</p>
+            <p>Data connections use Tailcat with WireGuard end-to-end encryption. Traffic travels directly between peers when possible; otherwise, a DERP relay operated by Mimi forwards it. The relay cannot read content but processes both peers' IP addresses, connection public keys, connection times, and traffic volume. Official relays accept only registered and authorized device nodes under a valid subscription (including subscriptions redeemed via Apple Offer Codes), including temporary nodes during valid pairing sessions; during the limited transition period, existing authorized nodes already bound under a valid legacy beta credential before new activations closed also remain accepted.</p>
+            <p>The control service disables routine request logging but records service errors for troubleshooting. Device, host, pairing, allowlist, and authorization-credential hash records are kept for 90 days after entitlement expiry, or after revocation takes effect for a refund or revocation. Records outside that window are deleted at the next daily cleanup. Apple notification deduplication records are kept for 90 days after receipt. Activating again after this period requires registering devices and enabling the relay again; saved free connections on your devices are not deleted.</p>
+            <p>Minimum anonymous entitlement state, transaction-verification fields, and node ownership records remain to restore purchases, reject replayed refunded transactions, and prevent others from claiming registered nodes. These minimum records have no fixed automatic deletion deadline. Contact the email below to request access, correction, or deletion. The developer verifies control of the entitlement or node without requesting a connection private key or computer access token. There is currently no one-step deletion of all service history. Restricted operational backups are used only for recovery; expiry cleanup runs again after a restore.</p>
+            <p>Removing a device from the Mimi Relay device list in the app revokes its managed authorization and releases its slot. Related computer authorization stops taking effect after a policy update or expiry of the existing policy. Removal does not erase control-service registration or pairing history, or delete projects or sessions on the computer. Remove unused devices while your subscription is valid; current device management is also unavailable after entitlements expire or are revoked.</p>
+            <p>Canceling auto-renewal does not immediately delete records or end access for a paid period. Once entitlements expire without a valid grace period, or are revoked, the control service stops granting managed authorization; historical records remain as described above. Uninstalling the app, forgetting a local computer connection, or canceling the subscription does not delete control-service records. Contact the developer at the email address below for privacy or deletion requests about these records. There is currently no one-step feature to delete all control-service history.</p>
+          </section>
+
+          <section id="en-notifications">
+            <h2>6. Message Notifications</h2>
+            <p>Message notifications are enabled by default. After the first successful computer connection, the app requests system notification permission and registers when allowed. You can turn message notifications off in the app or manage permission in system settings. Explicit off settings from earlier versions are preserved.</p>
+            <p>The official notification service does not require an additional agreement dialog. Custom service addresses require confirmation, including when the address changes. When enabled, the fields sent to the service in real time are limited to:</p>
+            <ul>
+              <li><strong>When issuing push credentials:</strong> protocol version (<code>version</code>), APNs environment (<code>environment</code>: <code>production</code> or <code>sandbox</code>), credential kind (<code>kind</code>), the APNs device token for this install (<code>device_token</code>), and a random installation identifier (<code>installation</code>). The service seals the device token, a salted SHA-256 digest of the installation identifier, topic, environment, and expiry into an encrypted opaque push credential (<code>ticket</code>) stored on your computer. Revoking a credential sends only the protocol version and that encrypted credential.</li>
+              <li><strong>When delivering a notification:</strong> protocol version (<code>version</code>), the encrypted push credential (<code>ticket</code>, decrypted only in memory to obtain the APNs token and environment and never included in the payload forwarded to Apple), random installation/device identifier (<code>device_id</code>), one-time notification/action identifier (<code>action_id</code>, whose salted SHA-256 digest is also used as the APNs collapse identifier), connection profile identifier (<code>profile_id</code>, the first 16 lowercase hex characters of the salted SHA-256 digest of the computer <code>agentd</code> installation identifier, used to route the notification to the matching saved connection profile in the app), anonymous short tags for the computer and session (<code>host_tag</code> and <code>session_tag</code>, uppercase hex salted SHA-256 digests), runtime enum (<code>runtime</code>: <code>codex</code>, <code>claude</code>, or <code>deepseek</code>; <code>deepseek</code> sends only turn-end alerts—completed, failed, or interrupted—for turns submitted from Mimi), event enum (<code>event</code>: approval pending, approval resolved, turn completed, turn failed, turn interrupted, and waiting alert for <code>claude</code> only), approval kind enum (<code>approval_kind</code>, included only for approval events: command, patch, permission, user input, or elicitation; empty for message alerts), and request expiry (<code>expires_at</code>).</li>
+              <li><strong>What never leaves your devices:</strong> prompts, replies, model output, full commands, file paths, diffs, source code, file contents, session history, hostnames, project names, session titles, and your <code>agentd</code> access token.</li>
+              <li><strong>Direct approvals to your computer:</strong> your allow and deny actions do not pass through the service. They go straight from your device to your own <code>agentd</code> over your private network.</li>
+            </ul>
+            <p>The reminder service is operated by the developer of Mimi Remote and separates real-time processing from persisted storage:</p>
+            <ul>
+              <li><strong>Real-time processing and transient in-memory state (not persisted):</strong> the service handles the request source IP (for in-process rate limiting), the APNs device token decrypted from <code>ticket</code>, and the routing and enum fields listed above (including <code>profile_id</code>, <code>device_id</code>, <code>action_id</code>, <code>host_tag</code>, and <code>session_tag</code>) only transiently in memory while issuing, rate-limiting, or delivering requests. It also keeps in-memory aggregate counters, APNs status codes, and average latency without tokens, credentials, <code>action_id</code>, or request bodies.</li>
+              <li><strong>Persisted server storage:</strong> the service database does not store APNs device tokens, raw installation identifiers, notification payloads, <code>profile_id</code>, <code>device_id</code>, or <code>action_id</code>. It persists only the random identifier (<code>ticket_id</code>) and original expiry of revoked credentials (or credentials reported as unregistered by APNs)—for at most 30 days for notification and Live Activity start credentials, and at most 24 hours for Live Activity update credentials—and purges expired rows periodically. Separately, operational telemetry retains structured error logs without request bodies (7 days) and aggregate delivery and latency metrics (30 days).</li>
+            </ul>
+            <p>Turning the switch off immediately stops automatic local task notifications and revokes remote registration. If revocation fails, the app retains the credentials needed to retry and reports that remote notifications have not been fully turned off. In-app approvals and manually scheduled session reminders remain available.</p>
+          </section>
+
+          <section id="en-live-activities">
+            <h2>7. Lock Screen and Dynamic Island Live Activities</h2>
+            <p>Live Activities are off by default; you can turn them on in the app. They follow message notifications: when message notifications are off, Live Activities neither start nor update. When enabled:</p>
+            <ul>
+              <li>Fields sent to the notification service in real time are limited to: the start or update push tokens assigned by the system for Live Activities (exchanged via the same flow for an encrypted push credential <code>ticket</code> stored on your computer), protocol version (<code>version</code>), activity event enum (<code>event</code>: start, update, or end), status enum (<code>status</code>: running, needs you, completed, or failed), counts of running sessions and sessions waiting for you (<code>running_count</code> and <code>needs_you_count</code>), start time of the current round (<code>started_at</code>), anonymous focus session short tag (<code>focus_session_tag</code>), <code>attributes_type</code> and anonymous computer short tag (<code>attributes.host_tag</code>) when starting, expiry (<code>expires_at</code>), and optional <code>stale_date</code> or <code>dismissal_date</code> when applicable. Back-to-back update or end requests are briefly held in an in-memory 5-second coalescing window so only the latest state is dispatched.</li>
+              <li>Session titles, project names, and computer names are read from a cache on your device and shown only there. They are not sent to the notification service or to Apple.</li>
+              <li>Turning the switch off, turning message notifications off, or removing the computer ends the Live Activity on your Lock Screen and revokes the related push credentials.</li>
+            </ul>
+            <p>The notification service processes and persists these requests in the same way as message notifications.</p>
+          </section>
+
+          <section id="en-permissions">
+            <h2>8. System Permissions</h2>
+            <ul>
+              <li><strong>Camera:</strong> used only while you open the QR pairing scanner or explicitly choose Camera in the message composer. Captured photos are re-encoded on device and handled as message attachments. They are not automatically saved to your photo library, and the camera is not used in the background.</li>
+              <li><strong>Microphone and speech recognition:</strong> used only when you actively dictate text. You can choose on-device or Codex transcription. On-device mode uses the system SpeechAnalyzer framework in real time; the system may download and maintain language models, but recordings are not sent to a model provider. Codex mode sends the recording to the host you configured, where <code>agentd</code> uses your own Codex session to request transcription under the terms between you and the service provider. The developer of Mimi Remote does not receive these recordings.</li>
+              <li><strong>Photos and files:</strong> only items you explicitly choose through system pickers are processed, then sent to the runtime on your computer as you direct.</li>
+              <li><strong>Adding to the photo library:</strong> only when you tap Save on the Join the User Group screen, the developer's WeChat QR code is written to your photo library. The app requests add-only access and does not read your library.</li>
+            </ul>
+            <p>Declining a permission does not prevent use of alternatives such as manual pairing or keyboard input.</p>
+          </section>
+
+          <section id="en-retention">
+            <h2>9. Retention, Deletion &amp; Permission Withdrawal</h2>
+            <ul>
+              <li>Choosing Forget this computer from the Devices tab (or Computer connection in Settings), or deleting a connection profile, removes its local configuration and Keychain token.</li>
+              <li>You can revoke camera, microphone, speech-recognition, photos, and local-network access in system settings at any time.</li>
+              <li>Deleting the app removes configuration and caches in its sandbox. To explicitly remove connection credentials, forget all connections before uninstalling; post-uninstall Keychain behavior is controlled by the Apple operating system.</li>
+              <li>Mimi Remote does not host your work content. Service records and device removal for managed connections are described above; deleting local data does not automatically delete those service records.</li>
+            </ul>
+          </section>
+
+          <section id="en-updates">
+            <h2>10. Security, Changes &amp; Contact</h2>
+            <p>Connect only to computers you own or are authorized to use. Protect connection tokens, review credentials, project content, and logs. Never post tokens, real Tailnet addresses, or private code in public issues.</p>
+            <p>If accounts, cloud sync, other telemetry, crash reporting, or remote notification content are introduced, this policy and the App Store privacy disclosure will be updated before those features are released.</p>
+            <p>Operator: Suzhou Gaigeng Technology Co., Ltd (苏州盖庚科技有限公司). Privacy and data requests: <a href="mailto:gaixg94@gmail.com">gaixg94@gmail.com</a>. For subscription and service rules, see the <a href="/terms" data-preserve-lang>Terms of Use</a>.</p>
+          </section>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer__inner">
+      <a class="footer__brand" href="/" data-preserve-lang>
+        <img src="/assets/app-icon-256.webp" width="22" height="22" alt="" loading="lazy" />
+        <span>Mimi Remote</span>
+      </a>
+      <nav class="footer__links" aria-label="页脚链接" data-label-zh="页脚链接" data-label-en="Footer">
+        <a href="/" data-preserve-lang>
+          <span data-lang-panel="zh" lang="zh-Hans">返回首页</span>
+          <span class="legal-bilingual-sep" aria-hidden="true"> / </span>
+          <span data-lang-panel="en" lang="en">Home</span>
+        </a>
+        <a href="/terms" data-preserve-lang>
+          <span data-lang-panel="zh" lang="zh-Hans">使用条款</span>
+          <span class="legal-bilingual-sep" aria-hidden="true"> / </span>
+          <span data-lang-panel="en" lang="en">Terms of Use</span>
+        </a>
+        <a href="mailto:gaixg94@gmail.com">gaixg94@gmail.com</a>
+        <a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">苏ICP备2026066024号-2A</a>
+      </nav>
+      <p class="footer__fine">
+        <span data-lang-panel="zh" lang="zh-Hans">运营者：苏州盖庚科技有限公司（Suzhou Gaigeng Technology Co., Ltd） · 生效日期：2026-12-09</span>
+        <span class="legal-bilingual-sep" aria-hidden="true"> | </span>
+        <span data-lang-panel="en" lang="en">Operator: Suzhou Gaigeng Technology Co., Ltd (苏州盖庚科技有限公司) · Effective date: 2026-12-09</span>
+      </p>
+    </div>
+  </footer>
+
+  <script src="/legal.js?v=20261209-2"></script>
+</body>
+</html>

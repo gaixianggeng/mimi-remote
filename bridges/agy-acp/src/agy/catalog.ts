@@ -468,11 +468,14 @@ interface CachedTranscriptPreview {
 }
 
 const TRANSCRIPT_PREVIEW_CACHE_LIMIT = 512;
+const MAX_CONCURRENT_TRANSCRIPT_PREVIEW_READS = 8;
 
 export class AgyCatalog {
   private cachedList: { at: number; result: AgyListSummariesResult } | undefined;
   private readonly recordPreviewMeta = new WeakMap<SessionRecord, RecordPreviewMeta>();
   private readonly previewCache = new Map<string, CachedTranscriptPreview>();
+  private activePreviewReads = 0;
+  private readonly previewReadWaiters: Array<() => void> = [];
 
   constructor(
     private readonly deps: CatalogDeps,
@@ -508,11 +511,26 @@ export class AgyCatalog {
     if (!reader) {
       return record.preview;
     }
+    // 各页共享文件读取额度。缓存命中不排队，冷读取依次接手空出的额度。
+    if (this.activePreviewReads < MAX_CONCURRENT_TRANSCRIPT_PREVIEW_READS) {
+      this.activePreviewReads += 1;
+    } else {
+      await new Promise<void>((resolve) => {
+        this.previewReadWaiters.push(resolve);
+      });
+    }
     let result: TranscriptFirstUserPreviewResult;
     try {
       result = await reader(meta.transcriptPath);
     } catch {
       return record.preview;
+    } finally {
+      const next = this.previewReadWaiters.shift();
+      if (next) {
+        next();
+      } else {
+        this.activePreviewReads -= 1;
+      }
     }
     if (result.kind === "error") {
       return record.preview;

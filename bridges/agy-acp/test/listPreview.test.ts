@@ -53,6 +53,56 @@ async function writeSyntheticTranscript(
 }
 
 describe("issue #1242: Antigravity thread/list first user message preview", () => {
+  test("caps cold preview reads across requests without dropping previews", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-preview-read-limit-"));
+    try {
+      const summaries = Array.from({ length: 12 }, (_, index) => ({
+        sessionId: `session-${index}`,
+        title: `Title ${index}`,
+      }));
+      let active = 0;
+      let peak = 0;
+      const backend: AgySessionBackend = {
+        async listSummaries() {
+          return { summaries, listMeta: { schemaVersion: 1, complete: true, sources: ["cli"] } };
+        },
+        async loadReplay() {
+          throw new Error("must not load the complete transcript for a preview");
+        },
+        async resolveSessionOrigin() {
+          return "cli";
+        },
+        conversationFilePath() {
+          return null;
+        },
+        async diskRevision(sessionId) {
+          return { signature: sessionId, mtimeMs: 1, transcriptPath: sessionId };
+        },
+        async readTranscriptFirstUserPreview(transcriptPath) {
+          active += 1;
+          peak = Math.max(peak, active);
+          try {
+            await new Promise<void>((resolve) => { setImmediate(resolve); });
+            return { kind: "found", preview: `Preview ${transcriptPath}` };
+          } finally {
+            active -= 1;
+          }
+        },
+      };
+      const overlay = new AgyOverlay(path.join(tmp, "overlay.json"));
+      const catalog = new AgyCatalog({ backend, git: new GitRepoIndex(), overlay });
+      const { records } = await catalog.list();
+      const pages = [records.slice(0, 6), records.slice(6)];
+      const previews = await Promise.all(
+        pages.map((page) => Promise.all(page.map((record) => catalog.resolveListPreview(record)))),
+      );
+      expect(peak).toBe(8);
+      expect(previews.flat()).toEqual(summaries.map((summary) => `Preview ${summary.sessionId}`));
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
   test("readTranscriptFirstUserPreview extracts earliest cleaned USER_INPUT with bounded chunked reads", async () => {
     const tmp = await mkdtemp(path.join(os.tmpdir(), "agy-1242-reader-"));
     try {

@@ -316,7 +316,6 @@ final class SessionStore: ObservableObject {
 
     let appStore: AppStore
     let workspaceGitStore: WorkspaceGitStore
-    private var workspaceGitObservation: AnyCancellable?
     let tailcatExperimentController: TailcatExperimentController?
     @Published var isActivatingMimiRelay = false
     @Published var isSwitchingToFreeRelay = false
@@ -509,6 +508,8 @@ final class SessionStore: ObservableObject {
     var queuedTurnActiveTurnProbesBySessionID: [SessionID: QueuedTurnActiveTurnProbe] = [:]
     /// 一次历史读取可补齐多个 turn；缺口只有在正文落地后才移除。
     var missingAssistantReplyBackfillJobsBySessionID: [SessionID: MissingAssistantReplyBackfillJob] = [:]
+    /// 旁观态电脑端会话的增量同步协调状态（节流、15s 滑窗预算、退避与单飞任务）。
+    var externalLiveSyncState = ExternalSessionLiveSyncRuntimeState()
     // 最终回答通常紧跟 turn/completed。仅在通知缺失时按有限退避读取最新完整 Turn，
     // 避免健康 WebSocket 下等待 60 秒列表轮询仍无法释放本地队列。
     var turnCompletionReconciliationDelaysNanoseconds: [UInt64] = [
@@ -554,6 +555,9 @@ final class SessionStore: ObservableObject {
     var sessionListFirstPageCacheByKey: [SessionListFirstPageRequestKey: SessionListFirstPageCacheEntry] = [:]
     var sessionListRequestLineageByWorkspaceKey: [WorkspaceSessionFirstPageKey: UUID] = [:]
     @Published var workspaceSessionFirstPageCompletionByKey: [WorkspaceSessionFirstPageKey: WorkspaceSessionFirstPageCompletion] = [:]
+    /// 仅观测：各工作区首屏 cursor 链最近一次已提交成功结果累计推进的远端页数；
+    /// 独立于 `@Published` completion 存储，使业务等价结果也能更新观测页数而不触发额外发布。
+    var observedWorkspaceSessionFirstPageAdvancedPagesByKey: [WorkspaceSessionFirstPageKey: Int] = [:]
     var sessionListCooldownUntilByBudgetKey: [SessionListBudgetKey: Date] = [:]
     var sessionListReconciliationTasksByProjectID: [String: Task<Void, Never>] = [:]
     var missingRunningSessionStateByID: [SessionID: MissingRunningSessionState] = [:]
@@ -566,6 +570,10 @@ final class SessionStore: ObservableObject {
     var sessionLibraryIndexRefreshJob: SessionLibraryIndexRefreshJob?
     /// 浏览工作区与已打开会话的项目不同；后台补齐只按当前 Host 的浏览来源排序。
     var sessionLibraryPriorityScope: WorkspaceDirectorySessionScopeKey?
+    /// 工作区横向分页是否处于活跃拖动/减速期（非 `@Published`，避免滚动起停触发全量广播）。
+    var isWorkspaceHorizontalScrollActive = false
+    /// 横向拖动期间暂缓落库的会话库目录与全局发现批次（停稳后按序提交，切 Host 时丢弃）。
+    var deferredSessionLibraryCommits: [DeferredSessionLibraryCommit] = []
     var sessionSearchTask: Task<Void, Never>?
     var sessionSearchLoadMoreTask: Task<Void, Never>?
     var sessionSearchGeneration = 0
@@ -847,10 +855,6 @@ final class SessionStore: ObservableObject {
         self.sessionSearchDebounceNanoseconds = sessionSearchDebounceNanoseconds
         self.sessionSearchSleep = sessionSearchSleep
         self.dismissedHistorySavingsNoticeEndpoints = self.historySavingsNoticeStore.loadDismissedEndpoints()
-        // 旧页面暂时仍观察 SessionStore；仅转发变更通知，不复制 Git 数据。
-        workspaceGitObservation = workspaceGitStore.objectWillChange.sink { [weak self] _ in
-            self?.objectWillChange.send()
-        }
         reloadSessionListPreferences()
         reloadHistoryReadStates()
         reloadSessionControlStates()
@@ -1664,44 +1668,38 @@ final class SessionStore: ObservableObject {
     }
 
     func gitStatus(for path: String?) -> GitStatusResponse? {
-        normalizedGitStatePath(path).flatMap { gitStatusByPath[$0] }
+        workspaceGitStore.gitStatus(for: path)
     }
 
     func gitStatusError(for path: String?) -> String? {
-        normalizedGitStatePath(path).flatMap { gitStatusErrorByPath[$0] }
+        workspaceGitStore.gitStatusError(for: path)
     }
 
     func gitActionError(for path: String?) -> String? {
-        normalizedGitStatePath(path).flatMap { gitActionErrorByPath[$0] }
+        workspaceGitStore.gitActionError(for: path)
     }
 
     func gitQuickPublishResult(for path: String?) -> GitQuickPublishResponse? {
-        normalizedGitStatePath(path).flatMap { gitQuickPublishResultByPath[$0] }
+        workspaceGitStore.gitQuickPublishResult(for: path)
     }
 
     func gitTestFlightStatus(for path: String?) -> GitTestFlightStatusResponse? {
-        normalizedGitStatePath(path).flatMap { gitTestFlightStatusByPath[$0] }
+        workspaceGitStore.gitTestFlightStatus(for: path)
     }
 
     func gitTestFlightError(for path: String?) -> String? {
-        normalizedGitStatePath(path).flatMap { gitTestFlightErrorByPath[$0] }
+        workspaceGitStore.gitTestFlightError(for: path)
     }
 
     func pullRequestURL(for path: String?) -> String? {
-        guard let path = normalizedGitStatePath(path) else { return nil }
-        return pullRequestStatusByPath[path]?.url ?? pullRequestURLByPath[path]
+        workspaceGitStore.pullRequestURL(for: path)
     }
 
     func pullRequestStatus(for path: String?) -> GitPullRequestStatusResponse? {
-        normalizedGitStatePath(path).flatMap { pullRequestStatusByPath[$0] }
+        workspaceGitStore.pullRequestStatus(for: path)
     }
 
     func pullRequestStatusError(for path: String?) -> String? {
-        normalizedGitStatePath(path).flatMap { pullRequestStatusErrorByPath[$0] }
-    }
-
-    private func normalizedGitStatePath(_ path: String?) -> String? {
-        let normalized = path?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return normalized.isEmpty ? nil : normalized
+        workspaceGitStore.pullRequestStatusError(for: path)
     }
 }

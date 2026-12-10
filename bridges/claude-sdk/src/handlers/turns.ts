@@ -94,6 +94,7 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
     const { record, runtime } = await openExisting(threadId, cwd, params);
     manager.subscribe(threadId, context.session);
     const holder = (await deps.holders()).get(threadId);
+    manager.noteExternalHolder(threadId, holder);
     // 刚 resume 的会话至少算 idle（本连接已附着）；持有方正在执行时与列表一致报 active。
     const status = liveThreadStatus({ ownTurnActive: runtime.activeTurnId !== undefined, ownProcessLive: true, holder });
     const thread = toThread(record, [], {

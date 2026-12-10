@@ -9,8 +9,11 @@ final class ConversationScrollStabilityTests: XCTestCase {
         let rig = ScrollRig()
         let window = try mount(rig.scrollView)
         defer { window.isHidden = true }
-        rig.messages = [ConversationMessage(turnID: "turn", role: .assistant, kind: .commentary,
-                                            content: "检查中", turnLifecycle: .inProgress)]
+        rig.messages = [ConversationMessage(
+            turnID: "turn", role: .system, kind: .commandSummary, content: "检查中",
+            activityPayload: ConversationActivityPayload(category: .runCommand, displayTitle: "检查中", status: "inProgress"),
+            turnLifecycle: .inProgress
+        )]
         rig.publish(changes: .live, activeTurn: .init(id: "turn"))
         rig.report(offset: 1_200)
         rig.drain()
@@ -27,10 +30,13 @@ final class ConversationScrollStabilityTests: XCTestCase {
         let rig = ScrollRig()
         let window = try mount(rig.scrollView)
         defer { window.isHidden = true }
-        let process = ConversationMessage(turnID: "turn", role: .assistant, kind: .commentary,
-                                          content: "检查中", turnLifecycle: .inProgress)
+        let process = ConversationMessage(
+            turnID: "turn", role: .system, kind: .commandSummary, content: "检查中",
+            activityPayload: ConversationActivityPayload(category: .runCommand, displayTitle: "检查中", status: "inProgress"),
+            turnLifecycle: .inProgress
+        )
         rig.messages = [process]
-        rig.publish(changes: .live, activeTurn: .init(id: "turn"))
+        rig.publish(changes: .live, expandedProcessMessageIDs: [process.id], activeTurn: .init(id: "turn"))
         rig.report(offset: 1_200)
         rig.drain()
         rig.controller.beginLoadingEarlierHistory()
@@ -671,9 +677,17 @@ private final class ScrollRig {
         scheduler.advance(by: delta)
     }
 
-    func publish(changes: ConversationTimelineChangeReasons, activeTurn: ConversationTimelineActiveTurn? = nil) {
+    func publish(
+        changes: ConversationTimelineChangeReasons,
+        expandedProcessMessageIDs: Set<UUID> = [],
+        activeTurn: ConversationTimelineActiveTurn? = nil
+    ) {
         revision += 1
-        let rows = ConversationTimelineItemBuilder.items(from: messages, activeTurn: activeTurn)
+        let rows = ConversationTimelineItemBuilder.items(
+            from: messages,
+            expandedProcessMessageIDs: expandedProcessMessageIDs,
+            activeTurn: activeTurn
+        )
         snapshot = ConversationTimelineSnapshot(
             scope: scope, rows: rows, rowIDs: rows.map(\.id), tail: nil,
             changes: changes, revision: revision

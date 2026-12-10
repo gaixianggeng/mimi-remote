@@ -245,7 +245,7 @@ enum ThemeCodeFontPreset: String, CaseIterable, Identifiable {
     }
 }
 
-struct ThemeTokens {
+struct ThemeTokens: Equatable {
     let preset: ThemePreset
     let resolvedScheme: ThemeResolvedScheme
     let background: Color
@@ -891,25 +891,25 @@ final class ThemeStore: ObservableObject {
         // 主题只产出视觉 token，不读写消息或 session 数据，保证外观切换不影响会话状态。
         switch (preset, scheme) {
         case (.codex, .light):
-            return codexLightTokens
+            return Self.codexLightTokens
         case (.codex, .dark):
-            return codexDarkTokens
+            return Self.codexDarkTokens
         case (.github, .light):
-            return githubLightTokens
+            return Self.githubLightTokens
         case (.github, .dark):
-            return githubDarkTokens
+            return Self.githubDarkTokens
         case (.xcode, .light):
-            return xcodeLightTokens
+            return Self.xcodeLightTokens
         case (.xcode, .dark):
-            return xcodeDarkTokens
+            return Self.xcodeDarkTokens
         case (.gruvbox, .light):
-            return gruvboxLightTokens
+            return Self.gruvboxLightTokens
         case (.gruvbox, .dark):
-            return gruvboxDarkTokens
+            return Self.gruvboxDarkTokens
         case (.meadow, .light):
-            return meadowLightTokens
+            return Self.meadowLightTokens
         case (.meadow, .dark):
-            return meadowDarkTokens
+            return Self.meadowDarkTokens
         }
     }
 
@@ -966,341 +966,321 @@ final class ThemeStore: ObservableObject {
         }
     }
 
-    private var codexLightTokens: ThemeTokens {
-        // 取自 Notion iOS 浅色截图：页面 #FAF8F6、未选中胶囊 #F0EEED、选中胶囊 #ECEAE8、
-        // 正文 #2E2C2A，次级文字与图标是 Notion 的暖灰 #787774 / #9B9A97。
-        // 浅色主操作恢复产品紫色配白字；正文仍保持 Notion 式中性墨色。
-        // 代码块也照 Notion 用浅底深字，不再在浅色页面里嵌一块深色分区。
-        ThemeTokens(
-            preset: .codex,
-            resolvedScheme: .light,
-            background: .notionLightCanvas,
-            surface: .white,
-            elevatedSurface: Color(red: 240.0 / 255.0, green: 238.0 / 255.0, blue: 237.0 / 255.0),
-            userBubble: Color(red: 240.0 / 255.0, green: 238.0 / 255.0, blue: 237.0 / 255.0),
-            assistantBubble: .white,
-            systemBubble: Color(red: 240.0 / 255.0, green: 238.0 / 255.0, blue: 237.0 / 255.0),
-            codeBlock: Color(red: 240.0 / 255.0, green: 238.0 / 255.0, blue: 237.0 / 255.0),
-            codeText: .notionLightInk,
-            primaryText: .notionLightInk,
-            secondaryText: Color(red: 120.0 / 255.0, green: 119.0 / 255.0, blue: 116.0 / 255.0),
-            tertiaryText: Color(red: 155.0 / 255.0, green: 154.0 / 255.0, blue: 151.0 / 255.0),
-            accent: .mimiPrimary,
-            warning: Color(red: 0.663, green: 0.376, blue: 0.000),
-            success: Color(red: 0.184, green: 0.490, blue: 0.353),
-            goalActive: .mimiPrimary,
-            voiceRecording: .mimiPrimary,
-            voiceWaveformGradient: [
-                .mimiPrimary,
-                Color(red: 0.478, green: 0.259, blue: 0.467),
-                Color(red: 0.690, green: 0.525, blue: 0.678)
-            ],
-            border: Color(red: 232.0 / 255.0, green: 230.0 / 255.0, blue: 227.0 / 255.0),
-            selectionFill: Color(red: 236.0 / 255.0, green: 234.0 / 255.0, blue: 232.0 / 255.0)
-        )
-    }
+    // 取自 Notion iOS 浅色截图：页面 #FAF8F6、未选中胶囊 #F0EEED、选中胶囊 #ECEAE8、
+    // 正文 #2E2C2A，次级文字与图标是 Notion 的暖灰 #787774 / #9B9A97。
+    // 浅色主操作恢复产品紫色配白字；正文仍保持 Notion 式中性墨色。
+    // 代码块也照 Notion 用浅底深字，不再在浅色页面里嵌一块深色分区。
+    private static let codexLightTokens = ThemeTokens(
+        preset: .codex,
+        resolvedScheme: .light,
+        background: .notionLightCanvas,
+        surface: .white,
+        elevatedSurface: Color(red: 240.0 / 255.0, green: 238.0 / 255.0, blue: 237.0 / 255.0),
+        userBubble: Color(red: 240.0 / 255.0, green: 238.0 / 255.0, blue: 237.0 / 255.0),
+        assistantBubble: .white,
+        systemBubble: Color(red: 240.0 / 255.0, green: 238.0 / 255.0, blue: 237.0 / 255.0),
+        codeBlock: Color(red: 240.0 / 255.0, green: 238.0 / 255.0, blue: 237.0 / 255.0),
+        codeText: .notionLightInk,
+        primaryText: .notionLightInk,
+        secondaryText: Color(red: 120.0 / 255.0, green: 119.0 / 255.0, blue: 116.0 / 255.0),
+        tertiaryText: Color(red: 155.0 / 255.0, green: 154.0 / 255.0, blue: 151.0 / 255.0),
+        accent: .mimiPrimary,
+        warning: Color(red: 0.663, green: 0.376, blue: 0.000),
+        success: Color(red: 0.184, green: 0.490, blue: 0.353),
+        goalActive: .mimiPrimary,
+        voiceRecording: .mimiPrimary,
+        voiceWaveformGradient: [
+            .mimiPrimary,
+            Color(red: 0.478, green: 0.259, blue: 0.467),
+            Color(red: 0.690, green: 0.525, blue: 0.678)
+        ],
+        border: Color(red: 232.0 / 255.0, green: 230.0 / 255.0, blue: 227.0 / 255.0),
+        selectionFill: Color(red: 236.0 / 255.0, green: 234.0 / 255.0, blue: 232.0 / 255.0)
+    )
 
-    private var codexDarkTokens: ThemeTokens {
-        // 取自 Notion iOS 深色截图的逐像素色值：页面 #1F1F1F、未选中胶囊 #2B2B29、
-        // 选中胶囊 #373735、标题 #EFEFED、次级文字 #ABAAA6、AI 圆钮 #D3D3D3。
-        // 大面积操作保持中性，文字和胶囊带 Notion 原有的极轻暖灰；小面积状态留给灰紫。
-        //
-        // 三处按对比度门槛偏离了截图：
-        // - 输入框/浮层取 #323232（Notion 的圆形按钮底），不取 #3D3D3D 的悬浮输入条，
-        //   否则三级文字在上面到不了 4.5:1；#3D3D3D 留给输入框里的控件。
-        // - Notion 只有两级文字，它的 #868686 只用在图标上；三级文字取 #A1A09D，
-        //   是在选中胶囊上仍有 4.5:1 的最暗值。
-        // - 代码块取 Notion 桌面页面底 #191919，比画布暗一档，与正文分区。
-        ThemeTokens(
-            preset: .codex,
-            resolvedScheme: .dark,
-            background: Color(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 31.0 / 255.0),
-            surface: Color(red: 43.0 / 255.0, green: 43.0 / 255.0, blue: 41.0 / 255.0),
-            elevatedSurface: Color(red: 50.0 / 255.0, green: 50.0 / 255.0, blue: 50.0 / 255.0),
-            userBubble: Color(red: 50.0 / 255.0, green: 50.0 / 255.0, blue: 50.0 / 255.0),
-            assistantBubble: Color(red: 43.0 / 255.0, green: 43.0 / 255.0, blue: 41.0 / 255.0),
-            systemBubble: Color(red: 43.0 / 255.0, green: 43.0 / 255.0, blue: 41.0 / 255.0),
-            codeBlock: Color(red: 25.0 / 255.0, green: 25.0 / 255.0, blue: 25.0 / 255.0),
-            codeText: Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
-            primaryText: Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
-            secondaryText: Color(red: 171.0 / 255.0, green: 170.0 / 255.0, blue: 166.0 / 255.0),
-            tertiaryText: Color(red: 161.0 / 255.0, green: 160.0 / 255.0, blue: 157.0 / 255.0),
-            accent: Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
-            warning: Color(red: 0.941, green: 0.710, blue: 0.384),
-            success: Color(red: 0.396, green: 0.773, blue: 0.557),
-            goalActive: Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
-            voiceRecording: Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
-            voiceWaveformGradient: [
-                Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
-                Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
-                Color(red: 171.0 / 255.0, green: 170.0 / 255.0, blue: 166.0 / 255.0)
-            ],
-            border: Color(red: 55.0 / 255.0, green: 55.0 / 255.0, blue: 53.0 / 255.0),
-            selectionFill: Color(red: 55.0 / 255.0, green: 55.0 / 255.0, blue: 53.0 / 255.0)
-        )
-    }
+    // 取自 Notion iOS 深色截图的逐像素色值：页面 #1F1F1F、未选中胶囊 #2B2B29、
+    // 选中胶囊 #373735、标题 #EFEFED、次级文字 #ABAAA6、AI 圆钮 #D3D3D3。
+    // 大面积操作保持中性，文字和胶囊带 Notion 原有的极轻暖灰；小面积状态留给灰紫。
+    //
+    // 三处按对比度门槛偏离了截图：
+    // - 输入框/浮层取 #323232（Notion 的圆形按钮底），不取 #3D3D3D 的悬浮输入条，
+    //   否则三级文字在上面到不了 4.5:1；#3D3D3D 留给输入框里的控件。
+    // - Notion 只有两级文字，它的 #868686 只用在图标上；三级文字取 #A1A09D，
+    //   是在选中胶囊上仍有 4.5:1 的最暗值。
+    // - 代码块取 Notion 桌面页面底 #191919，比画布暗一档，与正文分区。
+    private static let codexDarkTokens = ThemeTokens(
+        preset: .codex,
+        resolvedScheme: .dark,
+        background: Color(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 31.0 / 255.0),
+        surface: Color(red: 43.0 / 255.0, green: 43.0 / 255.0, blue: 41.0 / 255.0),
+        elevatedSurface: Color(red: 50.0 / 255.0, green: 50.0 / 255.0, blue: 50.0 / 255.0),
+        userBubble: Color(red: 50.0 / 255.0, green: 50.0 / 255.0, blue: 50.0 / 255.0),
+        assistantBubble: Color(red: 43.0 / 255.0, green: 43.0 / 255.0, blue: 41.0 / 255.0),
+        systemBubble: Color(red: 43.0 / 255.0, green: 43.0 / 255.0, blue: 41.0 / 255.0),
+        codeBlock: Color(red: 25.0 / 255.0, green: 25.0 / 255.0, blue: 25.0 / 255.0),
+        codeText: Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
+        primaryText: Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
+        secondaryText: Color(red: 171.0 / 255.0, green: 170.0 / 255.0, blue: 166.0 / 255.0),
+        tertiaryText: Color(red: 161.0 / 255.0, green: 160.0 / 255.0, blue: 157.0 / 255.0),
+        accent: Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
+        warning: Color(red: 0.941, green: 0.710, blue: 0.384),
+        success: Color(red: 0.396, green: 0.773, blue: 0.557),
+        goalActive: Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
+        voiceRecording: Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
+        voiceWaveformGradient: [
+            Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
+            Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
+            Color(red: 171.0 / 255.0, green: 170.0 / 255.0, blue: 166.0 / 255.0)
+        ],
+        border: Color(red: 55.0 / 255.0, green: 55.0 / 255.0, blue: 53.0 / 255.0),
+        selectionFill: Color(red: 55.0 / 255.0, green: 55.0 / 255.0, blue: 53.0 / 255.0)
+    )
 
-    private var githubLightTokens: ThemeTokens {
-        ThemeTokens(
-            preset: .github,
-            resolvedScheme: .light,
-            background: Color(red: 1.00, green: 1.00, blue: 1.00),
-            surface: Color(red: 1.00, green: 1.00, blue: 1.00),
-            elevatedSurface: Color(red: 0.96, green: 0.97, blue: 0.98),
-            userBubble: Color(red: 0.03, green: 0.41, blue: 0.85).opacity(0.13),
-            assistantBubble: Color(red: 1.00, green: 1.00, blue: 1.00),
-            systemBubble: Color(red: 0.96, green: 0.97, blue: 0.98),
-            codeBlock: Color(red: 0.96, green: 0.97, blue: 0.98),
-            codeText: Color(red: 0.13, green: 0.16, blue: 0.20),
-            primaryText: Color(red: 0.12, green: 0.14, blue: 0.16),
-            secondaryText: Color(red: 0.35, green: 0.39, blue: 0.43),
-            tertiaryText: Color(red: 0.43, green: 0.48, blue: 0.53),
-            accent: Color(red: 0.03, green: 0.41, blue: 0.85),
-            warning: Color(red: 0.60, green: 0.40, blue: 0.00),
-            success: Color(red: 0.10, green: 0.50, blue: 0.22),
-            goalActive: Color(red: 0.03, green: 0.41, blue: 0.85),
-            voiceRecording: Color(red: 0.10, green: 0.48, blue: 0.78),
-            voiceWaveformGradient: [
-                Color(red: 0.32, green: 0.68, blue: 0.96),
-                Color(red: 0.03, green: 0.41, blue: 0.85),
-                Color(red: 0.02, green: 0.30, blue: 0.64)
-            ],
-            border: Color(red: 0.82, green: 0.84, blue: 0.87),
-            selectionFill: Color(red: 0.03, green: 0.41, blue: 0.85).opacity(0.12)
-        )
-    }
+    private static let githubLightTokens = ThemeTokens(
+        preset: .github,
+        resolvedScheme: .light,
+        background: Color(red: 1.00, green: 1.00, blue: 1.00),
+        surface: Color(red: 1.00, green: 1.00, blue: 1.00),
+        elevatedSurface: Color(red: 0.96, green: 0.97, blue: 0.98),
+        userBubble: Color(red: 0.03, green: 0.41, blue: 0.85).opacity(0.13),
+        assistantBubble: Color(red: 1.00, green: 1.00, blue: 1.00),
+        systemBubble: Color(red: 0.96, green: 0.97, blue: 0.98),
+        codeBlock: Color(red: 0.96, green: 0.97, blue: 0.98),
+        codeText: Color(red: 0.13, green: 0.16, blue: 0.20),
+        primaryText: Color(red: 0.12, green: 0.14, blue: 0.16),
+        secondaryText: Color(red: 0.35, green: 0.39, blue: 0.43),
+        tertiaryText: Color(red: 0.43, green: 0.48, blue: 0.53),
+        accent: Color(red: 0.03, green: 0.41, blue: 0.85),
+        warning: Color(red: 0.60, green: 0.40, blue: 0.00),
+        success: Color(red: 0.10, green: 0.50, blue: 0.22),
+        goalActive: Color(red: 0.03, green: 0.41, blue: 0.85),
+        voiceRecording: Color(red: 0.10, green: 0.48, blue: 0.78),
+        voiceWaveformGradient: [
+            Color(red: 0.32, green: 0.68, blue: 0.96),
+            Color(red: 0.03, green: 0.41, blue: 0.85),
+            Color(red: 0.02, green: 0.30, blue: 0.64)
+        ],
+        border: Color(red: 0.82, green: 0.84, blue: 0.87),
+        selectionFill: Color(red: 0.03, green: 0.41, blue: 0.85).opacity(0.12)
+    )
 
-    private var githubDarkTokens: ThemeTokens {
-        ThemeTokens(
-            preset: .github,
-            resolvedScheme: .dark,
-            background: Color(red: 0.05, green: 0.07, blue: 0.09),
-            surface: Color(red: 0.09, green: 0.11, blue: 0.15),
-            elevatedSurface: Color(red: 0.13, green: 0.16, blue: 0.20),
-            userBubble: Color(red: 0.18, green: 0.51, blue: 0.97).opacity(0.28),
-            assistantBubble: Color(red: 0.09, green: 0.11, blue: 0.15),
-            systemBubble: Color(red: 0.13, green: 0.16, blue: 0.20),
-            codeBlock: Color(red: 0.04, green: 0.06, blue: 0.08),
-            codeText: Color(red: 0.90, green: 0.93, blue: 0.95),
-            primaryText: Color(red: 0.90, green: 0.93, blue: 0.95),
-            secondaryText: Color(red: 0.49, green: 0.52, blue: 0.56),
-            tertiaryText: Color(red: 0.36, green: 0.39, blue: 0.44),
-            accent: Color(red: 0.18, green: 0.51, blue: 0.97),
-            warning: Color(red: 0.82, green: 0.60, blue: 0.13),
-            success: Color(red: 0.25, green: 0.73, blue: 0.31),
-            goalActive: Color(red: 0.42, green: 0.68, blue: 1.00),
-            voiceRecording: Color(red: 0.36, green: 0.64, blue: 1.00),
-            voiceWaveformGradient: [
-                Color(red: 0.58, green: 0.80, blue: 1.00),
-                Color(red: 0.18, green: 0.51, blue: 0.97),
-                Color(red: 0.10, green: 0.36, blue: 0.76)
-            ],
-            border: Color(red: 0.19, green: 0.22, blue: 0.25),
-            selectionFill: Color(red: 0.18, green: 0.51, blue: 0.97).opacity(0.18)
-        )
-    }
+    private static let githubDarkTokens = ThemeTokens(
+        preset: .github,
+        resolvedScheme: .dark,
+        background: Color(red: 0.05, green: 0.07, blue: 0.09),
+        surface: Color(red: 0.09, green: 0.11, blue: 0.15),
+        elevatedSurface: Color(red: 0.13, green: 0.16, blue: 0.20),
+        userBubble: Color(red: 0.18, green: 0.51, blue: 0.97).opacity(0.28),
+        assistantBubble: Color(red: 0.09, green: 0.11, blue: 0.15),
+        systemBubble: Color(red: 0.13, green: 0.16, blue: 0.20),
+        codeBlock: Color(red: 0.04, green: 0.06, blue: 0.08),
+        codeText: Color(red: 0.90, green: 0.93, blue: 0.95),
+        primaryText: Color(red: 0.90, green: 0.93, blue: 0.95),
+        secondaryText: Color(red: 0.49, green: 0.52, blue: 0.56),
+        tertiaryText: Color(red: 0.36, green: 0.39, blue: 0.44),
+        accent: Color(red: 0.18, green: 0.51, blue: 0.97),
+        warning: Color(red: 0.82, green: 0.60, blue: 0.13),
+        success: Color(red: 0.25, green: 0.73, blue: 0.31),
+        goalActive: Color(red: 0.42, green: 0.68, blue: 1.00),
+        voiceRecording: Color(red: 0.36, green: 0.64, blue: 1.00),
+        voiceWaveformGradient: [
+            Color(red: 0.58, green: 0.80, blue: 1.00),
+            Color(red: 0.18, green: 0.51, blue: 0.97),
+            Color(red: 0.10, green: 0.36, blue: 0.76)
+        ],
+        border: Color(red: 0.19, green: 0.22, blue: 0.25),
+        selectionFill: Color(red: 0.18, green: 0.51, blue: 0.97).opacity(0.18)
+    )
 
-    private var xcodeLightTokens: ThemeTokens {
-        // 直接对齐 Xcode Default (Light) 的编辑器、当前行、选区、注释和 markup 色；
-        // UI 层只补一档中性导航器灰，避免整套主题退化成“灰底 + 系统蓝”。
-        ThemeTokens(
-            preset: .xcode,
-            resolvedScheme: .light,
-            background: Color(red: 0.96, green: 0.96, blue: 0.96),
-            surface: Color(red: 1.00, green: 1.00, blue: 1.00),
-            elevatedSurface: Color(red: 0.925, green: 0.929, blue: 0.937),
-            userBubble: Color(red: 0.909804, green: 0.94902, blue: 1.00),
-            assistantBubble: Color(red: 1.00, green: 1.00, blue: 1.00),
-            systemBubble: Color(red: 0.96, green: 0.96, blue: 0.96),
-            codeBlock: Color(red: 1.00, green: 1.00, blue: 1.00),
-            codeText: Color.black.opacity(0.85),
-            primaryText: Color.black.opacity(0.85),
-            secondaryText: Color(red: 0.36526, green: 0.421879, blue: 0.475154),
-            tertiaryText: Color(red: 0.50, green: 0.53, blue: 0.57),
-            accent: Color(red: 0.00, green: 0.48, blue: 1.00),
-            warning: Color(red: 0.937255, green: 0.717647, blue: 0.34902),
-            success: Color(red: 0.152941, green: 0.494118, blue: 0.117647),
-            goalActive: Color(red: 0.607592, green: 0.137526, blue: 0.576284),
-            voiceRecording: Color(red: 0.0588235, green: 0.407843, blue: 0.627451),
-            voiceWaveformGradient: [
-                Color(red: 0.194184, green: 0.429349, blue: 0.454553),
-                Color(red: 0.0588235, green: 0.407843, blue: 0.627451),
-                Color(red: 0.607592, green: 0.137526, blue: 0.576284)
-            ],
-            border: Color(red: 0.8832, green: 0.8832, blue: 0.8832),
-            selectionFill: Color(red: 0.909804, green: 0.94902, blue: 1.00)
-        )
-    }
+    // 直接对齐 Xcode Default (Light) 的编辑器、当前行、选区、注释和 markup 色；
+    // UI 层只补一档中性导航器灰，避免整套主题退化成“灰底 + 系统蓝”。
+    private static let xcodeLightTokens = ThemeTokens(
+        preset: .xcode,
+        resolvedScheme: .light,
+        background: Color(red: 0.96, green: 0.96, blue: 0.96),
+        surface: Color(red: 1.00, green: 1.00, blue: 1.00),
+        elevatedSurface: Color(red: 0.925, green: 0.929, blue: 0.937),
+        userBubble: Color(red: 0.909804, green: 0.94902, blue: 1.00),
+        assistantBubble: Color(red: 1.00, green: 1.00, blue: 1.00),
+        systemBubble: Color(red: 0.96, green: 0.96, blue: 0.96),
+        codeBlock: Color(red: 1.00, green: 1.00, blue: 1.00),
+        codeText: Color.black.opacity(0.85),
+        primaryText: Color.black.opacity(0.85),
+        secondaryText: Color(red: 0.36526, green: 0.421879, blue: 0.475154),
+        tertiaryText: Color(red: 0.50, green: 0.53, blue: 0.57),
+        accent: Color(red: 0.00, green: 0.48, blue: 1.00),
+        warning: Color(red: 0.937255, green: 0.717647, blue: 0.34902),
+        success: Color(red: 0.152941, green: 0.494118, blue: 0.117647),
+        goalActive: Color(red: 0.607592, green: 0.137526, blue: 0.576284),
+        voiceRecording: Color(red: 0.0588235, green: 0.407843, blue: 0.627451),
+        voiceWaveformGradient: [
+            Color(red: 0.194184, green: 0.429349, blue: 0.454553),
+            Color(red: 0.0588235, green: 0.407843, blue: 0.627451),
+            Color(red: 0.607592, green: 0.137526, blue: 0.576284)
+        ],
+        border: Color(red: 0.8832, green: 0.8832, blue: 0.8832),
+        selectionFill: Color(red: 0.909804, green: 0.94902, blue: 1.00)
+    )
 
-    private var xcodeDarkTokens: ThemeTokens {
-        // Xcode Default (Dark) 的编辑器背景并非纯黑，而是带极轻蓝相的 #1F1F24；
-        // markup 面板、边框、选区和语法色继续使用同一套官方色值，建立真实的编辑器层级。
-        ThemeTokens(
-            preset: .xcode,
-            resolvedScheme: .dark,
-            background: Color(red: 0.120543, green: 0.122844, blue: 0.141312),
-            surface: Color(red: 0.138526, green: 0.146864, blue: 0.169283),
-            elevatedSurface: Color(red: 0.18856, green: 0.195, blue: 0.22444),
-            userBubble: Color(red: 0.317647, green: 0.356862, blue: 0.439215),
-            assistantBubble: Color(red: 0.138526, green: 0.146864, blue: 0.169283),
-            systemBubble: Color(red: 0.18856, green: 0.195, blue: 0.22444),
-            codeBlock: Color(red: 0.120543, green: 0.122844, blue: 0.141312),
-            codeText: Color.white.opacity(0.85),
-            primaryText: Color.white.opacity(0.94),
-            secondaryText: Color(red: 0.423943, green: 0.474618, blue: 0.525183),
-            tertiaryText: Color(red: 0.258298, green: 0.300954, blue: 0.355207),
-            accent: Color(red: 0.330191, green: 0.511266, blue: 0.998589),
-            warning: Color(red: 0.937255, green: 0.717647, blue: 0.34902),
-            success: Color(red: 0.309804, green: 0.788235, blue: 0.254902),
-            goalActive: Color(red: 0.988394, green: 0.37355, blue: 0.638329),
-            voiceRecording: Color(red: 0.362946, green: 0.846428, blue: 0.998966),
-            voiceWaveformGradient: [
-                Color(red: 0.362946, green: 0.846428, blue: 0.998966),
-                Color(red: 0.631373, green: 0.403922, blue: 0.901961),
-                Color(red: 0.988394, green: 0.37355, blue: 0.638329)
-            ],
-            border: Color(red: 0.253475, green: 0.2594, blue: 0.286485),
-            selectionFill: Color(red: 0.317647, green: 0.356862, blue: 0.439215)
-        )
-    }
+    // Xcode Default (Dark) 的编辑器背景并非纯黑，而是带极轻蓝相的 #1F1F24；
+    // markup 面板、边框、选区和语法色继续使用同一套官方色值，建立真实的编辑器层级。
+    private static let xcodeDarkTokens = ThemeTokens(
+        preset: .xcode,
+        resolvedScheme: .dark,
+        background: Color(red: 0.120543, green: 0.122844, blue: 0.141312),
+        surface: Color(red: 0.138526, green: 0.146864, blue: 0.169283),
+        elevatedSurface: Color(red: 0.18856, green: 0.195, blue: 0.22444),
+        userBubble: Color(red: 0.317647, green: 0.356862, blue: 0.439215),
+        assistantBubble: Color(red: 0.138526, green: 0.146864, blue: 0.169283),
+        systemBubble: Color(red: 0.18856, green: 0.195, blue: 0.22444),
+        codeBlock: Color(red: 0.120543, green: 0.122844, blue: 0.141312),
+        codeText: Color.white.opacity(0.85),
+        primaryText: Color.white.opacity(0.94),
+        secondaryText: Color(red: 0.423943, green: 0.474618, blue: 0.525183),
+        tertiaryText: Color(red: 0.258298, green: 0.300954, blue: 0.355207),
+        accent: Color(red: 0.330191, green: 0.511266, blue: 0.998589),
+        warning: Color(red: 0.937255, green: 0.717647, blue: 0.34902),
+        success: Color(red: 0.309804, green: 0.788235, blue: 0.254902),
+        goalActive: Color(red: 0.988394, green: 0.37355, blue: 0.638329),
+        voiceRecording: Color(red: 0.362946, green: 0.846428, blue: 0.998966),
+        voiceWaveformGradient: [
+            Color(red: 0.362946, green: 0.846428, blue: 0.998966),
+            Color(red: 0.631373, green: 0.403922, blue: 0.901961),
+            Color(red: 0.988394, green: 0.37355, blue: 0.638329)
+        ],
+        border: Color(red: 0.253475, green: 0.2594, blue: 0.286485),
+        selectionFill: Color(red: 0.317647, green: 0.356862, blue: 0.439215)
+    )
 
-    private var gruvboxLightTokens: ThemeTokens {
-        ThemeTokens(
-            preset: .gruvbox,
-            resolvedScheme: .light,
-            background: Color(red: 0.96, green: 0.91, blue: 0.82),
-            surface: Color(red: 0.98, green: 0.94, blue: 0.85),
-            elevatedSurface: Color(red: 0.90, green: 0.84, blue: 0.72),
-            userBubble: Color(red: 0.69, green: 0.38, blue: 0.10).opacity(0.20),
-            assistantBubble: Color(red: 0.98, green: 0.94, blue: 0.85),
-            systemBubble: Color(red: 0.88, green: 0.81, blue: 0.68),
-            codeBlock: Color(red: 0.20, green: 0.19, blue: 0.16),
-            codeText: Color(red: 0.93, green: 0.86, blue: 0.68),
-            primaryText: Color(red: 0.22, green: 0.18, blue: 0.13),
-            secondaryText: Color(red: 0.42, green: 0.35, blue: 0.25),
-            tertiaryText: Color(red: 0.58, green: 0.50, blue: 0.38),
-            accent: Color(red: 0.69, green: 0.38, blue: 0.10),
-            warning: Color(red: 0.80, green: 0.42, blue: 0.10),
-            success: Color(red: 0.49, green: 0.53, blue: 0.17),
-            goalActive: Color(red: 0.03, green: 0.40, blue: 0.47),
-            voiceRecording: Color(red: 0.80, green: 0.42, blue: 0.10),
-            voiceWaveformGradient: [
-                Color(red: 0.86, green: 0.52, blue: 0.15),
-                Color(red: 0.80, green: 0.42, blue: 0.10),
-                Color(red: 0.59, green: 0.31, blue: 0.08)
-            ],
-            border: Color(red: 0.72, green: 0.64, blue: 0.50),
-            selectionFill: Color(red: 0.69, green: 0.38, blue: 0.10).opacity(0.17)
-        )
-    }
+    private static let gruvboxLightTokens = ThemeTokens(
+        preset: .gruvbox,
+        resolvedScheme: .light,
+        background: Color(red: 0.96, green: 0.91, blue: 0.82),
+        surface: Color(red: 0.98, green: 0.94, blue: 0.85),
+        elevatedSurface: Color(red: 0.90, green: 0.84, blue: 0.72),
+        userBubble: Color(red: 0.69, green: 0.38, blue: 0.10).opacity(0.20),
+        assistantBubble: Color(red: 0.98, green: 0.94, blue: 0.85),
+        systemBubble: Color(red: 0.88, green: 0.81, blue: 0.68),
+        codeBlock: Color(red: 0.20, green: 0.19, blue: 0.16),
+        codeText: Color(red: 0.93, green: 0.86, blue: 0.68),
+        primaryText: Color(red: 0.22, green: 0.18, blue: 0.13),
+        secondaryText: Color(red: 0.42, green: 0.35, blue: 0.25),
+        tertiaryText: Color(red: 0.58, green: 0.50, blue: 0.38),
+        accent: Color(red: 0.69, green: 0.38, blue: 0.10),
+        warning: Color(red: 0.80, green: 0.42, blue: 0.10),
+        success: Color(red: 0.49, green: 0.53, blue: 0.17),
+        goalActive: Color(red: 0.03, green: 0.40, blue: 0.47),
+        voiceRecording: Color(red: 0.80, green: 0.42, blue: 0.10),
+        voiceWaveformGradient: [
+            Color(red: 0.86, green: 0.52, blue: 0.15),
+            Color(red: 0.80, green: 0.42, blue: 0.10),
+            Color(red: 0.59, green: 0.31, blue: 0.08)
+        ],
+        border: Color(red: 0.72, green: 0.64, blue: 0.50),
+        selectionFill: Color(red: 0.69, green: 0.38, blue: 0.10).opacity(0.17)
+    )
 
-    private var gruvboxDarkTokens: ThemeTokens {
-        ThemeTokens(
-            preset: .gruvbox,
-            resolvedScheme: .dark,
-            background: Color(red: 0.16, green: 0.15, blue: 0.13),
-            surface: Color(red: 0.20, green: 0.19, blue: 0.16),
-            elevatedSurface: Color(red: 0.27, green: 0.25, blue: 0.21),
-            userBubble: Color(red: 0.84, green: 0.55, blue: 0.22).opacity(0.28),
-            assistantBubble: Color(red: 0.20, green: 0.19, blue: 0.16),
-            systemBubble: Color(red: 0.28, green: 0.26, blue: 0.22),
-            codeBlock: Color(red: 0.11, green: 0.10, blue: 0.09),
-            codeText: Color(red: 0.93, green: 0.86, blue: 0.68),
-            primaryText: Color(red: 0.92, green: 0.86, blue: 0.70),
-            secondaryText: Color(red: 0.74, green: 0.67, blue: 0.52),
-            tertiaryText: Color(red: 0.58, green: 0.53, blue: 0.42),
-            accent: Color(red: 0.84, green: 0.55, blue: 0.22),
-            warning: Color(red: 0.98, green: 0.56, blue: 0.25),
-            success: Color(red: 0.72, green: 0.73, blue: 0.36),
-            goalActive: Color(red: 0.51, green: 0.65, blue: 0.60),
-            voiceRecording: Color(red: 0.98, green: 0.56, blue: 0.25),
-            voiceWaveformGradient: [
-                Color(red: 0.98, green: 0.66, blue: 0.28),
-                Color(red: 0.98, green: 0.56, blue: 0.25),
-                Color(red: 0.75, green: 0.39, blue: 0.18)
-            ],
-            border: Color(red: 0.38, green: 0.35, blue: 0.29),
-            selectionFill: Color(red: 0.84, green: 0.55, blue: 0.22).opacity(0.20)
-        )
-    }
+    private static let gruvboxDarkTokens = ThemeTokens(
+        preset: .gruvbox,
+        resolvedScheme: .dark,
+        background: Color(red: 0.16, green: 0.15, blue: 0.13),
+        surface: Color(red: 0.20, green: 0.19, blue: 0.16),
+        elevatedSurface: Color(red: 0.27, green: 0.25, blue: 0.21),
+        userBubble: Color(red: 0.84, green: 0.55, blue: 0.22).opacity(0.28),
+        assistantBubble: Color(red: 0.20, green: 0.19, blue: 0.16),
+        systemBubble: Color(red: 0.28, green: 0.26, blue: 0.22),
+        codeBlock: Color(red: 0.11, green: 0.10, blue: 0.09),
+        codeText: Color(red: 0.93, green: 0.86, blue: 0.68),
+        primaryText: Color(red: 0.92, green: 0.86, blue: 0.70),
+        secondaryText: Color(red: 0.74, green: 0.67, blue: 0.52),
+        tertiaryText: Color(red: 0.58, green: 0.53, blue: 0.42),
+        accent: Color(red: 0.84, green: 0.55, blue: 0.22),
+        warning: Color(red: 0.98, green: 0.56, blue: 0.25),
+        success: Color(red: 0.72, green: 0.73, blue: 0.36),
+        goalActive: Color(red: 0.51, green: 0.65, blue: 0.60),
+        voiceRecording: Color(red: 0.98, green: 0.56, blue: 0.25),
+        voiceWaveformGradient: [
+            Color(red: 0.98, green: 0.66, blue: 0.28),
+            Color(red: 0.98, green: 0.56, blue: 0.25),
+            Color(red: 0.75, green: 0.39, blue: 0.18)
+        ],
+        border: Color(red: 0.38, green: 0.35, blue: 0.29),
+        selectionFill: Color(red: 0.84, green: 0.55, blue: 0.22).opacity(0.20)
+    )
 
-    private var meadowLightTokens: ThemeTokens {
-        // 绿只落在有意义的位置上，不铺在大块背景里。
-        //
-        // 上一版几乎每个 token 都带绿：底、浮层、系统气泡、描边，连正文和次级文字
-        // 都是墨绿。绿因此不是点缀而是整个系统，满屏都在喊同一件事，真正需要被看见的
-        // 主操作和状态反而没了重量。这一版把所有大面积的底色、浮层和文字收回中性，
-        // 绿集中到五处：主操作、用户气泡、代码块、语义色、选中填充。
-        //
-        // 鼠尾草绿 #2B6140 压白字 7.3:1。它比上一版的森林墨绿浅一档、饱和度更低，
-        // 按钮一眼能认出是绿色而不是近黑；也不再有 #0DB83B 那种高饱和跳色，
-        // 整套只剩一个绿家族。
-        ThemeTokens(
-            preset: .meadow,
-            resolvedScheme: .light,
-            background: Color(red: 245.0 / 255.0, green: 245.0 / 255.0, blue: 243.0 / 255.0),
-            surface: .white,
-            elevatedSurface: Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
-            // 页面上唯一大面积的绿，薄荷底 #E2EDE6 压近黑正文 14.1:1。
-            userBubble: Color(red: 226.0 / 255.0, green: 237.0 / 255.0, blue: 230.0 / 255.0),
-            assistantBubble: .white,
-            systemBubble: Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
-            // 代码块保留深绿分区的做法，与页面形成明确明暗反差。
-            codeBlock: Color(red: 36.0 / 255.0, green: 64.0 / 255.0, blue: 47.0 / 255.0),
-            codeText: Color(red: 242.0 / 255.0, green: 246.0 / 255.0, blue: 242.0 / 255.0),
-            primaryText: Color(red: 27.0 / 255.0, green: 29.0 / 255.0, blue: 28.0 / 255.0),
-            secondaryText: Color(red: 94.0 / 255.0, green: 97.0 / 255.0, blue: 95.0 / 255.0),
-            tertiaryText: Color(red: 138.0 / 255.0, green: 141.0 / 255.0, blue: 139.0 / 255.0),
-            accent: Color(red: 43.0 / 255.0, green: 97.0 / 255.0, blue: 64.0 / 255.0),
-            // 琥珀压在 elevatedSurface 上要保住 4.5:1。
-            warning: Color(red: 0.58, green: 0.35, blue: 0.00),
-            success: Color(red: 47.0 / 255.0, green: 107.0 / 255.0, blue: 71.0 / 255.0),
-            goalActive: Color(red: 61.0 / 255.0, green: 130.0 / 255.0, blue: 89.0 / 255.0),
-            voiceRecording: Color(red: 53.0 / 255.0, green: 120.0 / 255.0, blue: 79.0 / 255.0),
-            voiceWaveformGradient: [
-                Color(red: 61.0 / 255.0, green: 130.0 / 255.0, blue: 89.0 / 255.0),
-                Color(red: 53.0 / 255.0, green: 120.0 / 255.0, blue: 79.0 / 255.0),
-                Color(red: 43.0 / 255.0, green: 97.0 / 255.0, blue: 64.0 / 255.0)
-            ],
-            border: Color(red: 228.0 / 255.0, green: 228.0 / 255.0, blue: 226.0 / 255.0),
-            selectionFill: Color(red: 226.0 / 255.0, green: 237.0 / 255.0, blue: 230.0 / 255.0)
-        )
-    }
+    // 绿只落在有意义的位置上，不铺在大块背景里。
+    //
+    // 上一版几乎每个 token 都带绿：底、浮层、系统气泡、描边，连正文和次级文字
+    // 都是墨绿。绿因此不是点缀而是整个系统，满屏都在喊同一件事，真正需要被看见的
+    // 主操作和状态反而没了重量。这一版把所有大面积的底色、浮层和文字收回中性，
+    // 绿集中到五处：主操作、用户气泡、代码块、语义色、选中填充。
+    //
+    // 鼠尾草绿 #2B6140 压白字 7.3:1。它比上一版的森林墨绿浅一档、饱和度更低，
+    // 按钮一眼能认出是绿色而不是近黑；也不再有 #0DB83B 那种高饱和跳色，
+    // 整套只剩一个绿家族。
+    private static let meadowLightTokens = ThemeTokens(
+        preset: .meadow,
+        resolvedScheme: .light,
+        background: Color(red: 245.0 / 255.0, green: 245.0 / 255.0, blue: 243.0 / 255.0),
+        surface: .white,
+        elevatedSurface: Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
+        // 页面上唯一大面积的绿，薄荷底 #E2EDE6 压近黑正文 14.1:1。
+        userBubble: Color(red: 226.0 / 255.0, green: 237.0 / 255.0, blue: 230.0 / 255.0),
+        assistantBubble: .white,
+        systemBubble: Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
+        // 代码块保留深绿分区的做法，与页面形成明确明暗反差。
+        codeBlock: Color(red: 36.0 / 255.0, green: 64.0 / 255.0, blue: 47.0 / 255.0),
+        codeText: Color(red: 242.0 / 255.0, green: 246.0 / 255.0, blue: 242.0 / 255.0),
+        primaryText: Color(red: 27.0 / 255.0, green: 29.0 / 255.0, blue: 28.0 / 255.0),
+        secondaryText: Color(red: 94.0 / 255.0, green: 97.0 / 255.0, blue: 95.0 / 255.0),
+        tertiaryText: Color(red: 138.0 / 255.0, green: 141.0 / 255.0, blue: 139.0 / 255.0),
+        accent: Color(red: 43.0 / 255.0, green: 97.0 / 255.0, blue: 64.0 / 255.0),
+        // 琥珀压在 elevatedSurface 上要保住 4.5:1。
+        warning: Color(red: 0.58, green: 0.35, blue: 0.00),
+        success: Color(red: 47.0 / 255.0, green: 107.0 / 255.0, blue: 71.0 / 255.0),
+        goalActive: Color(red: 61.0 / 255.0, green: 130.0 / 255.0, blue: 89.0 / 255.0),
+        voiceRecording: Color(red: 53.0 / 255.0, green: 120.0 / 255.0, blue: 79.0 / 255.0),
+        voiceWaveformGradient: [
+            Color(red: 61.0 / 255.0, green: 130.0 / 255.0, blue: 89.0 / 255.0),
+            Color(red: 53.0 / 255.0, green: 120.0 / 255.0, blue: 79.0 / 255.0),
+            Color(red: 43.0 / 255.0, green: 97.0 / 255.0, blue: 64.0 / 255.0)
+        ],
+        border: Color(red: 228.0 / 255.0, green: 228.0 / 255.0, blue: 226.0 / 255.0),
+        selectionFill: Color(red: 226.0 / 255.0, green: 237.0 / 255.0, blue: 230.0 / 255.0)
+    )
 
-    private var meadowDarkTokens: ThemeTokens {
-        // 与浅色同一条原则：底、面、浮层、描边和文字全部中性石墨，绿只留在
-        // 主操作、用户气泡、语义色和选中填充上。上一版这些位置全是偏绿的中性灰，
-        // 深色下叠起来整屏发绿，反而看不出哪里是强调。
-        //
-        // 主操作 #6FAF86 压底 7.1:1、压黑字 8.2:1，是浅色鼠尾草绿在深底上的对应档。
-        ThemeTokens(
-            preset: .meadow,
-            resolvedScheme: .dark,
-            background: Color(red: 21.0 / 255.0, green: 21.0 / 255.0, blue: 21.0 / 255.0),
-            surface: Color(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 31.0 / 255.0),
-            elevatedSurface: Color(red: 41.0 / 255.0, green: 41.0 / 255.0, blue: 41.0 / 255.0),
-            userBubble: Color(red: 34.0 / 255.0, green: 64.0 / 255.0, blue: 47.0 / 255.0),
-            assistantBubble: Color(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 31.0 / 255.0),
-            systemBubble: Color(red: 41.0 / 255.0, green: 41.0 / 255.0, blue: 41.0 / 255.0),
-            codeBlock: Color(red: 16.0 / 255.0, green: 16.0 / 255.0, blue: 16.0 / 255.0),
-            codeText: Color(red: 232.0 / 255.0, green: 232.0 / 255.0, blue: 232.0 / 255.0),
-            primaryText: Color(red: 233.0 / 255.0, green: 233.0 / 255.0, blue: 233.0 / 255.0),
-            secondaryText: Color(red: 168.0 / 255.0, green: 168.0 / 255.0, blue: 168.0 / 255.0),
-            tertiaryText: Color(red: 126.0 / 255.0, green: 126.0 / 255.0, blue: 126.0 / 255.0),
-            accent: Color(red: 111.0 / 255.0, green: 175.0 / 255.0, blue: 134.0 / 255.0),
-            warning: Color(red: 0.94, green: 0.71, blue: 0.38),
-            success: Color(red: 111.0 / 255.0, green: 175.0 / 255.0, blue: 134.0 / 255.0),
-            goalActive: Color(red: 168.0 / 255.0, green: 212.0 / 255.0, blue: 184.0 / 255.0),
-            voiceRecording: Color(red: 107.0 / 255.0, green: 170.0 / 255.0, blue: 130.0 / 255.0),
-            voiceWaveformGradient: [
-                Color(red: 168.0 / 255.0, green: 212.0 / 255.0, blue: 184.0 / 255.0),
-                Color(red: 107.0 / 255.0, green: 170.0 / 255.0, blue: 130.0 / 255.0),
-                Color(red: 111.0 / 255.0, green: 175.0 / 255.0, blue: 134.0 / 255.0)
-            ],
-            border: Color(red: 51.0 / 255.0, green: 51.0 / 255.0, blue: 51.0 / 255.0),
-            selectionFill: Color(red: 111.0 / 255.0, green: 175.0 / 255.0, blue: 134.0 / 255.0).opacity(0.20)
-        )
-    }
+    // 与浅色同一条原则：底、面、浮层、描边和文字全部中性石墨，绿只留在
+    // 主操作、用户气泡、语义色和选中填充上。上一版这些位置全是偏绿的中性灰，
+    // 深色下叠起来整屏发绿，反而看不出哪里是强调。
+    //
+    // 主操作 #6FAF86 压底 7.1:1、压黑字 8.2:1，是浅色鼠尾草绿在深底上的对应档。
+    private static let meadowDarkTokens = ThemeTokens(
+        preset: .meadow,
+        resolvedScheme: .dark,
+        background: Color(red: 21.0 / 255.0, green: 21.0 / 255.0, blue: 21.0 / 255.0),
+        surface: Color(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 31.0 / 255.0),
+        elevatedSurface: Color(red: 41.0 / 255.0, green: 41.0 / 255.0, blue: 41.0 / 255.0),
+        userBubble: Color(red: 34.0 / 255.0, green: 64.0 / 255.0, blue: 47.0 / 255.0),
+        assistantBubble: Color(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 31.0 / 255.0),
+        systemBubble: Color(red: 41.0 / 255.0, green: 41.0 / 255.0, blue: 41.0 / 255.0),
+        codeBlock: Color(red: 16.0 / 255.0, green: 16.0 / 255.0, blue: 16.0 / 255.0),
+        codeText: Color(red: 232.0 / 255.0, green: 232.0 / 255.0, blue: 232.0 / 255.0),
+        primaryText: Color(red: 233.0 / 255.0, green: 233.0 / 255.0, blue: 233.0 / 255.0),
+        secondaryText: Color(red: 168.0 / 255.0, green: 168.0 / 255.0, blue: 168.0 / 255.0),
+        tertiaryText: Color(red: 126.0 / 255.0, green: 126.0 / 255.0, blue: 126.0 / 255.0),
+        accent: Color(red: 111.0 / 255.0, green: 175.0 / 255.0, blue: 134.0 / 255.0),
+        warning: Color(red: 0.94, green: 0.71, blue: 0.38),
+        success: Color(red: 111.0 / 255.0, green: 175.0 / 255.0, blue: 134.0 / 255.0),
+        goalActive: Color(red: 168.0 / 255.0, green: 212.0 / 255.0, blue: 184.0 / 255.0),
+        voiceRecording: Color(red: 107.0 / 255.0, green: 170.0 / 255.0, blue: 130.0 / 255.0),
+        voiceWaveformGradient: [
+            Color(red: 168.0 / 255.0, green: 212.0 / 255.0, blue: 184.0 / 255.0),
+            Color(red: 107.0 / 255.0, green: 170.0 / 255.0, blue: 130.0 / 255.0),
+            Color(red: 111.0 / 255.0, green: 175.0 / 255.0, blue: 134.0 / 255.0)
+        ],
+        border: Color(red: 51.0 / 255.0, green: 51.0 / 255.0, blue: 51.0 / 255.0),
+        selectionFill: Color(red: 111.0 / 255.0, green: 175.0 / 255.0, blue: 134.0 / 255.0).opacity(0.20)
+    )
 
     private func persistVisualState() {
         defaults.set(mode.rawValue, forKey: Keys.mode)

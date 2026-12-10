@@ -17,9 +17,27 @@ check() {
   local module="$1" config="$2" expected_violation="${3:-}"
   local output="$scratch/$config.log" status=0
   local violation_kind="${4:-Invariant}" expected_status=12
-  if [[ "$violation_kind" == 'Action property' ]]; then
-    expected_status=13
-  fi
+  local diagnostic="$violation_kind $expected_violation is violated."
+  case "$violation_kind" in
+    'Action property')
+      expected_status=13
+      ;;
+    'Temporal property')
+      # TLC only names the violation category. Require a single explicit property.
+      expected_status=13
+      diagnostic='Temporal properties were violated.'
+      if ! awk -v property="$expected_violation" '
+        $1 == "PROPERTY" || $1 == "PROPERTIES" {
+          declarations++
+          if ($1 == "PROPERTY" && NF == 2 && $2 == property) matches++
+        }
+        END { exit !(declarations == 1 && matches == 1) }
+      ' "$config.cfg"; then
+        printf '%s must declare only PROPERTY %s\n' "$config" "$expected_violation" >&2
+        exit 1
+      fi
+      ;;
+  esac
   "$java_bin" -XX:+UseParallelGC -Xmx1g -cp "$jar" tlc2.TLC \
     -workers 1 -metadir "$scratch/$config" -config "$config.cfg" "$module" \
     >"$output" 2>&1 || status=$?
@@ -30,7 +48,7 @@ check() {
       grep -E '^[0-9]+ states generated,.*distinct states found|depth of the complete state graph' "$output"
       return
     fi
-  elif [[ $status -eq $expected_status ]] && grep -Fq "$violation_kind $expected_violation is violated." "$output"; then
+  elif [[ $status -eq $expected_status ]] && grep -Fq "$diagnostic" "$output"; then
     printf '%s found expected counterexample: %s\n' "$config" "$expected_violation"
     if [[ "${TLC_SHOW_COUNTEREXAMPLES:-0}" == 1 ]]; then
       cat "$output"
@@ -150,3 +168,62 @@ check TailcatActivationOwnership TailcatActivationOwnershipLegacyLink NoLinkAfte
 check TailcatActivationOwnership TailcatActivationOwnershipLegacyProjection NoLinkDuringRestoration
 check SetupPublication SetupPublication
 check SetupPublication SetupPublicationExisting
+
+# 第二轮审计：普通配置描述修复后的实现，Previous 配置复现修复前的反例。
+check TailcatReconfigurationRecovery TailcatReconfigurationRecovery
+check TailcatReconfigurationRecovery TailcatReconfigurationRecoveryPrevious EnabledWithoutProcessHasRecoveryOwner
+check TailcatReconfigurationRecovery TailcatReconfigurationRecoveryPreviousLiveness TransientFailureEventuallyRecovers 'Temporal property'
+check AgyOverlayColdLoad AgyOverlayColdLoad
+check AgyOverlayColdLoad AgyOverlayColdLoadPreviousReuse NoAcknowledgedTurnIdReuse
+check AgyOverlayColdLoad AgyOverlayColdLoadPreviousDisk DrainedDiskContainsCommittedAttempts
+check PushDeviceRetirementOwnership PushDeviceRetirementOwnership
+check PushDeviceRetirementOwnership PushDeviceRetirementOwnershipPrevious RetiredCleanupCannotDeleteCurrentTickets
+check PushDeviceRetirementOwnership PushDeviceRetirementOwnershipPreviousActions NewActionsKeepCurrentDeviceMembership
+check PushDeviceRetirementOwnership PushDeviceRetirementOwnershipConvergence
+
+# 第二轮凭据专题：修复后通过，Previous 配置复现修复前反例。
+check DeepSeekCredentialPublication DeepSeekCredentialPublication
+check DeepSeekCredentialPublication DeepSeekCredentialPublicationPreviousCommit CommittedCredentialGenerationNeverRegresses
+check DeepSeekCredentialPublication DeepSeekCredentialPublicationPreviousCooldown CancelDoesNotPoisonHealthyWaiters
+check IOSWebSocketStatusSettlement IOSWebSocketStatusSettlement
+check IOSWebSocketStatusSettlement IOSWebSocketStatusSettlementPreviousCredential InvalidationMatchesReportingCredential
+check IOSWebSocketStatusSettlement IOSWebSocketStatusSettlementPreviousReplacement OldFailureDoesNotClearReplacement
+check ManagedDeviceEntitlementLease ManagedDeviceEntitlementLease
+check ManagedDeviceEntitlementLease ManagedDeviceEntitlementLeasePreviousCacheUse InitialRequestUsesOriginalGrant
+check ManagedDeviceEntitlementLease ManagedDeviceEntitlementLeasePreviousList ListCannotRevokeNewerRegistration
+check ManagedDeviceEntitlementLease ManagedDeviceEntitlementLeasePreviousRetry RetryKeepsOriginalGrant
+
+# 第三轮审计：未建模的高风险状态机（普通配置验证修复，Previous 配置复现原反例）。
+check TailcatPairingCancellationRecovery TailcatPairingCancellationRecovery
+check TailcatPairingCancellationRecovery TailcatPairingCancellationRecoveryPreviousCancel NoDestructivePairOverPendingNode
+check TailcatPairingCancellationRecovery TailcatPairingCancellationRecoveryPreviousReclaimCancel NoDestructivePairOverPendingNode
+check ApprovalNotificationOrder ApprovalNotificationOrder
+check ApprovalNotificationOrder ApprovalNotificationOrderPrevious PendingNeverDeliveredAfterResolved
+check LiveActivityStartRetryBudget LiveActivityStartRetryBudget
+check LiveActivityStartRetryBudget LiveActivityStartRetryBudgetPreviousRotation StaleStartFailurePreservesReplacement
+check LiveActivityStartRetryBudget LiveActivityStartRetryBudgetPreviousPeriodCarryover EachPeriodKeepsFullRetryBudget
+check LiveActivityStartRetryBudget LiveActivityStartRetryBudgetPreviousStaleSuccess NoDuplicateStartInSamePeriod
+
+# 第三轮审计（批次二）：LAN 策略探测取消归属、上传尝试结算与 Tailcat 备用线路结算。
+check LANGateProbeAdmission LANGateProbeAdmission
+check LANGateProbeAdmission LANGateProbeAdmissionPreviousWaiter ActiveProbeNotInvalidatedByWaiter
+check LANGateProbeAdmission LANGateProbeAdmissionPreviousOwnerCancel HealthyGateNotRevokedByCallerCancel
+check FileUploadAttemptSettlement FileUploadAttemptSettlement
+check FileUploadAttemptSettlement FileUploadAttemptSettlementPrevious UploadingRequiresActiveTask
+check FileUploadAttemptSettlement FileUploadAttemptSettlementPreviousRetry UploadingProgressMatchesActiveAttempt
+check TailcatSavedRouteSettlement TailcatSavedRouteSettlement
+check TailcatSavedRouteSettlement TailcatSavedRouteSettlementPreviousDisable NoStaleGenerationOverwrite
+check TailcatSavedRouteSettlement TailcatSavedRouteSettlementPreviousFallbackPreflight NoCrossProfilePublication
+check TailcatSavedRouteSettlement TailcatSavedRouteSettlementPreviousFallbackStop ConnectedRouteRetainsEndpointAndMode
+
+# 第三轮审计（批次三）：iOS 前台凭据恢复与退后台代次、Agy 命令目录失败恢复、iOS 实时活动票据绑定归属。
+check ForegroundCredentialRestore ForegroundCredentialRestore
+check ForegroundCredentialRestore ForegroundCredentialRestorePrevious NoCredentialsPublishedInBackground
+check ForegroundCredentialRestore ForegroundCredentialRestorePreviousCancel CanceledTaskNeverPublishes
+check AgyCommandCatalogRecovery AgyCommandCatalogRecovery
+check AgyCommandCatalogRecovery AgyCommandCatalogRecoveryPreviousError NoSettledFailedInflight
+check AgyCommandCatalogRecovery AgyCommandCatalogRecoveryPreviousLive OlderDiscoveryNeverOverwritesLive
+check LiveActivityBindingOwnership LiveActivityBindingOwnership
+check LiveActivityBindingOwnership LiveActivityBindingOwnershipPreviousRebind NoCrossRevisionHostRegistration
+check LiveActivityBindingOwnership LiveActivityBindingOwnershipPreviousToggle DisabledNeverPublishesReady
+check LiveActivityBindingOwnership LiveActivityBindingOwnershipPreviousBacklog NoOrphanedProviderTicket

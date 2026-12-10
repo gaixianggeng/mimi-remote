@@ -20,6 +20,22 @@ enum ForegroundResumeLifecycleAction: Equatable {
             return .ignore
         }
     }
+
+    @MainActor
+    static func restoreForegroundCredentials(
+        appStore: AppStore,
+        expectedLifecycleGeneration: UInt64,
+        reconcileNotifications: @MainActor () async -> Void
+    ) async throws {
+        await reconcileNotifications()
+        guard !Task.isCancelled,
+              appStore.credentialLifecycleGeneration == expectedLifecycleGeneration else {
+            throw CancellationError()
+        }
+        try await appStore.restoreCredentialsForForeground(
+            expectedLifecycleGeneration: expectedLifecycleGeneration
+        )
+    }
 }
 
 /// 根页面在「首次连接引导」与「完整工作台（含底部 Tab 栏）」之间的切换策略。
@@ -320,6 +336,7 @@ struct RootView: View {
             AppDiagnosticsSettingsController.shared.refreshForForeground()
             let shouldRecoverTailcat = needsTailcatRecoveryAfterBackground
             let generation = foregroundResume.begin()
+            let credentialGeneration = appStore.credentialLifecycleGeneration
             foregroundResumeTask = Task {
                 var outcome = ForegroundResumeOutcome.cancelled
                 // 无论怎么结束都要清掉进行中标记，否则通知闸门永远不开；
@@ -334,7 +351,10 @@ struct RootView: View {
                         foregroundResumeTask = nil
                     }
                 }
-                outcome = await performForegroundResume(recoverTailcat: shouldRecoverTailcat)
+                outcome = await performForegroundResume(
+                    recoverTailcat: shouldRecoverTailcat,
+                    credentialLifecycleGeneration: credentialGeneration
+                )
             }
         }
         .onChange(of: sessionStore.selectedSession) { _, session in
@@ -490,10 +510,17 @@ struct RootView: View {
     }
 
     /// 前台恢复链路本体。每一步失败都要返回明确结论，而不是提前 return 让调用方猜。
-    private func performForegroundResume(recoverTailcat: Bool) async -> ForegroundResumeOutcome {
-        await lockScreenApprovalStore.reconcileDeliveredNotifications()
+    private func performForegroundResume(
+        recoverTailcat: Bool,
+        credentialLifecycleGeneration: UInt64
+    ) async -> ForegroundResumeOutcome {
         do {
-            try await appStore.restoreCredentialsForForeground()
+            try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
+                appStore: appStore,
+                expectedLifecycleGeneration: credentialLifecycleGeneration
+            ) {
+                await lockScreenApprovalStore.reconcileDeliveredNotifications()
+            }
         } catch is CancellationError {
             // 真取消，或凭据代次/活动档案在等待期间已变：由最新的生命周期操作接管。
             return .cancelled

@@ -11,6 +11,259 @@ enum WorkspaceSessionLoadState: Equatable {
     }
 }
 
+enum WorkspaceDetailRowDensityPolicy {
+    /// 仅在容器宽度为正时解析是否满足宽表阈值，避免 0 宽首帧或微小抖动反复写回 `@State`。
+    static func measuredPrefersTable(forContainerWidth width: CGFloat) -> Bool? {
+        guard width > 0 else { return nil }
+        return width >= SessionIndexRowDensity.tableWidthThreshold
+    }
+
+    static func resolved(
+        measuredPrefersTable: Bool?,
+        hasCompactTabBar: Bool,
+        dynamicTypeSize: DynamicTypeSize
+    ) -> SessionIndexRowDensity {
+        SessionIndexRowDensity.resolved(
+            prefersTable: measuredPrefersTable ?? !hasCompactTabBar,
+            dynamicTypeSize: dynamicTypeSize
+        )
+    }
+}
+
+/// 工作区详情页 12 小时分界与失败会话到期日历桶：
+/// 按 `(calendar, timeZone)` 捕捉日历/时区变化与当前 12h 半日桶，并配合精确到期边界区间，
+/// 确保跨过任意 12h 边界时精准失效，窗口内直接复用缓存分组结果。
+struct WorkspaceDetailTimeBucket: Hashable {
+    let calendarIdentifier: Calendar.Identifier
+    let timeZoneIdentifier: String
+    let timeZoneSecondsFromGMT: Int
+    let halfDayIndex: Int64
+
+    init(date: Date, calendar: Calendar, timeZone: TimeZone) {
+        self.calendarIdentifier = calendar.identifier
+        self.timeZoneIdentifier = timeZone.identifier
+        self.timeZoneSecondsFromGMT = timeZone.secondsFromGMT(for: date)
+        let localSeconds = date.timeIntervalSince1970 + TimeInterval(self.timeZoneSecondsFromGMT)
+        self.halfDayIndex = Int64(floor(localSeconds / WorkspaceSessionAgeBoundary.staleInterval))
+    }
+}
+
+struct WorkspaceDetailGroupingSnapshot {
+    let sections: [SessionFamilySection<WorkspaceSessionGroup>]
+    let sectionCountsByGroup: [WorkspaceSessionGroup: Int]
+    let identityFallback: SessionIndexRowIdentityFallback
+    let recentFirstStaleIndex: Int?
+    let nextAttentionExpiry: Date?
+}
+
+/// 工作区详情页分组、派生家族、身份回退列与 12h 分界线缓存。
+@MainActor
+final class WorkspaceDetailGroupingCache {
+    private struct TimeValidityWindow {
+        let exactDate: Date?
+        let lowerExclusive: Date?
+        let upperExclusive: Date?
+
+        func contains(_ date: Date) -> Bool {
+            if let exactDate {
+                return date == exactDate
+            }
+            if let lowerExclusive, date <= lowerExclusive {
+                return false
+            }
+            if let upperExclusive, date >= upperExclusive {
+                return false
+            }
+            return true
+        }
+
+        static func around(_ date: Date, transitionDates: [Date]) -> Self {
+            var lower: Date?
+            var upper: Date?
+            for transition in transitionDates {
+                if transition == date {
+                    return Self(exactDate: date, lowerExclusive: nil, upperExclusive: nil)
+                } else if transition < date {
+                    if let currentLower = lower {
+                        if transition > currentLower { lower = transition }
+                    } else {
+                        lower = transition
+                    }
+                } else {
+                    if let currentUpper = upper {
+                        if transition < currentUpper { upper = transition }
+                    } else {
+                        upper = transition
+                    }
+                }
+            }
+            return Self(exactDate: nil, lowerExclusive: lower, upperExclusive: upper)
+        }
+    }
+
+    private struct Entry {
+        let sessions: [AgentSession]
+        let sessionsBaseAddress: UnsafeRawPointer?
+        let pinnedSessionIDs: Set<SessionID>
+        let unreadHistorySessionIDs: Set<SessionID>
+        let attentionTimeBucket: WorkspaceDetailTimeBucket
+        let boundaryTimeBucket: WorkspaceDetailTimeBucket
+        let attentionValidityWindow: TimeValidityWindow
+        let boundaryValidityWindow: TimeValidityWindow
+        let snapshot: WorkspaceDetailGroupingSnapshot
+    }
+
+    private var cachedEntry: Entry?
+    private(set) var hitCount = 0
+    private(set) var missCount = 0
+
+    func nextAttentionExpiry(
+        for recentSessions: [AgentSession],
+        now: Date,
+        calendar: Calendar,
+        timeZone: TimeZone
+    ) -> Date? {
+        let currentAddress = Self.bufferAddress(of: recentSessions)
+        let bucket = WorkspaceDetailTimeBucket(date: now, calendar: calendar, timeZone: timeZone)
+        if let entry = cachedEntry,
+           entry.attentionTimeBucket == bucket,
+           entry.attentionValidityWindow.contains(now),
+           Self.sessionsMatch(
+               current: recentSessions,
+               currentAddress: currentAddress,
+               cached: entry.sessions,
+               cachedAddress: entry.sessionsBaseAddress
+           ) {
+            return entry.snapshot.nextAttentionExpiry
+        }
+        return SessionAttentionPolicy.nextExpiry(in: recentSessions, now: now)
+    }
+
+    func snapshot(
+        recentSessions: [AgentSession],
+        pinnedSessionIDs: Set<SessionID>,
+        unreadHistorySessionIDs: Set<SessionID>,
+        attentionNow: Date,
+        boundaryNow: Date,
+        calendar: Calendar,
+        timeZone: TimeZone
+    ) -> WorkspaceDetailGroupingSnapshot {
+        let attentionBucket = WorkspaceDetailTimeBucket(
+            date: attentionNow,
+            calendar: calendar,
+            timeZone: timeZone
+        )
+        let boundaryBucket = WorkspaceDetailTimeBucket(
+            date: boundaryNow,
+            calendar: calendar,
+            timeZone: timeZone
+        )
+        let currentAddress = Self.bufferAddress(of: recentSessions)
+
+        if let entry = cachedEntry,
+           entry.attentionTimeBucket == attentionBucket,
+           entry.boundaryTimeBucket == boundaryBucket,
+           entry.attentionValidityWindow.contains(attentionNow),
+           entry.boundaryValidityWindow.contains(boundaryNow),
+           entry.pinnedSessionIDs == pinnedSessionIDs,
+           entry.unreadHistorySessionIDs == unreadHistorySessionIDs,
+           Self.sessionsMatch(
+               current: recentSessions,
+               currentAddress: currentAddress,
+               cached: entry.sessions,
+               cachedAddress: entry.sessionsBaseAddress
+           ) {
+            hitCount &+= 1
+            return entry.snapshot
+        }
+
+        missCount &+= 1
+        let grouped = Dictionary(grouping: recentSessions) { session in
+            WorkspaceSessionGroup.of(session, now: attentionNow)
+        }
+        let sections = SessionHierarchy.sectionedFamilies(
+            WorkspaceSessionGroup.orderedPopulatedGroups(from: Set(grouped.keys))
+                .map { (key: $0, sessions: grouped[$0] ?? []) }
+        )
+        var sectionCountsByGroup: [WorkspaceSessionGroup: Int] = [:]
+        sectionCountsByGroup.reserveCapacity(sections.count)
+        for section in sections {
+            let group = section.key
+            sectionCountsByGroup[group] = section.families
+                .flatMap(\.members)
+                .filter { WorkspaceSessionGroup.of($0, now: attentionNow) == group }
+                .count
+        }
+        let identityFallback = SessionListPresentation.workspaceIdentityFallback(among: recentSessions)
+        let recentFamilies = sections.first(where: { $0.key == .recent })?.families ?? []
+        let recentFirstStaleIndex = WorkspaceSessionAgeBoundary.firstStaleIndex(
+            in: recentFamilies.map(\.leader),
+            excludingSessionIDs: pinnedSessionIDs,
+            now: boundaryNow
+        )
+        let nextAttentionExpiry = SessionAttentionPolicy.nextExpiry(
+            in: recentSessions,
+            now: attentionNow
+        )
+
+        let failedTransitionDates: [Date] = recentSessions.compactMap { session in
+            guard session.activityState == .failed else { return nil }
+            return SessionIndexStore.orderingDate(for: session)
+                .addingTimeInterval(SessionAttentionPolicy.failedAttentionWindow)
+        }
+        let staleTransitionDates: [Date] = recentFamilies.compactMap { family in
+            guard !pinnedSessionIDs.contains(family.leader.id) else { return nil }
+            return SessionIndexStore.orderingDate(for: family.leader)
+                .addingTimeInterval(WorkspaceSessionAgeBoundary.staleInterval)
+        }
+
+        let snapshot = WorkspaceDetailGroupingSnapshot(
+            sections: sections,
+            sectionCountsByGroup: sectionCountsByGroup,
+            identityFallback: identityFallback,
+            recentFirstStaleIndex: recentFirstStaleIndex,
+            nextAttentionExpiry: nextAttentionExpiry
+        )
+        let retainedSessions = recentSessions
+        cachedEntry = Entry(
+            sessions: retainedSessions,
+            sessionsBaseAddress: Self.bufferAddress(of: retainedSessions),
+            pinnedSessionIDs: pinnedSessionIDs,
+            unreadHistorySessionIDs: unreadHistorySessionIDs,
+            attentionTimeBucket: attentionBucket,
+            boundaryTimeBucket: boundaryBucket,
+            attentionValidityWindow: TimeValidityWindow.around(
+                attentionNow,
+                transitionDates: failedTransitionDates
+            ),
+            boundaryValidityWindow: TimeValidityWindow.around(
+                boundaryNow,
+                transitionDates: staleTransitionDates
+            ),
+            snapshot: snapshot
+        )
+        return snapshot
+    }
+
+    private static func bufferAddress(of sessions: [AgentSession]) -> UnsafeRawPointer? {
+        guard !sessions.isEmpty else { return nil }
+        return sessions.withUnsafeBufferPointer { UnsafeRawPointer($0.baseAddress) }
+    }
+
+    private static func sessionsMatch(
+        current: [AgentSession],
+        currentAddress: UnsafeRawPointer?,
+        cached: [AgentSession],
+        cachedAddress: UnsafeRawPointer?
+    ) -> Bool {
+        guard current.count == cached.count else { return false }
+        if current.isEmpty || currentAddress == cachedAddress {
+            return true
+        }
+        return current == cached
+    }
+}
+
 struct WorkspaceDetailView<StatusLine: View>: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
@@ -28,6 +281,10 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @ScaledMetric(relativeTo: .footnote) private var compactActionFontSize: CGFloat = 13
     @State private var isLoadingMoreSessions = false
+    @StateObject private var sessionActionPresenter = SessionActionSheetPresenter()
+    /// 容器实测宽表档位；首帧未测到前按 `hasCompactTabBar` 种子回退，跨过 600pt 阈值才更新。
+    @State private var measuredPrefersTableDensity: Bool?
+    @State private var groupingCache = WorkspaceDetailGroupingCache()
 
     let statusLine: StatusLine
     let showsStatusLine: Bool
@@ -63,51 +320,61 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             includesFloatingActionButtonAllowance: true
         )
 
-        GeometryReader { geometry in
-            // 与会话页使用同一条可用宽度规则；工作区不能再按页面身份选择另一套行密度。
-            // 阈值由 SessionIndexRowDensity 单独持有，不在这里内联字面量：
-            // 两处各写一个数字时，改了一处另一处会静默保持旧行为。
-            let rowDensity = SessionIndexRowDensity.resolved(
-                availableWidth: geometry.size.width,
-                dynamicTypeSize: dynamicTypeSize
-            )
+        // 与会话页使用同一条可用宽度规则；工作区不能再按页面身份选择另一套行密度。
+        // 阈值由 SessionIndexRowDensity 单独持有，并通过 `.onGeometryChange` 仅在跨阈值时更新，
+        // 移除外层冗余 `GeometryReader` 避免分页容器引入额外布局通道。
+        let rowDensity = WorkspaceDetailRowDensityPolicy.resolved(
+            measuredPrefersTable: measuredPrefersTableDensity,
+            hasCompactTabBar: hasCompactTabBar,
+            dynamicTypeSize: dynamicTypeSize
+        )
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    recentSessionsSection(rowDensity: rowDensity, tokens: tokens)
-                }
-                .padding(
-                    .horizontal,
-                    hasCompactTabBar
-                        ? WorkbenchPageLayout.compactPadding
-                        : WorkbenchPageLayout.regularPadding
-                )
-                // 手机顶部项目条与 Runtime 筛选器属于同一组，少留一档空白。
-                // 宽屏没有第二条筛选行，仍保留原来的内容起始留白。
-                .padding(.top, hasCompactTabBar ? 8 : 16)
-                .frame(maxWidth: WorkspaceStripLayout.maxContentWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .center)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                recentSessionsSection(rowDensity: rowDensity, tokens: tokens)
             }
-            // 与会话页、设置页共用同一套 scrollContent 底部留白规则（#1108）：
-            // iPhone 底部 Tab 栏按 bottomContentMargin 预留；宽屏与 iPadOS 26 顶部 Tab 仅在浮起 FAB 时让位。
-            .contentMargins(.bottom, resolvedBottomContentMargin, for: .scrollContent)
-            .scrollIndicators(.hidden)
-            .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
-            // 底部浮起的按钮和 Tab 栏自己就是玻璃，只该虚化各自盖住的那一块；
-            // 全宽的柔化边缘反而会在它们两侧糊出一条雾带。会话页用的也是同一个 helper。
-            .workbenchClearBottomScrollEdge()
-            // 叠在 ScrollView 之外，否则会跟着内容一起滚走。
-            // 新建会话是本页最高频的动作，右上角在竖屏是最难够的位置；下沉到拇指区。
-            // 使用系统底栏时，新建入口在筛选行右端（见 recentSessionsHeader）。
-            //
-            // 容器提供底部安全区；浮层边距与会话页共用，滚动内容另外留位。
-            .overlay(alignment: .bottomTrailing) {
-                if !hasBottomTabBar {
-                    newSessionButton(tokens: tokens)
-                        .padding(fabInsets)
-                }
+            .padding(
+                .horizontal,
+                hasCompactTabBar
+                    ? WorkbenchPageLayout.compactPadding
+                    : WorkbenchPageLayout.regularPadding
+            )
+            // 手机顶部项目条与 Runtime 筛选器属于同一组，少留一档空白。
+            // 宽屏没有第二条筛选行，仍保留原来的内容起始留白。
+            .padding(.top, hasCompactTabBar ? 8 : 16)
+            .frame(maxWidth: WorkspaceStripLayout.maxContentWidth, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onGeometryChange(for: Bool?.self) { proxy in
+            WorkspaceDetailRowDensityPolicy.measuredPrefersTable(forContainerWidth: proxy.size.width)
+        } action: { newPrefersTable in
+            guard let newPrefersTable, measuredPrefersTableDensity != newPrefersTable else { return }
+            measuredPrefersTableDensity = newPrefersTable
+        }
+        // 与会话页、设置页共用同一套 scrollContent 底部留白规则（#1108）：
+        // iPhone 底部 Tab 栏按 bottomContentMargin 预留；宽屏与 iPadOS 26 顶部 Tab 仅在浮起 FAB 时让位。
+        .contentMargins(.bottom, resolvedBottomContentMargin, for: .scrollContent)
+        .scrollIndicators(.hidden)
+        .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
+        // 底部浮起的按钮和 Tab 栏自己就是玻璃，只该虚化各自盖住的那一块；
+        // 全宽的柔化边缘反而会在它们两侧糊出一条雾带。会话页用的也是同一个 helper。
+        .workbenchClearBottomScrollEdge()
+        // 叠在 ScrollView 之外，否则会跟着内容一起滚走。
+        // 新建会话是本页最高频的动作，右上角在竖屏是最难够的位置；下沉到拇指区。
+        // 使用系统底栏时，新建入口在筛选行右端（见 recentSessionsHeader）。
+        //
+        // 容器提供底部安全区；浮层边距与会话页共用，滚动内容另外留位。
+        .overlay(alignment: .bottomTrailing) {
+            if !hasBottomTabBar {
+                newSessionButton(tokens: tokens)
+                    .padding(fabInsets)
             }
         }
+        .sessionActionSheets(
+            presentation: $sessionActionPresenter.presentation,
+            appStore: sessionStore.appStore
+        )
     }
 
     /// 失败会话在「待你处理」里只留 12 小时；页面一直开着时，在最早到期的那一刻重算一次分组，
@@ -116,8 +383,13 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
-        let refreshDates = SessionAttentionPolicy.nextExpiry(in: recentSessions)
-            .map { [$0.addingTimeInterval(1)] } ?? []
+        let refreshDates = groupingCache.nextAttentionExpiry(
+            for: recentSessions,
+            now: Date(),
+            calendar: calendar,
+            timeZone: timeZone
+        )
+        .map { [$0.addingTimeInterval(1)] } ?? []
         return TimelineView(.explicit(refreshDates)) { _ in
             recentSessionsSectionContent(rowDensity: rowDensity, tokens: tokens, now: Date())
         }
@@ -128,15 +400,20 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         tokens: ThemeTokens,
         now: Date
     ) -> some View {
-        // 分组只算一次，列表按状态渲染分段。派生家族先在整份列表上分好，再随领头成员落段，
-        // 运行中的子会话因此和已完成的父会话留在同一段里。
-        let grouped = Dictionary(grouping: recentSessions) { session in
-            WorkspaceSessionGroup.of(session, now: now)
-        }
-        let sections = SessionHierarchy.sectionedFamilies(
-            WorkspaceSessionGroup.orderedPopulatedGroups(from: Set(grouped.keys))
-                .map { (key: $0, sessions: grouped[$0] ?? []) }
+        // 分组、派生家族、身份回退与 12h 分界统一经页面级缓存计算；
+        // 输入未变化时直接命中缓存，避免每次 body 重算重复遍历与排序。
+        let groupToken = WorkspaceSwipeSignpost.beginDetailGrouping(count: recentSessions.count)
+        let grouping = groupingCache.snapshot(
+            recentSessions: recentSessions,
+            pinnedSessionIDs: sessionStore.pinnedSessionIDs,
+            unreadHistorySessionIDs: unreadHistorySessionIDs,
+            attentionNow: now,
+            boundaryNow: currentDate(),
+            calendar: calendar,
+            timeZone: timeZone
         )
+        let sections = grouping.sections
+        WorkspaceSwipeSignpost.endDetailGrouping(groupToken, sections: sections.count)
 
         return VStack(alignment: .leading, spacing: 8) {
             if !showsInlineRuntimePicker {
@@ -230,10 +507,9 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     .frame(maxWidth: .infinity, minHeight: 150)
             } else {
                 groupedSessionSections(
-                    sections: sections,
+                    grouping: grouping,
                     rowDensity: rowDensity,
-                    tokens: tokens,
-                    now: now
+                    tokens: tokens
                 )
             }
         }
@@ -244,39 +520,46 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     /// 分段本身取代了原来那条“运行中 · 刚刚活跃”摘要——它只描述第一条，却读起来像在描述整个列表。
     @ViewBuilder
     private func groupedSessionSections(
-        sections: [SessionFamilySection<WorkspaceSessionGroup>],
+        grouping: WorkspaceDetailGroupingSnapshot,
         rowDensity: SessionIndexRowDensity,
-        tokens: ThemeTokens,
-        now: Date
+        tokens: ThemeTokens
     ) -> some View {
+        let sections = grouping.sections
         // 给唯一的一个分组加标题是纯噪声：窄屏由筛选行充当它的标题，宽屏由胶囊行承担身份。
         // 出现「需要处理 / 正在运行」等多个分段时，标题才真正在区分内容。
         let showsSectionHeaders = sections.count > 1
-        let identityFallback = SessionListPresentation.workspaceIdentityFallback(among: recentSessions)
+        let identityFallback = grouping.identityFallback
+        let firstSectionKey = sections.first?.key
+        let lastSectionKey = sections.last?.key
 
-        VStack(alignment: .leading, spacing: WorkspaceSessionRowMetrics.sectionBoundarySpacing) {
+        // 使用单一扁平 `LazyVStack(spacing: 0)` 承载所有分段标题、12h 分界线、会话行与加载更多入口，
+        // 避免嵌套懒加载容器引发滚动高度跳变，同时按需 materialize 视口内会话行。
+        LazyVStack(alignment: .leading, spacing: 0) {
             ForEach(sections) { section in
                 let group = section.key
-                VStack(alignment: .leading, spacing: WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing) {
-                    if showsSectionHeaders {
-                        // 计数只数这个状态本身的会话；随家族一起带进来的父子不改变它的含义。
-                        sectionHeader(
-                            group,
-                            count: section.families.flatMap(\.members)
-                                .filter { WorkspaceSessionGroup.of($0, now: now) == group }.count,
-                            rowDensity: rowDensity,
-                            tokens: tokens
-                        )
-                    }
-                    sessionGroupBody(
+                if showsSectionHeaders {
+                    // 计数只数这个状态本身的会话；随家族一起带进来的父子不改变它的含义。
+                    sectionHeader(
                         group,
-                        families: section.families,
-                        identityFallback: identityFallback,
-                        showsLoadMore: group == sections.last?.key,
+                        count: grouping.sectionCountsByGroup[group] ?? 0,
                         rowDensity: rowDensity,
                         tokens: tokens
                     )
+                    .padding(
+                        .top,
+                        group == firstSectionKey ? 0 : WorkspaceSessionRowMetrics.sectionBoundarySpacing
+                    )
+                    .padding(.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
                 }
+                sessionGroupBody(
+                    group,
+                    families: section.families,
+                    firstStaleIndex: group == .recent ? grouping.recentFirstStaleIndex : nil,
+                    identityFallback: identityFallback,
+                    showsLoadMore: group == lastSectionKey,
+                    rowDensity: rowDensity,
+                    tokens: tokens
+                )
             }
         }
     }
@@ -303,20 +586,12 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     private func sessionGroupBody(
         _ group: WorkspaceSessionGroup,
         families: [SessionFamily],
+        firstStaleIndex: Int?,
         identityFallback: SessionIndexRowIdentityFallback,
         showsLoadMore: Bool,
         rowDensity: SessionIndexRowDensity,
         tokens: ThemeTokens
     ) -> some View {
-        // 按家族里最近活动的成员判断 12 小时边界，父子不会被拆到边界两侧。
-        let firstStaleIndex = group == .recent
-            ? WorkspaceSessionAgeBoundary.firstStaleIndex(
-                in: families.map(\.leader),
-                excludingSessionIDs: sessionStore.pinnedSessionIDs,
-                now: currentDate()
-            )
-            : nil
-
         // 分界线的意义是「上面是新的、下面是旧的」。最新一条就已超过 12 小时时上半边是空的，
         // 它会退化成悬在列表顶部的标题，被读成整段列表的名字；此时不再分界。
         if let firstStaleIndex,
@@ -329,29 +604,27 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             // 它曾经是悬在两张卡片之间的一枚挖空标签——那个形态完全是卡片布局逼出来的：
             // 有了卡，时间标签既不能切进白面，又没有别的地方可去，只好悬空并伪装底色
             // （伪装色还错了一版）。列表扁平之后这些问题一起消失，标签回到它本来的身份。
-            VStack(alignment: .leading, spacing: 0) {
-                if !currentFamilies.isEmpty {
-                    sessionRowsStack(
-                        families: currentFamilies,
-                        identityFallback: identityFallback,
-                        showsLoadMore: false,
-                        rowDensity: rowDensity,
-                        tokens: tokens
-                    )
-                }
-
-                staleBoundaryHeader(rowDensity: rowDensity, tokens: tokens)
-
-                sessionRowsStack(
-                    families: staleFamilies,
+            if !currentFamilies.isEmpty {
+                sessionRowsContent(
+                    families: currentFamilies,
                     identityFallback: identityFallback,
-                    showsLoadMore: showsLoadMore,
+                    showsLoadMore: false,
                     rowDensity: rowDensity,
                     tokens: tokens
                 )
             }
+
+            staleBoundaryHeader(rowDensity: rowDensity, tokens: tokens)
+
+            sessionRowsContent(
+                families: staleFamilies,
+                identityFallback: identityFallback,
+                showsLoadMore: showsLoadMore,
+                rowDensity: rowDensity,
+                tokens: tokens
+            )
         } else {
-            sessionRowsStack(
+            sessionRowsContent(
                 families: families,
                 identityFallback: identityFallback,
                 showsLoadMore: showsLoadMore,
@@ -365,7 +638,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     ///
     /// 工作区身份已在胶囊行出现，会话总览只留标题、状态和一条次要信息。
     /// 分组由小节标题和留白承担，不用卡片或逐行分隔线争夺注意力。
-    private func sessionRowsStack(
+    @ViewBuilder
+    private func sessionRowsContent(
         families: [SessionFamily],
         identityFallback: SessionIndexRowIdentityFallback,
         showsLoadMore: Bool,
@@ -381,67 +655,76 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
         // 行与行之间不再画分隔线，只靠留白分开——逐行横线会把列表读成一张表格。
         // 线只保留在分组边界（小节标题上方的留白）和"显示更多"入口之前。
-        return VStack(spacing: 0) {
-            SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, _ in
-                let session = row.session
-                let foregroundActivity = sessionStore.foregroundActivity(for: session.id)
-                let isUnread = unreadHistorySessionIDs.contains(session.id)
+        SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, _ in
+            let session = row.session
+            let foregroundActivity = sessionStore.foregroundActivity(for: session.id)
+            let isUnread = unreadHistorySessionIDs.contains(session.id)
+            let actionState = SessionRowActionState(session: session, sessionStore: sessionStore)
 
-                Button {
-                    onOpenSession(session)
-                } label: {
-                    // 与会话 tab 同一种单行（#563）：标题 + 时间，宽屏 iPad 多一行摘要；需要处理或
-                    // 仍在运行时，状态文字占据时间的位置。单运行时筛选时每行来源相同不重复画来源图标；
-                    // 「全部」汇总视图下左侧恢复运行时品牌标记，明确每条会话归属。
-                    SessionIndexRow(
-                        session: session,
-                        foregroundActivity: foregroundActivity,
-                        isSelected: session.id == sessionStore.selectedSessionID,
-                        isPinned: sessionStore.isSessionPinned(session.id),
-                        isArchived: sessionStore.isSessionArchived(session.id),
-                        reminder: sessionStore.sessionReminder(for: session.id),
-                        isObserving: sessionStore.isSessionObserving(session),
-                        isUnread: isUnread,
-                        density: rowDensity,
-                        identityFallback: identityFallback,
-                        leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
-                        showsSessionPreview: UIDevice.current.userInterfaceIdiom == .pad && rowDensity == .table,
-                        currentDate: currentDate,
-                        calendar: calendar,
-                        locale: locale,
-                        timeZone: timeZone
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(SessionIndexRowButtonStyle(pressedFill: tokens.selectionFill))
-                .hoverEffect(.highlight)
-                .accessibilityElement(children: .combine)
-                .accessibilityValue(
-                    sessionAccessibilityValue(
-                        for: session,
-                        foregroundActivity: foregroundActivity,
-                        isUnread: isUnread,
-                        identityFallback: identityFallback
-                    )
+            Button {
+                onOpenSession(session)
+            } label: {
+                // 与会话 tab 同一种单行（#563）：标题 + 时间，宽屏 iPad 多一行摘要；需要处理或
+                // 仍在运行时，状态文字占据时间的位置。单运行时筛选时每行来源相同不重复画来源图标；
+                // 「全部」汇总视图下左侧恢复运行时品牌标记，明确每条会话归属。
+                SessionIndexRow(
+                    session: session,
+                    foregroundActivity: foregroundActivity,
+                    isSelected: session.id == sessionStore.selectedSessionID,
+                    isPinned: actionState.isPinned,
+                    isArchived: actionState.isArchived,
+                    reminder: actionState.reminder,
+                    isObserving: actionState.isObserving,
+                    isUnread: isUnread,
+                    density: rowDensity,
+                    identityFallback: identityFallback,
+                    leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
+                    showsSessionPreview: UIDevice.current.userInterfaceIdiom == .pad && rowDensity == .table,
+                    currentDate: currentDate,
+                    calendar: calendar,
+                    locale: locale,
+                    timeZone: timeZone
                 )
-                .sessionRowActions(session)
-                .accessibilityIdentifier("workspace.session.\(session.id)")
-                .sessionHierarchyRow(
-                    row,
-                    expansion: sessionStore.sessionHierarchyExpansion,
-                    guideX: hierarchyGuideX,
-                    contentInset: hierarchyContentInset
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(SessionIndexRowButtonStyle(pressedFill: tokens.selectionFill))
+            .hoverEffect(.highlight)
+            .accessibilityElement(children: .combine)
+            .accessibilityValue(
+                sessionAccessibilityValue(
+                    for: session,
+                    foregroundActivity: foregroundActivity,
+                    isUnread: isUnread,
+                    identityFallback: identityFallback
                 )
-            }
+            )
+            .sessionRowActions(
+                state: actionState,
+                hostScope: sessionStore.appStore.activeHostScope,
+                onAction: handleSessionRowAction
+            )
+            .accessibilityIdentifier("workspace.session.\(session.id)")
+            .sessionHierarchyRow(
+                row,
+                expansion: sessionStore.sessionHierarchyExpansion,
+                guideX: hierarchyGuideX,
+                contentInset: hierarchyContentInset
+            )
+        }
 
-            // 加载入口只跟在最后一段的末尾；12 小时边界存在时自然落在旧会话那一段底部。
-            if showsLoadMore, canLoadMoreSessions || isLoadingMoreSessions {
-                Divider()
-                    .overlay(tokens.border.opacity(0.62))
-                    .padding(.horizontal, rowDensity.horizontalPadding)
+        // 加载入口只跟在最后一段的末尾；12 小时边界存在时自然落在旧会话那一段底部。
+        if showsLoadMore, canLoadMoreSessions || isLoadingMoreSessions {
+            Divider()
+                .overlay(tokens.border.opacity(0.62))
+                .padding(.horizontal, rowDensity.horizontalPadding)
 
-                loadMoreButton(tokens: tokens)
-            }
+            loadMoreButton(tokens: tokens)
+        }
+    }
+
+    private func handleSessionRowAction(_ action: SessionRowAction) {
+        SessionRowActionDispatcher.perform(action, in: sessionStore) { destination in
+            sessionActionPresenter.presentation = destination
         }
     }
 
@@ -791,11 +1074,11 @@ struct WorkspaceUnavailableStatusLine: View {
     }
 }
 
-/// 工作区「全部」汇总详情页：独立订阅 `WorkspaceMergedSessionCoordinator` 与 `SessionStore`，
-/// 避免 `WorkspaceRootView` 在分页滚动时直接计算合并投影。
+/// 工作区「全部」汇总详情页：仅订阅当前 `mergedKey` 对应的逐页观察槽与 `SessionStore`，
+/// 避免单页刷新时令 `WorkspaceRootView` 或其他已挂载的合并页连带重算。
 struct WorkspaceMergedDetailPageView: View {
     @EnvironmentObject private var sessionStore: SessionStore
-    @ObservedObject var mergedCoordinator: WorkspaceMergedSessionCoordinator
+    let mergedCoordinator: WorkspaceMergedSessionCoordinator
     @State private var didObserveLoading = false
 
     let project: AgentProject
@@ -810,7 +1093,21 @@ struct WorkspaceMergedDetailPageView: View {
     let bottomContentMargin: CGFloat?
 
     var body: some View {
-        let projection = mergedCoordinator.projection(for: mergedKey, sessionStore: sessionStore)
+        let observationSlot = mergedCoordinator.observationSlot(for: mergedKey)
+        let _ = observationSlot.revision
+        let projection: WorkspaceMergedProjection = {
+            let token = WorkspaceSwipeSignpost.beginDetailProjection(
+                workspaceID: mergedKey.workspaceID,
+                mode: .all
+            )
+            let value = mergedCoordinator.projection(for: mergedKey, sessionStore: sessionStore)
+            WorkspaceSwipeSignpost.endDetailProjection(
+                token,
+                rawCount: value.totalLoadedListableCount,
+                visibleCount: value.visibleSessions.count
+            )
+            return value
+        }()
         let loadState = mergedCoordinator.loadState(for: mergedKey)
         WorkspaceDetailView(
             statusLine: WorkspaceUnavailableStatusLine(isUnavailable: showsStatusLine),
@@ -837,7 +1134,8 @@ struct WorkspaceMergedDetailPageView: View {
                         project: project,
                         key: mergedKey,
                         sessionStore: sessionStore,
-                        restartFromFirst: true
+                        restartFromFirst: true,
+                        reason: .manual
                     )
                 }
             },

@@ -486,19 +486,110 @@ struct RouteStatusRow: View {
     }
 }
 
-/// 诊断页的一条连接失败：标题是失败阶段，值是原因、当时网络和时间。完整时间在复制内容里。
+/// 连接失败的归因提示：主文案说明应该排查手机网络、中转还是电脑端，
+/// 下面附一行轻量的三段链路检查状态（本机网络 → 中转服务 → 电脑端），不套娃卡片。
+struct ConnectionFailureDiagnosisView: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+
+    let diagnosis: ConnectionFailureDiagnosis
+    let tokens: ThemeTokens
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(diagnosis.summary)
+                .foregroundStyle(tokens.warning)
+                .font(themeStore.uiFont(.footnote))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("settings.connection.error")
+
+            if !diagnosis.steps.isEmpty {
+                ViewThatFits(in: .horizontal) {
+                    stepStrip(horizontal: true)
+                    stepStrip(horizontal: false)
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("settings.connection.diagnosisSteps")
+            }
+        }
+        .settingsRow(.descriptive)
+    }
+
+    @ViewBuilder
+    private func stepStrip(horizontal: Bool) -> some View {
+        if horizontal {
+            HStack(spacing: 6) {
+                ForEach(Array(diagnosis.steps.enumerated()), id: \.element.id) { index, step in
+                    if index > 0 {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(tokens.secondaryText)
+                            .accessibilityHidden(true)
+                    }
+                    stepLabel(step, singleLine: true)
+                }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(diagnosis.steps) { step in
+                    stepLabel(step, singleLine: false)
+                }
+            }
+        }
+    }
+
+    private func stepLabel(_ step: ConnectionFailureCheckStep, singleLine: Bool) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: iconName(for: step.status))
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(iconColor(for: step.status))
+                .accessibilityHidden(true)
+            Text("\(step.label)·\(step.detail)")
+                .font(themeStore.uiFont(.caption))
+                .foregroundStyle(step.status == .failed ? tokens.warning : tokens.secondaryText)
+                .lineLimit(singleLine ? 1 : nil)
+                .fixedSize(horizontal: singleLine, vertical: true)
+        }
+    }
+
+    private func iconName(for status: ConnectionFailureCheckStep.Status) -> String {
+        switch status {
+        case .ok:
+            return "checkmark.circle.fill"
+        case .warning:
+            return "exclamationmark.triangle.fill"
+        case .failed:
+            return "xmark.circle.fill"
+        case .unknown:
+            return "minus.circle"
+        }
+    }
+
+    private func iconColor(for status: ConnectionFailureCheckStep.Status) -> Color {
+        switch status {
+        case .ok:
+            return tokens.success
+        case .warning, .failed:
+            return tokens.warning
+        case .unknown:
+            return tokens.secondaryText
+        }
+    }
+}
+
+/// 诊断页的一条连接失败：标题是失败阶段，值是归因/原因、当时网络（含 VPN/代理标记）和时间。完整时间在复制内容里。
 struct TailcatConnectionFailureRow: View {
     let failure: TailcatConnectionFailure
     let warningTint: Color
 
     var body: some View {
-        ConnectionRowLabel(
+        var parts = [failure.resolvedCause.title ?? failure.reason.title, failure.network.title]
+        if failure.vpnOrProxyActive == true {
+            parts.append(L10n.text("ui.tailcat_failure_vpn_proxy_badge"))
+        }
+        parts.append(ConnectionRouteFormatting.timeText(failure.occurredAt))
+        return ConnectionRowLabel(
             title: failure.stage.title,
-            value: [
-                failure.reason.title,
-                failure.network.title,
-                ConnectionRouteFormatting.timeText(failure.occurredAt)
-            ].joined(separator: " · "),
+            value: parts.joined(separator: " · "),
             systemImage: "exclamationmark.triangle",
             valueTint: warningTint
         )

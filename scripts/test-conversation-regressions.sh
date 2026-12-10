@@ -202,6 +202,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/HarnessHistoryPageTests \
   -only-testing:MimiRemoteTests/HistoryPolicyClassificationTests \
   -only-testing:MimiRemoteTests/ClaudeTakeoverTests \
+  -only-testing:MimiRemoteTests/ExternalComputerLiveSyncTests \
   -only-testing:MimiRemoteTests/ClaudeReplayCursorTests \
   -only-testing:MimiRemoteTests/CodexHistoryStreamingTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testCodexAppServerFakeSmokeCoversThreadTurnAndApproval \
@@ -337,6 +338,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testMarkHistorySessionUnreadKeepsCompletionObservationPersisted \
   -only-testing:MimiRemoteTests/WorkspacePullRefreshTests \
   -only-testing:MimiRemoteTests/WorkspaceMergedSessionEngineTests \
+  -only-testing:MimiRemoteTests/WorkspaceSwipePerfDiagnosticsTests \
+  -only-testing:MimiRemoteTests/WorkspaceSwipePerfAttributionTests \
   -only-testing:MimiRemoteTests/ConversationTimelineProviderPresentationTests \
   -only-testing:MimiRemoteTests/ConversationActivityDetailProjectionTests \
   -only-testing:MimiRemoteTests/ConversationScrollStabilityTests \

@@ -46,6 +46,13 @@ export function resolveAgyDataPaths(env: NodeJS.ProcessEnv = process.env): AgyDa
 }
 
 const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/;
+
+/**
+ * 校验 sessionId 只包含安全文件名字符，且不是相对路径段 `.` 或 `..`。
+ */
+export function isSafeSessionId(sessionId: string): boolean {
+  return SAFE_SESSION_ID.test(sessionId) && sessionId !== "." && sessionId !== "..";
+}
 const ASCII_ONLY = /^[\x00-\x7f]*$/;
 const DEFAULT_IGNORABLE_RE = /\p{Default_Ignorable_Code_Point}/gu;
 
@@ -60,7 +67,7 @@ function candidateFoldedDbStems(name: string): string[] {
     const lower = name.toLowerCase();
     if (!lower.endsWith(".db")) return [];
     const stem = lower.slice(0, -3);
-    return SAFE_SESSION_ID.test(stem) ? [stem] : [];
+    return isSafeSessionId(stem) ? [stem] : [];
   }
   // 仅索引可能经全量 Unicode 大小写折叠 / NFKC / HFS+ 默认可忽略字符剥离后
   // 映射到合法 ASCII SAFE_SESSION_ID + `.db` 的条目（如 `ſ-test.db`、`K-test.db`、`ẞ.db`、`ß.db`、`s\u200b-test.db`），
@@ -76,7 +83,7 @@ function candidateFoldedDbStems(name: string): string[] {
   for (const folded of variants) {
     if (!folded.endsWith(".db")) continue;
     const stem = folded.slice(0, -3);
-    if (SAFE_SESSION_ID.test(stem)) {
+    if (isSafeSessionId(stem)) {
       candidates.add(stem);
     }
   }
@@ -88,7 +95,7 @@ export function conversationDbPath(
   env: NodeJS.ProcessEnv = process.env,
   origin: AgySessionOrigin = "cli",
 ): string | undefined {
-  if (!SAFE_SESSION_ID.test(sessionId)) return undefined;
+  if (!isSafeSessionId(sessionId)) return undefined;
   const paths = resolveAgyDataPaths(env);
   const root = origin === "other" ? paths.otherAppDataRoot : paths.appDataRoot;
   return path.join(root, "conversations", `${sessionId}.db`);
@@ -313,7 +320,7 @@ async function buildDirOriginIndex(dir: string, accessFn: typeof access = access
       }
       if (!entry.name.endsWith(".db")) continue;
       const exactStem = entry.name.slice(0, -3);
-      if (!SAFE_SESSION_ID.test(exactStem)) continue;
+      if (!isSafeSessionId(exactStem)) continue;
       if (entry.isSymbolicLink()) {
         // 符号链接条目需由 access(path) 核验目标可达，避免将悬空 .db 链接误认存在。
         verifyAccessDbIds.add(exactStem);
@@ -335,7 +342,7 @@ async function hasIndexedConversationDb(
   sessionId: string,
   accessFn: typeof access = access,
 ): Promise<boolean> {
-  if (!SAFE_SESSION_ID.test(sessionId)) return false;
+  if (!isSafeSessionId(sessionId)) return false;
   if (index.kind === "inaccessible") return false;
   if (index.kind === "fallback_access") {
     return fileExists(path.join(index.dir, `${sessionId}.db`), accessFn);

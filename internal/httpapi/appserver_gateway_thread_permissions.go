@@ -580,6 +580,7 @@ func (p *appServerGatewayPolicy) observeThreadStatusDirectInputNotification(fram
 		ThreadID             string          `json:"threadId"`
 		CanAcceptDirectInput *bool           `json:"canAcceptDirectInput"`
 		ClaudeOwner          json.RawMessage `json:"claudeOwner"`
+		ExternalSyncReason   string          `json:"externalSyncReason"`
 	}
 	if json.Unmarshal(frame.Params, &params) != nil {
 		return
@@ -595,6 +596,11 @@ func (p *appServerGatewayPolicy) observeThreadStatusDirectInputNotification(fram
 	}
 	// 有活跃 claudeOwner 时不得按 true 放行。
 	allowDirect := *params.CanAcceptDirectInput && !hasOwner
+	isTranscriptGrowth := strings.TrimSpace(params.ExternalSyncReason) == "transcript_growth"
+	// 纯增量落盘刷新信号不得放开直接输入权限。
+	if isTranscriptGrowth && allowDirect {
+		return
+	}
 	now := p.now()
 
 	p.mu.Lock()
@@ -602,6 +608,9 @@ func (p *appServerGatewayPolicy) observeThreadStatusDirectInputNotification(fram
 	if p.router == nil {
 		existing, ok := p.allowedThreads[threadID]
 		if !ok || existing.pushSeededOnly {
+			return
+		}
+		if isTranscriptGrowth && existing.explicitDirectInputDenied && existing.directInputKnown && !existing.canAcceptDirectInput {
 			return
 		}
 		incoming := existing
@@ -641,6 +650,10 @@ func (p *appServerGatewayPolicy) observeThreadStatusDirectInputNotification(fram
 		historical.autoTitleEligible = connOld.autoTitleEligible
 	}
 	if historical.pushSeededOnly {
+		return
+	}
+	// 增量刷新时若权限已处于禁写稳态，跳过重复递增版本与全局 mutation epoch。
+	if isTranscriptGrowth && historical.explicitDirectInputDenied && historical.directInputKnown && !historical.canAcceptDirectInput {
 		return
 	}
 	incoming := historical

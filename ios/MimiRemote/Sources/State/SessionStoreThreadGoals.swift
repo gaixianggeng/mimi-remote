@@ -67,22 +67,36 @@ extension SessionStore {
         let revision: UInt64
     }
 
+    enum RuntimeChannelCapabilityProbeOutcome: Equatable {
+        case cancelledOrStale
+        case completedWithErrors
+        case completedAllObserved
+    }
+
     /// 聚合刷新与单通道重试共用同一套判定。未知探测不覆盖已知结果。
     func refreshRuntimeChannelCapabilities(
         using client: any SessionStoreAPIClient,
         hostScope: HostScope
-    ) async -> Bool {
+    ) async -> RuntimeChannelCapabilityProbeOutcome {
         let probe = beginRuntimeCapabilityProbe(hostScope: hostScope)
         var observations: [String: [RuntimeCapabilityField: Bool]] = [:]
+        var allObserved = !RuntimeFeatureSupport.runtimeProviders.isEmpty
         for provider in RuntimeFeatureSupport.runtimeProviders {
-            guard isCurrentRuntimeCapabilityProbe(probe) else { return false }
-            observations[provider] = await observeRuntimeCapabilities(provider, using: client, probe: probe)
+            guard isCurrentRuntimeCapabilityProbe(probe) else { return .cancelledOrStale }
+            let observation = await observeRuntimeCapabilities(provider, using: client, probe: probe)
+            observations[provider] = observation
+            if observation[.availability] == nil
+                || observation[.goals] == nil
+                || observation[.permissionInheritance] == nil
+                || observation[.steer] == nil {
+                allObserved = false
+            }
         }
-        guard isCurrentRuntimeCapabilityProbe(probe) else { return false }
+        guard isCurrentRuntimeCapabilityProbe(probe) else { return .cancelledOrStale }
         let diagnostics = await client.runtimeChannelDiagnostics()
-        guard isCurrentRuntimeCapabilityProbe(probe) else { return false }
+        guard isCurrentRuntimeCapabilityProbe(probe) else { return .cancelledOrStale }
         applyRuntimeCapabilityObservations(observations, diagnostics: diagnostics, probe: probe)
-        return true
+        return allObserved ? .completedAllObserved : .completedWithErrors
     }
 
     /// 用户重试单个通道时先重读配置。后续只用发起时捕获的客户端。

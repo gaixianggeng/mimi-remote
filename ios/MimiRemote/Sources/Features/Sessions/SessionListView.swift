@@ -165,6 +165,244 @@ enum SessionListPresentationState: Equatable {
     }
 }
 
+/// 非发布可见性盒子：仅由生命周期回调读写，切入/切离会话 Tab 不触发整表 `SessionListView.body` 重算。
+@MainActor
+final class SessionListNativeDirectoryVisibilityBox {
+    var isVisible = false
+}
+
+/// 会话页日期分桶（今天/昨天/本周/本月/更早）的日历与本地日签名。
+struct SessionListCalendarDayBucket: Hashable {
+    let calendarIdentifier: Calendar.Identifier
+    let firstWeekday: Int
+    let minimumDaysInFirstWeek: Int
+    let timeZoneIdentifier: String
+    let timeZoneSecondsFromGMT: Int
+    let era: Int
+    let year: Int
+    let month: Int
+    let day: Int
+
+    init(date: Date, calendar: Calendar) {
+        let tz = calendar.timeZone
+        let comps = calendar.dateComponents([.era, .year, .month, .day], from: date)
+        self.calendarIdentifier = calendar.identifier
+        self.firstWeekday = calendar.firstWeekday
+        self.minimumDaysInFirstWeek = calendar.minimumDaysInFirstWeek
+        self.timeZoneIdentifier = tz.identifier
+        self.timeZoneSecondsFromGMT = tz.secondsFromGMT(for: date)
+        self.era = comps.era ?? 0
+        self.year = comps.year ?? 0
+        self.month = comps.month ?? 0
+        self.day = comps.day ?? 0
+    }
+}
+
+struct SessionListProjectionSnapshot {
+    let visibleSessions: [AgentSession]
+    let projectLabels: [String: String]
+    let familyPartition: SessionListFamilyPartition
+    let lifecycleInput: SessionListLifecycleInput
+    /// 仅在 `lifecycleInput` 真实发生变化时单调递增，避免 `.onChange(of:)` 逐帧整数组 `Equatable` 比对。
+    let lifecycleRevision: UInt64
+}
+
+/// 页面级引用型会话列表投影缓存：
+/// - 保持引用类型存入 `@State`，避免撑大 `SessionListView` 值结构触及 `WorkbenchShellMetadataBudgetTests` 1024B 预算；
+/// - 完整覆盖 Store 修订、主机范围、搜索词、工作区/状态筛选、未读/置顶、日历日桶、12h 失败到期窗与滚动期冻结 membership，
+///   在无变更重算时 O(1) 复用 `visibleSessions`、`projectLabels`、`SessionListFamilyPartition` 与 `SessionListLifecycleInput`。
+@MainActor
+final class SessionListProjectionCache {
+    private struct AttentionValidityWindow {
+        let exactDate: Date?
+        let lowerExclusive: Date?
+        let upperExclusive: Date?
+
+        func contains(_ date: Date) -> Bool {
+            if let exactDate { return date == exactDate }
+            if let lowerExclusive, date <= lowerExclusive { return false }
+            if let upperExclusive, date >= upperExclusive { return false }
+            return true
+        }
+
+        static func around(_ date: Date, transitionDates: [Date]) -> Self {
+            var lower: Date?
+            var upper: Date?
+            for transition in transitionDates {
+                if transition == date {
+                    return Self(exactDate: date, lowerExclusive: nil, upperExclusive: nil)
+                } else if transition < date {
+                    if let currentLower = lower {
+                        if transition > currentLower { lower = transition }
+                    } else {
+                        lower = transition
+                    }
+                } else {
+                    if let currentUpper = upper {
+                        if transition < currentUpper { upper = transition }
+                    } else {
+                        upper = transition
+                    }
+                }
+            }
+            return Self(exactDate: nil, lowerExclusive: lower, upperExclusive: upper)
+        }
+    }
+
+    private struct CacheKey: Hashable {
+        let sessionStoreID: ObjectIdentifier
+        let storeRevisions: SessionLibraryProjectionRevisionSnapshot
+        let rawSearchQuery: String
+        let searchLanguage: AppLanguage?
+        let selectedWorkspaceID: String
+        let selectedStatus: SessionLibraryStatusFilter
+        let usesWideIPadRow: Bool
+        let visibleSessionID: SessionID?
+        let dayBucket: SessionListCalendarDayBucket
+    }
+
+    private struct Entry {
+        let key: CacheKey
+        let coordinatorMembership: SessionListMembership?
+        let attentionValidityWindow: AttentionValidityWindow
+        let snapshot: SessionListProjectionSnapshot
+    }
+
+    private var cachedEntry: Entry?
+    private var lastLifecycleInput: SessionListLifecycleInput?
+    private var lifecycleRevision: UInt64 = 0
+    private(set) var hitCount = 0
+    private(set) var missCount = 0
+
+    func snapshot(
+        sessionStore: SessionStore,
+        selectedWorkspaceID: String,
+        selectedStatus: SessionLibraryStatusFilter,
+        usesWideIPadRow: Bool,
+        visibleSessionID: SessionID?,
+        coordinatorMembership: SessionListMembership?,
+        now: Date,
+        calendar: Calendar
+    ) -> SessionListProjectionSnapshot {
+        let storeRevisions = sessionStore.sessionLibraryProjectionRevisionSnapshot()
+        let dayBucket = SessionListCalendarDayBucket(date: now, calendar: calendar)
+        let key = CacheKey(
+            sessionStoreID: ObjectIdentifier(sessionStore),
+            storeRevisions: storeRevisions,
+            rawSearchQuery: sessionStore.sessionSearchQuery,
+            searchLanguage: storeRevisions.normalizedSearchQuery.isEmpty ? nil : AppLanguage.stored(),
+            selectedWorkspaceID: selectedWorkspaceID,
+            selectedStatus: selectedStatus,
+            usesWideIPadRow: usesWideIPadRow,
+            visibleSessionID: visibleSessionID,
+            dayBucket: dayBucket
+        )
+
+        if let entry = cachedEntry,
+           entry.key == key,
+           entry.coordinatorMembership == coordinatorMembership,
+           entry.attentionValidityWindow.contains(now) {
+            hitCount &+= 1
+            return entry.snapshot
+        }
+
+        missCount &+= 1
+        let workspaceScoped = sessionStore.sessionLibrarySessions(workspaceID: selectedWorkspaceID)
+        let visibleSessions: [AgentSession]
+        let attentionValidityWindow: AttentionValidityWindow
+        if selectedStatus == .all {
+            visibleSessions = workspaceScoped
+            attentionValidityWindow = AttentionValidityWindow(
+                exactDate: nil,
+                lowerExclusive: nil,
+                upperExclusive: nil
+            )
+        } else {
+            visibleSessions = workspaceScoped.filter { selectedStatus.includes($0, now: now) }
+            if selectedStatus == .needsAttention {
+                let failedTransitionDates: [Date] = workspaceScoped.compactMap { session in
+                    guard session.activityState == .failed else { return nil }
+                    return SessionIndexStore.orderingDate(for: session)
+                        .addingTimeInterval(SessionAttentionPolicy.failedAttentionWindow)
+                }
+                attentionValidityWindow = AttentionValidityWindow.around(
+                    now,
+                    transitionDates: failedTransitionDates
+                )
+            } else {
+                attentionValidityWindow = AttentionValidityWindow(
+                    exactDate: nil,
+                    lowerExclusive: nil,
+                    upperExclusive: nil
+                )
+            }
+        }
+
+        let projectLabels = SessionListPresentation.sessionLibraryProjectLabels(
+            visibleSessions: visibleSessions,
+            workspaces: sessionStore.recentWorkspaces,
+            selectedWorkspaceID: selectedWorkspaceID,
+            usesWideIPadRow: usesWideIPadRow
+        )
+
+        let membership = coordinatorMembership ?? SessionListMembership(sessions: visibleSessions)
+        var latestByID: [SessionID: AgentSession] = [:]
+        latestByID.reserveCapacity(visibleSessions.count)
+        for session in visibleSessions {
+            latestByID[session.id] = session
+        }
+        let history = membership.historyIDs.compactMap { latestByID[$0] }
+        let pinned = history.filter { sessionStore.isSessionPinned($0.id) }
+        let sessionPartition = SessionListPartition(
+            active: membership.activeIDs.compactMap { latestByID[$0] },
+            pinned: pinned,
+            history: history.filter { !sessionStore.isSessionPinned($0.id) }
+        )
+        let familyPartition = SessionListFamilyPartition(
+            sessionPartition,
+            now: now,
+            calendar: calendar
+        )
+
+        let lifecycleInput = SessionListLifecycleInput(
+            membership: SessionListMembership(sessions: visibleSessions),
+            // Haptic 不跟随搜索和筛选结果裁剪，否则切换筛选会把同一终态误当成新事件。
+            feedbackObservations: sessionStore.sessions.map { session in
+                SessionLifecycleObservation(
+                    session: session,
+                    foregroundActivity: sessionStore.foregroundActivity(for: session.id),
+                    isVisible: session.id == visibleSessionID
+                )
+            },
+            context: SessionListLifecycleContext(
+                profileID: storeRevisions.hostScope.profileID,
+                workspaceID: selectedWorkspaceID,
+                statusFilterID: selectedStatus.id,
+                searchQuery: sessionStore.sessionSearchQuery
+            )
+        )
+        if lastLifecycleInput != lifecycleInput {
+            lastLifecycleInput = lifecycleInput
+            lifecycleRevision &+= 1
+        }
+
+        let snapshot = SessionListProjectionSnapshot(
+            visibleSessions: visibleSessions,
+            projectLabels: projectLabels,
+            familyPartition: familyPartition,
+            lifecycleInput: lifecycleInput,
+            lifecycleRevision: lifecycleRevision
+        )
+        cachedEntry = Entry(
+            key: key,
+            coordinatorMembership: coordinatorMembership,
+            attentionValidityWindow: attentionValidityWindow,
+            snapshot: snapshot
+        )
+        return snapshot
+    }
+}
+
 /// 完整会话库只展示轻量索引；消息历史仍在用户选中会话后按需加载。
 struct SessionListView: View {
     @EnvironmentObject private var appStore: AppStore
@@ -193,7 +431,9 @@ struct SessionListView: View {
     @State private var selectedWorkspaceID = "all"
     @State private var selectedStatus: SessionLibraryStatusFilter = .all
     @State private var keyboardSelectionID: SessionID?
-    @State private var isNativeDirectoryListVisible = false
+    @State private var nativeDirectoryVisibility = SessionListNativeDirectoryVisibilityBox()
+    @State private var projectionCache = SessionListProjectionCache()
+    @StateObject private var sessionActionPresenter = SessionActionSheetPresenter()
     /// 空态「打开其他文件夹…」直接在会话页弹出目录浏览，不先跳去工作区页（#554）。
     @StateObject private var openWorkspacePresenter = OpenWorkspaceSheetPresenter()
     /// 列表实际可用宽度。nil 表示还没测到，此时暂用 Shell 注入的页面身份作为种子。
@@ -241,18 +481,13 @@ struct SessionListView: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        // 同一轮 body 求值内复用同一份轻量索引投影，避免每个 Section 的条件和内容
-        // 访问都重新触发全量 filter / merge / sort。生命周期输入仍由当前快照驱动。
-        let visibleSessions = self.visibleSessions
-        let projectLabels = SessionListPresentation.sessionLibraryProjectLabels(
-            visibleSessions: visibleSessions,
-            workspaces: sessionStore.recentWorkspaces,
-            selectedWorkspaceID: selectedWorkspaceID,
-            usesWideIPadRow: usesWideIPadRow
-        )
-        let sessionPartition = makeSessionPartition(visibleSessions: visibleSessions)
-        let familyPartition = makeFamilyPartition(sessionPartition: sessionPartition)
-        let lifecycleInput = makeLifecycleInput(visibleSessions: visibleSessions)
+        // 同一轮 body 与无变更重算均复用页面级引用型投影缓存，避免每次切 Tab 或无关发布
+        // 触发全库 filter / sort / 日期分桶与生命周期观测数组重建。
+        let projection = resolvedProjection(now: Date())
+        let visibleSessions = projection.visibleSessions
+        let projectLabels = projection.projectLabels
+        let familyPartition = projection.familyPartition
+        let lifecycleInput = projection.lifecycleInput
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
         let showsSessionChrome = presentationState != .noHostConfigured
         // 宽屏把搜索放进顶栏；iPhone 常规字号将顶栏与搜索合并为单行极简三件式（设备 + 搜索胶囊 + 新建），
@@ -386,6 +621,10 @@ struct SessionListView: View {
                     )
                 }
                 .animation(sessionRegroupAnimation, value: lifecycleCoordinator.membership)
+                .sessionActionSheets(
+                    presentation: $sessionActionPresenter.presentation,
+                    appStore: sessionStore.appStore
+                )
             }
         }
         .sheet(item: $openWorkspacePresenter.presentation) { presentation in
@@ -498,7 +737,7 @@ struct SessionListView: View {
         }
         .onAppear {
             synchronizeLifecycle(lifecycleInput)
-            isNativeDirectoryListVisible = true
+            nativeDirectoryVisibility.isVisible = true
             if appStore.hasNoConfiguredHost {
                 sessionStore.stopNativeHarnessDirectory()
             } else {
@@ -509,7 +748,7 @@ struct SessionListView: View {
             }
         }
         .onDisappear {
-            isNativeDirectoryListVisible = false
+            nativeDirectoryVisibility.isVisible = false
             sessionStore.updateNativeHarnessDirectoryVisibility(
                 isListVisible: false,
                 isForeground: false
@@ -527,9 +766,10 @@ struct SessionListView: View {
             if appStore.hasNoConfiguredHost {
                 sessionStore.stopNativeHarnessDirectory()
             } else {
+                let isListVisible = nativeDirectoryVisibility.isVisible
                 sessionStore.updateNativeHarnessDirectoryVisibility(
-                    isListVisible: isNativeDirectoryListVisible,
-                    isForeground: isNativeDirectoryListVisible && phase == .active
+                    isListVisible: isListVisible,
+                    isForeground: isListVisible && phase == .active
                 )
             }
         }
@@ -540,15 +780,15 @@ struct SessionListView: View {
                     isForeground: false
                 )
                 sessionStore.stopNativeHarnessDirectory()
-            } else if isNativeDirectoryListVisible {
+            } else if nativeDirectoryVisibility.isVisible {
                 sessionStore.updateNativeHarnessDirectoryVisibility(
                     isListVisible: true,
                     isForeground: scenePhase == .active
                 )
             }
         }
-        .onChange(of: lifecycleInput) { _, newInput in
-            synchronizeLifecycle(newInput)
+        .onChange(of: projection.lifecycleRevision) { _, _ in
+            synchronizeLifecycle(lifecycleInput)
         }
     }
 
@@ -785,35 +1025,17 @@ struct SessionListView: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
-    private var visibleSessions: [AgentSession] {
-        let now = Date()
-        return sessionStore.sessionLibrarySessions(workspaceID: selectedWorkspaceID).filter { session in
-            selectedStatus.includes(session, now: now)
-        }
-    }
-
-    private func makeSessionPartition(visibleSessions: [AgentSession]) -> SessionListPartition {
-        let membership = lifecycleCoordinator.hasObservedInput
-            ? lifecycleCoordinator.membership
-            : SessionListMembership(sessions: visibleSessions)
-        var latestByID: [SessionID: AgentSession] = [:]
-        for session in visibleSessions {
-            latestByID[session.id] = session
-        }
-        let history = membership.historyIDs.compactMap { latestByID[$0] }
-        let pinned = history.filter { sessionStore.isSessionPinned($0.id) }
-        return SessionListPartition(
-            active: membership.activeIDs.compactMap { latestByID[$0] },
-            pinned: pinned,
-            history: history.filter { !sessionStore.isSessionPinned($0.id) }
+    private func resolvedProjection(now: Date) -> SessionListProjectionSnapshot {
+        projectionCache.snapshot(
+            sessionStore: sessionStore,
+            selectedWorkspaceID: selectedWorkspaceID,
+            selectedStatus: selectedStatus,
+            usesWideIPadRow: usesWideIPadRow,
+            visibleSessionID: visibleSessionID,
+            coordinatorMembership: lifecycleCoordinator.hasObservedInput ? lifecycleCoordinator.membership : nil,
+            now: now,
+            calendar: .autoupdatingCurrent
         )
-    }
-
-    /// 先在整份可见列表上分好派生家族，再按领头成员落到进行中 / 置顶 / 日期段。
-    private func makeFamilyPartition(
-        sessionPartition: SessionListPartition
-    ) -> SessionListFamilyPartition {
-        SessionListFamilyPartition(sessionPartition, now: Date(), calendar: .autoupdatingCurrent)
     }
 
     /// 密度以实测宽度为准，与工作区使用同一条规则。
@@ -836,26 +1058,6 @@ struct SessionListView: View {
 
     private var usesWideIPadRow: Bool {
         UIDevice.current.userInterfaceIdiom == .pad && rowDensity == .table
-    }
-
-    private func makeLifecycleInput(visibleSessions: [AgentSession]) -> SessionListLifecycleInput {
-        SessionListLifecycleInput(
-            membership: SessionListMembership(sessions: visibleSessions),
-            // Haptic 不跟随搜索和筛选结果裁剪，否则切换筛选会把同一终态误当成新事件。
-            feedbackObservations: sessionStore.sessions.map { session in
-                SessionLifecycleObservation(
-                    session: session,
-                    foregroundActivity: sessionStore.foregroundActivity(for: session.id),
-                    isVisible: session.id == visibleSessionID
-                )
-            },
-            context: SessionListLifecycleContext(
-                profileID: appStore.activeHostScope.profileID,
-                workspaceID: selectedWorkspaceID,
-                statusFilterID: selectedStatus.id,
-                searchQuery: sessionStore.sessionSearchQuery
-            )
-        )
     }
 
     private var sessionRegroupAnimation: Animation? {
@@ -1123,7 +1325,8 @@ struct SessionListView: View {
         SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, _ in
             let session = row.session
             let foregroundActivity = sessionStore.foregroundActivity(for: session.id)
-            let isUnread = sessionStore.isHistorySessionUnread(session)
+            let actionState = SessionRowActionState(session: session, sessionStore: sessionStore)
+            let isUnread = actionState.isUnread
 
             Button {
                 dismissSessionSearchKeyboard()
@@ -1134,10 +1337,10 @@ struct SessionListView: View {
                     session: session,
                     foregroundActivity: foregroundActivity,
                     isSelected: session.id == highlightedSessionID,
-                    isPinned: sessionStore.isSessionPinned(session.id),
-                    isArchived: sessionStore.isSessionArchived(session.id),
-                    reminder: sessionStore.sessionReminder(for: session.id),
-                    isObserving: sessionStore.isSessionObserving(session),
+                    isPinned: actionState.isPinned,
+                    isArchived: actionState.isArchived,
+                    reminder: actionState.reminder,
+                    isObserving: actionState.isObserving,
                     isUnread: isUnread,
                     density: rowDensity,
                     searchSnippet: sessionStore.sessionSearchSnippet(for: session.id),
@@ -1163,14 +1366,22 @@ struct SessionListView: View {
                 )
             )
             .accessibilityIdentifier("sessions.row.\(session.id)")
-            .sessionRowActions(session)
+            .sessionRowActions(
+                state: actionState,
+                hostScope: sessionStore.appStore.activeHostScope,
+                onAction: handleSessionRowAction
+            )
             .sessionHierarchyRow(
                 row,
                 expansion: sessionStore.sessionHierarchyExpansion,
                 guideX: rowDensity.horizontalPadding + rowDensity.stateGutterWidth / 2,
                 contentInset: rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
             )
-            .sessionRowSwipeActions(session)
+            .sessionRowSwipeActions(
+                state: actionState,
+                tokens: tokens,
+                onAction: handleSessionRowAction
+            )
             .listRowInsets(
                 .init(
                     top: 0,
@@ -1184,17 +1395,22 @@ struct SessionListView: View {
         }
     }
 
+    private func handleSessionRowAction(_ action: SessionRowAction) {
+        SessionRowActionDispatcher.perform(action, in: sessionStore) { destination in
+            sessionActionPresenter.presentation = destination
+        }
+    }
+
     private var highlightedSessionID: SessionID? {
         keyboardSelectionID ?? sessionStore.selectedSessionID
     }
 
     private var orderedVisibleSessions: [AgentSession] {
-        // 键盘事件发生在 body 求值之外，按当前筛选快照重新计算一次即可；正文渲染仍复用
-        // body 内的单份投影，避免每个 Section 重复过滤和排序。
-        let partition = makeSessionPartition(visibleSessions: visibleSessions)
+        // 键盘事件发生在 body 求值之外，直接复用页面级投影缓存。
+        let projection = resolvedProjection(now: Date())
         // 方向键顺序与屏幕上的行一致：收起的父会话跳过它的子会话。
         return SessionHierarchy.rows(
-            makeFamilyPartition(sessionPartition: partition).orderedFamilies,
+            projection.familyPartition.orderedFamilies,
             collapsedRootIDs: sessionStore.sessionHierarchyExpansion.collapsedRootIDs
         ).map(\.session)
     }
@@ -1409,6 +1625,7 @@ struct SessionReviewSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let session: AgentSession
+    let hostScope: HostScope
     @State private var scope: SessionReviewScope = .uncommittedChanges
     @State private var baseBranch = ""
     @State private var commitSHA = ""
@@ -1529,11 +1746,13 @@ struct SessionReviewSheet: View {
     }
 
     private func submit() {
-        guard !isSubmitting, !session.isRunning, let target = normalizedTarget else { return }
+        guard !isSubmitting, !session.isRunning, let target = normalizedTarget,
+              sessionStore.isSessionActionHostCurrent(hostScope) else { return }
         isSubmitting = true
         submissionError = nil
         Task {
-            let didStart = await sessionStore.startReview(session, target: target)
+            let didStart = await sessionStore.startReview(session, target: target, hostScope: hostScope)
+            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
             isSubmitting = false
             if didStart {
                 dismiss()
@@ -1551,13 +1770,15 @@ struct SessionRenameSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let session: AgentSession
+    let hostScope: HostScope
     @State private var name: String
     @State private var isSaving = false
     /// 最近一次保存失败的原因。就地展示并保留输入，「保存」即重试入口（#508）。
     @State private var failure: OperationFeedback?
 
-    init(session: AgentSession) {
+    init(session: AgentSession, hostScope: HostScope) {
         self.session = session
+        self.hostScope = hostScope
         _name = State(initialValue: session.title)
     }
 
@@ -1601,10 +1822,12 @@ struct SessionRenameSheet: View {
     }
 
     private func save() {
-        guard !isSaving, !normalizedName.isEmpty else { return }
+        let name = normalizedName
+        guard !isSaving, !name.isEmpty, sessionStore.isSessionActionHostCurrent(hostScope) else { return }
         isSaving = true
         Task {
-            let failure = await sessionStore.renameSessionReportingFailure(session, name: normalizedName)
+            let failure = await sessionStore.renameSessionReportingFailure(session, name: name, hostScope: hostScope)
+            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
             isSaving = false
             guard let failure else {
                 dismiss()

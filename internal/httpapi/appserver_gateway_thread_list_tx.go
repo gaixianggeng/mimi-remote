@@ -1781,6 +1781,7 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 	stageA threadListStageACandidates,
 	committed []committedThreadListRow,
 ) ([]byte, error) {
+	p.observeCodexThreadListWriterHolders(committed, stageA.writerHolders)
 	if binding.pendingThread.globalDiscovery {
 		safeItems := make([]map[string]any, 0, len(committed))
 		for _, row := range committed {
@@ -1791,6 +1792,7 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 				"cliVersion",
 				"canAcceptDirectInput", "cwdMissing",
 				"claudeOwner",
+				"externalActivity", "transcriptRevision", "transcriptUpdatedAt",
 				"spawnedFromThreadId",
 			)
 			proj := row.liveProject

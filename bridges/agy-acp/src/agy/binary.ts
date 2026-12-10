@@ -1,5 +1,6 @@
 import os from "node:os";
 import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { promisify } from "node:util";
 import { ErrorCode, RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import { readLines } from "@mimi/appserver-kit/rpc/lines.ts";
@@ -103,9 +104,9 @@ export interface SpawnAgyAcpOptions {
   onAccountSuspended?: () => void;
 }
 
-export type SpawnAgyTransport = (options: SpawnAgyAcpOptions) => AcpTransport;
+export type SpawnAgyTransport = (options: SpawnAgyAcpOptions) => AcpTransport | Promise<AcpTransport>;
 
-export function defaultSpawnAgyTransport(options: SpawnAgyAcpOptions): AcpTransport {
+export async function defaultSpawnAgyTransport(options: SpawnAgyAcpOptions): Promise<AcpTransport> {
   const cleanEnv = sanitizeAgyEnv(options.env ?? process.env);
   const paths = resolveAgyDataPaths(options.env ?? process.env);
   const effectiveAppDataDir = options.appDataDirName?.trim() || paths.appDataDirName;
@@ -133,6 +134,8 @@ export function defaultSpawnAgyTransport(options: SpawnAgyAcpOptions): AcpTransp
     env: cleanEnv,
     stdio: ["pipe", "pipe", "pipe"],
   });
+  // ENOENT 等启动失败从 ChildProcess 的 error 事件返回，连接 ACP 前先等启动结果。
+  await once(child, "spawn");
 
   if (child.stderr) {
     void (async () => {
@@ -194,7 +197,8 @@ export async function startAgyAcpClient(
   if (initOptions?.signal?.aborted) {
     throw new RpcError(ErrorCode.internalError, "ACP startup aborted");
   }
-  const transport = spawnTransport(spawnOptions);
+  const spawned = spawnTransport(spawnOptions);
+  const transport = spawned instanceof Promise ? await spawned : spawned;
   const client = new AcpClient(transport, {
     ...clientOptions,
     clientInfo: { name: ADAPTER_NAME, version: ADAPTER_VERSION },

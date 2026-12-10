@@ -3,57 +3,6 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-enum InitialConnectionErrorClassifier {
-    static func isCredentialRejection(_ raw: String) -> Bool {
-        let lowercased = raw.lowercased()
-        if lowercased.contains("unauthorized") {
-            return true
-        }
-        // 401 必须是独立状态码；Keychain 的 -34018 等 OSStatus 不能被子串误判为鉴权失败。
-        return raw.range(
-            of: #"(^|\D)401(\D|$)"#,
-            options: .regularExpression
-        ) != nil
-    }
-}
-
-enum ConnectionQRCodeScanIntent: Equatable, Identifiable {
-    case initialConnection
-    case addConnectionProfile
-    case repairCurrentProfile(expectedProfileID: String)
-
-    var id: String {
-        switch self {
-        case .initialConnection:
-            return "initialConnection"
-        case .addConnectionProfile:
-            return "addConnectionProfile"
-        case .repairCurrentProfile(let expectedProfileID):
-            return "repairCurrentProfile:\(expectedProfileID)"
-        }
-    }
-
-    var addsConnectionProfile: Bool {
-        self == .addConnectionProfile
-    }
-
-    var isRepair: Bool {
-        if case .repairCurrentProfile = self { return true }
-        return false
-    }
-
-    func isValid(activeProfileID: String?) -> Bool {
-        switch self {
-        case .initialConnection:
-            return activeProfileID == nil
-        case .addConnectionProfile:
-            return true
-        case .repairCurrentProfile(let expectedProfileID):
-            return activeProfileID == expectedProfileID
-        }
-    }
-}
-
 /// 扫码 Cover 必须由当前真正显示的页面呈现；这个标识用来把同一个 presentation
 /// 对象绑定到唯一一个还在被呈现层级里的宿主，避免多个 Cover 同时抢呈现。
 enum ConnectionQRCodeScannerHost: String {
@@ -441,7 +390,7 @@ struct InitialConnectionSettingsSections: View {
         // 新鲜度按电脑判断：上一台电脑 10 秒前测过，不等于这一台不用测。
         guard !automaticRouteProbeState.waitsForConnection else { return }
         if routeProbeBelongsToActiveProfile && !(appStore.connectionStatus.isConnected && routeProbeFailed) {
-            let lastCheckedAt = tailcatController.isEnabled
+            let lastCheckedAt = appStore.isTailcatExperimentModeEnabled
                 ? draft.tailcatRouteProbe?.checkedAt
                 : draft.fallbackRouteProbe?.checkedAt
             if let lastCheckedAt, Date().timeIntervalSince(lastCheckedAt) < 30 {
@@ -516,7 +465,7 @@ struct InitialConnectionSettingsSections: View {
                     .accessibilityIdentifier("settings.profile.copyNotice")
             }
 
-            connectionErrorMessageRow(displayErrorMessage, tokens: tokens)
+            connectionDiagnosisRow(displayErrorDiagnosis, tokens: tokens)
 
             routeStatusRow(tokens: tokens)
             connectionMethodRows(tokens: tokens)
@@ -545,7 +494,7 @@ struct InitialConnectionSettingsSections: View {
             isBusy: !devicePresentation.isConnecting && draft.isProbingRoute,
             isEnabled: appStore.isConfigured && !devicePresentation.isConnecting
         ) {
-            Task { await refreshRouteProbe() }
+            Task { await refreshRouteProbe(reconnectIfNeeded: true) }
         }
     }
 
@@ -563,7 +512,7 @@ struct InitialConnectionSettingsSections: View {
     }
 
     private var measuredRouteFailed: Bool {
-        if tailcatController.isEnabled {
+        if appStore.isTailcatExperimentModeEnabled {
             return draft.tailcatRouteProbe.map(ConnectionRouteFormatting.isFailure) ?? false
         }
         return draft.fallbackRouteProbe.map { !$0.succeeded } ?? false
@@ -574,7 +523,7 @@ struct InitialConnectionSettingsSections: View {
         guard routeProbeBelongsToActiveProfile else {
             return L10n.text("ui.route_not_probed")
         }
-        if tailcatController.isEnabled {
+        if appStore.isTailcatExperimentModeEnabled {
             guard let diagnostic = draft.tailcatRouteProbe else {
                 return L10n.text("ui.route_not_probed")
             }
@@ -588,10 +537,13 @@ struct InitialConnectionSettingsSections: View {
 
     /// Tailcat 走 disco-ping + health 计时（controller 持久化历史）；
     /// 回退线路走 tailscaleNetworkPath + 同样的 health 计时，两边口径一致。
-    private func refreshRouteProbe() async {
-        await draft.runRouteProbe(appStore: appStore) {
-            if tailcatController.isEnabled {
-                return await tailcatController.refreshPathDiagnostic(appStore: appStore).map(DeviceRouteMeasurement.tailcat)
+    private func refreshRouteProbe(reconnectIfNeeded: Bool = false) async {
+        await draft.runRouteProbe(appStore: appStore, manual: reconnectIfNeeded) {
+            if appStore.isTailcatExperimentModeEnabled {
+                return await tailcatController.refreshPathDiagnostic(
+                    appStore: appStore,
+                    reconnectIfNeeded: reconnectIfNeeded
+                ).map(DeviceRouteMeasurement.tailcat)
             }
             return await measureFallbackRoute()
         }
@@ -1446,22 +1398,26 @@ struct InitialConnectionSettingsSections: View {
         }
     }
 
-    /// 连接失败时的可见错误行。设备首页挂在「当前电脑」卡片里，
-    /// 首启页没有那张卡片，必须自己渲染——否则手动连接或粘贴失败后页面毫无变化，
-    /// 用户只会反复点「连接」，或认定 App 坏了（#554）。
-    /// 文案由调用方给出：设备首页用全局口径，添加电脑页只用本次操作的反馈。
-    /// 添加电脑页最多渲染一处：手动表单展开时贴在提交按钮下方，收起时贴在扫码按钮下方。
+    @ViewBuilder
+    private func connectionDiagnosisRow(
+        _ diagnosis: ConnectionFailureDiagnosis?,
+        tokens: ThemeTokens
+    ) -> some View {
+        if let diagnosis {
+            ConnectionFailureDiagnosisView(diagnosis: diagnosis, tokens: tokens)
+        }
+    }
+
     @ViewBuilder
     private func connectionErrorMessageRow(
         _ message: String?,
         tokens: ThemeTokens
     ) -> some View {
         if let message {
-            Text(message)
-                .foregroundStyle(tokens.warning)
-                .font(themeStore.uiFont(.footnote))
-                .settingsRow(.descriptive)
-                .accessibilityIdentifier("settings.connection.error")
+            ConnectionFailureDiagnosisView(
+                diagnosis: ConnectionFailureDiagnosis(summary: message, steps: []),
+                tokens: tokens
+            )
         }
     }
 
@@ -1496,33 +1452,40 @@ struct InitialConnectionSettingsSections: View {
         )
     }
 
-    private var displayErrorMessage: String? {
-        // 预热窗口内卡片显示「连接中」，不能同时贴一条上一轮探测留下的过期错误；
-        // 表单自己的错误（localError）不受影响。
+    private var displayErrorDiagnosis: ConnectionFailureDiagnosis? {
         if localError == nil {
-            if let terminal = devicePresentation.terminalExplanation { return terminal }
+            if let diagnosis = devicePresentation.blockingDiagnosis {
+                return diagnosis
+            }
             if devicePresentation.isConnecting { return nil }
         }
+        let raw: String
+        let route: ConnectionProfileRoute?
+        let activeTermination: ConnectionTerminationStatus?
         if let localError {
-            return ConnectionFailureGuidance.friendlyMessage(
-                from: localError,
-                route: draft.localErrorRoute ?? currentConnectionRoute,
-                activeTermination: draft.localErrorRoute == nil ? appStore.connectionTermination : nil,
-                tailcatExperimentEnabled: appStore.isTailcatExperimentModeEnabled,
-                hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement
-            )
-        }
-        guard let raw = appStore.lastError else {
+            raw = localError
+            route = draft.localErrorRoute ?? currentConnectionRoute
+            activeTermination = draft.localErrorRoute == nil ? appStore.connectionTermination : nil
+        } else if let lastError = appStore.lastError {
+            raw = lastError
+            route = sessionStore.lastPairingLinkRoute ?? currentConnectionRoute
+            activeTermination = appStore.connectionTermination
+        } else {
             return nil
         }
-        return ConnectionFailureGuidance.friendlyMessage(
+        let latestFailure = tailcatController.activeFailure(for: appStore.activeConnectionProfileID)
+        return ConnectionFailureGuidance.diagnosis(
             from: raw,
-            route: sessionStore.lastPairingLinkRoute ?? currentConnectionRoute,
-            activeTermination: appStore.connectionTermination,
+            route: route,
+            activeTermination: activeTermination,
             tailcatExperimentEnabled: appStore.isTailcatExperimentModeEnabled,
-            hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement
+            hasActiveMimiEntitlement: managedConnectionEntitlementStore.hasActiveEntitlement,
+            latestTailcatFailure: latestFailure,
+            networkEnvironment: tailcatController.currentNetworkEnvironment
         )
     }
+
+    private var displayErrorMessage: String? { displayErrorDiagnosis?.summary }
 
     private func loadInitialConnectionIfNeeded() {
         draft.reloadIfConnectionChanged(

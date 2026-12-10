@@ -601,8 +601,90 @@ struct CodexAppServerEventProjector {
         let suffix: String
     }
 
+    private struct ReasoningItemKey: Hashable {
+        let sessionID: SessionID?
+        let turnID: TurnID?
+        let itemID: AgentItemID?
+    }
+
+    private struct ReasoningStreamBuffer {
+        private struct Part {
+            let group: Int
+            let index: Int
+            let suffix: String
+            var utf8Count: Int
+            var sortKey: (Int, Int) { (group, index) }
+        }
+
+        private static let separatorUTF8: [UInt8] = [0x0A, 0x0A]
+        private var parts: [Part] = []
+        private var combinedText: String = ""
+
+        mutating func append(suffix: String, delta: String) -> String {
+            let group = suffix.hasPrefix("reasoning-summary-") ? 0 : 1
+            let index = Int(suffix.split(separator: "-").last ?? "0") ?? 0
+            let deltaUTF8Count = delta.utf8.count
+            if parts.isEmpty {
+                parts.append(Part(group: group, index: index, suffix: suffix, utf8Count: deltaUTF8Count))
+                combinedText = delta
+                return combinedText
+            }
+            let lastIndex = parts.count - 1
+            if parts[lastIndex].suffix == suffix {
+                combinedText.append(contentsOf: delta)
+                parts[lastIndex].utf8Count += deltaUTF8Count
+                return combinedText
+            }
+            if (group, index) > parts[lastIndex].sortKey {
+                combinedText.append("\n\n")
+                combinedText.append(contentsOf: delta)
+                parts.append(Part(group: group, index: index, suffix: suffix, utf8Count: deltaUTF8Count))
+                return combinedText
+            }
+            if let existingIndex = parts.firstIndex(where: { $0.suffix == suffix }) {
+                let offset = utf8StartOffset(ofPartAt: existingIndex) + parts[existingIndex].utf8Count
+                spliceUTF8(at: offset, inserting: delta)
+                parts[existingIndex].utf8Count += deltaUTF8Count
+                return combinedText
+            }
+            let insertionIndex = parts.firstIndex { (group, index) < $0.sortKey } ?? parts.count
+            if insertionIndex == parts.count {
+                combinedText.append("\n\n")
+                combinedText.append(contentsOf: delta)
+                parts.append(Part(group: group, index: index, suffix: suffix, utf8Count: deltaUTF8Count))
+            } else {
+                spliceUTF8(at: utf8StartOffset(ofPartAt: insertionIndex), inserting: delta, appendSeparator: true)
+                parts.insert(Part(group: group, index: index, suffix: suffix, utf8Count: deltaUTF8Count), at: insertionIndex)
+            }
+            return combinedText
+        }
+
+        private func utf8StartOffset(ofPartAt index: Int) -> Int {
+            var offset = 0
+            for i in 0..<index {
+                offset += parts[i].utf8Count + Self.separatorUTF8.count
+            }
+            return offset
+        }
+
+        private mutating func spliceUTF8(at offset: Int, inserting text: String, appendSeparator: Bool = false) {
+            let utf8 = combinedText.utf8
+            let splitIndex = utf8.index(utf8.startIndex, offsetBy: offset)
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(utf8.count + text.utf8.count + (appendSeparator ? Self.separatorUTF8.count : 0))
+            bytes.append(contentsOf: utf8[..<splitIndex])
+            bytes.append(contentsOf: text.utf8)
+            if appendSeparator {
+                bytes.append(contentsOf: Self.separatorUTF8)
+            }
+            bytes.append(contentsOf: utf8[splitIndex...])
+            combinedText = String(decoding: bytes, as: UTF8.self)
+        }
+    }
+
     private let sequenceClock: CodexAppServerEventSequenceClock
     private var streamedTextByKey: [StreamedTextKey: String] = [:]
+    private var reasoningBuffersByItem: [ReasoningItemKey: ReasoningStreamBuffer] = [:]
     private var agentMessageKindByItemID: [AgentItemID: MessageKind] = [:]
 
     init(sequenceClock: CodexAppServerEventSequenceClock = .shared) {
@@ -1052,27 +1134,24 @@ struct CodexAppServerEventProjector {
         guard let delta = firstString(in: params, keys: deltaKeys), !delta.isEmpty else {
             return nil
         }
-        let key = StreamedTextKey(
-            sessionID: metadata.sessionID,
-            turnID: metadata.turnID,
-            itemID: metadata.itemID,
-            suffix: bufferSuffix
-        )
-        streamedTextByKey[key, default: ""].append(contentsOf: delta)
         // summary parts 属于同一 item；累计正文复用完成事件的身份，避免展开后重复显示分段和终稿。
         let next: String
-        if activityCategory == .thinking {
-            next = streamedTextByKey.filter {
-                $0.key.sessionID == key.sessionID && $0.key.turnID == key.turnID
-                    && $0.key.itemID == key.itemID && $0.key.suffix.hasPrefix("reasoning-")
-            }.sorted {
-                let left = ($0.key.suffix.hasPrefix("reasoning-summary-") ? 0 : 1,
-                            Int($0.key.suffix.split(separator: "-").last ?? "0") ?? 0)
-                let right = ($1.key.suffix.hasPrefix("reasoning-summary-") ? 0 : 1,
-                             Int($1.key.suffix.split(separator: "-").last ?? "0") ?? 0)
-                return left < right
-            }.map(\.value).joined(separator: "\n\n")
+        if activityCategory == .thinking && bufferSuffix.hasPrefix("reasoning-") {
+            let itemKey = ReasoningItemKey(
+                sessionID: metadata.sessionID,
+                turnID: metadata.turnID,
+                itemID: metadata.itemID
+            )
+            next = reasoningBuffersByItem[itemKey, default: ReasoningStreamBuffer()]
+                .append(suffix: bufferSuffix, delta: delta)
         } else {
+            let key = StreamedTextKey(
+                sessionID: metadata.sessionID,
+                turnID: metadata.turnID,
+                itemID: metadata.itemID,
+                suffix: bufferSuffix
+            )
+            streamedTextByKey[key, default: ""].append(contentsOf: delta)
             next = streamedTextByKey[key] ?? ""
         }
         let payload = activityCategory.map { category in
@@ -1109,6 +1188,18 @@ struct CodexAppServerEventProjector {
                 return true
             }
             return false
+        }
+        guard suffix == nil else {
+            return
+        }
+        if let itemID {
+            reasoningBuffersByItem.removeValue(
+                forKey: ReasoningItemKey(sessionID: sessionID, turnID: turnID, itemID: itemID)
+            )
+        } else {
+            reasoningBuffersByItem = reasoningBuffersByItem.filter { key, _ in
+                !(key.sessionID == sessionID && key.turnID == turnID)
+            }
         }
     }
 

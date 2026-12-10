@@ -242,6 +242,16 @@ struct RuntimeSummaryCard: View {
             activityContent(payload)
         } else if message.kind == .plan {
             planMarkdownContent
+        } else if message.kind == .reasoningSummary || message.kind == .commandSummary || message.kind == .fileChangeSummary {
+            ConversationFoldableOutputView(
+                text: message.content,
+                kind: ConversationOutputFoldingPolicy.kind(for: message, text: message.content),
+                font: message.kind == .reasoningSummary
+                    ? themeStore.uiFont(.caption)
+                    : themeStore.uiFont(.caption2).monospaced(),
+                foreground: tokens.secondaryText,
+                accessibilityIDPrefix: "conversation.runtimeSummary.content"
+            )
         } else {
             Text(message.content)
                 .font(themeStore.uiFont(.caption))
@@ -266,10 +276,13 @@ struct RuntimeSummaryCard: View {
             } else if payload.category == .plan {
                 planMarkdownContent
             } else if payload.category == .thinking, let subtitle = payload.subtitle {
-                Text(subtitle)
-                    .font(themeStore.uiFont(.caption))
-                    .foregroundStyle(tokens.secondaryText)
-                    .lineLimit(3)
+                ConversationFoldableOutputView(
+                    text: subtitle,
+                    kind: .reasoning,
+                    font: themeStore.uiFont(.caption),
+                    foreground: tokens.secondaryText,
+                    accessibilityIDPrefix: "conversation.runtimeSummary.reasoning"
+                )
             } else {
                 if let command = payload.command {
                     activityDetailRow(L10n.text("ui.command"), value: command, monospaced: true)
@@ -293,12 +306,14 @@ struct RuntimeSummaryCard: View {
                         .lineLimit(1)
                 }
                 if let output = payload.outputPreview {
-                    Text(output)
-                        .font(themeStore.uiFont(.caption2).monospaced())
-                        .foregroundStyle(tokens.secondaryText)
-                        .lineLimit(6)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, 2)
+                    ConversationFoldableOutputView(
+                        text: output,
+                        kind: ConversationOutputFoldingPolicy.kind(for: message, text: output),
+                        font: themeStore.uiFont(.caption2).monospaced(),
+                        foreground: tokens.secondaryText,
+                        accessibilityIDPrefix: "conversation.runtimeSummary.output"
+                    )
+                    .padding(.top, 2)
                 }
             }
         }
@@ -799,5 +814,417 @@ extension ConversationMessage {
             : Date.FormatStyle.dateTime.month(.twoDigits).day(.twoDigits).hour().minute()
         style.timeZone = timeZone
         return date.formatted(style)
+    }
+}
+
+/// D6 / O21 超长输出默认折叠分类。
+enum ConversationOutputFoldingKind: Equatable {
+    /// 工具与命令输出：默认折叠阈值 20 行 / 2,000 字符。
+    case toolOutput
+    /// 思考与推理过程：默认折叠阈值 30 行。
+    case reasoning
+    /// 统一 diff / patch：单 hunk 阈值 40 行，multi-hunk 仅展示前 3 个 hunk。
+    case diff
+}
+
+struct ConversationFoldedOutput: Equatable {
+    let kind: ConversationOutputFoldingKind
+    let fullText: String
+    let collapsedText: String
+    let isFoldable: Bool
+    let totalLineCount: Int
+    let hiddenLineCount: Int
+    let hiddenCharacterCount: Int
+    let totalHunkCount: Int
+    let hiddenHunkCount: Int
+
+    func displayedText(isExpanded: Bool) -> String {
+        (isExpanded || !isFoldable) ? fullText : collapsedText
+    }
+}
+
+/// 严格遵循阿城定稿 O21 阈值的纯逻辑折叠策略（前缀裁剪，不做首尾拼贴）。
+enum ConversationOutputFoldingPolicy {
+    static let toolOutputMaxLines = 20
+    static let toolOutputMaxCharacters = 2_000
+    static let reasoningMaxLines = 30
+    static let hunkMaxLines = 40
+    static let multiHunkMaxVisibleCount = 3
+
+    static func kind(for message: ConversationMessage, text: String) -> ConversationOutputFoldingKind {
+        if message.kind == .reasoningSummary || message.activityPayload?.category == .thinking {
+            return .reasoning
+        }
+        if message.kind == .fileChangeSummary
+            || message.activityPayload?.category == .editFile
+            || containsUnifiedDiffHunk(text) {
+            return .diff
+        }
+        return .toolOutput
+    }
+
+    static func isDiffLanguage(_ language: String?) -> Bool {
+        guard let normalized = language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !normalized.isEmpty else {
+            return false
+        }
+        return normalized == "diff" || normalized == "patch" || normalized == "udiff"
+    }
+
+    static func isUnifiedDiffHunkHeader(_ line: Substring) -> Bool {
+        line.hasPrefix("@@ ") || (line.hasPrefix("@@") && line.dropFirst(2).contains("@@"))
+    }
+
+    static func containsUnifiedDiffHunk(_ text: String) -> Bool {
+        logicalLines(in: text).contains(where: isUnifiedDiffHunkHeader)
+    }
+
+    static func logicalLines(in text: String) -> [Substring] {
+        guard !text.isEmpty else { return [] }
+        let scalars = text.unicodeScalars
+        var end = scalars.endIndex
+        // 仅剥离末尾单个换行符（兼容 \r\n、\n、\r），保留正文中间所有空行。
+        if end > scalars.startIndex {
+            let lastIdx = scalars.index(before: end)
+            if scalars[lastIdx] == "\n" {
+                end = lastIdx
+                if end > scalars.startIndex {
+                    let prevIdx = scalars.index(before: end)
+                    if scalars[prevIdx] == "\r" {
+                        end = prevIdx
+                    }
+                }
+            } else if scalars[lastIdx] == "\r" {
+                end = lastIdx
+            }
+        }
+        guard end > scalars.startIndex else { return [] }
+
+        var lines: [Substring] = []
+        var lineStart = scalars.startIndex
+        var cursor = scalars.startIndex
+        while cursor < end {
+            let scalar = scalars[cursor]
+            if scalar == "\n" {
+                lines.append(text[lineStart..<cursor])
+                cursor = scalars.index(after: cursor)
+                lineStart = cursor
+            } else if scalar == "\r" {
+                lines.append(text[lineStart..<cursor])
+                let next = scalars.index(after: cursor)
+                if next < end, scalars[next] == "\n" {
+                    cursor = scalars.index(after: next)
+                } else {
+                    cursor = next
+                }
+                lineStart = cursor
+            } else {
+                cursor = scalars.index(after: cursor)
+            }
+        }
+        lines.append(text[lineStart..<end])
+        return lines
+    }
+
+    static func evaluate(_ text: String, kind: ConversationOutputFoldingKind) -> ConversationFoldedOutput {
+        switch kind {
+        case .toolOutput:
+            return evaluateToolOutput(text)
+        case .reasoning:
+            return evaluateReasoning(text)
+        case .diff:
+            return evaluateDiff(text)
+        }
+    }
+
+    private static func evaluateToolOutput(_ text: String) -> ConversationFoldedOutput {
+        let lines = logicalLines(in: text)
+        let totalLines = lines.count
+        let exceedsLines = totalLines > toolOutputMaxLines
+        let exceedsChars = text.count > toolOutputMaxCharacters
+        guard exceedsLines || exceedsChars else {
+            return ConversationFoldedOutput(
+                kind: .toolOutput,
+                fullText: text,
+                collapsedText: text,
+                isFoldable: false,
+                totalLineCount: totalLines,
+                hiddenLineCount: 0,
+                hiddenCharacterCount: 0,
+                totalHunkCount: 0,
+                hiddenHunkCount: 0
+            )
+        }
+        var preview = exceedsLines
+            ? lines.prefix(toolOutputMaxLines).joined(separator: "\n")
+            : text
+        if preview.count > toolOutputMaxCharacters {
+            preview = String(preview.prefix(toolOutputMaxCharacters))
+        }
+        let visibleLines = logicalLines(in: preview).count
+        return ConversationFoldedOutput(
+            kind: .toolOutput,
+            fullText: text,
+            collapsedText: preview,
+            isFoldable: true,
+            totalLineCount: totalLines,
+            hiddenLineCount: max(0, totalLines - visibleLines),
+            hiddenCharacterCount: max(0, text.count - preview.count),
+            totalHunkCount: 0,
+            hiddenHunkCount: 0
+        )
+    }
+
+    private static func evaluateReasoning(_ text: String) -> ConversationFoldedOutput {
+        let lines = logicalLines(in: text)
+        let totalLines = lines.count
+        guard totalLines > reasoningMaxLines else {
+            return ConversationFoldedOutput(
+                kind: .reasoning,
+                fullText: text,
+                collapsedText: text,
+                isFoldable: false,
+                totalLineCount: totalLines,
+                hiddenLineCount: 0,
+                hiddenCharacterCount: 0,
+                totalHunkCount: 0,
+                hiddenHunkCount: 0
+            )
+        }
+        let preview = lines.prefix(reasoningMaxLines).joined(separator: "\n")
+        return ConversationFoldedOutput(
+            kind: .reasoning,
+            fullText: text,
+            collapsedText: preview,
+            isFoldable: true,
+            totalLineCount: totalLines,
+            hiddenLineCount: totalLines - reasoningMaxLines,
+            hiddenCharacterCount: max(0, text.count - preview.count),
+            totalHunkCount: 0,
+            hiddenHunkCount: 0
+        )
+    }
+
+    private struct ParsedDiffHunk {
+        var leadingLines: [Substring]
+        let headerLine: Substring
+        var bodyLines: [Substring]
+    }
+
+    private static func evaluateDiff(_ text: String) -> ConversationFoldedOutput {
+        let lines = logicalLines(in: text)
+        let totalLines = lines.count
+        var preamble: [Substring] = []
+        var hunks: [ParsedDiffHunk] = []
+
+        for line in lines {
+            if isUnifiedDiffHunkHeader(line) {
+                var leading: [Substring] = []
+                if !hunks.isEmpty {
+                    leading = extractTrailingFileHeaderLines(from: &hunks[hunks.count - 1].bodyLines)
+                }
+                hunks.append(ParsedDiffHunk(leadingLines: leading, headerLine: line, bodyLines: []))
+            } else if hunks.isEmpty {
+                preamble.append(line)
+            } else {
+                hunks[hunks.count - 1].bodyLines.append(line)
+            }
+        }
+
+        // 无 @@ hunk 头的纯 diff 文本按单 hunk 40 行阈值处理。
+        if hunks.isEmpty {
+            guard totalLines > hunkMaxLines else {
+                return ConversationFoldedOutput(
+                    kind: .diff,
+                    fullText: text,
+                    collapsedText: text,
+                    isFoldable: false,
+                    totalLineCount: totalLines,
+                    hiddenLineCount: 0,
+                    hiddenCharacterCount: 0,
+                    totalHunkCount: 0,
+                    hiddenHunkCount: 0
+                )
+            }
+            let preview = lines.prefix(hunkMaxLines).joined(separator: "\n")
+            return ConversationFoldedOutput(
+                kind: .diff,
+                fullText: text,
+                collapsedText: preview,
+                isFoldable: true,
+                totalLineCount: totalLines,
+                hiddenLineCount: totalLines - hunkMaxLines,
+                hiddenCharacterCount: max(0, text.count - preview.count),
+                totalHunkCount: 0,
+                hiddenHunkCount: 0
+            )
+        }
+
+        let totalHunks = hunks.count
+        let visibleHunkCount = min(totalHunks, multiHunkMaxVisibleCount)
+        let hiddenHunks = max(0, totalHunks - visibleHunkCount)
+        var foldedAnyHunk = false
+        var hiddenLines = 0
+        var outputLines: [Substring] = preamble
+
+        for index in 0..<visibleHunkCount {
+            let hunk = hunks[index]
+            outputLines.append(contentsOf: hunk.leadingLines)
+            outputLines.append(hunk.headerLine)
+            if hunk.bodyLines.count > hunkMaxLines {
+                foldedAnyHunk = true
+                hiddenLines += hunk.bodyLines.count - hunkMaxLines
+                outputLines.append(contentsOf: hunk.bodyLines.prefix(hunkMaxLines))
+            } else {
+                outputLines.append(contentsOf: hunk.bodyLines)
+            }
+        }
+        for index in visibleHunkCount..<totalHunks {
+            hiddenLines += 1 + hunks[index].bodyLines.count
+        }
+
+        guard hiddenHunks > 0 || foldedAnyHunk else {
+            return ConversationFoldedOutput(
+                kind: .diff,
+                fullText: text,
+                collapsedText: text,
+                isFoldable: false,
+                totalLineCount: totalLines,
+                hiddenLineCount: 0,
+                hiddenCharacterCount: 0,
+                totalHunkCount: totalHunks,
+                hiddenHunkCount: 0
+            )
+        }
+
+        let collapsed = outputLines.joined(separator: "\n")
+        return ConversationFoldedOutput(
+            kind: .diff,
+            fullText: text,
+            collapsedText: collapsed,
+            isFoldable: true,
+            totalLineCount: totalLines,
+            hiddenLineCount: hiddenLines,
+            hiddenCharacterCount: max(0, text.count - collapsed.count),
+            totalHunkCount: totalHunks,
+            hiddenHunkCount: hiddenHunks
+        )
+    }
+
+    /// 剥离紧邻下一个 `@@` 前的文件头（含 `diff --git` / `---` / `+++` / 文件路径行），
+    /// 避免被错算进上一个 hunk 的正文行数，或在 multi-hunk 折叠时残留孤立文件头。
+    private static func extractTrailingFileHeaderLines(from previousBody: inout [Substring]) -> [Substring] {
+        var moved: [Substring] = []
+        var sawPlusHeader = false
+        while let tail = previousBody.last {
+            if tail.hasPrefix("+++ ") {
+                sawPlusHeader = true
+                moved.append(previousBody.removeLast())
+            } else if sawPlusHeader && tail.hasPrefix("--- ") {
+                moved.append(previousBody.removeLast())
+            } else if isUnambiguousFileHeaderLine(tail) {
+                moved.append(previousBody.removeLast())
+            } else {
+                break
+            }
+        }
+        if !moved.isEmpty, let separator = previousBody.last, separator.isEmpty {
+            moved.append(previousBody.removeLast())
+        }
+        return moved.reversed()
+    }
+
+    private static func isUnambiguousFileHeaderLine(_ line: Substring) -> Bool {
+        if line.isEmpty {
+            return false
+        }
+        if line.hasPrefix("diff --git ")
+            || line.hasPrefix("index ")
+            || line.hasPrefix("new file mode ")
+            || line.hasPrefix("deleted file mode ")
+            || line.hasPrefix("old mode ")
+            || line.hasPrefix("new mode ")
+            || line.hasPrefix("rename from ")
+            || line.hasPrefix("rename to ") {
+            return true
+        }
+        // 标准 unified diff 正文行以空格、+、- 或 \ 开头；其他非空行（如 fileChange 的文件路径头）属于下一文件头。
+        guard let first = line.first else { return false }
+        return first != " " && first != "+" && first != "-" && first != "\\"
+    }
+}
+
+struct ConversationFoldToggleButton: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    let isExpanded: Bool
+    let accessibilityIDPrefix: String
+    let toggle: () -> Void
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        Button(action: toggle) {
+            HStack(spacing: 4) {
+                Text(L10n.text(isExpanded ? "ui.show_less" : "ui.show_more"))
+                    .font(themeStore.uiFont(.caption, weight: .medium))
+                Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                    .font(themeStore.uiFont(.caption2, weight: .semibold))
+            }
+            .foregroundStyle(tokens.accentText)
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(isExpanded ? L10n.text("ui.expanded") : L10n.text("ui.collected"))
+        .accessibilityIdentifier("\(accessibilityIDPrefix).toggle")
+    }
+}
+
+struct ConversationFoldableOutputView: View {
+    let text: String
+    let kind: ConversationOutputFoldingKind
+    let font: Font
+    let foreground: Color
+    var italic: Bool = false
+    var selectable: Bool = false
+    var accessibilityIDPrefix: String = "conversation.foldableOutput"
+    @State private var isExpanded = false
+
+    var body: some View {
+        let folded = ConversationOutputFoldingPolicy.evaluate(text, kind: kind)
+        let displayed = folded.displayedText(isExpanded: isExpanded)
+        VStack(alignment: .leading, spacing: 4) {
+            outputText(displayed)
+
+            if folded.isFoldable {
+                ConversationFoldToggleButton(
+                    isExpanded: isExpanded,
+                    accessibilityIDPrefix: accessibilityIDPrefix
+                ) {
+                    isExpanded.toggle()
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func outputText(_ value: String) -> some View {
+        let base = Text(value)
+            .font(font)
+            .foregroundStyle(foreground)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        if italic {
+            if selectable {
+                base.italic().textSelection(.enabled)
+            } else {
+                base.italic()
+            }
+        } else if selectable {
+            base.textSelection(.enabled)
+        } else {
+            base
+        }
     }
 }

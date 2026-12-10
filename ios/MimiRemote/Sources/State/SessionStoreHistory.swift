@@ -1535,7 +1535,9 @@ extension SessionStore {
                 if !refreshed.isRunning {
                     clearForegroundActivity(sessionID: session.id)
                     clearRuntimeActivity(sessionID: session.id)
-                } else if !canControlSession(refreshed), connectedSessionID == refreshed.id {
+                } else if !canControlSession(refreshed),
+                          !refreshed.isHeldOnComputer,
+                          connectedSessionID == refreshed.id {
                     disconnectWebSocket()
                 }
                 if let recentOutput = response.recentOutput, !recentOutput.isEmpty {
@@ -1925,6 +1927,15 @@ extension SessionStore {
         return completion
     }
 
+    /// 仅观测：读取工作区首屏 cursor 链最近一次已提交成功结果的累计推进页数；
+    /// 优先使用独立非 `@Published` 字典（覆盖业务等价结果保留旧 completion 的分支）。
+    func observedAuthoritativeWorkspaceSessionFirstPageAdvancedPages(
+        for key: WorkspaceSessionFirstPageKey,
+        completion: WorkspaceSessionFirstPageCompletion
+    ) -> Int {
+        max(0, observedWorkspaceSessionFirstPageAdvancedPagesByKey[key] ?? completion.observedAdvancedPageCount)
+    }
+
     func recordWorkspaceSessionFirstPageCompletion(
         workspace: AgentWorkspace,
         page: SessionsPage,
@@ -1959,6 +1970,7 @@ extension SessionStore {
         let scannedSessionIDs = page.sessions.compactMap { session in
             seenSessionIDs.insert(session.id).inserted ? session.id : nil
         }
+        let resolvedObservedAdvancedPageCount = page.resolvedObservedAdvancedPageCount
         let existingCompletion = workspaceSessionFirstPageCompletionByKey[key]
         let completion: WorkspaceSessionFirstPageCompletion
         if let existingCompletion,
@@ -1980,9 +1992,15 @@ extension SessionStore {
                 completedAt: existingCompletion?.consistency == consistency
                     && existingCompletion?.isPresentationWindowComplete == presentationWindowComplete
                     ? existingCompletion?.completedAt ?? sessionListNow()
-                    : sessionListNow()
+                    : sessionListNow(),
+                observedAdvancedPageCount: resolvedObservedAdvancedPageCount
             )
         }
+        // 仅观测页数独立更新，即使业务等价复用旧 completion 也跟随本次成功结果，不触发 @Published 发布。
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+            $0.key.hostScope == hostScope
+        }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey[key] = resolvedObservedAdvancedPageCount
         // 旧 generation 的结论永远不能再次命中；一次性构造并比较新字典，避免 filter 和
         // 下标写入分别发布，且相同 completion 不应触发 WorkspaceRoot 的观察更新。
         var nextCompletions = workspaceSessionFirstPageCompletionByKey.filter {
@@ -2020,7 +2038,11 @@ extension SessionStore {
             // late-child 只改变 sticky ownership；沿用原权威链实际扫描过的 ID，
             // 续跑时会从 sessionsByID 读取最新身份并把被补认的 child 从 root 计数中减掉。
             scannedSessionIDs: existingCompletion.scannedSessionIDs,
-            completedAt: sessionListNow()
+            completedAt: sessionListNow(),
+            observedAdvancedPageCount: observedAuthoritativeWorkspaceSessionFirstPageAdvancedPages(
+                for: key,
+                completion: existingCompletion
+            )
         )
     }
 
@@ -2211,6 +2233,11 @@ extension SessionStore {
             hostScope: hostScope,
             runtimeProvider: runtimeProvider
         )
+        let completionKey = workspaceSessionFirstPageKey(
+            for: workspace,
+            hostScope: hostScope,
+            runtimeProvider: runtimeProvider
+        )
         let authoritativeProgress = consistency == .authoritative
             && !restartFromFirst
             && effectiveFillsPresentationWindow
@@ -2221,6 +2248,11 @@ extension SessionStore {
             )
             : nil
         let requestedCursor = authoritativeProgress?.continuationCursor
+        // 仅观测：与 requestedCursor 在同一段无 await 的状态读取中捕获，避免等待在途请求或限流冷却期间
+        // 被并发刷新推进/重启后，旧 waiter 用旧游标发出带新 pageIndex 的 RPC。
+        let priorObservedAdvancedPages = authoritativeProgress.map {
+            observedAuthoritativeWorkspaceSessionFirstPageAdvancedPages(for: completionKey, completion: $0)
+        } ?? 0
         let key = SessionListFirstPageRequestKey(
             profileID: hostScope.profileID,
             connectionGeneration: Int(truncatingIfNeeded: hostScope.generation),
@@ -2244,6 +2276,12 @@ extension SessionStore {
                     }
                     continue
                 }
+                // 在真正加入共享请求时即记录复用，确保共享请求失败、限流或取消时仍能准确对账。
+                WorkspaceSwipeSignpost.recordRefreshDelivery(
+                    workspaceID: workspace.id,
+                    runtime: key.runtimeProvider,
+                    delivery: .sharedInFlight
+                )
                 let page = try await inFlight.task.value
                 SessionListDiagnostics.completed(
                     source: source,
@@ -2346,6 +2384,12 @@ extension SessionStore {
                     && entry.key.limit >= key.limit
                     && (!effectiveFillsPresentationWindow || entry.value.fillsPresentationWindow)
             })?.value {
+                // 在真正加入更强共享请求时即记录复用，不因后续失败、限流或取消而丢失复用计数。
+                WorkspaceSwipeSignpost.recordRefreshDelivery(
+                    workspaceID: workspace.id,
+                    runtime: key.runtimeProvider,
+                    delivery: .largerInFlight
+                )
                 let page = try await largerInFlight.task.value
                 SessionListDiagnostics.completed(
                     source: source,
@@ -2370,7 +2414,9 @@ extension SessionStore {
                 ?? cachedSessionListEntry(
                     workspace: workspace,
                     runtimeProvider: runtimeProvider,
-                    minimumLimit: limit
+                    minimumLimit: limit,
+                    consistency: consistency,
+                    hostScope: hostScope
                 ),
            now.timeIntervalSince(cached.loadedAt) < sessionListFirstPageCacheTTL {
             SessionListDiagnostics.completed(
@@ -2379,6 +2425,11 @@ extension SessionStore {
                 delivery: .cache,
                 count: cached.page.sessions.count,
                 duration: sessionListNow().timeIntervalSince(requestStartedAt)
+            )
+            WorkspaceSwipeSignpost.recordRefreshDelivery(
+                workspaceID: workspace.id,
+                runtime: key.runtimeProvider,
+                delivery: .cache
             )
             return SessionListFirstPageResult(
                 page: cached.page,
@@ -2403,6 +2454,11 @@ extension SessionStore {
                     delivery: .staleCache,
                     count: stale.sessions.count,
                     duration: sessionListNow().timeIntervalSince(requestStartedAt)
+                )
+                WorkspaceSwipeSignpost.recordRefreshDelivery(
+                    workspaceID: workspace.id,
+                    runtime: key.runtimeProvider,
+                    delivery: .staleCache
                 )
                 return SessionListFirstPageResult(
                     page: stale,
@@ -2438,19 +2494,38 @@ extension SessionStore {
             ] = requestLineage
         }
         let traversalControl = SessionListFirstPageTraversalControl()
+        let firstPageRPCContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: workspace.id,
+            runtime: runtimeProvider,
+            mode: Self.resolvedObservedRPCMode(for: source),
+            pageIndex: priorObservedAdvancedPages
+        )
         let task = Task {
-            try await sessionListPageFillingPresentationWindow(
-                client: client,
-                workspace: workspace,
-                runtimeProvider: runtimeProvider,
-                cursor: requestedCursor,
-                limit: limit,
-                consistency: consistency,
-                source: source,
-                expectedHostScope: hostScope,
-                initialSessions: presentationSeedSessions,
-                fillsPresentationWindow: effectiveFillsPresentationWindow,
-                isRequestCurrent: { traversalControl.shouldContinue }
+            let batchPage = try await WorkspaceSwipeSignpost.$rpcContext.withValue(firstPageRPCContext) {
+                try await sessionListPageFillingPresentationWindow(
+                    client: client,
+                    workspace: workspace,
+                    runtimeProvider: runtimeProvider,
+                    cursor: requestedCursor,
+                    limit: limit,
+                    consistency: consistency,
+                    source: source,
+                    expectedHostScope: hostScope,
+                    initialSessions: presentationSeedSessions,
+                    fillsPresentationWindow: effectiveFillsPresentationWindow,
+                    isRequestCurrent: { traversalControl.shouldContinue }
+                )
+            }
+            guard priorObservedAdvancedPages > 0 else {
+                return batchPage
+            }
+            return SessionsPage(
+                sessions: batchPage.sessions,
+                nextCursor: batchPage.nextCursor,
+                hasMore: batchPage.hasMore,
+                listMeta: batchPage.listMeta,
+                rawSortEvidenceBySessionID: batchPage.rawSortEvidenceBySessionID,
+                observedAdvancedPageCount: priorObservedAdvancedPages &+ batchPage.resolvedObservedAdvancedPageCount
             )
         }
         sessionListFirstPageInFlightByKey[key] = SessionListFirstPageInFlight(
@@ -2486,6 +2561,11 @@ extension SessionStore {
                 delivery: .network,
                 count: page.sessions.count,
                 duration: sessionListNow().timeIntervalSince(requestStartedAt)
+            )
+            WorkspaceSwipeSignpost.recordRefreshDelivery(
+                workspaceID: workspace.id,
+                runtime: key.runtimeProvider,
+                delivery: .network
             )
             return SessionListFirstPageResult(
                 page: page,
@@ -2537,6 +2617,10 @@ extension SessionStore {
                 listableSessionIDs.insert(session.id)
             }
         }
+        // 延续上层传入的跨批次页索引（如单运行时「显示更多」与「全部」模式续页），避免每次重入都从第 0 页重新编号；
+        // `observedAdvancedPages` 仅在非 `.samePageRetry` 时递增，不改变业务 `pagesScanned`。
+        let basePageIndex = WorkspaceSwipeSignpost.rpcContext?.pageIndex ?? 0
+        var observedAdvancedPages = 0
         var pagesScanned = 0
         var lastPage = SessionsPage(sessions: [])
         var collectedRawSortEvidence: [SessionID: RawSortEvidence] = [:]
@@ -2545,7 +2629,15 @@ extension SessionStore {
         var stoppedOnSamePageRetry = false
 
         while true {
-            try Task.checkCancellation()
+            if Task.isCancelled {
+                WorkspaceSwipeSignpost.recordCancel(
+                    layer: .pageTask,
+                    workspaceID: workspace.id,
+                    runtime: runtimeProvider,
+                    cause: .cancelledBeforeSend
+                )
+                throw CancellationError()
+            }
             guard isCurrentWorkspaceIdentity(workspace, hostScope: expectedHostScope) else {
                 throw CancellationError()
             }
@@ -2563,15 +2655,31 @@ extension SessionStore {
             )
             let archiveSnapshot = archiveReconciliationSnapshot(consistency: consistency)
             let pageStartedAt = ProcessInfo.processInfo.systemUptime
-            let page = try await client.sessionsPage(
-                workspace: workspace,
-                runtimeProvider: runtimeProvider,
-                cursor: requestedCursor,
-                limit: rawPageLimit,
-                consistency: consistency
+            let pageContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                workspaceID: workspace.id,
+                runtime: runtimeProvider,
+                mode: Self.resolvedObservedRPCMode(for: source),
+                pageIndex: basePageIndex + observedAdvancedPages
             )
+            let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(pageContext) {
+                try await client.sessionsPage(
+                    workspace: workspace,
+                    runtimeProvider: runtimeProvider,
+                    cursor: requestedCursor,
+                    limit: rawPageLimit,
+                    consistency: consistency
+                )
+            }
             SessionListDiagnostics.refreshStage("page_received", startedAt: pageStartedAt, source: source)
-            try Task.checkCancellation()
+            if Task.isCancelled {
+                WorkspaceSwipeSignpost.recordCancel(
+                    layer: .pageTask,
+                    workspaceID: workspace.id,
+                    runtime: runtimeProvider,
+                    cause: .cancelledAfterResponse
+                )
+                throw CancellationError()
+            }
             guard isCurrentWorkspaceIdentity(workspace, hostScope: expectedHostScope),
                   isRequestCurrent?() != false else {
                 throw CancellationError()
@@ -2583,6 +2691,11 @@ extension SessionStore {
                 from: page.listMeta,
                 isControlledGlobal: false
             )
+            if case .samePageRetry = pageDisposition {
+                // 同页重试不推进观测页索引。
+            } else {
+                observedAdvancedPages += 1
+            }
             let pageIntegrity = SessionListMeta.resolvedIntegrity(
                 from: page.listMeta,
                 runtimeProvider: runtimeProvider,
@@ -2690,8 +2803,17 @@ extension SessionStore {
             nextCursor: hasMore ? lastPage.nextCursor : nil,
             hasMore: hasMore,
             listMeta: effectiveListMeta,
-            rawSortEvidenceBySessionID: collectedRawSortEvidence
+            rawSortEvidenceBySessionID: collectedRawSortEvidence,
+            observedAdvancedPageCount: observedAdvancedPages
         )
+    }
+
+    /// 仅观测：`.libraryIndex` 后台目录扫描在无上游 RPC 上下文时归入 `.background`，
+    /// 保留上游已显式传入的 `.single` / `.all` 模式。
+    private static func resolvedObservedRPCMode(
+        for source: SessionListRequestSource
+    ) -> WorkspaceSwipeSignpost.BrowseMode {
+        WorkspaceSwipeSignpost.rpcContext?.mode ?? (source == .libraryIndex ? .background : .single)
     }
 
     private static func listMetaIntegritySeverityRank(_ integrity: RuntimeSessionListIntegrity) -> Int {
@@ -2764,17 +2886,22 @@ extension SessionStore {
     func cachedSessionListEntry(
         workspace: AgentWorkspace,
         runtimeProvider: String,
-        minimumLimit: Int
+        minimumLimit: Int,
+        consistency: SessionListConsistency = .fastIndexed,
+        hostScope: HostScope? = nil
     ) -> SessionListFirstPageCacheEntry? {
-        sessionListFirstPageCacheByKey
+        let resolvedHostScope = hostScope ?? appStore.activeHostScope
+        let resolvedGeneration = Int(truncatingIfNeeded: resolvedHostScope.generation)
+        return sessionListFirstPageCacheByKey
             .filter { entry in
-                entry.key.profileID == appStore.activeHostScope.profileID
-                    && entry.key.connectionGeneration == appStore.connectionGeneration
+                entry.key.profileID == resolvedHostScope.profileID
+                    && entry.key.connectionGeneration == resolvedGeneration
                     && entry.key.workspaceID == workspace.id
                     && entry.key.workspacePath == workspace.path
                     && entry.key.runtimeProvider == runtimeProvider
                     && entry.key.cursor == nil
                     && entry.key.limit >= minimumLimit
+                    && (consistency != .authoritative || entry.key.consistency == .authoritative)
             }
             .max { $0.value.loadedAt < $1.value.loadedAt }?
             .value
@@ -3161,6 +3288,7 @@ extension SessionStore {
             // 别处持有的摘要和只读标记必须一起进工作区投影，否则输入框灰了却没有原因提示。
             claudeOwner: item.claudeOwner,
             writerHeldElsewhere: item.writerHeldElsewhere,
+            externalSyncState: item.externalSyncState,
             spawnedFromThreadID: item.spawnedFromThreadID,
             sessionOrigin: item.sessionOrigin,
             cwdMissing: item.cwdMissing,
@@ -3673,7 +3801,12 @@ extension SessionStore {
         setSidebarProjectsIfChanged(recentWorkspaces.map(\.project))
     }
 
-    func rebuildSessionIndexes() {
+    func rebuildSessionIndexes(trigger: String = "sessions_did_set") {
+        let rebuildToken = WorkspaceSwipeSignpost.beginIndexRebuild(
+            sessionCount: sessions.count,
+            trigger: trigger
+        )
+        defer { WorkspaceSwipeSignpost.end(rebuildToken) }
         var byID: [SessionID: AgentSession] = [:]
         var indexByID: [SessionID: Int] = [:]
         byID.reserveCapacity(sessions.count)

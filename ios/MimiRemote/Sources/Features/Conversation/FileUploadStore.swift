@@ -79,6 +79,13 @@ enum MobileFileUploadError: LocalizedError, Equatable {
 @MainActor
 final class FileUploadStore: ObservableObject {
     typealias Completion = @MainActor (UploadedFileAttachment, ComposerDraftScopeKey) -> Void
+    typealias UploadExecutor = @Sendable (
+        PreparedFileUpload,
+        String,
+        String,
+        String,
+        @escaping @Sendable (Double) -> Void
+    ) async throws -> FileUploadResponse
 
     @Published private(set) var jobs: [FileUploadJob] = []
 
@@ -90,14 +97,26 @@ final class FileUploadStore: ObservableObject {
         let idempotencyKey: String
         let completion: Completion
         var prepared: PreparedFileUpload?
+        var activeAttemptID: UInt64? = nil
     }
 
     private let session: URLSession
+    private let uploadExecutor: UploadExecutor
     private var contexts: [UUID: Context] = [:]
     private var tasks: [UUID: Task<Void, Never>] = [:]
+    private var nextAttemptID: UInt64 = 0
 
-    init(session: URLSession = .shared) {
+    init(session: URLSession = .shared, uploadExecutor: UploadExecutor? = nil) {
         self.session = session
+        self.uploadExecutor = uploadExecutor ?? { file, endpoint, token, idempotencyKey, progress in
+            try await FileUploadTransport(session: session).upload(
+                file: file,
+                endpoint: endpoint,
+                token: token,
+                idempotencyKey: idempotencyKey,
+                progress: progress
+            )
+        }
     }
 
     func start(
@@ -176,13 +195,22 @@ final class FileUploadStore: ObservableObject {
 
     private func run(id: UUID) {
         tasks[id]?.cancel()
+        nextAttemptID &+= 1
+        let attemptID = nextAttemptID
+        contexts[id]?.activeAttemptID = attemptID
         tasks[id] = Task { [weak self] in
-            await self?.perform(id: id)
+            await self?.perform(id: id, attemptID: attemptID)
         }
     }
 
-    private func perform(id: UUID) async {
-        guard var context = contexts[id] else {
+    private func ownsAttempt(id: UUID, attemptID: UInt64) -> Bool {
+        contexts[id]?.activeAttemptID == attemptID && tasks[id] != nil
+    }
+
+    private func perform(id: UUID, attemptID: UInt64) async {
+        guard ownsAttempt(id: id, attemptID: attemptID),
+              let context = contexts[id]
+        else {
             return
         }
         do {
@@ -191,14 +219,13 @@ final class FileUploadStore: ObservableObject {
                 prepared = existing
             } else {
                 prepared = try await FileAttachmentPreparer.prepare(selectedURL: context.sourceURL)
-                if Task.isCancelled {
+                if Task.isCancelled || !ownsAttempt(id: id, attemptID: attemptID) {
                     // 预处理可能在线程取消后才返回；此时 Context 已被清理，必须在这里
                     // 主动删除刚创建的私有 staging，不能依赖失败重试路径。
                     prepared.removeStagingFiles()
                     throw CancellationError()
                 }
-                context.prepared = prepared
-                contexts[id] = context
+                contexts[id]?.prepared = prepared
             }
             updateJob(id: id) {
                 $0.fileName = prepared.name
@@ -206,20 +233,28 @@ final class FileUploadStore: ObservableObject {
                 $0.progress = 0
             }
 
-            let response = try await FileUploadTransport(session: session).upload(
-                file: prepared,
-                endpoint: context.endpoint,
-                token: context.token,
-                idempotencyKey: context.idempotencyKey
+            let response = try await uploadExecutor(
+                prepared,
+                context.endpoint,
+                context.token,
+                context.idempotencyKey
             ) { [weak self] progress in
                 Task { @MainActor in
-                    self?.updateJob(id: id) {
-                        $0.phase = .uploading
+                    guard let self, self.ownsAttempt(id: id, attemptID: attemptID) else {
+                        return
+                    }
+                    self.updateJob(id: id) {
+                        guard $0.phase == .uploading else {
+                            return
+                        }
                         $0.progress = min(max(progress, 0), 1)
                     }
                 }
             }
             try Task.checkCancellation()
+            guard ownsAttempt(id: id, attemptID: attemptID) else {
+                return
+            }
             let attachment = UploadedFileAttachment(
                 uploadID: response.uploadID,
                 name: response.name,
@@ -238,13 +273,14 @@ final class FileUploadStore: ObservableObject {
             tasks.removeValue(forKey: id)
             jobs.removeAll { $0.id == id }
         } catch {
-            guard contexts[id] != nil else {
+            guard ownsAttempt(id: id, attemptID: attemptID) else {
                 return
             }
             if error is CancellationError || (error as? URLError)?.code == .cancelled {
                 cancel(id: id)
                 return
             }
+            contexts[id]?.activeAttemptID = nil
             tasks.removeValue(forKey: id)
             let failure = Self.uploadFailure(for: error)
             updateJob(id: id) {

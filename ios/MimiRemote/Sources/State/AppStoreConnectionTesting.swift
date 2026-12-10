@@ -266,4 +266,10 @@ struct ConnectionProbeScope: Equatable {
     @MainActor func canVerify(_ store: AppStore) -> Bool {
         self == Self(store) && !store.isCredentialMemorySuspended && store.connectionTermination == nil
     }
+
+    @MainActor func canVerifyAfterRouteChange(_ store: AppStore) -> Bool {
+        let current = Self(store)
+        return host == current.host && credentialGeneration == current.credentialGeneration
+            && tokenFingerprint == current.tokenFingerprint && current.canVerify(store)
+    }
 }

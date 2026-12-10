@@ -68,6 +68,23 @@ struct WorkspaceMergedSessionEngine: Equatable {
         var hasLoadedAnyPage: Bool = false
         var nextStreamOrdinal: Int = 0
         var rpcCount: Int = 0
+        /// 仅观测：下一次真正翻页的 0-based 页索引（`.samePageRetry` 不递增，不改 `rpcCount` 业务语义，也不参与业务判等）。
+        var observedPageIndex: Int = 0
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.runtime == rhs.runtime
+                && lhs.status == rhs.status
+                && lhs.rawEntries == rhs.rawEntries
+                && lhs.nextCursor == rhs.nextCursor
+                && lhs.hasMore == rhs.hasMore
+                && lhs.integrity == rhs.integrity
+                && lhs.everDegradedInChain == rhs.everDegradedInChain
+                && lhs.verifiedTailBoundMs == rhs.verifiedTailBoundMs
+                && lhs.orderViolated == rhs.orderViolated
+                && lhs.hasLoadedAnyPage == rhs.hasLoadedAnyPage
+                && lhs.nextStreamOrdinal == rhs.nextStreamOrdinal
+                && lhs.rpcCount == rhs.rpcCount
+        }
 
         var isHealthyForStrictPrefix: Bool {
             integrity == .trusted && !everDegradedInChain && !orderViolated
@@ -309,11 +326,13 @@ struct WorkspaceMergedSessionEngine: Equatable {
         }
 
         // 4) 按推进语义更新水位线、倒挂检测与耗尽状态（P1-3d）。
+        let previousCursor = stream.nextCursor
         stream.hasLoadedAnyPage = true
         stream.nextCursor = page.nextCursor
 
         switch disposition {
         case .advance:
+            stream.observedPageIndex &+= page.observedAdvancedPageCount.map { max(0, $0) } ?? 1
             if pageIntegrity.isTrusted && !stream.everDegradedInChain {
                 // 仅信任且未降级的推进页可检测跨页倒挂并推进水位线。
                 if let prevTail = stream.verifiedTailBoundMs,
@@ -332,12 +351,19 @@ struct WorkspaceMergedSessionEngine: Equatable {
             stream.status = stream.hasMore ? .ready : .exhausted
 
         case .samePageRetry:
-            // 同页重试：保留预览、水位不变、不判倒挂、不判耗尽，保留重试游标。
+            // 同页重试：保留预览、水位不变、不判倒挂、不判耗尽，保留重试游标；
+            // 单页重试不递增；若复用的是先推进多页后遇到同页重试的聚合结果，保留此前已推进页数。
+            if let observed = page.observedAdvancedPageCount {
+                stream.observedPageIndex &+= max(0, observed)
+            }
             stream.hasMore = page.nextCursor != nil
             stream.status = stream.hasMore ? .ready : .exhausted
 
         case .unverifiedGlobalDisposition:
             // P1-3d 五项不变量：保留预览、水位不变、不判倒挂、不判可信耗尽、禁撤权。
+            if page.hasMore, let nextCursor = page.nextCursor, nextCursor != previousCursor {
+                stream.observedPageIndex &+= page.observedAdvancedPageCount.map { max(0, $0) } ?? 1
+            }
             stream.hasMore = page.hasMore && page.nextCursor != nil
             stream.status = .ready
         }

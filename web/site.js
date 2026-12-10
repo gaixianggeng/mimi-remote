@@ -209,6 +209,27 @@
   var lang  = root.getAttribute("data-lang") === "zh" ? "zh" : "en";
   var theme = root.getAttribute("data-theme") === "dark" ? "dark" : "light";
   var metaDescription = document.querySelector('meta[name="description"]');
+  var queryMatch = /[?&]lang=(en|zh)\b/.exec(location.search);
+  var explicitQueryLang = queryMatch ? queryMatch[1] : null;
+
+  /* 仅当通过 ?lang= 访问时透传到站内法律页；手动切换语言后同步 URL 中的 ?lang=，避免刷新回退。 */
+  function syncPreservedLinks(activeQueryLang) {
+    each("a[data-base-href]", function (link) {
+      var base = link.getAttribute("data-base-href");
+      link.setAttribute("href", activeQueryLang ? base + "?lang=" + activeQueryLang : base);
+    });
+  }
+  function syncQueryLang(next) {
+    if (!explicitQueryLang || !window.history || !history.replaceState) return;
+    var search = "?lang=" + next;
+    if (typeof URLSearchParams === "function") {
+      var params = new URLSearchParams(location.search);
+      params.set("lang", next);
+      search = "?" + params.toString();
+    }
+    history.replaceState(null, "", location.pathname + search + location.hash);
+    explicitQueryLang = next;
+  }
 
   function each(selector, fn) {
     Array.prototype.forEach.call(document.querySelectorAll(selector), fn);
@@ -230,6 +251,7 @@
     each("[data-i18n-alt]", function (el) { EN[el.getAttribute("data-i18n-alt")] = el.getAttribute("alt"); });
     each("[data-i18n-label]", function (el) { EN[el.getAttribute("data-i18n-label")] = el.getAttribute("aria-label"); });
     each("[data-href-zh]", function (el) { el.setAttribute("data-href-en", el.getAttribute("href")); });
+    each("a[data-preserve-lang]", function (el) { el.setAttribute("data-base-href", el.getAttribute("href")); });
   }
 
   function applyLang(next, remember) {
@@ -263,7 +285,11 @@
 
     labelThemeToggles();
     paintShots();
-    if (remember) store(LANG_KEY, lang);
+    if (remember) {
+      store(LANG_KEY, lang);
+      syncQueryLang(lang);
+    }
+    syncPreservedLinks(explicitQueryLang);
   }
 
   /* ------------------------------------------------------- 2. appearance */

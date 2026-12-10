@@ -9,6 +9,7 @@ struct ConversationTimelineView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.defaultMinListRowHeight) private var defaultMinListRowHeight
     @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
+    @Environment(\.phoneConversationDetailIsActive) private var isPhoneDetailActive
     @Environment(\.locale) private var locale
     @Environment(\.calendar) private var calendar
     let layout: ConversationLayout
@@ -23,6 +24,7 @@ struct ConversationTimelineView: View {
     @State private var timelineItemCache = ConversationTimelineItemCache()
     @State private var presentedSnapshot = ConversationTimelineSnapshot.empty
     @State private var scrollController = ConversationTimelineScrollController()
+    @State private var frozenRowContextBox = ConversationTimelineFrozenRowContextBox()
     @State private var timestampFormattingGeneration = 0
     @Environment(\.conversationDetailedTranscript) private var detailedTranscript
 
@@ -55,66 +57,100 @@ struct ConversationTimelineView: View {
         let tokens = themeStore.tokens(for: colorScheme)
         let source = conversationStore.timelineSource(for: displayedSessionID ?? "__none__")
         let scope = source.scope
-        let displayedSession = displayedSessionID.flatMap { sessionStore.sessionsByID[$0] }
+        let isDetailActive = isPhoneDetailActive
+        let displayedSession = isDetailActive ? displayedSessionID.flatMap { sessionStore.sessionsByID[$0] } : nil
         let timelineProvider = ConversationTimelineProvider(
             runtimeProvider: displayedSession?.runtimeProvider ?? displayedSession?.source
         )
         // body 只读来源与已发布列表；投影、时间分隔、旧位置捕获和发布在同一个 onChange 中完成。
-        let timelineSnapshot = presentedSnapshot.scope == scope ? presentedSnapshot : .empty
+        // 处于后台非活跃 Tab 时冻结已发布快照与行输入，避免后台流式持续触发 Markdown 解析与 TextKit 排版。
+        let timelineSnapshot = ConversationTimelineForegroundGate.displayedSnapshot(
+            presented: presentedSnapshot,
+            currentScope: scope,
+            isActive: isDetailActive
+        )
+        let renderedScope = ConversationTimelineForegroundGate.renderedScope(
+            presented: presentedSnapshot,
+            currentScope: scope,
+            isActive: isDetailActive
+        )
         let timelineItems = timelineSnapshot.rows
         let timestampSeparators = timelineSnapshot.timestampSeparators
         let timelineListIdentity = ConversationTimelineListIdentity(
-            scope: scope,
+            scope: renderedScope,
             hasTimelineContent: !timelineItems.isEmpty,
             presentationGeneration: scrollController.epoch
         )
         let isTimelineReadable = timelineItems.isEmpty || scrollController.isReadable
-        let activeUserDeliveryMessageID = Self.activeUserDeliveryMessageID(in: source.messages)
-        let crossSessionOriginMessageID = Self.crossSessionOriginMessageID(
-            session: displayedSession,
-            messages: source.messages
-        )
-        let isHistoryLoading = sessionStore.isShowingHistoryLoading(sessionID: displayedSessionID)
-        let liveStatus = displayedSessionID.flatMap { sessionID -> ConversationLiveStatus? in
-            guard let session = displayedSession else { return nil }
-            return ConversationLiveStatus.make(
-                session: session,
-                messages: source.messages,
-                foregroundActivity: sessionStore.foregroundActivity(for: sessionID),
-                runtimeActivity: sessionStore.runtimeActivitySnapshot(for: sessionID),
-                tokenCounter: sessionStore.turnOutputTokensBySessionID[sessionID],
-                readiness: sessionStore.conversationReadiness(for: session)
+        let activeTurn: ConversationTimelineActiveTurn?
+        let rowContext: ConversationTimelineFrozenRowContext
+        let tailStatus: ConversationLiveStatusRow.Content?
+        let incomingIdentity: ConversationTimelineSnapshotIdentity
+        if isDetailActive {
+            let activeUserDeliveryMessageID = Self.activeUserDeliveryMessageID(in: source.messages)
+            let crossSessionOriginMessageID = Self.crossSessionOriginMessageID(
+                session: displayedSession,
+                messages: source.messages
             )
+            let isHistoryLoading = sessionStore.isShowingHistoryLoading(sessionID: displayedSessionID)
+            let liveStatus = displayedSessionID.flatMap { sessionID -> ConversationLiveStatus? in
+                guard let session = displayedSession else { return nil }
+                return ConversationLiveStatus.make(
+                    session: session,
+                    messages: source.messages,
+                    foregroundActivity: sessionStore.foregroundActivity(for: sessionID),
+                    runtimeActivity: sessionStore.runtimeActivitySnapshot(for: sessionID),
+                    tokenCounter: sessionStore.turnOutputTokensBySessionID[sessionID],
+                    readiness: sessionStore.conversationReadiness(for: session)
+                )
+            }
+            activeTurn = liveStatus.map { _ in ConversationTimelineActiveTurn(id: displayedSession?.activeTurnID) }
+            let effectiveTimestampLocale = ConversationTimestampSeparatorPolicy.effectiveLocale(
+                appLocale: locale
+            )
+            incomingIdentity = ConversationTimelineForegroundGate.snapshotIdentity(
+                isActive: true,
+                input: ConversationTimelinePresentationInput(
+                    scope: scope,
+                    revision: source.revision,
+                    isInteracting: scrollController.isInteracting,
+                    provider: timelineProvider,
+                    showsDetailedTranscript: showsDetailedTranscript,
+                    expandedProcessMessageIDs: expandedProcessMessageIDs,
+                    collapsedProcessMessageIDs: collapsedProcessMessageIDs,
+                    activeTurn: activeTurn,
+                    timestampFormattingGeneration: timestampFormattingGeneration,
+                    localeIdentifier: effectiveTimestampLocale.identifier,
+                    hourCycle: effectiveTimestampLocale.hourCycle,
+                    calendarIdentifier: calendar.identifier,
+                    timeZoneIdentifier: calendar.timeZone.identifier
+                )
+            )
+            let isLoadingEarlierHistory = sessionStore.isLoadingEarlierHistory(sessionID: displayedSessionID)
+            let shouldShowInlineHistoryLoading = Self.shouldShowInlineHistoryLoading(
+                timelineItemsAreEmpty: timelineItems.isEmpty,
+                isHistoryLoading: isHistoryLoading,
+                isLoadingEarlierHistory: isLoadingEarlierHistory,
+                hasHistorySavingsNotice: explicitSessionID == nil && sessionStore.selectedHistorySavingsNotice != nil,
+                liveStatusReadiness: liveStatus?.readiness
+            )
+            tailStatus = liveStatus.map { .live($0) }
+                ?? (shouldShowInlineHistoryLoading ? .historyLoading : nil)
+            rowContext = ConversationTimelineFrozenRowContext(
+                provider: timelineProvider,
+                activeUserDeliveryMessageID: activeUserDeliveryMessageID,
+                crossSessionOriginMessageID: crossSessionOriginMessageID,
+                skills: sessionStore.capabilityList?.skills ?? [],
+                isHistoryLoading: isHistoryLoading,
+                canLoadEarlierHistory: sessionStore.canLoadEarlierHistory(sessionID: displayedSessionID)
+            )
+            frozenRowContextBox.lastActive = rowContext
+        } else {
+            activeTurn = nil
+            rowContext = frozenRowContextBox.lastActive
+            tailStatus = nil
+            incomingIdentity = .suspended
         }
-        let activeTurn = liveStatus.map { _ in ConversationTimelineActiveTurn(id: displayedSession?.activeTurnID) }
-        let effectiveTimestampLocale = ConversationTimestampSeparatorPolicy.effectiveLocale(
-            appLocale: locale
-        )
-        let incomingIdentity = ConversationTimelineSnapshotIdentity(
-            scope: scope,
-            revision: source.revision,
-            isInteracting: scrollController.isInteracting,
-            provider: timelineProvider,
-            showsDetailedTranscript: showsDetailedTranscript,
-            expandedProcessMessageIDs: expandedProcessMessageIDs,
-            collapsedProcessMessageIDs: collapsedProcessMessageIDs,
-            activeTurn: activeTurn,
-            timestampFormattingGeneration: timestampFormattingGeneration,
-            localeIdentifier: effectiveTimestampLocale.identifier,
-            hourCycle: effectiveTimestampLocale.hourCycle,
-            calendarIdentifier: calendar.identifier,
-            timeZoneIdentifier: calendar.timeZone.identifier
-        )
-        let isLoadingEarlierHistory = sessionStore.isLoadingEarlierHistory(sessionID: displayedSessionID)
-        let shouldShowInlineHistoryLoading = Self.shouldShowInlineHistoryLoading(
-            timelineItemsAreEmpty: timelineItems.isEmpty,
-            isHistoryLoading: isHistoryLoading,
-            isLoadingEarlierHistory: isLoadingEarlierHistory,
-            hasHistorySavingsNotice: explicitSessionID == nil && sessionStore.selectedHistorySavingsNotice != nil,
-            liveStatusReadiness: liveStatus?.readiness
-        )
-        let tailStatus: ConversationLiveStatusRow.Content? = liveStatus.map { .live($0) }
-            ?? (shouldShowInlineHistoryLoading ? .historyLoading : nil)
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 // 用 List 替代 ScrollView + LazyVStack：行高是真实测量值、
@@ -123,14 +159,14 @@ struct ConversationTimelineView: View {
                 List {
                     Section {
                         if timelineItems.isEmpty {
-                            timelineEmptyState(isHistoryLoading: isHistoryLoading)
+                            timelineEmptyState(isHistoryLoading: rowContext.isHistoryLoading)
                                 .padding(.top, 80)
                                 .frame(maxWidth: .infinity)
                                 .listRowSeparator(.hidden)
                                 .listRowInsets(layout.messageRowInsets)
                                 .listRowBackground(Color.clear)
                         } else {
-                            if sessionStore.canLoadEarlierHistory(sessionID: displayedSessionID) {
+                            if rowContext.canLoadEarlierHistory {
                                 loadEarlierRow
                                     .frame(minHeight: systemMinimumRowContentHeight(insets: layout.messageRowInsets))
                                     .listRowSeparator(.hidden)
@@ -140,9 +176,10 @@ struct ConversationTimelineView: View {
                             ForEach(timelineItems) { item in
                                 timelineListRow(
                                     item,
-                                    provider: timelineProvider,
-                                    activeUserDeliveryMessageID: activeUserDeliveryMessageID,
-                                    crossSessionOriginMessageID: crossSessionOriginMessageID,
+                                    provider: rowContext.provider,
+                                    activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
+                                    crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
+                                    skills: rowContext.skills,
                                     timestampSeparator: timestampSeparators[item.id],
                                     tokens: tokens
                                 )
@@ -252,12 +289,18 @@ struct ConversationTimelineView: View {
                 }
             }
             .onChange(of: incomingIdentity, initial: true) { _, _ in
+                guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
+                    return
+                }
                 publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
             }
             .onChange(of: timelineListIdentity, initial: true) { _, identity in
                 connectScrollCommands(proxy: proxy, epoch: identity.presentationGeneration)
             }
             .onAppear {
+                guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
+                    return
+                }
                 publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
             }
             .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
@@ -284,6 +327,7 @@ struct ConversationTimelineView: View {
         provider: ConversationTimelineProvider,
         activeUserDeliveryMessageID: UUID?,
         crossSessionOriginMessageID: UUID?,
+        skills: [SkillCapability],
         timestampSeparator: String?,
         tokens: ThemeTokens
     ) -> some View {
@@ -302,7 +346,8 @@ struct ConversationTimelineView: View {
                         item,
                         provider: provider,
                         activeUserDeliveryMessageID: activeUserDeliveryMessageID,
-                        crossSessionOriginMessageID: crossSessionOriginMessageID
+                        crossSessionOriginMessageID: crossSessionOriginMessageID,
+                        skills: skills
                     )
                 }
             } else {
@@ -310,7 +355,8 @@ struct ConversationTimelineView: View {
                     item,
                     provider: provider,
                     activeUserDeliveryMessageID: activeUserDeliveryMessageID,
-                    crossSessionOriginMessageID: crossSessionOriginMessageID
+                    crossSessionOriginMessageID: crossSessionOriginMessageID,
+                    skills: skills
                 )
             }
         }
@@ -344,7 +390,8 @@ struct ConversationTimelineView: View {
         _ item: ConversationTimelineItem,
         provider: ConversationTimelineProvider,
         activeUserDeliveryMessageID: UUID?,
-        crossSessionOriginMessageID: UUID?
+        crossSessionOriginMessageID: UUID?,
+        skills: [SkillCapability]
     ) -> some View {
         switch item {
         case .message(let message) where message.activityPayload?.asyncQuestion != nil:
@@ -374,7 +421,7 @@ struct ConversationTimelineView: View {
                 layout: layout,
                 showsActiveDeliveryStatus: message.id == activeUserDeliveryMessageID,
                 showsCrossSessionOrigin: message.id == crossSessionOriginMessageID,
-                skills: sessionStore.capabilityList?.skills ?? [],
+                skills: skills,
                 retry: { message in
                     Task { await sessionStore.retryFailedUserMessage(message) }
                 },
@@ -725,6 +772,9 @@ struct ConversationTimelineView: View {
         provider: ConversationTimelineProvider,
         activeTurn: ConversationTimelineActiveTurn?
     ) {
+        guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
+            return
+        }
         HostSwitchSignpost.begin(
             "conversation_timeline_projection",
             metadata: "messages=\(source.messages.count) revision=\(source.revision) interacting=\(scrollController.isInteracting)"
@@ -841,7 +891,7 @@ private struct ConversationTimelineListIdentity: Hashable {
     let presentationGeneration: Int
 }
 
-private struct ConversationTimelineSnapshotIdentity: Equatable {
+struct ConversationTimelinePresentationInput: Equatable {
     let scope: ScopedSessionID
     let revision: UInt64
     let isInteracting: Bool
@@ -855,6 +905,57 @@ private struct ConversationTimelineSnapshotIdentity: Equatable {
     let hourCycle: Locale.HourCycle
     let calendarIdentifier: Calendar.Identifier
     let timeZoneIdentifier: String
+}
+
+enum ConversationTimelineSnapshotIdentity: Equatable {
+    case suspended
+    case active(ConversationTimelinePresentationInput)
+}
+
+struct ConversationTimelineFrozenRowContext: Equatable {
+    var provider: ConversationTimelineProvider = .codex
+    var activeUserDeliveryMessageID: UUID? = nil
+    var crossSessionOriginMessageID: UUID? = nil
+    var skills: [SkillCapability] = []
+    var isHistoryLoading = false
+    var canLoadEarlierHistory = false
+}
+
+private final class ConversationTimelineFrozenRowContextBox {
+    var lastActive = ConversationTimelineFrozenRowContext()
+}
+
+/// 控制后台非活跃 Tab 下的时间线快照冻结与切回前台即时同步 flush。
+enum ConversationTimelineForegroundGate {
+    static func snapshotIdentity(
+        isActive: Bool,
+        input: @autoclosure () -> ConversationTimelinePresentationInput
+    ) -> ConversationTimelineSnapshotIdentity {
+        guard isActive else { return .suspended }
+        return .active(input())
+    }
+
+    static func shouldPublishSnapshot(isActive: Bool) -> Bool {
+        isActive
+    }
+
+    static func displayedSnapshot(
+        presented: ConversationTimelineSnapshot,
+        currentScope: ScopedSessionID,
+        isActive: Bool
+    ) -> ConversationTimelineSnapshot {
+        guard isActive else { return presented }
+        return presented.scope == currentScope ? presented : .empty
+    }
+
+    static func renderedScope(
+        presented: ConversationTimelineSnapshot,
+        currentScope: ScopedSessionID,
+        isActive: Bool
+    ) -> ScopedSessionID {
+        guard !isActive else { return currentScope }
+        return presented.scope ?? currentScope
+    }
 }
 
 struct ConversationHistoryAnchorGeometryModifier: ViewModifier {

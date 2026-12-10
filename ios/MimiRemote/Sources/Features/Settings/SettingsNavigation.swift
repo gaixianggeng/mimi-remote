@@ -16,8 +16,9 @@ extension EnvironmentValues {
 struct DeviceConnectionPresentation {
     let status: ConnectionStatus
     let title: String
-    let terminalExplanation: String?
+    let blockingDiagnosis: ConnectionFailureDiagnosis?
 
+    var terminalExplanation: String? { blockingDiagnosis?.summary }
     var isConnecting: Bool { status == .testing }
     var pendingRouteTitle: String? { isConnecting ? L10n.text("ui.waiting") : nil }
 
@@ -26,14 +27,19 @@ struct DeviceConnectionPresentation {
         if let termination = appStore.connectionTermination ?? sessionStore.connectionTermination {
             status = .failed(termination.message)
             title = termination.title
-            terminalExplanation = termination.message
+            blockingDiagnosis = ConnectionFailureDiagnosis(summary: termination.message, steps: [])
         } else if sessionStore.isNetworkUnavailable {
-            let message = L10n.text("ui.error_offline")
-            status = .failed(message)
+            let diagnosis = ConnectionFailureGuidance.diagnosis(
+                from: L10n.text("ui.error_offline"),
+                route: appStore.activeConnectionProfile?.connectionRoute,
+                tailcatExperimentEnabled: appStore.isTailcatExperimentModeEnabled,
+                networkEnvironment: TailcatNetworkEnvironment(kind: .none, vpnOrProxyActive: false)
+            )
+            status = .failed(diagnosis.summary)
             title = L10n.text("ui.offline")
-            terminalExplanation = message
+            blockingDiagnosis = diagnosis
         } else {
-            terminalExplanation = nil
+            blockingDiagnosis = nil
             let hasSavedHost = appStore.activeConnectionProfile != nil
             if hasSavedHost && phase == .restoringRoute {
                 // 后台之前的 .connected 对本次恢复还不是证据。
@@ -231,6 +237,7 @@ final class ConnectionSettingsDraft: ObservableObject {
     @Published private(set) var activeRouteProbeID: UUID?
     var isProbingRoute: Bool { activeRouteProbeID != nil }
     private var routeProbeTask: Task<Void, Never>?
+    private var manualRouteProbeScope: ConnectionProbeScope?
     var measuredRouteGeneration: Int?
     var measuredStatusRevision: UInt64?
     @Published var tailcatRouteProbe: TailcatPathDiagnostic?
@@ -247,9 +254,12 @@ final class ConnectionSettingsDraft: ObservableObject {
     /// 新请求排在旧操作后；被更近请求取代的等待者不会再发起测量。
     func runRouteProbe(
         appStore: AppStore,
+        manual: Bool = false,
         measure: @escaping @MainActor () async -> DeviceRouteMeasurement?
     ) async {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, manual || manualRouteProbeScope?.canVerifyAfterRouteChange(appStore) != true else {
+            return
+        }
         let scope = ConnectionProbeScope(appStore)
         let id = UUID()
         let previous = routeProbeTask
@@ -258,17 +268,27 @@ final class ConnectionSettingsDraft: ObservableObject {
             await previous?.value
             guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return }
             let revision = appStore.connectionStatusRevision
-            guard let measurement = await measure(), !Task.isCancelled,
-                  scope == ConnectionProbeScope(appStore) else { return }
+            guard let measurement = await measure(), !Task.isCancelled else { return }
+            let measuredScope: ConnectionProbeScope
+            let measuredRevision: UInt64
             switch measurement {
-            case .tailcat(let result): tailcatRouteProbe = result
-            case .fallback(let result): fallbackRouteProbe = result
+            case .tailcat(let result):
+                guard let resultScope = result.scope, resultScope == ConnectionProbeScope(appStore) else { return }
+                measuredScope = resultScope
+                measuredRevision = result.statusRevision ?? revision
+                tailcatRouteProbe = result.diagnostic
+            case .fallback(let result):
+                guard scope == ConnectionProbeScope(appStore) else { return }
+                measuredScope = scope
+                measuredRevision = revision
+                fallbackRouteProbe = result
             }
             routeProbeProfileID = appStore.activeConnectionProfileID
-            measuredRouteGeneration = scope.routeGeneration
-            measuredStatusRevision = revision
+            measuredRouteGeneration = measuredScope.routeGeneration
+            measuredStatusRevision = measuredRevision
         }
         routeProbeTask = task
+        manualRouteProbeScope = manual ? scope : nil
         activeRouteProbeID = id
         await withTaskCancellationHandler {
             await task.value
@@ -277,6 +297,7 @@ final class ConnectionSettingsDraft: ObservableObject {
         }
         if activeRouteProbeID == id {
             routeProbeTask = nil
+            manualRouteProbeScope = nil
             activeRouteProbeID = nil
         }
     }
@@ -366,15 +387,9 @@ struct SettingsDestinationView: View {
     @AppStorage(VoiceInputProvider.storageKey) private var voiceInputProviderRawValue = VoiceInputProvider.resolved(rawValue: nil).rawValue
     @AppStorage(ComposerPermissionMode.defaultStorageKey) private var defaultPermissionModeID = ComposerPermissionMode.defaultMode.rawValue
 
-    /// 顶部 Tab 条只在 Tab 根页出现，push 出来的详情页藏掉它。
-    ///
-    /// 不藏的话，详情页顶部同时存在 Tab 条和导航栏，两者是否共用同一条 54pt 中心线
-    /// 由系统在 TabView 首次布局时定下：冷启动是共用的，一旦经历「紧凑 → 宽屏 → 紧凑」
-    /// 就会改成上下叠放，导航栏整体下移一整条 Tab 条的高度（实测 64pt）且不再复位，
-    /// 看起来像返回键和标题自己往下掉。详情页本来也不需要就地切 Tab。
-    ///
-    /// 只针对顶部 Tab（iPad 紧凑宽度）。iPhone 的底部 Tab 条不参与顶部布局，
-    /// 没有这个问题，继续保留；宽屏没有 TabView，这个修饰符本身是空操作。
+    /// 紧凑 iPad 使用底部独立 Tab 栏时，系统顶部 Tab 栏在根页与二级页都保持隐藏；
+    /// 否则从二级页 pop 回根页时，UIKit 会按根页默认的 `.automatic` 重新把系统顶栏显出来。
+    /// iPhone 与使用系统底栏的旧版 iPadOS 紧凑宽度继续保持 `.automatic`；宽屏无 TabView，空操作。
     private var hidesTopTabBar: Bool {
         hasCompactTabBar && !hasBottomTabBar
     }
@@ -446,12 +461,18 @@ struct SettingsDestinationView: View {
 
 /// Tab 与宽屏详情共享同一份设置路径和扫码状态，页面只根据入口调整标题和返回行为。
 struct WorkbenchSettingsPage: View {
+    @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @ObservedObject var navigation: SettingsNavigationState
     @ObservedObject var qrScannerPresentation: ConnectionQRCodeScannerPresentation
     let tab: CompactWorkbenchTab
     let usesCompactNavigation: Bool
     let onOpenDevices: () -> Void
     let onReturnToMe: () -> Void
+
+    private var hidesTopTabBar: Bool {
+        hasCompactTabBar && !hasBottomTabBar
+    }
 
     var body: some View {
         Group {
@@ -462,6 +483,7 @@ struct WorkbenchSettingsPage: View {
                         navigation: navigation,
                         isDevicesTab: true
                     )
+                    .toolbar(hidesTopTabBar ? .hidden : .automatic, for: .tabBar)
                     .navigationDestination(for: SettingsDestination.self) { destination in
                         SettingsDestinationView(
                             navigation: navigation, qrScannerPresentation: qrScannerPresentation,
@@ -487,6 +509,6 @@ struct WorkbenchSettingsPage: View {
 }
 
 enum DeviceRouteMeasurement {
-    case tailcat(TailcatPathDiagnostic)
+    case tailcat(TailcatPathMeasurement)
     case fallback(FallbackRouteProbe)
 }

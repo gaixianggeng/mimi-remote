@@ -91,6 +91,34 @@
 | Windows 会话列表与范围 | 每个工作区有一份目录，切范围撤销旧读请求。刷新按运行时并发，保留部分失败的旧快照，并根据前缀与已有行的位置推断是否还有缺口。加载更多增加分页预算。 | `windows/src/MimiRemote.Core/{SessionsStore,LocalSessionSource}.cs` 的 `SetScopeAsync`、`LoadAsync`、`ListAsync` |
 | Windows/Linux Go 托盘 | 服务状态与忙碌门控控制菜单和命令。Tailcat 启停、改中转均读回核对。短期配对链接按渠道与代次存取，等待过期、切换或关闭后清理。Linux D-Bus 菜单维护递增修订。 | `cmd/mimi-remote-tray/{controller_windows,controller_linux,tailcat_windows,tailcat_panel_windows,relay_panel_windows,menu_linux,pair_link_vault}.go` |
 
+## 第二轮审计补充
+
+基线 `02a10d86`。以下生命周期在上表之外，或上表已有但模型漏掉了真实交错。已建模并修复的见 [模型说明](README.md)。
+
+| 流程 | 状态与风险 | 源码锚点 |
+| --- | --- | --- |
+| Tailcat 改配置回滚后的恢复 | 候选与回滚启动都失败后，开启状态没有重启负责方。已修复。 | `internal/httpapi/tailcat_sidecar.go:rollbackDERPMap`，`tailcat_sidecar_restart.go:ensureRestartLoop` |
+| Agy overlay 冷加载与回合预留 | 并发冷加载的旧镜像覆盖已确认的预留。已修复。 | `bridges/agy-acp/src/agy/overlay.ts:load/reserveTurnAttempt` |
+| 推送设备退役与同 ID 重新登记 | 旧退役删除替代登记的活动票据或句柄。已修复。 | `internal/pushbridge/manager.go:RetireDevice/RegisterDevice`，`liveactivity.go:registerTicket` |
+| DeepSeek 启动凭据发布与取消冷却 | 调用方取消污染共享冷却，以及同字节配置下旧代次覆盖新凭据。已修复。 | `internal/httpapi/harness_native_auth.go:renewRejectedDeepSeekCredential`，`internal/setup/deepseek.go:storeDeepSeekConnection` |
+| iOS WebSocket 终态排空后的所有权与凭据归属 | `onStatus` 跨越 `await flushRuntimeEvents` 后误清替代连接或误判新主机凭据失效。已修复。 | `ios/MimiRemote/Sources/State/SessionStoreConnection.swift:connectWebSocket/applyWebSocketStatus` |
+| iOS 托管设备管理会话租约与并发登记撤销 | 换权益期间管理票据跨权益缓存或 401 跨权益重试，以及旧列表撤销在途新登记。已修复。 | `ios/MimiRemote/Sources/State/ManagedConnectionDeviceStore.swift:refreshDevices/validManagementToken/withRefreshedManagementToken` |
+| Windows LAN 策略探测准入与取消 | 单个等待方或调用方取消上下文时误调用全局拒绝，关闭健康 LAN 连接并作废在途探测。已修复。 | `internal/networkaccess/lan_gate.go:Confirm`，`cmd/agentd/network_policy_watch.go:watchLANPolicy` |
+| iOS 文件上传进度与尝试结算 | 失败或重试后迟到的 `@MainActor` 进度回调把任务写回 `.uploading` 或污染新尝试进度。已修复。 | `ios/MimiRemote/Sources/Features/Conversation/FileUploadStore.swift:run/perform/retry` |
+| iOS Tailcat 备用线路与开关意图结算 | `setEnabled(false)` 与 `useSavedRouteOnce` 在 `runtime.stop` / `preflightConnection` 挂起后未复核代次与主机档案。已修复。 | `ios/MimiRemote/Sources/State/TailcatExperimentController.swift:setEnabled/useSavedRouteOnce/retryManagedConnection` |
+| iOS 前台凭据恢复与场景退役 | 通知对账期间退后台或任务取消后，旧恢复任务仍重新把凭据写回内存。已修复。 | `ios/MimiRemote/Sources/RootView.swift:restoreForegroundCredentials`，`AppStore.swift:restoreCredentialsForForeground` |
+| Agy 命令目录发现缓存恢复 | 失败发现未释放 `inflight` 槽位且慢速发现覆盖更新的实时命令。已修复。 | `bridges/agy-acp/src/agy/commands.ts:CommandCatalog` |
+| iOS Live Activity 票据登记与档案换绑 | 签发或登记期间关闭开关或同档案重配后，旧操作仍向新主机登记或发布 `.ready`。已修复。 | `ios/MimiRemote/Sources/State/LiveActivityCoordinator.swift:issueAndRegister/registerStartTokenIfNeeded` |
+| Claude 冷启动与外部持有方 | 冷启动期间出现的桌面持有方被缓存为已知，本地查询启动后不再复核，可能同时写入。待处理。 | `bridges/claude-sdk/src/runtime/{manager,ownership,threadRuntime}.ts` |
+| Agy 外部写入冲突后的取消 | ACP 不响应取消且保持输出时，回合与租约没有超时结算。待处理。 | `bridges/agy-acp/src/runtime/threadRuntime.ts` 的外部写入失败路径 |
+| iOS 可重试错误的回合归属 | 带重试标记的错误可能清除当前回合的审批并标记失败，上游仍在运行。待处理。 | `ios/MimiRemote/Sources/State/EventReducer.swift`，`SessionStoreConnection.swift` |
+| 共享历史游标与修订后的历史 | 失败尝试结算后序号重排，续页可能跳过或重复一条。待处理。 | `bridges/appserver-kit/src/server/history.ts`，`bridges/agy-acp/src/agy/catalog.ts` |
+| Tailcat 临时配对节点取消后取回 | 调用方取消 `/pair` 或取消 `/status` 取回后丢失待取回标记或误重发 `/pair`。已修复。 | `internal/httpapi/tailcat_sidecar.go:Pair/reclaimTimedOutPair` |
+| 锁屏审批 pending 与 resolved 投递顺序 | 独立 goroutine 并发导致迟到 `pending` 在 `resolved` 之后送达。已修复。 | `internal/pushbridge/manager.go:PreparePending/PrepareResolve/fanoutResolved` |
+| Live Activity 启动票据轮换与重试预算 | 旧 start 票据失败阻塞新票据，且 `startAttempts` 跨活跃期累积。已修复。 | `internal/pushbridge/liveactivity.go:reconcileLocked/complete` |
+
+待处理项涉及正在修改的文件或需要确认交互语义，模型草稿未入库。其余候选按风险排在之后，包括 Windows 状态轮询与读回、Windows 会话前缀缓存、目录冷却与首页请求、Codex 分叉超时对账等。
+
 ## 下一层覆盖
 
 - 每个源码入口的所有 guard 和错误返回尚未展开。R3、R4、R5、R7、R10 的现有场景与测试入口见 [关键链路回归表](../../critical-user-journey-regressions.md)。

@@ -936,6 +936,152 @@ enum ConnectionFailureGuidance {
         return L10n.text("ui.the_connection_was_not_completed_please_confirm_that")
     }
 
+    /// 面向设备卡片的分阶段归因：区分本机无网/代理干扰、中转不可达、电脑无响应与电脑端服务异常，
+    /// 避免把所有失败都折叠成笼统的“连接凭据已安全保存”或通用网络错误。
+    static func diagnosis(
+        from raw: String,
+        route: ConnectionProfileRoute?,
+        activeTermination: ConnectionTerminationStatus? = nil,
+        tailcatExperimentEnabled: Bool = false,
+        hasActiveMimiEntitlement: Bool = false,
+        latestTailcatFailure: TailcatConnectionFailure? = nil,
+        networkEnvironment: TailcatNetworkEnvironment? = nil
+    ) -> ConnectionFailureDiagnosis {
+        let fallbackMessage = friendlyMessage(
+            from: raw,
+            route: route,
+            activeTermination: activeTermination,
+            tailcatExperimentEnabled: tailcatExperimentEnabled,
+            hasActiveMimiEntitlement: hasActiveMimiEntitlement
+        )
+        guard activeTermination == nil else {
+            return ConnectionFailureDiagnosis(summary: fallbackMessage, steps: [])
+        }
+        let lowercased = raw.lowercased()
+        if isPreservedUserFacingMessage(raw)
+            || lowercased.contains("expired")
+            || raw.contains("过期")
+            || InitialConnectionErrorClassifier.isCredentialRejection(raw) {
+            return ConnectionFailureDiagnosis(summary: fallbackMessage, steps: [])
+        }
+
+        let isTailcatRoute = route?.usesTailcat == true || tailcatExperimentEnabled
+        let vpnOrProxy = latestTailcatFailure?.vpnOrProxyActive
+            ?? networkEnvironment?.vpnOrProxyActive
+            ?? false
+        let cause = resolvedDiagnosisCause(
+            raw: raw,
+            isTailcatRoute: isTailcatRoute,
+            latestTailcatFailure: latestTailcatFailure,
+            networkEnvironment: networkEnvironment
+        )
+
+        switch cause {
+        case .noNetwork:
+            return ConnectionFailureDiagnosis(
+                summary: L10n.text("ui.connection_diagnosis_no_network"),
+                steps: isTailcatRoute
+                    ? makeTailcatCheckSteps(
+                        device: (L10n.text("ui.connection_check_detail_offline"), .failed),
+                        relay: (L10n.text("ui.connection_check_detail_not_reached"), .unknown),
+                        computer: (L10n.text("ui.connection_check_detail_not_reached"), .unknown)
+                    )
+                    : []
+            )
+        case .relayUnreachable where isTailcatRoute:
+            let summary = vpnOrProxy
+                ? L10n.text("ui.connection_diagnosis_relay_unreachable_vpn_proxy")
+                : L10n.text("ui.connection_diagnosis_relay_unreachable")
+            let deviceStep: (String, ConnectionFailureCheckStep.Status) = vpnOrProxy
+                ? (L10n.text("ui.connection_check_detail_vpn_proxy"), .warning)
+                : (L10n.text("ui.connection_check_detail_online"), .ok)
+            return ConnectionFailureDiagnosis(
+                summary: summary,
+                steps: makeTailcatCheckSteps(
+                    device: deviceStep,
+                    relay: (L10n.text("ui.connection_check_detail_unreachable"), .failed),
+                    computer: (L10n.text("ui.connection_check_detail_not_reached"), .unknown)
+                )
+            )
+        case .peerUnreachable where isTailcatRoute:
+            let deviceStep: (String, ConnectionFailureCheckStep.Status) = vpnOrProxy
+                ? (L10n.text("ui.connection_check_detail_vpn_proxy"), .ok)
+                : (L10n.text("ui.connection_check_detail_online"), .ok)
+            return ConnectionFailureDiagnosis(
+                summary: L10n.text("ui.connection_diagnosis_peer_unreachable"),
+                steps: makeTailcatCheckSteps(
+                    device: deviceStep,
+                    relay: (L10n.text("ui.connection_check_detail_connected"), .ok),
+                    computer: (L10n.text("ui.connection_check_detail_unresponsive"), .failed)
+                )
+            )
+        case .hostServiceUnavailable where isTailcatRoute:
+            return ConnectionFailureDiagnosis(
+                summary: L10n.text("ui.connection_diagnosis_host_service_unavailable"),
+                steps: makeTailcatCheckSteps(
+                    device: (L10n.text("ui.connection_check_detail_online"), .ok),
+                    relay: (L10n.text("ui.connection_check_detail_connected"), .ok),
+                    computer: (L10n.text("ui.connection_check_detail_service_error"), .failed)
+                )
+            )
+        default:
+            return ConnectionFailureDiagnosis(summary: fallbackMessage, steps: [])
+        }
+    }
+
+    private static func resolvedDiagnosisCause(
+        raw: String,
+        isTailcatRoute: Bool,
+        latestTailcatFailure: TailcatConnectionFailure?,
+        networkEnvironment: TailcatNetworkEnvironment?
+    ) -> TailcatConnectionFailure.Cause {
+        if let networkEnvironment, networkEnvironment.kind == .none {
+            return .noNetwork
+        }
+        if let failure = latestTailcatFailure {
+            let failureCause = failure.resolvedCause
+            if failureCause != .unknown {
+                return failureCause
+            }
+        }
+        guard isTailcatRoute else { return .unknown }
+        let lowercased = raw.lowercased()
+        if lowercased.contains("relay_unreachable") {
+            return .relayUnreachable
+        }
+        if lowercased.contains("peer_unreachable") {
+            return .peerUnreachable
+        }
+        return .unknown
+    }
+
+    private static func makeTailcatCheckSteps(
+        device: (String, ConnectionFailureCheckStep.Status),
+        relay: (String, ConnectionFailureCheckStep.Status),
+        computer: (String, ConnectionFailureCheckStep.Status)
+    ) -> [ConnectionFailureCheckStep] {
+        [
+            ConnectionFailureCheckStep(
+                id: "device",
+                label: L10n.text("ui.connection_check_step_device_network"),
+                detail: device.0,
+                status: device.1
+            ),
+            ConnectionFailureCheckStep(
+                id: "relay",
+                label: L10n.text("ui.connection_check_step_relay_service"),
+                detail: relay.0,
+                status: relay.1
+            ),
+            ConnectionFailureCheckStep(
+                id: "computer",
+                label: L10n.text("ui.connection_check_step_computer"),
+                detail: computer.0,
+                status: computer.1
+            ),
+        ]
+    }
+
     private static func isPreservedUserFacingMessage(_ raw: String) -> Bool {
         if PairingErrorMapper.isUserFacingMessage(raw) ||
             HostPlatform.isPairingQRCodeExpiredGuidance(raw) ||
@@ -962,6 +1108,57 @@ enum ConnectionFailureGuidance {
 
 /// 切换电脑及设备连接方式展示的统一方式分类与唯一命名入口。
 /// Tailcat 只有在使用 Mimi 自己的中转服务时才叫 Mimi 中转，其余 Tailcat 一律叫内置连接。
+enum InitialConnectionErrorClassifier {
+    static func isCredentialRejection(_ raw: String) -> Bool {
+        let lowercased = raw.lowercased()
+        if lowercased.contains("unauthorized") {
+            return true
+        }
+        // 401 必须是独立状态码；Keychain 的 -34018 等 OSStatus 不能被子串误判为鉴权失败。
+        return raw.range(
+            of: #"(^|\D)401(\D|$)"#,
+            options: .regularExpression
+        ) != nil
+    }
+}
+
+enum ConnectionQRCodeScanIntent: Equatable, Identifiable {
+    case initialConnection
+    case addConnectionProfile
+    case repairCurrentProfile(expectedProfileID: String)
+
+    var id: String {
+        switch self {
+        case .initialConnection:
+            return "initialConnection"
+        case .addConnectionProfile:
+            return "addConnectionProfile"
+        case .repairCurrentProfile(let expectedProfileID):
+            return "repairCurrentProfile:\(expectedProfileID)"
+        }
+    }
+
+    var addsConnectionProfile: Bool {
+        self == .addConnectionProfile
+    }
+
+    var isRepair: Bool {
+        if case .repairCurrentProfile = self { return true }
+        return false
+    }
+
+    func isValid(activeProfileID: String?) -> Bool {
+        switch self {
+        case .initialConnection:
+            return activeProfileID == nil
+        case .addConnectionProfile:
+            return true
+        case .repairCurrentProfile(let expectedProfileID):
+            return activeProfileID == expectedProfileID
+        }
+    }
+}
+
 enum HostSwitchConnectionMethod: Equatable, Hashable {
     case lan
     case tailscale

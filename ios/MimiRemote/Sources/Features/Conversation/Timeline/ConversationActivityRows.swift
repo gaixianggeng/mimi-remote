@@ -72,6 +72,7 @@ struct ConversationActivityRow: View, Equatable {
     @State private var historyOutputPreviewURL: URL?
     @State private var isOpeningHistoryOutput = false
     @State private var historyOutputError: String?
+    @State private var isReasoningDetailExpanded = false
     let message: ConversationMessage
     let layout: ConversationLayout
     let provider: ConversationTimelineProvider
@@ -118,10 +119,26 @@ struct ConversationActivityRow: View, Equatable {
                 rowContent
             }
 
+            if isExpanded, isReasoning, foldedReasoningOutput.isFoldable {
+                ConversationFoldToggleButton(
+                    isExpanded: isReasoningDetailExpanded,
+                    accessibilityIDPrefix: "conversation.activity.reasoning"
+                ) {
+                    isReasoningDetailExpanded.toggle()
+                }
+                .padding(.leading, 22)
+                .padding(.bottom, 4)
+            }
+
             if isExpanded, hasExpandableDetails, !isReasoning {
                 expandedDetails
                     .padding(.leading, 22)
                     .padding(.bottom, 6)
+            }
+        }
+        .onChange(of: isExpanded) { _, expanded in
+            if !expanded {
+                isReasoningDetailExpanded = false
             }
         }
     }
@@ -197,11 +214,14 @@ struct ConversationActivityRow: View, Equatable {
                     activityDetailLine(L10n.text("ui.status"), value: status)
                 }
                 if let detailText = fullDetailText {
-                    Text(detailText)
-                        .font(themeStore.uiFont(.caption2).monospaced())
-                        .foregroundStyle(tokens.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                    ConversationFoldableOutputView(
+                        text: detailText,
+                        kind: ConversationOutputFoldingPolicy.kind(for: message, text: detailText),
+                        font: themeStore.uiFont(.caption2).monospaced(),
+                        foreground: tokens.secondaryText,
+                        selectable: true,
+                        accessibilityIDPrefix: "conversation.activity.detail"
+                    )
                 }
                 if let historyOutputID = payload.historyOutputID {
                     Button {
@@ -307,10 +327,16 @@ struct ConversationActivityRow: View, Equatable {
         message.kind == .reasoningSummary
     }
 
+    private var foldedReasoningOutput: ConversationFoldedOutput {
+        let full = ConversationActivityPresentationText.reasoningText(for: message, isExpanded: true)
+        return ConversationOutputFoldingPolicy.evaluate(full, kind: .reasoning)
+    }
+
     private var reasoningText: String {
-        isExpanded
-            ? ConversationActivityPresentationText.reasoningText(for: message, isExpanded: true)
-            : ConversationActivityPresentationText.reasoningPreview(for: message)
+        guard isExpanded else {
+            return ConversationActivityPresentationText.reasoningPreview(for: message)
+        }
+        return foldedReasoningOutput.displayedText(isExpanded: isReasoningDetailExpanded)
     }
 
     private var isRawCommandTitle: Bool {

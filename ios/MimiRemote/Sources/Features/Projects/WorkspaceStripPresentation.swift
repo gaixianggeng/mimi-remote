@@ -123,6 +123,8 @@ enum WorkspaceSelectionHapticPolicy {
 /// 把分页 ScrollView 的像素偏移转换成项目索引空间。顶部胶囊只消费这个连续值，
 /// 因而 25% 的横滑就是 25% 的收缩/展开，不需要等 selection 在中点切换。
 enum WorkspacePagerTransition {
+    nonisolated static let distanceOpacityStep: Double = 0.16
+
     nonisolated static func pagePosition(
         contentOffsetX: CGFloat,
         leadingInset: CGFloat,
@@ -141,27 +143,624 @@ enum WorkspacePagerTransition {
     ) -> CGFloat {
         min(max(1 - abs(CGFloat(projectIndex) - pagePosition), 0), 1)
     }
+
+    nonisolated static func distanceOpacityFloor(restingNameDisclosure: CGFloat) -> Double {
+        0.42 + 0.26 * Double(restingNameDisclosure)
+    }
+
+    /// 波形透明度衰减触底的最小视觉距离。超过该距离后，`selectionProgress` 恒为 0 且
+    /// 胶囊透明度恒等于 `distanceOpacityFloor`，因此远端胶囊无需继续订阅滚动帧。
+    nonisolated static func maxEffectiveVisualDistance(restingNameDisclosure: CGFloat) -> CGFloat {
+        let floor = distanceOpacityFloor(restingNameDisclosure: restingNameDisclosure)
+        return CGFloat(max(0, (1.0 - floor) / distanceOpacityStep))
+    }
+
+    nonisolated static func clampedVisualDistance(
+        projectIndex: Int,
+        pagePosition: CGFloat,
+        maxVisualDistance: CGFloat
+    ) -> CGFloat {
+        min(abs(CGFloat(projectIndex) - pagePosition), maxVisualDistance)
+    }
+
+    nonisolated static func chipOpacity(
+        visualDistance: CGFloat,
+        restingNameDisclosure: CGFloat
+    ) -> Double {
+        let floor = distanceOpacityFloor(restingNameDisclosure: restingNameDisclosure)
+        return max(floor, 1 - Double(visualDistance) * distanceOpacityStep)
+    }
 }
 
-/// 高频滚动几何只发布给胶囊自身，避免横滑每一帧都重算完整的工作区会话列表。
-/// 使用 `@Observable` 实现属性级订阅：仅读取 `pagePosition` 的 `WorkspaceProjectChip`
-/// 在滚动帧重绘，持有状态但未读取的 `WorkspaceRootView` 不会被每帧失效。
+/// 单个胶囊独立的滚动过渡槽。仅当该胶囊自身的 `selectionProgress` 或
+/// `clampedVisualDistance` 真正变化时才写入属性，避免远端胶囊在滑动期间被高频失效。
+@MainActor
+@Observable
+final class WorkspaceChipTransitionSlot {
+    fileprivate(set) var selectionProgress: CGFloat?
+    fileprivate(set) var clampedVisualDistance: CGFloat?
+
+    init(selectionProgress: CGFloat? = nil, clampedVisualDistance: CGFloat? = nil) {
+        self.selectionProgress = selectionProgress
+        self.clampedVisualDistance = clampedVisualDistance
+    }
+
+    fileprivate func apply(selectionProgress: CGFloat?, clampedVisualDistance: CGFloat?) {
+        if self.selectionProgress != selectionProgress {
+            self.selectionProgress = selectionProgress
+        }
+        if self.clampedVisualDistance != clampedVisualDistance {
+            self.clampedVisualDistance = clampedVisualDistance
+        }
+    }
+}
+
+/// 高频滚动几何只分发到受影响的胶囊槽，避免横滑每一帧都重算完整工作区会话列表或远端胶囊。
+/// 内部容器存储均标记为 `@ObservationIgnored`，读取 `slot(for:)` 不会让父视图订阅滚动帧。
 @MainActor
 @Observable
 final class WorkspacePagerTransitionState {
-    private(set) var pagePosition: CGFloat?
+    @ObservationIgnored private var currentPagePosition: CGFloat?
+    @ObservationIgnored private var currentMaxVisualDistance: CGFloat =
+        WorkspacePagerTransition.maxEffectiveVisualDistance(restingNameDisclosure: 0)
+    @ObservationIgnored private var slotsByIndex: [Int: WorkspaceChipTransitionSlot] = [:]
 
-    func update(pagePosition: CGFloat?) {
-        if let current = self.pagePosition, let pagePosition,
-           abs(current - pagePosition) < 0.0001 {
-            return
+    var pagePosition: CGFloat? {
+        currentPagePosition
+    }
+
+    func slot(for index: Int) -> WorkspaceChipTransitionSlot {
+        if let existing = slotsByIndex[index] {
+            return existing
         }
-        guard self.pagePosition != pagePosition else { return }
-        // 几何值已经是系统滚动的呈现帧；禁止再套动画，否则胶囊会落后于手指。
+        let slot: WorkspaceChipTransitionSlot
+        if let currentPagePosition {
+            slot = WorkspaceChipTransitionSlot(
+                selectionProgress: WorkspacePagerTransition.selectionProgress(
+                    projectIndex: index,
+                    pagePosition: currentPagePosition
+                ),
+                clampedVisualDistance: WorkspacePagerTransition.clampedVisualDistance(
+                    projectIndex: index,
+                    pagePosition: currentPagePosition,
+                    maxVisualDistance: currentMaxVisualDistance
+                )
+            )
+        } else {
+            slot = WorkspaceChipTransitionSlot()
+        }
+        slotsByIndex[index] = slot
+        return slot
+    }
+
+    func update(restingNameDisclosure: CGFloat) {
+        let nextMaxDistance = WorkspacePagerTransition.maxEffectiveVisualDistance(
+            restingNameDisclosure: restingNameDisclosure
+        )
+        guard abs(currentMaxVisualDistance - nextMaxDistance) >= 0.0001 else { return }
+        currentMaxVisualDistance = nextMaxDistance
+        guard let currentPagePosition else { return }
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) {
-            self.pagePosition = pagePosition
+            syncSlots(for: currentPagePosition)
         }
+    }
+
+    func pruneSlots(keepingCount count: Int) {
+        guard !slotsByIndex.isEmpty else { return }
+        slotsByIndex = slotsByIndex.filter { $0.key >= 0 && $0.key < count }
+    }
+
+    func update(pagePosition: CGFloat?) {
+        if let current = currentPagePosition, let pagePosition,
+           abs(current - pagePosition) < 0.0001 {
+            return
+        }
+        guard currentPagePosition != pagePosition else { return }
+        currentPagePosition = pagePosition
+        if !slotsByIndex.isEmpty {
+            // 几何值已经是系统滚动的呈现帧；禁止再套动画，否则胶囊会落后于手指。
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                syncSlots(for: pagePosition)
+            }
+        }
+        WorkspaceSwipeSignpost.recordGeometryTick(pagePosition.map(Double.init))
+    }
+
+    private func syncSlots(for pagePosition: CGFloat?) {
+        guard !slotsByIndex.isEmpty else { return }
+        if let pagePosition {
+            for (index, slot) in slotsByIndex {
+                slot.apply(
+                    selectionProgress: WorkspacePagerTransition.selectionProgress(
+                        projectIndex: index,
+                        pagePosition: pagePosition
+                    ),
+                    clampedVisualDistance: WorkspacePagerTransition.clampedVisualDistance(
+                        projectIndex: index,
+                        pagePosition: pagePosition,
+                        maxVisualDistance: currentMaxVisualDistance
+                    )
+                )
+            }
+        } else {
+            for slot in slotsByIndex.values {
+                slot.apply(selectionProgress: nil, clampedVisualDistance: nil)
+            }
+        }
+    }
+}
+
+extension WorkspaceSwipeSignpost.ScrollPhaseTag {
+    init(_ phase: ScrollPhase) {
+        switch phase {
+        case .idle: self = .idle
+        case .tracking: self = .tracking
+        case .interacting: self = .interacting
+        case .decelerating: self = .decelerating
+        case .animating: self = .animating
+        }
+    }
+}
+
+/// 顶栏胶囊材质 A 与容器策略：
+/// - 静止时仅选中胶囊、1:1 横滑过渡期间仅正在参与缩放的相邻两颗胶囊启用完整玻璃与阴影；
+/// - 其余非选中胶囊使用无模糊、无阴影的轻量底板，避免全顶栏 N 个玻璃离屏 pass；
+/// - iOS 26+ 玻璃模式下使用 `GlassEffectContainer` 包裹整条顶栏胶囊。
+enum WorkspaceStripChipChromePolicy {
+    enum SurfaceMode: Equatable {
+        case fullGlass
+        case lightweightBackdrop
+    }
+
+    static func surfaceMode(selectionProgress: CGFloat) -> SurfaceMode {
+        selectionProgress > 0.001 ? .fullGlass : .lightweightBackdrop
+    }
+
+    static func surfaceMode(isSelected: Bool) -> SurfaceMode {
+        surfaceMode(selectionProgress: isSelected ? 1 : 0)
+    }
+
+    static func usesGlassEffectContainer(
+        interfaceStyle: ThemeInterfaceStyle,
+        reduceTransparency: Bool,
+        increasedContrast: Bool,
+        supportsLiquidGlass: Bool
+    ) -> Bool {
+        WorkbenchGlassChromeStyle.resolve(
+            interfaceStyle: interfaceStyle,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: increasedContrast,
+            supportsLiquidGlass: supportsLiquidGlass
+        ) == .liquidGlass
+    }
+}
+
+/// 顶栏胶囊首帧展开与横滑 1:1 跟手宽度计算（纯函数，供 `WorkspaceProjectChip` 与单测共用）：
+/// - 首帧尚未收到滚动几何回调（`slotProgress == nil`）或 Reduce Motion 下，直接按 `isSelected` 落到 1 / 0；
+/// - 横滑期间实时消费本胶囊专属 `@Observable` 槽位 `slotProgress`，相邻两颗胶囊 1:1 逐帧变大变小，远端胶囊零失效；
+/// - 首帧文字宽度尚未测得（`measuredNameWidth == 0`）且当前处于完全展开态时返回 `nil` 宽度，
+///   由 SwiftUI 按自然宽度首帧直接展开，杜绝首次进入工作区 Tab 时全员收缩成小圆头像。
+enum WorkspaceProjectChipPresentation {
+    static func resolvedSelectionProgress(
+        reduceMotion: Bool,
+        slotProgress: CGFloat?,
+        isSelected: Bool
+    ) -> CGFloat {
+        guard !reduceMotion, let slotProgress else {
+            return isSelected ? 1 : 0
+        }
+        return min(max(slotProgress, 0), 1)
+    }
+
+    static func resolvedNameWidth(
+        measuredNameWidth: CGFloat,
+        restingNameDisclosure: CGFloat,
+        selectionProgress: CGFloat
+    ) -> CGFloat? {
+        if measuredNameWidth <= 0 {
+            return selectionProgress >= 0.999 ? nil : 0
+        }
+        let restingNameWidth = min(
+            measuredNameWidth,
+            WorkspaceStripLayout.restingNameWidth
+        ) * restingNameDisclosure
+        return restingNameWidth + (measuredNameWidth - restingNameWidth) * selectionProgress
+    }
+}
+
+/// D3 = (c) 工作区横滑拉取门控状态机（同时覆盖单运行时与「全部」模式）：
+/// - 横滑切页必须同时满足「距上一次选中页变化 ≥ 180ms」且「`scrollPhase == .idle`」才放行目标页首屏拉取；
+/// - 选中页再次变化时立刻返回需取消的上一页 ID 并撤回旧放行态，防止迟到结果闪现；
+/// - 邻页预取在目标页放行后再延后 300ms；
+/// - 硬规则：首次进入、显式点胶囊与目录恢复立刻放行，不等防抖。
+struct WorkspaceSwipeFetchGate: Equatable {
+    static let swipeDebounceInterval: TimeInterval = 0.18
+    static let neighborPrefetchDelay: TimeInterval = 0.30
+
+    enum TargetReadiness: Equatable {
+        case none
+        case ready(workspaceID: String)
+        case waitForIdle(workspaceID: String)
+        case waitForDebounce(workspaceID: String, remainingSeconds: TimeInterval)
+    }
+
+    private(set) var currentPhase: WorkspaceSwipeSignpost.ScrollPhaseTag = .idle
+    private(set) var selectedWorkspaceID: String?
+    private(set) var selectionChangedAt: TimeInterval?
+    private(set) var requiresSwipeGate: Bool = false
+    private(set) var committedFetchWorkspaceID: String?
+    private(set) var committedPrefetchWorkspaceID: String?
+    private(set) var generation: UInt64 = 0
+
+    init(initialWorkspaceID: String? = nil) {
+        self.selectedWorkspaceID = initialWorkspaceID
+        self.committedFetchWorkspaceID = initialWorkspaceID
+    }
+
+    @discardableResult
+    mutating func handleSelectionChange(
+        previousID: String?,
+        selectedID: String?,
+        isExplicitTap: Bool,
+        isRestore: Bool = false,
+        now: TimeInterval
+    ) -> (cancelledPreviousID: String?, readiness: TargetReadiness) {
+        let cancelledPreviousID: String? = (previousID != nil && previousID != selectedID) ? previousID : nil
+        selectedWorkspaceID = selectedID
+        generation &+= 1
+        committedPrefetchWorkspaceID = nil
+
+        guard let selectedID else {
+            requiresSwipeGate = false
+            selectionChangedAt = nil
+            committedFetchWorkspaceID = nil
+            return (cancelledPreviousID, .none)
+        }
+
+        // 硬规则：首次进入、显式点胶囊、目录恢复立刻请求，不等防抖。
+        if previousID == nil || isExplicitTap || isRestore {
+            requiresSwipeGate = false
+            selectionChangedAt = now
+            committedFetchWorkspaceID = selectedID
+            return (cancelledPreviousID, .ready(workspaceID: selectedID))
+        }
+
+        requiresSwipeGate = true
+        selectionChangedAt = now
+        committedFetchWorkspaceID = nil
+        return (cancelledPreviousID, evaluateTargetReadiness(now: now))
+    }
+
+    @discardableResult
+    mutating func handleScrollPhaseChange(
+        _ phase: WorkspaceSwipeSignpost.ScrollPhaseTag,
+        now: TimeInterval
+    ) -> TargetReadiness {
+        currentPhase = phase
+        if phase != .idle {
+            committedPrefetchWorkspaceID = nil
+        }
+        return evaluateTargetReadiness(now: now)
+    }
+
+    @discardableResult
+    mutating func evaluateTargetReadiness(now: TimeInterval) -> TargetReadiness {
+        guard let selectedID = selectedWorkspaceID else {
+            return .none
+        }
+        if committedFetchWorkspaceID == selectedID {
+            return .ready(workspaceID: selectedID)
+        }
+        if !requiresSwipeGate {
+            committedFetchWorkspaceID = selectedID
+            return .ready(workspaceID: selectedID)
+        }
+        let elapsed = selectionChangedAt.map { max(0, now - $0) } ?? 0
+        if elapsed + 0.0001 < Self.swipeDebounceInterval {
+            return .waitForDebounce(
+                workspaceID: selectedID,
+                remainingSeconds: max(0, Self.swipeDebounceInterval - elapsed)
+            )
+        }
+        guard currentPhase == .idle else {
+            return .waitForIdle(workspaceID: selectedID)
+        }
+        committedFetchWorkspaceID = selectedID
+        return .ready(workspaceID: selectedID)
+    }
+
+    @discardableResult
+    mutating func commitNeighborPrefetchIfCurrent(generation expectedGeneration: UInt64) -> String? {
+        guard generation == expectedGeneration,
+              currentPhase == .idle,
+              let targetID = committedFetchWorkspaceID,
+              targetID == selectedWorkspaceID else {
+            return nil
+        }
+        committedPrefetchWorkspaceID = targetID
+        return targetID
+    }
+
+    mutating func resetPendingTimers(preservingSelectedID workspaceID: String?) {
+        generation &+= 1
+        currentPhase = .idle
+        requiresSwipeGate = false
+        selectionChangedAt = nil
+        selectedWorkspaceID = workspaceID
+        committedFetchWorkspaceID = workspaceID
+        committedPrefetchWorkspaceID = nil
+    }
+}
+
+/// 驱动 D3 = (c) 防抖与 300ms 邻页延迟定时器的 `@MainActor` 控制器。
+@MainActor
+final class WorkspaceSwipeFetchGateController {
+    private(set) var gate: WorkspaceSwipeFetchGate
+    private var explicitTapWorkspaceID: String?
+    private var restoreWorkspaceID: String?
+    private var debounceTask: Task<Void, Never>?
+    private var neighborPrefetchTask: Task<Void, Never>?
+    private let nowProvider: () -> TimeInterval
+
+    init(
+        initialWorkspaceID: String?,
+        nowProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.gate = WorkspaceSwipeFetchGate(initialWorkspaceID: initialWorkspaceID)
+        self.nowProvider = nowProvider
+    }
+
+    func markExplicitTap(workspaceID: String) {
+        restoreWorkspaceID = nil
+        explicitTapWorkspaceID = workspaceID
+    }
+
+    func markRestore(workspaceID: String?) {
+        explicitTapWorkspaceID = nil
+        restoreWorkspaceID = workspaceID
+    }
+
+    func handleSelectionChange(
+        previousID: String?,
+        selectedID: String?,
+        onCancelPrevious: (String) -> Void,
+        onTargetCommit: @escaping @MainActor (String?) -> Void,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        let isExplicitTap = selectedID != nil && explicitTapWorkspaceID == selectedID
+        let isRestore = selectedID != nil && restoreWorkspaceID == selectedID
+        explicitTapWorkspaceID = nil
+        restoreWorkspaceID = nil
+
+        cancelTimers()
+        onPrefetchCommit(nil)
+
+        let result = gate.handleSelectionChange(
+            previousID: previousID,
+            selectedID: selectedID,
+            isExplicitTap: isExplicitTap,
+            isRestore: isRestore,
+            now: nowProvider()
+        )
+        if let cancelledPreviousID = result.cancelledPreviousID {
+            onCancelPrevious(cancelledPreviousID)
+        }
+        apply(
+            readiness: result.readiness,
+            onTargetCommit: onTargetCommit,
+            onPrefetchCommit: onPrefetchCommit
+        )
+    }
+
+    func handleScrollPhaseChange(
+        _ phase: WorkspaceSwipeSignpost.ScrollPhaseTag,
+        onTargetCommit: @escaping @MainActor (String?) -> Void,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        if phase != .idle {
+            neighborPrefetchTask?.cancel()
+            neighborPrefetchTask = nil
+            onPrefetchCommit(nil)
+        }
+        let readiness = gate.handleScrollPhaseChange(phase, now: nowProvider())
+        apply(
+            readiness: readiness,
+            onTargetCommit: onTargetCommit,
+            onPrefetchCommit: onPrefetchCommit
+        )
+    }
+
+    func scheduleInitialNeighborPrefetchIfNeeded(
+        selectedWorkspaceID: String?,
+        onTargetCommit: @escaping @MainActor (String?) -> Void,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        guard let selectedWorkspaceID else { return }
+        if !gate.requiresSwipeGate {
+            if gate.committedFetchWorkspaceID != selectedWorkspaceID {
+                gate.resetPendingTimers(preservingSelectedID: selectedWorkspaceID)
+            }
+            // 重新进入页面时（例如上次在防抖或 .idle 门控等待期间离开并被 cancelAndReset 重置），
+            // 即使内部 committedFetchWorkspaceID 已等于当前选中项，也要重新发布外部目标，避免冷页停留在 nil。
+            onTargetCommit(selectedWorkspaceID)
+        }
+        if gate.committedFetchWorkspaceID == selectedWorkspaceID,
+           gate.committedPrefetchWorkspaceID == nil,
+           gate.currentPhase == .idle,
+           neighborPrefetchTask == nil {
+            scheduleNeighborPrefetch(
+                generation: gate.generation,
+                onPrefetchCommit: onPrefetchCommit
+            )
+        }
+    }
+
+    func cancelAndReset(preservingSelectedID workspaceID: String?) {
+        cancelTimers()
+        explicitTapWorkspaceID = nil
+        restoreWorkspaceID = nil
+        gate.resetPendingTimers(preservingSelectedID: workspaceID)
+    }
+
+    private func apply(
+        readiness: WorkspaceSwipeFetchGate.TargetReadiness,
+        onTargetCommit: @escaping @MainActor (String?) -> Void,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        switch readiness {
+        case .none:
+            debounceTask?.cancel()
+            debounceTask = nil
+            onTargetCommit(nil)
+        case .ready(let workspaceID):
+            debounceTask?.cancel()
+            debounceTask = nil
+            onTargetCommit(workspaceID)
+            if gate.currentPhase == .idle,
+               gate.committedPrefetchWorkspaceID != workspaceID,
+               neighborPrefetchTask == nil {
+                scheduleNeighborPrefetch(
+                    generation: gate.generation,
+                    onPrefetchCommit: onPrefetchCommit
+                )
+            }
+        case .waitForIdle:
+            debounceTask?.cancel()
+            debounceTask = nil
+            onTargetCommit(nil)
+        case .waitForDebounce(_, let remainingSeconds):
+            onTargetCommit(nil)
+            scheduleDebounce(
+                generation: gate.generation,
+                remainingSeconds: remainingSeconds,
+                onTargetCommit: onTargetCommit,
+                onPrefetchCommit: onPrefetchCommit
+            )
+        }
+    }
+
+    private func scheduleDebounce(
+        generation expectedGeneration: UInt64,
+        remainingSeconds: TimeInterval,
+        onTargetCommit: @escaping @MainActor (String?) -> Void,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        debounceTask?.cancel()
+        let nanos = UInt64(max(0, remainingSeconds) * 1_000_000_000)
+        debounceTask = Task { @MainActor [weak self] in
+            if nanos > 0 {
+                try? await Task.sleep(nanoseconds: nanos)
+            }
+            guard let self, !Task.isCancelled, self.gate.generation == expectedGeneration else {
+                return
+            }
+            let readiness = self.gate.evaluateTargetReadiness(now: self.nowProvider())
+            self.apply(
+                readiness: readiness,
+                onTargetCommit: onTargetCommit,
+                onPrefetchCommit: onPrefetchCommit
+            )
+        }
+    }
+
+    private func scheduleNeighborPrefetch(
+        generation expectedGeneration: UInt64,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        neighborPrefetchTask?.cancel()
+        let nanos = UInt64(WorkspaceSwipeFetchGate.neighborPrefetchDelay * 1_000_000_000)
+        neighborPrefetchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard let self, !Task.isCancelled else { return }
+            guard let targetID = self.gate.commitNeighborPrefetchIfCurrent(
+                generation: expectedGeneration
+            ) else {
+                return
+            }
+            self.neighborPrefetchTask = nil
+            onPrefetchCommit(targetID)
+        }
+    }
+
+    private func cancelTimers() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        neighborPrefetchTask?.cancel()
+        neighborPrefetchTask = nil
+    }
+}
+
+/// 非发布引用盒子：隔离工作区 Tab 切回时的目录 30s 冷却、已定位 `(hostScope, workspaceID)` 与目录调用权，
+/// 写入不触发 `WorkspaceRootView.body` 重算。
+@MainActor
+final class WorkspaceTabReenterCoordinator {
+    static let catalogRefreshCooldown: TimeInterval = 30
+
+    var catalogLoad = WorkspaceCatalogLoadCoordinator()
+    private var lastCatalogSuccessHostScope: HostScope?
+    private var lastCatalogSuccessDate: Date?
+    private var lastPositionedPagerTarget: (hostScope: HostScope, workspaceID: String)?
+    private var lastPositionedStripTarget: (hostScope: HostScope, workspaceID: String)?
+
+    func shouldSkipAutomaticCatalogRefresh(
+        hostScope: HostScope,
+        hasCachedProjects: Bool,
+        now: Date
+    ) -> Bool {
+        guard hasCachedProjects,
+              lastCatalogSuccessHostScope == hostScope,
+              let lastDate = lastCatalogSuccessDate else {
+            return false
+        }
+        let elapsed = now.timeIntervalSince(lastDate)
+        return elapsed >= 0 && elapsed < Self.catalogRefreshCooldown
+    }
+
+    func recordCatalogRefreshSuccess(hostScope: HostScope, at now: Date) {
+        lastCatalogSuccessHostScope = hostScope
+        lastCatalogSuccessDate = now
+    }
+
+    func invalidateCatalogCooldown() {
+        lastCatalogSuccessHostScope = nil
+        lastCatalogSuccessDate = nil
+    }
+
+    func shouldPositionPager(hostScope: HostScope, workspaceID: String) -> Bool {
+        if let last = lastPositionedPagerTarget,
+           last.hostScope == hostScope,
+           last.workspaceID == workspaceID {
+            return false
+        }
+        lastPositionedPagerTarget = (hostScope, workspaceID)
+        return true
+    }
+
+    func shouldPositionStrip(hostScope: HostScope, workspaceID: String) -> Bool {
+        if let last = lastPositionedStripTarget,
+           last.hostScope == hostScope,
+           last.workspaceID == workspaceID {
+            return false
+        }
+        lastPositionedStripTarget = (hostScope, workspaceID)
+        return true
+    }
+
+    func recordPositionedSelection(hostScope: HostScope, workspaceID: String?) {
+        guard let workspaceID else {
+            invalidatePositioning()
+            return
+        }
+        lastPositionedPagerTarget = (hostScope, workspaceID)
+        lastPositionedStripTarget = (hostScope, workspaceID)
+    }
+
+    func invalidatePositioning() {
+        lastPositionedPagerTarget = nil
+        lastPositionedStripTarget = nil
     }
 }

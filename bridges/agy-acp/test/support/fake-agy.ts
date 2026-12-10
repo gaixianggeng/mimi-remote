@@ -9,7 +9,7 @@ import type {
   AcpSessionSummary,
   AcpSessionUpdate,
 } from "../../src/acp/types.ts";
-import type { SpawnAgyAcpOptions, SpawnAgyTransport } from "../../src/agy/binary.ts";
+import type { SpawnAgyAcpOptions } from "../../src/agy/binary.ts";
 
 export interface FakeStoredSession {
   sessionId: string;
@@ -122,7 +122,7 @@ export class FakeAgyWorld {
     }
   }
 
-  readonly spawnTransport: SpawnAgyTransport = (options): AcpTransport => {
+  readonly spawnTransport = (options: SpawnAgyAcpOptions): AcpTransport => {
     this.spawns.push(options);
     const stdin = new PassThrough();
     const stdout = new PassThrough();

@@ -46,6 +46,109 @@ final class ConversationImageGalleryTests: XCTestCase {
         XCTAssertEqual(duplicatePresentation?.initialIndex, 4, "点击重复的第二张图应定位到自身索引")
     }
 
+    func testImageAfterFoldableDiffOpensItsGalleryPageAndCopiesFullDiff() throws {
+        let patch = foldableGalleryDiff
+        let markdown = """
+        ![A](https://example.test/a.png)
+
+        ```diff
+        \(patch)
+        ```
+
+        ![B](https://example.test/b.png)
+        """
+        let blocks = MarkdownParser.shared.parse(markdown).blocks
+        let context = ConversationImageGalleryCollector.context(from: blocks)
+        let chunks = ConversationMessageContent.markdownContentChunks(for: blocks)
+        guard chunks.count == 3,
+              case .codeBlock(_, let originalCode) = blocks.dropFirst().first?.kind,
+              case .foldableDiff(let diff) = chunks[1],
+              case .standard(let startIndex, let postDiffBlocks) = chunks[2] else {
+            return XCTFail("应保留差异前后的两个独立 Markdown 段")
+        }
+
+        let body = MessageMarkdownBody(blocks: postDiffBlocks, style: galleryMarkdownStyle, blockIndexOffset: startIndex)
+        for isExpanded in [false, true] {
+            let code = diff.textContent(isExpanded: isExpanded).document(
+                style: MessageTextStyle(markdown: galleryMarkdownStyle)
+            )
+            XCTAssertEqual(code.text.string.contains("+new-4"), isExpanded)
+            XCTAssertEqual(try XCTUnwrap(code.codeBlocks.first).text, originalCode)
+
+            let path = body.blockPath(at: 0)
+            XCTAssertEqual(path, [2])
+            let presentation = try XCTUnwrap(context.presentation(
+                forBlockPath: path,
+                fallbackSource: .markdown("https://example.test/b.png"),
+                fallbackTitle: "B"
+            ))
+            XCTAssertEqual(presentation.items.map(\.title), ["A", "B"])
+            XCTAssertEqual(presentation.initialIndex, 1)
+        }
+    }
+
+    func testEveryStandardRunKeepsItsOffsetForNestedAndTopLevelImages() throws {
+        let patch = foldableGalleryDiff
+        let blocks = MarkdownParser.shared.parse("""
+        ![A](https://example.test/a.png)
+
+        ```diff
+        \(patch)
+        ```
+
+        第一段
+
+        第二段
+
+        ![B](https://example.test/b.png)
+
+        ```diff
+        \(patch)
+        ```
+
+        > 引用说明
+        >
+        > ![C](https://example.test/c.png)
+        """).blocks
+        let chunks = ConversationMessageContent.markdownContentChunks(for: blocks)
+        guard chunks.count == 5,
+              case .standard(let middleStart, let middleBlocks) = chunks[2],
+              case .standard(let finalStart, let finalBlocks) = chunks[4],
+              case .blockquote(let quotedBlocks) = finalBlocks.first?.kind else {
+            return XCTFail("应按两个可折叠差异保留三个独立 Markdown 段")
+        }
+
+        XCTAssertEqual(middleBlocks.count, 3)
+        let middleBody = MessageMarkdownBody(blocks: middleBlocks, style: galleryMarkdownStyle, blockIndexOffset: middleStart)
+        let finalBody = MessageMarkdownBody(blocks: finalBlocks, style: galleryMarkdownStyle, blockIndexOffset: finalStart)
+        let quote = MessageMarkdownBody(blocks: quotedBlocks, style: galleryMarkdownStyle, blockPathPrefix: finalBody.blockPath(at: 0))
+        let middleImagePath = middleBody.blockPath(at: 2)
+        let quotedImagePath = quote.blockPath(at: 1)
+        XCTAssertEqual(middleImagePath, [4])
+        XCTAssertEqual(quotedImagePath, [6, 1])
+
+        let context = ConversationImageGalleryCollector.context(from: blocks)
+        XCTAssertEqual(context.items.map(\.title), ["A", "B", "C"])
+        XCTAssertEqual(context.presentation(
+            forBlockPath: middleImagePath, fallbackSource: .markdown("https://example.test/b.png"), fallbackTitle: "B"
+        )?.initialIndex, 1)
+        XCTAssertEqual(context.presentation(
+            forBlockPath: quotedImagePath, fallbackSource: .markdown("https://example.test/c.png"), fallbackTitle: "C"
+        )?.initialIndex, 2)
+    }
+
+    private var foldableGalleryDiff: String {
+        (1...4).map { line in
+            "@@ -\(line),2 +\(line),2 @@\n-old-\(line)\n+new-\(line)"
+        }.joined(separator: "\n")
+    }
+
+    private var galleryMarkdownStyle: MarkdownStyle {
+        MarkdownStyle.make(
+            role: .assistant, colorScheme: .light, fontScale: 1, tokens: ThemeStore().tokens(for: .light)
+        )
+    }
+
     func testUserMarkdownAndStructuredImagesOpenAtTheirIndicesInOneGallery() throws {
         let blocks = MarkdownParser.shared.parse("![正文](file:///tmp/a.png)").blocks
         let inputs: [CodexAppServerUserInput] = [

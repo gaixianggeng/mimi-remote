@@ -103,6 +103,7 @@ struct SettingsView: View {
     @Environment(\.themeSystemColorScheme) private var themeSystemColorScheme
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
@@ -170,6 +171,10 @@ struct SettingsView: View {
         .onAppear(perform: applyDebugLaunchRouteIfNeeded)
     }
 
+    private var hidesTopTabBar: Bool {
+        !showsDoneButton && hasCompactTabBar && !hasBottomTabBar
+    }
+
     @ViewBuilder
     private func settingsContent(tokens: ThemeTokens, resolvedColorScheme: ColorScheme) -> some View {
         // 顶层“我的”与会话、工作区共用画布；独立设置 sheet 继续保留主题背景。
@@ -190,6 +195,7 @@ struct SettingsView: View {
                     .navigationBarTitleDisplayMode(.inline)
             }
         }
+        .toolbar(hidesTopTabBar ? .hidden : .automatic, for: .tabBar)
         .environmentObject(qrScannerPresentation)
         .navigationDestination(for: SettingsDestination.self) { destination in
             SettingsDestinationView(navigation: navigation, qrScannerPresentation: qrScannerPresentation, destination: destination)

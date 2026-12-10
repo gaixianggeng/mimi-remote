@@ -16,6 +16,7 @@ struct ConversationMessageContent: View {
     @State private var previewURL: URL?
     @State private var previewingPath: String?
     @State private var previewError: String?
+    @State private var expandedFoldedBlockIDs: Set<Int> = []
 
     var body: some View {
         Group {
@@ -35,6 +36,9 @@ struct ConversationMessageContent: View {
             .quickLookPreview($previewURL)
             .sheet(item: $agyHTMLPreview) { preview in
                 AgyHTMLPreviewView(preview: preview)
+            }
+            .onChange(of: message.id) { _, _ in
+                expandedFoldedBlockIDs.removeAll()
             }
     }
 
@@ -342,10 +346,91 @@ struct ConversationMessageContent: View {
         blocks: [MarkdownBlock], style: MarkdownStyle, context: ConversationImageGalleryContext?,
         isProvisionalPlainStreaming: Bool = false
     ) -> some View {
-        MessageMarkdownBody(
-            blocks: blocks, style: style, fillsWidth: message.role == .assistant,
-            galleryContext: context, isProvisionalPlainStreaming: isProvisionalPlainStreaming
-        )
+        let chunks = Self.markdownContentChunks(for: blocks)
+        if chunks.count == 1, case .standard(_, let singleBlocks) = chunks[0] {
+            MessageMarkdownBody(
+                blocks: singleBlocks, style: style, fillsWidth: message.role == .assistant,
+                galleryContext: context, isProvisionalPlainStreaming: isProvisionalPlainStreaming
+            )
+        } else {
+            let galleryContext = context ?? ConversationImageGalleryCollector.context(from: blocks)
+            VStack(alignment: .leading, spacing: style.blockSpacing) {
+                ForEach(chunks) { chunk in
+                    switch chunk {
+                    case .standard(let startIndex, let runBlocks):
+                        MessageMarkdownBody(
+                            blocks: runBlocks,
+                            style: style,
+                            fillsWidth: message.role == .assistant,
+                            blockIndexOffset: startIndex,
+                            galleryContext: galleryContext
+                        )
+                    case .foldableDiff(let diff):
+                        let isExpanded = expandedFoldedBlockIDs.contains(diff.blockID)
+                        let textStyle = MessageTextStyle(
+                            markdown: style,
+                            fontPreset: themeStore.uiFontPreset,
+                            codeFontPreset: themeStore.codeFontPreset
+                        )
+                        VStack(alignment: .leading, spacing: 4) {
+                            MessageSelectableText(
+                                content: diff.textContent(isExpanded: isExpanded),
+                                style: textStyle,
+                                fillsWidth: message.role == .assistant
+                            )
+                            ConversationFoldToggleButton(
+                                isExpanded: isExpanded,
+                                accessibilityIDPrefix: "conversation.message.diff.\(diff.blockID)"
+                            ) {
+                                if isExpanded {
+                                    expandedFoldedBlockIDs.remove(diff.blockID)
+                                } else {
+                                    expandedFoldedBlockIDs.insert(diff.blockID)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    enum MarkdownContentChunk: Identifiable {
+        case standard(startIndex: Int, blocks: [MarkdownBlock])
+        case foldableDiff(MessageTextDocument.FoldableDiffBlock)
+
+        var id: String {
+            switch self {
+            case .standard(_, let blocks):
+                return "standard-\(blocks.first?.id ?? 0)"
+            case .foldableDiff(let diff):
+                return "diff-\(diff.blockID)"
+            }
+        }
+    }
+
+    static func markdownContentChunks(for blocks: [MarkdownBlock]) -> [MarkdownContentChunk] {
+        var chunks: [MarkdownContentChunk] = []
+        var standardStartIndex = 0
+        for (index, block) in blocks.enumerated() {
+            guard let diff = MessageTextDocument.foldableDiffBlock(for: block) else { continue }
+            if standardStartIndex < index {
+                chunks.append(.standard(
+                    startIndex: standardStartIndex,
+                    blocks: Array(blocks[standardStartIndex..<index])
+                ))
+            }
+            chunks.append(.foldableDiff(diff))
+            standardStartIndex = index + 1
+        }
+        if standardStartIndex < blocks.endIndex {
+            chunks.append(.standard(
+                startIndex: standardStartIndex,
+                blocks: Array(blocks[standardStartIndex...])
+            ))
+        }
+        return chunks
     }
 
     private var isAssistantDocument: Bool {
