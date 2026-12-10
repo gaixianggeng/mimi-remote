@@ -29,6 +29,16 @@ export function projectDirs(cwd: string): string[] {
   }
 }
 
+export function claudeCommandRoots(configDir: string | undefined, projects: readonly string[]) {
+  const roots = projects.map((base) => ({ base, directory: path.join(base, ".claude", "commands") }));
+  if (configDir !== undefined) roots.unshift({ base: configDir, directory: path.join(configDir, "commands") });
+  return roots;
+}
+
+export function claudeCommandPath(directory: string, name: string): string {
+  return path.join(directory, `${name}.md`);
+}
+
 function entries(dir: string): string[] {
   try {
     return readdirSync(dir);
@@ -76,7 +86,7 @@ export function runsAsClaudeCommand(skill: SkillInput, cwd: string, configDir: s
     }
   }
   if (!loaded) return false;
-  return ![path.join(configDir, "commands"), ...projects.map((dir) => path.join(dir, ".claude", "commands"))].some((dir) =>
-    existsSync(path.join(dir, `${name}.md`)),
+  return !claudeCommandRoots(configDir, projects).some(({ directory }) =>
+    existsSync(claudeCommandPath(directory, name)),
   );
 }

@@ -115,8 +115,19 @@ describe("socket server", () => {
       writeFileSync(file, `---\nname: ${name}\ndescription: "Synthetic ${name}"\n---\nFixture body\n`);
       return file;
     }
+    function writeCommand(root: string, name: string): string {
+      const file = path.join(root, `${name}.md`);
+      mkdirSync(root, { recursive: true });
+      writeFileSync(file, "Synthetic command");
+      return file;
+    }
     const claude = writeSkill(projectSkills, "claude-only");
     const user = writeSkill(userSkills, "user-only");
+    const maskedProjectSkill = writeSkill(projectSkills, "masked-project");
+    const maskedUserSkill = writeSkill(userSkills, "masked-user");
+    const userCommand = writeCommand(path.join(env.CLAUDE_CONFIG_DIR, "commands"), "masked-project");
+    const projectCommand = writeCommand(path.join(cwd, ".claude", "commands"), "masked-user");
+    writeCommand(path.join(parent, ".claude", "commands"), "claude-only");
     const outside = writeSkill(path.join(parent, ".claude", "skills"), "outside");
     writeSkill(path.join(cwd, ".codex", "skills"), "codex-only");
     writeSkill(projectSkills, "ambiguous");
@@ -136,8 +147,11 @@ describe("socket server", () => {
       expect((await client.response("invalid")).error.code).toBe(-32602);
 
       const added = writeSkill(projectSkills, "added");
+      rmSync(userCommand);
+      rmSync(projectCommand);
       client.send({ jsonrpc: "2.0", id: "refreshed", method: "skills/list", params: { cwds: [cwd], forceReload: true } });
-      expect((await client.response("refreshed")).result.data[0].skills[0].path).toBe(added);
+      expect((await client.response("refreshed")).result.data[0].skills.map((skill: { path: string }) => skill.path))
+        .toEqual([added, claude, maskedProjectSkill, maskedUserSkill, user]);
     } finally {
       client.close();
     }

@@ -1,7 +1,7 @@
 import { constants } from "node:fs";
 import { lstat, open, opendir, realpath, stat } from "node:fs/promises";
 import path from "node:path";
-import { typeable } from "../claude/skillCommand.ts";
+import { claudeCommandPath, claudeCommandRoots, typeable } from "../claude/skillCommand.ts";
 import { claudeConfigDir } from "../claude/transcripts.ts";
 import { RpcError } from "../rpc/frames.ts";
 
@@ -122,10 +122,22 @@ export async function listSkills(raw: unknown) {
     throw RpcError.invalidParams("skills/list.cwds 必须是已解析的工作区目录");
   }
   const user = await canonicalDirectory(claudeConfigDir());
+  const commandDirectories = (await Promise.all(claudeCommandRoots(user, [workspace]).map(async ({ base, directory }) => {
+    const resolved = await canonicalDirectory(directory);
+    return resolved && isWithin(base, resolved) ? resolved : undefined;
+  }))).filter((directory) => directory !== undefined);
   // Read metadata on each request, including forceReload. This never starts Claude Code.
   const [userSkills, projectSkills] = await Promise.all([
     user ? skillsInRoot(user, "skills", "user") : Promise.resolve([]),
     skillsInRoot(workspace, path.join(".claude", "skills"), "repo"),
   ]);
-  return { data: [{ cwd, skills: uniqueSkills([...userSkills, ...projectSkills]), errors: [] }] };
+  const skills: SkillEntry[] = [];
+  for (const skill of uniqueSkills([...userSkills, ...projectSkills])) {
+    // Probe only the exact name and treat a symlink as a collision without following its target.
+    const collisions = await Promise.all(commandDirectories.map((directory) =>
+      lstat(claudeCommandPath(directory, skill.name)).then(() => true, () => false),
+    ));
+    if (!collisions.includes(true)) skills.push(skill);
+  }
+  return { data: [{ cwd, skills, errors: [] }] };
 }
