@@ -30,6 +30,7 @@ const (
 
 func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, params map[string]any) (appServerGatewayValidatedParams, error) {
 	validated := appServerGatewayValidatedParams{}
+	claudeSkillList := runtimeID == appServerRuntimeClaudeID && method == "skills/list"
 	committedPendingUse := false
 	defer func() {
 		if !committedPendingUse {
@@ -120,6 +121,10 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 			}
 		}
 		validated.cwd = cwd
+		if claudeSkillList {
+			// Forward the authorized target, so a client path alias cannot change before the adapter reads it.
+			validated.cwd = scope.realPath
+		}
 		validated.hasCWD = true
 		validated.cwdScope = scope
 		validated.cwdScopeOK = true
@@ -162,7 +167,7 @@ func (r *Router) validateGatewayPolicyParams(runtimeID string, method string, pa
 			}
 		}
 	}
-	if cwd, ok := gatewayStringParam(params, "cwd"); ok {
+	if cwd, ok := gatewayStringParam(params, "cwd"); ok && !claudeSkillList {
 		scope, pendingManagedPath, scopeOK := r.gatewayScopeForPathWithPendingUse(cwd, gatewayMethodNeedsManagedPendingUse(method))
 		if !scopeOK && method == "thread/list" {
 			scope, scopeOK = r.gatewayReadOnlyScopeForHistoryPath(cwd)

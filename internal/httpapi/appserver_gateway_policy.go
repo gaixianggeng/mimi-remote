@@ -127,6 +127,9 @@ func gatewayPolicyErrorFromAdmission(id *json.RawMessage, err error) *appServerG
 
 func (p *appServerGatewayPolicy) methodAllowed(method string) bool {
 	_, ok := appServerAllowedMethodsForRuntime(p.runtimeID)[method]
+	if ok && method == "skills/list" && normalizeAppServerRuntimeID(p.runtimeID) == appServerRuntimeClaudeID {
+		return p.router != nil && p.router.claudeBridgeProbe().supportsClaudeSkillsList()
+	}
 	return ok
 }
 

@@ -13,6 +13,7 @@ import { CommandCatalog, sdkCommandDiscovery, type DiscoverCommands } from "./cl
 import { ModelCatalog, sdkModelDiscovery, type DiscoverModels } from "./claude/models.ts";
 import { createAccountHandlers } from "./handlers/account.ts";
 import { createCommandHandlers } from "./handlers/commands.ts";
+import { listSkills } from "./handlers/skills.ts";
 import { createThreadHandlers } from "./handlers/threads.ts";
 import { createTurnHandlers } from "./handlers/turns.ts";
 import { isHolderWorking } from "./runtime/holders.ts";
@@ -199,6 +200,7 @@ export function createApp(options: AppOptions): App {
     ["turn/interrupt", (params) => turns.turnInterrupt(params)],
     ["thread/name/set", (params) => turns.threadSetName(params)],
     ["model/list", () => account.modelList()],
+    ["skills/list", listSkills],
     ["slashCommand/list", (params) => commands.list(params)],
     ["account/rateLimits/read", () => account.rateLimitsRead()],
   ]);

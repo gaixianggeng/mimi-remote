@@ -82,6 +82,11 @@ func (p appServerBridgeProbe) supportsMethod(method string, legacy func(string) 
 	return legacy(p.Version)
 }
 
+// The legacy bridge returns process-wide names without usable skill paths.
+func (p appServerBridgeProbe) supportsClaudeSkillsList() bool {
+	return p.Healthy && p.Adapter != nil && p.Adapter.Supports("skills/list")
+}
+
 func (p appServerBridgeProbe) fullAccessAvailable() bool {
 	if !p.Healthy {
 		return false
