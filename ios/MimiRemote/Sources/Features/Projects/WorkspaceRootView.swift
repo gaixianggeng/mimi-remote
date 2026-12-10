@@ -829,8 +829,6 @@ struct WorkspaceRootView: View {
     }
 
     private func projectPagerScrollView() -> some View {
-        // scrollTransition 闭包是 Sendable；先冻结成值类型快照，避免直接跨隔离域读取 Environment。
-        let allowsSpatialMotion = !reduceMotion
         let projectCount = sessionStore.sidebarProjects.count
 
         return ScrollView(.horizontal, showsIndicators: false) {
@@ -846,13 +844,8 @@ struct WorkspaceRootView: View {
                         await refreshWorkspaceContent(projectID: project.id)
                     }
                     .containerRelativeFrame(.horizontal)
-                    // 离开视口中心的页面按进度缩小并变淡。scrollTransition 的相位跟着
-                    // 手指走，所以缩放是 1:1 可中断的，而不是松手后再播一段固定动画。
-                    .scrollTransition(.interactive, axis: .horizontal) { content, phase in
-                        content
-                            .scaleEffect(!allowsSpatialMotion || phase.isIdentity ? 1 : 0.97)
-                            .opacity(!allowsSpatialMotion || phase.isIdentity ? 1 : 0.72)
-                    }
+                    // D1 方案 B：去掉整页 scrollTransition 的缩放与组透明度衰减，
+                    // 采用纯原生平推分页，避免整屏离屏合成与纹理带宽开销。
                     .id(project.id)
                 }
             }
