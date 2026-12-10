@@ -187,6 +187,10 @@ struct ComposerView: View {
         .task {
             await prepareComposer()
         }
+        .task(id: composerSkillRequest) {
+            guard let request = composerSkillRequest else { return }
+            await refreshComposerSkillCatalog(request)
+        }
         .onDisappear {
             sessionStore.invalidateNativePromptSuggestion()
             if sessionStore.activeComposerInstanceID == composerInstanceID {
@@ -1562,16 +1566,20 @@ struct ComposerView: View {
         .accessibilityIdentifier("composer.skill")
         .help(L10n.text("ui.select_skill_or_type_in_the_input_box"))
         .popover(isPresented: $showsSkillPicker, arrowEdge: .bottom) {
+            let request = composerSkillRequest
+            let catalog = composerClaudeSkillCatalog
             SkillPickerPanel(
                 skills: enabledSkillShortcuts,
                 selectedPaths: selectedSkillPaths,
-                errorMessage: sessionStore.capabilityErrorMessage,
-                isRefreshing: sessionStore.isRefreshingCapabilities,
+                errorMessage: catalog == nil ? sessionStore.capabilityErrorMessage : catalog?.errorMessage,
+                isRefreshing: catalog == nil ? sessionStore.isRefreshingCapabilities : catalog?.requestID != nil,
                 onToggle: { skill in
+                    guard canSelectCatalogSkill(skill, from: request) else { return }
                     toggleSkillAttachment(skill)
                 },
                 onRefresh: {
-                    Task { await sessionStore.refreshCapabilities(forceReload: true) }
+                    guard let request else { return }
+                    Task { await refreshComposerSkillCatalog(request, forceReload: true) }
                 },
                 onManualAdd: {
                     showsSkillPicker = false
@@ -1592,8 +1600,7 @@ struct ComposerView: View {
         guard RuntimeFeatureSupport.supportsSkills(for: composerRuntimeProvider) else {
             return []
         }
-        // 菜单直接消费 agentd capabilities，避免写死技能短语；排序后截断，保证菜单稳定且不拖慢 body。
-        return (sessionStore.capabilityList?.skills ?? [])
+        return sessionStore.conversationSkills(for: composerSkillRequest?.scope)
             .filter(\.enabled)
             .sorted { lhs, rhs in
                 lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending

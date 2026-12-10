@@ -275,6 +275,7 @@ extension SessionStore {
         setRecentWorkspacesIfChanged([mimiDemo, sampleApp])
         // 固定能力数据让真机 UI 回归可以离线验证两个 Skill 入口的多选/取消；
         // 仅存在于 Debug 内存种子，不读取用户目录，也不会写回服务端。
+        capabilityListOrigin = CapabilityListOrigin(hostScope: appStore.activeHostScope, cwd: mimiDemo.path)
         capabilityList = CapabilityListResponse(
             path: mimiDemo.path,
             skills: [

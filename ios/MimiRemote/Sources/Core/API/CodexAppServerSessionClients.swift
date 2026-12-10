@@ -322,6 +322,10 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse {
         try await codexClient.capabilities(path: path, forceReload: forceReload)
     }
+    func claudeSkills(workspace: AgentWorkspace, forceReload: Bool) async throws -> [SkillCapability] {
+        try await bundle.runtime(for: "claude").claudeSkills(workspace: workspace, forceReload: forceReload)
+    }
+
     func resolveWorkspace(path: String) async throws -> AgentWorkspace { try await codexClient.resolveWorkspace(path: path) }
     func createWorktree(path: String, name: String?, base: String?, branch: String?) async throws -> WorktreeCreateResponse { try await codexClient.createWorktree(path: path, name: name, base: base, branch: branch) }
     func worktreeBranches(path: String) async throws -> WorktreeBranchListResponse { try await codexClient.worktreeBranches(path: path) }

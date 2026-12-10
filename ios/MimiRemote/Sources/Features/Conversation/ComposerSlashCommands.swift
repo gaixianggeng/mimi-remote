@@ -10,6 +10,7 @@ extension ComposerView {
     @ViewBuilder
     var composerAutocompleteOverlay: some View {
         let suggestions = autocompleteSuggestions
+        let request = composerSkillRequest
         if let query = activeSkillQuery, !suggestions.isEmpty {
             ComposerAutocompletePanel(
                 trigger: query.trigger,
@@ -18,7 +19,7 @@ extension ComposerView {
                 // 约 4 行（iPhone）或 6 行（iPad），其余滚动，避免顶出可视区域。
                 maxListHeight: usesNarrowComposerLayout ? 184 : 276,
                 onSelect: { suggestion in
-                    selectAutocompleteSuggestion(suggestion)
+                    selectAutocompleteSuggestion(suggestion, skillRequest: request)
                 }
             )
             .environmentObject(themeStore)
@@ -43,7 +44,7 @@ extension ComposerView {
         case .skill:
             return ComposerAutocompleteRanking.rank(skills, query: activeSkillQuery.query)
         case .command:
-            // 能力目录目前固定来自 Codex（#370），Claude 会话里不能把它当成 Claude 技能展示。
+            // Claude 的斜杠命令继续使用运行时命令目录，结构化技能从 $ 与技能面板插入。
             let slashSkills = CodexAppServerSessionRuntime.normalizedRuntimeProvider(composerRuntimeProvider) == "codex"
                 ? skills
                 : []
@@ -113,6 +114,44 @@ extension ComposerView {
         return commands
     }
 
+    var composerSkillRequest: ConversationSkillRequest? {
+        let scope = sessionStore.conversationSkillScope(
+            for: sessionStore.selectedSession,
+            runtimeProvider: composerRuntimeProvider,
+            fallbackCWD: sessionStore.selectedCommandActionPath
+        )
+        return sessionStore.conversationSkillRequest(for: scope, displayedSessionID: sessionStore.selectedSessionID)
+    }
+
+    var composerClaudeSkillCatalog: ConversationSkillCatalog? {
+        guard composerRuntimeProvider == "claude" else { return nil }
+        guard let request = composerSkillRequest,
+              var catalog = sessionStore.claudeSkillCatalogs[request.scope] else { return ConversationSkillCatalog() }
+        if catalog.statusSelection != request.selection {
+            catalog.errorMessage = nil
+        }
+        if catalog.request != request {
+            catalog.requestID = nil
+        }
+        return catalog
+    }
+
+    func refreshComposerSkillCatalog(_ request: ConversationSkillRequest, forceReload: Bool = false) async {
+        guard request == composerSkillRequest else { return }
+        if request.scope.runtimeProvider == "claude" {
+            await sessionStore.refreshClaudeSkills(request, forceReload: forceReload)
+        } else if forceReload || sessionStore.capabilityListOrigin != CapabilityListOrigin(
+            hostScope: request.scope.hostScope, cwd: request.scope.cwd
+        ) {
+            await sessionStore.refreshCapabilities(forceReload: forceReload)
+        }
+    }
+
+    func canSelectCatalogSkill(_ skill: SkillCapability, from request: ConversationSkillRequest?) -> Bool {
+        guard let request, request == composerSkillRequest else { return false }
+        return enabledSkillShortcuts.contains { $0.path == skill.path }
+    }
+
     var claudeSlashCommandCatalogKey: ClaudeSlashCommandCatalogKey? {
         guard sessionStore.selectedSession?.cwdMissing != true else {
             return nil
@@ -147,12 +186,16 @@ extension ComposerView {
     func commitAutocompleteSelection() {
         let suggestions = autocompleteSuggestions
         guard !suggestions.isEmpty else { return }
-        selectAutocompleteSuggestion(suggestions[min(selectedSkillSuggestionIndex, suggestions.count - 1)])
+        selectAutocompleteSuggestion(
+            suggestions[min(selectedSkillSuggestionIndex, suggestions.count - 1)],
+            skillRequest: composerSkillRequest
+        )
     }
 
-    func selectAutocompleteSuggestion(_ suggestion: ComposerAutocompleteSuggestion) {
+    func selectAutocompleteSuggestion(_ suggestion: ComposerAutocompleteSuggestion, skillRequest: ConversationSkillRequest?) {
         switch suggestion {
         case .skill(let skill):
+            guard canSelectCatalogSkill(skill, from: skillRequest) else { return }
             selectSkillFromAutocomplete(skill)
         case .command(let command):
             // 暂不可用的命令保留草稿和浮层，原因已经显示在行内。

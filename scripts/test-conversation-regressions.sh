@@ -177,6 +177,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ComposerTouchTargetSourceTests \
   -only-testing:MimiRemoteTests/WorkbenchShellMetadataBudgetTests \
   -only-testing:MimiRemoteTests/ClaudeSlashCommandCatalogTests \
+  -only-testing:MimiRemoteTests/ClaudeSkillCatalogTests \
   -only-testing:MimiRemoteTests/DeepSeekComposerPolicyTests \
   -only-testing:MimiRemoteTests/RuntimeCatalogRefreshTests \
   -only-testing:MimiRemoteTests/DeepSeekSearchRoutingTests \

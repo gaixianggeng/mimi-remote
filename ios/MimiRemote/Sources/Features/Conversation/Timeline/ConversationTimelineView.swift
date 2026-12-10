@@ -62,6 +62,8 @@ struct ConversationTimelineView: View {
         let timelineProvider = ConversationTimelineProvider(
             runtimeProvider: displayedSession?.runtimeProvider ?? displayedSession?.source
         )
+        let skillScope = displayedSession.flatMap(timelineSkillScope)
+        let skillRequest = sessionStore.conversationSkillRequest(for: skillScope, displayedSessionID: displayedSessionID)
         // body 只读来源与已发布列表；投影、时间分隔、旧位置捕获和发布在同一个 onChange 中完成。
         // 处于后台非活跃 Tab 时冻结已发布快照与行输入，避免后台流式持续触发 Markdown 解析与 TextKit 排版。
         let timelineSnapshot = ConversationTimelineForegroundGate.displayedSnapshot(
@@ -140,7 +142,9 @@ struct ConversationTimelineView: View {
                 provider: timelineProvider,
                 activeUserDeliveryMessageID: activeUserDeliveryMessageID,
                 crossSessionOriginMessageID: crossSessionOriginMessageID,
-                skills: sessionStore.capabilityList?.skills ?? [],
+                skills: sessionStore.conversationSkills(for: skillScope),
+                skillScope: skillScope,
+                skillSessionID: displayedSessionID,
                 isHistoryLoading: isHistoryLoading,
                 canLoadEarlierHistory: sessionStore.canLoadEarlierHistory(sessionID: displayedSessionID)
             )
@@ -151,6 +155,11 @@ struct ConversationTimelineView: View {
             tailStatus = nil
             incomingIdentity = .suspended
         }
+        // 冻结行仍指向原会话；同一 ID 更新了目录、运行时或主机后只显示历史原始技能名。
+        let renderedSkillScope = isDetailActive
+            ? skillScope
+            : sessionStore.sessionsByID[renderedScope.sessionID].flatMap(timelineSkillScope)
+        let rowSkills = rowContext.resolvedSkills(for: renderedSkillScope, sessionID: renderedScope.sessionID)
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 // 用 List 替代 ScrollView + LazyVStack：行高是真实测量值、
@@ -179,7 +188,7 @@ struct ConversationTimelineView: View {
                                     provider: rowContext.provider,
                                     activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
                                     crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
-                                    skills: rowContext.skills,
+                                    skills: rowSkills,
                                     timestampSeparator: timestampSeparators[item.id],
                                     tokens: tokens
                                 )
@@ -230,6 +239,10 @@ struct ConversationTimelineView: View {
                     }
                 }
                 .listStyle(.plain)
+                .task(id: skillRequest) {
+                    guard let skillRequest, skillRequest.scope.runtimeProvider == "claude" else { return }
+                    await sessionStore.refreshClaudeSkills(skillRequest)
+                }
                 // 过程步骤按自身高度紧凑排列；其余行各自用系统原值兜底（见
                 // systemMinimumRowContentHeight），间距与改动前一致。
                 .environment(\.defaultMinListRowHeight, 0)
@@ -319,6 +332,14 @@ struct ConversationTimelineView: View {
                 scrollController.invalidate()
             }
         }
+    }
+
+    private func timelineSkillScope(for session: AgentSession) -> ConversationSkillScope? {
+        sessionStore.conversationSkillScope(
+            for: session, runtimeProvider: session.runtimeProvider ?? session.source,
+            fallbackCWD: explicitSessionID == nil && session.id == sessionStore.selectedSessionID
+                ? sessionStore.selectedCommandActionPath : nil
+        )
     }
 
     @ViewBuilder
@@ -431,7 +452,8 @@ struct ConversationTimelineView: View {
                 previewFile: { path in
                     try await sessionStore.previewFile(path: path)
                 },
-                supportsAgyHTML: provider == .agy
+                supportsAgyHTML: provider == .agy,
+                allowsSkillNameFallback: provider != .claude
             )
                 .equatable()
                 .padding(.leading, item.isProcessStep ? 12 : 0)
@@ -917,8 +939,15 @@ struct ConversationTimelineFrozenRowContext: Equatable {
     var activeUserDeliveryMessageID: UUID? = nil
     var crossSessionOriginMessageID: UUID? = nil
     var skills: [SkillCapability] = []
+    var skillScope: ConversationSkillScope? = nil
+    var skillSessionID: SessionID? = nil
     var isHistoryLoading = false
     var canLoadEarlierHistory = false
+
+    func resolvedSkills(for scope: ConversationSkillScope?, sessionID: SessionID) -> [SkillCapability] {
+        guard let scope, skillScope == scope, skillSessionID == sessionID else { return [] }
+        return skills
+    }
 }
 
 private final class ConversationTimelineFrozenRowContextBox {

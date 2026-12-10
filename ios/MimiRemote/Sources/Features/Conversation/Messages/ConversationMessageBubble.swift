@@ -12,6 +12,7 @@ struct ConversationMessageContent: View {
     let stop: () -> Void
     let previewFile: (String) async throws -> URL
     var supportsAgyHTML = false
+    var allowsSkillNameFallback = true
     @State private var agyHTMLPreview: AgyHTMLPreview?
     @State private var previewURL: URL?
     @State private var previewingPath: String?
@@ -515,7 +516,8 @@ struct ConversationMessageContent: View {
     private func userPayloadAccessories(style: MarkdownStyle) -> some View {
         ForEach(payloadSkillItems) { item in
             if case .skill(let name, let path) = item {
-                let capability = skills.first { $0.path == path || $0.name == name }
+                let capability = skills.first { $0.path == path }
+                    ?? (allowsSkillNameFallback ? skills.first { $0.name == name } : nil)
                 SkillInvocationCard(
                     metadata: SkillVisualMetadata(name: name, path: path, capability: capability),
                     sendStatus: message.sendStatus,

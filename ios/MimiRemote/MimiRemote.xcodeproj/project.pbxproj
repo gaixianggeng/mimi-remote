@@ -708,6 +708,9 @@
 		FE7925B02EBF16C77F481FEB /* WorkbenchTopScrollEdgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03002CA7461CEF9230A28C2A /* WorkbenchTopScrollEdgeTests.swift */; };
 		FF1D6935B9D557E705085E5D /* testFailureToastWithRetryAndExpandedDetailsOnIPhone.1.png in Resources */ = {isa = PBXBuildFile; fileRef = 702EDBE699CF33D7487AEA8D /* testFailureToastWithRetryAndExpandedDetailsOnIPhone.1.png */; };
 		FF30D18FE63EA561E779924B /* testCrossSessionContinuationHidesInternalAddresses.1.png in Resources */ = {isa = PBXBuildFile; fileRef = CB64B805952E5CC416C28EAF /* testCrossSessionContinuationHidesInternalAddresses.1.png */; };
+		90165B580FF2EA51A3FC849C /* ClaudeSkillCatalogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0612D1CEBD85D7D9D0BDA94 /* ClaudeSkillCatalogTests.swift */; };
+		931E7328096C169D801627DB /* CodexAppServerSkills.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B28FD88222A51FFA0A4BE9B /* CodexAppServerSkills.swift */; };
+		ECE8E7CD6F2420AC908DE8C1 /* SessionStoreSkillCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9094AAB210EDE4B197F11AF /* SessionStoreSkillCatalog.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -1447,6 +1450,9 @@
 		FEBDB094EFEA5301CE33FD1C /* testUnconfiguredConnectionSettingsOnCompactWidthAtAccessibilitySize.unconfigured-compact-accessibility.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "testUnconfiguredConnectionSettingsOnCompactWidthAtAccessibilitySize.unconfigured-compact-accessibility.png"; sourceTree = "<group>"; };
 		FF05DA7F5D79908E657BE936 /* SessionStorePermissionUpdateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStorePermissionUpdateTests.swift; sourceTree = "<group>"; };
 		FFB374BAC8444A29B353D6C9 /* MimiTailcatBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MimiTailcatBridge.m; sourceTree = "<group>"; };
+		E0612D1CEBD85D7D9D0BDA94 /* ClaudeSkillCatalogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudeSkillCatalogTests.swift; sourceTree = "<group>"; };
+		2B28FD88222A51FFA0A4BE9B /* CodexAppServerSkills.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexAppServerSkills.swift; sourceTree = "<group>"; };
+		D9094AAB210EDE4B197F11AF /* SessionStoreSkillCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStoreSkillCatalog.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1669,6 +1675,7 @@
 				54AAB784C642D2B0234E48BA /* CameraAttachmentTests.swift */,
 				83CFAE116262795C7501365E /* CarStatusSnapshotTests.swift */,
 				141B96EFDFD875050A84A1A5 /* ClaudeReplayCursorTests.swift */,
+				E0612D1CEBD85D7D9D0BDA94 /* ClaudeSkillCatalogTests.swift */,
 				FAC43605DB75870DB1F1FF50 /* ClaudeSlashCommandCatalogTests.swift */,
 				FE88AF3AFFBFA21734BC5D1E /* ClaudeTakeoverTests.swift */,
 				33A587C7ADE30CC199C1B718 /* CodexAppServerBufferedReplayTests.swift */,
@@ -1960,6 +1967,7 @@
 				049E1F8A9BBD15AF6BEE9E28 /* CodexAppServerSessionConnection.swift */,
 				893114587B69C0D3F325157C /* CodexAppServerSessionIndexProjection.swift */,
 				D13E0CB3B7056752941144BD /* CodexAppServerSessionRuntime.swift */,
+				2B28FD88222A51FFA0A4BE9B /* CodexAppServerSkills.swift */,
 				ADDB6C4CC2E14AFF547B6AA4 /* CodexAppServerSlashCommands.swift */,
 				DD3F9E8A8ED2FD8317FB92F2 /* CodexAppServerThreadOwnership.swift */,
 				BBA6E082051A620B6BDFFED5 /* CodexAppServerTransport.swift */,
@@ -2546,6 +2554,7 @@
 				E4D4EA837FDF28DBB7FFC890 /* SessionStoreAppReviewPrompt.swift */,
 				57040D514FF4A6CD6BF4E15B /* SessionStoreArchiveReconciliation.swift */,
 				8C623E726856F5C8075C620F /* SessionStoreAsyncQuestions.swift */,
+				D9094AAB210EDE4B197F11AF /* SessionStoreSkillCatalog.swift */,
 				1712629E471DC054121CF672 /* SessionStoreClaudeSlashCommands.swift */,
 				19FA5201EA09AE205F7A868F /* SessionStoreClaudeTakeover.swift */,
 				60273E9CD96B53132F70E35C /* SessionStoreComposerDraftAppend.swift */,
@@ -3025,6 +3034,7 @@
 				03E7996441667D59DF2F9E3A /* CameraAttachmentTests.swift in Sources */,
 				101A9079E24B09BCAB8B54FF /* CarStatusSnapshotTests.swift in Sources */,
 				460BC005B244E583776EF33D /* ClaudeReplayCursorTests.swift in Sources */,
+				90165B580FF2EA51A3FC849C /* ClaudeSkillCatalogTests.swift in Sources */,
 				69AE3050ADFD81F02BF710A5 /* ClaudeSlashCommandCatalogTests.swift in Sources */,
 				55AA18B00A0BF1D39C94F8AF /* ClaudeTakeoverTests.swift in Sources */,
 				12AA43D563702BCA3F35950B /* CodexAppServerBufferedReplayTests.swift in Sources */,
@@ -3280,6 +3290,7 @@
 				F660CF6678E0A20AFBA5755C /* CodexAppServerSessionConnection.swift in Sources */,
 				040BC24F9850CCE469B64B10 /* CodexAppServerSessionIndexProjection.swift in Sources */,
 				5344C41233BA0E47A0C29FDA /* CodexAppServerSessionRuntime.swift in Sources */,
+				931E7328096C169D801627DB /* CodexAppServerSkills.swift in Sources */,
 				4BD3D2DB2EEC2DE0447C75DC /* CodexAppServerSlashCommands.swift in Sources */,
 				A9672A5CCD14CB34B13ED66A /* CodexAppServerThreadOwnership.swift in Sources */,
 				C1F8D4D973088684344C9DB6 /* CodexAppServerTransport.swift in Sources */,
@@ -3479,6 +3490,7 @@
 				754D1C4AF24C98344A3C7B97 /* SessionStoreAppReviewPrompt.swift in Sources */,
 				CE453DEAE9CC570792AE36D4 /* SessionStoreArchiveReconciliation.swift in Sources */,
 				E4E56BBA51A08EFC91D20F60 /* SessionStoreAsyncQuestions.swift in Sources */,
+				ECE8E7CD6F2420AC908DE8C1 /* SessionStoreSkillCatalog.swift in Sources */,
 				589828038F5A9E17EE953184 /* SessionStoreClaudeSlashCommands.swift in Sources */,
 				8231CB311BEE5AD17A645924 /* SessionStoreClaudeTakeover.swift in Sources */,
 				AEB3969E1AE1FB37FD2D4EB2 /* SessionStoreComposerDraftAppend.swift in Sources */,
