@@ -811,6 +811,11 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
         case allowUnlisted
     }
 
+    enum HarnessComposerModelSource: Hashable {
+        case session
+        case draftDefault
+    }
+
     var runtimeProvider: String?
     var model: String?
     var modelProvider: String?
@@ -838,6 +843,8 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
     var collaborationMode: CollaborationMode?
     // 仅供本地派发前校验使用，不进入 app-server 请求；随队列持久化以保留提交时的权限边界。
     var modelSelectionPolicy: ModelSelectionPolicy
+    // 只用于输入框，提交时转换成已有的 model/provider 字段，不写入队列格式。
+    var harnessComposerModelSource: HarnessComposerModelSource? = nil
 
     enum CodingKeys: String, CodingKey {
         case runtimeProvider = "runtime_provider"
@@ -984,6 +991,31 @@ struct CodexAppServerTurnOptions: Codable, Hashable {
         sanitized.collaborationMode = .default
         sanitized.modelSelectionPolicy = .catalogOnly
         return sanitized
+    }
+
+    var harnessModelSelection: HarnessModelSelection? {
+        HarnessModelSelection(provider: modelProvider, model: model, reasoningEffort: reasoningEffort)
+    }
+
+    mutating func useHarnessSessionModel(_ selection: HarnessModelSelection?) {
+        runtimeProvider = "deepseek"
+        harnessComposerModelSource = .session
+        model = selection?.model
+        modelProvider = selection?.provider
+        reasoningEffort = selection?.reasoningEffort
+        serviceTier = nil
+    }
+
+    @discardableResult
+    mutating func prepareHarnessComposerModelForSubmit() -> Bool {
+        let inherits = harnessComposerModelSource == .session
+        harnessComposerModelSource = nil
+        if inherits {
+            model = nil
+            modelProvider = nil
+            reasoningEffort = nil
+        }
+        return inherits
     }
 
     func sanitizedForRuntimePolicy() -> CodexAppServerTurnOptions {

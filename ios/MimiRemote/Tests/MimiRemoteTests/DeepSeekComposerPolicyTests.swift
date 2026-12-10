@@ -89,6 +89,129 @@ final class DeepSeekComposerPolicyTests: XCTestCase {
         XCTAssertEqual(resolved.options.reasoningEffort, .low)
     }
 
+    func testExistingSessionUsesNextModelAndOnlySendsExplicitModelOverride() async throws {
+        let project = makeProject(id: "harness-model-project")
+        let directory = try JSONDecoder().decode(HarnessJSONValue.self, from: Data("""
+        {"items": [{"sessionId": "harness-session", "projections": {"values": {"modelSelection": {
+            "lastUsed": {"provider": "old", "model": "previous-model"},
+            "next": {"provider": "fixture", "model": "shared-model", "reasoningEffort": "off"}
+        }}}}]}
+        """.utf8))
+        let page = try HarnessSessionDirectoryDecoding.sessionsPage(from: directory, runtimeProvider: "deepseek", workspace: nil)
+        let official = CodexAppServerModelOption(id: "shared-model", provider: "deepseek-official",
+                                                 runtimeProvider: "deepseek", isDefault: true)
+        let fixture = CodexAppServerModelOption(id: "shared-model", provider: "fixture", runtimeProvider: "deepseek")
+        let catalog = [official, fixture]
+        let client = MockSessionStoreClient(projects: [project], sessions: [], modelOptions: catalog)
+        let store = makeStore(client: client)
+        let session = store.session(try XCTUnwrap(page.sessions.first), in: AgentWorkspace(project: project))
+        store.sessions = [session]
+        var sparse = session
+        sparse.harnessModelSelection = nil
+        XCTAssertEqual(store.sessionPreparedForStorage(sparse).harnessModelSelection, session.harnessModelSelection)
+        sparse.harnessModelSelection = HarnessModelSelection(provider: "new", model: "new-model", reasoningEffort: nil)
+        XCTAssertEqual(store.sessionPreparedForStorage(sparse).harnessModelSelection?.provider, "new")
+        let context = TurnSubmissionContext(hostScope: store.appStore.activeHostScope,
+                                            selectionLease: store.currentSelectionLease(),
+                                            projectID: project.id, session: session)
+
+        var options = CodexAppServerTurnOptions.default
+        DefaultModelPreferences.applyDefault(for: "deepseek", allOptions: catalog, session: session, to: &options)
+        XCTAssertEqual(options.model, "shared-model")
+        XCTAssertEqual(options.modelProvider, "fixture")
+        XCTAssertEqual(options.reasoningEffort, .off)
+        let gridSelection = ModelReasoningGridSelection(modelID: "shared-model", effort: .off, provider: options.modelProvider)
+        XCTAssertEqual(catalog.first(where: gridSelection.matches)?.provider, "fixture")
+
+        // 恢复输入框状态后，保留继承语义；线上/落盘仍只写原有的发送选项。
+        var submitted = CodexAppServerTurnOptions.default
+        ComposerModelSelectionSnapshot(options: options).apply(to: &submitted)
+        XCTAssertTrue(submitted.prepareHarnessComposerModelForSubmit())
+        let payload = await store.payloadResolvingRequiredModel(.init(prompt: "first", options: submitted), submissionContext: context)
+        XCTAssertNil(RuntimeFeatureSupport.submissionError(for: payload, session: session))
+        XCTAssertNil(payload.options.harnessModelSelection)
+        XCTAssertNil(payload.options.reasoningEffort)
+        XCTAssertEqual(client.modelOptionsCallCount, 0)
+        let queue = QueuedTurnEntry(sessionID: session.id, payload: payload, clientMessageID: "fixture", intent: .standard)
+        let queueData = try JSONEncoder().encode(queue)
+        let queueJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: queueData) as? [String: Any])
+        let encodedPayload = try XCTUnwrap(queueJSON["payload"] as? [String: Any])
+        let encodedOptions = try XCTUnwrap(encodedPayload["options"] as? [String: Any])
+        XCTAssertEqual(encodedOptions["model_selection_policy"] as? String, "catalogOnly")
+        XCTAssertNil(encodedOptions["model"])
+        XCTAssertNil(encodedOptions["model_provider"])
+        let restoredQueue = try JSONDecoder().decode(QueuedTurnEntry.self, from: queueData)
+        XCTAssertNil(restoredQueue.payload.options.model)
+        XCTAssertNil(restoredQueue.payload.options.modelProvider)
+        XCTAssertNil(restoredQueue.payload.options.harnessComposerModelSource)
+
+        // 高级设置仅改 provider，或点选同名目录模型，都代表用户要换路由。
+        var advanced = options
+        advanced.modelProvider = "custom"
+        AdvancedTurnOptionsSheet.applyModelEdit(to: &advanced, openingSelection: options.harnessModelSelection)
+        advanced.modelSelectionPolicy = .allowUnlisted
+        XCTAssertFalse(advanced.prepareHarnessComposerModelForSubmit())
+        let custom = await store.payloadResolvingRequiredModel(.init(prompt: "second", options: advanced), submissionContext: context)
+        XCTAssertEqual(custom.options.modelProvider, "custom")
+
+        ModelReasoningGridCatalog.applySelection(option: official, effort: nil, preservesServerDefault: false,
+                                                 fallbackRuntimeProvider: "deepseek", to: &options)
+        XCTAssertFalse(options.prepareHarnessComposerModelForSubmit())
+        let overridden = await store.payloadResolvingRequiredModel(.init(prompt: "third", options: options), submissionContext: context)
+        XCTAssertEqual(overridden.options.model, "shared-model")
+        XCTAssertEqual(overridden.options.modelProvider, "deepseek-official")
+    }
+
+    func testMissingModelProjectionOnlyInheritsForExistingSession() async {
+        let project = makeProject(id: "missing-model")
+        let session = makeSession(id: "harness-session", projectID: project.id, title: "History",
+                                  status: "history", source: "deepseek", runtimeProvider: "deepseek")
+        let catalog = [CodexAppServerModelOption(id: "official", provider: "deepseek-official",
+                                                runtimeProvider: "deepseek", isDefault: true)]
+        let store = makeStore(client: MockSessionStoreClient(projects: [project], sessions: [session], modelOptions: catalog))
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+        var options = CodexAppServerTurnOptions.default
+        DefaultModelPreferences.applyDefault(for: "deepseek", allOptions: catalog, session: session, to: &options)
+        XCTAssertNil(options.harnessModelSelection)
+        XCTAssertTrue(options.prepareHarnessComposerModelForSubmit())
+        let payload = CodexAppServerTurnPayload(prompt: "test", options: options)
+        let existing = await store.payloadResolvingRequiredModel(payload)
+        XCTAssertNil(existing.options.model)
+        XCTAssertNil(RuntimeFeatureSupport.submissionError(for: existing, session: session))
+        XCTAssertNotNil(RuntimeFeatureSupport.submissionError(for: existing))
+
+        let unbound = TurnSubmissionContext(hostScope: store.appStore.activeHostScope,
+                                            selectionLease: store.currentSelectionLease(),
+                                            projectID: project.id, session: nil)
+        let newSession = await store.payloadResolvingRequiredModel(payload, submissionContext: unbound)
+        XCTAssertEqual(newSession.options.model, "official")
+        XCTAssertEqual(newSession.options.modelProvider, "deepseek-official")
+    }
+
+    func testRemovedExplicitHarnessRouteDoesNotFallBackToAnotherProvider() async {
+        let project = makeProject(id: "removed-model")
+        let session = makeSession(id: "harness-session", projectID: project.id, title: "History",
+                                  status: "history", source: "deepseek", runtimeProvider: "deepseek")
+        let official = CodexAppServerModelOption(id: "shared-model", provider: "deepseek-official",
+                                                 runtimeProvider: "deepseek", isDefault: true)
+        let options = CodexAppServerTurnOptions(runtimeProvider: "deepseek", model: "shared-model", modelProvider: "removed")
+        for catalog in [[official], []] {
+            let client = MockSessionStoreClient(projects: [project], sessions: [session], modelOptions: catalog)
+            let store = makeStore(client: client)
+            store.sessions = [session]
+            store.selectedSessionID = session.id
+            let payload = CodexAppServerTurnPayload(prompt: "do not switch routes", options: options)
+            let resolved = await store.payloadResolvingRequiredModel(payload)
+            XCTAssertNil(resolved.options.model)
+            XCTAssertEqual(resolved.options.modelProvider, "removed")
+            let sent = await store.sendTurn(payload)
+            XCTAssertFalse(sent)
+            XCTAssertEqual(store.errorMessage, L10n.text("ui.deepseek_models_unavailable"))
+            XCTAssertTrue(client.createPayloads.isEmpty)
+        }
+    }
+
     func testAvailabilityUsesChannelEvenWhenCatalogIsEmpty() async {
         // 该替身的 channel 字典是**整体替换**默认值，不是合并；要断言 codex 仍可用必须显式列出。
         let store = makeStore(client: MockSessionStoreClient(

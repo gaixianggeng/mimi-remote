@@ -251,7 +251,7 @@ struct ComposerView: View {
                 options: composerState.turnOptions,
                 modelOptions: modelOptionsForMenu
             ) { options in
-                composerState.updateTurnOptions { $0 = options }
+                composerState.applyAdvancedTurnOptions(options)
             }
         }
         .sheet(item: $previewingAttachment) { item in
@@ -455,6 +455,11 @@ struct ComposerView: View {
             guard activeComposerDraftScope == currentComposerDraftScope else {
                 return
             }
+            clampModelSelectionToSelectedSessionRuntime()
+        }
+        .onChange(of: sessionStore.selectedSession?.harnessModelSelection) { _, _ in
+            guard activeComposerDraftScope == currentComposerDraftScope,
+                  composerState.turnOptions.harnessComposerModelSource == .session else { return }
             clampModelSelectionToSelectedSessionRuntime()
         }
         .onChange(of: sessionStore.preserveThreadPermissionRuntimeProviders) { _, _ in
@@ -661,7 +666,9 @@ struct ComposerView: View {
             // local:* 只是创建接口返回前的临时身份。服务端 ID 回来时迁移当前可见草稿，
             // 避免用户正在输入的追加指令和模型选择被新 scope 的默认值覆盖。
             sessionStore.saveComposerDraft(outgoingDraft, for: nextScope)
-            sessionStore.saveComposerModelSelection(outgoingModelSelection, for: nextScope)
+            if outgoingModelSelection.harnessModelSource != .draftDefault {
+                sessionStore.saveComposerModelSelection(outgoingModelSelection, for: nextScope)
+            }
             sessionStore.saveComposerPermissionSelection(outgoingPermissionSelection, for: nextScope)
             sessionStore.removeComposerDraft(for: previousScope)
             sessionStore.removeComposerModelSelection(for: previousScope)

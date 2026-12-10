@@ -339,6 +339,7 @@ struct ManualSkillInputSheet: View {
 struct AdvancedTurnOptionsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: CodexAppServerTurnOptions
+    @State private var openingHarnessModelSelection: HarnessModelSelection?
     @State private var configText: String
     @State private var outputSchemaText: String
     @State private var errorMessage: String?
@@ -352,6 +353,7 @@ struct AdvancedTurnOptionsSheet: View {
         onSave: @escaping (CodexAppServerTurnOptions) -> Void
     ) {
         _draft = State(initialValue: options)
+        _openingHarnessModelSelection = State(initialValue: options.harnessModelSelection)
         _configText = State(initialValue: Self.jsonText(from: options.config))
         _outputSchemaText = State(initialValue: Self.jsonText(from: options.outputSchema))
         self.modelOptions = modelOptions
@@ -508,10 +510,18 @@ struct AdvancedTurnOptionsSheet: View {
             normalizeCatalogCapabilities()
             draft.config = try parseOptionalJSON(configText, requireObject: true, label: "config")
             draft.outputSchema = try parseOptionalJSON(outputSchemaText, requireObject: false, label: "outputSchema")
+            Self.applyModelEdit(to: &draft, openingSelection: openingHarnessModelSelection)
             onSave(draft)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    static func applyModelEdit(to options: inout CodexAppServerTurnOptions, openingSelection: HarnessModelSelection?) {
+        if RuntimeFeatureSupport.isDeepSeek(options.runtimeProvider), let selection = options.harnessModelSelection,
+           selection != openingSelection {
+            options.harnessComposerModelSource = nil
         }
     }
 

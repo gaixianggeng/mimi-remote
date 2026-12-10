@@ -90,6 +90,8 @@ struct AgentSession: Identifiable, Codable, Hashable {
     let source: String
     let runtimeProvider: String?
     let resumeID: String?
+    // Harness 目录的下一轮模型投影，只在内存中用于展示。
+    var harnessModelSelection: HarnessModelSelection?
     var createdAt: Date?
     var updatedAt: Date?
     var recencyAt: Date?
@@ -207,6 +209,7 @@ struct AgentSession: Identifiable, Codable, Hashable {
         status: String,
         source: String,
         runtimeProvider: String? = nil,
+        harnessModelSelection: HarnessModelSelection? = nil,
         resumeID: String?,
         createdAt: Date?,
         updatedAt: Date?,
@@ -243,6 +246,7 @@ struct AgentSession: Identifiable, Codable, Hashable {
         self.source = source
         let normalizedRuntimeProvider = runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.runtimeProvider = normalizedRuntimeProvider?.isEmpty == false ? normalizedRuntimeProvider : nil
+        self.harnessModelSelection = harnessModelSelection
         self.resumeID = resumeID
         self.createdAt = createdAt ?? context?.createdAt
         self.updatedAt = updatedAt

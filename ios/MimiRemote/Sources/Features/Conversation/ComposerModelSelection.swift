@@ -13,7 +13,10 @@ extension ComposerView {
         var options = developerModeEnabled
             ? composerState.turnOptions
             : composerState.turnOptions.sanitizedForStandardComposer()
+        // 普通发送也显式退出 Plan Mode，不能依赖 nil/absent。
+        options.collaborationMode = composerState.isPlanModeSelected ? .plan : .default
         options.modelSelectionPolicy = developerModeEnabled ? .allowUnlisted : .catalogOnly
+        if options.prepareHarnessComposerModelForSubmit() { return options }
         if developerModeEnabled,
            let effort = options.reasoningEffort,
            !supportsReasoningEffort(effort, modelID: options.model ?? effectiveModelID) {
@@ -26,8 +29,6 @@ extension ComposerView {
             &options,
             allowsUnlistedCodexTier: developerModeEnabled
         )
-        // 普通发送也显式退出 Plan Mode，不能依赖 nil/absent。
-        options.collaborationMode = composerState.isPlanModeSelected ? .plan : .default
         return options
     }
 
@@ -307,7 +308,10 @@ extension ComposerView {
     }
 
     var effectiveModelID: String? {
-        ModelReasoningGridCatalog.effectiveModelID(
+        if composerState.turnOptions.harnessComposerModelSource == .session {
+            return composerState.turnOptions.model
+        }
+        return ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: composerState.turnOptions.model,
             options: modelOptionsForMenu
         )
@@ -342,9 +346,14 @@ extension ComposerView {
 
     var selectedModelGridSelection: ModelReasoningGridSelection {
         let layout = modelReasoningGridLayout
-        let selectedOption = effectiveModelID.flatMap { modelID in
-            modelOptionsForMenu.first { $0.model.caseInsensitiveCompare(modelID) == .orderedSame }
+        if composerState.turnOptions.harnessComposerModelSource == .session {
+            return ModelReasoningGridSelection(
+                modelID: composerState.turnOptions.model ?? "",
+                effort: composerState.turnOptions.reasoningEffort,
+                provider: composerState.turnOptions.modelProvider
+            )
         }
+        let selectedOption = modelOption(matching: effectiveModelID)
         let option = selectedOption
             ?? layout.model(matching: effectiveModelID)
             ?? layout.models.first(where: \.isDefault)
@@ -356,11 +365,16 @@ extension ComposerView {
         )
         return ModelReasoningGridSelection(
             modelID: option?.model ?? "gpt-6-astra",
-            effort: effort
+            effort: effort,
+            provider: layout.kind == .deepSeek ? option?.provider : nil
         )
     }
 
     var modelPickerTriggerTitle: String {
+        if modelReasoningGridLayout.kind == .deepSeek,
+           let effort = selectedModelGridSelection.effort {
+            return "\(selectedModelSummaryTitle) · \(ModelReasoningGridCatalog.effortTitle(effort, kind: .deepSeek))"
+        }
         guard let selectedModel = effectiveModelID,
               let selectedEffort = developerModeEnabled
                   ? composerState.turnOptions.reasoningEffort
@@ -377,6 +391,7 @@ extension ComposerView {
     }
 
     var compactModelPickerTitle: String {
+        if modelReasoningGridLayout.kind == .deepSeek { return selectedModelSummaryTitle }
         guard let selectedModel = effectiveModelID,
               let selectedEffort = developerModeEnabled
                   ? composerState.turnOptions.reasoningEffort
@@ -411,6 +426,10 @@ extension ComposerView {
         _ option: CodexAppServerModelOption,
         effort: CodexAppServerReasoningEffort?
     ) {
+        if RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) {
+            selectModel(option, effort: effort)
+            return
+        }
         composerState.updateTurnOptions { options in
             // Default Model 只借用服务端默认模型的强度菜单，协议层继续提交 model = nil。
             ModelReasoningGridCatalog.applySelection(
@@ -472,6 +491,7 @@ extension ComposerView {
     }
 
     var defaultModelSummaryTitle: String {
+        if composerState.turnOptions.harnessComposerModelSource == .session { return L10n.text("ui.default_model") }
         guard let option = modelOptionsForMenu.first(where: \.isDefault)
             ?? modelOptionsForMenu.first
         else {
@@ -499,9 +519,19 @@ extension ComposerView {
         }
         let runtimeChanged =
             normalizedRuntimeProvider(composerState.turnOptions.runtimeProvider) != runtimeProvider
+        if !runtimeChanged, composerState.turnOptions.harnessComposerModelSource == .session {
+            composerState.updateTurnOptions { $0.useHarnessSessionModel(sessionStore.selectedSession?.harnessModelSelection) }
+            return
+        }
         let explicitModelID = composerState.turnOptions.model?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .appServerNilIfEmpty
+        // 目录刷新淘汰并不等于用户撤回了路由选择，发送时由模型校验给出提示。
+        if !runtimeChanged, RuntimeFeatureSupport.isDeepSeek(runtimeProvider),
+           composerState.turnOptions.harnessComposerModelSource == nil,
+           composerState.turnOptions.harnessModelSelection != nil, modelOption(matching: explicitModelID) == nil {
+            return
+        }
         let unsupportedModel = !developerModeEnabled
             && !isUsingBuiltInModelFallback
             && explicitModelID != nil
@@ -568,6 +598,7 @@ extension ComposerView {
         DefaultModelPreferences.applyDefault(
             for: runtimeProvider,
             allOptions: modelOptionsForMenu,
+            session: sessionStore.selectedSession,
             to: &options
         )
     }
@@ -591,6 +622,7 @@ extension ComposerView {
     func normalizeModelControlsForStandardComposer(
         _ options: inout CodexAppServerTurnOptions
     ) {
+        guard options.harnessComposerModelSource != .session else { return }
         ComposerModelSelectionCompatibility.apply(to: &options)
         let modelID = ModelReasoningGridCatalog.effectiveModelID(
             selectedModelID: options.model,
@@ -641,6 +673,11 @@ extension ComposerView {
 
     func modelOption(matching modelID: String?) -> CodexAppServerModelOption? {
         guard let modelID else { return nil }
+        if modelReasoningGridLayout.kind == .deepSeek, let provider = composerState.turnOptions.modelProvider {
+            return modelOptionsForMenu.first { option in
+                option.provider == provider && option.model.caseInsensitiveCompare(modelID) == .orderedSame
+            }
+        }
         return modelOptionsForMenu.first {
             $0.model.caseInsensitiveCompare(modelID) == .orderedSame
         } ?? modelReasoningGridLayout.model(matching: modelID)
@@ -655,6 +692,18 @@ extension ComposerView {
 
     func normalizedRuntimeProvider(_ rawValue: String?) -> String {
         CodexAppServerSessionRuntime.normalizedRuntimeProvider(rawValue)
+    }
+}
+
+extension ModelReasoningGridSelection {
+    init(option: CodexAppServerModelOption, effort: CodexAppServerReasoningEffort?) {
+        self.init(modelID: option.model, effort: effort,
+                  provider: RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) ? option.provider : nil)
+    }
+
+    func matches(_ option: CodexAppServerModelOption) -> Bool {
+        modelID.caseInsensitiveCompare(option.model) == .orderedSame
+            && (!RuntimeFeatureSupport.isDeepSeek(option.runtimeProvider) || provider == option.provider)
     }
 }
 
