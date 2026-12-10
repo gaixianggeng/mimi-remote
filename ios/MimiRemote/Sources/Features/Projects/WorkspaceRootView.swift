@@ -201,10 +201,12 @@ struct WorkspaceCatalogLoadCoordinator {
     private var currentInvocationID: UUID?
 
     @discardableResult
-    mutating func begin() -> UUID {
+    mutating func begin(showsLoadingState: Bool = true) -> UUID {
         let invocationID = UUID()
         currentInvocationID = invocationID
-        state = .loading
+        if showsLoadingState {
+            state = .loading
+        }
         return invocationID
     }
 
@@ -324,7 +326,8 @@ struct WorkspaceRootView: View {
     @State private var gatedPrefetchWorkspaceID: String?
     @State private var swipeFetchGateController: WorkspaceSwipeFetchGateController
     @Binding private var browseScope: WorkspaceSessionBrowseScope
-    @State private var catalogLoad = WorkspaceCatalogLoadCoordinator()
+    @State private var catalogLoadState: WorkspaceCatalogLoadState = .idle
+    @State private var tabReenterCoordinator = WorkspaceTabReenterCoordinator()
     @State private var manualCatalogRefreshTask: Task<Void, Never>?
     @State private var manualCatalogRefreshInvocationID: UUID?
     @State private var runtimeSessionPagesByKey: [WorkspaceSessionPresentationKey: WorkspaceRuntimeSessionPageState] = [:]
@@ -510,7 +513,7 @@ struct WorkspaceRootView: View {
             }
             migrateLegacyWorkspaceAppearance()
             synchronizeSelection()
-            // 每次进入工作区都做轻量目录同步，同时执行旧版自动候选数据清理；
+            // 每次进入工作区按 30s 冷却策略做轻量目录同步，同时执行旧版自动候选数据清理；
             // 该请求不改变当前会话和 WebSocket，上层选择保持稳定。
             await refreshCatalog()
             synchronizeSelection()
@@ -520,6 +523,8 @@ struct WorkspaceRootView: View {
             swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
             gatedFetchWorkspaceID = selectedWorkspaceID
             gatedPrefetchWorkspaceID = nil
+            tabReenterCoordinator.invalidateCatalogCooldown()
+            tabReenterCoordinator.invalidatePositioning()
             cancelManualCatalogRefresh()
             gitInspectionTarget = nil
             mergedCoordinator.resetAll()
@@ -530,8 +535,11 @@ struct WorkspaceRootView: View {
                 swipeFetchGateController.cancelAndReset(preservingSelectedID: nil)
                 gatedFetchWorkspaceID = nil
                 gatedPrefetchWorkspaceID = nil
+                tabReenterCoordinator.invalidateCatalogCooldown()
+                tabReenterCoordinator.invalidatePositioning()
+                tabReenterCoordinator.catalogLoad.reset()
+                syncCatalogLoadState()
                 cancelManualCatalogRefresh()
-                catalogLoad.reset()
                 mergedCoordinator.resetAll()
             }
         }
@@ -540,6 +548,7 @@ struct WorkspaceRootView: View {
                 sessionRefreshOwner.cancelAll(cause: .hostChange)
                 swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
                 gatedPrefetchWorkspaceID = nil
+                tabReenterCoordinator.invalidateCatalogCooldown()
                 cancelManualCatalogRefresh()
             } else {
                 swipeFetchGateController.scheduleInitialNeighborPrefetchIfNeeded(
@@ -580,6 +589,10 @@ struct WorkspaceRootView: View {
                 isExplicitTap: selectedID != nil && pendingHapticWorkspaceID == selectedID,
                 isUserPaging: pagerSelectionIsUserDriven
             )
+            tabReenterCoordinator.recordPositionedSelection(
+                hostScope: appStore.activeHostScope,
+                workspaceID: selectedID
+            )
             onWorkspaceSelectionChange?(selectedID)
         }
         .onDisappear {
@@ -597,9 +610,12 @@ struct WorkspaceRootView: View {
         }
         .task(id: isInNoHostEmptyState) {
             guard !isInNoHostEmptyState else { return }
-            // 两个新建入口先稳定渲染；Claude 通道能力独立在后台刷新，不能让网络往返
-            // 决定按钮何时才出现在布局里。
-            await sessionStore.refreshAppServerModelOptions()
+            // 两个新建入口先稳定渲染；Claude 通道能力独立在后台刷新并遵守 30s 冷却，
+            // 避免切回工作区 Tab 重复发起探测。
+            await sessionStore.refreshAppServerModelOptions(
+                channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+                now: currentDate()
+            )
         }
         .task(id: sessionRefreshScope) {
             guard !sessionRefreshScope.hasNoConfiguredHost,
@@ -666,6 +682,7 @@ struct WorkspaceRootView: View {
             }
         }
         .onChange(of: sessionStore.sidebarProjects.map(\.id)) { _, _ in
+            tabReenterCoordinator.invalidatePositioning()
             pagerTransitionState.update(pagePosition: nil)
             pagerTransitionState.pruneSlots(keepingCount: sessionStore.sidebarProjects.count)
             pagerTransitionState.update(
@@ -736,7 +753,7 @@ struct WorkspaceRootView: View {
     private var showsInPlaceConnectionProgress: Bool {
         !appStore.hasNoConfiguredHost
             && sessionStore.sidebarProjects.isEmpty
-            && (sessionStore.isEstablishingConnection || catalogLoad.state == .loading)
+            && (sessionStore.isEstablishingConnection || catalogLoadState == .loading)
     }
 
     /// 宽度够时 Runtime 筛选器并入胶囊行，内容头部整条消失；不够时退回列表上方独立一行。
@@ -841,7 +858,7 @@ struct WorkspaceRootView: View {
                 // 首次连接这台电脑期间，catalog/open 的失败只是本轮尝试的结果；此时展示
                 // "无法加载工作区" 会把仍在建立的连接说成结论。预热窗口结束后再落回原有空态。
                 workspaceConnectingState(tokens: tokens)
-            } else if catalogLoad.state == .loading {
+            } else if catalogLoadState == .loading {
                 workspaceLoadingState(tokens: tokens)
             } else if showsWorkspaceSuggestions {
                 ScrollView {
@@ -881,10 +898,16 @@ struct WorkspaceRootView: View {
                 .onAppear {
                     // 宽屏会话详情返回、切换布局容器时分页会整个重建：`scrollPosition(id:)` 不会把
                     // 首帧之前已有的选择应用到 LazyHStack，正文会停在第一页而胶囊仍标着原工作区
-                    // （#501）。与胶囊行一致，出现后按当前选择主动定位一次，不带动画。
+                    // （#501）。若本实例已定位过同一 (hostScope, targetID)，切 Tab 返回跳过重复异步 scrollTo。
+                    let hostScope = appStore.activeHostScope
+                    guard let targetID = effectiveSelectedWorkspaceID,
+                          tabReenterCoordinator.shouldPositionPager(hostScope: hostScope, workspaceID: targetID) else {
+                        return
+                    }
                     DispatchQueue.main.async {
-                        guard let targetID = effectiveSelectedWorkspaceID else { return }
-                        proxy.scrollTo(targetID, anchor: .center)
+                        guard appStore.activeHostScope == hostScope,
+                              let currentTargetID = effectiveSelectedWorkspaceID else { return }
+                        proxy.scrollTo(currentTargetID, anchor: .center)
                     }
                 }
         }
@@ -1004,7 +1027,7 @@ struct WorkspaceRootView: View {
 
     private func workspaceEmptyState(tokens: ThemeTokens) -> some View {
         let isFailure: Bool
-        if case .failed = catalogLoad.state {
+        if case .failed = catalogLoadState {
             isFailure = true
         } else {
             isFailure = false
@@ -1043,7 +1066,7 @@ struct WorkspaceRootView: View {
 
             Button {
                 if isFailure {
-                    Task { await refreshCatalog() }
+                    Task { await refreshCatalog(force: true) }
                 } else {
                     presentOpenWorkspaceSheet()
                 }
@@ -1155,10 +1178,17 @@ struct WorkspaceRootView: View {
                     }
                 }
                 .onAppear {
-                    guard let targetID = effectiveSelectedWorkspaceID else { return }
-                    // 恢复已有选择时主动定位胶囊，保证选中项不会留在横向列表的屏幕外。
+                    let hostScope = appStore.activeHostScope
+                    guard let targetID = effectiveSelectedWorkspaceID,
+                          tabReenterCoordinator.shouldPositionStrip(hostScope: hostScope, workspaceID: targetID) else {
+                        return
+                    }
+                    // 恢复已有选择时主动定位胶囊，保证选中项不会留在横向列表的屏幕外；
+                    // 切 Tab 返回且选中项未变时跳过重复异步 scrollTo。
                     DispatchQueue.main.async {
-                        proxy.scrollTo(targetID, anchor: .center)
+                        guard appStore.activeHostScope == hostScope,
+                              let currentTargetID = effectiveSelectedWorkspaceID else { return }
+                        proxy.scrollTo(currentTargetID, anchor: .center)
                     }
                 }
             }
@@ -1243,7 +1273,7 @@ struct WorkspaceRootView: View {
         // 否则选中项展开时宽度动画会因为懒加载复用而跳变。
         return chipStripGlassContainer {
             HStack(spacing: WorkspaceStripLayout.chipSpacing) {
-                if (catalogLoad.state == .loading || sessionStore.isEstablishingConnection)
+                if (catalogLoadState == .loading || sessionStore.isEstablishingConnection)
                     && projects.isEmpty {
                     ForEach(0..<4, id: \.self) { index in
                         let placeholderID = "loading-\(index)"
@@ -1494,7 +1524,7 @@ struct WorkspaceRootView: View {
     /// 一个工作区都没打开、但电脑端已经给出候选项目时，空态直接列出它们（#554）。
     /// 目录加载失败时仍走原有的错误空态和「重新加载」。
     private var showsWorkspaceSuggestions: Bool {
-        if case .failed = catalogLoad.state { return false }
+        if case .failed = catalogLoadState { return false }
         return !sessionStore.projects.isEmpty
     }
 
@@ -1508,17 +1538,17 @@ struct WorkspaceRootView: View {
     }
 
     private var emptyWorkspaceTitle: String {
-        if case .failed = catalogLoad.state { return L10n.text("ui.unable_to_load_workspace") }
+        if case .failed = catalogLoadState { return L10n.text("ui.unable_to_load_workspace") }
         return L10n.text("ui.no_workspace_yet")
     }
 
     private var emptyWorkspaceSymbol: String {
-        if case .failed = catalogLoad.state { return "exclamationmark.triangle" }
+        if case .failed = catalogLoadState { return "exclamationmark.triangle" }
         return "folder.badge.plus"
     }
 
     private var emptyWorkspaceMessage: String {
-        if case .failed(let message) = catalogLoad.state { return message }
+        if case .failed(let message) = catalogLoadState { return message }
         return L10n.text("ui.once_the_directory_is_open_you_can_browse")
     }
 
@@ -1680,37 +1710,63 @@ struct WorkspaceRootView: View {
         )
     }
 
-    private func refreshCatalog() async {
+    private func syncCatalogLoadState() {
+        let nextState = tabReenterCoordinator.catalogLoad.state
+        if catalogLoadState != nextState {
+            catalogLoadState = nextState
+        }
+    }
+
+    private func refreshCatalog(force: Bool = false) async {
         guard !appStore.hasNoConfiguredHost else { return }
-        let invocationID = catalogLoad.begin()
+        let hostScope = appStore.activeHostScope
+        let hasCachedProjects = !sessionStore.sidebarProjects.isEmpty
+        if !force,
+           tabReenterCoordinator.shouldSkipAutomaticCatalogRefresh(
+               hostScope: hostScope,
+               hasCachedProjects: hasCachedProjects,
+               now: currentDate()
+           ) {
+            return
+        }
+        // 已有缓存目录时后台静默刷新，不再把 catalogLoadState 切为 .loading 触发二次 body 震荡。
+        let invocationID = tabReenterCoordinator.catalogLoad.begin(showsLoadingState: !hasCachedProjects)
+        syncCatalogLoadState()
         onCatalogRefreshEvent?(invocationID, false)
         defer { onCatalogRefreshEvent?(invocationID, true) }
         do {
             try await sessionStore.refreshWorkspaceCatalog()
-            guard catalogLoad.isCurrent(invocationID) else {
+            guard tabReenterCoordinator.catalogLoad.isCurrent(invocationID) else {
                 return
             }
             guard !Task.isCancelled else {
-                catalogLoad.complete(
+                tabReenterCoordinator.catalogLoad.complete(
                     invocationID,
                     result: .cancelled,
                     hasCachedProjects: !sessionStore.sidebarProjects.isEmpty
                 )
+                syncCatalogLoadState()
                 return
             }
             // D5：进入工作区 Tab 与目录同步不再批量探测所有目录的 Git 摘要，
             // 改由用户点开「Git 变更」按需探测，避免每次进页触发 N×(5~6) 个只读 git 子进程。
-            catalogLoad.complete(
+            tabReenterCoordinator.recordCatalogRefreshSuccess(
+                hostScope: hostScope,
+                at: currentDate()
+            )
+            tabReenterCoordinator.catalogLoad.complete(
                 invocationID,
                 result: .loaded,
                 hasCachedProjects: !sessionStore.sidebarProjects.isEmpty
             )
+            syncCatalogLoadState()
         } catch {
-            catalogLoad.complete(
+            tabReenterCoordinator.catalogLoad.complete(
                 invocationID,
                 result: isCancellationError(error) ? .cancelled : .failed(UserFacingError(error).message),
                 hasCachedProjects: !sessionStore.sidebarProjects.isEmpty
             )
+            syncCatalogLoadState()
         }
     }
 
@@ -1877,7 +1933,7 @@ struct WorkspaceRootView: View {
                 manualCatalogRefreshInvocationID = nil
                 return
             }
-            await refreshCatalog()
+            await refreshCatalog(force: true)
             // 被取消的旧任务可能晚于新任务返回，只允许当前 owner 清理句柄。
             guard manualCatalogRefreshInvocationID == invocationID else { return }
             manualCatalogRefreshTask = nil

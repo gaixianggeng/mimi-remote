@@ -60,6 +60,158 @@ final class WorkspacePullRefreshTests: XCTestCase {
         try await assertRefreshOwnerCancellation(cancelsOwner: false, changesPath: true)
     }
 
+    func testWorkspaceTabReenterCoordinatorEnforces30sCooldownAvoidsLoadingFlashAndDeduplicatesPositioning() {
+        let coordinator = WorkspaceTabReenterCoordinator()
+        let hostA = HostScope(profileID: "host-a", installationID: "inst-a", generation: 1)
+        let hostB = HostScope(profileID: "host-b", installationID: "inst-b", generation: 1)
+        let t0 = Date(timeIntervalSince1970: 1_000)
+
+        // 1. 首次进入不短路；若已有缓存目录，begin(showsLoadingState: false) 不切为 .loading。
+        XCTAssertFalse(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostA,
+                hasCachedProjects: true,
+                now: t0
+            )
+        )
+        let firstInvocation = coordinator.catalogLoad.begin(showsLoadingState: false)
+        XCTAssertEqual(coordinator.catalogLoad.state, .idle, "已有缓存目录时静默刷新不得切 .loading")
+        XCTAssertTrue(
+            coordinator.catalogLoad.complete(firstInvocation, result: .loaded, hasCachedProjects: true)
+        )
+        XCTAssertEqual(coordinator.catalogLoad.state, .loaded)
+        coordinator.recordCatalogRefreshSuccess(hostScope: hostA, at: t0)
+
+        // 2. 30s 冷却期内同 Host 且有缓存目录直接短路；超出 30s、空目录、切 Host 或失效后恢复刷新。
+        XCTAssertTrue(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostA,
+                hasCachedProjects: true,
+                now: t0.addingTimeInterval(29.5)
+            )
+        )
+        XCTAssertFalse(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostA,
+                hasCachedProjects: true,
+                now: t0.addingTimeInterval(30.0)
+            )
+        )
+        XCTAssertFalse(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostA,
+                hasCachedProjects: false,
+                now: t0.addingTimeInterval(5)
+            )
+        )
+        XCTAssertFalse(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostB,
+                hasCachedProjects: true,
+                now: t0.addingTimeInterval(5)
+            )
+        )
+        coordinator.invalidateCatalogCooldown()
+        XCTAssertFalse(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostA,
+                hasCachedProjects: true,
+                now: t0.addingTimeInterval(5)
+            )
+        )
+
+        // 3. 再次静默刷新时，catalogLoad.state 保持 .loaded 不震荡。
+        let secondInvocation = coordinator.catalogLoad.begin(showsLoadingState: false)
+        XCTAssertEqual(coordinator.catalogLoad.state, .loaded)
+        XCTAssertTrue(
+            coordinator.catalogLoad.complete(secondInvocation, result: .loaded, hasCachedProjects: true)
+        )
+        XCTAssertEqual(coordinator.catalogLoad.state, .loaded)
+
+        // 4. 按需定位：首次挂载定位一次，切 Tab 返回同 (hostScope, workspaceID) 不重复定位；
+        //    切工作区、切 Host 或目录变化失效后重新定位。
+        XCTAssertTrue(coordinator.shouldPositionPager(hostScope: hostA, workspaceID: "ws-1"))
+        XCTAssertFalse(coordinator.shouldPositionPager(hostScope: hostA, workspaceID: "ws-1"))
+        XCTAssertTrue(coordinator.shouldPositionStrip(hostScope: hostA, workspaceID: "ws-1"))
+        XCTAssertFalse(coordinator.shouldPositionStrip(hostScope: hostA, workspaceID: "ws-1"))
+
+        coordinator.recordPositionedSelection(hostScope: hostA, workspaceID: "ws-2")
+        XCTAssertFalse(coordinator.shouldPositionPager(hostScope: hostA, workspaceID: "ws-2"))
+        XCTAssertFalse(coordinator.shouldPositionStrip(hostScope: hostA, workspaceID: "ws-2"))
+
+        XCTAssertTrue(coordinator.shouldPositionPager(hostScope: hostB, workspaceID: "ws-2"))
+        XCTAssertTrue(coordinator.shouldPositionStrip(hostScope: hostB, workspaceID: "ws-2"))
+
+        coordinator.invalidatePositioning()
+        XCTAssertTrue(coordinator.shouldPositionPager(hostScope: hostB, workspaceID: "ws-2"))
+        XCTAssertTrue(coordinator.shouldPositionStrip(hostScope: hostB, workspaceID: "ws-2"))
+    }
+
+    func testRefreshAppServerModelOptionsEnforces30sChannelCapabilityCooldownAndBypassesOnForceOrHostSwitch() async throws {
+        let appStore = makeIsolatedAppStore()
+        let project = AgentProject(id: "ttl-ws", name: "ttl-ws", path: "/workspace/ttl-ws")
+        let summary = try JSONDecoder().decode(
+            GitStatusResponse.self,
+            from: Data("{\"path\":\"/workspace/ttl-ws\",\"is_repository\":false,\"files\":[]}".utf8)
+        )
+        let client = PullRefreshClient(
+            projects: [project],
+            initialPage: SessionsPage(sessions: []),
+            gitProbe: PullRefreshGitProbe(),
+            gitSummary: summary
+        )
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let t0 = Date(timeIntervalSince1970: 2_000)
+
+        // 1. 首次刷新触发通道能力探测。
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0
+        )
+        let probesAfterFirst = client.runtimeChannelProbeCallCount
+        XCTAssertGreaterThan(probesAfterFirst, 0)
+
+        // 2. 30s 冷却期内再次进入工作区 Tab 直接短路，不重发通道能力探测。
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(15)
+        )
+        XCTAssertEqual(client.runtimeChannelProbeCallCount, probesAfterFirst)
+
+        // 3. 超出 30s TTL 后恢复探测。
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(31)
+        )
+        let probesAfterExpiry = client.runtimeChannelProbeCallCount
+        XCTAssertGreaterThan(probesAfterExpiry, probesAfterFirst)
+
+        // 4. force: true 立即绕过 30s 冷却。
+        await store.refreshAppServerModelOptions(
+            force: true,
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(35)
+        )
+        let probesAfterForce = client.runtimeChannelProbeCallCount
+        XCTAssertGreaterThan(probesAfterForce, probesAfterExpiry)
+
+        // 5. 切换 Host 立即绕过旧 Host 的 30s 冷却。
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://ttl-other-host.local:8787",
+            token: "ttl-other-token"
+        ))
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(36)
+        )
+        XCTAssertGreaterThan(client.runtimeChannelProbeCallCount, probesAfterForce)
+    }
+
     func testWorkspaceProjectChipPresentationExpandsSelectedChipOnFirstFrameAndFollowsSwipe() {
         // 1. 首次进入工作区 Tab（尚未触发滚动几何回调或 onChange）：
         //    即使 selectedWorkspaceID 仍为 nil，解析出的有效选中项目首帧即完全展开（selectionProgress == 1），
@@ -774,6 +926,7 @@ private final class PullRefreshClient: SessionStoreAPIClient {
     private let lock = NSLock()
     private var projectsCallCountStorage = 0
     private var sessionPageCallCountStorage = 0
+    private var runtimeChannelProbeCallCountStorage = 0
     private var nextSessionGate: PullRefreshRequestGate?
     private var nextProjectsGate: PullRefreshRequestGate?
     // 首屏期间 Store 会经由 bootstrap、fastIndexed 和 authoritative 等多条路径请求会话，
@@ -787,6 +940,10 @@ private final class PullRefreshClient: SessionStoreAPIClient {
 
     var sessionPageCallCount: Int {
         lock.withLock { sessionPageCallCountStorage }
+    }
+
+    var runtimeChannelProbeCallCount: Int {
+        lock.withLock { runtimeChannelProbeCallCountStorage }
     }
 
     init(
@@ -818,7 +975,8 @@ private final class PullRefreshClient: SessionStoreAPIClient {
     }
 
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
-        runtimeProvider == "codex" || runtimeProvider == "claude"
+        lock.withLock { runtimeChannelProbeCallCountStorage += 1 }
+        return runtimeProvider == "codex" || runtimeProvider == "claude"
     }
 
     func projects() async throws -> [AgentProject] {
