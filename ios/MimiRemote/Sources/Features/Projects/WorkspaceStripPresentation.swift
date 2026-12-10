@@ -432,3 +432,158 @@ final class WorkspaceChipExpansionController {
         )
     }
 }
+
+/// D4 顶栏胶囊居中时序状态机（紧凑屏与宽屏共用同一停稳触发点）：
+/// - 横滑期间（`.tracking` / `.interacting` / `.decelerating` 及手势引发的 `.animating`）推迟居中，
+///   仅记录最新目标，避免顶栏 `scrollTo` 动画与主分页跟手滚动争抢合成帧；
+/// - `.animating` 中途再次触屏进入 `.tracking` / `.interacting` 时保持挂起，直到最终 `.idle` 一次居中；
+/// - 点击胶囊与首次恢复（`previousID == nil`）立即居中（首次恢复无动画）。
+struct WorkspaceStripCenteringCoordinator: Equatable {
+    struct Command: Equatable {
+        let workspaceID: String
+        let animated: Bool
+    }
+
+    private(set) var currentPhase: WorkspaceSwipeSignpost.ScrollPhaseTag = .idle
+    private(set) var isSwipeInFlight: Bool = false
+    private(set) var pendingCenterWorkspaceID: String?
+    private(set) var lastCenteredWorkspaceID: String?
+    private var explicitSelectionWorkspaceID: String?
+    private var restoreWorkspaceID: String?
+
+    init(initialWorkspaceID: String? = nil) {
+        self.lastCenteredWorkspaceID = initialWorkspaceID
+    }
+
+    mutating func markExplicitSelection(workspaceID: String) {
+        isSwipeInFlight = false
+        pendingCenterWorkspaceID = nil
+        restoreWorkspaceID = nil
+        explicitSelectionWorkspaceID = workspaceID
+    }
+
+    mutating func markRestoreSelection(workspaceID: String?) {
+        isSwipeInFlight = false
+        pendingCenterWorkspaceID = nil
+        explicitSelectionWorkspaceID = nil
+        restoreWorkspaceID = workspaceID
+    }
+
+    @discardableResult
+    mutating func handleSelectionChange(
+        previousID: String?,
+        selectedID: String?
+    ) -> Command? {
+        let isExplicit = selectedID != nil && explicitSelectionWorkspaceID == selectedID
+        let isRestore = selectedID != nil && restoreWorkspaceID == selectedID
+        explicitSelectionWorkspaceID = nil
+        restoreWorkspaceID = nil
+
+        guard let selectedID else {
+            pendingCenterWorkspaceID = nil
+            lastCenteredWorkspaceID = nil
+            return nil
+        }
+
+        if previousID == nil || isRestore {
+            isSwipeInFlight = false
+            pendingCenterWorkspaceID = nil
+            lastCenteredWorkspaceID = selectedID
+            return Command(workspaceID: selectedID, animated: false)
+        }
+
+        if isExplicit {
+            isSwipeInFlight = false
+            pendingCenterWorkspaceID = nil
+            lastCenteredWorkspaceID = selectedID
+            return Command(workspaceID: selectedID, animated: true)
+        }
+
+        if isSwipeInFlight || currentPhase != .idle {
+            pendingCenterWorkspaceID = selectedID
+            return nil
+        }
+
+        pendingCenterWorkspaceID = nil
+        lastCenteredWorkspaceID = selectedID
+        return Command(workspaceID: selectedID, animated: true)
+    }
+
+    @discardableResult
+    mutating func handleScrollPhaseChange(
+        _ phase: WorkspaceSwipeSignpost.ScrollPhaseTag,
+        selectedWorkspaceID: String?
+    ) -> Command? {
+        currentPhase = phase
+        switch phase {
+        case .tracking, .interacting, .decelerating:
+            isSwipeInFlight = true
+            return nil
+        case .animating:
+            // 横滑进入系统分页落定动画期间继续等待 `.idle`；
+            // 点击胶囊触发的程序化滚动（`isSwipeInFlight == false`）此前已立即居中。
+            return nil
+        case .idle:
+            let wasSwipeInFlight = isSwipeInFlight
+            isSwipeInFlight = false
+            guard let targetID = pendingCenterWorkspaceID ?? (wasSwipeInFlight ? selectedWorkspaceID : nil) else {
+                return nil
+            }
+            pendingCenterWorkspaceID = nil
+            guard targetID != lastCenteredWorkspaceID else {
+                return nil
+            }
+            lastCenteredWorkspaceID = targetID
+            return Command(workspaceID: targetID, animated: true)
+        }
+    }
+
+    mutating func cancelPending() {
+        isSwipeInFlight = false
+        currentPhase = .idle
+        pendingCenterWorkspaceID = nil
+        explicitSelectionWorkspaceID = nil
+        restoreWorkspaceID = nil
+    }
+}
+
+struct WorkspaceStripCenteringRequest: Equatable {
+    let token = UUID()
+    let workspaceID: String
+    let animated: Bool
+}
+
+@MainActor
+final class WorkspaceStripCenteringController {
+    private(set) var coordinator: WorkspaceStripCenteringCoordinator
+
+    init(initialWorkspaceID: String?) {
+        self.coordinator = WorkspaceStripCenteringCoordinator(initialWorkspaceID: initialWorkspaceID)
+    }
+
+    func markExplicitSelection(workspaceID: String) {
+        coordinator.markExplicitSelection(workspaceID: workspaceID)
+    }
+
+    func markRestoreSelection(workspaceID: String?) {
+        coordinator.markRestoreSelection(workspaceID: workspaceID)
+    }
+
+    func handleSelectionChange(
+        previousID: String?,
+        selectedID: String?
+    ) -> WorkspaceStripCenteringCoordinator.Command? {
+        coordinator.handleSelectionChange(previousID: previousID, selectedID: selectedID)
+    }
+
+    func handleScrollPhaseChange(
+        _ phase: WorkspaceSwipeSignpost.ScrollPhaseTag,
+        selectedWorkspaceID: String?
+    ) -> WorkspaceStripCenteringCoordinator.Command? {
+        coordinator.handleScrollPhaseChange(phase, selectedWorkspaceID: selectedWorkspaceID)
+    }
+
+    func cancelPending() {
+        coordinator.cancelPending()
+    }
+}
