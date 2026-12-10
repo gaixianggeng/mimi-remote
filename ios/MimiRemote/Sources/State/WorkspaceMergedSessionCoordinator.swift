@@ -14,7 +14,21 @@ struct WorkspaceMergedPresentationKey: Hashable {
 /// 不包含会随首波返回而翻转的 `needsInitialLoad`，避免第一波完成后取消仍在执行的后续波次。
 struct WorkspaceMergedSessionRefreshScope: Equatable {
     let key: WorkspaceMergedPresentationKey?
-    var hasNoConfiguredHost: Bool = false
+    let hasNoConfiguredHost: Bool
+
+    @MainActor
+    init(key: WorkspaceMergedPresentationKey?, sessionStore: SessionStore, hasNoConfiguredHost: Bool) {
+        self.key = Self.canLoadPages(in: sessionStore) ? key : nil
+        self.hasNoConfiguredHost = hasNoConfiguredHost
+    }
+
+    @MainActor
+    static func canLoadPages(in sessionStore: SessionStore) -> Bool {
+        let appStore = sessionStore.appStore
+        // Credentials can return before RootView finishes recovering the Tailcat connection.
+        return !sessionStore.isAppInBackground && !appStore.isCredentialMemorySuspended
+            && (!appStore.isTailcatExperimentModeEnabled || appStore.tailcatExperimentEndpoint != nil)
+    }
 }
 
 /// 单个 `WorkspaceMergedPresentationKey` 专属的可观察槽位。
@@ -232,7 +246,10 @@ final class WorkspaceMergedSessionCoordinator {
         resumingMissingFirstPages: Bool = false
     ) async {
         guard !Task.isCancelled, sessionStore.appStore.activeHostScope == key.hostScope else { return }
-        guard !resumingMissingFirstPages || needsInitialPages(for: key) else { return }
+        if resumingMissingFirstPages {
+            guard WorkspaceMergedSessionRefreshScope.canLoadPages(in: sessionStore),
+                  needsInitialPages(for: key) else { return }
+        }
         let existing = slots[key]
         let resetsStreams = existing == nil || !resumingMissingFirstPages
         let logicalToken = WorkspaceSwipeSignpost.beginLogicalRefresh(
@@ -366,6 +383,8 @@ final class WorkspaceMergedSessionCoordinator {
         key: WorkspaceMergedPresentationKey,
         sessionStore: SessionStore
     ) async {
+        guard !Task.isCancelled, sessionStore.appStore.activeHostScope == key.hostScope,
+              WorkspaceMergedSessionRefreshScope.canLoadPages(in: sessionStore) else { return }
         pruneStaleEnabledRuntimeSlots(keeping: key)
         guard var slot = slots[key] else { return }
         let outcome = slot.engine.reconcileAvailableRuntimeProviders(
