@@ -3,6 +3,32 @@ import XCTest
 
 @MainActor
 final class DeepSeekComposerPolicyTests: XCTestCase {
+    func testQueuedTurnWaitMessageUsesSessionRuntimeName() throws {
+        let store = makeStore(client: MockSessionStoreClient(projects: [], sessions: []))
+        let cases: [(provider: String?, source: String, name: String)] = [
+            ("deepseek", "codex", "DeepSeek"),
+            (nil, "claude", L10n.text("ui.runtime_optional")),
+            (nil, "codex", L10n.text("ui.runtime_default"))
+        ]
+        for (provider, source, name) in cases {
+            let session = makeSession(
+                id: provider ?? source, projectID: "queue", title: "Queue", status: "idle",
+                source: source, runtimeProvider: provider
+            )
+            let item = QueuedTurnEntry(
+                sessionID: session.id, payload: .init(prompt: "test"),
+                clientMessageID: "queued-\(session.id)", intent: .standard, dispatchState: .dispatching
+            )
+            store.setQueuedTurns([item], sessionID: session.id)
+
+            store.performQueuedTurnSend(item, session: session, socket: MockWebSocketClient())
+
+            let message = try XCTUnwrap(store.statusMessage)
+            XCTAssertTrue(message.contains(name), message)
+            XCTAssertEqual(message, L10n.format("ui.the_queued_message_has_been_sent_waiting_for", name))
+        }
+    }
+
     func testHarnessFullAccessKeepsInteractiveApprovalAndProvider() {
         let options = CodexAppServerTurnOptions(
             runtimeProvider: "deepseek", model: "shared-model", modelProvider: "provider-b",
