@@ -274,32 +274,77 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         )
     }
 
-    func testCompactNavigationSkipsSidebarShortcutsAndLifecycleObservations() {
+    func testCompactPhoneSkipsSidebarShortcuts() {
+        let phone = WorkbenchLayout(containerWidth: 400, horizontalSizeClass: .compact, isPad: false, isPhone: true)
+        let store = makeShortcutStore()
+        let shortcuts = WorkbenchSidebarShortcutCache().shortcuts(
+            layout: phone, hasConfiguredHost: true, sessionStore: store, now: Date()
+        ) {
+            XCTFail("iPhone 紧凑导航不得生成侧栏快捷键")
+            return []
+        }
+        XCTAssertTrue(shortcuts.isEmpty)
+        XCTAssertEqual(store.workspaceProjectionCacheMetrics.openedWorkspaceSessionLibraryMissCount, 0)
+    }
+
+    func testCompactPadSharesWidePadShortcutOrderAndOnlyRebuildsWhenNeeded() {
+        let splitPad = WorkbenchLayout(containerWidth: 600, horizontalSizeClass: .compact, isPad: true)
+        let portraitMini = WorkbenchLayout(containerWidth: 768, horizontalSizeClass: .regular, isPad: true)
+        let widePad = WorkbenchLayout(containerWidth: 1200, horizontalSizeClass: .regular, isPad: true)
+        XCTAssertTrue(splitPad.usesCompactNavigation)
+        XCTAssertTrue(portraitMini.usesCompactNavigation)
+        XCTAssertFalse(widePad.usesCompactNavigation)
+
+        let store = makeShortcutStore()
+        let now = Date(timeIntervalSince1970: 1_700_000_100)
+        var waiting = makeSampleSession(id: "waiting", title: "Waiting")
+        waiting.status = SessionStatus.waitingForInput.rawValue
+        var running = makeSampleSession(id: "running", title: "Running")
+        running.status = SessionStatus.running.rawValue
+        let justCompleted = makeSampleSession(id: "completed", title: "Completed")
+        let pinned = makeSampleSession(id: "pinned", title: "Pinned")
+        let recent = (10...21).map { makeSampleSession(id: "recent-\($0)", title: "Session \($0)") }
+        store.sessions = [waiting, running, justCompleted, pinned] + recent
+        store.toggleSessionPinned(pinned)
+        store.setHistoryCompletionObservedAtBySessionID([justCompleted.id: now])
+
+        let cache = WorkbenchSidebarShortcutCache()
+        var rebuilds = 0
+        func shortcuts(_ layout: WorkbenchLayout, at date: Date) -> [WorkbenchCommandActions.SidebarShortcut] {
+            cache.shortcuts(layout: layout, hasConfiguredHost: true, sessionStore: store, now: date) {
+                rebuilds += 1
+                return SessionListPresentation.sidebarSections(
+                    sessions: SessionStore.sortedSessions(store.openedWorkspaceSessionLibrarySessions),
+                    pinnedIDs: store.pinnedSessionIDs,
+                    completionObservedAtByID: store.historyCompletionObservedAtBySessionID,
+                    now: date
+                )
+            }
+        }
+        let compact = shortcuts(splitPad, at: now)
+        XCTAssertEqual(compact.map(\.id), ["waiting", "running", "completed", "pinned",
+                                             "recent-21", "recent-20", "recent-19", "recent-18", "recent-17"])
+        XCTAssertEqual(shortcuts(portraitMini, at: now.addingTimeInterval(1)), compact)
+        XCTAssertEqual(shortcuts(widePad, at: now.addingTimeInterval(2)), compact)
+        XCTAssertEqual(rebuilds, 1)
+
+        store.sessions[0].title = "Updated"
+        store.setHistoryCompletionObservedAtBySessionID([justCompleted.id: now])
+        let updated = shortcuts(splitPad, at: now.addingTimeInterval(3))
+        XCTAssertEqual(updated.first?.title, "Updated")
+        XCTAssertEqual(updated.map(\.id), compact.map(\.id))
+        XCTAssertEqual(rebuilds, 2)
+
+        let afterCompletionExpiry = now.addingTimeInterval(SessionListPresentation.sidebarJustCompletedWindow + 1)
+        XCTAssertEqual(Array(shortcuts(splitPad, at: afterCompletionExpiry).prefix(3).map(\.id)),
+                       ["waiting", "running", "pinned"])
+        XCTAssertEqual(rebuilds, 3)
+    }
+
+    func testCompactNavigationSkipsSidebarLifecycleObservations() {
         let sampleSessions = (1...12).map { index in
             makeSampleSession(id: "session-\(index)", title: "Session \(index)")
         }
-
-        var compactMonitorCalls = 0
-        let compactShortcuts = WorkbenchShellSidebarComputationPolicy.sidebarShortcuts(
-            usesCompactNavigation: true
-        ) {
-            compactMonitorCalls += 1
-            return [SessionSidebarSection(kind: .recent, sessions: sampleSessions)]
-        }
-        XCTAssertTrue(compactShortcuts.isEmpty)
-        XCTAssertEqual(compactMonitorCalls, 0, "紧凑导航没有侧栏，不得调用 sidebarMonitorSections")
-
-        var regularMonitorCalls = 0
-        let regularShortcuts = WorkbenchShellSidebarComputationPolicy.sidebarShortcuts(
-            usesCompactNavigation: false
-        ) {
-            regularMonitorCalls += 1
-            return [SessionSidebarSection(kind: .recent, sessions: sampleSessions)]
-        }
-        XCTAssertEqual(regularMonitorCalls, 1)
-        XCTAssertEqual(regularShortcuts.count, 9)
-        XCTAssertEqual(regularShortcuts.first?.id, "session-1")
-        XCTAssertEqual(regularShortcuts.last?.id, "session-9")
 
         var compactObservationCalls = 0
         let compactObservations = WorkbenchShellSidebarComputationPolicy.sidebarLifecycleObservations(
@@ -464,6 +509,15 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
             createdAt: now,
             updatedAt: now
         )
+    }
+
+    private func makeShortcutStore() -> SessionStore {
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+            logStore: LogStore(), clientFactory: { throw CancellationError() }
+        )
+        store.recentWorkspaces = [AgentWorkspace(project: AgentProject(id: "project-a", name: "Demo", path: "/tmp/demo"))]
+        return store
     }
 
     private func makeHostedView<Content: View>(

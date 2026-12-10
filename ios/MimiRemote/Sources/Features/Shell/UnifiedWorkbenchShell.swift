@@ -61,6 +61,7 @@ struct UnifiedWorkbenchShell: View {
     @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionBox()
     @State var sessionHistory = WorkbenchSessionHistory()
     @State var isSessionJumpPanelPresented = false
+    @State var sidebarShortcutCache = WorkbenchSidebarShortcutCache()
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
