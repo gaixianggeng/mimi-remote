@@ -504,7 +504,11 @@ struct WorkspaceRootView: View {
             sessionRefreshOwner.activate()
             swipeFetchGateController.scheduleInitialNeighborPrefetchIfNeeded(
                 selectedWorkspaceID: selectedWorkspaceID,
-                onTargetCommit: { gatedFetchWorkspaceID = $0 },
+                onTargetCommit: {
+                    if gatedFetchWorkspaceID != $0 {
+                        gatedFetchWorkspaceID = $0
+                    }
+                },
                 onPrefetchCommit: { gatedPrefetchWorkspaceID = $0 }
             )
         }
@@ -547,6 +551,16 @@ struct WorkspaceRootView: View {
                 swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
                 gatedPrefetchWorkspaceID = nil
                 cancelManualCatalogRefresh()
+            } else {
+                swipeFetchGateController.scheduleInitialNeighborPrefetchIfNeeded(
+                    selectedWorkspaceID: selectedWorkspaceID,
+                    onTargetCommit: {
+                        if gatedFetchWorkspaceID != $0 {
+                            gatedFetchWorkspaceID = $0
+                        }
+                    },
+                    onPrefetchCommit: { gatedPrefetchWorkspaceID = $0 }
+                )
             }
         }
         .onChange(of: selectedWorkspaceID) { previousID, selectedID in

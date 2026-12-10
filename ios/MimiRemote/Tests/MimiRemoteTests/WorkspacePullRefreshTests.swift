@@ -285,6 +285,46 @@ final class WorkspacePullRefreshTests: XCTestCase {
         controller.cancelAndReset(preservingSelectedID: nil)
     }
 
+    func testWorkspaceSwipeFetchGateControllerRepublishesCommittedTargetOnReappearAfterMidSwipeDisappear() async throws {
+        let controller = WorkspaceSwipeFetchGateController(initialWorkspaceID: "ws-0")
+        var committedTargetID: String? = "ws-0"
+        var committedPrefetchID: String?
+
+        // 横滑切页到 ws-1，尚未满足 180ms + .idle 门控时外部拉取目标仍为 nil。
+        controller.handleScrollPhaseChange(
+            .tracking,
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        controller.handleSelectionChange(
+            previousID: "ws-0",
+            selectedID: "ws-1",
+            onCancelPrevious: { _ in },
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        XCTAssertNil(committedTargetID)
+        XCTAssertNil(committedPrefetchID)
+
+        // 门控等待期间离开工作区（模拟 onDisappear）：取消定时器并将内部目标重置为 ws-1，外部状态此时仍为 nil。
+        controller.cancelAndReset(preservingSelectedID: "ws-1")
+        committedPrefetchID = nil
+        XCTAssertEqual(controller.gate.committedFetchWorkspaceID, "ws-1")
+        XCTAssertNil(committedTargetID)
+
+        // 重新进入工作区（模拟 onAppear）：必须立即重新发布外部目标，避免冷页永久停留在未加载态。
+        controller.scheduleInitialNeighborPrefetchIfNeeded(
+            selectedWorkspaceID: "ws-1",
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        XCTAssertEqual(committedTargetID, "ws-1", "重入工作区时必须同步重新发布已提交目标，触发冷页首屏加载")
+        XCTAssertNil(committedPrefetchID, "重入后邻页预取仍应延后 300ms")
+
+        try await waitForRefreshUI("重入后 300ms 应放行邻页预取") { committedPrefetchID == "ws-1" }
+        controller.cancelAndReset(preservingSelectedID: nil)
+    }
+
     private func assertRefreshOwnerCancellation(
         cancelsOwner: Bool, changesHost: Bool = false, changesPath: Bool = false,
         waiterCancelledBeforeStart: Bool = false

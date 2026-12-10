@@ -796,8 +796,12 @@ final class WorkspaceSwipeFetchGateController {
         onPrefetchCommit: @escaping @MainActor (String?) -> Void
     ) {
         guard let selectedWorkspaceID else { return }
-        if gate.committedFetchWorkspaceID != selectedWorkspaceID && !gate.requiresSwipeGate {
-            gate.resetPendingTimers(preservingSelectedID: selectedWorkspaceID)
+        if !gate.requiresSwipeGate {
+            if gate.committedFetchWorkspaceID != selectedWorkspaceID {
+                gate.resetPendingTimers(preservingSelectedID: selectedWorkspaceID)
+            }
+            // 重新进入页面时（例如上次在防抖或 .idle 门控等待期间离开并被 cancelAndReset 重置），
+            // 即使内部 committedFetchWorkspaceID 已等于当前选中项，也要重新发布外部目标，避免冷页停留在 nil。
             onTargetCommit(selectedWorkspaceID)
         }
         if gate.committedFetchWorkspaceID == selectedWorkspaceID,
