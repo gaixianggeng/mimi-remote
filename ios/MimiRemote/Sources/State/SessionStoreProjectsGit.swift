@@ -1208,11 +1208,21 @@ extension SessionStore {
         }
         let orderedWorkspaces = (priorityWorkspace.map { [$0] } ?? [])
             + workspaces.filter { $0.id != priorityWorkspace?.id }
+        var needsFirstLibraryContent = !sessions.contains(where: isListableSession)
+        let priorityWorkspaceNeedsContent = priorityWorkspace.map { workspace in
+            !directoryScopedSessionsUnsorted(
+                workspaceID: workspace.id,
+                runtimeProviders: RuntimeFeatureSupport.runtimeProviders
+            ).contains(where: isListableSession)
+        } ?? false
         var directoryPhaseSessionIDs: Set<SessionID> = []
         var collectedDirectoryEntries: [SessionLibraryDirectoryBatchEntry] = []
         for workspace in orderedWorkspaces {
             guard appStore.activeHostScope == hostScope,
-                  appStore.connectionGeneration == generation, !Task.isCancelled else { return }
+                  appStore.connectionGeneration == generation, !isAppInBackground,
+                  !Task.isCancelled else { return }
+            var publishFirstPage = needsFirstLibraryContent
+                || (workspace.id == priorityWorkspace?.id && priorityWorkspaceNeedsContent)
             let outcome = await refreshDirectoryScopedSessionLibrary(
                 workspace: workspace,
                 consistency: consistency,
@@ -1221,11 +1231,28 @@ extension SessionStore {
                 primaryRuntimeProvider: primaryRuntimeProvider,
                 client: client,
                 hostScope: hostScope,
-                generation: generation,
-                deferCommit: true
-            )
+                generation: generation
+            ) { entry in
+                collectedDirectoryEntries.append(entry)
+                // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
+                guard publishFirstPage, self.isCurrentWorkspaceIdentity(workspace),
+                      self.hasListableSessionLibraryPage(entry) else { return }
+                self.commitOrDeferSessionLibraryDirectoryBatch(
+                    collectedDirectoryEntries,
+                    hostScope: hostScope,
+                    generation: generation,
+                    consistency: consistency,
+                    restartsFromFirst: authoritative,
+                    settlesInitialLibraryProfileID: hostScope.profileID
+                )
+                collectedDirectoryEntries.removeAll(keepingCapacity: true)
+                publishFirstPage = false
+                needsFirstLibraryContent = false
+            }
+            guard appStore.activeHostScope == hostScope,
+                  appStore.connectionGeneration == generation, !isAppInBackground,
+                  !Task.isCancelled else { return }
             directoryPhaseSessionIDs.formUnion(outcome.fetchedSessionIDs)
-            collectedDirectoryEntries.append(contentsOf: outcome.collectedEntries)
             succeededRequestCount += outcome.succeededRequestCount
         }
         guard appStore.activeHostScope == hostScope,
@@ -1408,6 +1435,18 @@ extension SessionStore {
         }
 
 
+    }
+
+    private func hasListableSessionLibraryPage(_ entry: SessionLibraryDirectoryBatchEntry) -> Bool {
+        let runtime = Self.normalizedRuntimeProvider(entry.runtimeProvider)
+        if let lineage = entry.requestLineage,
+           !isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace, runtimeProvider: runtime) {
+            return false
+        }
+        return entry.page.sessions.contains { session in
+            Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == runtime
+                && isListableSession(session)
+        }
     }
 
     func isControlledGlobalDiscoveryUnavailable(_ error: Error) -> Bool {

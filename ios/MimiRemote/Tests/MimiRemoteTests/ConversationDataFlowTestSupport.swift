@@ -518,6 +518,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     let workspaceSessions: [String: [AgentSession]]
     let projectPages: [String: SessionsPage]
     let workspacePages: [String: SessionsPage]
+    var workspacePageHandler: ((AgentWorkspace, String?) async throws -> SessionsPage)?
     let cursorPages: [String: SessionsPage]
     let createSessionResponse: CreateSessionResponse?
     var createSessionResults: [Result<CreateSessionResponse, Error>]
@@ -1182,12 +1183,21 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
 
     func sessionsPage(workspace: AgentWorkspace, cursor: String?, limit: Int?) async throws -> SessionsPage {
+        try await loadWorkspacePage(workspace: workspace, runtimeProvider: nil, cursor: cursor, limit: limit)
+    }
+
+    private func loadWorkspacePage(
+        workspace: AgentWorkspace, runtimeProvider: String?, cursor: String?, limit: Int?
+    ) async throws -> SessionsPage {
         // 最近会话会并发读取多个工作区；测试请求日志也必须保证线程安全，
         // 否则并发 append 会让 Array 内存损坏并掩盖真实业务结果。
         requestLogLock.withLock {
             requestedWorkspaceIDsStorage.append(workspace.id)
             requestedWorkspaceCursorsStorage.append(cursor)
             requestedWorkspaceLimitsStorage.append(limit)
+        }
+        if let workspacePageHandler {
+            return try await workspacePageHandler(workspace, runtimeProvider)
         }
         if let error = workspaceSessionsError[workspace.id] {
             throw error
@@ -1215,7 +1225,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
         requestLogLock.withLock {
             requestedWorkspaceRuntimesStorage.append(runtimeProvider)
         }
-        return try await sessionsPage(workspace: workspace, cursor: cursor, limit: limit)
+        return try await loadWorkspacePage(
+            workspace: workspace, runtimeProvider: runtimeProvider, cursor: cursor, limit: limit
+        )
     }
 
     func sessions(projectID: String?, cursor: String?, limit: Int?) async throws -> [AgentSession] {
