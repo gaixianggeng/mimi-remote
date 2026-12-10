@@ -635,9 +635,11 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     }
     private var requestedSessionArchivesStorage: [RequestedSessionArchive] = []
     var requestedSessionForks: [RequestedSessionFork] = []
+    var sessionForkHandler: (() async throws -> AgentSession)?
     var requestedThreadNames: [RequestedThreadName] = []
     /// 非 nil 时 `setThreadName` 在记录请求后抛出该错误，用于验证重命名失败的反馈。
     var setThreadNameError: Error?
+    var messagesPageHandler: ((SessionID) async -> HistoryMessagesPage)?
     var requestedThreadGoalSets: [RequestedThreadGoalSet] = []
     var requestedSessionReviews: [RequestedSessionReview] = []
     /// 历史请求会并发发出：回前台时当前会话的恢复历史与回合完成对账并行（#790），
@@ -1376,6 +1378,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
                 lastTurnID: lastTurnID
             )
         )
+        if let sessionForkHandler {
+            return try await sessionForkHandler()
+        }
         switch sessionForkResults[threadID] {
         case .success(let session):
             return session
@@ -1410,6 +1415,9 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
 
     func messagesPage(sessionID: String, before: String?, limit: Int?) async throws -> HistoryMessagesPage {
         recordMessageRequest(sessionID: sessionID, cursor: before, limit: limit)
+        if let messagesPageHandler {
+            return await messagesPageHandler(sessionID)
+        }
         if let before, let page = historyCursorPages[before] {
             return page
         }

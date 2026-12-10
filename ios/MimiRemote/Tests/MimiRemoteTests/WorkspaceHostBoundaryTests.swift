@@ -934,7 +934,7 @@ private final class WorkspaceCreateResponseGate {
 
 /// 未使用的主机能力显式失败，确保测试不会误把会话请求当作成功。
 @MainActor
-private final class WorkspaceHostProbe: WorkspaceHostAPIClient {
+final class WorkspaceHostProbe: WorkspaceHostAPIClient {
     let catalog: [AgentProject]
     var projectRequests = 0
     var projectHandler: (@MainActor () async throws -> [AgentProject])?

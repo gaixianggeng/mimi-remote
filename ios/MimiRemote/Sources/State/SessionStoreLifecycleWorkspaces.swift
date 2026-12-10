@@ -1234,7 +1234,7 @@ extension SessionStore {
                 try await client.setThreadName(threadID: forked.id, name: duplicateTitle)
                 responseSession.title = duplicateTitle
             } catch {
-                // fork 已成功时不因附加的命名失败回滚；新会话仍然可打开，并明确提示部分成功。
+                // fork 已成功，附加的命名操作取消或失败时保留服务端返回的副本标题。
                 renameFailure = error
             }
             guard appStore.activeHostScope == hostScope else { return false }
@@ -1264,15 +1264,21 @@ extension SessionStore {
                 }
             }
 
-            if let renameFailure {
-                setStatusMessage(
-                    L10n.format(
-                        "ui.session_duplicated_but_rename_failed_value",
-                        renameFailure.localizedDescription
-                    )
-                )
-            } else {
-                setStatusMessage(L10n.format("ui.session_duplicated_as_value", duplicateTitle))
+            guard appStore.activeHostScope == hostScope else { return false }
+            if let selectionLease, isSelectionLeaseCurrent(selectionLease) {
+                switch renameFailure {
+                case nil:
+                    setStatusMessage(L10n.format("ui.session_duplicated_as_value", duplicateTitle))
+                case let error? where !CodexAppServerConnection.isExplicitCancellation(error):
+                    let failure = UserFacingError(error)
+                    if failure.category == .outcomeUnknown {
+                        reportOperationFailure(failure)
+                    } else {
+                        setStatusMessage(L10n.format("ui.session_duplicated_but_rename_failed_value", failure.message))
+                    }
+                case .some:
+                    break
+                }
             }
             if allowActiveWriterConflict {
                 // 新会话已经选中，但 source 的 writer lease 仍必须保留；用户返回 source 时
@@ -1326,8 +1332,7 @@ extension SessionStore {
             if appStore.activeHostScope == hostScope { isCreatingWorktree = false }
         }
         do {
-            // handoff 仍然创建真实 managed Worktree，再用普通 thread/start 启动新线程；
-            // 不伪造历史迁移，避免跨 cwd resume 带来不可预测状态。
+            // 先创建真实 managed Worktree，再尝试原生 fork。
             let response = try await workspaceHostClientFactory().createWorktree(
                 path: rootWorkspace.path,
                 name: normalizedOptional(name) ?? defaultHandoffWorktreeName(for: session),
@@ -1396,9 +1401,16 @@ extension SessionStore {
                 conversationStore.appendSystem(L10n.text("ui.this_worktree_has_been_forked_from_the_source"), sessionID: responseSession.id)
                 return true
             } catch {
-                guard !Task.isCancelled, appStore.activeHostScope == hostScope,
-                      isSelectionLeaseCurrent(workspaceSelectionLease) else { return false }
-                setStatusMessage(L10n.format("ui.native_fork_is_not_available_use_prompt_worktree", UserFacingError(error).message))
+                guard appStore.activeHostScope == hostScope,
+                      isSelectionLeaseCurrent(workspaceSelectionLease),
+                      !CodexAppServerConnection.isExplicitCancellation(error) else { return false }
+                let failure = UserFacingError(error)
+                // fork 可能已经执行，或用户已取消后续操作。此时只提示收到的真实结果。
+                if failure.category == .outcomeUnknown || Task.isCancelled {
+                    reportOperationFailure(failure)
+                    return false
+                }
+                setStatusMessage(L10n.format("ui.native_fork_is_not_available_use_prompt_worktree", failure.message))
             }
 
             var options = CodexAppServerTurnOptions.default
