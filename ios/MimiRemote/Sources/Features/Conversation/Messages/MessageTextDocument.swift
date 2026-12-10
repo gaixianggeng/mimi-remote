@@ -38,6 +38,14 @@ struct MessageTextDocument {
         let blockID: Int
         let language: String?
         let folding: ConversationFoldedOutput
+
+        func textContent(isExpanded: Bool) -> MessageTextContent {
+            .foldedDiffCodeBlock(
+                language: language,
+                displayedCode: folding.displayedText(isExpanded: isExpanded),
+                fullCode: folding.fullText
+            )
+        }
     }
 
     let text: NSAttributedString
