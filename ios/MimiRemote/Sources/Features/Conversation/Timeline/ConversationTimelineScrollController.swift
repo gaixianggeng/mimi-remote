@@ -100,6 +100,7 @@ final class ConversationTimelineScrollController {
     @ObservationIgnored private var ownsAnimation = false
     @ObservationIgnored private var isTailVisible = false
     @ObservationIgnored private var attemptedInitialPosition = false
+    @ObservationIgnored private var awaitingNativeTailHandoff = false
     @ObservationIgnored private var inputGeneration = 0
     @ObservationIgnored private var anchor: ConversationTimelineViewport.Anchor?
     @ObservationIgnored private var anchorFallbackItemID: String?
@@ -136,6 +137,7 @@ final class ConversationTimelineScrollController {
     private struct CommandKey: Hashable {
         let target: ConversationTimelineScrollTarget
         let layout: LayoutKey
+        let usesNativeTailViewport: Bool
     }
 
     /// 必须在新 rows 交给 List 之前调用，旧可见消息仍可用于建立本次更新的阅读锚点。
@@ -211,19 +213,29 @@ final class ConversationTimelineScrollController {
         epoch expectedEpoch: Int,
         execute: @escaping (ConversationTimelineScrollCommand) -> Void
     ) {
-        guard isActive, epoch == expectedEpoch else { return }
+        guard isActive, epoch == expectedEpoch else {
+            ConversationScrollDiagnostics.shared.record("scroll_executor_ignored", "expected=\(expectedEpoch) epoch=\(epoch)")
+            return
+        }
         self.execute = execute
+        ConversationScrollDiagnostics.shared.record("scroll_executor_connected", "epoch=\(epoch)")
         schedulePending()
     }
 
     func bind(scrollView: UIScrollView, epoch expectedEpoch: Int) {
         guard isActive, epoch == expectedEpoch else { return }
         viewport.bind(scrollView)
+        scheduleNativeTailHandoffIfReady()
         schedulePending()
     }
 
-    func geometryChanged(_ reported: ConversationTimelineScrollMetrics, epoch expectedEpoch: Int) {
+    func geometryChanged(
+        _ reported: ConversationTimelineScrollMetrics,
+        epoch expectedEpoch: Int,
+        connectIfMissing: () -> Void = {}
+    ) {
         guard isActive, epoch == expectedEpoch else { return }
+        if execute == nil { connectIfMissing() }
         let next = viewport.metrics ?? reported
         let previous = metrics
         ConversationScrollDiagnostics.shared.geometry(previous ?? next, next, interacting: isInteracting)
@@ -242,6 +254,7 @@ final class ConversationTimelineScrollController {
         if hasContent, layoutChanged {
             respondToLayoutChange()
         }
+        scheduleNativeTailHandoffIfReady()
         confirmInitialPosition()
     }
 
@@ -252,7 +265,7 @@ final class ConversationTimelineScrollController {
             var ancestor = view.superview
             while let candidate = ancestor {
                 if let scrollView = candidate as? UIScrollView {
-                    viewport.bind(scrollView)
+                    bind(scrollView: scrollView, epoch: expectedEpoch)
                     break
                 }
                 ancestor = candidate.superview
@@ -487,6 +500,23 @@ final class ConversationTimelineScrollController {
         pending = nil
         pendingWork?.cancel()
         pendingWork = nil
+        awaitingNativeTailHandoff = false
+    }
+
+    private func scheduleNativeTailHandoffIfReady() {
+        guard awaitingNativeTailHandoff, viewport.scrollView?.window != nil,
+              let native = viewport.metrics, native.contentHeight > 0 else { return }
+        awaitingNativeTailHandoff = false
+        guard mode != .readingHistory, !isInteracting, !viewport.isUserScrolling else { return }
+        metrics = native
+        if isReadable, abs(native.maximumOffsetY - native.contentOffsetY) <= 4 { return }
+        // The proxy can miss a tail that has not entered the List snapshot yet. A mounted native
+        // viewport can finish that scroll even when it reports the exact same layout.
+        if pending == nil {
+            pending = .tail(animated: false, reason: .layout)
+            ConversationScrollDiagnostics.shared.record("native_tail_handoff")
+        }
+        schedulePending()
     }
 
     private func schedulePending() {
@@ -505,7 +535,15 @@ final class ConversationTimelineScrollController {
         if case .tail(_, .user) = pending { explicitReturn = true } else { explicitReturn = false }
         guard isActive, (explicitReturn || (!isInteracting && !viewport.isUserScrolling)),
               let pending, let execute, let scope,
-              let current = metrics ?? viewport.metrics, current.contentHeight > 0 else { return }
+              let current = metrics ?? viewport.metrics, current.contentHeight > 0 else {
+            if self.pending != nil {
+                ConversationScrollDiagnostics.shared.record(
+                    "scroll_pending",
+                    "epoch=\(epoch) executor=\(self.execute != nil) interacting=\(isInteracting) nativeTouch=\(viewport.isUserScrolling)"
+                )
+            }
+            return
+        }
         let target: ConversationTimelineScrollTarget
         let animated: Bool
         let reason: ConversationTimelineScrollReason
@@ -546,8 +584,14 @@ final class ConversationTimelineScrollController {
             reason = .expansion
         }
         self.pending = nil
-        let key = CommandKey(target: target, layout: LayoutKey(current))
+        let usesNativeTailViewport = target == .tail && viewport.scrollView != nil
+        let key = CommandKey(
+            target: target,
+            layout: LayoutKey(current),
+            usesNativeTailViewport: usesNativeTailViewport
+        )
         guard appliedCommands.insert(key).inserted else { return }
+        if target == .tail { awaitingNativeTailHandoff = !usesNativeTailViewport }
         if mode == .initialPositioning { attemptedInitialPosition = true }
         if animated { ownsAnimation = true }
 #if DEBUG

@@ -1030,6 +1030,9 @@ final class ConversationDataFlowTests: XCTestCase {
 #endif
         let longSessionID = "tail-race-long"
         let shortSessionID = "tail-race-short"
+        let scrollDiagnostics = ConversationScrollDiagnostics.shared
+        scrollDiagnostics.start()
+        defer { scrollDiagnostics.stop() }
         let appStore = makeIsolatedAppStore()
         let conversationStore = ConversationStore()
         conversationStore.activate(profileID: appStore.activeHostScope.profileID)
@@ -1093,7 +1096,18 @@ final class ConversationDataFlowTests: XCTestCase {
             in: host.view,
             timeout: 8
         )
-        XCTAssertLessThanOrEqual(distanceFromBottom(scrollView), 4)
+        let distance = distanceFromBottom(scrollView)
+        let isReadable = scrollView.window === window
+            && isViewEffectivelyVisible(scrollView, within: host.view)
+            && !conversationTimelineIsStabilizing(in: host.view)
+        if distance > 4 || !isReadable {
+            let attachment = XCTAttachment(string: scrollDiagnostics.export())
+            attachment.name = "Timeline tail handoff trace"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        XCTAssertLessThanOrEqual(distance, 4)
+        XCTAssertTrue(isReadable, "The final tail must be in the current window and uncovered")
     }
 
     func testTimestampCaptionMarksFallbackTimes() {

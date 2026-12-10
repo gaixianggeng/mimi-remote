@@ -259,7 +259,11 @@ struct ConversationTimelineView: View {
                     scrollController.geometryChanged(
                         metrics,
                         epoch: timelineListIdentity.presentationGeneration
-                    )
+                    ) {
+                        // Rapid replacement can skip the matching onChange callback. Current List
+                        // geometry has the correct epoch and can restore the missing connection.
+                        connectScrollCommands(proxy: proxy, epoch: timelineListIdentity.presentationGeneration)
+                    }
                 }
                 .onScrollPhaseChange { _, phase in
                     scrollController.phaseChanged(phase, epoch: timelineListIdentity.presentationGeneration)
@@ -1037,6 +1041,7 @@ private struct ConversationTimelineScrollViewLocator: UIViewRepresentable {
         }
 
         func resolveIfNeeded() {
+            guard window != nil else { return }
             var ancestor = superview
             while let view = ancestor {
                 if let scrollView = view as? UIScrollView {
