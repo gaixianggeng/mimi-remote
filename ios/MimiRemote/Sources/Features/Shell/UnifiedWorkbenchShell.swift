@@ -25,7 +25,11 @@ struct UnifiedWorkbenchShell: View {
     @State var settingsModalHasCompactWidth: Bool?
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @SceneStorage("workbench.floatingSidebarVisible") private var storedFloatingSidebarVisible = true
-    @SceneStorage("workbench.compactSelectedTab.v1") var storedCompactSelectedTabRawValue = ""
+    /// 仅供升级后首启一次性读取旧版 `@SceneStorage` 值并迁移至 `compactSelectedTabStorage`；
+    /// 运行期永不回写，也不在 `body` 读取，避免切 Tab 触发第二轮 Shell 失效。
+    @SceneStorage(CompactSelectedTabPersistenceBox.defaultStorageKey)
+    private var legacySceneStoredCompactTabRawValue = ""
+    @State var compactSelectedTabStorage = CompactSelectedTabPersistenceBox()
     @State private var floatingSidebarPresentation = FloatingSidebarPresentationState()
     @State private var floatingSidebarRenderedProgress = FloatingSidebarRenderedProgressTracker(
         initialValue: FloatingSidebarVisibility.open.progress
@@ -146,7 +150,7 @@ struct UnifiedWorkbenchShell: View {
                 if !appStore.canEnterWorkbench && !appStore.hasNoConfiguredHost && !didApplyDebugLaunchRoute {
                     openConnectionSettings(layout: layout)
                 }
-                synchronizeSidebarLifecycle()
+                synchronizeSidebarLifecycle(usesCompactNavigation: layout.usesCompactNavigation)
             }
             .task(id: pendingRelaySetupTaskID) {
                 applyPendingRelaySetup(layout: layout)
@@ -154,11 +158,16 @@ struct UnifiedWorkbenchShell: View {
             .task(id: pendingManagedConnectionRouteTaskID) {
                 applyPendingManagedConnectionRoute(layout: layout)
             }
-            .onChange(of: sidebarLifecycleObservations) { _, _ in
-                synchronizeSidebarLifecycle()
+            .onChange(
+                of: sidebarLifecycleObservations(usesCompactNavigation: layout.usesCompactNavigation)
+            ) { _, observations in
+                synchronizeSidebarLifecycle(
+                    observations: observations,
+                    usesCompactNavigation: layout.usesCompactNavigation
+                )
             }
             .onChange(of: appStore.activeHostScope.profileID) { _, _ in
-                synchronizeSidebarLifecycle()
+                synchronizeSidebarLifecycle(usesCompactNavigation: layout.usesCompactNavigation)
                 workspaceRuntimeSelection.reset()
                 workspaceBrowseSelection.reset()
                 // 会话 ID 只在同一台电脑内唯一，换电脑后旧历史不能再用于 ⌘[ / ⌘]。
@@ -1008,19 +1017,33 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    private var sidebarLifecycleObservations: [SessionLifecycleObservation] {
-        sessionStore.sessions.map { session in
-            SessionLifecycleObservation(
-                session: session,
-                foregroundActivity: sessionStore.foregroundActivity(for: session.id)
-            )
+    private func sidebarLifecycleObservations(
+        usesCompactNavigation: Bool
+    ) -> [SessionLifecycleObservation] {
+        WorkbenchShellSidebarComputationPolicy.sidebarLifecycleObservations(
+            usesCompactNavigation: usesCompactNavigation
+        ) {
+            sessionStore.sessions.map { session in
+                SessionLifecycleObservation(
+                    session: session,
+                    foregroundActivity: sessionStore.foregroundActivity(for: session.id)
+                )
+            }
         }
     }
 
-    private func synchronizeSidebarLifecycle() {
+    private func synchronizeSidebarLifecycle(
+        observations: [SessionLifecycleObservation]? = nil,
+        usesCompactNavigation: Bool
+    ) {
+        guard WorkbenchShellSidebarComputationPolicy.shouldComputeSidebarData(
+            usesCompactNavigation: usesCompactNavigation
+        ) else {
+            return
+        }
         sidebarHighlightCoordinator.observe(
             profileID: appStore.activeHostScope.profileID,
-            observations: sidebarLifecycleObservations
+            observations: observations ?? sidebarLifecycleObservations(usesCompactNavigation: false)
         )
     }
 
@@ -1616,7 +1639,9 @@ struct UnifiedWorkbenchShell: View {
         restoresCompactTab: Bool = false
     ) {
         let preferredCompactTab = restoresCompactTab && layout.usesPhoneIntegratedBottomChrome
-            ? CompactWorkbenchTab(rawValue: storedCompactSelectedTabRawValue)
+            ? compactSelectedTabStorage.restoredTab(
+                legacyRawValue: legacySceneStoredCompactTabRawValue
+            )
             : nil
         applyNavigation(
             .synchronize(restorationRoute, preferredCompactTab: preferredCompactTab),
