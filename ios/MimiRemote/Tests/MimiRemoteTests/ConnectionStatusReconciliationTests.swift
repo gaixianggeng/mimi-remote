@@ -384,14 +384,26 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         store.endpoint = "http://100.64.0.1:8787"
         store.token = "test-token"
         store.connectionStatus = .connected("Tailscale")
+        let previousReport = ConnectionTestReport(
+            startedAt: .distantPast,
+            totalMillis: 45,
+            stages: [.init(kind: .health, durationMillis: 45, status: .succeeded)]
+        )
+        store.lastConnectionTestReport = previousReport
+        store.lastConnectionTestDurationMillis = previousReport.totalMillis
+        store.recentConnectionTestReports = [previousReport]
 
-        // 任务先取消再执行：URLSession 会以 cancelled 结束，不能被当成连接失败发布。
         let connectionTest = Task { await store.testConnection(endpoint: store.endpoint, token: store.token) }
         connectionTest.cancel()
-        await connectionTest.value
+        guard case .cancelled = await connectionTest.value else {
+            return XCTFail("未开始的测速应返回取消")
+        }
 
         XCTAssertEqual(store.connectionStatus, .connected("Tailscale"))
         XCTAssertNil(store.lastError)
+        XCTAssertEqual(store.lastConnectionTestReport, previousReport)
+        XCTAssertEqual(store.lastConnectionTestDurationMillis, previousReport.totalMillis)
+        XCTAssertEqual(store.recentConnectionTestReports, [previousReport])
     }
 
     func testLiveWebSocketConnectionPromotesStaleFailedStatus() async throws {

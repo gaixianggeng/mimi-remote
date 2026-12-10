@@ -1,5 +1,10 @@
 import Foundation
 
+enum ConnectionTestOutcome {
+    case finished(ConnectionTestReport?)
+    case cancelled
+}
+
 extension AppStore {
     var hasVerifiedActiveTailcatRoute: Bool {
         guard connectionStatus.isConnected, isTailcatExperimentModeEnabled, activeConnectionRoute == .tailcat,
@@ -39,7 +44,8 @@ extension AppStore {
         timeout: TimeInterval,
         config: CodexAppServerConfigResponse,
         transportFactory: @escaping () -> CodexAppServerTransport,
-        harnessFactory: HarnessSessionClientFactory = HarnessSessionAPIClient.liveFactory
+        harnessFactory: HarnessSessionClientFactory = HarnessSessionAPIClient.liveFactory,
+        preservesInitializeCancellation: Bool = false
     ) async throws {
         guard let runtimeProvider = AppServerRuntimeBundle.preferredAvailableRuntimeProvider(in: config) else {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
@@ -63,7 +69,7 @@ extension AppStore {
             configProvider: { config }
         )
         // 连通性检查只建立无名短连接，不登记 thread，也不复用正式 RuntimeBundle。
-        try await runtime.validateDirectGateway()
+        try await runtime.validateDirectGateway(preservesInitializeCancellation: preservesInitializeCancellation)
     }
 
     static func defaultLocalAgentProbe(endpoint: String, timeout: TimeInterval) async throws {
@@ -129,39 +135,47 @@ extension AppStore {
         }
     }
 
+    @discardableResult
     func testConnection(
         endpoint: String,
         token: String,
         route: ConnectionTestRoute = .tailscale,
         affectsConnectionStatus: Bool = true
-    ) async {
+    ) async -> ConnectionTestOutcome {
 #if DEBUG
         if debugLaunchConfiguration.applyStoreScreenshotConnectionState(
             status: &connectionStatus,
             lastError: &lastError
         ) {
-            return
+            return .finished(nil)
         }
 #endif
         let probeSnapshot = captureConnectionProbeSnapshot()
+        let scope = ConnectionProbeScope(self)
+        var report: ConnectionTestReport?
         do {
             _ = try await validateConnection(
                 endpoint: endpoint,
                 token: token,
                 route: route,
-                affectsConnectionStatus: affectsConnectionStatus
+                affectsConnectionStatus: affectsConnectionStatus,
+                onReport: { report = $0 }
             )
         } catch {
-            guard affectsConnectionStatus else { return }
-            // 页面切走导致的取消不是连接失败：把探测前的状态放回去，
-            // 不能让设备页显示「连接失败」外加一条「已取消」。
-            if Self.isConnectionProbeCancellation(error) {
-                restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
-                return
+            guard scope.canVerify(self) else { return .cancelled }
+            if CodexAppServerConnection.isDiagnosticCancellation(error) {
+                if affectsConnectionStatus {
+                    restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
+                }
+                return .cancelled
             }
-            connectionStatus = .failed(error.localizedDescription)
-            lastError = error.localizedDescription
+            if affectsConnectionStatus, connectionStatusRevision == probeSnapshot.revision &+ 1 {
+                connectionStatus = .failed(error.localizedDescription)
+                lastError = error.localizedDescription
+            }
         }
+        guard scope.canVerify(self) else { return .cancelled }
+        return .finished(report)
     }
 
     /// 会话 WebSocket 真正连上时调用。这是比探测更强的「已连接」证据，用来覆盖冷启动首个

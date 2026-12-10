@@ -1044,8 +1044,11 @@ final class AppStore: ObservableObject {
         endpoint: String,
         token: String,
         route: ConnectionTestRoute = .tailscale,
-        affectsConnectionStatus: Bool = true
+        affectsConnectionStatus: Bool = true,
+        onReport: ((ConnectionTestReport) -> Void)? = nil
     ) async throws -> String {
+        try Task.checkCancellation()
+        let scope = ConnectionProbeScope(self)
         let startedAt = Date()
         var stages: [ConnectionTestStageTiming] = []
         var gatewayDiagnosticsBaseline: RelayDiagnosticsResponse?
@@ -1056,9 +1059,7 @@ final class AppStore: ObservableObject {
             connectionStatus = .testing
             lastError = nil
         }
-        lastConnectionTestDurationMillis = nil
-        lastConnectionTestReport = nil
-
+        let statusRevision = connectionStatusRevision
         func appendStage(_ kind: ConnectionTestStageTiming.Kind, since stageStartedAt: Date, status: ConnectionTestStageTiming.Status) {
             stages.append(ConnectionTestStageTiming(
                 kind: kind,
@@ -1067,7 +1068,9 @@ final class AppStore: ObservableObject {
             ))
         }
 
-        func publishReport() {
+        func publishReport() throws {
+            guard scope.canVerify(self),
+                  !affectsConnectionStatus || statusRevision == connectionStatusRevision else { throw CancellationError() }
             // 诊断快照是为了定位瓶颈，不属于真实业务链路；总耗时只汇总上面几个测试阶段。
             let totalMillis = stages.reduce(0) { $0 + $1.durationMillis }
             let report = ConnectionTestReport(
@@ -1082,6 +1085,14 @@ final class AppStore: ObservableObject {
             lastConnectionTestDurationMillis = totalMillis
             lastConnectionTestReport = report
             rememberConnectionTestReport(report)
+            onReport?(report)
+        }
+
+        func recordFailure(_ kind: ConnectionTestStageTiming.Kind, since startedAt: Date, error: Error) throws -> Never {
+            guard !CodexAppServerConnection.isDiagnosticCancellation(error) else { throw error }
+            appendStage(kind, since: startedAt, status: .failed(error.localizedDescription))
+            try publishReport()
+            throw error
         }
 
         func captureGatewayDiagnostics(client: AgentAPIClient, gatewayStartedAt: Date) async {
@@ -1095,7 +1106,7 @@ final class AppStore: ObservableObject {
                 gatewayDiagnosticsError = nil
             } catch {
                 gatewayDiagnostics = nil
-                gatewayDiagnosticsError = error.localizedDescription
+                gatewayDiagnosticsError = CodexAppServerConnection.isDiagnosticCancellation(error) ? nil : error.localizedDescription
             }
         }
 
@@ -1112,9 +1123,7 @@ final class AppStore: ObservableObject {
             _ = try await client.health()
             appendStage(.health, since: healthStartedAt, status: .succeeded)
         } catch {
-            appendStage(.health, since: healthStartedAt, status: .failed(error.localizedDescription))
-            publishReport()
-            throw error
+            try recordFailure(.health, since: healthStartedAt, error: error)
         }
 
         let versionStartedAt = Date()
@@ -1123,9 +1132,7 @@ final class AppStore: ObservableObject {
             version = try await client.version()
             appendStage(.version, since: versionStartedAt, status: .succeeded)
         } catch {
-            appendStage(.version, since: versionStartedAt, status: .failed(error.localizedDescription))
-            publishReport()
-            throw error
+            try recordFailure(.version, since: versionStartedAt, error: error)
         }
 
         let configStartedAt = Date()
@@ -1134,30 +1141,31 @@ final class AppStore: ObservableObject {
             config = try await client.appServerConfig()
             appendStage(.appServerConfig, since: configStartedAt, status: .succeeded)
         } catch {
-            appendStage(.appServerConfig, since: configStartedAt, status: .failed(error.localizedDescription))
-            publishReport()
-            throw error
+            try recordFailure(.appServerConfig, since: configStartedAt, error: error)
         }
 
         gatewayDiagnosticsBaseline = try? await client.relayDiagnostics()
 
         let gatewayStartedAt = Date()
         do {
+            try Task.checkCancellation()
             try await Self.validateAvailableGateway(
                 endpoint: normalized,
                 token: token,
                 timeout: routeProbeTimeout,
                 config: config,
-                transportFactory: gatewayProbeTransportFactory
+                transportFactory: gatewayProbeTransportFactory,
+                preservesInitializeCancellation: true
             )
             appendStage(.appServerGateway, since: gatewayStartedAt, status: .succeeded)
         } catch {
+            guard !CodexAppServerConnection.isDiagnosticCancellation(error) else { throw error }
             appendStage(.appServerGateway, since: gatewayStartedAt, status: .failed(error.localizedDescription))
             await captureGatewayDiagnostics(client: client, gatewayStartedAt: gatewayStartedAt)
             if route == .tailscale {
                 await captureTailscaleNetworkPath(client: client)
             }
-            publishReport()
+            try publishReport()
             throw error
         }
 
@@ -1165,7 +1173,8 @@ final class AppStore: ObservableObject {
         if route == .tailscale {
             await captureTailscaleNetworkPath(client: client)
         }
-        publishReport()
+        try Task.checkCancellation()
+        try publishReport()
         if affectsConnectionStatus {
             connectionStatus = .connected(version.version)
         }
@@ -1224,12 +1233,12 @@ final class AppStore: ObservableObject {
             return false
         }
 
-        await testConnection(
+        let outcome = await testConnection(
             endpoint: connectionEndpoint,
             token: token,
             route: isTailcatExperimentModeEnabled ? .tailcat : .tailscale
         )
-        if Task.isCancelled {
+        if case .cancelled = outcome {
             shouldRetryAfterCancellation = true
         }
         return true

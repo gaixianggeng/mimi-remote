@@ -344,6 +344,7 @@ private struct PendingCodexAppServerResponse {
     let method: String
     let continuation: CheckedContinuation<CodexAppServerJSONValue?, Error>
     let timeoutTask: Task<Void, Never>
+    let preservesCancellation: Bool
     var phase: PendingCodexAppServerResponsePhase
     var expectedThreadSettings: [String: CodexAppServerJSONValue]? = nil
     var settingsApplied = false
@@ -442,7 +443,10 @@ actor CodexAppServerConnection {
     }
 
     /// `initializeTimeout` 只约束这次握手；nil 时沿用连接的常规请求超时。
-    func connect(url: URL, token: String, initializeTimeout: TimeInterval? = nil) async throws {
+    func connect(
+        url: URL, token: String, initializeTimeout: TimeInterval? = nil,
+        preservesInitializeCancellation: Bool = false
+    ) async throws {
         receiveTask?.cancel()
         receiveTask = nil
         isConnected = false
@@ -480,7 +484,8 @@ actor CodexAppServerConnection {
             _ = try await sendRequestEnvelope(
                 CodexAppServerRequest(id: nextRequestID(), method: "initialize", params: initializeParams),
                 allowBeforeInitialized: true,
-                timeout: initializeTimeout
+                timeout: initializeTimeout,
+                preservesCancellation: preservesInitializeCancellation
             )
             try await sendNotification(CodexAppServerNotification(method: "initialized", params: .object([:])))
             isInitialized = true
@@ -573,7 +578,8 @@ actor CodexAppServerConnection {
         _ request: CodexAppServerRequest,
         allowBeforeInitialized: Bool,
         timeout: TimeInterval? = nil,
-        confirmThreadPermissions: Bool = false
+        confirmThreadPermissions: Bool = false,
+        preservesCancellation: Bool = false
     ) async throws -> CodexAppServerJSONValue? {
         guard isConnected else {
             throw CodexAppServerConnectionError.disconnected
@@ -610,6 +616,7 @@ actor CodexAppServerConnection {
                     method: request.method,
                     continuation: continuation,
                     timeoutTask: timeoutTask,
+                    preservesCancellation: preservesCancellation,
                     phase: .registered,
                     expectedThreadSettings: confirmThreadPermissions ? request.params?.objectValue : nil,
                     // 上游不为相同设置重复发通知。已有服务端快照匹配时只需等待 ACK，
@@ -701,6 +708,22 @@ actor CodexAppServerConnection {
         return nil
     }
 
+    /// 诊断只认底层明确返回的取消。任务被取消时已经收到的真实失败仍然有效。
+    nonisolated static func isDiagnosticCancellation(_ error: Error) -> Bool {
+        var current = error
+        for _ in 0..<8 {
+            if isCancellationError(current) { return true }
+            if case CodexAppServerConnectionError.transport(let underlying) = current {
+                current = underlying
+            } else if let underlying = (current as NSError).userInfo[NSUnderlyingErrorKey] as? Error {
+                current = underlying
+            } else {
+                return false
+            }
+        }
+        return isCancellationError(current)
+    }
+
     private static func recordThreadListTransportCancel(
         token: WorkspaceSwipeSignpost.IntervalToken?,
         context: WorkspaceSwipeSignpost.RPCContext?,
@@ -748,14 +771,14 @@ actor CodexAppServerConnection {
             WorkspaceSwipeSignpost.endRPC(pending.rpcSignpostToken, outcome: .localWaitCancelled)
         }
         switch pending.phase {
-        case .registered:
-            pending.continuation.resume(throwing: CancellationError())
-        case .writeStarted:
+        case .writeStarted where !pending.preservesCancellation:
             pending.continuation.resume(throwing: CodexAppServerConnectionError.outcomeUnknown(
                 method: pending.method,
                 id: id,
                 cause: L10n.text("ui.request_cancelled_after_sending")
             ))
+        case .registered, .writeStarted:
+            pending.continuation.resume(throwing: CancellationError())
         }
     }
 
@@ -1079,6 +1102,9 @@ actor CodexAppServerConnection {
         // 包成 outcomeUnknown 会同时丢掉 invalidatesCredentials 和被拒指纹，
         // 让上层把过期 token 当成可重试的网关故障而不是提示重新配对。
         if isCredentialInvalidatingError(error) {
+            return error
+        }
+        if pending.preservesCancellation, Self.isDiagnosticCancellation(error) {
             return error
         }
         return CodexAppServerConnectionError.outcomeUnknown(
