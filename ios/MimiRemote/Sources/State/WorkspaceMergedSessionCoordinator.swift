@@ -43,9 +43,28 @@ final class WorkspaceMergedSessionCoordinator {
         var budget: SessionListRPCBudgetLedger
         var visibleLimit: Int
         var isLoading: Bool = false
+        var shouldResumeInterruptedRefresh = false
         var activeInvocationID: UUID?
+        var previousRefreshStreams: [WorkspaceSessionRuntimeChoice: WorkspaceMergedSessionEngine.StreamState] = [:]
         var errorMessage: String?
         var revision: UInt64 = 0
+
+        mutating func finishInvocation(wasInterrupted: Bool = false) {
+            let wasRefreshing = isLoading
+            activeInvocationID = nil
+            isLoading = false
+            engine.normalizeLoadingStreams()
+            // 刷新可能只提交了部分通道。同步恢复还没拿到新页的旧流，不等迟到的任务收尾。
+            for (runtime, previous) in previousRefreshStreams where previous.hasLoadedAnyPage {
+                if engine.streams[runtime]?.status == .idle {
+                    engine.restoreStream(runtime, from: previous)
+                }
+            }
+            previousRefreshStreams.removeAll()
+            if wasInterrupted && wasRefreshing {
+                shouldResumeInterruptedRefresh = engine.streams.values.contains(where: \.canFetchMore)
+            }
+        }
     }
 
     private struct ProjectionCacheKey: Hashable {
@@ -100,6 +119,12 @@ final class WorkspaceMergedSessionCoordinator {
             return !slot.engine.streams.isEmpty
         }
         return active.contains { $0.hasLoadedAnyPage || $0.status.isUnavailableOrFailed }
+    }
+
+    func needsInitialPages(for key: WorkspaceMergedPresentationKey) -> Bool {
+        guard let slot = slots[key] else { return true }
+        return slot.activeInvocationID == nil
+            && (slot.shouldResumeInterruptedRefresh || slot.engine.streams.values.contains { $0.status == .idle })
     }
 
     func loadState(for key: WorkspaceMergedPresentationKey) -> WorkspaceSessionLoadState {
@@ -203,8 +228,13 @@ final class WorkspaceMergedSessionCoordinator {
         key: WorkspaceMergedPresentationKey,
         sessionStore: SessionStore,
         restartFromFirst: Bool = false,
-        reason: WorkspaceSwipeSignpost.RefreshReason = .initial
+        reason: WorkspaceSwipeSignpost.RefreshReason = .initial,
+        resumingMissingFirstPages: Bool = false
     ) async {
+        guard !Task.isCancelled, sessionStore.appStore.activeHostScope == key.hostScope else { return }
+        guard !resumingMissingFirstPages || needsInitialPages(for: key) else { return }
+        let existing = slots[key]
+        let resetsStreams = existing == nil || !resumingMissingFirstPages
         let logicalToken = WorkspaceSwipeSignpost.beginLogicalRefresh(
             workspaceID: key.workspaceID,
             runtime: "all",
@@ -215,12 +245,7 @@ final class WorkspaceMergedSessionCoordinator {
         defer { WorkspaceSwipeSignpost.endLogicalRefresh(logicalToken, outcome: logicalOutcome) }
         pruneStaleEnabledRuntimeSlots(keeping: key)
         let invocationID = UUID()
-        var previousStreams = slots[key]?.engine.streams ?? [:]
-        for (runtime, var stream) in previousStreams where stream.status == .loading {
-            stream.status = stream.hasLoadedAnyPage ? (stream.hasMore ? .ready : .exhausted) : .idle
-            previousStreams[runtime] = stream
-        }
-        var slot = slots[key] ?? Slot(
+        var slot = existing ?? Slot(
             engine: WorkspaceMergedSessionEngine(
                 hostScope: key.hostScope,
                 enabledRuntimes: key.enabledRuntimes
@@ -228,11 +253,18 @@ final class WorkspaceMergedSessionCoordinator {
             budget: SessionListRPCBudgetLedger(),
             visibleLimit: SessionStore.initialSessionPageLimit
         )
-        slot.engine.normalizeLoadingStreams()
+        slot.finishInvocation()
+        let previousStreams = slot.engine.streams
+        if resetsStreams {
+            slot.previousRefreshStreams = previousStreams
+        }
         slot.budget = SessionListRPCBudgetLedger()
         slot.isLoading = true
+        slot.shouldResumeInterruptedRefresh = false
         slot.activeInvocationID = invocationID
-        slot.errorMessage = nil
+        if resetsStreams {
+            slot.errorMessage = nil
+        }
         storeSlot(slot, for: key)
 
         // 仅在主机尚无可用通道或某通道此前发生真实故障时重探可用性；
@@ -244,7 +276,9 @@ final class WorkspaceMergedSessionCoordinator {
                 return previousStreams[runtime]?.status.isUnavailableOrFailed == true
             }
             for runtime in runtimesToProbe {
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled,
+                      slots[key]?.activeInvocationID == invocationID,
+                      sessionStore.appStore.activeHostScope == key.hostScope else { break }
                 _ = await sessionStore.retryRuntimeAvailability(runtime.runtimeProvider)
             }
         }
@@ -264,18 +298,18 @@ final class WorkspaceMergedSessionCoordinator {
             )
             return
         }
-        currentSlot.engine.resetForRefresh(availableRuntimeProviders: sessionStore.availableRuntimeProviders)
-        currentSlot.budget = SessionListRPCBudgetLedger()
-        currentSlot.visibleLimit = SessionStore.initialSessionPageLimit
-        storeSlot(currentSlot, for: key)
+        if resetsStreams && !Task.isCancelled {
+            currentSlot.engine.resetForRefresh(availableRuntimeProviders: sessionStore.availableRuntimeProviders)
+            currentSlot.visibleLimit = SessionStore.initialSessionPageLimit
+            storeSlot(currentSlot, for: key)
+        }
 
         let pumpSummary = await pumpPages(
             project: project,
             key: key,
             invocationID: invocationID,
             sessionStore: sessionStore,
-            restartFromFirst: restartFromFirst,
-            previousStreamsForFallback: previousStreams
+            restartFromFirst: restartFromFirst
         )
 
         guard var finalSlot = slots[key], finalSlot.activeInvocationID == invocationID else {
@@ -295,17 +329,7 @@ final class WorkspaceMergedSessionCoordinator {
             )
             return
         }
-        finalSlot.engine.normalizeLoadingStreams()
-        // 若刷新在部分流仍在加载前被取消（例如 SwiftUI .refreshable 提前收起），恢复旧快照避免退化成空白。
-        for (runtime, prevStream) in previousStreams where prevStream.hasLoadedAnyPage {
-            if let current = finalSlot.engine.streams[runtime],
-               !current.hasLoadedAnyPage,
-               !current.status.isHostDisabled,
-               !current.status.isUnavailableOrFailed {
-                finalSlot.engine.restoreStream(runtime, from: prevStream)
-            }
-        }
-        finalSlot.isLoading = false
+        finalSlot.finishInvocation(wasInterrupted: Task.isCancelled)
         storeSlot(finalSlot, for: key)
         let hostChanged = sessionStore.appStore.activeHostScope != key.hostScope
             || pumpSummary.abortedCause == .hostChange
@@ -353,7 +377,7 @@ final class WorkspaceMergedSessionCoordinator {
             return
         }
 
-        slot.engine.normalizeLoadingStreams()
+        slot.finishInvocation()
         let invocationID = UUID()
         slot.activeInvocationID = invocationID
         slot.budget = SessionListRPCBudgetLedger()
@@ -368,8 +392,7 @@ final class WorkspaceMergedSessionCoordinator {
         )
 
         guard var finalSlot = slots[key], finalSlot.activeInvocationID == invocationID else { return }
-        finalSlot.engine.normalizeLoadingStreams()
-        finalSlot.isLoading = false
+        finalSlot.finishInvocation()
         storeSlot(finalSlot, for: key)
     }
 
@@ -383,7 +406,7 @@ final class WorkspaceMergedSessionCoordinator {
             return
         }
         pruneStaleEnabledRuntimeSlots(keeping: key)
-        slot.engine.normalizeLoadingStreams()
+        slot.finishInvocation()
         let invocationID = UUID()
         let previousLimit = slot.visibleLimit
         let targetLimit = WorkspaceSessionPresentation.nextVisibleLimit(
@@ -404,8 +427,7 @@ final class WorkspaceMergedSessionCoordinator {
         )
 
         guard var updated = slots[key], updated.activeInvocationID == invocationID else { return }
-        updated.engine.normalizeLoadingStreams()
-        updated.isLoading = false
+        updated.finishInvocation()
         let enabledProviders = key.enabledRuntimes.map(\.runtimeProvider)
         let cachedFallback = sessionStore.directoryScopedSessionsUnsorted(
             workspaceID: key.workspaceID,
@@ -453,7 +475,7 @@ final class WorkspaceMergedSessionCoordinator {
         }
         pruneStaleEnabledRuntimeSlots(keeping: key)
         // 仅将该恢复的运行时重新置为待加载并拉取首屏，不打断已加载的其他运行时。
-        slot.engine.normalizeLoadingStreams()
+        slot.finishInvocation()
         slot.engine.resetStreamToIdle(runtime)
         let invocationID = UUID()
         slot.activeInvocationID = invocationID
@@ -471,28 +493,23 @@ final class WorkspaceMergedSessionCoordinator {
         guard var finalSlot = slots[key], finalSlot.activeInvocationID == invocationID else {
             return true
         }
-        finalSlot.engine.normalizeLoadingStreams()
-        finalSlot.isLoading = false
+        finalSlot.finishInvocation()
         storeSlot(finalSlot, for: key)
         return true
     }
 
     /// 切页时撤销上一选中工作区的在途合并刷新提交权，确保迟到响应不会回写并闪现；
     /// 经由 `storeSlot` 推进槽位修订、清空投影缓存并通知本页观察槽退出 loading 态。
-    func cancelActiveRefresh(forWorkspaceID workspaceID: String) {
-        let matchingKeys = slots.compactMap { key, slot -> WorkspaceMergedPresentationKey? in
-            guard key.workspaceID == workspaceID, slot.activeInvocationID != nil || slot.isLoading else {
-                return nil
-            }
-            return key
+    func cancelActiveRefresh(forWorkspaceID workspaceID: String? = nil) {
+        for key in slots.keys where workspaceID == nil || key.workspaceID == workspaceID {
+            cancelActiveRefresh(for: key)
         }
-        for key in matchingKeys {
-            guard var slot = slots[key] else { continue }
-            slot.activeInvocationID = nil
-            slot.isLoading = false
-            slot.engine.normalizeLoadingStreams()
-            storeSlot(slot, for: key)
-        }
+    }
+
+    func cancelActiveRefresh(for key: WorkspaceMergedPresentationKey) {
+        guard var slot = slots[key], slot.activeInvocationID != nil else { return }
+        slot.finishInvocation(wasInterrupted: true)
+        storeSlot(slot, for: key)
     }
 
     func removeWorkspace(workspaceID: String) {
@@ -584,12 +601,15 @@ final class WorkspaceMergedSessionCoordinator {
         key: WorkspaceMergedPresentationKey,
         invocationID: UUID,
         sessionStore: SessionStore,
-        restartFromFirst: Bool,
-        previousStreamsForFallback: [WorkspaceSessionRuntimeChoice: WorkspaceMergedSessionEngine.StreamState] = [:]
+        restartFromFirst: Bool
     ) async -> PumpObservationSummary {
         // 同一 pump 内遭遇 -32080 限流或单路取消的运行时立即记入阻塞集合，避免在 while 波次中紧循环刷爆配额。
         var blockedRuntimesInPump: Set<WorkspaceSessionRuntimeChoice> = []
         var summary = PumpObservationSummary()
+        let isInvocationCurrent: () -> Bool = { [weak self, weak sessionStore] in
+            sessionStore?.appStore.activeHostScope == key.hostScope
+                && self?.slots[key]?.activeInvocationID == invocationID
+        }
 
         // 以有限波次调度并发请求（每波最多同时跑 budget.maxConcurrentRPCs == 2 路），
         // 每收到一批响应即归并、传播子会话归属并重新评估是否已填满目标展示窗口。
@@ -688,6 +708,22 @@ final class WorkspaceMergedSessionCoordinator {
                             ? SessionStore.initialSessionPageLimit
                             : SessionStore.expandedSessionPageLimit
                         let runtimeProvider = taskSpec.runtime.runtimeProvider
+                        @MainActor
+                        func fetchPage(context: WorkspaceSwipeSignpost.RPCContext) async throws -> SessionsPage {
+                            try await WorkspaceSwipeSignpost.$rpcContext.withValue(context) {
+                                try await sessionStore.workspaceRuntimeSessionsPage(
+                                    projectID: project.id,
+                                    runtimeProvider: runtimeProvider,
+                                    cursor: taskSpec.cursor,
+                                    limit: pageLimit,
+                                    excludingListableSessionIDs: taskSpec.excluding,
+                                    restartFromFirst: restartFromFirst && taskSpec.isFirstPage,
+                                    fillsPresentationWindow: false,
+                                    preservesWireOrder: true,
+                                    isRequestCurrent: isInvocationCurrent
+                                )
+                            }
+                        }
                         // pumpPages 仅记录请求尝试与重试上下文，不得计为实发 RPC（可能命中 single-flight 或触发多次补页）。
                         let attemptToken = WorkspaceSwipeSignpost.beginRefreshAttempt(
                             workspaceID: key.workspaceID,
@@ -708,18 +744,7 @@ final class WorkspaceMergedSessionCoordinator {
                             isRetry: false
                         )
                         do {
-                            let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(attemptContext) {
-                                try await sessionStore.workspaceRuntimeSessionsPage(
-                                    projectID: project.id,
-                                    runtimeProvider: runtimeProvider,
-                                    cursor: taskSpec.cursor,
-                                    limit: pageLimit,
-                                    excludingListableSessionIDs: taskSpec.excluding,
-                                    restartFromFirst: restartFromFirst && taskSpec.isFirstPage,
-                                    fillsPresentationWindow: false,
-                                    preservesWireOrder: true
-                                )
-                            }
+                            let page = try await fetchPage(context: attemptContext)
                             firstOutcome = "ok"
                             return (taskSpec.runtime, taskSpec.isFirstPage, .success(page))
                         } catch {
@@ -774,18 +799,7 @@ final class WorkspaceMergedSessionCoordinator {
                                     isRetry: true
                                 )
                                 do {
-                                    let retried = try await WorkspaceSwipeSignpost.$rpcContext.withValue(retryContext) {
-                                        try await sessionStore.workspaceRuntimeSessionsPage(
-                                            projectID: project.id,
-                                            runtimeProvider: runtimeProvider,
-                                            cursor: taskSpec.cursor,
-                                            limit: pageLimit,
-                                            excludingListableSessionIDs: taskSpec.excluding,
-                                            restartFromFirst: restartFromFirst && taskSpec.isFirstPage,
-                                            fillsPresentationWindow: false,
-                                            preservesWireOrder: true
-                                        )
-                                    }
+                                    let retried = try await fetchPage(context: retryContext)
                                     retryOutcome = "ok"
                                     return (taskSpec.runtime, taskSpec.isFirstPage, .success(retried))
                                 } catch {
@@ -858,7 +872,7 @@ final class WorkspaceMergedSessionCoordinator {
                                 cause: cause
                             )
                         }
-                        if let previous = previousStreamsForFallback[runtime], previous.hasLoadedAnyPage {
+                        if let previous = updatedSlot.previousRefreshStreams[runtime], previous.hasLoadedAnyPage {
                             updatedSlot.engine.restoreStream(runtime, from: previous)
                         } else if let existing = updatedSlot.engine.streams[runtime], existing.hasLoadedAnyPage {
                             var preserved = existing
@@ -872,7 +886,7 @@ final class WorkspaceMergedSessionCoordinator {
                         blockedRuntimesInPump.insert(runtime)
                         // 短时间连续下拉触发网关 -32080 限流时，若该通道已有已加载列表则保留旧数据，
                         // 不把正常限流渲染成“运行时不可用/返回了部分结果”的误报横幅，并在本次 pump 停止继续请求。
-                        if let previous = previousStreamsForFallback[runtime], previous.hasLoadedAnyPage {
+                        if let previous = updatedSlot.previousRefreshStreams[runtime], previous.hasLoadedAnyPage {
                             updatedSlot.engine.restoreStream(runtime, from: previous)
                         } else if let existing = updatedSlot.engine.streams[runtime], existing.hasLoadedAnyPage {
                             var preserved = existing

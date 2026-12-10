@@ -240,12 +240,9 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
     }
 
     func testTwoLayerCancellationDistinguishesPageTaskAndTransport() async throws {
-        var config = DebugWorkspacePerfClientConfig()
-        config.workspaceCount = 2
-        config.sessionsPerWorkspace = 10
-        config.pageDelayMilliseconds = 400
-        config.pageSize = 20
+        let config = DebugWorkspacePerfClientConfig(workspaceCount: 2, sessionsPerWorkspace: 10, pageSize: 20)
         let client = DebugWorkspacePerfAPIClient(config: config)
+        defer { client.setPaused(false) }
 
         let appStore = makeIsolatedAppStore()
         let store = SessionStore(
@@ -261,8 +258,8 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
 
         let project = client.seededProjects[0]
 
-        // 1) 单运行时（Claude，直接透传任务取消到传输层）
         WorkspaceSwipeSignpost.resetCounters()
+        client.setPaused(true)
         let owner = WorkspaceSessionRefreshOwner()
         let key = WorkspaceSessionPresentationKey(
             hostScope: appStore.activeHostScope,
@@ -280,17 +277,19 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
                 )
             }
         }
-        try await Task.sleep(for: .milliseconds(40))
+        try await waitUntil { WorkspaceSwipeSignpost.snapshot().rpcSentByRuntime["claude"] == 1 }
         owner.cancelAll(cause: .scopeChange)
+        client.setPaused(false)
         await singleTask.value
 
         let singleSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(singleSnap.rpcSentByRuntime["claude"], 1)
         XCTAssertEqual(singleSnap.cancelPageTaskSingleCount, 1, "应记录单运行时页面任务取消")
-        XCTAssertGreaterThanOrEqual(singleSnap.cancelTransportSingleCount, 1, "应记录单运行时传输层取消")
+        XCTAssertEqual(singleSnap.cancelTransportSingleCount, 0, "页面取消不应中断已发的单运行时传输")
         XCTAssertEqual(singleSnap.activeIntervalCount, 0)
 
-        // 2) 「全部」模式取消
         WorkspaceSwipeSignpost.resetCounters()
+        client.setPaused(true)
         let coordinator = WorkspaceMergedSessionCoordinator()
         let mergedKey = WorkspaceMergedPresentationKey(
             hostScope: appStore.activeHostScope,
@@ -301,13 +300,15 @@ final class WorkspaceSwipePerfDiagnosticsTests: XCTestCase {
         let mergedTask = Task { @MainActor in
             await coordinator.refresh(project: project, key: mergedKey, sessionStore: store, reason: .swipe)
         }
-        try await Task.sleep(for: .milliseconds(40))
+        try await waitUntil { WorkspaceSwipeSignpost.snapshot().rpcSentByRuntime["claude"] == 1 }
         mergedTask.cancel()
+        client.setPaused(false)
         await mergedTask.value
 
         let mergedSnap = WorkspaceSwipeSignpost.snapshot()
+        XCTAssertEqual(mergedSnap.rpcSentByRuntime["claude"], 1)
         XCTAssertGreaterThanOrEqual(mergedSnap.cancelPageTaskAllCount, 1, "应记录「全部」模式页面任务取消")
-        XCTAssertGreaterThanOrEqual(mergedSnap.cancelTransportAllCount, 1, "应记录「全部」模式非共享流传输取消")
+        XCTAssertEqual(mergedSnap.cancelTransportAllCount, 0, "页面取消不应中断「全部」模式已发的传输")
         XCTAssertEqual(mergedSnap.activeIntervalCount, 0)
     }
 

@@ -1,4 +1,85 @@
 import Foundation
+import os
+
+/// 共享首屏请求只要还有一个有效消费者便可继续，单个工作区页面切走时可独立失效。
+@MainActor
+final class SessionListFirstPageTraversalControl {
+    private var allowsTraversal = true
+    private var hasUnscopedConsumer: Bool
+    private var scopedConsumers: [() -> Bool]
+
+    init(isRequestCurrent: (() -> Bool)? = nil) {
+        hasUnscopedConsumer = isRequestCurrent == nil
+        scopedConsumers = isRequestCurrent.map { [$0] } ?? []
+    }
+
+    var shouldContinue: Bool {
+        allowsTraversal && (hasUnscopedConsumer || scopedConsumers.contains { $0() })
+    }
+
+    func addConsumer(_ isCurrent: (() -> Bool)?) {
+        guard !hasUnscopedConsumer else { return }
+        if let isCurrent {
+            scopedConsumers.append(isCurrent)
+        } else {
+            hasUnscopedConsumer = true
+            scopedConsumers.removeAll()
+        }
+    }
+
+    func stopAfterCurrentPage() {
+        allowsTraversal = false
+    }
+}
+
+/// SwiftUI 可以随时取消页面等待，但已经进入网关的请求仍占用同目录同通道的配额。
+/// 在 Store 中持有物理请求，合并和单通道页面都等待该请求实际完成后再请求同一目录。
+@MainActor
+final class WorkspaceRuntimePageRequests {
+    struct Key: Hashable {
+        let hostScope: HostScope
+        let workspacePath: String
+        let runtimeProvider: String
+    }
+
+    private struct Request {
+        let id = UUID()
+        let task: Task<SessionsPage, Error>
+    }
+
+    private var requests: [Key: Request] = [:]
+
+    func run(
+        key: Key,
+        while isCurrent: @escaping () -> Bool,
+        fetch: @escaping (@escaping () -> Bool) async throws -> SessionsPage
+    ) async throws -> SessionsPage {
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            let canContinue = { !cancelled.withLock { $0 } && isCurrent() }
+            while let previous = requests[key] {
+                guard canContinue() else { throw CancellationError() }
+                _ = try? await previous.task.value
+                retire(previous, for: key)
+            }
+            guard canContinue() else { throw CancellationError() }
+
+            // 与页面 Task 解耦。取消只撤销发下一页及提交的权限，保留本次 transport 等待。
+            let request = Request(task: Task { try await fetch(canContinue) })
+            requests[key] = request
+            defer { retire(request, for: key) }
+            return try await request.task.value
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
+    private func retire(_ request: Request, for key: Key) {
+        if requests[key]?.id == request.id {
+            requests.removeValue(forKey: key)
+        }
+    }
+}
 
 struct SessionLibraryDirectoryBatchEntry {
     let workspace: AgentWorkspace
@@ -1209,9 +1290,11 @@ extension SessionStore {
         excludingListableSessionIDs: Set<SessionID> = [],
         restartFromFirst: Bool = false,
         fillsPresentationWindow: Bool = true,
-        preservesWireOrder: Bool = false
+        preservesWireOrder: Bool = false,
+        isRequestCurrent: (() -> Bool)? = nil
     ) async throws -> SessionsPage {
-        guard let workspace = ensureWorkspaceForKnownProjectID(projectID) else {
+        guard isRequestCurrent?() != false,
+              let workspace = ensureWorkspaceForKnownProjectID(projectID) else {
             throw CancellationError()
         }
         let lease = try captureProjectsGitHostLease()
@@ -1259,28 +1342,45 @@ extension SessionStore {
                         client: lease.client,
                         hostScope: lease.scope,
                         runtimeProvider: normalizedRuntime,
-                        fillsPresentationWindow: fillsPresentationWindow
+                        fillsPresentationWindow: fillsPresentationWindow,
+                        isRequestCurrent: isRequestCurrent
                     )
                 }
                 canonicalFirstPageResult = result
                 page = result.page
             } else {
                 page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(propagatedContext) {
-                    try await sessionListPageFillingPresentationWindow(
-                        client: lease.client,
-                        workspace: workspace,
-                        runtimeProvider: normalizedRuntime,
-                        cursor: cursor,
-                        limit: requestedLimit,
-                        consistency: .authoritative,
-                        source: cursor == nil ? .workspaceForeground : .workspaceLoadMore,
-                        expectedHostScope: lease.scope,
-                        excludingListableSessionIDs: excludingListableSessionIDs,
-                        fillsPresentationWindow: fillsPresentationWindow
+                    let requestKey = WorkspaceRuntimePageRequests.Key(
+                        hostScope: lease.scope,
+                        workspacePath: standardizedSessionListPath(workspace.path),
+                        runtimeProvider: normalizedRuntime
                     )
+                    return try await workspaceRuntimePageRequests.run(key: requestKey, while: {
+                        self.isCurrentWorkspaceIdentity(workspace, hostScope: lease.scope)
+                            && isRequestCurrent?() != false
+                    }) { canContinue in
+                        try await self.sessionListPageFillingPresentationWindow(
+                            client: lease.client,
+                            workspace: workspace,
+                            runtimeProvider: normalizedRuntime,
+                            cursor: cursor,
+                            limit: requestedLimit,
+                            consistency: .authoritative,
+                            source: cursor == nil ? .workspaceForeground : .workspaceLoadMore,
+                            expectedHostScope: lease.scope,
+                            excludingListableSessionIDs: excludingListableSessionIDs,
+                            fillsPresentationWindow: fillsPresentationWindow,
+                            isRequestCurrent: canContinue
+                        )
+                    }
                 }
             }
             try requireCurrentProjectsGitHost(lease)
+            // 「全部」页可能在手动刷新的任务返回前切走，必须在写入 canonical Store 前确认调用权。
+            guard isRequestCurrent?() != false,
+                  isCurrentWorkspaceIdentity(workspace, hostScope: lease.scope) else {
+                throw CancellationError()
+            }
             if let canonicalFirstPageResult,
                let requestLineage = canonicalFirstPageResult.requestLineage,
                !isCurrentSessionListRequestLineage(

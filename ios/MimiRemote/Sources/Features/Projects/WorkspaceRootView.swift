@@ -466,7 +466,7 @@ struct WorkspaceRootView: View {
             } ?? false,
             hasNoConfiguredHost: isInNoHostEmptyState
         )
-        let selectedMergedKey = browseScope.isAll
+        let selectedMergedKey = browseScope.isAll && !appStore.isCredentialMemorySuspended
             ? gatedSelectedProject.map(workspaceMergedPresentationKey(for:))
             : nil
         let mergedRefreshScope = WorkspaceMergedSessionRefreshScope(
@@ -595,12 +595,18 @@ struct WorkspaceRootView: View {
             )
             onWorkspaceSelectionChange?(selectedID)
         }
+        .onChange(of: mergedRefreshScope.key) { previousKey, _ in
+            if let previousKey {
+                mergedCoordinator.cancelActiveRefresh(for: previousKey)
+            }
+        }
         .onDisappear {
             dragSignpostTracker.endIfActive(selectedID: selectedWorkspaceID)
             sessionStore.setWorkspaceHorizontalScrollActive(false)
             swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
             gatedPrefetchWorkspaceID = nil
             sessionRefreshOwner.deactivate()
+            mergedCoordinator.cancelActiveRefresh()
             cancelManualCatalogRefresh()
         }
         .onChange(of: appStore.connectionProfiles) { _, _ in
@@ -632,14 +638,20 @@ struct WorkspaceRootView: View {
         .task(id: mergedRefreshScope) {
             guard !mergedRefreshScope.hasNoConfiguredHost,
                   let mergedKey = mergedRefreshScope.key,
-                  !mergedCoordinator.hasLoadedFirstPage(for: mergedKey),
+                  mergedCoordinator.needsInitialPages(for: mergedKey),
                   let project = sessionStore.sidebarProjects.first(where: {
                       $0.id == mergedKey.workspaceID && $0.path == mergedKey.workspacePath
                   })
             else { return }
             let reason = dragSignpostTracker.refreshReasonForSelection(project.id, isUserPaging: pagerSelectionIsUserDriven)
             dragSignpostTracker.consumePendingTap(ifMatching: project.id)
-            await mergedCoordinator.refresh(project: project, key: mergedKey, sessionStore: sessionStore, reason: reason)
+            await mergedCoordinator.refresh(
+                project: project,
+                key: mergedKey,
+                sessionStore: sessionStore,
+                reason: reason,
+                resumingMissingFirstPages: true
+            )
         }
         .task(id: mergedAvailabilityReconcileScope) {
             guard !mergedAvailabilityReconcileScope.hasNoConfiguredHost,
