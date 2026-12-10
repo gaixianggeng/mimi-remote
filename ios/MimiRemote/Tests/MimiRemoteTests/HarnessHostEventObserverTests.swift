@@ -616,6 +616,145 @@ final class HarnessHostEventObserverTests: XCTestCase {
         XCTAssertEqual(fixture.store.errorMessage, "current-host-channel-failure")
     }
 
+    func testCachedWorkspaceModelRefreshReattachesCrossSessionEventsAfterCredentialSuspension() async throws {
+        let originalStream = FakeHarnessStreamTransport()
+        let resumedStream = FakeHarnessStreamTransport()
+        var harnessClients: [HarnessSessionAPIClient] = []
+        let appStore = makeIsolatedAppStoreForHarnessHostEvents { endpoint, token in
+            let client = HarnessSessionAPIClient(
+                endpoint: endpoint,
+                token: token,
+                rpc: FakeHarnessRPCTransport(),
+                stream: harnessClients.isEmpty ? originalStream : resumedStream
+            )
+            harnessClients.append(client)
+            return client
+        }
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://workspace-resume.example.invalid", token: "fixture"
+        ))
+        let catalog = MockSessionStoreClient(
+            projects: [], sessions: [], runtimeChannelAvailability: ["codex": true, "deepseek": true]
+        )
+        var probeCount = 0
+        catalog.runtimeChannelDiagnosticsHandler = {
+            probeCount += 1
+            return [:]
+        }
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { catalog }
+        )
+        store.upsert(makeSession(id: sessionB, projectID: "workspace", title: "Other session", status: "history", source: "deepseek"))
+        let initialTime = Date(timeIntervalSince1970: 1_000)
+        let hostScope = appStore.activeHostScope
+        let ttl = SessionStore.runtimeChannelCapabilityRefreshCooldown
+        await store.refreshAppServerModelOptions(channelCapabilityCooldown: ttl, now: initialTime)
+        _ = try await waitForOpenStream(endpoint: HarnessWireEndpoint.events, stream: originalStream)
+        store.setSelectedSessionID(sessionA)
+
+        appStore.suspendCredentialsForBackground()
+        XCTAssertNil(appStore.activeRuntimeBundle)
+        await store.refreshAppServerModelOptions(channelCapabilityCooldown: ttl, now: initialTime.addingTimeInterval(2))
+        XCTAssertEqual(harnessClients.count, 1, "凭据挂起时不应构建新的客户端")
+        try await appStore.restoreCredentialsForForeground()
+        XCTAssertEqual(appStore.activeHostScope, hostScope)
+        XCTAssertGreaterThan(originalStream.closeCount, 0)
+
+        await store.refreshAppServerModelOptions(channelCapabilityCooldown: ttl, now: initialTime.addingTimeInterval(5))
+        let resumedEventsID = try await waitForOpenStream(endpoint: HarnessWireEndpoint.events, stream: resumedStream)
+        await store.refreshAppServerModelOptions(channelCapabilityCooldown: ttl, now: initialTime.addingTimeInterval(6))
+        XCTAssertEqual(harnessClients.count, 2)
+        XCTAssertEqual(probeCount, 1, "回工作区时应复用通道能力缓存")
+        XCTAssertEqual(catalog.modelOptionsCallCount, 1, "重挂订阅不应拉取模型目录")
+
+        resumedStream.push(carrierValue(streamID: resumedEventsID, value: .object(["type": .string(HarnessWireFrame.ready)])))
+        resumedStream.push(carrierValue(streamID: resumedEventsID, value: .object([
+            "type": .string(HarnessWireFrame.waterfall),
+            "eventId": .string("resumed-approval"),
+            "event": .string(HarnessWireWaterfallEvent.approvalRequest),
+            "agentId": .string(sessionB),
+            "request": .object(["toolName": .string("fixture tool")]),
+        ])))
+        resumedStream.push(carrierValue(streamID: resumedEventsID, value: .object([
+            "type": .string(HarnessWireFrame.waterfall),
+            "eventId": .string("resumed-question"),
+            "event": .string(HarnessWireWaterfallEvent.userQuestions),
+            "agentId": .string(sessionB),
+            "request": .object(["questions": .array([.object([
+                "id": .string("fixture-question"), "question": .string("Which option?"),
+                "options": .array([.object(["label": .string("First")])]),
+            ])])]),
+        ])))
+        await waitFor {
+            store.sessionsByID[self.sessionB]?.pendingApproval?.id == "resumed-approval"
+                && store.sessionsByID[self.sessionB]?.pendingUserInput?.id == "resumed-question"
+        }
+        XCTAssertEqual(store.selectedSessionID, sessionA)
+        XCTAssertEqual(store.sessionsByID[sessionB]?.pendingApproval?.id, "resumed-approval")
+        XCTAssertEqual(store.sessionsByID[sessionB]?.pendingUserInput?.id, "resumed-question")
+        XCTAssertEqual(resumedStream.sentFrames.filter {
+            if case .open(_, HarnessWireEndpoint.events, _) = $0 { return true }
+            return false
+        }.count, 1, "同一个 runtime 只开一条宿主流")
+        await harnessClients.last?.shutdownForHostSwitch()
+    }
+
+    func testForegroundRestoresKnownEnabledHarnessWithoutWorkspaceAndIgnoresRetiredClient() async throws {
+        var clients: [FakeHarnessSessionClient] = []
+        let appStore = makeIsolatedAppStoreForHarnessHostEvents { _, _ in
+            let client = FakeHarnessSessionClient()
+            clients.append(client)
+            return client
+        }
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://foreground-resume.example.invalid", token: "fixture"
+        ))
+        let catalog = MockSessionStoreClient(projects: [], sessions: [])
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { catalog }
+        )
+        let initialTime = Date(timeIntervalSince1970: 2_000)
+        let ttl = SessionStore.runtimeChannelCapabilityRefreshCooldown
+        catalog.runtimeChannelErrors = ["deepseek"]
+        await store.refreshAppServerModelOptions(channelCapabilityCooldown: ttl, now: initialTime)
+        XCTAssertTrue(clients.isEmpty, "未确认启用时遇到瞬时失败，不得启动宿主流")
+
+        catalog.runtimeChannelErrors = []
+        await store.refreshAppServerModelOptions(channelCapabilityCooldown: ttl, now: initialTime.addingTimeInterval(1))
+        XCTAssertTrue(clients.isEmpty, "明确禁用时不得启动宿主流")
+        catalog.runtimeChannelAvailability["deepseek"] = true
+        await store.refreshAppServerModelOptions(force: true, channelCapabilityCooldown: ttl, now: initialTime.addingTimeInterval(2))
+        let original = try XCTUnwrap(clients.first)
+        let hostScope = appStore.activeHostScope
+        XCTAssertEqual(original.startHostEventsCallCount, 1)
+
+        store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        try await appStore.restoreCredentialsForForeground()
+        await store.resumeFromForeground()
+        XCTAssertEqual(appStore.activeHostScope, hostScope)
+        XCTAssertEqual(clients.count, 2)
+        let resumed = try XCTUnwrap(clients.last)
+        XCTAssertEqual(resumed.startHostEventsCallCount, 1)
+
+        original.emitHostFailure(message: "retired runtime failure")
+        XCTAssertNil(store.errorMessage)
+        resumed.emitHostFailure(message: "current runtime failure")
+        XCTAssertEqual(store.errorMessage, "current runtime failure")
+
+        catalog.runtimeChannelAvailability["deepseek"] = false
+        await store.refreshAppServerModelOptions(force: true, channelCapabilityCooldown: ttl, now: initialTime.addingTimeInterval(3))
+        await waitFor { resumed.stopHostEventsCallCount == 1 }
+        XCTAssertEqual(resumed.stopHostEventsCallCount, 1)
+        store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        try await appStore.restoreCredentialsForForeground()
+        await store.resumeFromForeground()
+        XCTAssertEqual(clients.count, 2, "明确禁用的通道回前台时不应重挂")
+    }
+
     /// 缺少会话归属属于宿主通道错误，真实 API 接线必须把失败送到 Store，不能静默停掉审批。
     func testUnattributedHostInteractionSurfacesFailureThroughNativeClient() async throws {
         let fixture = try makeStoreFixture()
@@ -1061,9 +1200,15 @@ struct NativeHostInteractionFixture {
 }
 
 @MainActor
-private func makeIsolatedAppStoreForHarnessHostEvents() -> AppStore {
+private func makeIsolatedAppStoreForHarnessHostEvents(
+    nativeHarnessFactory: @escaping HarnessSessionClientFactory = HarnessSessionAPIClient.liveFactory
+) -> AppStore {
     let suiteName = "MimiRemoteTests.HarnessHostEvents.\(UUID().uuidString)"
     let defaults = UserDefaults(suiteName: suiteName)!
     defaults.removePersistentDomain(forName: suiteName)
-    return AppStore(defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations()))
+    return AppStore(
+        defaults: defaults,
+        tokenStore: TokenStore(keychain: TestKeychainOperations()),
+        nativeHarnessFactory: nativeHarnessFactory
+    )
 }

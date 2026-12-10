@@ -96,6 +96,9 @@ extension SessionStore {
         let diagnostics = await client.runtimeChannelDiagnostics()
         guard isCurrentRuntimeCapabilityProbe(probe) else { return .cancelledOrStale }
         applyRuntimeCapabilityObservations(observations, diagnostics: diagnostics, probe: probe)
+        if observations[Self.nativeHarnessRuntimeProvider]?[.availability] == nil {
+            restoreNativeHarnessHostEvents()
+        }
         return allObserved ? .completedAllObserved : .completedWithErrors
     }
 
@@ -115,14 +118,6 @@ extension SessionStore {
         applyRuntimeCapabilityObservations([provider: observation], diagnostics: diagnostics, probe: probe)
         // 一个过时的重试不能借用较新请求的成功来切换页面筛选。
         guard runtimeCapabilityProbeHistory.isLatestAvailability(probe.revision, for: provider) else { return false }
-        if provider == Self.nativeHarnessRuntimeProvider {
-            if available {
-                installNativeHarnessHostEvents()
-            } else {
-                stopNativeHarnessHostEvents(onlyIfUnavailable: true)
-                stopNativeHarnessDirectory()
-            }
-        }
         return available
     }
 
@@ -131,7 +126,7 @@ extension SessionStore {
     }
 
     private func isCurrentRuntimeCapabilityProbe(_ probe: RuntimeCapabilityProbe) -> Bool {
-        !Task.isCancelled
+        !Task.isCancelled && !isAppInBackground && !appStore.isCredentialMemorySuspended
             && appStore.activeHostScope == probe.hostScope
             && runtimeCapabilityProbeHistory.isActive(probe.revision)
     }
@@ -166,9 +161,13 @@ extension SessionStore {
             .permissionInheritance: preserveThreadPermissionRuntimeProviders,
             .steer: turnSteerRuntimeProviders,
         ]
+        var nativeHarnessAvailability: Bool?
         for (provider, decisions) in observations {
             for (field, supported) in decisions
             where runtimeCapabilityProbeHistory.accept(probe.revision, for: field, provider: provider) {
+                if field == .availability, provider == Self.nativeHarnessRuntimeProvider {
+                    nativeHarnessAvailability = supported
+                }
                 if supported {
                     projections[field, default: []].insert(provider)
                 } else {
@@ -191,6 +190,12 @@ extension SessionStore {
         if runtimeCapabilityProbeHistory.acceptDiagnostics(probe.revision),
            runtimeChannelDiagnosticsByProvider != diagnostics {
             runtimeChannelDiagnosticsByProvider = diagnostics
+        }
+        if nativeHarnessAvailability == true {
+            installNativeHarnessHostEvents()
+        } else if nativeHarnessAvailability == false {
+            stopNativeHarnessHostEvents(onlyIfUnavailable: true)
+            stopNativeHarnessDirectory()
         }
     }
 

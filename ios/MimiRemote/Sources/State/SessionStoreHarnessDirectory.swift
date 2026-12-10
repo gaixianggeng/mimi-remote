@@ -38,31 +38,44 @@ extension SessionStore {
     /// 幂等：宿主激活、切回前台、重连都可以安全重复调用。
     func installNativeHarnessHostEvents() {
         guard isNativeHarnessDirectoryEnabled else { return }
-        guard let client = appStore.nativeHarnessClientForActiveHost() else { return }
-        // 旧客户端异步退役前仍可能送达尾包；归属固定为安装时的宿主与代次。
+        nativeHarnessHostEventsScope = appStore.activeHostScope
+        restoreNativeHarnessHostEvents()
+    }
+
+    func restoreNativeHarnessHostEvents() {
         let hostScope = appStore.activeHostScope
+        guard nativeHarnessHostEventsScope == hostScope, isNativeHarnessDirectoryEnabled,
+              !isAppInBackground, !isNetworkUnavailable,
+              let client = appStore.nativeHarnessClientForActiveHost() else { return }
+        // 后台挂起会换掉 bundle，HostScope 仍相同。退役客户端的尾包也必须被隔离。
+        let currentOwner: @MainActor () -> SessionStore? = { [weak self, weak client] in
+            guard let self, let client, self.appStore.activeHostScope == hostScope,
+                  self.appStore.activeRuntimeBundle?.harness === client,
+                  self.nativeHarnessHostEventsScope == hostScope,
+                  self.isNativeHarnessDirectoryEnabled, !self.isAppInBackground else { return nil }
+            return self
+        }
         client.setHostInteractionSinks(
-            events: { [weak self] event in
-                guard let self, self.appStore.activeHostScope == hostScope else { return }
-                self.deliverNativeHostEvent(event, hostScope: hostScope)
+            events: { event in
+                guard let owner = currentOwner(),
+                      let sessionID = owner.metadata(for: event)?.sessionID else { return }
+                let lease = HostSessionLease(hostScope: hostScope, sessionID: sessionID)
+                Task { @MainActor in
+                    await currentOwner()?.applyRuntimeEvent(event, lease: lease) { currentOwner() != nil }
+                }
             },
-            changed: { [weak self] in
-                guard let self, self.appStore.activeHostScope == hostScope else { return }
-                self.objectWillChange.send()
-            },
-            rejected: { [weak self] sessionID, eventID, outcome, message in
-                guard let self, self.appStore.activeHostScope == hostScope else { return }
-                self.handleNativeInteractionRejected(
+            changed: { currentOwner()?.objectWillChange.send() },
+            rejected: { sessionID, eventID, outcome, message in
+                currentOwner()?.handleNativeInteractionRejected(
                     sessionID: sessionID,
                     eventID: eventID,
                     outcome: outcome,
                     message: message
                 )
             },
-            failed: { [weak self] message in
-                guard let self, self.appStore.activeHostScope == hostScope else { return }
+            failed: { message in
                 // 通道错误没有可信会话归属，只显示宿主错误，不解锁任何会话的待办。
-                self.setErrorMessage(message)
+                currentOwner()?.setErrorMessage(message)
             }
         )
         // 当前方法已经在 MainActor 上。直接启动使健康探测完成与宿主观察建立保持有序，
@@ -72,6 +85,8 @@ extension SessionStore {
 
     /// 宿主退役或通道变为不可用时停止观察。页面切换保留宿主级订阅。
     func stopNativeHarnessHostEvents(onlyIfUnavailable: Bool = false) {
+        guard !onlyIfUnavailable || !isNativeHarnessDirectoryEnabled else { return }
+        nativeHarnessHostEventsScope = nil
         guard let client = appStore.activeRuntimeBundle?.harness else { return }
         Task { @MainActor [weak self] in
             if onlyIfUnavailable,
@@ -111,19 +126,6 @@ extension SessionStore {
         }
         setErrorMessage(message)
         objectWillChange.send()
-    }
-
-    /// 把一条宿主级交互事件送进既有事件通道。
-    ///
-    /// 走 `applyRuntimeEvent` 而不是另建一条 UI 路径：会话归属由事件自己的 metadata 决定
-    /// （见 `HarnessInteractionProjection`），因此**无需**当前打开的是哪个会话，
-    /// 未打开的会话也能正确落到它自己的待办与时间线上。
-    private func deliverNativeHostEvent(_ event: AgentEvent, hostScope: HostScope) {
-        guard let sessionID = metadata(for: event)?.sessionID else { return }
-        let lease = HostSessionLease(hostScope: hostScope, sessionID: sessionID)
-        Task { @MainActor in
-            await self.applyRuntimeEvent(event, lease: lease)
-        }
     }
 
     /// 为一个工作区发起原生目录刷新。

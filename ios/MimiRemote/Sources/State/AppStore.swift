@@ -73,6 +73,7 @@ final class AppStore: ObservableObject {
         }
     }
     private var activeRuntimeIdentity: String?
+    let nativeHarnessFactory: HarnessSessionClientFactory
     /// 会话 → Runtime 路由按连接档案（Profile + Mac 安装身份）保留，同一档案的 bundle 重建沿用：
     /// 回后台清凭据也会丢弃 bundle，表若随之清空，回前台后 Claude 会话的请求会默认落到 Codex（#784）。
     /// 换档案就换一份新表，旧 bundle 的迟到写入只落在旧表里。
@@ -109,7 +110,8 @@ final class AppStore: ObservableObject {
         gatewayProbeTransportFactory: @escaping () -> CodexAppServerTransport = { URLSessionCodexAppServerTransport() },
         gatewayTransportFactory: (() -> CodexAppServerTransport)? = nil,
         hostSwitchPreparationTimeout: TimeInterval = 8,
-        allowsEphemeralLocalCredentialFallback: Bool? = nil
+        allowsEphemeralLocalCredentialFallback: Bool? = nil,
+        nativeHarnessFactory: @escaping HarnessSessionClientFactory = HarnessSessionAPIClient.liveFactory
     ) {
         self.defaults = defaults
         self.tokenStore = tokenStore
@@ -125,6 +127,7 @@ final class AppStore: ObservableObject {
         self.agentAPISession = agentAPISession
         self.gatewayProbeTransportFactory = gatewayProbeTransportFactory
         self.gatewayTransportFactory = gatewayTransportFactory
+        self.nativeHarnessFactory = nativeHarnessFactory
         self.hostSwitchPreparationTimeout = hostSwitchPreparationTimeout
         self.routeProbe = routeProbe ?? { endpoint, token, timeout in
             try await Self.defaultConnectionRouteProbe(

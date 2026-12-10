@@ -1112,8 +1112,13 @@ extension SessionStore {
         }
     }
 
-    func applyRuntimeEvent(_ event: AgentEvent, lease: HostSessionLease, sendsNotification: Bool = true) async {
-        guard appStore.activeHostScope == lease.hostScope else { return }
+    func applyRuntimeEvent(
+        _ event: AgentEvent,
+        lease: HostSessionLease,
+        sendsNotification: Bool = true,
+        isCurrentTransport: @MainActor () -> Bool = { true }
+    ) async {
+        guard appStore.activeHostScope == lease.hostScope, isCurrentTransport() else { return }
         if case .promptSuggestion = event {
             observeNativePromptSuggestion(event, lease: lease)
             return
@@ -1187,7 +1192,7 @@ extension SessionStore {
             outputIdleClearDelay: foregroundOutputIdleClearDelay
         )
         HostSwitchSignpost.event("runtime_event_reducer_finished")
-        guard appStore.activeHostScope == lease.hostScope else { return }
+        guard appStore.activeHostScope == lease.hostScope, isCurrentTransport() else { return }
         // reducer 的 actor 跳转期间可能已收到新轮次。落地前重新校验，确保旧完成
         // 既不会清新 activeTurnID，也不会单独把新轮次的状态覆写为 completed。
         if case .turnCompleted(let metadata) = event,

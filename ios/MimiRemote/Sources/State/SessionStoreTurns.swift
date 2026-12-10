@@ -150,17 +150,19 @@ extension SessionStore {
         now: Date = Date()
     ) async {
         let hostScope = expectedHostScope ?? appStore.activeHostScope
-        guard !Task.isCancelled, appStore.activeHostScope == hostScope,
-              appServerModelRefreshLease?.hostScope != hostScope else { return }
+        guard !Task.isCancelled, !isAppInBackground, !appStore.isCredentialMemorySuspended,
+              appStore.activeHostScope == hostScope else { return }
 
         let capabilityCache = RuntimeChannelCapabilityRefreshCache.cache(for: self)
         let shouldSkipCapabilityProbe = !force
             && capabilityCache.isFresh(for: hostScope, ttl: channelCapabilityCooldown, now: now)
-        if shouldSkipCapabilityProbe,
-           let appServerModelOptionsLastRefresh,
-           now.timeIntervalSince(appServerModelOptionsLastRefresh) < 300 {
-            return
+        if shouldSkipCapabilityProbe {
+            restoreNativeHarnessHostEvents()
+            if let appServerModelOptionsLastRefresh, now.timeIntervalSince(appServerModelOptionsLastRefresh) < 300 {
+                return
+            }
         }
+        guard appServerModelRefreshLease?.hostScope != hostScope else { return }
 
         let lease = AppServerModelRefreshLease(hostScope: hostScope)
         appServerModelRefreshLease = lease
@@ -179,12 +181,6 @@ extension SessionStore {
                 // 仅当全部通道都获得完整观测结果时才开启 30s 冷却；瞬时探测失败不得抑制恢复重探。
                 if capabilityOutcome == .completedAllObserved {
                     capabilityCache.recordSuccess(hostScope: hostScope, at: now)
-                }
-                if availableRuntimeProviders.contains(Self.nativeHarnessRuntimeProvider) {
-                    installNativeHarnessHostEvents()
-                } else {
-                    stopNativeHarnessHostEvents(onlyIfUnavailable: true)
-                    stopNativeHarnessDirectory()
                 }
                 didRefreshRuntimeAvailability = true
             }
@@ -1758,6 +1754,8 @@ extension SessionStore {
         pauseMissingAssistantReplyBackfills()
         stopAllExternalLiveSync()
         isAppInBackground = true
+        appServerModelRefreshLease = nil
+        runtimeCapabilityProbeHistory.retire()
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
         // 全局发现跨页沿用的 cursor 只在签发它的网关连接内有效，回后台随即丢弃 Runtime bundle。
@@ -1847,6 +1845,7 @@ extension SessionStore {
             }
             return
         }
+        restoreNativeHarnessHostEvents()
         var recoveryHistory: Task<Bool, Never>?
         if let reconnectSessionID, selectedSessionID == reconnectSessionID {
             // 后台挂起前收到最终回答时，turn/completed 可能落在断线窗口。先重启轻量
