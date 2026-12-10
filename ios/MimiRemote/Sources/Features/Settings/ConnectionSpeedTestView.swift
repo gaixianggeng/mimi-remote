@@ -556,6 +556,7 @@ struct ConnectionSpeedTestView: View {
                 refreshPathDiagnosticAfterPreparation: false
             )
             preparationMillis = elapsedMilliseconds(since: preparationStartedAt)
+            guard !Task.isCancelled else { return }
             guard preparationSucceeded, let restartedEndpoint = selectedEndpoint else {
                 appStore.lastConnectionTestDurationMillis = nil
                 appStore.lastConnectionTestReport = nil
@@ -578,22 +579,22 @@ struct ConnectionSpeedTestView: View {
             preparation = .tailcatReusedClient
         }
 
-        await appStore.testConnection(
+        let scope = ConnectionProbeScope(appStore)
+        let outcome = await appStore.testConnection(
             endpoint: endpoint,
             token: appStore.token,
             route: route,
             affectsConnectionStatus: route.isActive(in: appStore)
         )
 
+        guard case .finished(let report) = outcome else { return }
+
         var tailcatDiagnostic: TailcatPathDiagnostic?
         if route == .tailcat {
             // 路径探测放在业务测速之后，避免 DISCO Ping 预热冷连接样本。
-            await tailcatController.refreshPathDiagnostic()
-            tailcatDiagnostic = tailcatController.lastDiagnostic
+            tailcatDiagnostic = await tailcatController.refreshPathDiagnostic()?.diagnostic
         }
-        guard shouldRecordBenchmark,
-              let report = appStore.lastConnectionTestReport,
-              report.route == route else { return }
+        guard shouldRecordBenchmark, scope.canVerify(appStore), let report, report.route == route else { return }
         recordBenchmarkSample(
             route: route,
             scenario: scenario,

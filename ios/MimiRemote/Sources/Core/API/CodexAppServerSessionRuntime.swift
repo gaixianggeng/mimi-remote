@@ -450,7 +450,7 @@ actor CodexAppServerSessionRuntime {
         )
     }
 
-    func validateDirectGateway() async throws {
+    func validateDirectGateway(preservesInitializeCancellation: Bool = false) async throws {
         let config = try await ensureConfig(forceRefresh: true)
         guard runtimeGatewayAvailable(in: config) else {
             throw CodexAppServerSessionRuntimeError.gatewayUnavailable
@@ -458,7 +458,10 @@ actor CodexAppServerSessionRuntime {
         // Codex 探针使用无名短连接，既不接管正式会话，也不占常驻 broker 槽位。
         let gatewayURL = try gatewayURL(from: config, purpose: .probe)
         let probe = CodexAppServerConnection(transport: transportFactory())
-        try await probe.connect(url: gatewayURL, token: token, initializeTimeout: requestTimeout)
+        try await probe.connect(
+            url: gatewayURL, token: token, initializeTimeout: requestTimeout,
+            preservesInitializeCancellation: preservesInitializeCancellation
+        )
         await probe.disconnect()
     }
 

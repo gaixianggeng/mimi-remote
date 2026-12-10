@@ -228,6 +228,176 @@ final class ConnectionProfileRouteTests: XCTestCase {
         XCTAssertFalse(probeURLs.contains { $0.absoluteString.contains("runtime=codex") })
     }
 
+    func testCancelledSettingsGatewayHandshakeLeavesNoSampleAndRetriesOnReentry() async throws {
+        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
+        defer { fixture.invalidate() }
+        let transports = FakeCodexAppServerTransportPool()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
+
+        let firstTest = Task { await store.testConnectionOnFirstSettingsAppearanceIfNeeded() }
+        defer { firstTest.cancel() }
+        let firstTransport = try await waitForFakeAppServerTransport(in: transports, index: 0)
+        _ = try await waitForFakeAppServerRequest(firstTransport, method: "initialize")
+        firstTest.cancel()
+        let attempted = await firstTest.value
+        XCTAssertTrue(attempted)
+        XCTAssertNil(store.lastConnectionTestReport)
+        XCTAssertNil(store.lastConnectionTestDurationMillis)
+        XCTAssertTrue(store.recentConnectionTestReports.isEmpty)
+
+        let repeatedTest = Task { await store.testConnectionOnFirstSettingsAppearanceIfNeeded() }
+        defer { repeatedTest.cancel() }
+        let secondTransport = try await waitForFakeAppServerTransport(in: transports, index: 1)
+        let initialize = try await waitForFakeAppServerRequest(secondTransport, method: "initialize")
+        transportResponse(secondTransport, id: initialize.id, result: #"{"userAgent":"fixture"}"#)
+        let retried = await repeatedTest.value
+        XCTAssertTrue(retried)
+        let acceptedReport = try XCTUnwrap(store.lastConnectionTestReport)
+        XCTAssertNil(acceptedReport.failedStage)
+        XCTAssertEqual(store.lastConnectionTestDurationMillis, acceptedReport.totalMillis)
+        XCTAssertEqual(store.recentConnectionTestReports, [acceptedReport])
+    }
+
+    func testWrappedConnectionDiagnosticCancellationDoesNotReplacePreviousReport() async throws {
+        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
+        defer { fixture.invalidate() }
+        let transports = FakeCodexAppServerTransportPool()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
+        let previousReport = ConnectionTestReport(startedAt: .distantPast, totalMillis: 45, stages: [])
+        store.lastConnectionTestReport = previousReport
+        store.lastConnectionTestDurationMillis = previousReport.totalMillis
+        store.recentConnectionTestReports = [previousReport]
+
+        let test = Task { await store.testConnection(endpoint: store.endpoint, token: store.token) }
+        defer { test.cancel() }
+        let transport = try await waitForFakeAppServerTransport(in: transports, index: 0)
+        _ = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        transport.failReceive(NSError(domain: "DiagnosticFixture", code: 1, userInfo: [
+            NSUnderlyingErrorKey: URLError(.cancelled)
+        ]))
+        guard case .cancelled = await test.value else {
+            return XCTFail("包装后的传输层取消不能当作失败")
+        }
+        XCTAssertEqual(store.lastConnectionTestReport, previousReport)
+        XCTAssertEqual(store.lastConnectionTestDurationMillis, previousReport.totalMillis)
+        XCTAssertEqual(store.recentConnectionTestReports, [previousReport])
+    }
+
+    func testConnectionDiagnosticPublishesGenuineGatewayFailure() async throws {
+        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
+        defer { fixture.invalidate() }
+        let transports = FakeCodexAppServerTransportPool()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
+
+        let test = Task { await store.testConnection(endpoint: store.endpoint, token: store.token) }
+        defer { test.cancel() }
+        let transport = try await waitForFakeAppServerTransport(in: transports, index: 0)
+        _ = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        transport.failReceive(URLError(.networkConnectionLost))
+        guard case .finished(let result) = await test.value else {
+            return XCTFail("真实链路失败应完成诊断")
+        }
+        let report = try XCTUnwrap(result)
+        XCTAssertEqual(report.failedStage?.kind, .appServerGateway)
+        XCTAssertEqual(store.lastConnectionTestReport, report)
+        XCTAssertEqual(store.lastConnectionTestDurationMillis, report.totalMillis)
+        XCTAssertEqual(store.recentConnectionTestReports, [report])
+        guard case .failed = store.connectionStatus else {
+            return XCTFail("设备状态应反映真实失败")
+        }
+    }
+
+    func testCancelledDiagnosticStillRecordsKnownCredentialFailureForCurrentHost() async throws {
+        try await withGatedGatewayCredentialFailure { store, test in
+            test.cancel()
+            guard case .finished(let result) = await test.value else {
+                return XCTFail("取消补充诊断不能覆盖当前主机已经收到的 401")
+            }
+            let report = try XCTUnwrap(result)
+            XCTAssertEqual(report.failedStage?.kind, .appServerGateway)
+            XCTAssertEqual(store.lastConnectionTestReport, report)
+            XCTAssertEqual(store.recentConnectionTestReports, [report])
+            guard case .failed(let message) = store.connectionStatus else {
+                return XCTFail("当前主机应保留明确的凭据错误")
+            }
+            XCTAssertTrue(message.contains(ConnectionTerminationStatus.credentialsInvalid.message))
+            XCTAssertEqual(store.lastError, message)
+        }
+    }
+
+    func testCancelledDiagnosticCannotPublishKnownFailureAfterHostSwitch() async throws {
+        try await withGatedGatewayCredentialFailure { store, test in
+            let sourceScope = store.activeHostScope
+            _ = try await store.commitConnectionSettings(PreparedConnectionSettings(
+                endpoint: "http://100.64.0.12:8787",
+                token: "second-fixture-token",
+                profileTarget: .newProfile(id: "fixture-host-b", displayName: "Fixture B"),
+                installationID: "10000000-0000-4000-8000-000000000044"
+            ))
+            XCTAssertNotEqual(store.activeHostScope, sourceScope)
+            let connectedStatus = store.connectionStatus
+            let previousReport = ConnectionTestReport(startedAt: .distantPast, totalMillis: 45, stages: [])
+            store.lastConnectionTestReport = previousReport
+            store.lastConnectionTestDurationMillis = previousReport.totalMillis
+            store.recentConnectionTestReports = [previousReport]
+            test.cancel()
+            guard case .cancelled = await test.value else {
+                return XCTFail("切换主机后应丢弃旧连接诊断")
+            }
+            XCTAssertEqual(store.connectionStatus, connectedStatus)
+            XCTAssertNil(store.lastError)
+            XCTAssertEqual(store.lastConnectionTestReport, previousReport)
+            XCTAssertEqual(store.lastConnectionTestDurationMillis, previousReport.totalMillis)
+            XCTAssertEqual(store.recentConnectionTestReports, [previousReport])
+        }
+    }
+
+    private func withGatedGatewayCredentialFailure(
+        verify: (AppStore, Task<ConnectionTestOutcome, Never>) async throws -> Void
+    ) async throws {
+        let installationID = "10000000-0000-4000-8000-000000000043"
+        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: installationID)
+        defer { fixture.invalidate() }
+        let transports = FakeCodexAppServerTransportPool()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
+        _ = try await store.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: store.endpoint,
+            token: store.token,
+            profileTarget: .newProfile(id: "fixture-host-a", displayName: "Fixture A"),
+            installationID: installationID
+        ))
+        let test = Task { await store.testConnection(endpoint: store.endpoint, token: store.token) }
+        defer { test.cancel() }
+        let transport = try await waitForFakeAppServerTransport(in: transports, index: 0)
+        _ = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        let collectingDiagnostics = expectation(description: "收到网关错误后等待补充诊断")
+        fixture.holdNextRelayProbe(collectingDiagnostics)
+        transport.failReceive(AgentAPIError.credentialsInvalid(status: 401))
+        await fulfillment(of: [collectingDiagnostics], timeout: 3)
+        try await verify(store, test)
+    }
+
+    private func makeConnectionDiagnosticStore(
+        fixture: ClaudeOnlyProbeHTTPFixture,
+        transports: FakeCodexAppServerTransportPool
+    ) throws -> AppStore {
+        let suiteName = "ConnectionDiagnostic.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        let store = AppStore(
+            defaults: defaults,
+            tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            routeProbeTimeout: 10,
+            prefersLocalConnection: false,
+            agentAPISession: fixture.session,
+            gatewayProbeTransportFactory: { transports.make() }
+        )
+        store.endpoint = "http://100.64.0.11:8787"
+        store.token = "fixture-token"
+        store.connectionStatus = .connected("fixture")
+        return store
+    }
+
     private func decodeLegacyProfile(endpoint: String, route: String) throws -> ConnectionProfile {
         let data = try JSONSerialization.data(withJSONObject: [
             "id": "legacy",
@@ -243,6 +413,7 @@ final class ConnectionProfileRouteTests: XCTestCase {
 private final class ClaudeOnlyProbeHTTPFixture: @unchecked Sendable {
     private let lock = NSLock()
     private var requestedConfigHosts: [String] = []
+    private var heldRelayProbe: XCTestExpectation?
     private let installationID: String
     private let failingConfigHosts: Set<String>
     private let fixtureID: String
@@ -266,6 +437,21 @@ private final class ClaudeOnlyProbeHTTPFixture: @unchecked Sendable {
 
     var configRequestHosts: [String] {
         lock.withLock { requestedConfigHosts }
+    }
+
+    func holdNextRelayProbe(_ began: XCTestExpectation) {
+        lock.withLock { heldRelayProbe = began }
+    }
+
+    func shouldHold(_ request: URLRequest) -> Bool {
+        guard request.url?.path == "/api/diagnostics/relay" else { return false }
+        let held = lock.withLock {
+            let pending = heldRelayProbe
+            heldRelayProbe = nil
+            return pending
+        }
+        held?.fulfill()
+        return held != nil
     }
 
     func response(for request: URLRequest) throws -> (Int, Data) {
@@ -317,6 +503,7 @@ private final class ClaudeOnlyProbeURLProtocol: URLProtocol {
         do {
             let fixtureID = try XCTUnwrap(request.value(forHTTPHeaderField: "X-Mimi-Probe-Fixture"))
             let fixture = try XCTUnwrap(Self.lock.withLock { Self.fixtures[fixtureID] })
+            if fixture.shouldHold(request) { return }
             let (status, data) = try fixture.response(for: request)
             let response = try XCTUnwrap(HTTPURLResponse(
                 url: try XCTUnwrap(request.url),
