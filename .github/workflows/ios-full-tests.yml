@@ -92,6 +92,7 @@ jobs:
           key: ios-spm-derived-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode_key }}-${{ hashFiles('ios/MimiRemote/MimiRemote.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
 
       - name: Run full MimiRemoteTests
+        if: github.ref_name != 'codex/gh-1353-composer-snapshot-capture'
         # 全部测试类（含全部快照类）按类核对执行数；失败用例重试一次，重试后通过的记为抖动（warning），
         # 两次都失败才判失败。不匹配的快照就地重录并作为 artifact 上传，只要有重录就判失败。
         # 重录图需逐张核对后再提交，见 docs/critical-user-journey-regressions.md。
@@ -101,7 +102,7 @@ jobs:
           --record-failed-snapshots
 
       - name: Upload results
-        if: always()
+        if: always() && github.ref_name != 'codex/gh-1353-composer-snapshot-capture'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ios-full-tests-${{ github.run_id }}-${{ github.run_attempt }}
@@ -110,6 +111,72 @@ jobs:
             ${{ runner.temp }}/ios-full-suite/tests.json
             ${{ runner.temp }}/ios-full-suite/rerecorded-snapshots.txt
             ${{ runner.temp }}/ios-full-suite/rerecorded-snapshots/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Verify comparison toolchain
+        if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1353-composer-snapshot-capture'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$(xcodebuild -version)" != $'Xcode 26.6\nBuild version 17F113' ]]; then
+            printf '%s\n' 'Runner Xcode differs from the comparison runs.'
+            exit 1
+          fi
+          xcrun simctl list runtimes -j | ruby -rjson -e '
+            expected = JSON.parse(STDIN.read).fetch("runtimes").any? do |runtime|
+              runtime["identifier"] == "com.apple.CoreSimulator.SimRuntime.iOS-26-2" &&
+                runtime["buildversion"] == "23C54" && runtime["isAvailable"]
+            end
+            abort "Missing exact iOS 26.2 comparison runtime" unless expected
+          '
+
+      - name: Run the reported and adjacent Composer snapshots twice
+        if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1353-composer-snapshot-capture'
+        run: >-
+          bash ./scripts/ios-dev.sh test
+          -quiet
+          -resultBundlePath "$RUNNER_TEMP/composer-snapshots.xcresult"
+          -collect-test-diagnostics never
+          -testLanguage zh-Hans
+          -testRegion CN
+          -test-iterations 2
+          -only-testing:MimiRemoteTests/ConversationSnapshotTests/testComposerStatusTrayCrowdedState
+          -only-testing:MimiRemoteTests/ConversationSnapshotTests/testComposerStatusTrayCrowdedCompactWidth
+
+      - name: Collect exact test results and failure images
+        if: always() && github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1353-composer-snapshot-capture'
+        shell: bash
+        run: |
+          set -euo pipefail
+          result="$RUNNER_TEMP/composer-snapshots.xcresult"
+          output="$RUNNER_TEMP/composer-snapshot-capture"
+          mkdir -p "$output"
+          xcrun xcresulttool get test-results tests --path "$result" |
+            jq '[.. | objects | select(.nodeType? == "Test Case") |
+              {name, result, duration,
+                repetitions: [.children[]? | select(.nodeType == "Repetition") |
+                  {name, result, duration}],
+                pixelMismatches: [.. | objects | select(.nodeType? == "Failure Message") |
+                  .name | capture("Actual image precision (?<actual>[0-9.]+) is less than required (?<required>[0-9.]+)")]}]' \
+              > "$output/test-results.json"
+          cat "$output/test-results.json"
+          xcrun xcresulttool export attachments --path "$result" --output-path "$output" --only-failures
+          if [[ -f "$output/manifest.json" ]]; then
+            jq '[.. | objects | select(has("exportedFileName")) |
+              {suggestedHumanReadableName, exportedFileName, isAssociatedWithFailure}]' \
+              "$output/manifest.json" > "$output/image-index.json"
+          fi
+
+      - name: Upload Composer snapshot evidence
+        if: always() && github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1353-composer-snapshot-capture'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: composer-snapshot-capture-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/composer-snapshot-capture/*.png
+            ${{ runner.temp }}/composer-snapshot-capture/test-results.json
+            ${{ runner.temp }}/composer-snapshot-capture/image-index.json
           if-no-files-found: ignore
           retention-days: 14
 
