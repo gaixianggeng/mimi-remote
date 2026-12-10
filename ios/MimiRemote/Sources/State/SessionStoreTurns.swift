@@ -147,16 +147,18 @@ extension SessionStore {
         force: Bool = false,
         expectedHostScope: HostScope? = nil,
         channelCapabilityCooldown: TimeInterval = 0,
+        refreshRuntimeCapabilities: Bool = true,
         now: Date = Date()
     ) async {
         let hostScope = expectedHostScope ?? appStore.activeHostScope
-        guard !Task.isCancelled, !isAppInBackground, !appStore.isCredentialMemorySuspended,
+        guard !Task.isCancelled, canCheckRuntimeAvailability,
               appStore.activeHostScope == hostScope else { return }
 
         let capabilityCache = RuntimeChannelCapabilityRefreshCache.cache(for: self)
-        let shouldSkipCapabilityProbe = !force
-            && capabilityCache.isFresh(for: hostScope, ttl: channelCapabilityCooldown, now: now)
-            && hasFreshNativeHarnessAvailability(for: hostScope, at: now)
+        let shouldSkipCapabilityProbe = !refreshRuntimeCapabilities || (
+            !force && capabilityCache.isFresh(for: hostScope, ttl: channelCapabilityCooldown, now: now)
+                && hasFreshNativeHarnessAvailability(for: hostScope, at: now)
+        )
         if shouldSkipCapabilityProbe {
             restoreNativeHarnessHostEvents(now: now)
             if let appServerModelOptionsLastRefresh, now.timeIntervalSince(appServerModelOptionsLastRefresh) < 300 {
@@ -222,7 +224,6 @@ extension SessionStore {
         } catch {
             guard ownsAppServerModelRefresh(lease) else { return }
             if !didRefreshRuntimeAvailability {
-                availableRuntimeProviders = ["codex"]
                 threadGoalRuntimeProviders = ["codex"]
                 preserveThreadPermissionRuntimeProviders = ["codex", "agy"]
                 turnSteerRuntimeProviders = ["codex", "claude"]
@@ -238,7 +239,8 @@ extension SessionStore {
     }
 
     private func ownsAppServerModelRefresh(_ lease: AppServerModelRefreshLease) -> Bool {
-        !Task.isCancelled && appStore.activeHostScope == lease.hostScope && appServerModelRefreshLease == lease
+        !Task.isCancelled && canCheckRuntimeAvailability
+            && appStore.activeHostScope == lease.hostScope && appServerModelRefreshLease == lease
     }
 
     /// 发送解析与 Composer 共用：目录里还没有该 Runtime 时按 Runtime 定向补拉一次。
@@ -1966,11 +1968,12 @@ extension SessionStore {
 
 /// 按 `SessionStore` 实例弱引用隔离的通道能力刷新 TTL 缓存（避免切回工作区 Tab 重复探测 config.channels）。
 @MainActor
-private final class RuntimeChannelCapabilityRefreshCache {
+final class RuntimeChannelCapabilityRefreshCache {
     private static let table = NSMapTable<SessionStore, RuntimeChannelCapabilityRefreshCache>.weakToStrongObjects()
 
     private var lastSuccessHostScope: HostScope?
     private var lastSuccessDate: Date?
+    private var lastSuccessHadFreshConfiguration = false
 
     static func cache(for store: SessionStore) -> RuntimeChannelCapabilityRefreshCache {
         if let existing = table.object(forKey: store) { return existing }
@@ -1979,14 +1982,18 @@ private final class RuntimeChannelCapabilityRefreshCache {
         return created
     }
 
-    func isFresh(for hostScope: HostScope, ttl: TimeInterval, now: Date) -> Bool {
+    func isFresh(
+        for hostScope: HostScope, ttl: TimeInterval, now: Date, requiringFreshConfiguration: Bool = false
+    ) -> Bool {
         guard ttl > 0, lastSuccessHostScope == hostScope, let lastSuccessDate else { return false }
+        guard !requiringFreshConfiguration || lastSuccessHadFreshConfiguration else { return false }
         let elapsed = now.timeIntervalSince(lastSuccessDate)
         return elapsed >= 0 && elapsed < ttl
     }
 
-    func recordSuccess(hostScope: HostScope, at now: Date) {
+    func recordSuccess(hostScope: HostScope, at now: Date, freshConfiguration: Bool = false) {
         lastSuccessHostScope = hostScope
         lastSuccessDate = now
+        lastSuccessHadFreshConfiguration = freshConfiguration
     }
 }

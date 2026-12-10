@@ -453,6 +453,8 @@ struct WorkspaceRootView: View {
             credentialsSuspended: appStore.isCredentialMemorySuspended,
             hasNoConfiguredHost: isInNoHostEmptyState
         )
+        let runtimeAvailabilityHostScope = !isInNoHostEmptyState && sessionStore.canCheckRuntimeAvailability
+            ? appStore.activeHostScope : nil
         let gatedSelectedProject = gatedFetchWorkspaceID.flatMap { targetID in
             sessionStore.sidebarProjects.first { $0.id == targetID }
         }
@@ -615,13 +617,14 @@ struct WorkspaceRootView: View {
             // 当前 Profile 一旦成为唯一匹配，就应立即恢复旧版自定义图标值。
             migrateLegacyWorkspaceAppearance()
         }
-        .task(id: isInNoHostEmptyState) {
-            guard !isInNoHostEmptyState else { return }
-            // 两个新建入口先稳定渲染；Claude 通道能力独立在后台刷新并遵守 30s 冷却，
-            // 避免切回工作区 Tab 重复发起探测。
+        .task(id: runtimeAvailabilityHostScope) {
+            guard let runtimeAvailabilityHostScope else { return }
+            let now = currentDate()
+            await sessionStore.refreshWorkspaceRuntimeAvailability(expectedHostScope: runtimeAvailabilityHostScope, now: now)
             await sessionStore.refreshAppServerModelOptions(
-                channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
-                now: currentDate()
+                expectedHostScope: runtimeAvailabilityHostScope,
+                refreshRuntimeCapabilities: false,
+                now: now
             )
         }
         .task(id: sessionRefreshScope) {
@@ -1209,7 +1212,7 @@ struct WorkspaceRootView: View {
 
                 WorkspaceRuntimePicker(
                     browseScope: $browseScope,
-                    availableRuntimeProviders: sessionStore.availableRuntimeProviders,
+                    availableRuntimeProviders: sessionStore.confirmedRuntimeProviders,
                     onRetryUnavailable: { choice in
                         await sessionStore.retryRuntimeAvailability(choice.runtimeProvider)
                     }
@@ -1489,7 +1492,7 @@ struct WorkspaceRootView: View {
                 ),
                 browseScope: $browseScope,
                 preferredRuntime: preferredRuntime,
-                availableRuntimeProviders: sessionStore.availableRuntimeProviders,
+                confirmedRuntimeProviders: sessionStore.confirmedRuntimeProviders,
                 runtimeDiagnostic: sessionStore.workspaceRuntimeNotice(for: selectedSingleRuntime),
                 onRetryUnavailable: { choice in
                     await sessionStore.retryRuntimeAvailability(choice.runtimeProvider)

@@ -109,6 +109,7 @@ protocol SessionStoreAPIClient: FileImageReading {
     /// 常驻适配器会话 `/` 菜单的命令目录；不支持的主机抛出 ClaudeSlashCommandCatalogError.unsupported。
     func claudeSlashCommands(cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand]
     func runtimeSlashCommands(runtimeProvider: String, cwd: String, sandboxMode: CodexAppServerSandboxMode, forceReload: Bool) async throws -> [ClaudeSlashCommand]
+    func refreshRuntimeConfiguration() async throws
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool
     func runtimeChannelDiagnostics() async -> [String: RuntimeChannelDiagnostic]
     /// 该 Runtime 的通道是否声明了目标任务（thread/goal/*）；决定是否展示目标入口（#791）。
@@ -254,6 +255,8 @@ extension SessionStoreAPIClient {
     ) async throws -> SessionsPage {
         try await controlledGlobalSessionsPage(cursor: cursor, limit: limit)
     }
+
+    func refreshRuntimeConfiguration() async throws {}
 
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
         let value = runtimeProvider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

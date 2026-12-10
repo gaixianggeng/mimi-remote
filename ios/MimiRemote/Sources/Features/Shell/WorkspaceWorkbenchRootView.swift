@@ -193,7 +193,10 @@ struct WorkspaceWorkbenchRootView: View {
         project: AgentProject,
         runtimeChoice: WorkspaceSessionRuntimeChoice
     ) {
+        let hostScope = sessionStore.appStore.activeHostScope
         Task {
+            guard sessionStore.appStore.activeHostScope == hostScope,
+                  sessionStore.confirmedRuntimeProviders.contains(runtimeChoice.runtimeProvider) else { return }
             await sessionStore.startNewSession(
                 in: project,
                 runtimeProvider: runtimeChoice.runtimeProvider

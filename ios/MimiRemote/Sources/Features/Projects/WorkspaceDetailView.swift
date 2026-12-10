@@ -309,7 +309,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     let canLoadMoreSessions: Bool
     @Binding var browseScope: WorkspaceSessionBrowseScope
     var preferredRuntime: WorkspaceSessionRuntimeChoice = .codex
-    let availableRuntimeProviders: Set<String>
+    let confirmedRuntimeProviders: Set<String>
     var runtimeDiagnostic: RuntimeChannelDiagnostic? = nil
     var mergedCompleteness: WorkspaceMergedCompleteness? = nil
     var mergedPartialNotice: WorkspaceMergedPartialNotice? = nil
@@ -800,7 +800,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         HStack(spacing: 12) {
             WorkspaceRuntimePopoverPicker(
                 browseScope: $browseScope,
-                availableRuntimeProviders: availableRuntimeProviders,
+                availableRuntimeProviders: confirmedRuntimeProviders,
                 onRetryUnavailable: onRetryUnavailable
             )
 
@@ -846,10 +846,9 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     }
 
     private var orderedAvailableCreationRuntimes: [WorkspaceSessionRuntimeChoice] {
-        guard mergedCompleteness != .allUnavailable else { return [] }
         let enabledSet = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRuntimesRawValue)
-        let available = WorkspaceSessionRuntimeChoice.available(
-            runtimeProviders: availableRuntimeProviders,
+        let available = WorkspaceSessionRuntimeChoice.confirmedAvailable(
+            runtimeProviders: confirmedRuntimeProviders,
             enabledRuntimes: enabledSet
         )
         guard available.contains(preferredRuntime) else { return available }
@@ -896,13 +895,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 newSessionButtonVisual(isFloating: isFloating, diameter: diameter, tokens: tokens)
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-            .disabled(
-                (runtimeDiagnostic != nil && availableRuntimeProviders.isEmpty)
-                    || !selectedRuntime.isAvailable(
-                        in: availableRuntimeProviders,
-                        enabledRuntimes: enabledSet
-                    )
-            )
+            .disabled(!enabledSet.contains(selectedRuntime) || !confirmedRuntimeProviders.contains(selectedRuntime.runtimeProvider))
             .shadow(
                 color: isFloating ? tokens.primaryActionShadow : .clear,
                 radius: isFloating ? 12 : 0,
@@ -1149,7 +1142,7 @@ struct WorkspaceMergedDetailPageView: View {
             canLoadMoreSessions: projection.canLoadMore,
             browseScope: $browseScope,
             preferredRuntime: preferredRuntime,
-            availableRuntimeProviders: sessionStore.availableRuntimeProviders,
+            confirmedRuntimeProviders: sessionStore.confirmedRuntimeProviders,
             mergedCompleteness: projection.completeness,
             mergedPartialNotice: projection.partialNotice,
             hasAttemptedLoad: didObserveLoading,

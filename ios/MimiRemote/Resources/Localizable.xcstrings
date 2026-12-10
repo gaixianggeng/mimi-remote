@@ -2406,6 +2406,22 @@
         }
       }
     },
+    "ui.agent_availability_check_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Some coding agents could not be checked."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能确认所有 AI 助手的可用状态。"
+          }
+        }
+      }
+    },
     "ui.agent_is_waiting_for_you_to_approve_writing_launchd_configuration": {
       "comment": "Debug workspace fixture preview.",
       "localizations": {
@@ -5640,6 +5656,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "检查这段实现并给出风险"
+          }
+        }
+      }
+    },
+    "ui.checking_agent_availability": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Checking available coding agents…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在检查可用的 AI 助手…"
           }
         }
       }

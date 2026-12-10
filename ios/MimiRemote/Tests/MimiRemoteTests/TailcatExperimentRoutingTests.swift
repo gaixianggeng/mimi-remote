@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import MimiRemote
 
@@ -2136,6 +2137,70 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertEqual(sockets.count, 2)
         XCTAssertEqual(sockets.last?.connectedSessionIDs, [running.id])
         XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, restoredEndpoint)
+    }
+
+    func testRuntimeAvailabilityWaitsForTailcatRouteAfterFailedForegroundRecovery() async throws {
+        let originalEndpoint = "http://127.0.0.1:49152"
+        let restoredEndpoint = "http://127.0.0.1:49153"
+        let fixture = try makeControllerFixture(
+            startResults: [.success(originalEndpoint), .failure(.startFailed), .success(restoredEndpoint)],
+            localEndpointProbe: { _ in false }, managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let appStore = fixture.store
+        let ready = await fixture.controller.prepareRoute(appStore: appStore)
+        XCTAssertTrue(ready)
+        let project = makeProject(id: "runtime-foreground")
+        let client = MockSessionStoreClient(projects: [project], sessions: [], runtimeChannelAvailability: ["deepseek": true])
+        var configurationReads = 0
+        client.runtimeConfigurationRefreshHandler = { configurationReads += 1 }
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller, clientFactory: { client },
+            networkPathStatusSource: TestNetworkPathStatusSource(initialStatus: .satisfied)
+        )
+        store.sidebarProjects = [project]
+        store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        try await appStore.restoreCredentialsForForeground()
+        let failedPathGeneration = store.networkPathGeneration
+        let recoveredDuringResume = await fixture.controller.recoverRouteFromForeground(appStore: appStore)
+        XCTAssertFalse(recoveredDuringResume)
+        await store.resumeFromForeground(failedTailcatPathGeneration: failedPathGeneration)
+        XCTAssertFalse(store.isAppInBackground)
+        XCTAssertFalse(appStore.isCredentialMemorySuspended)
+        XCTAssertNil(appStore.tailcatExperimentEndpoint)
+
+        let waiting = NewSessionSheet.RuntimeCheckRequest(sessionStore: store, retryCount: 0)
+        XCTAssertFalse(waiting.canCheck)
+        let blocked = await store.checkRuntimeAvailability(expectedHostScope: waiting.hostScope, now: Date())
+        guard case .cancelledOrStale = blocked else { return XCTFail("Expected the check to wait for the route") }
+        await store.refreshWorkspaceRuntimeAvailability(expectedHostScope: waiting.hostScope, now: Date())
+        await store.refreshAppServerModelOptions(expectedHostScope: waiting.hostScope, refreshRuntimeCapabilities: false)
+        let blockedRetry = await store.retryRuntimeAvailability("deepseek")
+        XCTAssertFalse(blockedRetry)
+        XCTAssertEqual(configurationReads, 0)
+        XCTAssertEqual(client.modelOptionsCallCount, 0)
+
+        var publishedGenerations: [Int] = []
+        let publication = appStore.$connectionGeneration.sink { publishedGenerations.append($0) }
+        defer { publication.cancel() }
+        let recovered = await fixture.controller.recoverRouteFromForeground(appStore: appStore)
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(appStore.tailcatExperimentEndpoint, restoredEndpoint)
+        XCTAssertEqual(publishedGenerations.last, appStore.connectionGeneration)
+        XCTAssertGreaterThan(publishedGenerations.count, 1)
+
+        let eligible = NewSessionSheet.RuntimeCheckRequest(sessionStore: store, retryCount: 0)
+        XCTAssertEqual(eligible.hostScope, waiting.hostScope)
+        XCTAssertNotEqual(eligible, waiting, "Installing the route must restart the sheet task without manual retry")
+        XCTAssertTrue(eligible.canCheck)
+        let checked = await store.checkRuntimeAvailability(expectedHostScope: eligible.hostScope, now: Date())
+        guard case .checked(let observation) = checked else { return XCTFail("Expected a check against the restored route") }
+        XCTAssertEqual(configurationReads, 1)
+        XCTAssertEqual(store.runtimeAvailability(since: observation)["deepseek"], true)
+        await store.refreshAppServerModelOptions(expectedHostScope: eligible.hostScope, refreshRuntimeCapabilities: false)
+        XCTAssertEqual(client.modelOptionsCallCount, 1)
     }
 
     func testCredentialTerminationWinsOverLateSuccessfulStartupProbe() async throws {
