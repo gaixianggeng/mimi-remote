@@ -290,7 +290,7 @@ struct ConversationActivityRow: View, Equatable {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(label)
                 .font(themeStore.uiFont(.caption2, weight: .semibold))
-                .foregroundStyle(tokens.secondaryText.opacity(0.76))
+                .foregroundStyle(tokens.secondaryText.opacity(tokens.usesCodexDarkPalette ? 0.82 : 0.76))
                 .frame(width: 30, alignment: .leading)
             Text(value)
                 .font(monospaced ? themeStore.uiFont(.caption2).monospaced() : themeStore.uiFont(.caption2))
@@ -493,13 +493,13 @@ struct ConversationActivityRow: View, Equatable {
         }
         if isRunning {
             // 运行中的转圈统一使用主题紫；完成态继续保持中性，避免整页到处发亮。
-            return tokens.accent
+            return tokens.accentHighlight
         }
         if isApprovedInteraction || (message.kind == .userInput && !isSkippedInteraction) {
             return tokens.success
         }
         if message.activityPayload?.category == .editFile {
-            return tokens.accent
+            return tokens.accentHighlight
         }
         return tokens.secondaryText
     }

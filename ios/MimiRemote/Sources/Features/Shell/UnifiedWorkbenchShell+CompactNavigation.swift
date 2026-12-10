@@ -149,7 +149,7 @@ extension UnifiedWorkbenchShell {
         .id(usesTabletBottomTabBar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let tabletTabBarDrop, isOnCompactTabRoot {
-                CompactTabletTabBar(selection: selection, tint: tokens.accent)
+                CompactTabletTabBar(selection: selection, tint: tokens.accentHighlight)
                     .frame(maxWidth: 380)
                     .frame(height: WorkbenchPageLayout.compactTabBarVisualHeight)
                     .padding(.horizontal, 16)

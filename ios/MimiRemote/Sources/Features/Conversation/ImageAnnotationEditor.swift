@@ -30,7 +30,7 @@ struct ImageAnnotationEditor: View {
                     AnnotationCanvas(canvasView: canvasView, isDrawingEnabled: !isCropping)
                         .frame(width: fitted.width, height: fitted.height)
                     if isCropping {
-                        ImageCropOverlay(rect: $cropRect, size: fitted, tint: tokens.accent)
+                        ImageCropOverlay(rect: $cropRect, size: fitted, tint: tokens.accentHighlight)
                             .frame(width: fitted.width, height: fitted.height)
                     }
                 }
@@ -62,7 +62,7 @@ struct ImageAnnotationEditor: View {
                     } label: {
                         Label(L10n.text("ui.crop_image"), systemImage: "crop")
                     }
-                    .tint(isCropping ? tokens.accent : nil)
+                    .tint(isCropping ? tokens.accentHighlight : nil)
                     .accessibilityIdentifier("annotation.crop")
                     if cropRect != CGRect(x: 0, y: 0, width: 1, height: 1) {
                         Button(L10n.text("ui.reset_crop")) {

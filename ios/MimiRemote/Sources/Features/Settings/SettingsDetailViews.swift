@@ -372,7 +372,7 @@ struct CapabilitiesView: View {
         .themedSettingsForm(tokens: tokens)
         .settingsDetailPage(tokens: tokens)
         .navigationTitle(L10n.text("ui.ability"))
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         .task {
             if sessionStore.capabilityList == nil {
                 await sessionStore.refreshCapabilities()
@@ -797,7 +797,7 @@ struct AppearanceView: View {
         .preferredColorScheme(resolvedColorScheme)
         .environment(\.colorScheme, resolvedColorScheme)
         .environment(\.themeInterfaceStyle, themeStore.interfaceStyle)
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
     }
 
     private var fontScaleText: String {
@@ -938,7 +938,7 @@ private struct WorkspaceIconStyleOptionLabel: View {
             .overlay {
                 Circle()
                     .stroke(
-                        isSelected ? tokens.primaryAction : tokens.border.opacity(0.55),
+                        isSelected ? tokens.accentHighlight : tokens.border.opacity(0.55),
                         lineWidth: isSelected ? 2.5 : 0.75
                     )
             }
@@ -948,7 +948,7 @@ private struct WorkspaceIconStyleOptionLabel: View {
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(tokens.primaryActionForeground)
                     .frame(width: 20, height: 20)
-                    .background(tokens.primaryAction, in: Circle())
+                    .background(tokens.accentHighlight, in: Circle())
                     .overlay {
                         // 分组不再有卡片底，对勾徽章直接和页面底色抠开。
                         Circle()
@@ -1020,7 +1020,7 @@ private struct InterfaceStylePickerRow: View {
                     .overlay {
                         RoundedRectangle(cornerRadius: 13, style: .continuous)
                             .strokeBorder(
-                                isSelected ? tokens.accent : Color.clear,
+                                isSelected ? tokens.accentHighlight : Color.clear,
                                 lineWidth: 2
                             )
                     }
@@ -1056,7 +1056,7 @@ private struct InterfaceStylePickerRow: View {
 
             LinearGradient(
                 colors: [
-                    tokens.accent.opacity(isDark ? 0.16 : 0.10),
+                    tokens.accentHighlight.opacity(isDark ? 0.16 : 0.10),
                     Color.clear
                 ],
                 startPoint: .topTrailing,
@@ -1083,7 +1083,7 @@ private struct InterfaceStylePickerRow: View {
                     .fill(tokens.primaryText.opacity(isDark ? 0.10 : 0.08))
                     .frame(height: 6)
                 Capsule()
-                    .fill(tokens.accent.opacity(isDark ? 0.34 : 0.24))
+                    .fill(tokens.accentHighlight.opacity(isDark ? 0.34 : 0.24))
                     .frame(width: 34, height: 6)
             }
 
@@ -1092,7 +1092,7 @@ private struct InterfaceStylePickerRow: View {
                     LinearGradient(
                         colors: [
                             tokens.primaryText.opacity(isDark ? 0.12 : 0.09),
-                            tokens.accent.opacity(isDark ? 0.30 : 0.22),
+                            tokens.accentHighlight.opacity(isDark ? 0.30 : 0.22),
                             tokens.primaryText.opacity(isDark ? 0.08 : 0.06)
                         ],
                         startPoint: .leading,
@@ -1205,7 +1205,7 @@ struct ThemePresetRow: View {
                 .frame(width: 42, height: 42)
                 .overlay {
                     RoundedRectangle(cornerRadius: 8)
-                        .stroke(isSelected ? tokens.accent : tokens.border, lineWidth: isSelected ? 2 : 1)
+                        .stroke(isSelected ? tokens.accentHighlight : tokens.border, lineWidth: isSelected ? 2 : 1)
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -1222,7 +1222,7 @@ struct ThemePresetRow: View {
                 if isSelected {
                     Image(systemName: "checkmark")
                         .font(.headline.weight(.semibold))
-                        .foregroundStyle(tokens.accent)
+                        .foregroundStyle(tokens.accentHighlight)
                 }
             }
             .contentShape(Rectangle())
@@ -1245,7 +1245,7 @@ struct AppearanceConversationPreview: View {
             HStack {
                 Label(themeStore.preset.title, systemImage: "sparkles")
                     .font(themeStore.uiFont(size: 13, weight: .semibold))
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                 Spacer()
                 Text(themeStore.mode.title)
                     .font(themeStore.uiFont(size: 12, weight: .medium))
@@ -1544,7 +1544,7 @@ struct TailcatExperimentSettingsView: View {
                     ConnectionRowLabel(
                         title: L10n.text("ui.copy_redacted_diagnostics"),
                         systemImage: "doc.on.doc",
-                        titleTint: tokens.accent
+                        titleTint: tokens.accentHighlight
                     )
                 }
                 .buttonStyle(.plain)

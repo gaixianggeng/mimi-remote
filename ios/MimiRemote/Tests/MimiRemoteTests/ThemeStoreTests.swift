@@ -185,7 +185,7 @@ final class ThemeStoreTests: XCTestCase {
         XCTAssertEqual(store.tokens(for: .light).resolvedScheme, .dark)
     }
 
-    func testDefaultCodexPresetUsesNotionNeutralPalettes() {
+    func testDefaultCodexPresetUsesNeutralLightAndInkDarkPalettes() {
         let store = ThemeStore(defaults: defaults)
 
         let lightTokens = store.tokens(for: .light)
@@ -279,46 +279,67 @@ final class ThemeStoreTests: XCTestCase {
         assertRGB(rgba(lightTokens.primaryAction), red: 74, green: 20, blue: 74)
         assertRGB(lightAccent, red: 74, green: 20, blue: 74)
         assertRGB(rgba(lightTokens.primaryActionForeground), red: 255, green: 255, blue: 255)
-        // 列表标题：深色照 Notion 侧栏用浅灰，浅色与正文同色。
-        assertRGB(rgba(darkTokens.listTitleText), red: 190, green: 189, blue: 187)
+        // 列表标题：默认深色用冷浅灰，浅色与正文同色。
+        assertRGB(rgba(darkTokens.listTitleText), red: 197, green: 198, blue: 203)
         assertRGB(rgba(lightTokens.listTitleText), red: 46, green: 44, blue: 42)
-        // 浅色用原主色，深色用灰紫；用量图表和未读点保持同一档语义色。
+        // 浅色用原主色，深色用浅兰紫；用量图表和未读点保持同一档语义色。
         assertRGB(rgba(lightTokens.tokenActivityAccent), red: 74, green: 20, blue: 74)
-        assertRGB(rgba(darkTokens.tokenActivityAccent), red: 119, green: 113, blue: 127)
+        assertRGB(rgba(darkTokens.tokenActivityAccent), red: 196, green: 162, blue: 230)
         assertRGB(rgba(lightTokens.sessionUnreadAccent), red: 74, green: 20, blue: 74)
-        assertRGB(rgba(darkTokens.sessionUnreadAccent), red: 119, green: 113, blue: 127)
+        assertRGB(rgba(darkTokens.sessionUnreadAccent), red: 196, green: 162, blue: 230)
         assertRGB(rgba(lightTokens.tokenActivityAxisText), red: 106, green: 105, blue: 102)
-        // 默认深色照 Notion AI 圆钮：主操作与强调色同为无色相浅灰，配黑色前景。
+        // 默认深色的主操作用近白填充，配黑色前景。
         let darkPrimaryAction = rgba(darkTokens.primaryAction)
-        assertRGB(darkPrimaryAction, red: 211, green: 211, blue: 211)
-        assertRGB(darkAccent, red: 211, green: 211, blue: 211)
+        assertRGB(darkPrimaryAction, red: 243, green: 244, blue: 246)
+        assertRGB(darkAccent, red: 243, green: 244, blue: 246)
         assertRGB(rgba(darkTokens.primaryActionForeground), red: 0, green: 0, blue: 0)
         XCTAssertGreaterThan(lightUserBubble.alpha, 0.99)
         XCTAssertEqual(codexSwatchForeground.red, lightAccent.red, accuracy: 0.001)
         XCTAssertEqual(codexSwatchForeground.green, lightAccent.green, accuracy: 0.001)
         XCTAssertEqual(codexSwatchForeground.blue, lightAccent.blue, accuracy: 0.001)
 
-        // 取自 Notion iOS 深色截图：页面、未选中胶囊、选中胶囊和两级文字直接对齐；
-        // 卡片、输入/浮层和控件保留明确层级。
-        assertRGB(darkBackground, red: 31, green: 31, blue: 31)
-        assertRGB(darkSurface, red: 43, green: 43, blue: 41)
-        assertRGB(darkElevatedSurface, red: 50, green: 50, blue: 50)
-        assertRGB(darkSidebarBackground, red: 31, green: 31, blue: 31)
-        assertRGB(darkSidebarSurfaceBackground, red: 35, green: 35, blue: 35)
-        assertRGB(darkSidebarHoverFill, red: 43, green: 43, blue: 41)
-        assertRGB(darkInputBackground, red: 50, green: 50, blue: 50)
-        assertRGB(darkConversationCanvasBackground, red: 31, green: 31, blue: 31)
-        assertRGB(darkComposerControlSurface, red: 61, green: 61, blue: 61)
-        assertRGB(darkComposerInactiveActionSurface, red: 61, green: 61, blue: 61)
-        assertRGB(darkPlanCardBackground, red: 43, green: 43, blue: 41)
-        assertRGB(darkPlanCardBorder, red: 55, green: 55, blue: 53)
-        assertRGB(darkBorder, red: 55, green: 55, blue: 53)
-        assertRGB(darkSelectionFill, red: 55, green: 55, blue: 53)
-        assertRGB(darkContentPanelBackground, red: 43, green: 43, blue: 41)
-        assertRGB(darkWorkspaceCardSelectionFill, red: 55, green: 55, blue: 53)
-        assertRGB(darkPrimaryText, red: 239, green: 239, blue: 237)
-        assertRGB(darkSecondaryText, red: 171, green: 170, blue: 166)
-        assertRGB(darkTertiaryText, red: 161, green: 160, blue: 157)
+        // 默认深色的画布、内容表面和选中面逐级提亮。
+        assertRGB(darkBackground, red: 14, green: 14, blue: 16)
+        assertRGB(darkSurface, red: 26, green: 27, blue: 30)
+        assertRGB(darkElevatedSurface, red: 35, green: 36, blue: 40)
+        assertRGB(darkSidebarBackground, red: 14, green: 14, blue: 16)
+        assertRGB(darkSidebarSurfaceBackground, red: 20, green: 20, blue: 22)
+        assertRGB(darkSidebarHoverFill, red: 26, green: 27, blue: 30)
+        assertRGB(darkInputBackground, red: 35, green: 36, blue: 40)
+        assertRGB(darkConversationCanvasBackground, red: 14, green: 14, blue: 16)
+        assertRGB(darkComposerControlSurface, red: 44, green: 45, blue: 49)
+        assertRGB(darkComposerInactiveActionSurface, red: 44, green: 45, blue: 49)
+        assertRGB(darkPlanCardBackground, red: 26, green: 27, blue: 30)
+        assertRGB(darkPlanCardBorder, red: 37, green: 38, blue: 42)
+        assertRGB(darkBorder, red: 37, green: 38, blue: 42)
+        assertRGB(darkSelectionFill, red: 44, green: 45, blue: 49)
+        assertRGB(darkContentPanelBackground, red: 26, green: 27, blue: 30)
+        assertRGB(darkWorkspaceCardSelectionFill, red: 44, green: 45, blue: 49)
+        assertRGB(darkPrimaryText, red: 243, green: 244, blue: 246)
+        assertRGB(darkSecondaryText, red: 177, green: 179, blue: 184)
+        assertRGB(darkTertiaryText, red: 150, green: 152, blue: 158)
+        assertRGB(rgba(darkTokens.codeBlock), red: 23, green: 24, blue: 27)
+        XCTAssertEqual(darkTokens.codeText, darkTokens.primaryText)
+        XCTAssertEqual(darkTokens.assistantBubble, darkTokens.surface)
+        XCTAssertEqual(darkTokens.systemBubble, darkTokens.surface)
+        XCTAssertEqual(darkTokens.settingsGroupBackground, darkTokens.surface)
+        XCTAssertEqual(darkTokens.fileCardBackground, darkTokens.surface)
+        assertRGB(rgba(darkTokens.groupRule), red: 48, green: 49, blue: 53)
+        assertRGB(rgba(darkTokens.settingsRowSeparator), red: 39, green: 40, blue: 44)
+        assertRGB(rgba(darkTokens.settingsIconTint), red: 201, green: 202, blue: 207)
+        assertRGB(rgba(darkTokens.sessionPinActionTint), red: 74, green: 75, blue: 80)
+        XCTAssertEqual(darkTokens.sessionUnpinActionTint, darkTokens.selectionFill)
+        XCTAssertEqual(darkTokens.accentText, darkTokens.tokenActivityAccent)
+        XCTAssertEqual(darkTokens.goalActive, darkTokens.accentText)
+        XCTAssertEqual(darkTokens.voiceRecording, darkTokens.accentText)
+        XCTAssertEqual(darkTokens.voiceWaveformGradient.count, 3)
+        let expectedWaveform: [(CGFloat, CGFloat, CGFloat)] = [(243, 244, 246), (196, 162, 230), (155, 123, 196)]
+        for (color, expected) in zip(darkTokens.voiceWaveformGradient, expectedWaveform) {
+            assertRGB(rgba(color), red: expected.0, green: expected.1, blue: expected.2)
+        }
+        XCTAssertEqual(darkTokens.writerConflictPrimaryActionForeground, .black)
+        XCTAssertEqual(darkTokens.primaryActionShadow, Color.black.opacity(0.40))
+        XCTAssertEqual(darkTokens.chromeGlassTint, darkTokens.background.opacity(0.55))
         XCTAssertLessThan(abs(darkBackground.red - darkBackground.blue), 0.02)
         XCTAssertLessThan(abs(darkSurface.red - darkSurface.blue), 0.04)
         XCTAssertLessThan(abs(darkElevatedSurface.red - darkElevatedSurface.blue), 0.04)
@@ -534,7 +555,7 @@ final class ThemeStoreTests: XCTestCase {
             for scheme in [ColorScheme.light, .dark] {
                 let tokens = store.tokens(for: scheme)
                 let voice = rgba(tokens.voiceRecording)
-                let accent = rgba(tokens.accent)
+                let accent = rgba(tokens.accentHighlight)
                 let warning = rgba(tokens.warning)
 
                 if preset == .codex, scheme == .light {
@@ -578,8 +599,7 @@ final class ThemeStoreTests: XCTestCase {
     func testCodexDarkDerivedSurfacesAndTextAreNeutralAndOpaque() {
         let store = ThemeStore(defaults: defaults)
         let tokens = store.tokens(for: .dark)
-        // 深色下除成功/警告外不再有任何色相：表面、文字、强调、选中、录音与波形
-        // 都是灰阶，最多带 Notion 原有的极轻暖灰（红 ≥ 绿 ≥ 蓝，差值不超过 5）。
+        // 默认深色的表面、文字与主操作是不透明的冷中性色。
         let neutralColors = [
             tokens.background, tokens.surface, tokens.elevatedSurface,
             tokens.sidebarBackground, tokens.sidebarSurfaceBackground, tokens.sidebarHoverFill,
@@ -588,17 +608,16 @@ final class ThemeStoreTests: XCTestCase {
             tokens.border, tokens.codeBlock,
             tokens.primaryText, tokens.secondaryText, tokens.tertiaryText, tokens.codeText,
             tokens.accent, tokens.accentSoft, tokens.primaryAction, tokens.selectionFill,
-            tokens.goalActive, tokens.voiceRecording,
             tokens.sessionPinActionTint, tokens.sessionUnpinActionTint
-        ] + tokens.voiceWaveformGradient
+        ]
         for color in neutralColors {
             let value = rgba(color)
-            XCTAssertGreaterThanOrEqual(value.red, value.green - 0.0001)
-            XCTAssertGreaterThanOrEqual(value.green, value.blue - 0.0001)
-            XCTAssertLessThanOrEqual(value.red - value.blue, 5.0 / 255.0 + 0.0001)
+            XCTAssertLessThanOrEqual(value.red, value.green + 0.0001)
+            XCTAssertLessThanOrEqual(value.green, value.blue + 0.0001)
+            XCTAssertLessThanOrEqual(value.blue - value.red, 8.0 / 255.0 + 0.0001)
             XCTAssertEqual(value.alpha, 1, accuracy: 0.0001)
         }
-        assertRGB(rgba(tokens.accentSoft), red: 55, green: 55, blue: 53)
+        XCTAssertEqual(tokens.accentSoft, tokens.selectionFill)
         // 成功/警告是状态语义，不随主题去色。
         assertRGB(rgba(tokens.success), red: 101, green: 197, blue: 142)
         assertRGB(rgba(tokens.warning), red: 240, green: 181, blue: 98)
@@ -610,7 +629,13 @@ final class ThemeStoreTests: XCTestCase {
             store.preset = preset
             for scheme in [ColorScheme.light, .dark] {
                 let tokens = store.tokens(for: scheme)
-                // 运行态是前景，所有预设都走 accentText；默认主题与浅色下它仍等于 accent。
+                // 运行态文字沿用 accentText，原先使用 accent 的高亮只在默认深色改用浅兰紫。
+                if preset == .codex, scheme == .dark {
+                    XCTAssertEqual(tokens.accentHighlight, tokens.accentText)
+                } else {
+                    XCTAssertEqual(tokens.accentHighlight, tokens.accent)
+                    XCTAssertNil(tokens.chromeGlassTint)
+                }
                 let active = rgba(tokens.tint(for: .active))
                 let expectedActive = rgba(tokens.accentText)
                 XCTAssertLessThan(colorDistance(active, expectedActive), 0.0001)
@@ -633,12 +658,14 @@ final class ThemeStoreTests: XCTestCase {
             tokens.selectionFill, tokens.workspaceCardSelectionFill
         ]
         for surface in surfaces {
-            for text in [tokens.primaryText, tokens.secondaryText, tokens.tertiaryText] {
+            let foregrounds = [
+                tokens.primaryText, tokens.secondaryText, tokens.tertiaryText,
+                tokens.codeText, tokens.listTitleText, tokens.settingsIconTint,
+                tokens.tint(for: .active), tokens.accentHighlight, tokens.success, tokens.warning
+            ]
+            for text in foregrounds {
                 XCTAssertGreaterThanOrEqual(contrastRatio(flatten(text, over: surface), surface), 4.5)
             }
-            XCTAssertGreaterThanOrEqual(contrastRatio(tokens.tint(for: .active), surface), 4.5)
-            XCTAssertGreaterThanOrEqual(contrastRatio(tokens.success, surface), 4.5)
-            XCTAssertGreaterThanOrEqual(contrastRatio(tokens.warning, surface), 4.5)
         }
         XCTAssertGreaterThanOrEqual(contrastRatio(tokens.primaryAction, tokens.elevatedSurface), 3.0)
         XCTAssertGreaterThanOrEqual(contrastRatio(tokens.primaryActionForeground, tokens.primaryAction), 4.5)
@@ -720,8 +747,7 @@ final class ThemeStoreTests: XCTestCase {
         }
     }
 
-    /// accentText 只改动那四套深色：默认主题两种外观、所有浅色都保持原来的 accent，
-    /// 按钮底色 primaryAction 在每个预设、每种外观下都不变。
+    /// 浅色的强调前景沿用 accent，所有外观的实心主操作也使用 accent 填充。
     func testAccentTextLeavesDefaultThemeLightAppearancesAndButtonFillsUnchanged() {
         let store = ThemeStore(defaults: defaults)
         for preset in ThemePreset.allCases {
@@ -735,7 +761,11 @@ final class ThemeStoreTests: XCTestCase {
                     0.0001,
                     "\(context) primaryAction 仍是按钮底色 accent"
                 )
-                guard preset == .codex || scheme == .light else {
+                if preset == .codex, scheme == .dark {
+                    assertRGB(rgba(tokens.accentText), red: 196, green: 162, blue: 230)
+                    continue
+                }
+                guard scheme == .light else {
                     // 深色的强调前景必须比按钮底色更亮，否则就没有解决对比度。
                     XCTAssertGreaterThan(
                         relativeLuminance(rgba(tokens.accentText)),

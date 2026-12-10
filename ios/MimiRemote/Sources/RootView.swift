@@ -387,7 +387,7 @@ struct RootView: View {
         .environment(\.deviceConnectionPhase, deviceConnectionPhase)
         .environment(\.themeSystemColorScheme, colorScheme)
         .preferredColorScheme(themeStore.preferredColorScheme)
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         .background {
             ThemeScreenContextReader { isPad, screenSize in
                 themeStore.applyDeviceDefaultFontScale(isPad: isPad, screenSize: screenSize)

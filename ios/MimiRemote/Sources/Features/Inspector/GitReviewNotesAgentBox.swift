@@ -56,16 +56,16 @@ struct GitReviewNotesAgentBox: View {
                     .font(themeStore.uiFont(.caption, weight: .semibold))
             }
             .buttonStyle(.borderless)
-            .foregroundStyle(canSend ? tokens.accent : tokens.tertiaryText)
+            .foregroundStyle(canSend ? tokens.accentHighlight : tokens.tertiaryText)
             .disabled(!canSend)
             .accessibilityIdentifier("diffPanel.reviewNotes.sendToAgent")
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tokens.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(tokens.accentHighlight.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(tokens.accent.opacity(0.22), lineWidth: 1)
+                .strokeBorder(tokens.accentHighlight.opacity(0.22), lineWidth: 1)
         }
         .confirmationDialog(
             L10n.text("ui.review_notes_clear_confirmation_title"),

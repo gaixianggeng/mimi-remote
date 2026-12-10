@@ -130,7 +130,7 @@ struct ConversationTurnHintCard: View {
                 isBriefExpanded.toggle()
             }
             .font(themeStore.uiFont(.footnote, weight: .medium))
-            .foregroundStyle(tokens.accent)
+            .foregroundStyle(tokens.accentHighlight)
             .buttonStyle(.plain)
             .frame(minHeight: 32)
         }

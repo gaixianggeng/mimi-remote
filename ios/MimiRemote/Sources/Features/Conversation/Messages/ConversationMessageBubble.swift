@@ -548,7 +548,7 @@ struct ConversationMessageContent: View {
                 }
                 .padding(10)
                 .background(
-                    themeStore.tokens(for: colorScheme).elevatedSurface,
+                    themeStore.tokens(for: colorScheme).fileCardBackground,
                     in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                 )
             }

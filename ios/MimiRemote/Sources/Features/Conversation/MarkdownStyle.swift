@@ -34,14 +34,14 @@ struct MarkdownStyle: Equatable {
             role: role,
             textColor: textColor,
             secondaryColor: isUser ? textColor.opacity(0.68) : (tokens?.conversationSecondaryText ?? .secondary),
-            linkColor: tokens?.accent ?? fallbackAccent,
+            linkColor: tokens?.accentHighlight ?? fallbackAccent,
             underlinesLinks: tokens?.underlinesLinks ?? false,
             codeForeground: tokens?.codeText ?? .primary,
             codeBackground: tokens?.codeBlock ?? Color(.tertiarySystemBackground),
             tableBackground: tokens?.elevatedSurface ?? Color(.secondarySystemBackground),
             planCardBackground: tokens?.planCardBackground ?? tokens?.elevatedSurface ?? Color(.secondarySystemBackground),
             planCardBorder: tokens?.planCardBorder ?? tokens?.border ?? Color(.separator),
-            quoteBar: tokens?.accent.opacity(colorScheme == .dark ? 0.76 : 0.64)
+            quoteBar: tokens?.accentHighlight.opacity(colorScheme == .dark ? 0.76 : 0.64)
                 ?? fallbackAccent.opacity(colorScheme == .dark ? 0.76 : 0.64),
             dividerColor: tokens?.border ?? Color(.separator),
             // 回复以长文档方式阅读，字号和行距略放大；用户仍可用全局字号倍率继续调节。

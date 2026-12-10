@@ -125,7 +125,7 @@ struct FileReferencePreviewStrip: View {
             HStack(spacing: 10) {
                 Image(systemName: reference.documentSymbol)
                     .font(themeStore.uiFont(.body, weight: .medium))
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                     .frame(width: 30, height: 30)
                     .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 7))
                     .accessibilityHidden(true)
@@ -146,7 +146,7 @@ struct FileReferencePreviewStrip: View {
             }
             .padding(.horizontal, 10)
             .frame(minHeight: 44)
-            .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 8))
+            .background(tokens.fileCardBackground, in: RoundedRectangle(cornerRadius: 8))
             .overlay {
                 RoundedRectangle(cornerRadius: 8)
                     .strokeBorder(tokens.border, lineWidth: 1)
@@ -519,7 +519,7 @@ struct RuntimeSummaryCard: View {
         if let category = message.activityPayload?.category {
             switch category {
             case .plan, .editFile:
-                return tokens.accent
+                return tokens.accentHighlight
             case .error:
                 return .red
             case .thinking, .runCommand, .toolCall, .context:
@@ -528,7 +528,7 @@ struct RuntimeSummaryCard: View {
         }
         switch message.kind {
         case .plan:
-            return tokens.accent
+            return tokens.accentHighlight
         case .approval:
             switch message.approvalOutcome {
             case .approved:
@@ -542,13 +542,13 @@ struct RuntimeSummaryCard: View {
                 return tokens.warning
             }
         case .userInput:
-            return tokens.accent
+            return tokens.accentHighlight
         case .error:
             return .red
         case .warning:
             return tokens.warning
         case .fileChangeSummary:
-            return tokens.accent
+            return tokens.accentHighlight
         default:
             return tokens.secondaryText
         }
@@ -558,9 +558,9 @@ struct RuntimeSummaryCard: View {
         if let category = message.activityPayload?.category {
             switch category {
             case .plan:
-                return tokens.accent.opacity(0.08)
+                return tokens.accentHighlight.opacity(0.08)
             case .editFile:
-                return tokens.accent.opacity(0.10)
+                return tokens.accentHighlight.opacity(0.10)
             case .error:
                 return Color.red.opacity(0.10)
             case .thinking, .runCommand, .toolCall, .context:
@@ -569,7 +569,7 @@ struct RuntimeSummaryCard: View {
         }
         switch message.kind {
         case .plan:
-            return tokens.accent.opacity(0.08)
+            return tokens.accentHighlight.opacity(0.08)
         case .approval:
             switch message.approvalOutcome {
             case .approved:
@@ -586,7 +586,7 @@ struct RuntimeSummaryCard: View {
         case .warning:
             return tokens.warning.opacity(0.12)
         case .fileChangeSummary:
-            return tokens.accent.opacity(0.10)
+            return tokens.accentHighlight.opacity(0.10)
         default:
             return tokens.systemBubble
         }

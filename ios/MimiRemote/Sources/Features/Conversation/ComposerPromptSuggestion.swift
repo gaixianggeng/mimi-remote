@@ -20,7 +20,7 @@ extension ComposerView {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(L10n.text("ui.native_suggestion_add_to_draft"))
                             .font(themeStore.uiFont(.caption))
-                            .foregroundStyle(tokens.accent)
+                            .foregroundStyle(tokens.accentHighlight)
                         Text(suggestion.text)
                             .font(themeStore.uiFont(.subheadline))
                             .foregroundStyle(tokens.secondaryText)

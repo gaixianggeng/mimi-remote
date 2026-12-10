@@ -310,6 +310,7 @@ struct ConversationView: View {
                 Label(L10n.text("ui.refresh_status"), systemImage: "arrow.clockwise")
             }
             .buttonStyle(.borderedProminent)
+            .codexDarkPrimaryActionTint(themeStore.tokens(for: colorScheme))
             .foregroundStyle(themeStore.tokens(for: colorScheme).primaryActionForeground)
             .controlSize(.small)
             .disabled(sessionStore.isRefreshingSelectedSession || sessionStore.isLoading)
@@ -329,6 +330,7 @@ struct ConversationView: View {
                 Label(L10n.text("ui.view_abbreviated_version_only"), systemImage: "text.justify")
             }
             .buttonStyle(.borderedProminent)
+            .codexDarkPrimaryActionTint(themeStore.tokens(for: colorScheme))
             .foregroundStyle(themeStore.tokens(for: colorScheme).primaryActionForeground)
             .controlSize(.small)
             .disabled(sessionStore.isRefreshingSelectedSession)
@@ -342,6 +344,7 @@ struct ConversationView: View {
                 Label(L10n.text("ui.retry_full_history"), systemImage: "arrow.clockwise")
             }
             .buttonStyle(.borderedProminent)
+            .codexDarkPrimaryActionTint(themeStore.tokens(for: colorScheme))
             .foregroundStyle(themeStore.tokens(for: colorScheme).primaryActionForeground)
             .controlSize(.small)
             .disabled(sessionStore.isRefreshingSelectedSession)
@@ -369,6 +372,7 @@ struct ConversationView: View {
                 Label(L10n.text("ui.load_full_history"), systemImage: "arrow.down.circle")
             }
             .buttonStyle(.borderedProminent)
+            .codexDarkPrimaryActionTint(themeStore.tokens(for: colorScheme))
             .foregroundStyle(themeStore.tokens(for: colorScheme).primaryActionForeground)
             .controlSize(.small)
             .disabled(sessionStore.isRefreshingSelectedSession)
@@ -382,6 +386,7 @@ struct ConversationView: View {
                 Label(L10n.text("ui.try_again_abbreviated_version"), systemImage: "arrow.clockwise")
             }
             .buttonStyle(.borderedProminent)
+            .codexDarkPrimaryActionTint(themeStore.tokens(for: colorScheme))
             .foregroundStyle(themeStore.tokens(for: colorScheme).primaryActionForeground)
             .controlSize(.small)
             .disabled(sessionStore.isRefreshingSelectedSession)
@@ -427,7 +432,7 @@ struct ConversationView: View {
 
 /// 输入卡与正文的叠放。手机集成底栏保持现状；宽档玻璃卡必须让正文滑到卡片下面，
 /// 由卡片自己虚化。再叠全宽 soft edge 或画布底板时，卡片只能采到一片均匀的灰，
-/// 和实色 `#323232` 输入卡无法区分。顶栏胶囊和浮动 Tab 栏已经按这个规则处理。
+/// 和经典风格的实色输入卡无法区分。顶栏胶囊和浮动 Tab 栏已经按这个规则处理。
 struct ConversationComposerChromeUnderlay: Equatable {
     var hidesBottomScrollEdge: Bool
     var paintsBackingPlate: Bool

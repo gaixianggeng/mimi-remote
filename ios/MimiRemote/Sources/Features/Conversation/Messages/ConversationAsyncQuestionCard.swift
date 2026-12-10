@@ -138,7 +138,7 @@ struct ConversationAsyncQuestionCard: View {
                     if progress.answeredIndices.contains(index) && !progress.isResolved(question) {
                         Image(systemName: "checkmark.circle.fill")
                             .font(themeStore.uiFont(.caption))
-                            .foregroundStyle(tokens.accent)
+                            .foregroundStyle(tokens.accentHighlight)
                     }
                 }
             }

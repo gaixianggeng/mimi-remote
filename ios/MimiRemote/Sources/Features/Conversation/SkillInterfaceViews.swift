@@ -48,12 +48,12 @@ struct SkillIconView: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let brandTint = SkillBrandColor.color(metadata.brandColor)
-        let tint = brandTint ?? tokens.primaryAction
+        let tint = brandTint ?? tokens.accentHighlight
         let shape = RoundedRectangle(cornerRadius: size * 0.3, style: .continuous)
 
         Image(systemName: "wand.and.stars")
             .font(themeStore.uiFont(size: size * 0.43, weight: .semibold))
-            // 没有品牌色时退回主操作色，前景要跟着主操作配对（默认深色是浅灰配黑）。
+            // 无品牌色的图标沿用主题高亮色，字形使用该外观的主操作前景。
             .foregroundStyle(brandTint == nil ? tokens.primaryActionForeground : .white)
             .frame(width: size, height: size)
             .background(tint.gradient, in: shape)
@@ -211,10 +211,12 @@ struct SkillSelectionContent: View {
     }
 
     private var doneButton: some View {
-        Button(L10n.text("ui.complete"), action: onDone)
+        let tokens = themeStore.tokens(for: colorScheme)
+        return Button(L10n.text("ui.complete"), action: onDone)
             .buttonStyle(
                 SkillPickerDoneButtonStyle(
-                    foreground: themeStore.tokens(for: colorScheme).primaryActionForeground
+                    foreground: tokens.primaryActionForeground,
+                    fill: tokens.usesCodexDarkPalette ? AnyShapeStyle(tokens.primaryAction) : AnyShapeStyle(.tint)
                 )
             )
             .accessibilityIdentifier("composer.skillPicker.done")
@@ -284,13 +286,14 @@ struct SkillSelectionContent: View {
 /// frame 不算可点区域，iPadOS 27 上实测只有 34.5pt（#678）。
 private struct SkillPickerDoneButtonStyle: ButtonStyle {
     let foreground: Color
+    let fill: AnyShapeStyle
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .foregroundStyle(foreground)
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(.tint, in: Capsule())
+            .background(fill, in: Capsule())
             .opacity(configuration.isPressed ? 0.75 : 1)
             .frame(minWidth: 64, minHeight: 44)
             .contentShape(Rectangle())
@@ -344,7 +347,7 @@ private struct SkillSelectionRow: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         let metadata = SkillVisualMetadata(capability: skill)
-        let tint = SkillBrandColor.color(skill.brandColor) ?? tokens.accent
+        let tint = SkillBrandColor.color(skill.brandColor) ?? tokens.accentHighlight
         let rowFill: Color = if isSelected {
             tint.opacity(0.11)
         } else if usesTranslucentChrome {
@@ -469,7 +472,7 @@ struct SkillAttachmentToken: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let tint = SkillBrandColor.color(metadata.brandColor) ?? tokens.accent
+        let tint = SkillBrandColor.color(metadata.brandColor) ?? tokens.accentHighlight
         let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
 
         HStack(spacing: 8) {
@@ -524,7 +527,7 @@ struct SkillInvocationCard: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let tint = SkillBrandColor.color(metadata.brandColor) ?? tokens.accent
+        let tint = SkillBrandColor.color(metadata.brandColor) ?? tokens.accentHighlight
         let primary = usesUserBubbleContrast ? Color.white : tokens.primaryText
         let secondary = usesUserBubbleContrast ? Color.white.opacity(0.76) : tokens.secondaryText
         let statusTint = usesUserBubbleContrast ? Color.white.opacity(0.9) : tint

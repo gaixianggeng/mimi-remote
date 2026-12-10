@@ -158,7 +158,7 @@ extension ComposerView {
                 if hasAcceleratedServiceTierSelected {
                     Image(systemName: "bolt.fill")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(tokens.accent)
+                        .foregroundStyle(tokens.accentHighlight)
                 }
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10, weight: .semibold))

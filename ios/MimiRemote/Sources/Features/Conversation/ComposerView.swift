@@ -883,7 +883,7 @@ struct ComposerView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     Image(systemName: "tray.full")
-                        .foregroundStyle(tokens.accent)
+                        .foregroundStyle(tokens.accentHighlight)
                     Text(L10n.plural("ui.items_to_send_count", count: turns.count))
                         .font(themeStore.uiFont(.caption, weight: .semibold))
                         .foregroundStyle(tokens.primaryText)
@@ -1119,7 +1119,7 @@ struct ComposerView: View {
         .padding(8)
         .frame(maxWidth: .infinity)
         .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
     }
 
     func expandedPhoneComposerContent(tokens: ThemeTokens, singleLine: Bool = false) -> some View {
@@ -1147,7 +1147,7 @@ struct ComposerView: View {
         .padding(composerCardPadding)
         .frame(maxWidth: .infinity)
         .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
     }
 
     /// iPhone 与 iPad 的输入卡共用这一层表面。玻璃是否落地由 `ComposerCardResolvedSurface`
@@ -1166,6 +1166,7 @@ struct ComposerView: View {
             voiceAccentBorderColor: composerActiveVoiceBorderColor(tokens),
             solidBorderColor: composerCardBorderColor(tokens),
             borderWidth: composerCardBorderWidth,
+            glassTint: tokens.chromeGlassTint,
             presentsInGlassContainer: composerChromeUnderlay.groupsLiquidGlass
         )
     }
@@ -1192,7 +1193,7 @@ struct ComposerView: View {
                 submitBridge: composerTextSubmitBridge,
                 font: composerUIFont,
                 textColor: UIColor(tokens.conversationPrimaryText),
-                tintColor: UIColor(tokens.accent),
+                tintColor: UIColor(tokens.accentHighlight),
                 externalTextRevision: composerTextExternalRevision,
                 focusRequestID: $composerTextFocusRequestID,
                 minHeight: composerMinHeight,
@@ -1271,10 +1272,10 @@ struct ComposerView: View {
             return tokens.voiceRecording.opacity(colorSchemeContrast == .increased ? 0.78 : 0.4)
         }
         if voiceInput.isPreparing || isVoicePressActive {
-            return tokens.accent.opacity(colorSchemeContrast == .increased ? 0.9 : 0.55)
+            return tokens.accentHighlight.opacity(colorSchemeContrast == .increased ? 0.9 : 0.55)
         }
         if isVoiceTranscribing {
-            return tokens.accent.opacity(colorSchemeContrast == .increased ? 0.82 : 0.5)
+            return tokens.accentHighlight.opacity(colorSchemeContrast == .increased ? 0.82 : 0.5)
         }
         if colorSchemeContrast == .increased {
             // 增强对比度时使用明确实线边界；默认外观仍保持“结构可感知、不过度描边”。
@@ -1714,13 +1715,13 @@ struct ComposerView: View {
                             .lineLimit(1)
                     }
                 }
-                .foregroundStyle(isGuidedSelected ? tokens.accent : tokens.primaryText)
+                .foregroundStyle(isGuidedSelected ? tokens.accentHighlight : tokens.primaryText)
                 .frame(height: 44)
                 .padding(.horizontal, usesCompactComposerMetrics ? 0 : 11)
                 .frame(minWidth: usesCompactComposerMetrics ? 44 : 76)
                 .background {
                     RoundedRectangle(cornerRadius: usesCompactComposerMetrics ? 22 : 12, style: .continuous)
-                        .fill(isGuidedSelected ? tokens.accent.opacity(0.12) : Color.clear)
+                        .fill(isGuidedSelected ? tokens.accentHighlight.opacity(0.12) : Color.clear)
                         .padding(4)
                 }
                 .contentShape(RoundedRectangle(cornerRadius: usesCompactComposerMetrics ? 22 : 12, style: .continuous))
@@ -1760,13 +1761,13 @@ struct ComposerView: View {
                     .lineLimit(1)
             }
             .font(themeStore.uiFont(.caption, weight: .medium))
-            .foregroundStyle(themeStore.tokens(for: colorScheme).accent)
+            .foregroundStyle(themeStore.tokens(for: colorScheme).accentHighlight)
             .padding(.horizontal, 9)
             .frame(height: 28)
-            .background(themeStore.tokens(for: colorScheme).accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(themeStore.tokens(for: colorScheme).accentHighlight.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(themeStore.tokens(for: colorScheme).accent.opacity(0.35))
+                    .strokeBorder(themeStore.tokens(for: colorScheme).accentHighlight.opacity(0.35))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             // 与对话面板保持一致：转写草稿也可长按整条复制，或进入可自由选择的文本表面
@@ -1856,10 +1857,10 @@ struct ComposerView: View {
     var voiceWaveformContent: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         if isVoiceTranscribing {
-            voiceActivityCapsule(tint: tokens.accent) {
+            voiceActivityCapsule(tint: tokens.accentHighlight) {
                 ProgressView()
                     .controlSize(.small)
-                    .tint(tokens.accent)
+                    .tint(tokens.accentHighlight)
                 if !usesCompactComposerMetrics {
                     Text(selectedVoiceInputProvider == .apple ? L10n.text("ui.finalizing_apple_voice_input") : L10n.text("ui.model_transcribing"))
                         .lineLimit(1)
@@ -1875,10 +1876,10 @@ struct ComposerView: View {
                 }
             }
         } else if voiceInput.isPreparing || isVoicePressActive {
-            voiceActivityCapsule(tint: tokens.accent) {
+            voiceActivityCapsule(tint: tokens.accentHighlight) {
                 ProgressView()
                     .controlSize(.small)
-                    .tint(tokens.accent)
+                    .tint(tokens.accentHighlight)
                 if !usesCompactComposerMetrics {
                     Text(L10n.text("ui.preparing_572335f8"))
                         .lineLimit(1)

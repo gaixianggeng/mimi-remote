@@ -211,7 +211,7 @@ struct SettingsView: View {
                 }
             }
         }
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         // 设置页既可作为 sheet 自持 NavigationStack，也可嵌入紧凑 Tab 的 NavigationStack。
         .preferredColorScheme(resolvedColorScheme)
         .environment(\.colorScheme, resolvedColorScheme)
@@ -465,7 +465,7 @@ struct SettingsView: View {
         case .connected:
             return tokens.success
         case .testing:
-            return tokens.accent
+            return tokens.accentHighlight
         case .failed:
             return tokens.warning
         case .idle:

@@ -270,7 +270,24 @@ struct ThemeTokens: Equatable {
 }
 
 extension ThemeTokens {
-    /// Notion 的导航列表与页面同底，深浅色都不另起一档侧栏色。
+    fileprivate static let codexDarkAccentText = Color(red: 196.0 / 255.0, green: 162.0 / 255.0, blue: 230.0 / 255.0)
+
+    var usesCodexDarkPalette: Bool {
+        preset == .codex && resolvedScheme == .dark
+    }
+
+    /// 旧有的高亮调用继续沿用各预设的强调色；默认深色的小面积状态共用浅兰紫。
+    var accentHighlight: Color {
+        usesCodexDarkPalette ? accentText : accent
+    }
+
+    /// 仅由指定浮层的原生玻璃分支使用。
+    var chromeGlassTint: Color? {
+        guard usesCodexDarkPalette else { return nil }
+        return background.opacity(0.55)
+    }
+
+    /// 嵌入导航列表与页面同底；浮层侧栏使用 sidebarSurfaceBackground。
     var sidebarBackground: Color {
         background
     }
@@ -283,10 +300,10 @@ extension ThemeTokens {
         guard preset == .codex, resolvedScheme == .dark else {
             return contentPanelBackground
         }
-        return Color(red: 35.0 / 255.0, green: 35.0 / 255.0, blue: 35.0 / 255.0)
+        return Color(red: 20.0 / 255.0, green: 20.0 / 255.0, blue: 22.0 / 255.0)
     }
 
-    /// 悬停取 Notion 未选中胶囊那一档，明显弱于选中填充；默认深色里那一档是 surface。
+    /// 默认深色的悬停沿用内容表面，比选中填充轻。
     var sidebarHoverFill: Color {
         guard preset == .codex, resolvedScheme == .dark else { return elevatedSurface }
         return surface
@@ -332,8 +349,7 @@ extension ThemeTokens {
     }
 
     /// 设置卡片里「切换」这类描边小胶囊的描边，只用 1 个物理像素。
-    /// 默认浅色的边框色 #E8E6E3 压在白卡上偏淡，加深到 #DEDBD7；默认深色的边框色 #373735
-    /// 压在 #2B2B29 的卡片上几乎看不见，提亮到 #42423F。两边与卡片的明度差都在 11 上下（#615）。
+    /// 默认主题的分组描边比行分隔线更明显（#615）。
     /// 其它主题沿用边框色。
     var groupRule: Color {
         guard preset == .codex else { return border }
@@ -341,25 +357,23 @@ extension ThemeTokens {
         case .light:
             return Color(red: 222.0 / 255.0, green: 219.0 / 255.0, blue: 215.0 / 255.0)
         case .dark:
-            return Color(red: 66.0 / 255.0, green: 66.0 / 255.0, blue: 63.0 / 255.0)
+            return Color(red: 48.0 / 255.0, green: 49.0 / 255.0, blue: 53.0 / 255.0)
         }
     }
 
-    /// 设置卡片内行与行之间的分隔线（#615）。一张卡里有好几条，要比描边轻得多，
-    /// 实机上 #DEDBD7 显得太突出：默认浅色取 Notion 分隔线的深浅 #EDEBE8，深色 #3A3A38，
-    /// 两边与卡片的明度差都在 7 上下。其它主题沿用边框色。
+    /// 设置卡片内的行分隔线比该组的描边更轻（#615）。其它主题沿用边框色。
     var settingsRowSeparator: Color {
         guard preset == .codex else { return border }
         switch resolvedScheme {
         case .light:
             return Color(red: 237.0 / 255.0, green: 235.0 / 255.0, blue: 232.0 / 255.0)
         case .dark:
-            return Color(red: 58.0 / 255.0, green: 58.0 / 255.0, blue: 56.0 / 255.0)
+            return Color(red: 39.0 / 255.0, green: 40.0 / 255.0, blue: 44.0 / 255.0)
         }
     }
 
     /// 设置分组卡片的底色（#615）。设备、我的和设置详情页每组一张卡片，会话、工作区仍平铺。
-    /// 卡片只比页面底高一档：默认浅色是白卡压 #FAF8F6，深色是 #2B2B29 压 #1F1F1F。
+    /// 卡片只比页面底高一档：默认浅色是白卡压 #FAF8F6，深色是 #1A1B1E 压 #0E0E10。
     /// GitHub 浅色的页面和 surface 都是纯白，卡片会看不出来，改用 elevatedSurface。
     var settingsGroupBackground: Color {
         guard preset == .github, resolvedScheme == .light else { return surface }
@@ -374,21 +388,17 @@ extension ThemeTokens {
         case .light:
             return Color(red: 92.0 / 255.0, green: 91.0 / 255.0, blue: 88.0 / 255.0)
         case .dark:
-            return Color(red: 201.0 / 255.0, green: 200.0 / 255.0, blue: 197.0 / 255.0)
+            return Color(red: 201.0 / 255.0, green: 202.0 / 255.0, blue: 207.0 / 255.0)
         }
     }
 
-    /// 列表与侧栏条目的标题色。
-    ///
-    /// Notion 深色侧栏的条目标题不是白色，而是 #B9B8B6 上下的浅灰，只有选中那一行
-    /// 才提亮到接近白；导航列表因此显得安静，正文区仍保持高亮。默认深色照这个做法，
-    /// 非选中条目用这一档，选中条目由调用方换回 primaryText。浅色与其它主题等于正文色。
+    /// 默认深色的未选中列表与侧栏标题用冷浅灰，选中条目由调用方换回 primaryText。
     var listTitleText: Color {
         guard preset == .codex, resolvedScheme == .dark else { return primaryText }
-        return Color(red: 190.0 / 255.0, green: 189.0 / 255.0, blue: 187.0 / 255.0)
+        return Color(red: 197.0 / 255.0, green: 198.0 / 255.0, blue: 203.0 / 255.0)
     }
 
-    /// 使用量图表与未读提示共用主题紫色：浅色用原主色，深色收成灰紫。
+    /// 默认主题的用量图表与未读提示共用状态色：浅色用产品紫，深色用浅兰紫。
     /// 图表只在活动格使用这档颜色，避免把整张卡片染成状态提示。
     var tokenActivityAccent: Color {
         guard preset == .codex else { return accent }
@@ -396,8 +406,7 @@ extension ThemeTokens {
         case .light:
             return .mimiPrimary
         case .dark:
-            // 深色单独压低彩度，避免暗色列表出现亮色跳点。
-            return Color(red: 119.0 / 255.0, green: 113.0 / 255.0, blue: 127.0 / 255.0)
+            return accentText
         }
     }
 
@@ -421,8 +430,7 @@ extension ThemeTokens {
             // Notion 浅色未选中胶囊 #F0EEED。
             return elevatedSurface
         case .dark:
-            // Notion 悬浮按钮 #3D3D3D，比输入卡高一档。
-            return Color(red: 61.0 / 255.0, green: 61.0 / 255.0, blue: 61.0 / 255.0)
+            return selectionFill
         }
     }
 
@@ -494,11 +502,7 @@ extension ThemeTokens {
     }
 
     /// 主操作按钮、悬浮新建圆钮这类实心控件的底色，前景配 `primaryActionForeground`。
-    /// 默认深色是浅灰配黑字，浅色恢复产品紫色配白字。
-    ///
-    /// 它只为“当填充”校准：小字、小图标、文字按钮和进度指示要用 `accentText`。
-    /// 默认主题两种外观里两者同值，其它预设的深色主操作色压在浮层或选中底上
-    /// 不到 4.5:1，直接拿来当小字前景会读不清（#416）。
+    /// 默认深色是近白配黑字；浅色默认主题是产品紫配白字。
     var primaryAction: Color {
         accent
     }
@@ -511,8 +515,7 @@ extension ThemeTokens {
     /// 和选中磨砂胶囊上都在 4.5:1 以上。Xcode 深色的选中底是不透明的中灰蓝 #515B70，
     /// 贴边侧栏选中的「我的」文字就压在上面，所以它那一档要比其它预设更浅。
     ///
-    /// 默认主题两种外观的 accent 本身已满足（深色 #D3D3D3、浅色 #4A144A），
-    /// 浅色各预设也沿用 accent，这次不改浅色外观。
+    /// 默认深色使用浅兰紫，浅色各预设沿用 accent。
     var accentText: Color {
         switch (preset, resolvedScheme) {
         case (.github, .dark):
@@ -528,7 +531,9 @@ extension ThemeTokens {
         case (.meadow, .dark):
             // 鼠尾草绿 #6FAF86 提亮一档到 #80C599。
             return Color(red: 128.0 / 255.0, green: 197.0 / 255.0, blue: 153.0 / 255.0)
-        case (.codex, _), (_, .light):
+        case (.codex, .dark):
+            return Self.codexDarkAccentText
+        case (_, .light):
             return accent
         }
     }
@@ -541,7 +546,7 @@ extension ThemeTokens {
     /// 所以改前景而不是改填充：黑字压它有 8.2:1，与冲突卡的
     /// `writerConflictPrimaryActionForeground` 同一处置。
     ///
-    /// 默认深色的主操作是浅灰 #D3D3D3，与 Notion AI 圆钮一样配纯黑图标（14:1）。
+    /// 默认深色的近白主操作配纯黑前景。
     var primaryActionForeground: Color {
         switch (preset, resolvedScheme) {
         case (.codex, .dark), (.meadow, .dark):
@@ -551,7 +556,7 @@ extension ThemeTokens {
         }
     }
 
-    /// 悬浮主按钮的投影。彩色主操作用同色投影做一点光晕；默认深色的主操作是浅灰，
+    /// 悬浮主按钮的投影。彩色主操作用同色投影做一点光晕；默认深色的主操作是近白，
     /// 同色投影会变成一圈发白的光，改用普通的黑色投影。
     var primaryActionShadow: Color {
         switch (preset, resolvedScheme) {
@@ -610,7 +615,7 @@ extension ThemeTokens {
             return .white
         case (.codex, .dark), (.github, .dark), (.xcode, _), (.gruvbox, .dark), (.meadow, .dark):
             // 青草深色的主操作是鼠尾草绿，白字只有约 3.6:1，黑字约 5.8:1；
-            // 默认深色的主操作是浅灰，同样只能配黑字。
+            // 默认深色的近白主操作也配黑字。
             return .black
         }
     }
@@ -630,7 +635,7 @@ extension ThemeTokens {
         case (_, .light):
             return Color(red: 74.0 / 255.0, green: 20.0 / 255.0, blue: 74.0 / 255.0)
         case (.codex, .dark):
-            return Color(red: 90.0 / 255.0, green: 90.0 / 255.0, blue: 88.0 / 255.0)
+            return Color(red: 74.0 / 255.0, green: 75.0 / 255.0, blue: 80.0 / 255.0)
         case (_, .dark):
             return Color(red: 112.0 / 255.0, green: 61.0 / 255.0, blue: 116.0 / 255.0)
         }
@@ -643,7 +648,7 @@ extension ThemeTokens {
         case (_, .light):
             return Color(red: 91.0 / 255.0, green: 84.0 / 255.0, blue: 95.0 / 255.0)
         case (.codex, .dark):
-            return Color(red: 61.0 / 255.0, green: 61.0 / 255.0, blue: 61.0 / 255.0)
+            return selectionFill
         case (_, .dark):
             return Color(red: 67.0 / 255.0, green: 61.0 / 255.0, blue: 70.0 / 255.0)
         }
@@ -670,6 +675,10 @@ extension ThemeTokens {
     /// 内容卡片不再借用输入框/浮层的提亮层级；非默认深色原本就使用 surface。
     var contentPanelBackground: Color {
         surface
+    }
+
+    var fileCardBackground: Color {
+        usesCodexDarkPalette ? contentPanelBackground : elevatedSurface
     }
 
     /// 选中反馈复用同一低饱和填充，不再为工作区额外引入一档深梅紫。
@@ -700,9 +709,7 @@ extension ThemeTokens {
         preset == .codex
     }
 
-    /// 用户消息的时间文字。发送中整条消息还会叠 0.72 透明度：默认深色若继续用
-    /// Notion 的次级灰，叠完压画布只剩约 4.3:1。发送中改用主文字色，叠完恰好落回
-    /// 次级灰附近的亮度，发送完成切回次级灰时看不出跳变。
+    /// 发送中整条消息会叠 0.72 透明度，默认深色用主文字色抵消亮度损失。
     func userMessageTimestampForeground(isSending: Bool) -> Color {
         guard preset == .codex, resolvedScheme == .dark else {
             return userBubbleForeground.opacity(0.64)
@@ -713,14 +720,13 @@ extension ThemeTokens {
     func tint(for tone: AgentSessionStatusTone) -> Color {
         switch tone {
         case .active:
-            // 运行态文字/图标是前景，用 accentText 而不是按钮底色；默认深色是浅灰，浅色是产品紫色。
             return accentText
         case .warning:
             return warning
         case .danger:
             return .red
         case .complete:
-            return accent
+            return accentHighlight
         case .neutral:
             return secondaryText
         }
@@ -998,43 +1004,42 @@ final class ThemeStore: ObservableObject {
         selectionFill: Color(red: 236.0 / 255.0, green: 234.0 / 255.0, blue: 232.0 / 255.0)
     )
 
-    // 取自 Notion iOS 深色截图的逐像素色值：页面 #1F1F1F、未选中胶囊 #2B2B29、
-    // 选中胶囊 #373735、标题 #EFEFED、次级文字 #ABAAA6、AI 圆钮 #D3D3D3。
-    // 大面积操作保持中性，文字和胶囊带 Notion 原有的极轻暖灰；小面积状态留给灰紫。
-    //
-    // 三处按对比度门槛偏离了截图：
-    // - 输入框/浮层取 #323232（Notion 的圆形按钮底），不取 #3D3D3D 的悬浮输入条，
-    //   否则三级文字在上面到不了 4.5:1；#3D3D3D 留给输入框里的控件。
-    // - Notion 只有两级文字，它的 #868686 只用在图标上；三级文字取 #A1A09D，
-    //   是在选中胶囊上仍有 4.5:1 的最暗值。
-    // - 代码块取 Notion 桌面页面底 #191919，比画布暗一档，与正文分区。
-    private static let codexDarkTokens = ThemeTokens(
-        preset: .codex,
-        resolvedScheme: .dark,
-        background: Color(red: 31.0 / 255.0, green: 31.0 / 255.0, blue: 31.0 / 255.0),
-        surface: Color(red: 43.0 / 255.0, green: 43.0 / 255.0, blue: 41.0 / 255.0),
-        elevatedSurface: Color(red: 50.0 / 255.0, green: 50.0 / 255.0, blue: 50.0 / 255.0),
-        userBubble: Color(red: 50.0 / 255.0, green: 50.0 / 255.0, blue: 50.0 / 255.0),
-        assistantBubble: Color(red: 43.0 / 255.0, green: 43.0 / 255.0, blue: 41.0 / 255.0),
-        systemBubble: Color(red: 43.0 / 255.0, green: 43.0 / 255.0, blue: 41.0 / 255.0),
-        codeBlock: Color(red: 25.0 / 255.0, green: 25.0 / 255.0, blue: 25.0 / 255.0),
-        codeText: Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
-        primaryText: Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
-        secondaryText: Color(red: 171.0 / 255.0, green: 170.0 / 255.0, blue: 166.0 / 255.0),
-        tertiaryText: Color(red: 161.0 / 255.0, green: 160.0 / 255.0, blue: 157.0 / 255.0),
-        accent: Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
-        warning: Color(red: 0.941, green: 0.710, blue: 0.384),
-        success: Color(red: 0.396, green: 0.773, blue: 0.557),
-        goalActive: Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
-        voiceRecording: Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
-        voiceWaveformGradient: [
-            Color(red: 239.0 / 255.0, green: 239.0 / 255.0, blue: 237.0 / 255.0),
-            Color(red: 211.0 / 255.0, green: 211.0 / 255.0, blue: 211.0 / 255.0),
-            Color(red: 171.0 / 255.0, green: 170.0 / 255.0, blue: 166.0 / 255.0)
-        ],
-        border: Color(red: 55.0 / 255.0, green: 55.0 / 255.0, blue: 53.0 / 255.0),
-        selectionFill: Color(red: 55.0 / 255.0, green: 55.0 / 255.0, blue: 53.0 / 255.0)
-    )
+    // 略偏冷的中性近黑，侧栏、内容卡片、浮层与选中面逐级提亮。
+    // 实心主操作用近白配黑字，浅兰紫只用于小面积状态。
+    private static let codexDarkTokens: ThemeTokens = {
+        let surface = Color(red: 26.0 / 255.0, green: 27.0 / 255.0, blue: 30.0 / 255.0)
+        let elevatedSurface = Color(red: 35.0 / 255.0, green: 36.0 / 255.0, blue: 40.0 / 255.0)
+        let primaryText = Color(red: 243.0 / 255.0, green: 244.0 / 255.0, blue: 246.0 / 255.0)
+        let stateAccent = ThemeTokens.codexDarkAccentText
+
+        return ThemeTokens(
+            preset: .codex,
+            resolvedScheme: .dark,
+            background: Color(red: 14.0 / 255.0, green: 14.0 / 255.0, blue: 16.0 / 255.0),
+            surface: surface,
+            elevatedSurface: elevatedSurface,
+            userBubble: elevatedSurface,
+            assistantBubble: surface,
+            systemBubble: surface,
+            codeBlock: Color(red: 23.0 / 255.0, green: 24.0 / 255.0, blue: 27.0 / 255.0),
+            codeText: primaryText,
+            primaryText: primaryText,
+            secondaryText: Color(red: 177.0 / 255.0, green: 179.0 / 255.0, blue: 184.0 / 255.0),
+            tertiaryText: Color(red: 150.0 / 255.0, green: 152.0 / 255.0, blue: 158.0 / 255.0),
+            accent: primaryText,
+            warning: Color(red: 0.941, green: 0.710, blue: 0.384),
+            success: Color(red: 0.396, green: 0.773, blue: 0.557),
+            goalActive: stateAccent,
+            voiceRecording: stateAccent,
+            voiceWaveformGradient: [
+                primaryText,
+                stateAccent,
+                Color(red: 155.0 / 255.0, green: 123.0 / 255.0, blue: 196.0 / 255.0)
+            ],
+            border: Color(red: 37.0 / 255.0, green: 38.0 / 255.0, blue: 42.0 / 255.0),
+            selectionFill: Color(red: 44.0 / 255.0, green: 45.0 / 255.0, blue: 49.0 / 255.0)
+        )
+    }()
 
     private static let githubLightTokens = ThemeTokens(
         preset: .github,

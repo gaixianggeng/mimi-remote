@@ -28,7 +28,7 @@ struct ConversationLiveStatusRow: View {
                 let text = content.text(at: context.date)
                 HStack(alignment: .center, spacing: 8) {
                     ConversationLiveStatusGlyph(
-                        tint: isWarning ? tokens.warning : tokens.accent,
+                        tint: isWarning ? tokens.warning : tokens.accentHighlight,
                         animates: content.animates && !reduceMotion
                     )
                     .frame(width: 16, height: 18)

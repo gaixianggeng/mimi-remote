@@ -220,7 +220,7 @@ extension ComposerView {
                 .labelStyle(.titleAndIcon)
                 .buttonBorderShape(.capsule)
                 .controlSize(.small)
-                .tint(tokens.accent)
+                .tint(tokens.accentHighlight)
                 .accessibilityIdentifier("composer.clipboardImage.paste")
                 Button {
                     clipboardImageState.dismiss(changeCount: displayedChangeCount)

@@ -105,7 +105,7 @@ private struct DiffPanelContentView: View {
                             symbolName: "doc.text.magnifyingglass",
                             title: item.title,
                             subtitle: item.displaySubtitle,
-                            tint: tokens.accent
+                            tint: tokens.accentHighlight
                         )
                     }
                 }
@@ -226,7 +226,7 @@ private struct DiffPanelContentView: View {
                         symbolName: "checklist",
                         title: gitSummaryTitle(status),
                         subtitle: gitSummarySubtitle(status),
-                        tint: tokens.accent,
+                        tint: tokens.accentHighlight,
                         lineLimit: nil
                     )
                     if !selectedReviewComments.isEmpty {
@@ -320,7 +320,7 @@ private struct DiffPanelContentView: View {
                             symbolName: "chart.bar.doc.horizontal",
                             title: L10n.text("ui.diff_statistics"),
                             subtitle: diffStat,
-                            tint: tokens.accent,
+                            tint: tokens.accentHighlight,
                             lineLimit: nil
                         )
                     }
@@ -345,7 +345,7 @@ private struct DiffPanelContentView: View {
                             isWorking: gitControlIsWorking,
                             primaryActionTitle: L10n.text("ui.cancel_temporary_storage_hunk"),
                             primaryActionSystemImage: "minus.square",
-                            primaryActionTint: tokens.accent,
+                            primaryActionTint: tokens.accentHighlight,
                             onPrimaryAction: { hunk in
                                 Task {
                                     guard let gitPath else { return }
@@ -367,7 +367,7 @@ private struct DiffPanelContentView: View {
                             isWorking: gitControlIsWorking,
                             primaryActionTitle: L10n.text("ui.temporary_hunk"),
                             primaryActionSystemImage: "plus.square",
-                            primaryActionTint: tokens.accent,
+                            primaryActionTint: tokens.accentHighlight,
                             onPrimaryAction: { hunk in
                                 Task {
                                     guard let gitPath else { return }
@@ -820,7 +820,7 @@ private struct GitFileStatusRow: View {
         HStack(spacing: 8) {
             Text(file.displayCode)
                 .font(themeStore.codeFont(.caption2, weight: .semibold))
-                .foregroundStyle(tokens.accent)
+                .foregroundStyle(tokens.accentHighlight)
                 .frame(width: 28, alignment: .leading)
 
             VStack(alignment: .leading, spacing: 2) {
@@ -838,12 +838,12 @@ private struct GitFileStatusRow: View {
 
             HStack(spacing: 4) {
                 if file.unstaged || file.untracked {
-                    gitActionButton(title: L10n.text("ui.temporary_storage"), systemImage: "plus.square", tint: tokens.accent) {
+                    gitActionButton(title: L10n.text("ui.temporary_storage"), systemImage: "plus.square", tint: tokens.accentHighlight) {
                         onStage(file)
                     }
                 }
                 if file.staged {
-                    gitActionButton(title: L10n.text("ui.unstage"), systemImage: "minus.square", tint: tokens.accent) {
+                    gitActionButton(title: L10n.text("ui.unstage"), systemImage: "minus.square", tint: tokens.accentHighlight) {
                         onUnstage(file)
                     }
                 }
@@ -966,7 +966,7 @@ private struct GitPublishBox: View {
                         .frame(width: 30, height: 30)
                 }
                 .buttonStyle(.borderless)
-                .foregroundStyle(canPublish && !isWorking ? tokens.accent : tokens.tertiaryText)
+                .foregroundStyle(canPublish && !isWorking ? tokens.accentHighlight : tokens.tertiaryText)
                 .disabled(!canPublish || isWorking)
                 .help(L10n.text("ui.refresh_pr_status"))
                 Button(action: onPush) {
@@ -975,7 +975,7 @@ private struct GitPublishBox: View {
                         .frame(width: 30, height: 30)
                 }
                 .buttonStyle(.borderless)
-                .foregroundStyle(canPublish && !isWorking ? tokens.accent : tokens.tertiaryText)
+                .foregroundStyle(canPublish && !isWorking ? tokens.accentHighlight : tokens.tertiaryText)
                 .disabled(!canPublish || isWorking)
                 .help(L10n.text("ui.push_the_current_branch"))
             }
@@ -1027,16 +1027,16 @@ private struct GitPublishBox: View {
                         .font(themeStore.uiFont(.caption, weight: .semibold))
                 }
                 .buttonStyle(.borderless)
-                .foregroundStyle(tokens.accent)
+                .foregroundStyle(tokens.accentHighlight)
             }
 
             pullRequestStatusView(tokens: tokens)
         }
         .padding(10)
-        .background(tokens.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(tokens.accentHighlight.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(tokens.accent.opacity(0.22), lineWidth: 1)
+                .strokeBorder(tokens.accentHighlight.opacity(0.22), lineWidth: 1)
         }
     }
 
@@ -1169,7 +1169,7 @@ private struct GitDiffBlock: View {
                             isWorking: isWorking,
                             primaryActionTitle: primaryActionTitle,
                             primaryActionSystemImage: primaryActionSystemImage,
-                            primaryActionTint: primaryActionTint ?? tokens.accent,
+                            primaryActionTint: primaryActionTint ?? tokens.accentHighlight,
                             onPrimaryAction: onPrimaryAction,
                             destructiveActionTitle: destructiveActionTitle,
                             destructiveActionSystemImage: destructiveActionSystemImage,
@@ -1241,7 +1241,7 @@ private struct GitPatchHunkRow: View {
                         .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.borderless)
-                .foregroundStyle(reviewComments.isEmpty ? tokens.accent : tokens.success)
+                .foregroundStyle(reviewComments.isEmpty ? tokens.accentHighlight : tokens.success)
                 .help(reviewComments.isEmpty ? L10n.text("ui.add_review_notes") : L10n.text("ui.view_add_review_notes"))
 
                 if let primaryActionTitle, let onPrimaryAction {

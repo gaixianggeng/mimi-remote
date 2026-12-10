@@ -310,7 +310,7 @@ struct ComposerToolbarControlLabel: View {
         .frame(minWidth: 44)
         .background {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                .fill(isSelected ? tokens.accent : Color.clear)
+                .fill(isSelected ? tokens.accentHighlight : Color.clear)
                 .padding(surfaceInset)
         }
         .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
@@ -537,7 +537,7 @@ extension ComposerView {
         .padding(.vertical, singleLine ? 4 : 8)
         .frame(maxWidth: .infinity)
         .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         .onGeometryChange(for: CGFloat.self) { geometry in
             geometry.size.height
         } action: { height in
@@ -722,7 +722,7 @@ extension ComposerView {
         .padding(8)
         .frame(maxWidth: .infinity)
         .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         .accessibilityLabel(L10n.text("ui.expand_input_box"))
         .accessibilityValue(collapsedComposerText)
         .accessibilityIdentifier("composer.expand")
@@ -974,7 +974,7 @@ extension ComposerView {
                     .lineLimit(2)
             }
             .font(themeStore.uiFont(.caption))
-            .foregroundStyle(themeStore.tokens(for: colorScheme).accent)
+            .foregroundStyle(themeStore.tokens(for: colorScheme).accentHighlight)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
@@ -1237,21 +1237,21 @@ extension ComposerView {
         if composerState.turnOptions.preservesThreadPermissionSettings {
             guard let activeProfileID = activePermissionProfile?.id else { return .secondary }
             guard let mode = ComposerPermissionMode(builtInPermissionProfileID: activeProfileID) else {
-                return themeStore.tokens(for: colorScheme).accent
+                return themeStore.tokens(for: colorScheme).accentHighlight
             }
             return permissionTint(for: mode)
         }
         return selectedPermissionProfileID == nil
             ? permissionTint(for: composerState.permissionMode)
-            : themeStore.tokens(for: colorScheme).accent
+            : themeStore.tokens(for: colorScheme).accentHighlight
     }
 
     private func permissionTint(for mode: ComposerPermissionMode) -> Color {
         switch mode {
         case .requestApproval:
-            return themeStore.tokens(for: colorScheme).accent
+            return themeStore.tokens(for: colorScheme).accentHighlight
         case .acceptEdits:
-            return themeStore.tokens(for: colorScheme).accent
+            return themeStore.tokens(for: colorScheme).accentHighlight
         case .readOnly:
             return .secondary
         case .autoApprove:

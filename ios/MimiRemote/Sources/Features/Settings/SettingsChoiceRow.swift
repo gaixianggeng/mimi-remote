@@ -266,7 +266,7 @@ struct SettingsChoiceRow<Option: SettingsChoiceOption>: View {
             Text(optionTitle(option))
                 .settingsDetailFont(weight: isSelected ? .semibold : .regular)
                 .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(isSelected ? tokens.accent : tokens.secondaryText)
+                .foregroundStyle(isSelected ? tokens.accentHighlight : tokens.secondaryText)
                 .padding(.horizontal, capsuleHorizontalPadding)
                 .frame(maxWidth: fillsWidth ? .infinity : nil, alignment: .leading)
                 .padding(.vertical, 6)
@@ -354,7 +354,7 @@ struct SettingsOptionListView<Option: SettingsChoiceOption>: View {
 
             Image(systemName: "checkmark")
                 .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(tokens.accent)
+                .foregroundStyle(tokens.accentHighlight)
                 .opacity(isSelected ? 1 : 0)
                 .accessibilityHidden(true)
         }

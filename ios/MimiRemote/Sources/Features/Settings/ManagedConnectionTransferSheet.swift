@@ -145,7 +145,7 @@ struct ManagedConnectionTransferSheet: View {
             SettingsValueLabel(
                 title: L10n.text(didCopy ? "ui.managed_transfer_copied" : "ui.managed_transfer_copy_code"),
                 systemImage: didCopy ? "checkmark" : "doc.on.doc",
-                titleTint: tokens.accent
+                titleTint: tokens.accentHighlight
             )
         }
         .buttonStyle(.plain)

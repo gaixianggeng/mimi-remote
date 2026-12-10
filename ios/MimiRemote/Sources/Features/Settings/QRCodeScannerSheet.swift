@@ -343,7 +343,7 @@ struct QRCodeScannerSheet: View {
                         recoveryButton(action, isPrimary: index == 0)
                     }
                 }
-                // 显式配对主操作底色与前景：默认深色的主操作是浅灰，只能配黑字。
+                // 显式配对主操作底色与前景：默认深色的近白主操作配黑字。
                 .tint(tokens.primaryAction)
                 .frame(maxWidth: 320)
             }
