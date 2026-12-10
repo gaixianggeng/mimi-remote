@@ -1181,10 +1181,16 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(store.sessionLibrarySessions.map(\.id), [older.id, newer.id])
         XCTAssertNotNil(store.listProjectionBySessionID[older.id])
         XCTAssertNotNil(store.recentActivityProjectionBySessionID[older.id])
-        XCTAssertNotNil(store.errorMessage)
+        XCTAssertNil(store.errorMessage)
+        let toast = try XCTUnwrap(OperationFeedbackToastHost.visibleToast(
+            in: store, showsHostSwitchNotice: false, inSettingsSheet: false
+        ))
+        XCTAssertEqual(toast.style, .failure)
+        XCTAssertEqual(toast.title, L10n.format("ui.value_failed_value", L10n.text("ui.archive"), L10n.text("ui.error_host_error")))
+        XCTAssertTrue(toast.technicalDetail?.contains("archive rejected") == true)
     }
 
-    func testUnarchiveFailureRollsBackToArchivedVisibility() async {
+    func testUnarchiveFailureRollsBackToArchivedVisibility() async throws {
         let project = makeProject(id: "proj_unarchive_rollback")
         let session = makeSession(
             id: "session_unarchive_failure",
@@ -1227,7 +1233,13 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(store.isSessionArchived(session.id))
         XCTAssertTrue(store.sessionLibrarySessions.isEmpty)
         XCTAssertFalse(store.isSessionArchiveMutationPending(session.id))
-        XCTAssertNotNil(store.errorMessage)
+        XCTAssertNil(store.errorMessage)
+        let toast = try XCTUnwrap(OperationFeedbackToastHost.visibleToast(
+            in: store, showsHostSwitchNotice: false, inSettingsSheet: false
+        ))
+        XCTAssertEqual(toast.style, .failure)
+        XCTAssertEqual(toast.title, L10n.format("ui.value_failed_value", L10n.text("ui.unarchive"), L10n.text("ui.error_host_error")))
+        XCTAssertTrue(toast.technicalDetail?.contains("unarchive rejected") == true)
     }
 
     func testArchivePendingSuppressesDuplicateButAllowsDifferentSessionsConcurrently() async {
@@ -1418,6 +1430,7 @@ extension ConversationDataFlowTests {
             "连接清理不能释放旧 Profile+Session 的远端事务锁"
         )
         XCTAssertEqual(client.requestedSessionArchives.count, 1)
+        let feedbackBeforeFailure = store.operationFeedback
 
         await gate.fail(
             id: session.id,
@@ -1431,6 +1444,7 @@ extension ConversationDataFlowTests {
         XCTAssertFalse(rolledBack.archivedSessionIDs.contains(session.id))
         XCTAssertTrue(rolledBack.pinnedSessionIDs.contains(session.id))
         XCTAssertNil(store.errorMessage, "旧 Profile 的失败不能污染当前 Host UI")
+        XCTAssertEqual(store.operationFeedback, feedbackBeforeFailure)
     }
 
     func testStaleHostArchiveSuccessKeepsOldProfileCommitAndDoesNotPolluteCurrentProfile() async throws {
@@ -1553,6 +1567,7 @@ extension ConversationDataFlowTests {
         ))
         XCTAssertEqual(appStore.notificationRoutingProfileID, profileID)
         XCTAssertNotEqual(appStore.activeHostScope.installationID, oldInstallationID)
+        let feedbackBeforeFailure = store.operationFeedback
 
         await gate.fail(
             id: session.id,
@@ -1566,6 +1581,7 @@ extension ConversationDataFlowTests {
             store.errorMessage,
             "旧安装身份的失败不能写进当前 Host UI；成功路径同样只在安装身份一致时才提示"
         )
+        XCTAssertEqual(store.operationFeedback, feedbackBeforeFailure)
         // Profile 命名空间没变，乐观状态仍必须回滚到 committed before。
         XCTAssertFalse(store.isSessionArchived(session.id))
         XCTAssertTrue(store.isSessionPinned(session.id))

@@ -531,7 +531,7 @@ extension SessionStore {
         do {
             client = try clientFactory()
         } catch {
-            setSessionArchiveError(archived: shouldArchive, error: error)
+            reportSessionArchiveFailure(archived: shouldArchive, error: error)
             return false
         }
 
@@ -597,7 +597,7 @@ extension SessionStore {
             // 失败提示必须和成功提示走同一条 Host 归属判定：只比 Profile 不够，同一 Profile
             // 重新绑定到另一台安装身份后，旧连接的失败不能写进当前 Host 的错误 UI。
             if canApplySessionArchiveMutation(mutation, key: key) {
-                setSessionArchiveError(archived: shouldArchive, error: error)
+                reportSessionArchiveFailure(archived: shouldArchive, error: error)
             }
             return false
         }
@@ -743,9 +743,15 @@ extension SessionStore {
         sessionListPreferenceStore.save(preferences, profileID: key.profileID)
     }
 
-    private func setSessionArchiveError(archived: Bool, error: Error) {
+    private func reportSessionArchiveFailure(archived: Bool, error: Error) {
+        let failure = UserFacingError(error)
+        if failure.category == .outcomeUnknown {
+            let message = L10n.text(archived ? "ui.archive_outcome_unknown" : "ui.unarchive_outcome_unknown")
+            reportOperationFailure(failure.withMessage(message))
+            return
+        }
         let action = L10n.text(archived ? "ui.archive" : "ui.unarchive")
-        setErrorMessage(for: error) { L10n.format("ui.value_failed_value", action, $0) }
+        reportOperationFailure(failure.withMessage(L10n.format("ui.value_failed_value", action, failure.message)))
     }
 
     func supportsCodexThreadManagement(_ session: AgentSession) -> Bool {
