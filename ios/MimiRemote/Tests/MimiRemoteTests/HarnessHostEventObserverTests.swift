@@ -755,6 +755,49 @@ final class HarnessHostEventObserverTests: XCTestCase {
         XCTAssertEqual(clients.count, 2, "明确禁用的通道回前台时不应重挂")
     }
 
+    func testForegroundRetriesAnInterruptedFirstWorkspaceProbeWithoutReopeningTheTab() async throws {
+        let harness = FakeHarnessSessionClient()
+        let appStore = makeIsolatedAppStoreForHarnessHostEvents { _, _ in harness }
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://initial-workspace-probe.example.invalid", token: "fixture"
+        ))
+        let catalog = MockSessionStoreClient(projects: [], sessions: [])
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { catalog }
+        )
+        let firstProbe = PreparedConnectionGate()
+        var aggregateProbes = 0
+        catalog.runtimeChannelDiagnosticsHandler = {
+            aggregateProbes += 1
+            if aggregateProbes == 1 { await firstProbe.wait() }
+            return [:]
+        }
+        let initialRefresh = Task {
+            await store.refreshAppServerModelOptions(
+                channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown
+            )
+        }
+        await firstProbe.waitUntilStarted()
+        let hostScope = appStore.activeHostScope
+        XCTAssertEqual(harness.startHostEventsCallCount, 0)
+
+        store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        try await appStore.restoreCredentialsForForeground()
+        catalog.runtimeChannelAvailability["deepseek"] = true
+        await store.resumeFromForeground()
+        await waitFor { harness.startHostEventsCallCount == 1 }
+        XCTAssertEqual(appStore.activeHostScope, hostScope)
+        XCTAssertEqual(aggregateProbes, 2, "视图没有重新进入时，前台恢复必须补上被打断的探测")
+        XCTAssertEqual(harness.startHostEventsCallCount, 1)
+
+        await firstProbe.release()
+        await initialRefresh.value
+        XCTAssertTrue(store.isNativeHarnessDirectoryEnabled)
+        XCTAssertEqual(harness.stopHostEventsCallCount, 0, "旧探测迟到的禁用结果不能关闭新订阅")
+    }
+
     /// 缺少会话归属属于宿主通道错误，真实 API 接线必须把失败送到 Store，不能静默停掉审批。
     func testUnattributedHostInteractionSurfacesFailureThroughNativeClient() async throws {
         let fixture = try makeStoreFixture()

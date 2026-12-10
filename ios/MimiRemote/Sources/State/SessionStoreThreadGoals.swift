@@ -121,6 +121,15 @@ extension SessionStore {
         return available
     }
 
+    func retireRuntimeCapabilityRefreshForBackground() {
+        let hostScope = appStore.activeHostScope
+        if appServerModelRefreshLease?.hostScope == hostScope, nativeHarnessHostEventsScope != hostScope {
+            interruptedNativeHarnessProbeScope = hostScope
+        }
+        appServerModelRefreshLease = nil
+        runtimeCapabilityProbeHistory.retire()
+    }
+
     private func beginRuntimeCapabilityProbe(hostScope: HostScope) -> RuntimeCapabilityProbe {
         RuntimeCapabilityProbe(hostScope: hostScope, revision: runtimeCapabilityProbeHistory.begin())
     }
@@ -190,6 +199,9 @@ extension SessionStore {
         if runtimeCapabilityProbeHistory.acceptDiagnostics(probe.revision),
            runtimeChannelDiagnosticsByProvider != diagnostics {
             runtimeChannelDiagnosticsByProvider = diagnostics
+        }
+        if nativeHarnessAvailability != nil, interruptedNativeHarnessProbeScope == probe.hostScope {
+            interruptedNativeHarnessProbeScope = nil
         }
         if nativeHarnessAvailability == true {
             installNativeHarnessHostEvents()

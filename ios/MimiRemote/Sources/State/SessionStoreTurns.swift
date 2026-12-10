@@ -1754,8 +1754,7 @@ extension SessionStore {
         pauseMissingAssistantReplyBackfills()
         stopAllExternalLiveSync()
         isAppInBackground = true
-        appServerModelRefreshLease = nil
-        runtimeCapabilityProbeHistory.retire()
+        retireRuntimeCapabilityRefreshForBackground()
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
         // 全局发现跨页沿用的 cursor 只在签发它的网关连接内有效，回后台随即丢弃 Runtime bundle。
@@ -1845,7 +1844,7 @@ extension SessionStore {
             }
             return
         }
-        restoreNativeHarnessHostEvents()
+        resumeNativeHarnessHostEvents()
         var recoveryHistory: Task<Bool, Never>?
         if let reconnectSessionID, selectedSessionID == reconnectSessionID {
             // 后台挂起前收到最终回答时，turn/completed 可能落在断线窗口。先重启轻量

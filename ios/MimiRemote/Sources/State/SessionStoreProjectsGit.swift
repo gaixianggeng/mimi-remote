@@ -1513,7 +1513,7 @@ extension SessionStore {
             guard ready, isCurrent() else { return }
         }
 
-        restoreNativeHarnessHostEvents()
+        resumeNativeHarnessHostEvents()
         async let verified = verifyRecoveredTailcatRoute(ifNeeded: repairedTailcat)
         await resumeNetworkTraffic(reloadWorkspaceCatalog: repairedTailcat) { isCurrent() }
         await verified

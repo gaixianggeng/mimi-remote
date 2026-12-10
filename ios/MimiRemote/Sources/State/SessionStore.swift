@@ -189,6 +189,7 @@ final class SessionStore: ObservableObject {
     @Published var availableRuntimeProviders: Set<String> = ["codex"]
     var runtimeCapabilityProbeHistory = RuntimeCapabilityProbeHistory()
     var nativeHarnessHostEventsScope: HostScope?
+    var interruptedNativeHarnessProbeScope: HostScope?
     @Published var runtimeChannelDiagnosticsByProvider: [String: RuntimeChannelDiagnostic] = [:]
     var isCodexRuntimeChannelAvailable: Bool { availableRuntimeProviders.contains("codex") }
     var isClaudeRuntimeChannelAvailable: Bool { availableRuntimeProviders.contains("claude") }

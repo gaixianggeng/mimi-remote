@@ -42,6 +42,26 @@ extension SessionStore {
         restoreNativeHarnessHostEvents()
     }
 
+    /// 凭据和线路恢复后继续宿主观察。首次探测被后台撤销时，工作区可能仍然挂载，
+    /// 因此恢复入口主动接力，不等视图再次进入，也不阻塞历史与列表恢复。
+    func resumeNativeHarnessHostEvents() {
+        restoreNativeHarnessHostEvents()
+        let hostScope = appStore.activeHostScope
+        guard interruptedNativeHarnessProbeScope == hostScope else { return }
+        let credentialGeneration = appStore.credentialLifecycleGeneration
+        Task { @MainActor [weak self] in
+            guard let self, !self.isAppInBackground,
+                  self.appStore.activeHostScope == hostScope,
+                  self.appStore.credentialLifecycleGeneration == credentialGeneration,
+                  self.interruptedNativeHarnessProbeScope == hostScope else { return }
+            self.interruptedNativeHarnessProbeScope = nil
+            await self.refreshAppServerModelOptions(
+                expectedHostScope: hostScope,
+                channelCapabilityCooldown: Self.runtimeChannelCapabilityRefreshCooldown
+            )
+        }
+    }
+
     func restoreNativeHarnessHostEvents() {
         let hostScope = appStore.activeHostScope
         guard nativeHarnessHostEventsScope == hostScope, isNativeHarnessDirectoryEnabled,
