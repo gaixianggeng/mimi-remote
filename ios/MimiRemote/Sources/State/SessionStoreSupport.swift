@@ -216,15 +216,6 @@ struct SessionListFirstPageInFlight {
     var fillsPresentationWindow: Bool = true
 }
 
-@MainActor
-final class SessionListFirstPageTraversalControl {
-    private(set) var shouldContinue = true
-
-    func stopAfterCurrentPage() {
-        shouldContinue = false
-    }
-}
-
 struct SessionListFirstPageCacheEntry {
     let page: SessionsPage
     let loadedAt: Date

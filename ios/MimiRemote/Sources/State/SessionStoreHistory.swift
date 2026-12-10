@@ -2209,12 +2209,14 @@ extension SessionStore {
         client fixedClient: (any SessionStoreAPIClient)? = nil,
         hostScope expectedHostScope: HostScope? = nil,
         runtimeProvider requestedRuntimeProvider: String? = nil,
-        fillsPresentationWindow: Bool? = nil
+        fillsPresentationWindow: Bool? = nil,
+        isRequestCurrent: (() -> Bool)? = nil
     ) async throws -> SessionListFirstPageResult {
         let effectiveFillsPresentationWindow = fillsPresentationWindow ?? (consistency == .authoritative)
         let requestStartedAt = sessionListNow()
         let hostScope = expectedHostScope ?? appStore.activeHostScope
-        guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope) else {
+        guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
+              isRequestCurrent?() != false else {
             throw CancellationError()
         }
         let client = try fixedClient ?? clientFactory()
@@ -2264,16 +2266,18 @@ extension SessionStore {
             cursor: requestedCursor
         )
         while true {
+            guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
+                  !Task.isCancelled,
+                  isRequestCurrent?() != false else {
+                throw CancellationError()
+            }
             // 手动刷新可以绕过短缓存，但同一时刻仍必须等待已存在的共享请求。
             if let inFlight = sessionListFirstPageInFlightByKey[key] {
-                if effectiveFillsPresentationWindow && !inFlight.fillsPresentationWindow {
-                    // 单页预算请求不能替代完整展示窗补齐；先排空同工作区在途请求，避免 -32080 并发冲突。
+                if !inFlight.traversalControl.shouldContinue
+                    || (effectiveFillsPresentationWindow && !inFlight.fillsPresentationWindow) {
+                    // 先排空已撤销或覆盖不足的请求，再启动新首屏，避免同一工作区并发触发 -32080。
                     _ = try? await inFlight.task.value
                     retireSessionListFirstPageInFlight(key: key, id: inFlight.id)
-                    guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
-                          !Task.isCancelled else {
-                        throw CancellationError()
-                    }
                     continue
                 }
                 // 在真正加入共享请求时即记录复用，确保共享请求失败、限流或取消时仍能准确对账。
@@ -2282,6 +2286,7 @@ extension SessionStore {
                     runtime: key.runtimeProvider,
                     delivery: .sharedInFlight
                 )
+                inFlight.traversalControl.addConsumer(isRequestCurrent)
                 let page = try await inFlight.task.value
                 SessionListDiagnostics.completed(
                     source: source,
@@ -2373,7 +2378,7 @@ extension SessionStore {
 
             // 会话库只需要 8 条时，可以复用同工作区正在执行的 20 条请求；反向复用会缩短主列表，不能做。
             // 后台快速刷新也可以等待更强的权威请求；权威刷新不能复用快速索引结果，否则会重新引入漏会话问题。
-            if let largerInFlight = sessionListFirstPageInFlightByKey.first(where: { entry in
+            if let (largerKey, largerInFlight) = sessionListFirstPageInFlightByKey.first(where: { entry in
                 matchesCurrentWorkspace(entry.key)
                     && entry.key.runtimeProvider == key.runtimeProvider
                     && entry.key.cursor == key.cursor
@@ -2383,13 +2388,19 @@ extension SessionStore {
                     )
                     && entry.key.limit >= key.limit
                     && (!effectiveFillsPresentationWindow || entry.value.fillsPresentationWindow)
-            })?.value {
+            }) {
+                if !largerInFlight.traversalControl.shouldContinue {
+                    _ = try? await largerInFlight.task.value
+                    retireSessionListFirstPageInFlight(key: largerKey, id: largerInFlight.id)
+                    continue
+                }
                 // 在真正加入更强共享请求时即记录复用，不因后续失败、限流或取消而丢失复用计数。
                 WorkspaceSwipeSignpost.recordRefreshDelivery(
                     workspaceID: workspace.id,
                     runtime: key.runtimeProvider,
                     delivery: .largerInFlight
                 )
+                largerInFlight.traversalControl.addConsumer(isRequestCurrent)
                 let page = try await largerInFlight.task.value
                 SessionListDiagnostics.completed(
                     source: source,
@@ -2470,7 +2481,8 @@ extension SessionStore {
             // 冷启动或精确刷新等待窗口并继续请求，保证首屏最终自动恢复。
             await sessionListSleep(cooldownDelay)
             guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
-                  !Task.isCancelled else {
+                  !Task.isCancelled,
+                  isRequestCurrent?() != false else {
                 throw CancellationError()
             }
         }
@@ -2493,7 +2505,7 @@ extension SessionStore {
                 )
             ] = requestLineage
         }
-        let traversalControl = SessionListFirstPageTraversalControl()
+        let traversalControl = SessionListFirstPageTraversalControl(isRequestCurrent: isRequestCurrent)
         let firstPageRPCContext = WorkspaceSwipeSignpost.derivedRPCContext(
             workspaceID: workspace.id,
             runtime: runtimeProvider,
@@ -2539,7 +2551,8 @@ extension SessionStore {
             let page = try await task.value
             retireSessionListFirstPageInFlight(key: key, id: requestID)
             guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
-                  !Task.isCancelled else {
+                  !Task.isCancelled,
+                  traversalControl.shouldContinue else {
                 throw CancellationError()
             }
             if key.cursor == nil,

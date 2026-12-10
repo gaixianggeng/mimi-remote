@@ -1272,6 +1272,7 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         let slotA = coordinator.observationSlot(for: keyA)
         let slotB = coordinator.observationSlot(for: keyB)
 
+        store.archivedSessionIDs = [lateSessionA.id]
         let refreshATask = Task { @MainActor in
             await coordinator.refresh(project: projectA, key: keyA, sessionStore: store, reason: .swipe)
         }
@@ -1280,9 +1281,8 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         let revisionBeforeCancelA = slotA.revision
         let revisionBeforeCancelB = slotB.revision
 
-        // 切页到 ws-b：撤销 ws-a 在途刷新提交权、通知 ws-a 退出 loading（不波及 ws-b）并取消任务。
+        // 切页到 ws-b：撤销 ws-a 在途刷新提交权，旧手动任务仍可收到迟到响应。
         coordinator.cancelActiveRefresh(forWorkspaceID: projectA.id)
-        refreshATask.cancel()
         XCTAssertNotEqual(coordinator.loadState(for: keyA), .loading)
         XCTAssertGreaterThan(slotA.revision, revisionBeforeCancelA, "撤销 ws-a 刷新应推进本页观察槽修订")
         XCTAssertEqual(slotB.revision, revisionBeforeCancelB, "撤销 ws-a 刷新不得波及非目标页 ws-b 观察槽")
@@ -1290,6 +1290,8 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         // 放行 ws-a 迟到响应：不得写回 ws-a 槽位造成闪现。
         await gate.release()
         await refreshATask.value
+        XCTAssertTrue(store.archivedSessionIDs.contains(lateSessionA.id), "Orphaned Codex transport must not reconcile archives")
+        XCTAssertNil(store.sessionsByID[lateSessionA.id])
         XCTAssertFalse(coordinator.hasLoadedFirstPage(for: keyA), "被切页取消的上一页迟到结果不得落盘")
         XCTAssertTrue(
             coordinator.projection(for: keyA, sessionStore: store).visibleSessions.isEmpty,
@@ -1304,26 +1306,233 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
             ["fresh-b"]
         )
     }
+
+    @MainActor
+    func testScopedFirstPageTraversalContinuesForCurrentSharedConsumer() {
+        var ownerIsCurrent = true
+        var sharedConsumerIsCurrent = true
+        let traversal = SessionListFirstPageTraversalControl { ownerIsCurrent }
+        traversal.addConsumer { sharedConsumerIsCurrent }
+        XCTAssertTrue(traversal.shouldContinue)
+        ownerIsCurrent = false
+        XCTAssertTrue(traversal.shouldContinue)
+        sharedConsumerIsCurrent = false
+        XCTAssertFalse(traversal.shouldContinue)
+
+        traversal.addConsumer(nil)
+        XCTAssertTrue(traversal.shouldContinue)
+        traversal.stopAfterCurrentPage()
+        XCTAssertFalse(traversal.shouldContinue)
+    }
+
+    @MainActor
+    func testReselectingWorkspaceResumesThirdRuntimeAfterEmptyFirstWave() async {
+        let projectA = AgentProject(id: "ws-a", name: "Alpha", path: "/workspace/alpha")
+        let projectB = AgentProject(id: "ws-b", name: "Beta", path: "/workspace/beta")
+        let heldAgyRequest = expectation(description: "Alpha's third runtime entered transport")
+        let duplicateAgyRequest = expectation(description: "No duplicate AGY RPC before the previous transport settles")
+        duplicateAgyRequest.isInverted = true
+        let gate = AsyncReleaseGate()
+        let requests = MergedRuntimeRequests()
+        let stalePage = mergedResumePage(project: projectA, sessionID: "stale-agy")
+        let resumedPage = mergedResumePage(project: projectA, sessionID: "resumed-agy")
+        let emptyPage = SessionsPage(sessions: [], nextCursor: nil, hasMore: false)
+        let client = AsyncMergedCoordinatorTestClient(projects: [projectA, projectB]) { workspace, runtime, _ in
+            let attempt = await requests.record(workspaceID: workspace.id, runtime: runtime)
+            guard workspace.id == projectA.id, runtime == "agy" else { return .success(emptyPage) }
+            if attempt == 1 {
+                heldAgyRequest.fulfill()
+                do {
+                    try await gate.waitForGatewayReply()
+                    return .success(stalePage)
+                } catch {
+                    return .failure(error)
+                }
+            }
+            if await gate.isReleased == false {
+                duplicateAgyRequest.fulfill()
+                return .failure(AgentAPIError.invalidResponse)
+            }
+            return .success(resumedPage)
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [projectA, projectB]
+        store.availableRuntimeProviders = ["codex", "claude", "agy"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let keyA = mergedResumeKey(project: projectA, hostScope: appStore.activeHostScope)
+        let keyB = mergedResumeKey(project: projectB, hostScope: appStore.activeHostScope)
+
+        let inFlightA = Task { @MainActor in
+            await coordinator.refresh(project: projectA, key: keyA, sessionStore: store, resumingMissingFirstPages: true)
+        }
+        await fulfillment(of: [heldAgyRequest], timeout: 2.0)
+        XCTAssertTrue(coordinator.hasLoadedFirstPage(for: keyA))
+        XCTAssertFalse(coordinator.needsInitialPages(for: keyA), "The selected task still owns the third runtime")
+        XCTAssertTrue(coordinator.projection(for: keyA, sessionStore: store).visibleSessions.isEmpty)
+        let requestsBeforeLeaving = await requests.runtimes(for: projectA.id)
+        XCTAssertEqual(Set(requestsBeforeLeaving.prefix(2)), ["codex", "claude"])
+        XCTAssertEqual(requestsBeforeLeaving.last, "agy")
+
+        coordinator.cancelActiveRefresh(forWorkspaceID: projectA.id)
+        inFlightA.cancel()
+        await coordinator.refresh(project: projectB, key: keyB, sessionStore: store, resumingMissingFirstPages: true)
+        coordinator.cancelActiveRefresh(forWorkspaceID: projectB.id)
+        XCTAssertTrue(coordinator.needsInitialPages(for: keyA))
+        let resumedA = Task { @MainActor in
+            await coordinator.refresh(project: projectA, key: keyA, sessionStore: store, resumingMissingFirstPages: true)
+        }
+        await fulfillment(of: [duplicateAgyRequest], timeout: 0.15)
+        XCTAssertEqual(coordinator.loadState(for: keyA), .loading)
+
+        // 页面已取消，网关仍占用同一请求指纹。实际响应回来后才准许再次请求，且旧结果不能写入 Store。
+        await gate.release()
+        await inFlightA.value
+        await resumedA.value
+        let localWaitWasCancelled = await gate.localWaitWasCancelled
+        XCTAssertFalse(localWaitWasCancelled, "Cancelling the page must not cancel its admitted transport waiter")
+        XCTAssertFalse(coordinator.needsInitialPages(for: keyA))
+        XCTAssertNil(store.sessionsByID["stale-agy"])
+        XCTAssertEqual(coordinator.projection(for: keyA, sessionStore: store).visibleSessions.map(\.id), ["resumed-agy"])
+        let finalRequests = await requests.runtimes(for: projectA.id)
+        XCTAssertEqual(finalRequests, requestsBeforeLeaving + ["agy"], "Returning must preserve both completed streams")
+    }
+
+    @MainActor
+    func testSwitchingWorkspacesDuringManualRefreshRestoresPreviousStreamImmediately() async {
+        let project = AgentProject(id: "ws-manual", name: "Manual", path: "/workspace/manual")
+        let refreshReachedAgy = expectation(description: "Manual refresh reached the third runtime")
+        let gate = AsyncReleaseGate()
+        let requests = MergedRuntimeRequests()
+        let previousPage = mergedResumePage(project: project, sessionID: "previous-agy")
+        let cancelledPage = mergedResumePage(project: project, sessionID: "cancelled-agy")
+        let emptyPage = SessionsPage(sessions: [], nextCursor: nil, hasMore: false)
+        let client = AsyncMergedCoordinatorTestClient(projects: [project]) { workspace, runtime, _ in
+            let attempt = await requests.record(workspaceID: workspace.id, runtime: runtime)
+            guard runtime == "agy" else { return .success(emptyPage) }
+            if attempt == 1 { return .success(previousPage) }
+            if attempt == 2 {
+                refreshReachedAgy.fulfill()
+                await gate.wait()
+            }
+            return .success(cancelledPage)
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex", "claude", "agy"]
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = mergedResumeKey(project: project, hostScope: appStore.activeHostScope)
+        await coordinator.refresh(project: project, key: key, sessionStore: store)
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["previous-agy"])
+
+        let manualRefresh = Task { @MainActor in
+            await coordinator.refresh(project: project, key: key, sessionStore: store, restartFromFirst: true, reason: .manual)
+        }
+        await fulfillment(of: [refreshReachedAgy], timeout: 2.0)
+        XCTAssertTrue(coordinator.projection(for: key, sessionStore: store).visibleSessions.isEmpty)
+
+        coordinator.cancelActiveRefresh(for: key)
+        XCTAssertEqual(coordinator.loadState(for: key), .loaded)
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["previous-agy"])
+        XCTAssertFalse(coordinator.needsInitialPages(for: key))
+        await coordinator.refresh(project: project, key: key, sessionStore: store, resumingMissingFirstPages: true)
+        await gate.release()
+        await manualRefresh.value
+
+        XCTAssertNil(store.sessionsByID["cancelled-agy"])
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["previous-agy"])
+        let finalRequests = await requests.runtimes(for: project.id)
+        XCTAssertEqual(finalRequests.filter { $0 == "agy" }.count, 2, "A restored stream must not fetch again on return")
+    }
+
+    private func mergedResumeKey(project: AgentProject, hostScope: HostScope) -> WorkspaceMergedPresentationKey {
+        WorkspaceMergedPresentationKey(
+            hostScope: hostScope,
+            workspaceID: project.id,
+            workspacePath: project.path,
+            enabledRuntimes: [.codex, .claude, .agy]
+        )
+    }
+
+    private func mergedResumePage(project: AgentProject, sessionID: String) -> SessionsPage {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let session = AgentSession(
+            id: sessionID, projectID: project.id, project: project.name, dir: project.path,
+            title: sessionID, status: SessionStatus.completed.rawValue,
+            source: "agy", runtimeProvider: "agy", resumeID: sessionID,
+            createdAt: date, updatedAt: date
+        )
+        return SessionsPage(
+            sessions: [session], nextCursor: nil, hasMore: false,
+            rawSortEvidenceBySessionID: [sessionID: .epochMs(1_700_000_000_000)]
+        )
+    }
+}
+
+private actor MergedRuntimeRequests {
+    private var requestsByWorkspace: [String: [String]] = [:]
+
+    func record(workspaceID: String, runtime: String) -> Int {
+        requestsByWorkspace[workspaceID, default: []].append(runtime)
+        return runtimes(for: workspaceID).filter { $0 == runtime }.count
+    }
+
+    func runtimes(for workspaceID: String) -> [String] {
+        requestsByWorkspace[workspaceID, default: []]
+    }
 }
 
 private actor AsyncReleaseGate {
-    private var released = false
+    private(set) var isReleased = false
+    private(set) var localWaitWasCancelled = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var gatewayReplyWaiter: CheckedContinuation<Void, Error>?
 
     func wait() async {
-        guard !released else { return }
+        guard !isReleased else { return }
         await withCheckedContinuation { continuation in
             waiters.append(continuation)
         }
     }
 
+    // 网关请求本身仍在途，取消移动端等待者时 transport 会立即返回 CancellationError。
+    func waitForGatewayReply() async throws {
+        try await withTaskCancellationHandler {
+            guard !isReleased else { return }
+            try await withCheckedThrowingContinuation { continuation in
+                gatewayReplyWaiter = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelGatewayReplyWaiter() }
+        }
+    }
+
+    private func cancelGatewayReplyWaiter() {
+        localWaitWasCancelled = true
+        gatewayReplyWaiter?.resume(throwing: CancellationError())
+        gatewayReplyWaiter = nil
+    }
+
     func release() {
-        released = true
+        isReleased = true
         let pending = waiters
         waiters.removeAll()
         for waiter in pending {
             waiter.resume()
         }
+        gatewayReplyWaiter?.resume()
+        gatewayReplyWaiter = nil
     }
 }
 
