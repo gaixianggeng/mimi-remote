@@ -25,6 +25,10 @@ struct UnifiedWorkbenchShell: View {
     @State var settingsModalHasCompactWidth: Bool?
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @SceneStorage("workbench.floatingSidebarVisible") private var storedFloatingSidebarVisible = true
+    /// 仅供升级后首启一次性读取旧版 `@SceneStorage` 值并迁移至 `compactSelectedTabStorage`；
+    /// 运行期永不回写，也不在 `body` 读取，避免切 Tab 触发第二轮 Shell 失效。
+    @SceneStorage(CompactSelectedTabPersistenceBox.defaultStorageKey)
+    private var legacySceneStoredCompactTabRawValue = ""
     @State var compactSelectedTabStorage = CompactSelectedTabPersistenceBox()
     @State private var floatingSidebarPresentation = FloatingSidebarPresentationState()
     @State private var floatingSidebarRenderedProgress = FloatingSidebarRenderedProgressTracker(
@@ -1635,7 +1639,9 @@ struct UnifiedWorkbenchShell: View {
         restoresCompactTab: Bool = false
     ) {
         let preferredCompactTab = restoresCompactTab && layout.usesPhoneIntegratedBottomChrome
-            ? compactSelectedTabStorage.restoredTab()
+            ? compactSelectedTabStorage.restoredTab(
+                legacyRawValue: legacySceneStoredCompactTabRawValue
+            )
             : nil
         applyNavigation(
             .synchronize(restorationRoute, preferredCompactTab: preferredCompactTab),

@@ -382,6 +382,44 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertNil(CompactSelectedTabPersistenceBox(defaults: defaults).restoredTab())
     }
 
+    func testCompactSelectedTabPersistenceBoxMigratesLegacySceneValueOnceWithoutOverridingDefaults() throws {
+        let suiteName = "WorkbenchLayoutModeCommitTests.tabLegacyMigration.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 无效旧值不得写入 UserDefaults。
+        let invalidBox = CompactSelectedTabPersistenceBox(defaults: defaults)
+        XCTAssertNil(invalidBox.restoredTab(legacyRawValue: "unknown-tab"))
+        XCTAssertNil(defaults.string(forKey: CompactSelectedTabPersistenceBox.defaultStorageKey))
+
+        // 升级首启：UserDefaults 为空时迁移旧版 @SceneStorage 值（例如停留在「设备」覆盖后台会话）。
+        let upgradeBox = CompactSelectedTabPersistenceBox(defaults: defaults)
+        let migratedTab = upgradeBox.restoredTab(legacyRawValue: CompactWorkbenchTab.devices.rawValue)
+        XCTAssertEqual(migratedTab, .devices)
+        XCTAssertEqual(
+            defaults.string(forKey: CompactSelectedTabPersistenceBox.defaultStorageKey),
+            CompactWorkbenchTab.devices.rawValue
+        )
+
+        var navigationState = WorkbenchNavigationState()
+        navigationState.reduce(
+            .synchronize(.session(id: "s-1", source: .sessions), preferredCompactTab: migratedTab),
+            usesCompactNavigation: true,
+            selectedSessionID: "s-1",
+            usesPhoneIntegratedBottomChrome: true
+        )
+        XCTAssertEqual(navigationState.compactSelectedTab, .devices)
+        XCTAssertEqual(navigationState.route, .session(id: "s-1", source: .sessions))
+
+        // 用户切换到工作区后再次重启：即使旧版 @SceneStorage 仍残留 "devices"，新存储必须优先。
+        upgradeBox.record(.workspaces)
+        let relaunchedBox = CompactSelectedTabPersistenceBox(defaults: defaults)
+        XCTAssertEqual(
+            relaunchedBox.restoredTab(legacyRawValue: CompactWorkbenchTab.devices.rawValue),
+            .workspaces
+        )
+    }
+
     func testCompactTabInteractiveSwitchTriggersSingleShellBodyPassWithoutSecondPersistenceInvalidation() throws {
         let suiteName = "WorkbenchLayoutModeCommitTests.tabSinglePass.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

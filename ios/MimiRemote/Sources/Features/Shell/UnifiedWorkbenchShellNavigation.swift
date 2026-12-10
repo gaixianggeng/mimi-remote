@@ -718,7 +718,7 @@ struct NavigationInteractivePopEnabler: UIViewControllerRepresentable {
 /// 驱动第二轮 `UnifiedWorkbenchShell.body` 全树失效。
 @MainActor
 final class CompactSelectedTabPersistenceBox {
-    static let defaultStorageKey = "workbench.compactSelectedTab.v1"
+    nonisolated static let defaultStorageKey = "workbench.compactSelectedTab.v1"
 
     private let defaults: UserDefaults
     private let storageKey: String
@@ -733,9 +733,19 @@ final class CompactSelectedTabPersistenceBox {
         self.storageKey = storageKey
     }
 
-    func restoredTab() -> CompactWorkbenchTab? {
+    func restoredTab(legacyRawValue: String? = nil) -> CompactWorkbenchTab? {
         if !hasLoaded {
-            cachedRawValue = defaults.string(forKey: storageKey)
+            if let stored = defaults.string(forKey: storageKey),
+               let storedTab = CompactWorkbenchTab(rawValue: stored) {
+                cachedRawValue = storedTab.rawValue
+            } else if let legacyRawValue,
+                      let legacyTab = CompactWorkbenchTab(rawValue: legacyRawValue) {
+                // 升级后首启一次性迁移旧版 @SceneStorage 值到 UserDefaults；后续切换只写 UserDefaults。
+                cachedRawValue = legacyTab.rawValue
+                defaults.set(legacyTab.rawValue, forKey: storageKey)
+            } else {
+                cachedRawValue = nil
+            }
             hasLoaded = true
         }
         guard let cachedRawValue, !cachedRawValue.isEmpty else {
