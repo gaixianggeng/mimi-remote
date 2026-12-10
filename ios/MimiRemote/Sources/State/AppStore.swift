@@ -369,11 +369,11 @@ final class AppStore: ObservableObject {
         if debugLaunchConfiguration.restoreStoreScreenshotCredentials(token: &token, isCredentialMemorySuspended: &isCredentialMemorySuspended, connectionStatus: &connectionStatus, lastError: &lastError) { return }
 #endif
         try Task.checkCancellation()
-        let lifecycleGeneration = expectedLifecycleGeneration ?? credentialLifecycleGeneration
-        guard credentialLifecycleGeneration == lifecycleGeneration else { throw CancellationError() }
+        let scope = ForegroundCredentialRestoreScope(self, expectedLifecycleGeneration: expectedLifecycleGeneration)
+        guard scope.isCurrent(self) else { throw CancellationError() }
         let suspensionTask = credentialSuspensionTask
         await suspensionTask?.value
-        guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration else { throw CancellationError() }
+        guard !Task.isCancelled, scope.isCurrent(self) else { throw CancellationError() }
         credentialSuspensionTask = nil
         guard let profileID = activeConnectionProfileID,
               connectionProfiles.contains(where: { $0.id == profileID }) else {
@@ -383,8 +383,7 @@ final class AppStore: ObservableObject {
             }
             do {
                 let restoredLegacyToken = try await credentialVault.legacyToken()
-                guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration,
-                      connectionProfiles.isEmpty else {
+                guard !Task.isCancelled, scope.isCurrent(self), connectionProfiles.isEmpty else {
                     throw CancellationError()
                 }
                 let trimmedLegacy = restoredLegacyToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -395,11 +394,11 @@ final class AppStore: ObservableObject {
                 hasPendingKeychainRecovery = false
                 isCredentialMemorySuspended = false
             } catch {
-                if !(error is CancellationError), credentialLifecycleGeneration == lifecycleGeneration {
-                    isCredentialMemorySuspended = false
-                    if (error as? TokenStoreError)?.isMissingEntitlement == true {
-                        hasPendingKeychainRecovery = false
-                    }
+                let disposition = scope.failureDisposition(error, for: self)
+                guard disposition != .cancelled else { throw CancellationError() }
+                isCredentialMemorySuspended = false
+                if disposition == .deferred || (error as? TokenStoreError)?.isMissingEntitlement == true {
+                    hasPendingKeychainRecovery = disposition == .deferred
                 }
                 throw error
             }
@@ -411,20 +410,18 @@ final class AppStore: ObservableObject {
                 throw ConnectionProfileError.missingToken
             }
             // await 期间若再次进入后台、取消恢复或切换连接，旧 Token 不得重新出现在内存中。
-            guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration,
-                  activeConnectionProfileID == profileID else {
+            guard !Task.isCancelled, scope.isCurrent(self) else {
                 throw CancellationError()
             }
             token = restoredToken
             hasPendingKeychainRecovery = false
             isCredentialMemorySuspended = false
         } catch {
-            // 真正的凭据读取失败仍应退出工作台；取消或新的后台代次继续保留挂起状态。
-            if !(error is CancellationError), credentialLifecycleGeneration == lifecycleGeneration {
-                isCredentialMemorySuspended = false
-                if (error as? TokenStoreError)?.isMissingEntitlement != true {
-                    hasPendingKeychainRecovery = true
-                }
+            // 已退役的恢复保留挂起状态。仍在前台的读取取消保留重试入口，让用户可以换电脑。
+            guard scope.failureDisposition(error, for: self) != .cancelled else { throw CancellationError() }
+            isCredentialMemorySuspended = false
+            if (error as? TokenStoreError)?.isMissingEntitlement != true {
+                hasPendingKeychainRecovery = true
             }
             throw error
         }

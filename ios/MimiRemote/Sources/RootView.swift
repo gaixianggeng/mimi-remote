@@ -24,17 +24,36 @@ enum ForegroundResumeLifecycleAction: Equatable {
     @MainActor
     static func restoreForegroundCredentials(
         appStore: AppStore,
-        expectedLifecycleGeneration: UInt64,
+        scope: ForegroundCredentialRestoreScope,
         reconcileNotifications: @MainActor () async -> Void
     ) async throws {
         await reconcileNotifications()
-        guard !Task.isCancelled,
-              appStore.credentialLifecycleGeneration == expectedLifecycleGeneration else {
+        guard !Task.isCancelled, scope.isCurrent(appStore) else {
             throw CancellationError()
         }
         try await appStore.restoreCredentialsForForeground(
-            expectedLifecycleGeneration: expectedLifecycleGeneration
+            expectedLifecycleGeneration: scope.credentialLifecycleGeneration
         )
+    }
+
+    @MainActor
+    static func settleCredentialRestoreFailure(
+        _ error: Error,
+        appStore: AppStore,
+        sessionStore: SessionStore,
+        scope: ForegroundCredentialRestoreScope
+    ) async -> ForegroundResumeOutcome {
+        let disposition = scope.failureDisposition(error, for: appStore)
+        guard disposition != .cancelled else { return .cancelled }
+        if disposition == .failed {
+            appStore.connectionStatus = .failed(error.localizedDescription)
+            appStore.lastError = error.localizedDescription
+        } else if appStore.connectionStatus.isConnected {
+            appStore.connectionStatus = .idle
+        }
+        // 用户取消凭据读取时先恢复本地操作，下次可以重试或换电脑；通知继续等待凭据。
+        await sessionStore.resumeFromForeground(resumesRemoteWork: disposition == .failed)
+        return scope.isCurrent(appStore) ? .credentialsUnavailable : .cancelled
     }
 }
 
@@ -336,7 +355,7 @@ struct RootView: View {
             AppDiagnosticsSettingsController.shared.refreshForForeground()
             let shouldRecoverTailcat = needsTailcatRecoveryAfterBackground
             let generation = foregroundResume.begin()
-            let credentialGeneration = appStore.credentialLifecycleGeneration
+            let credentialScope = ForegroundCredentialRestoreScope(appStore)
             foregroundResumeTask = Task {
                 var outcome = ForegroundResumeOutcome.cancelled
                 // 无论怎么结束都要清掉进行中标记，否则通知闸门永远不开；
@@ -353,7 +372,7 @@ struct RootView: View {
                 }
                 outcome = await performForegroundResume(
                     recoverTailcat: shouldRecoverTailcat,
-                    credentialLifecycleGeneration: credentialGeneration
+                    credentialScope: credentialScope
                 )
             }
         }
@@ -512,27 +531,21 @@ struct RootView: View {
     /// 前台恢复链路本体。每一步失败都要返回明确结论，而不是提前 return 让调用方猜。
     private func performForegroundResume(
         recoverTailcat: Bool,
-        credentialLifecycleGeneration: UInt64
+        credentialScope: ForegroundCredentialRestoreScope
     ) async -> ForegroundResumeOutcome {
         do {
             try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
                 appStore: appStore,
-                expectedLifecycleGeneration: credentialLifecycleGeneration
+                scope: credentialScope
             ) {
                 await lockScreenApprovalStore.reconcileDeliveredNotifications()
             }
-        } catch is CancellationError {
-            // 真取消，或凭据代次/活动档案在等待期间已变：由最新的生命周期操作接管。
-            return .cancelled
         } catch {
-            appStore.connectionStatus = .failed(error.localizedDescription)
-            appStore.lastError = error.localizedDescription
-            // Store 仍要离开后台态，否则提醒清理和后续重连会一直停在挂起状态；
-            // 它内部会因为没有凭据而不发任何请求。
-            await sessionStore.resumeFromForeground()
-            return .credentialsUnavailable
+            return await ForegroundResumeLifecycleAction.settleCredentialRestoreFailure(
+                error, appStore: appStore, sessionStore: sessionStore, scope: credentialScope
+            )
         }
-        guard !Task.isCancelled else { return .cancelled }
+        guard !Task.isCancelled, credentialScope.isCurrent(appStore) else { return .cancelled }
         if appStore.hasNoConfiguredHost {
             await sessionStore.resumeFromForeground()
             return .completed

@@ -1809,7 +1809,8 @@ extension SessionStore {
 
     func resumeFromForeground(
         failedTailcatPathGeneration: Int? = nil,
-        preparesForegroundRuntime: Bool = false
+        preparesForegroundRuntime: Bool = false,
+        resumesRemoteWork: Bool = true
     ) async {
 #if DEBUG
         guard !isDebugWorkbenchUISeedActive else {
@@ -1819,12 +1820,13 @@ extension SessionStore {
         guard !Task.isCancelled else { return }
         isAppInBackground = false
         notifyForegroundResumed()
+        // 不用常驻 timer：App 每次回前台同步清理已触发提醒，离线或未配置时也能保持本地状态准确。
+        reloadSessionReminders()
+        guard resumesRemoteWork else { return }
         defer {
             resumeMissingAssistantReplyBackfillIfNeeded()
             reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
         }
-        // 不用常驻 timer：App 每次回前台同步清理已触发提醒，离线或未配置时也能保持本地状态准确。
-        reloadSessionReminders()
         guard appStore.isConfigured else {
             return
         }
