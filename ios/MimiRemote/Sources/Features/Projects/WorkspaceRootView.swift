@@ -466,15 +466,16 @@ struct WorkspaceRootView: View {
             } ?? false,
             hasNoConfiguredHost: isInNoHostEmptyState
         )
-        let selectedMergedKey = browseScope.isAll && !appStore.isCredentialMemorySuspended
+        let selectedMergedKey = browseScope.isAll
             ? gatedSelectedProject.map(workspaceMergedPresentationKey(for:))
             : nil
         let mergedRefreshScope = WorkspaceMergedSessionRefreshScope(
             key: selectedMergedKey,
+            sessionStore: sessionStore,
             hasNoConfiguredHost: isInNoHostEmptyState
         )
         let mergedAvailabilityReconcileScope = WorkspaceMergedAvailabilityReconcileScope(
-            key: selectedMergedKey,
+            key: mergedRefreshScope.key,
             availableRuntimeProviders: sessionStore.availableRuntimeProviders,
             hasNoConfiguredHost: isInNoHostEmptyState
         )
