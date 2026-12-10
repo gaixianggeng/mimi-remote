@@ -463,46 +463,6 @@ final class ThreadSearchResponseGate {
     }
 }
 
-final class SessionResponseGate {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<SessionResponse, Error>?
-    private var requestWaiters: [CheckedContinuation<Void, Never>] = []
-
-    func response() async throws -> SessionResponse {
-        try await withCheckedThrowingContinuation { continuation in
-            let waiters = lock.withLock {
-                self.continuation = continuation
-                let waiters = requestWaiters
-                requestWaiters.removeAll()
-                return waiters
-            }
-            waiters.forEach { $0.resume() }
-        }
-    }
-
-    func waitUntilRequested() async {
-        await withCheckedContinuation { continuation in
-            let shouldResume = lock.withLock {
-                guard self.continuation == nil else { return true }
-                requestWaiters.append(continuation)
-                return false
-            }
-            if shouldResume {
-                continuation.resume()
-            }
-        }
-    }
-
-    func resolve(_ response: SessionResponse) {
-        let continuation = lock.withLock {
-            let continuation = self.continuation
-            self.continuation = nil
-            return continuation
-        }
-        continuation?.resume(returning: response)
-    }
-}
-
 final class MockSessionStoreClient: SessionStoreAPIClient {
     private let requestLogLock = NSLock()
     private var requestedProjectIDsStorage: [String?] = []
@@ -2108,16 +2068,6 @@ final class OrderedHistoryPageClient: SessionStoreAPIClient {
         itemRequestCountWaiters = pending
         return ready
     }
-}
-
-func queryValue(_ name: String, in url: URL?) -> String? {
-    guard let url else {
-        return nil
-    }
-    return URLComponents(url: url, resolvingAgainstBaseURL: false)?
-        .queryItems?
-        .first { $0.name == name }?
-        .value
 }
 
 func payloadContainsInlineImage(_ payload: CodexAppServerTurnPayload?) -> Bool {

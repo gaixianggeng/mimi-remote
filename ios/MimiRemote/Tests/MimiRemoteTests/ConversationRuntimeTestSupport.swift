@@ -197,10 +197,6 @@ final class CredentialRejectingCodexAppServerTransport: CodexAppServerTransport 
     func close() async {}
 }
 
-func occurrenceCount(of needle: String, in haystack: String) -> Int {
-    haystack.components(separatedBy: needle).count - 1
-}
-
 final class FakeCodexAppServerTransport: CodexAppServerTransport {
     private let sentStore = FakeCodexAppServerSentStore()
     private let lifecycleStore = FakeCodexAppServerLifecycleStore()
