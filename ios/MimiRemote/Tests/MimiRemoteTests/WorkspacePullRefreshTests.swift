@@ -132,19 +132,45 @@ final class WorkspacePullRefreshTests: XCTestCase {
         //    切工作区、切 Host 或目录变化失效后重新定位。
         XCTAssertTrue(coordinator.shouldPositionPager(hostScope: hostA, workspaceID: "ws-1"))
         XCTAssertFalse(coordinator.shouldPositionPager(hostScope: hostA, workspaceID: "ws-1"))
-        XCTAssertTrue(coordinator.shouldPositionStrip(hostScope: hostA, workspaceID: "ws-1"))
-        XCTAssertFalse(coordinator.shouldPositionStrip(hostScope: hostA, workspaceID: "ws-1"))
 
-        coordinator.recordPositionedSelection(hostScope: hostA, workspaceID: "ws-2")
+        coordinator.recordPositionedPagerSelection(hostScope: hostA, workspaceID: "ws-2")
         XCTAssertFalse(coordinator.shouldPositionPager(hostScope: hostA, workspaceID: "ws-2"))
-        XCTAssertFalse(coordinator.shouldPositionStrip(hostScope: hostA, workspaceID: "ws-2"))
 
         XCTAssertTrue(coordinator.shouldPositionPager(hostScope: hostB, workspaceID: "ws-2"))
-        XCTAssertTrue(coordinator.shouldPositionStrip(hostScope: hostB, workspaceID: "ws-2"))
 
         coordinator.invalidatePositioning()
         XCTAssertTrue(coordinator.shouldPositionPager(hostScope: hostB, workspaceID: "ws-2"))
-        XCTAssertTrue(coordinator.shouldPositionStrip(hostScope: hostB, workspaceID: "ws-2"))
+    }
+
+    func testWorkspaceStripReentryUsesSelectedChipVisibilityAndNewReaderHasNoStalePosition() {
+        let hostA = HostScope(profileID: "host-a", installationID: "inst-a", generation: 1)
+        let hostB = HostScope(profileID: "host-b", installationID: "inst-b", generation: 2)
+        let target = WorkspaceStripPositioning.Target(hostScope: hostA, workspaceID: "workspace-a")
+        let newHost = WorkspaceStripPositioning.Target(hostScope: hostB, workspaceID: target.workspaceID)
+        let newSelection = WorkspaceStripPositioning.Target(hostScope: hostA, workspaceID: "workspace-b")
+        let reader = WorkspaceStripPositioning()
+        let viewport = CGSize(width: 250, height: 44)
+        let fullyVisible = CGRect(x: 100, y: 0, width: 100, height: 44)
+        let partlyVisible = CGRect(x: 240, y: 0, width: 100, height: 44)
+        let clippedLeading = CGRect(x: -100, y: 0, width: 100, height: 44)
+        let clippedTrailing = CGRect(x: 250, y: 0, width: 100, height: 44)
+
+        XCTAssertTrue(reader.shouldPosition(target))
+        reader.recordVisibility(WorkspaceStripPositioning.horizontalVisibility(chipFrame: fullyVisible, viewport: viewport), for: target)
+        XCTAssertFalse(reader.shouldPosition(target), "选中胶囊仍可见时回页无需重滚")
+        reader.recordVisibility(WorkspaceStripPositioning.horizontalVisibility(chipFrame: fullyVisible, viewport: .zero), for: target)
+        XCTAssertFalse(reader.shouldPosition(target), "卸载时的空几何不能覆盖已有定位")
+        reader.recordVisibility(WorkspaceStripPositioning.horizontalVisibility(chipFrame: partlyVisible, viewport: viewport), for: target)
+        XCTAssertFalse(reader.shouldPosition(target), "只要还有一部分在视口内就继续保留位置")
+
+        for frame in [clippedLeading, clippedTrailing] {
+            reader.recordVisibility(WorkspaceStripPositioning.horizontalVisibility(chipFrame: frame, viewport: viewport), for: target)
+            XCTAssertTrue(reader.shouldPosition(target), "同一选中项完全滚出视口后，回页必须重定位")
+        }
+        reader.recordVisibility(true, for: target)
+        XCTAssertTrue(reader.shouldPosition(newHost))
+        XCTAssertTrue(reader.shouldPosition(newSelection))
+        XCTAssertTrue(WorkspaceStripPositioning().shouldPosition(target), "条带重建不能继承旧视口的可见性")
     }
 
     func testRefreshAppServerModelOptionsEnforces30sChannelCapabilityCooldownAndBypassesOnForceOrHostSwitch() async throws {

@@ -589,7 +589,7 @@ struct WorkspaceRootView: View {
                 isExplicitTap: selectedID != nil && pendingHapticWorkspaceID == selectedID,
                 isUserPaging: pagerSelectionIsUserDriven
             )
-            tabReenterCoordinator.recordPositionedSelection(
+            tabReenterCoordinator.recordPositionedPagerSelection(
                 hostScope: appStore.activeHostScope,
                 workspaceID: selectedID
             )
@@ -1123,6 +1123,12 @@ struct WorkspaceRootView: View {
         .accessibilityIdentifier("workspace.emptyState")
     }
 
+    private var workspaceStripTarget: WorkspaceStripPositioning.Target? {
+        effectiveSelectedWorkspaceID.map {
+            WorkspaceStripPositioning.Target(hostScope: appStore.activeHostScope, workspaceID: $0)
+        }
+    }
+
     private func workspaceStrip(tokens: ThemeTokens) -> some View {
         HStack(spacing: 8) {
             if !usesTabletTopBarHostSwitcher, let manageConnections {
@@ -1135,7 +1141,7 @@ struct WorkspaceRootView: View {
                 .workbenchChromeCircle(tokens: tokens)
             }
 
-            ScrollViewReader { proxy in
+            WorkspaceStripScrollReader(selection: { workspaceStripTarget }) { proxy, positioning in
                 // 收缩成头像是一种压缩手法：只有横向真的放不下时才该发生，
                 // 而且必须渐进——只有“全展开”和“只展开选中项”两档时，
                 // 项目一多就会整体跌到最压缩那一档，宽屏上白白浪费空间。
@@ -1150,6 +1156,7 @@ struct WorkspaceRootView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     projectChips(
                         tokens: tokens,
+                        positioning: positioning,
                         restingNameDisclosure: WorkspaceStripLayout.restingNameDisclosure(
                             viewportWidth: workspaceStripViewportWidth,
                             projectCount: sessionStore.sidebarProjects.count
@@ -1175,20 +1182,6 @@ struct WorkspaceRootView: View {
                     // 共用同一个临界阻尼 token，快速反向点击或连续横滑时顶栏实时跟手联动。
                     withAnimation(previousID == nil ? nil : workspaceSelectionAnimation) {
                         proxy.scrollTo(selectedID, anchor: .center)
-                    }
-                }
-                .onAppear {
-                    let hostScope = appStore.activeHostScope
-                    guard let targetID = effectiveSelectedWorkspaceID,
-                          tabReenterCoordinator.shouldPositionStrip(hostScope: hostScope, workspaceID: targetID) else {
-                        return
-                    }
-                    // 恢复已有选择时主动定位胶囊，保证选中项不会留在横向列表的屏幕外；
-                    // 切 Tab 返回且选中项未变时跳过重复异步 scrollTo。
-                    DispatchQueue.main.async {
-                        guard appStore.activeHostScope == hostScope,
-                              let currentTargetID = effectiveSelectedWorkspaceID else { return }
-                        proxy.scrollTo(currentTargetID, anchor: .center)
                     }
                 }
             }
@@ -1248,12 +1241,14 @@ struct WorkspaceRootView: View {
     /// 仅相邻两颗胶囊响应滚动帧，远端胶囊零失效。
     private func projectChips(
         tokens: ThemeTokens,
+        positioning: WorkspaceStripPositioning,
         restingNameDisclosure: CGFloat
     ) -> some View {
         let profileID = appStore.activeHostScope.profileID
         let projects = sessionStore.sidebarProjects
         let projectIDs = projects.map(\.id)
-        let activeSelectedID = effectiveSelectedWorkspaceID
+        let selectedTarget = workspaceStripTarget
+        let activeSelectedID = selectedTarget?.workspaceID
         let iconStyle = appearanceStore.style(profileID: profileID)
         let characterAssignments: [String: WorkspaceCharacterIcon] = iconStyle.usesCharacters
             ? appearanceStore.characterAssignments(
@@ -1351,6 +1346,15 @@ struct WorkspaceRootView: View {
                             gitInspectionTarget = WorkspaceGitInspectionTarget(project: project)
                         } onConfirmRemove: {
                             removeWorkspace(project)
+                        }
+                        .background {
+                            if let selectedTarget, selectedTarget.workspaceID == project.id {
+                                WorkspaceStripChipVisibilityProbe { isVisible in
+                                    guard workspaceStripTarget == selectedTarget else { return }
+                                    positioning.recordVisibility(isVisible, for: selectedTarget)
+                                }
+                                .id(selectedTarget)
+                            }
                         }
                         .id(project.id)
                     }
