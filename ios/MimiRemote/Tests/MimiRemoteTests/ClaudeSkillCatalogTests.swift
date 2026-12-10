@@ -14,17 +14,17 @@ final class ClaudeSkillCatalogTests: XCTestCase {
         select(codex, in: store)
         await store.refreshCapabilities()
         let codexRequest = try request(store, for: codex)
-        XCTAssertEqual(store.conversationSkills(for: codexRequest.scope).map(\.name), ["codex-review"])
+        XCTAssertEqual(store.conversationSkills(for: codexRequest).map(\.name), ["codex-review"])
 
         select(claude, in: store)
         let claudeRequest = try request(store, for: claude)
-        XCTAssertTrue(store.conversationSkills(for: claudeRequest.scope).isEmpty)
+        XCTAssertTrue(store.conversationSkills(for: claudeRequest).isEmpty)
         await store.refreshClaudeSkills(claudeRequest)
 
         XCTAssertEqual(client.resolvePaths, ["/workspace/link"])
         XCTAssertEqual(client.rpcPaths, ["/workspace/canonical"])
-        XCTAssertEqual(store.conversationSkills(for: claudeRequest.scope).map(\.name), ["claude-review"])
-        XCTAssertEqual(store.conversationSkills(for: codexRequest.scope).map(\.name), ["codex-review"])
+        XCTAssertEqual(store.conversationSkills(for: claudeRequest).map(\.name), ["claude-review"])
+        XCTAssertEqual(store.conversationSkills(for: codexRequest).map(\.name), ["codex-review"])
         XCTAssertEqual(store.capabilityList?.skills.map(\.name), ["codex-review"])
         XCTAssertNil(store.capabilityErrorMessage)
     }
@@ -52,9 +52,63 @@ final class ClaudeSkillCatalogTests: XCTestCase {
         await pending.value
 
         XCTAssertEqual(client.rpcPaths, ["/workspace/canonical", "/workspace/canonical"])
-        XCTAssertEqual(store.conversationSkills(for: secondRequest.scope).map(\.name), ["claude-review"])
-        XCTAssertNil(store.claudeSkillCatalogs[secondRequest.scope]?.errorMessage)
-        XCTAssertNil(store.claudeSkillCatalogs[secondRequest.scope]?.requestID)
+        XCTAssertEqual(store.conversationSkills(for: secondRequest).map(\.name), ["claude-review"])
+        XCTAssertNil(store.claudeSkillCatalogs[secondRequest.catalogKey]?.errorMessage)
+        XCTAssertNil(store.claudeSkillCatalogs[secondRequest.catalogKey]?.requestID)
+    }
+
+    func testRetargetedAliasResolvesBeforeSharingSkillsWithNewSelectionOrHistory() async throws {
+        let client = SkillCatalogClient()
+        let store = makeStore(client)
+        let first = session("claude", id: "first")
+        let second = session("claude", id: "second")
+        store.upsert(first)
+        store.upsert(second)
+        select(first, in: store)
+        let firstRequest = try request(store, for: first)
+        await store.refreshClaudeSkills(firstRequest)
+        let firstSkills = store.conversationSkills(for: firstRequest)
+        XCTAssertEqual(firstSkills.map(\.path), ["/workspace/canonical/.claude/skills/review/SKILL.md"])
+        let frozen = ConversationTimelineFrozenRowContext(
+            skills: firstSkills, skillScope: firstRequest.scope, skillSessionID: first.id
+        )
+
+        client.resolvedPath = "/workspace/replaced"
+        let resolving = expectation(description: "new selection resolves the shared alias")
+        client.holdResolve = resolving
+        let loading = expectation(description: "skills load from the replacement directory")
+        client.holdFirstRPC = loading
+        select(second, in: store)
+        let secondRequest = try request(store, for: second)
+        XCTAssertEqual(firstRequest.scope, secondRequest.scope)
+        XCTAssertTrue(store.conversationSkills(for: secondRequest).isEmpty)
+        let relatedRequest = try request(store, for: first)
+        XCTAssertTrue(frozen.resolvedSkills(
+            for: relatedRequest.scope, sessionID: first.id,
+            currentClaudeSkills: store.conversationSkills(for: relatedRequest)
+        ).isEmpty)
+
+        let pending = Task { await store.refreshClaudeSkills(secondRequest) }
+        await fulfillment(of: [resolving], timeout: 4)
+        XCTAssertTrue(store.conversationSkills(for: secondRequest).isEmpty)
+        client.resolveContinuation?.resume(returning: client.resolvedWorkspace)
+        await fulfillment(of: [loading], timeout: 4)
+        XCTAssertTrue(store.conversationSkills(for: secondRequest).isEmpty)
+        client.firstRPC?.resume(returning: [client.skill("claude", cwd: client.resolvedPath)])
+        await pending.value
+        XCTAssertEqual(store.conversationSkills(for: secondRequest).map(\.path), [
+            "/workspace/replaced/.claude/skills/review/SKILL.md"
+        ])
+
+        select(first, in: store)
+        let returnedRequest = try request(store, for: first)
+        XCTAssertTrue(store.conversationSkills(for: returnedRequest).isEmpty)
+        await store.refreshClaudeSkills(returnedRequest)
+        XCTAssertEqual(client.resolvePaths, Array(repeating: "/workspace/link", count: 3))
+        XCTAssertEqual(client.rpcPaths, ["/workspace/canonical", "/workspace/replaced"])
+        XCTAssertEqual(store.conversationSkills(for: returnedRequest).map(\.path), [
+            "/workspace/replaced/.claude/skills/review/SKILL.md"
+        ])
     }
 
     func testTimelineMetadataCannotSurviveDirectoryRuntimeOrHostChange() {
@@ -168,6 +222,13 @@ final class ClaudeSkillCatalogTests: XCTestCase {
 
 private final class SkillCatalogClient: SessionStoreAPIClient {
     var holdFirstRPC: XCTestExpectation?
+    var resolvedPath = "/workspace/canonical"
+    var holdResolve: XCTestExpectation?
+    var resolveContinuation: CheckedContinuation<AgentWorkspace, Error>?
+
+    var resolvedWorkspace: AgentWorkspace {
+        AgentWorkspace(id: "fixture", name: "Fixture", path: resolvedPath)
+    }
     var firstRPC: CheckedContinuation<[SkillCapability], Error>?
     private(set) var resolvePaths: [String] = []
     private(set) var rpcPaths: [String] = []
@@ -178,7 +239,14 @@ private final class SkillCatalogClient: SessionStoreAPIClient {
 
     func resolveWorkspace(path: String) async throws -> AgentWorkspace {
         resolvePaths.append(path)
-        return AgentWorkspace(id: "fixture", name: "Fixture", path: "/workspace/canonical")
+        if let holdResolve {
+            self.holdResolve = nil
+            return try await withCheckedThrowingContinuation { continuation in
+                resolveContinuation = continuation
+                holdResolve.fulfill()
+            }
+        }
+        return resolvedWorkspace
     }
 
     func claudeSkills(workspace: AgentWorkspace, forceReload: Bool) async throws -> [SkillCapability] {
@@ -190,12 +258,12 @@ private final class SkillCatalogClient: SessionStoreAPIClient {
                 holdFirstRPC.fulfill()
             }
         }
-        return [skill("claude")]
+        return [skill("claude", cwd: workspace.path)]
     }
 
-    private func skill(_ runtime: String) -> SkillCapability {
+    func skill(_ runtime: String, cwd: String = "/workspace/canonical") -> SkillCapability {
         SkillCapability(name: "\(runtime)-review", description: nil, scope: "repo",
-                        path: "/workspace/canonical/.\(runtime)/skills/review/SKILL.md", enabled: true)
+                        path: "\(cwd)/.\(runtime)/skills/review/SKILL.md", enabled: true)
     }
 
     func projects() async throws -> [AgentProject] { [] }

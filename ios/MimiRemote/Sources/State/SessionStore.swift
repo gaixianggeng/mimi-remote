@@ -232,7 +232,7 @@ final class SessionStore: ObservableObject {
     @Published var capabilityErrorMessage: String?
     var capabilityListOrigin: CapabilityListOrigin?
     var capabilityRefreshRequest: CapabilityRefreshRequest?
-    @Published var claudeSkillCatalogs: [ConversationSkillScope: ConversationSkillCatalog] = [:]
+    @Published var claudeSkillCatalogs: [ConversationSkillCatalogKey: ConversationSkillCatalog] = [:]
     /// Claude 会话 `/` 菜单的命令目录，按主机、工作区与执行边界分开缓存（#765）。
     @Published var claudeSlashCommandCatalogs: [ClaudeSlashCommandCatalogKey: ClaudeSlashCommandCatalogState] = [:]
     @Published var isCreatingWorktree = false

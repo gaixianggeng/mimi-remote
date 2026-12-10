@@ -20,15 +20,31 @@ struct ConversationSkillRequest: Equatable {
     let scope: ConversationSkillScope
     let selection: SessionSelectionLease
     let displayedSessionID: SessionID?
+
+    var catalogKey: ConversationSkillCatalogKey {
+        ConversationSkillCatalogKey(scope: scope, displayedSessionID: displayedSessionID)
+    }
+}
+
+struct ConversationSkillCatalogKey: Hashable {
+    let scope: ConversationSkillScope
+    let displayedSessionID: SessionID?
+}
+
+struct ClaudeSkillSnapshot {
+    let canonicalCWD: String
+    let skills: [SkillCapability]
+    let loadedAt: Date
+
+    var isFresh: Bool { Date().timeIntervalSince(loadedAt) < 5 * 60 }
 }
 
 struct ConversationSkillCatalog {
-    var skills: [SkillCapability] = []
+    var snapshot: ClaudeSkillSnapshot?
+    var acceptedRequest: ConversationSkillRequest?
     var errorMessage: String?
     var requestID: UUID?
     var request: ConversationSkillRequest?
-    var statusSelection: SessionSelectionLease?
-    var loadedAt: Date?
     var lastRequestedAt = Date.distantPast
 }
 
@@ -83,10 +99,14 @@ extension SessionStore {
         return ConversationSkillRequest(scope: scope, selection: currentSelectionLease(), displayedSessionID: displayedSessionID)
     }
 
-    func conversationSkills(for scope: ConversationSkillScope?) -> [SkillCapability] {
-        guard let scope, scope.hostScope == appStore.activeHostScope else { return [] }
+    func conversationSkills(for request: ConversationSkillRequest?) -> [SkillCapability] {
+        guard let request, request.scope.hostScope == appStore.activeHostScope else { return [] }
+        let scope = request.scope
         if scope.runtimeProvider == "claude" {
-            return claudeSkillCatalogs[scope]?.skills ?? []
+            guard isCurrentConversationSkillRequest(request),
+                  let catalog = claudeSkillCatalogs[request.catalogKey],
+                  catalog.acceptedRequest == request else { return [] }
+            return catalog.snapshot?.skills ?? []
         }
         guard capabilityListOrigin == CapabilityListOrigin(hostScope: scope.hostScope, cwd: scope.cwd) else { return [] }
         return capabilityList?.skills ?? []
@@ -94,49 +114,67 @@ extension SessionStore {
 
     func refreshClaudeSkills(_ request: ConversationSkillRequest, forceReload: Bool = false) async {
         let scope = request.scope
+        let key = request.catalogKey
         guard scope.runtimeProvider == "claude", let cwd = scope.cwd, isCurrentConversationSkillRequest(request) else { return }
-        var catalog = claudeSkillCatalogs[scope] ?? ConversationSkillCatalog()
+        var catalog = claudeSkillCatalogs[key] ?? ConversationSkillCatalog()
         if catalog.request == request, catalog.requestID != nil { return }
-        if !forceReload, let loadedAt = catalog.loadedAt, Date().timeIntervalSince(loadedAt) < 5 * 60 { return }
+        if !forceReload, catalog.acceptedRequest == request, catalog.snapshot?.isFresh == true { return }
 
         let id = UUID()
         catalog.requestID = id
         catalog.request = request
-        catalog.statusSelection = request.selection
         catalog.errorMessage = nil
         catalog.lastRequestedAt = Date()
-        claudeSkillCatalogs[scope] = catalog
+        claudeSkillCatalogs[key] = catalog
         if claudeSkillCatalogs.count > Self.claudeSkillCatalogLimit,
-           let oldest = claudeSkillCatalogs.filter({ $0.key != scope }).min(
+           let oldest = claudeSkillCatalogs.filter({ $0.key != key }).min(
                by: { $0.value.lastRequestedAt < $1.value.lastRequestedAt }
            )?.key {
             claudeSkillCatalogs.removeValue(forKey: oldest)
         }
         defer {
-            if var finished = claudeSkillCatalogs[scope], finished.requestID == id {
-                finished.requestID = nil
-                finished.request = nil
-                claudeSkillCatalogs[scope] = finished
+            if claudeSkillCatalogs[key]?.requestID == id {
+                claudeSkillCatalogs[key]?.requestID = nil
             }
         }
+        var canonicalCWD: String?
         do {
             let client = try clientFactory()
             let workspace = try await client.resolveWorkspace(path: cwd)
-            guard isCurrentConversationSkillRequest(request), claudeSkillCatalogs[scope]?.requestID == id else { return }
+            guard isCurrentConversationSkillRequest(request),
+                  var current = claudeSkillCatalogs[key], current.requestID == id else { return }
+            guard let resolved = skillCatalogCWD(workspace.path) else { throw AgentAPIError.invalidResponse }
+            canonicalCWD = resolved
+
+            // 别名只有在宿主解析到同一实际目录后才能复用快照，新的会话不会借用上一选择的结果。
+            current.snapshot = latestClaudeSkillSnapshot(hostScope: scope.hostScope, canonicalCWD: resolved)
+            current.acceptedRequest = request
+            claudeSkillCatalogs[key] = current
+            if !forceReload, current.snapshot?.isFresh == true { return }
+
             let skills = try await client.claudeSkills(workspace: workspace, forceReload: forceReload)
-            guard isCurrentConversationSkillRequest(request), claudeSkillCatalogs[scope]?.requestID == id else { return }
-            claudeSkillCatalogs[scope]?.skills = skills
-            claudeSkillCatalogs[scope]?.loadedAt = Date()
+            guard isCurrentConversationSkillRequest(request), claudeSkillCatalogs[key]?.requestID == id else { return }
+            claudeSkillCatalogs[key]?.snapshot = ClaudeSkillSnapshot(canonicalCWD: resolved, skills: skills, loadedAt: Date())
         } catch {
             guard isCurrentConversationSkillRequest(request), !isCancellationError(error),
-                  claudeSkillCatalogs[scope]?.requestID == id else { return }
-            if error is ClaudeSkillCatalogError {
-                claudeSkillCatalogs[scope]?.skills = []
-                claudeSkillCatalogs[scope]?.loadedAt = Date()
+                  claudeSkillCatalogs[key]?.requestID == id else { return }
+            if let canonicalCWD, error is ClaudeSkillCatalogError {
+                claudeSkillCatalogs[key]?.snapshot = ClaudeSkillSnapshot(canonicalCWD: canonicalCWD, skills: [], loadedAt: Date())
             } else {
-                claudeSkillCatalogs[scope]?.errorMessage = error.localizedDescription
+                if canonicalCWD == nil {
+                    claudeSkillCatalogs[key]?.acceptedRequest = nil
+                }
+                claudeSkillCatalogs[key]?.errorMessage = error.localizedDescription
             }
         }
+    }
+
+    private func latestClaudeSkillSnapshot(hostScope: HostScope, canonicalCWD: String) -> ClaudeSkillSnapshot? {
+        claudeSkillCatalogs.lazy
+            .filter { $0.key.scope.hostScope == hostScope }
+            .compactMap { $0.value.snapshot }
+            .filter { $0.canonicalCWD == canonicalCWD }
+            .max { $0.loadedAt < $1.loadedAt }
     }
 
     private func isCurrentConversationSkillRequest(_ request: ConversationSkillRequest) -> Bool {

@@ -1600,7 +1600,7 @@ struct ComposerView: View {
         guard RuntimeFeatureSupport.supportsSkills(for: composerRuntimeProvider) else {
             return []
         }
-        return sessionStore.conversationSkills(for: composerSkillRequest?.scope)
+        return sessionStore.conversationSkills(for: composerSkillRequest)
             .filter(\.enabled)
             .sorted { lhs, rhs in
                 lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending

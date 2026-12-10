@@ -142,7 +142,7 @@ struct ConversationTimelineView: View {
                 provider: timelineProvider,
                 activeUserDeliveryMessageID: activeUserDeliveryMessageID,
                 crossSessionOriginMessageID: crossSessionOriginMessageID,
-                skills: sessionStore.conversationSkills(for: skillScope),
+                skills: sessionStore.conversationSkills(for: skillRequest),
                 skillScope: skillScope,
                 skillSessionID: displayedSessionID,
                 isHistoryLoading: isHistoryLoading,
@@ -159,7 +159,19 @@ struct ConversationTimelineView: View {
         let renderedSkillScope = isDetailActive
             ? skillScope
             : sessionStore.sessionsByID[renderedScope.sessionID].flatMap(timelineSkillScope)
-        let rowSkills = rowContext.resolvedSkills(for: renderedSkillScope, sessionID: renderedScope.sessionID)
+        let currentClaudeSkills: [SkillCapability]?
+        if !isDetailActive, renderedSkillScope?.runtimeProvider == "claude" {
+            // 展示快照冻结时也要撤回不再属于已解析目录的技能元数据。
+            let renderedRequest = sessionStore.conversationSkillRequest(
+                for: renderedSkillScope, displayedSessionID: renderedScope.sessionID
+            )
+            currentClaudeSkills = sessionStore.conversationSkills(for: renderedRequest)
+        } else {
+            currentClaudeSkills = nil
+        }
+        let rowSkills = rowContext.resolvedSkills(
+            for: renderedSkillScope, sessionID: renderedScope.sessionID, currentClaudeSkills: currentClaudeSkills
+        )
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 // 用 List 替代 ScrollView + LazyVStack：行高是真实测量值、
@@ -944,8 +956,13 @@ struct ConversationTimelineFrozenRowContext: Equatable {
     var isHistoryLoading = false
     var canLoadEarlierHistory = false
 
-    func resolvedSkills(for scope: ConversationSkillScope?, sessionID: SessionID) -> [SkillCapability] {
+    func resolvedSkills(
+        for scope: ConversationSkillScope?,
+        sessionID: SessionID,
+        currentClaudeSkills: [SkillCapability]? = nil
+    ) -> [SkillCapability] {
         guard let scope, skillScope == scope, skillSessionID == sessionID else { return [] }
+        if let currentClaudeSkills, currentClaudeSkills != skills { return [] }
         return skills
     }
 }

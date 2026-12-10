@@ -126,13 +126,8 @@ extension ComposerView {
     var composerClaudeSkillCatalog: ConversationSkillCatalog? {
         guard composerRuntimeProvider == "claude" else { return nil }
         guard let request = composerSkillRequest,
-              var catalog = sessionStore.claudeSkillCatalogs[request.scope] else { return ConversationSkillCatalog() }
-        if catalog.statusSelection != request.selection {
-            catalog.errorMessage = nil
-        }
-        if catalog.request != request {
-            catalog.requestID = nil
-        }
+              let catalog = sessionStore.claudeSkillCatalogs[request.catalogKey],
+              catalog.request == request else { return ConversationSkillCatalog() }
         return catalog
     }
 
