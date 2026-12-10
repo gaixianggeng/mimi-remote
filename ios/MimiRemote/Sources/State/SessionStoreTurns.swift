@@ -173,9 +173,13 @@ extension SessionStore {
             if !shouldSkipCapabilityProbe {
                 // Runtime 入口以 config.channels 的真实可用性为准，不能依赖 model/list 是否成功。
                 // 即使模型列表处于 5 分钟缓存期，调用方未启用冷却或超出 30s TTL 时仍需刷新轻量 channel 元数据。
-                guard await refreshRuntimeChannelCapabilities(using: client, hostScope: hostScope),
+                let capabilityOutcome = await refreshRuntimeChannelCapabilities(using: client, hostScope: hostScope)
+                guard capabilityOutcome != .cancelledOrStale,
                       ownsAppServerModelRefresh(lease) else { return }
-                capabilityCache.recordSuccess(hostScope: hostScope, at: now)
+                // 仅当全部通道都获得完整观测结果时才开启 30s 冷却；瞬时探测失败不得抑制恢复重探。
+                if capabilityOutcome == .completedAllObserved {
+                    capabilityCache.recordSuccess(hostScope: hostScope, at: now)
+                }
                 if availableRuntimeProviders.contains(Self.nativeHarnessRuntimeProvider) {
                     installNativeHarnessHostEvents()
                 } else {

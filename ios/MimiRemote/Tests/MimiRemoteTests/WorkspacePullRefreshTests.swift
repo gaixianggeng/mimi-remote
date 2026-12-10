@@ -212,6 +212,55 @@ final class WorkspacePullRefreshTests: XCTestCase {
         XCTAssertGreaterThan(client.runtimeChannelProbeCallCount, probesAfterForce)
     }
 
+    func testRefreshAppServerModelOptionsDoesNotStartCapabilityCooldownAfterTransientProbeError() async throws {
+        let appStore = makeIsolatedAppStore()
+        let project = AgentProject(id: "ttl-err-ws", name: "ttl-err-ws", path: "/workspace/ttl-err-ws")
+        let summary = try JSONDecoder().decode(
+            GitStatusResponse.self,
+            from: Data("{\"path\":\"/workspace/ttl-err-ws\",\"is_repository\":false,\"files\":[]}".utf8)
+        )
+        let client = PullRefreshClient(
+            projects: [project],
+            initialPage: SessionsPage(sessions: []),
+            gitProbe: PullRefreshGitProbe(),
+            gitSummary: summary
+        )
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let t0 = Date(timeIntervalSince1970: 3_000)
+
+        // 1. 首次进页时 claude 通道探测瞬时失败：不能写入 30s 冷却，避免恢复后漏发现 claude。
+        client.setFailingRuntimeChannelProviders(["claude"])
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0
+        )
+        let probesAfterFailure = client.runtimeChannelProbeCallCount
+        XCTAssertGreaterThan(probesAfterFailure, 0)
+        XCTAssertFalse(store.availableRuntimeProviders.contains("claude"))
+
+        // 2. 5 秒后网络恢复再次切入（仍在 30s 窗口内）：必须重探并发现 claude。
+        client.setFailingRuntimeChannelProviders([])
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(5)
+        )
+        let probesAfterRecovery = client.runtimeChannelProbeCallCount
+        XCTAssertGreaterThan(probesAfterRecovery, probesAfterFailure, "瞬时失败后不得进入 30s 冷却")
+        XCTAssertTrue(store.availableRuntimeProviders.contains("claude"), "网络恢复后应立即发现 claude 通道")
+
+        // 3. 完整观测成功后，再过 5 秒（仍在 30s 冷却内）应正常短路跳过探测。
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(10)
+        )
+        XCTAssertEqual(client.runtimeChannelProbeCallCount, probesAfterRecovery)
+    }
+
     func testWorkspaceProjectChipPresentationExpandsSelectedChipOnFirstFrameAndFollowsSwipe() {
         // 1. 首次进入工作区 Tab（尚未触发滚动几何回调或 onChange）：
         //    即使 selectedWorkspaceID 仍为 nil，解析出的有效选中项目首帧即完全展开（selectionProgress == 1），
@@ -927,6 +976,7 @@ private final class PullRefreshClient: SessionStoreAPIClient {
     private var projectsCallCountStorage = 0
     private var sessionPageCallCountStorage = 0
     private var runtimeChannelProbeCallCountStorage = 0
+    private var failingRuntimeChannelProvidersStorage: Set<String> = []
     private var nextSessionGate: PullRefreshRequestGate?
     private var nextProjectsGate: PullRefreshRequestGate?
     // 首屏期间 Store 会经由 bootstrap、fastIndexed 和 authoritative 等多条路径请求会话，
@@ -974,8 +1024,18 @@ private final class PullRefreshClient: SessionStoreAPIClient {
         }
     }
 
+    func setFailingRuntimeChannelProviders(_ providers: Set<String>) {
+        lock.withLock { failingRuntimeChannelProvidersStorage = providers }
+    }
+
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
-        lock.withLock { runtimeChannelProbeCallCountStorage += 1 }
+        let shouldFail = lock.withLock {
+            runtimeChannelProbeCallCountStorage += 1
+            return failingRuntimeChannelProvidersStorage.contains(runtimeProvider)
+        }
+        if shouldFail {
+            throw URLError(.cannotConnectToHost)
+        }
         return runtimeProvider == "codex" || runtimeProvider == "claude"
     }
 
