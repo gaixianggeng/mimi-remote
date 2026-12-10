@@ -765,24 +765,10 @@ final class CompactSelectedTabPersistenceBox {
     }
 }
 
-/// 紧凑导航（iPhone 与窄分栏）没有侧栏；跳过侧栏快捷键排序与侧栏生命周期全量映射，
-/// 避免每次切 Tab 在主线程白跑全库排序与整数组 `Equatable` 比对。
+/// 紧凑导航没有侧栏，跳过侧栏生命周期全量映射。
 enum WorkbenchShellSidebarComputationPolicy {
     static func shouldComputeSidebarData(usesCompactNavigation: Bool) -> Bool {
         !usesCompactNavigation
-    }
-
-    static func sidebarShortcuts(
-        usesCompactNavigation: Bool,
-        monitorSections: () -> [SessionSidebarSection]
-    ) -> [WorkbenchCommandActions.SidebarShortcut] {
-        guard shouldComputeSidebarData(usesCompactNavigation: usesCompactNavigation) else {
-            return []
-        }
-        return monitorSections()
-            .flatMap(\.sessions)
-            .prefix(9)
-            .map { WorkbenchCommandActions.SidebarShortcut(id: $0.id, title: $0.title) }
     }
 
     static func sidebarLifecycleObservations(
@@ -799,10 +785,14 @@ enum WorkbenchShellSidebarComputationPolicy {
 extension UnifiedWorkbenchShell {
     /// 外接键盘快捷键（#828）：⌘O / ⌘F 跳转，⌘1～9 侧栏前 9 条，⌘N 新建，⌘. 停止，⌘[ / ⌘] 前后会话。
     func keyboardCommandActions(layout: WorkbenchLayout) -> WorkbenchCommandActions {
-        let sidebarShortcuts = WorkbenchShellSidebarComputationPolicy.sidebarShortcuts(
-            usesCompactNavigation: layout.usesCompactNavigation
+        let now = Date()
+        let sidebarShortcuts = sidebarShortcutCache.shortcuts(
+            layout: layout,
+            hasConfiguredHost: !appStore.hasNoConfiguredHost,
+            sessionStore: sessionStore,
+            now: now
         ) {
-            sidebarMonitorSections(now: Date())
+            sidebarMonitorSections(now: now)
         }
         let visibleID = navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation)
         let canStop = sessionStore.selectedSession.map { session in
