@@ -60,62 +60,98 @@ final class WorkspacePullRefreshTests: XCTestCase {
         try await assertRefreshOwnerCancellation(cancelsOwner: false, changesPath: true)
     }
 
-    func testWorkspaceStripCenteringCoordinatorDefersSwipeAndCentersImmediatelyOnTapOrRestore() {
-        var coordinator = WorkspaceStripCenteringCoordinator(initialWorkspaceID: nil)
+    func testWorkspaceProjectChipPresentationExpandsSelectedChipOnFirstFrameAndFollowsSwipe() {
+        // 1. 首次进入工作区 Tab（尚未触发滚动几何回调或 onChange）：
+        //    即使 selectedWorkspaceID 仍为 nil，解析出的有效选中项目首帧即完全展开（selectionProgress == 1），
+        //    且在 measuredNameWidth 尚未测得时返回 nil 宽度，直接按自然宽度渲染，不会全员缩成小圆头像。
+        let firstFrameSelectedID = WorkspaceBrowseSelectionState.resolvedWorkspaceID(
+            current: nil,
+            retainedCurrent: nil,
+            remembered: nil,
+            activeProjectID: nil,
+            projectIDs: ["ws-a", "ws-b", "ws-c"]
+        )
+        XCTAssertEqual(firstFrameSelectedID, "ws-a")
 
-        // 1. 首次恢复（previousID == nil）：立即无动画居中。
-        XCTAssertEqual(
-            coordinator.handleSelectionChange(previousID: nil, selectedID: "ws-1"),
-            .init(workspaceID: "ws-1", animated: false)
+        let selectedFirstFrameProgress = WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+            reduceMotion: false,
+            slotProgress: nil,
+            isSelected: firstFrameSelectedID == "ws-a"
+        )
+        XCTAssertEqual(selectedFirstFrameProgress, 1, accuracy: 0.0001)
+        XCTAssertNil(
+            WorkspaceProjectChipPresentation.resolvedNameWidth(
+                measuredNameWidth: 0,
+                restingNameDisclosure: 0,
+                selectionProgress: selectedFirstFrameProgress
+            ),
+            "首帧选中胶囊在未测得文字宽度前应采用自然宽度，避免收缩为小圆头像"
         )
 
-        // 2. 点胶囊：立即带动画居中；随后的程序化 .animating/.idle 不重复触发。
-        coordinator.markExplicitSelection(workspaceID: "ws-2")
-        XCTAssertEqual(
-            coordinator.handleSelectionChange(previousID: "ws-1", selectedID: "ws-2"),
-            .init(workspaceID: "ws-2", animated: true)
+        let unselectedFirstFrameProgress = WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+            reduceMotion: false,
+            slotProgress: nil,
+            isSelected: firstFrameSelectedID == "ws-b"
         )
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.animating, selectedWorkspaceID: "ws-2"))
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-2"))
-
-        // 3. 单页横滑：拖动/减速/系统落定动画期间推迟居中，回到 .idle 后触发一次居中。
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-2"))
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-2", selectedID: "ws-3"))
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.decelerating, selectedWorkspaceID: "ws-3"))
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.animating, selectedWorkspaceID: "ws-3"))
+        XCTAssertEqual(unselectedFirstFrameProgress, 0, accuracy: 0.0001)
         XCTAssertEqual(
-            coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-3"),
-            .init(workspaceID: "ws-3", animated: true)
+            WorkspaceProjectChipPresentation.resolvedNameWidth(
+                measuredNameWidth: 0,
+                restingNameDisclosure: 0,
+                selectionProgress: unselectedFirstFrameProgress
+            ),
+            0
         )
 
-        // 4. 快速连滑且在 .animating 中途再次触屏打断：取消中间目标，仅在最终 .idle 居中一次。
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.interacting, selectedWorkspaceID: "ws-3"))
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-3", selectedID: "ws-4"))
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.animating, selectedWorkspaceID: "ws-4"))
-        // 中途再次触屏继续滑到 ws-6
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-4"))
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-4", selectedID: "ws-5"))
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-5", selectedID: "ws-6"))
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.decelerating, selectedWorkspaceID: "ws-6"))
+        // 2. 横滑过程中相邻两颗胶囊 1:1 跟手逐帧收缩/展开。
+        let leavingProgress = WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+            reduceMotion: false,
+            slotProgress: 0.65,
+            isSelected: true
+        )
+        let enteringProgress = WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+            reduceMotion: false,
+            slotProgress: 0.35,
+            isSelected: false
+        )
         XCTAssertEqual(
-            coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-6"),
-            .init(workspaceID: "ws-6", animated: true)
+            WorkspaceProjectChipPresentation.resolvedNameWidth(
+                measuredNameWidth: 100,
+                restingNameDisclosure: 0,
+                selectionProgress: leavingProgress
+            ) ?? -1,
+            65,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            WorkspaceProjectChipPresentation.resolvedNameWidth(
+                measuredNameWidth: 100,
+                restingNameDisclosure: 0,
+                selectionProgress: enteringProgress
+            ) ?? -1,
+            35,
+            accuracy: 0.001
         )
 
-        // 5. 拖过中点后撤回原页：停稳后与已居中页相同，不发出多余居中命令。
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-6"))
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-6", selectedID: "ws-5"))
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-5", selectedID: "ws-6"))
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-6"))
-
-        // 6. 显式恢复选择（目录同步等）：立即无动画居中并清除拖动状态。
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-6"))
-        coordinator.markRestoreSelection(workspaceID: "ws-1")
+        // 3. Reduce Motion 下忽略中间滑动进度，保持静态选中态。
         XCTAssertEqual(
-            coordinator.handleSelectionChange(previousID: "ws-6", selectedID: "ws-1"),
-            .init(workspaceID: "ws-1", animated: false)
+            WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+                reduceMotion: true,
+                slotProgress: 0.35,
+                isSelected: true
+            ),
+            1,
+            accuracy: 0.0001
         )
-        XCTAssertFalse(coordinator.isSwipeInFlight)
+        XCTAssertEqual(
+            WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+                reduceMotion: true,
+                slotProgress: 0.35,
+                isSelected: false
+            ),
+            0,
+            accuracy: 0.0001
+        )
     }
 
     func testWorkspaceSwipeFetchGateRequiresBothDebounceAndIdleRegardlessOfOrder() {

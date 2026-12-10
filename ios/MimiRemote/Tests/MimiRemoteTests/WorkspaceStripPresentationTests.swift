@@ -2190,68 +2190,13 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         )
     }
 
-    func testWorkspaceChipExpansionCoordinatorFreezesDuringDragAndSpringExpandsOnIdle() {
-        var coordinator = WorkspaceChipExpansionCoordinator(initialWorkspaceID: "ws-a")
-        XCTAssertEqual(coordinator.presentedWorkspaceID, "ws-a")
-        XCTAssertFalse(coordinator.isPagerDragging)
-
-        // 1. 单页横滑：拖动/减速/落定动画期间冻结胶囊宽度与材质，停稳回到 .idle 后再 spring 展开。
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-a"))
-        XCTAssertTrue(coordinator.isPagerDragging)
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-a", selectedID: "ws-b"))
-        XCTAssertEqual(coordinator.presentedWorkspaceID, "ws-a", "拖动期切过中点不应立即改宽")
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.decelerating, selectedWorkspaceID: "ws-b"))
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.animating, selectedWorkspaceID: "ws-b"))
-        XCTAssertEqual(coordinator.presentedWorkspaceID, "ws-a", "系统分页落定动画结束前保持冻结")
-        XCTAssertEqual(
-            coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-b"),
-            .spring,
-            "停稳回到 .idle 后应以 spring 展开新选中胶囊"
-        )
-        XCTAssertEqual(coordinator.presentedWorkspaceID, "ws-b")
-        XCTAssertFalse(coordinator.isPagerDragging)
-
-        // 2. 快速连续横滑跨多页：中间经过 ws-c / ws-d 均不触发中间展开，停稳一次 spring 切到 ws-e。
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.interacting, selectedWorkspaceID: "ws-b"))
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-b", selectedID: "ws-c"))
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-c", selectedID: "ws-d"))
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-d", selectedID: "ws-e"))
-        XCTAssertEqual(coordinator.presentedWorkspaceID, "ws-b")
-        XCTAssertEqual(coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-e"), .spring)
-        XCTAssertEqual(coordinator.presentedWorkspaceID, "ws-e")
-
-        // 3. 拖过一半后撤回原页：回到 .idle 无须额外动画。
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-e"))
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-e", selectedID: "ws-d"))
-        XCTAssertNil(coordinator.handleSelectionChange(previousID: "ws-d", selectedID: "ws-e"))
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-e"))
-        XCTAssertEqual(coordinator.presentedWorkspaceID, "ws-e")
-
-        // 4. 若 .idle 先到、selectedWorkspaceID 下一拍才提交，仍应以 spring 展开。
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-e"))
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-e"))
-        XCTAssertEqual(coordinator.handleSelectionChange(previousID: "ws-e", selectedID: "ws-f"), .spring)
-        XCTAssertEqual(coordinator.presentedWorkspaceID, "ws-f")
-
-        // 5. 显式点胶囊（非拖动期）立即 spring 展开，随后的程序化 .animating/.idle 不重复触发。
-        XCTAssertEqual(coordinator.handleSelectionChange(previousID: "ws-f", selectedID: "ws-a"), .spring)
-        XCTAssertEqual(coordinator.presentedWorkspaceID, "ws-a")
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.animating, selectedWorkspaceID: "ws-a"))
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.idle, selectedWorkspaceID: "ws-a"))
-
-        // 6. 恢复选择始终无动画并解除拖动冻结。
-        XCTAssertNil(coordinator.handleScrollPhaseChange(.tracking, selectedWorkspaceID: "ws-a"))
-        XCTAssertEqual(
-            coordinator.handleSelectionChange(previousID: "ws-a", selectedID: "ws-c", isRestore: true),
-            .none
-        )
-        XCTAssertEqual(coordinator.presentedWorkspaceID, "ws-c")
-        XCTAssertFalse(coordinator.isPagerDragging)
-    }
-
     func testWorkspaceStripChipChromePolicySelectsGlassContainerAndMaterialModes() {
         XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(isSelected: true), .fullGlass)
         XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(isSelected: false), .lightweightBackdrop)
+        XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(selectionProgress: 0), .lightweightBackdrop)
+        XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(selectionProgress: 0.0005), .lightweightBackdrop)
+        XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(selectionProgress: 0.25), .fullGlass)
+        XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(selectionProgress: 1.0), .fullGlass)
 
         XCTAssertTrue(
             WorkspaceStripChipChromePolicy.usesGlassEffectContainer(

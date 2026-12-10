@@ -48,10 +48,14 @@ enum WorkspaceProjectChipIconExclusions {
     }
 }
 
-/// D2 材质 A 胶囊底板：仅选中项保留完整玻璃与阴影，非选中项使用轻量底板（无模糊、无阴影）。
-/// 放在 `.background` 层中，保持前景 `HStack` 视图身份稳定，确保停稳后 spring 展开名称平滑过渡。
-private struct WorkspaceProjectChipBackdrop: View {
-    let isSelected: Bool
+/// 胶囊表面材质修饰符（材质 A）：
+/// - 选中或正在参与 1:1 横滑过渡的胶囊将 `.workbenchGlassSurface` 直接应用在前景内容 `HStack` 上，
+///   避免放入 `.background { Color.clear.workbenchGlassSurface(...) }` 时在 iOS 26/27 `GlassEffectContainer`
+///   中被玻璃透镜覆盖导致头像与文字发灰模糊；
+/// - 其余静止非选中胶囊使用轻量底板（无模糊、无阴影），避免全顶栏 N 个玻璃离屏 pass。
+private struct WorkspaceProjectChipSurfaceModifier: ViewModifier {
+    let surfaceMode: WorkspaceStripChipChromePolicy.SurfaceMode
+    let tintLevel: Double
     let tokens: ThemeTokens
 
     @Environment(\.colorScheme) private var colorScheme
@@ -63,25 +67,28 @@ private struct WorkspaceProjectChipBackdrop: View {
         colorSchemeContrast == .increased
     }
 
-    var body: some View {
-        switch WorkspaceStripChipChromePolicy.surfaceMode(isSelected: isSelected) {
+    func body(content: Content) -> some View {
+        switch surfaceMode {
         case .fullGlass:
-            Color.clear
+            content
                 .workbenchGlassSurface(
                     shape: Capsule(),
                     tokens: tokens,
-                    tintLevel: 1,
+                    tintLevel: tintLevel,
                     interactive: true
                 )
         case .lightweightBackdrop:
-            Capsule()
-                .fill(lightweightFill)
-                .overlay {
+            content
+                .background {
                     Capsule()
-                        .strokeBorder(
-                            lightweightBorder,
-                            lineWidth: (reduceTransparency || increasedContrast) ? 0.75 : 0.5
-                        )
+                        .fill(lightweightFill)
+                        .overlay {
+                            Capsule()
+                                .strokeBorder(
+                                    lightweightBorder,
+                                    lineWidth: (reduceTransparency || increasedContrast) ? 0.75 : 0.5
+                                )
+                        }
                 }
         }
     }
@@ -107,8 +114,8 @@ private struct WorkspaceProjectChipBackdrop: View {
 }
 
 /// 44pt 的项目胶囊：选中项展开成带名称的胶囊，其余收缩成头像圆，整行只占一条控件带。
-/// D2（材质 A + 宽度 B）：拖动期不跟手改宽，停稳后 spring 展开名称；
-/// 仅选中保留完整玻璃与阴影，非选中改用轻量底板，并移除外层组 `.opacity` 波形衰减。
+/// 横滑期间读取本胶囊专属 `@Observable` 过渡槽实现 1:1 跟手展开/收缩（远端胶囊零失效）；
+/// 仅活跃/选中胶囊使用完整玻璃表面，其余非选中胶囊使用无模糊轻量底板，并去掉外层组 `.opacity` 波形衰减。
 struct WorkspaceProjectChip: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -119,12 +126,12 @@ struct WorkspaceProjectChip: View {
     let displayedIcon: WorkspaceProjectIconContent
     let allProjectIDs: [String]
     let isUnavailable: Bool
-    /// 逻辑选中态（用于无障碍语义）。
+    /// 逻辑选中态（用于无障碍语义以及首帧未收到滚动几何回调时的展开兜底）。
     let isSelected: Bool
-    /// 呈现展开与材质选中态：拖动期保持冻结，停稳或点击胶囊后以 spring 切换。
-    let isExpanded: Bool
-    /// 宽屏信息密度底值。名称可半展开，但选中材质仍只随 `isExpanded` 切换。
+    /// 宽屏信息密度底值。名称可半展开，但选中材质仍只读取分页进度。
     let restingNameDisclosure: CGFloat
+    /// 当前胶囊专属的滚动过渡槽；仅当本胶囊位于受影响邻域内时才会产生属性更新。
+    let transitionSlot: WorkspaceChipTransitionSlot?
     let allowsCustomization: Bool
     let tokens: ThemeTokens
     let action: () -> Void
@@ -136,13 +143,19 @@ struct WorkspaceProjectChip: View {
     @State private var measuredNameWidth: CGFloat = 0
 
     var body: some View {
-        let restingNameWidth = min(
-            measuredNameWidth,
-            WorkspaceStripLayout.restingNameWidth
-        ) * restingNameDisclosure
-        let nameWidth = isExpanded ? measuredNameWidth : restingNameWidth
+        let progress = WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+            reduceMotion: reduceMotion,
+            slotProgress: transitionSlot?.selectionProgress,
+            isSelected: isSelected
+        )
+        let resolvedNameWidth = WorkspaceProjectChipPresentation.resolvedNameWidth(
+            measuredNameWidth: measuredNameWidth,
+            restingNameDisclosure: restingNameDisclosure,
+            selectionProgress: progress
+        )
         let restingNameOpacity = min(1, restingNameDisclosure * 1.6)
-        let nameOpacity: CGFloat = isExpanded ? 1 : restingNameOpacity
+        let nameOpacity = restingNameOpacity + (1 - restingNameOpacity) * progress
+        let surfaceMode = WorkspaceStripChipChromePolicy.surfaceMode(selectionProgress: progress)
 
         Button(action: action) {
             HStack(spacing: 0) {
@@ -151,12 +164,15 @@ struct WorkspaceProjectChip: View {
                 Text(project.name)
                     .font(themeStore.uiFont(.subheadline, weight: .semibold))
                     .foregroundStyle(
-                        isExpanded ? tokens.primaryText : tokens.secondaryText
+                        tokens.secondaryText.mix(
+                            with: tokens.primaryText,
+                            by: Double(progress)
+                        )
                     )
                     .lineLimit(1)
                     .fixedSize()
                     .padding(.leading, 8)
-                    .frame(width: nameWidth, alignment: .leading)
+                    .frame(width: resolvedNameWidth, alignment: .leading)
                     .clipped()
                     .opacity(Double(nameOpacity))
                     .background {
@@ -176,15 +192,16 @@ struct WorkspaceProjectChip: View {
                             }
                     }
             }
-            .padding(.horizontal, isExpanded ? 12 : 8)
+            .padding(.horizontal, 8 + 4 * progress)
             .frame(height: WorkspaceStripLayout.chipHeight)
             .contentShape(Capsule())
-            .background {
-                WorkspaceProjectChipBackdrop(
-                    isSelected: isExpanded,
+            .modifier(
+                WorkspaceProjectChipSurfaceModifier(
+                    surfaceMode: surfaceMode,
+                    tintLevel: Double(progress),
                     tokens: tokens
                 )
-            }
+            )
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .contextMenu { contextActions }

@@ -318,9 +318,6 @@ struct WorkspaceRootView: View {
     private let preferredRuntime: WorkspaceSessionRuntimeChoice
 
     @State private var selectedWorkspaceID: String?
-    /// D2 宽度 B：拖动期冻结胶囊展开与材质，停稳回到 `.idle` 后再以 spring 展开新选中项。
-    @State private var presentedChipWorkspaceID: String?
-    @State private var chipExpansionController: WorkspaceChipExpansionController
     /// D3 = (c)：横滑满足「≥180ms 且 .idle」后才放行首屏请求，邻页预取再晚 300ms；
     /// 点胶囊、首次进入与目录恢复直接放行。
     @State private var gatedFetchWorkspaceID: String?
@@ -347,9 +344,6 @@ struct WorkspaceRootView: View {
     @State private var pendingHapticWorkspaceID: String?
     @State private var suppressedHapticWorkspaceID: String?
     @State private var dragSignpostTracker = WorkspacePagerDragSignpostTracker()
-    /// D4：横滑居中推迟到 `.idle` 停稳后执行；点胶囊与首次恢复仍立即居中。
-    @State private var stripCenteringController: WorkspaceStripCenteringController
-    @State private var deferredStripCenteringRequest: WorkspaceStripCenteringRequest?
 
     init(
         browseScope: Binding<WorkspaceSessionBrowseScope>,
@@ -386,13 +380,6 @@ struct WorkspaceRootView: View {
         // 初值来自 Shell 记住的浏览选择（或预览、快照的固定值）：首帧分页就停在该工作区，
         // 不会先渲染第一页再跳转；它不在目录中时由 synchronizeSelection 回落。
         _selectedWorkspaceID = State(initialValue: initialWorkspaceID)
-        _presentedChipWorkspaceID = State(initialValue: initialWorkspaceID)
-        _chipExpansionController = State(
-            initialValue: WorkspaceChipExpansionController(initialWorkspaceID: initialWorkspaceID)
-        )
-        _stripCenteringController = State(
-            initialValue: WorkspaceStripCenteringController(initialWorkspaceID: initialWorkspaceID)
-        )
         _gatedFetchWorkspaceID = State(initialValue: initialWorkspaceID)
         _gatedPrefetchWorkspaceID = State(initialValue: nil)
         _swipeFetchGateController = State(
@@ -502,8 +489,11 @@ struct WorkspaceRootView: View {
         }
         .onAppear {
             sessionRefreshOwner.activate()
+            if selectedWorkspaceID == nil, !sessionStore.sidebarProjects.isEmpty {
+                synchronizeSelection()
+            }
             swipeFetchGateController.scheduleInitialNeighborPrefetchIfNeeded(
-                selectedWorkspaceID: selectedWorkspaceID,
+                selectedWorkspaceID: selectedWorkspaceID ?? effectiveSelectedWorkspaceID,
                 onTargetCommit: {
                     if gatedFetchWorkspaceID != $0 {
                         gatedFetchWorkspaceID = $0
@@ -585,12 +575,6 @@ struct WorkspaceRootView: View {
                 onTargetCommit: { gatedFetchWorkspaceID = $0 },
                 onPrefetchCommit: { gatedPrefetchWorkspaceID = $0 }
             )
-            applyPresentedChipWorkspaceUpdate(
-                chipExpansionController.handleSelectionChange(
-                    previousID: previousID,
-                    selectedID: selectedID
-                )
-            )
             dragSignpostTracker.recordSelectionChange(
                 previousID: previousID, nextID: selectedID,
                 isExplicitTap: selectedID != nil && pendingHapticWorkspaceID == selectedID,
@@ -601,15 +585,6 @@ struct WorkspaceRootView: View {
         .onDisappear {
             dragSignpostTracker.endIfActive(selectedID: selectedWorkspaceID)
             sessionStore.setWorkspaceHorizontalScrollActive(false)
-            applyPresentedChipWorkspaceUpdate(
-                chipExpansionController.handleSelectionChange(
-                    previousID: selectedWorkspaceID,
-                    selectedID: selectedWorkspaceID,
-                    isRestore: true
-                )
-            )
-            stripCenteringController.cancelPending()
-            deferredStripCenteringRequest = nil
             swipeFetchGateController.cancelAndReset(preservingSelectedID: selectedWorkspaceID)
             gatedPrefetchWorkspaceID = nil
             sessionRefreshOwner.deactivate()
@@ -908,8 +883,8 @@ struct WorkspaceRootView: View {
                     // 首帧之前已有的选择应用到 LazyHStack，正文会停在第一页而胶囊仍标着原工作区
                     // （#501）。与胶囊行一致，出现后按当前选择主动定位一次，不带动画。
                     DispatchQueue.main.async {
-                        guard let selectedWorkspaceID else { return }
-                        proxy.scrollTo(selectedWorkspaceID, anchor: .center)
+                        guard let targetID = effectiveSelectedWorkspaceID else { return }
+                        proxy.scrollTo(targetID, anchor: .center)
                     }
                 }
         }
@@ -957,24 +932,6 @@ struct WorkspaceRootView: View {
         .onScrollPhaseChange { _, phase in
             let phaseTag = WorkspaceSwipeSignpost.ScrollPhaseTag(phase)
             dragSignpostTracker.handlePhaseChange(phaseTag, selectedID: selectedWorkspaceID, browseScope: browseScope.id)
-            applyPresentedChipWorkspaceUpdate(
-                chipExpansionController.handleScrollPhaseChange(
-                    phaseTag,
-                    selectedWorkspaceID: selectedWorkspaceID
-                )
-            )
-            if let command = stripCenteringController.handleScrollPhaseChange(
-                phaseTag,
-                selectedWorkspaceID: selectedWorkspaceID
-            ) {
-                deferredStripCenteringRequest = WorkspaceStripCenteringRequest(
-                    workspaceID: command.workspaceID,
-                    animated: command.animated
-                )
-            } else if phaseTag == .tracking || phaseTag == .interacting {
-                // `.animating` 中途再次触屏时取消待执行的居中请求，等最终 `.idle` 一次居中。
-                deferredStripCenteringRequest = nil
-            }
             swipeFetchGateController.handleScrollPhaseChange(
                 phaseTag,
                 onTargetCommit: { gatedFetchWorkspaceID = $0 },
@@ -1190,33 +1147,18 @@ struct WorkspaceRootView: View {
                 }
                 .onChange(of: selectedWorkspaceID) { previousID, selectedID in
                     handleWorkspaceSelectionHaptic(previousID: previousID, selectedID: selectedID)
-                    guard let command = stripCenteringController.handleSelectionChange(
-                        previousID: previousID,
-                        selectedID: selectedID
-                    ) else {
-                        return
-                    }
-                    // 首次恢复选择直接定位，避免页面刚出现就自行滑动；点击胶囊立即居中并
-                    // 与正文分页共用临界阻尼 token，Reduce Motion 下 `workspaceSelectionAnimation` 为 nil。
-                    withAnimation(command.animated ? workspaceSelectionAnimation : nil) {
-                        proxy.scrollTo(command.workspaceID, anchor: .center)
-                    }
-                }
-                .onChange(of: deferredStripCenteringRequest) { _, request in
-                    guard let request,
-                          !stripCenteringController.coordinator.isSwipeInFlight,
-                          request.workspaceID == selectedWorkspaceID else {
-                        return
-                    }
-                    withAnimation(request.animated ? workspaceSelectionAnimation : nil) {
-                        proxy.scrollTo(request.workspaceID, anchor: .center)
+                    guard let selectedID else { return }
+                    // 首次恢复选择直接定位，避免页面刚出现就自行滑动；后续切换与正文分页
+                    // 共用同一个临界阻尼 token，快速反向点击或连续横滑时顶栏实时跟手联动。
+                    withAnimation(previousID == nil ? nil : workspaceSelectionAnimation) {
+                        proxy.scrollTo(selectedID, anchor: .center)
                     }
                 }
                 .onAppear {
-                    guard let selectedWorkspaceID else { return }
+                    guard let targetID = effectiveSelectedWorkspaceID else { return }
                     // 恢复已有选择时主动定位胶囊，保证选中项不会留在横向列表的屏幕外。
                     DispatchQueue.main.async {
-                        proxy.scrollTo(selectedWorkspaceID, anchor: .center)
+                        proxy.scrollTo(targetID, anchor: .center)
                     }
                 }
             }
@@ -1272,7 +1214,8 @@ struct WorkspaceRootView: View {
         }
     }
 
-    /// 所有项目始终保留同一份 View 身份；D2 宽度 B 在拖动期冻结胶囊宽度，停稳后以 spring 展开名称。
+    /// 所有项目始终保留同一份 View 身份；横滑期间通过逐胶囊 `@Observable` 过渡槽 1:1 裁切宽度，
+    /// 仅相邻两颗胶囊响应滚动帧，远端胶囊零失效。
     private func projectChips(
         tokens: ThemeTokens,
         restingNameDisclosure: CGFloat
@@ -1280,6 +1223,7 @@ struct WorkspaceRootView: View {
         let profileID = appStore.activeHostScope.profileID
         let projects = sessionStore.sidebarProjects
         let projectIDs = projects.map(\.id)
+        let activeSelectedID = effectiveSelectedWorkspaceID
         let iconStyle = appearanceStore.style(profileID: profileID)
         let characterAssignments: [String: WorkspaceCharacterIcon] = iconStyle.usesCharacters
             ? appearanceStore.characterAssignments(
@@ -1330,8 +1274,8 @@ struct WorkspaceRootView: View {
                             allProjectIDs: [],
                             isUnavailable: false,
                             isSelected: index == 0,
-                            isExpanded: index == 0,
                             restingNameDisclosure: restingNameDisclosure,
+                            transitionSlot: nil,
                             allowsCustomization: false,
                             tokens: tokens,
                             action: {},
@@ -1341,7 +1285,7 @@ struct WorkspaceRootView: View {
                         .redacted(reason: .placeholder)
                     }
                 } else {
-                    ForEach(projects) { project in
+                    ForEach(Array(projects.enumerated()), id: \.element.id) { projectIndex, project in
                         let displayedIcon: WorkspaceProjectIconContent = if iconStyle.usesCharacters {
                             .character(
                                 characterAssignments[project.id]
@@ -1365,9 +1309,9 @@ struct WorkspaceRootView: View {
                             displayedIcon: displayedIcon,
                             allProjectIDs: projectIDs,
                             isUnavailable: sessionStore.isWorkspaceUnavailable(project.id),
-                            isSelected: selectedWorkspaceID == project.id,
-                            isExpanded: presentedChipWorkspaceID == project.id,
+                            isSelected: activeSelectedID == project.id,
                             restingNameDisclosure: restingNameDisclosure,
+                            transitionSlot: pagerTransitionState.slot(for: projectIndex),
                             allowsCustomization: true,
                             tokens: tokens
                         ) {
@@ -1401,8 +1345,6 @@ struct WorkspaceRootView: View {
     }
     private func selectWorkspace(id: String, providesHaptic: Bool = false) {
         guard selectedWorkspaceID != id else { return }
-        stripCenteringController.markExplicitSelection(workspaceID: id)
-        deferredStripCenteringRequest = nil
         // 硬规则：点胶囊或显式打开目录切换必须立刻请求，不等防抖。
         swipeFetchGateController.markExplicitTap(workspaceID: id)
         if providesHaptic {
@@ -1434,15 +1376,7 @@ struct WorkspaceRootView: View {
     }
     /// 目录恢复和数据同步不代表用户发起了导航；禁止隐式动画，避免首次进入工作区自行滑动。
     private func restoreWorkspaceSelection(_ id: String?) {
-        let chipUpdate = chipExpansionController.handleSelectionChange(
-            previousID: selectedWorkspaceID,
-            selectedID: id,
-            isRestore: true
-        )
-        applyPresentedChipWorkspaceUpdate(chipUpdate)
         guard selectedWorkspaceID != id else { return }
-        stripCenteringController.markRestoreSelection(workspaceID: id)
-        deferredStripCenteringRequest = nil
         swipeFetchGateController.markRestore(workspaceID: id)
         pendingHapticWorkspaceID = nil
         suppressedHapticWorkspaceID = id
@@ -1450,26 +1384,6 @@ struct WorkspaceRootView: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             selectedWorkspaceID = id
-        }
-    }
-
-    private func applyPresentedChipWorkspaceUpdate(
-        _ animation: WorkspaceChipExpansionCoordinator.UpdateAnimation?
-    ) {
-        guard let animation else { return }
-        let targetID = chipExpansionController.coordinator.presentedWorkspaceID
-        guard presentedChipWorkspaceID != targetID else { return }
-        switch animation {
-        case .none:
-            var transaction = Transaction(animation: nil)
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                presentedChipWorkspaceID = targetID
-            }
-        case .spring:
-            withAnimation(workspaceSelectionAnimation) {
-                presentedChipWorkspaceID = targetID
-            }
         }
     }
 
@@ -1608,14 +1522,20 @@ struct WorkspaceRootView: View {
         return L10n.text("ui.once_the_directory_is_open_you_can_browse")
     }
 
-    private func synchronizeSelection() {
-        restoreWorkspaceSelection(WorkspaceBrowseSelectionState.resolvedWorkspaceID(
+    /// 当前有效选中工作区；首帧 `selectedWorkspaceID` 尚未由 `synchronizeSelection()` 写入时
+    /// 按同一恢复优先级回落到有效目录项，确保首次进入工作区首帧即展开对应胶囊。
+    private var effectiveSelectedWorkspaceID: String? {
+        WorkspaceBrowseSelectionState.resolvedWorkspaceID(
             current: selectedWorkspaceID,
             retainedCurrent: selectedWorkspaceID.map { sessionStore.retainedWorkspaceID(for: $0) },
             remembered: rememberedWorkspaceID,
             activeProjectID: sessionStore.selectedProjectID,
             projectIDs: sessionStore.sidebarProjects.map(\.id)
-        ))
+        )
+    }
+
+    private func synchronizeSelection() {
+        restoreWorkspaceSelection(effectiveSelectedWorkspaceID)
     }
 
     private func removeWorkspace(_ project: AgentProject) {
