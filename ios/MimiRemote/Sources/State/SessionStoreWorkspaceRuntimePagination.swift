@@ -31,8 +31,6 @@ struct DirectoryScopedLibraryRefreshOutcome {
     var fetchedSessionIDs: Set<SessionID> = []
     /// 只有真正取得目录响应才计数；原生 deepseek 协调器不计入。
     var succeededRequestCount = 0
-    /// `deferCommit == true` 时收集的待批量落库目录页。
-    var collectedEntries: [SessionLibraryDirectoryBatchEntry] = []
 }
 
 /// `SessionStore` 投影输入的轻量版本快照：
@@ -820,15 +818,21 @@ extension SessionStore {
         client: any SessionStoreAPIClient,
         hostScope: HostScope,
         generation: Int,
-        deferCommit: Bool = false
+        collectPage: (SessionLibraryDirectoryBatchEntry) -> Void
     ) async -> DirectoryScopedLibraryRefreshOutcome {
+        @MainActor func isCurrent() -> Bool {
+            appStore.activeHostScope == hostScope && appStore.connectionGeneration == generation
+                && !isAppInBackground && !Task.isCancelled
+        }
         var outcome = DirectoryScopedLibraryRefreshOutcome()
         let runtimes = RuntimeFeatureSupport.runtimeProviders
         let orderedRuntimes = runtimes.filter { $0 == preferredRuntimeProvider }
             + runtimes.filter { $0 != preferredRuntimeProvider }
         for runtimeProvider in orderedRuntimes {
+            guard isCurrent() else { return outcome }
             if runtimeProvider != "codex",
                (try? await client.runtimeChannelAvailable(runtimeProvider: runtimeProvider)) != true { continue }
+            guard isCurrent() else { return outcome }
             // 只有选中工作区的主渠道由 15 秒前台轮询维护，可以复用；
             // 其他渠道没有别的刷新来源，每轮都必须查询。主渠道未知时也不能跳过。
             if consistency == .fastIndexed, workspace.id == selectedProjectID,
@@ -841,7 +845,6 @@ extension SessionStore {
                     continue
                 }
             }
-            guard appStore.activeHostScope == hostScope, !Task.isCancelled else { return outcome }
             // deepseek 由原生通道承接时走协调器：它管代次、single-flight 与失败保留旧页。
             // 未启用时这段完全不参与，下面照旧走既有 app-server 路径。
             if isNativeHarnessDirectoryEnabled,
@@ -863,30 +866,19 @@ extension SessionStore {
                 client: client,
                 hostScope: hostScope
             )
-            if result.page != nil { outcome.succeededRequestCount += 1 }
-            guard appStore.activeHostScope == hostScope, !Task.isCancelled else { return outcome }
-            outcome.fetchedSessionIDs.formUnion((result.page?.sessions ?? []).filter {
+            guard isCurrent() else { return outcome }
+            guard let page = result.page else { continue }
+            outcome.succeededRequestCount += 1
+            outcome.fetchedSessionIDs.formUnion(page.sessions.filter {
                 Self.normalizedRuntimeProvider($0.runtimeProvider ?? $0.source) == runtimeProvider
             }.map(\.id))
-            if deferCommit {
-                if let page = result.page {
-                    outcome.collectedEntries.append(SessionLibraryDirectoryBatchEntry(
-                        workspace: result.workspace,
-                        runtimeProvider: runtimeProvider,
-                        page: page,
-                        requestedCursor: result.requestedCursor,
-                        requestLineage: result.requestLineage
-                    ))
-                }
-            } else {
-                mergeSessionLibraryPages(
-                    [result],
-                    generation: generation,
-                    consistency: consistency,
-                    runtimeProvider: runtimeProvider,
-                    restartsFromFirst: restartFromFirst
-                )
-            }
+            collectPage(SessionLibraryDirectoryBatchEntry(
+                workspace: result.workspace,
+                runtimeProvider: runtimeProvider,
+                page: page,
+                requestedCursor: result.requestedCursor,
+                requestLineage: result.requestLineage
+            ))
         }
         return outcome
     }

@@ -85,7 +85,8 @@ final class SessionStorePublishBudgetTests: XCTestCase {
             AgentWorkspace(project: makeProject(id: $0))
         }
         var pagesByWorkspaceID: [String: SessionsPage] = [:]
-        var expectedIDs: Set<SessionID> = []
+        let existing = makeBudgetSession("existing", projectID: workspaces[0].id, source: "codex")
+        var expectedIDs: Set<SessionID> = [existing.id]
         for workspace in workspaces {
             let codex = makeBudgetSession("codex-\(workspace.id)", projectID: workspace.id, source: "codex")
             let claude = makeBudgetSession("claude-\(workspace.id)", projectID: workspace.id, source: "claude")
@@ -107,6 +108,8 @@ final class SessionStorePublishBudgetTests: XCTestCase {
             clientFactory: { client }
         )
         store.recentWorkspaces = workspaces
+        store.sessions = [existing]
+        WorkspaceSwipeSignpost.resetCounters()
 
         var sessionsPublishCount = 0
         var cancellables: Set<AnyCancellable> = []
@@ -258,6 +261,7 @@ final class SessionStorePublishBudgetTests: XCTestCase {
             clientFactory: { client }
         )
         store.recentWorkspaces = [ws1, wsFailed, ws3]
+        store.sessions = [makeBudgetSession("existing", projectID: ws1.id, source: "codex")]
 
         var sessionsPublishCount = 0
         var cancellables: Set<AnyCancellable> = []
@@ -268,8 +272,113 @@ final class SessionStorePublishBudgetTests: XCTestCase {
 
         await store.refreshSessionLibraryIndex()
 
-        XCTAssertEqual(Set(store.sessions.map(\.id)), [s1.id, s3.id])
+        XCTAssertEqual(Set(store.sessions.map(\.id)), ["existing", s1.id, s3.id])
         XCTAssertEqual(sessionsPublishCount, 1, "部分失败后健康工作区仍应合并为单次发布")
+    }
+
+    func testColdLibraryPublishesFirstNonemptyDirectoryBeforeSlowDirectoryReturns() async {
+        await verifyEarlyDirectoryPublication(hasExistingHistory: false, pausesPublication: false)
+    }
+
+    func testNewPriorityDirectoryPublishesOnIdleBeforeSlowDirectoryReturns() async {
+        await verifyEarlyDirectoryPublication(hasExistingHistory: true, pausesPublication: true)
+    }
+
+    func testColdLibraryPublishesBeforeSlowRuntimeInSameDirectoryReturns() async {
+        let workspace = AgentWorkspace(project: makeProject(id: "directory-with-two-runtimes"))
+        let ready = makeBudgetSession("ready-codex", projectID: workspace.id, source: "codex")
+        let slow = makeBudgetSession("slow-claude", projectID: workspace.id, source: "claude")
+        let delay = InitialLibrarySleepGate()
+        let timeout = InitialLibrarySleepGate()
+        let client = MockSessionStoreClient(
+            projects: [workspace.project], sessions: [],
+            runtimeChannelAvailability: ["codex": true, "claude": true],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        client.workspacePageHandler = { _, runtime in
+            if runtime == "claude" {
+                await delay.wait(0)
+                return SessionsPage(sessions: [slow])
+            }
+            return SessionsPage(sessions: [ready])
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, sessionListSleep: { await timeout.wait($0) }
+        )
+        store.recentWorkspaces = [workspace]
+        let refresh = Task { await store.refreshSessionLibraryIndex() }
+        await delay.waitUntilStarted()
+        XCTAssertEqual(store.sessionLibrarySessions.map(\.id), [ready.id])
+        XCTAssertTrue(store.settledInitialSessionLibraryProfileIDs.contains(appStore.activeHostScope.profileID))
+        XCTAssertTrue(client.requestedControlledGlobalRuntimes.isEmpty)
+
+        await delay.release()
+        await refresh.value
+        await timeout.release()
+        XCTAssertEqual(Set(store.sessionLibrarySessions.map(\.id)), [ready.id, slow.id])
+        XCTAssertEqual(client.requestedWorkspaceRuntimes, ["codex", "claude"])
+    }
+
+    private func verifyEarlyDirectoryPublication(hasExistingHistory: Bool, pausesPublication: Bool) async {
+        let empty = AgentWorkspace(project: makeProject(id: "empty"))
+        let ready = AgentWorkspace(project: makeProject(id: "ready"))
+        let slow = AgentWorkspace(project: makeProject(id: "slow"))
+        let readySession = makeSession(
+            id: "ready-result", projectID: ready.id, title: "Ready", status: "history", source: "codex"
+        )
+        let slowSession = makeSession(
+            id: "slow-result", projectID: slow.id, title: "Slow", status: "history", source: "codex"
+        )
+        let delay = InitialLibrarySleepGate()
+        let timeout = InitialLibrarySleepGate()
+        let workspaces = hasExistingHistory ? [slow, ready, empty] : [empty, ready, slow]
+        let client = MockSessionStoreClient(
+            projects: workspaces.map(\.project), sessions: [],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in SessionsPage(sessions: []) }
+        )
+        client.workspacePageHandler = { workspace, _ in
+            switch workspace.id {
+            case ready.id:
+                return SessionsPage(sessions: [readySession])
+            case slow.id:
+                await delay.wait(0)
+                return SessionsPage(sessions: [slowSession])
+            default:
+                return SessionsPage(sessions: [])
+            }
+        }
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, sessionListSleep: { await timeout.wait($0) }
+        )
+        store.recentWorkspaces = workspaces
+        if hasExistingHistory {
+            store.sessions = [makeSession(
+                id: "existing", projectID: slow.id, title: "History", status: "history", source: "codex"
+            )]
+            store.sessionLibraryPriorityScope = store.workspaceDirectoryScopeKey(for: ready, runtimeProvider: "codex")
+        }
+        store.setWorkspaceHorizontalScrollActive(pausesPublication)
+
+        let refresh = Task { await store.refreshSessionLibraryIndex() }
+        await delay.waitUntilStarted()
+        if pausesPublication {
+            XCTAssertFalse(store.sessionLibrarySessions.contains { $0.id == readySession.id })
+            store.setWorkspaceHorizontalScrollActive(false)
+        }
+        XCTAssertTrue(store.sessionLibrarySessions.contains { $0.id == readySession.id })
+        XCTAssertFalse(store.sessionLibrarySessions.contains { $0.id == slowSession.id })
+        XCTAssertTrue(store.settledInitialSessionLibraryProfileIDs.contains(appStore.activeHostScope.profileID))
+        XCTAssertTrue(client.requestedControlledGlobalRuntimes.isEmpty)
+
+        await delay.release()
+        await refresh.value
+        await timeout.release()
+        XCTAssertTrue(Set([readySession.id, slowSession.id]).isSubset(of: Set(store.sessionLibrarySessions.map(\.id))))
+        XCTAssertEqual(client.requestedWorkspaceIDs, hasExistingHistory ? [ready.id, slow.id, empty.id] : [empty.id, ready.id, slow.id])
     }
 
     private func makeBudgetSession(_ id: String, projectID: String, source: String) -> AgentSession {

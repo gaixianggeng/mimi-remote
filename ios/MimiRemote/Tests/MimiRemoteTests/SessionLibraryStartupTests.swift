@@ -495,7 +495,7 @@ extension ConversationDataFlowTests {
     }
 }
 
-private actor InitialLibrarySleepGate {
+actor InitialLibrarySleepGate {
     private(set) var delays: [UInt64] = []
     private var released = false
     private var sleepers: [CheckedContinuation<Void, Never>] = []
