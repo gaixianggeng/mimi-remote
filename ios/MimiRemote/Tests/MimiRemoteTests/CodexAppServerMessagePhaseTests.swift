@@ -94,6 +94,82 @@ extension ConversationDataFlowTests {
         XCTAssertNil(store.sessionsByID[threadID]?.activeTurnID)
     }
 
+    func testAppServerAutomaticRetryPreservesTurnAndPendingInteractionUntilTerminalError() async throws {
+        let threadID = "thr_automatic_retry"
+        let turnID = "turn_automatic_retry"
+        let metadata = AgentEventMetadata(
+            seq: nil, sessionID: threadID, turnID: turnID, itemID: nil, messageID: nil,
+            clientMessageID: nil, revision: nil, createdAt: nil
+        )
+        let approval = AgentApprovalRequest(
+            id: "approval", title: "Review command", body: nil, kind: "commandExecution", risk: nil
+        )
+        let input = AgentUserInputRequest(
+            id: "input", threadID: threadID, turnID: turnID, itemID: "item", questions: []
+        )
+        let project = makeProject(id: "proj_automatic_retry")
+        let running = makeSession(
+            id: threadID, projectID: project.id, title: "Automatic Retry",
+            status: SessionStatus.running.rawValue, source: "codex", activeTurnID: turnID
+        )
+
+        for (interaction, terminalWillRetry) in [
+            (AgentEvent.approvalRequest(approval, metadata), CodexAppServerJSONValue.bool(false)),
+            (AgentEvent.userInputRequest(input, metadata), nil)
+        ] {
+            let appStore = makeIsolatedAppStore()
+            let conversation = ConversationStore()
+            let scheduler = FakeSessionReminderScheduler()
+            let store = SessionStore(
+                appStore: appStore, conversationStore: conversation, logStore: LogStore(),
+                sessionReminderScheduler: scheduler, runtimeCompletionNotificationsEnabled: true,
+                clientFactory: { MockSessionStoreClient(projects: [project], sessions: [running]) }
+            )
+            store.sessions = [running]
+            let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: threadID)
+            await store.applyRuntimeEvent(.turnStarted(metadata), lease: lease)
+            await store.applyRuntimeEvent(interaction, lease: lease)
+            let pending = try XCTUnwrap(store.sessionsByID[threadID])
+            XCTAssertTrue(pending.pendingApproval != nil || pending.pendingUserInput != nil)
+            XCTAssertNotNil(store.runtimeActivityBySessionID[threadID])
+
+            var projector = CodexAppServerEventProjector()
+            let retry = try XCTUnwrap(projector.project(try decodeAppServerNotification(
+                #"{"method":"error","params":{"threadId":"thr_automatic_retry","turnId":"turn_automatic_retry","willRetry":true,"error":{"message":"Temporary model overload"}}}"#
+            )))
+            await store.applyRuntimeEvent(retry, lease: lease)
+
+            XCTAssertEqual(store.sessionsByID[threadID]?.activeTurnID, turnID)
+            XCTAssertEqual(store.sessionsByID[threadID]?.status, pending.status)
+            XCTAssertEqual(store.sessionsByID[threadID]?.pendingApproval, pending.pendingApproval)
+            XCTAssertEqual(store.sessionsByID[threadID]?.pendingUserInput, pending.pendingUserInput)
+            XCTAssertNotNil(store.runtimeActivityBySessionID[threadID])
+            XCTAssertNil(store.errorMessage)
+            XCTAssertEqual(scheduler.runtimeNotifications.map(\.kind), [.approval])
+            XCTAssertTrue(conversation.messages(for: threadID).contains {
+                $0.kind == .warning && $0.content == "Temporary model overload"
+            })
+
+            var terminalParams: [String: CodexAppServerJSONValue] = [
+                "threadId": .string(threadID), "turnId": .string(turnID),
+                "retryable": .bool(true), "error": .object(["message": .string("Model failed")])
+            ]
+            terminalParams["willRetry"] = terminalWillRetry
+            let terminal = try XCTUnwrap(projector.project(CodexAppServerNotification(
+                method: "error", params: .object(terminalParams)
+            )))
+            await store.applyRuntimeEvent(terminal, lease: lease)
+
+            XCTAssertEqual(store.sessionsByID[threadID]?.status, SessionStatus.failed.rawValue)
+            XCTAssertNil(store.sessionsByID[threadID]?.activeTurnID)
+            XCTAssertNil(store.sessionsByID[threadID]?.pendingApproval)
+            XCTAssertNil(store.sessionsByID[threadID]?.pendingUserInput)
+            XCTAssertNil(store.runtimeActivityBySessionID[threadID])
+            XCTAssertEqual(scheduler.runtimeNotifications.last?.kind, .failed)
+            XCTAssertEqual(scheduler.runtimeNotifications.last?.body, "Model failed")
+        }
+    }
+
     func testAgentMessageWithoutPhaseKeepsLegacyMessageProjection() throws {
         var projector = CodexAppServerEventProjector()
         let event = try XCTUnwrap(projector.project(try decodeAppServerNotification(
