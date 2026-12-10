@@ -371,7 +371,10 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     .padding(fabInsets)
             }
         }
-        .sessionActionSheets(presentation: $sessionActionPresenter.presentation)
+        .sessionActionSheets(
+            presentation: $sessionActionPresenter.presentation,
+            appStore: sessionStore.appStore
+        )
     }
 
     /// 失败会话在「待你处理」里只留 12 小时；页面一直开着时，在最早到期的那一刻重算一次分组，
@@ -695,7 +698,11 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     identityFallback: identityFallback
                 )
             )
-            .sessionRowActions(state: actionState, onAction: handleSessionRowAction)
+            .sessionRowActions(
+                state: actionState,
+                hostScope: sessionStore.appStore.activeHostScope,
+                onAction: handleSessionRowAction
+            )
             .accessibilityIdentifier("workspace.session.\(session.id)")
             .sessionHierarchyRow(
                 row,

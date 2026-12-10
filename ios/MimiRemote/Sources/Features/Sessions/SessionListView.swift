@@ -621,7 +621,10 @@ struct SessionListView: View {
                     )
                 }
                 .animation(sessionRegroupAnimation, value: lifecycleCoordinator.membership)
-                .sessionActionSheets(presentation: $sessionActionPresenter.presentation)
+                .sessionActionSheets(
+                    presentation: $sessionActionPresenter.presentation,
+                    appStore: sessionStore.appStore
+                )
             }
         }
         .sheet(item: $openWorkspacePresenter.presentation) { presentation in
@@ -1363,7 +1366,11 @@ struct SessionListView: View {
                 )
             )
             .accessibilityIdentifier("sessions.row.\(session.id)")
-            .sessionRowActions(state: actionState, onAction: handleSessionRowAction)
+            .sessionRowActions(
+                state: actionState,
+                hostScope: sessionStore.appStore.activeHostScope,
+                onAction: handleSessionRowAction
+            )
             .sessionHierarchyRow(
                 row,
                 expansion: sessionStore.sessionHierarchyExpansion,
@@ -1618,6 +1625,7 @@ struct SessionReviewSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let session: AgentSession
+    let hostScope: HostScope
     @State private var scope: SessionReviewScope = .uncommittedChanges
     @State private var baseBranch = ""
     @State private var commitSHA = ""
@@ -1738,11 +1746,13 @@ struct SessionReviewSheet: View {
     }
 
     private func submit() {
-        guard !isSubmitting, !session.isRunning, let target = normalizedTarget else { return }
+        guard !isSubmitting, !session.isRunning, let target = normalizedTarget,
+              sessionStore.isSessionActionHostCurrent(hostScope) else { return }
         isSubmitting = true
         submissionError = nil
         Task {
-            let didStart = await sessionStore.startReview(session, target: target)
+            let didStart = await sessionStore.startReview(session, target: target, hostScope: hostScope)
+            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
             isSubmitting = false
             if didStart {
                 dismiss()
@@ -1760,13 +1770,15 @@ struct SessionRenameSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let session: AgentSession
+    let hostScope: HostScope
     @State private var name: String
     @State private var isSaving = false
     /// 最近一次保存失败的原因。就地展示并保留输入，「保存」即重试入口（#508）。
     @State private var failure: OperationFeedback?
 
-    init(session: AgentSession) {
+    init(session: AgentSession, hostScope: HostScope) {
         self.session = session
+        self.hostScope = hostScope
         _name = State(initialValue: session.title)
     }
 
@@ -1810,10 +1822,12 @@ struct SessionRenameSheet: View {
     }
 
     private func save() {
-        guard !isSaving, !normalizedName.isEmpty else { return }
+        let name = normalizedName
+        guard !isSaving, !name.isEmpty, sessionStore.isSessionActionHostCurrent(hostScope) else { return }
         isSaving = true
         Task {
-            let failure = await sessionStore.renameSessionReportingFailure(session, name: normalizedName)
+            let failure = await sessionStore.renameSessionReportingFailure(session, name: name, hostScope: hostScope)
+            guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
             isSaving = false
             guard let failure else {
                 dismiss()

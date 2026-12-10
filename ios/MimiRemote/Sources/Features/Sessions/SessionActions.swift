@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -174,10 +175,9 @@ enum SessionRowAction: Equatable {
     case toggleReadState(AgentSession)
     case toggleArchived(AgentSession)
     case takeOver(AgentSession)
-    case presentRename(AgentSession)
+    case presentSheet(SessionActionPresentation)
     case duplicate(AgentSession)
     case compactContext(AgentSession)
-    case presentReview(AgentSession)
     case handoffToWorktree(AgentSession)
     case scheduleReminder(AgentSession, after: TimeInterval)
     case clearReminder(AgentSession)
@@ -209,14 +209,13 @@ enum SessionRowActionDispatcher {
             SessionRowActionController(sessionStore: sessionStore, session: session).toggleArchived()
         case let .takeOver(session):
             sessionStore.takeOverSession(session)
-        case let .presentRename(session):
-            present(.rename(session))
+        case let .presentSheet(destination):
+            guard sessionStore.isSessionActionHostCurrent(destination.hostScope) else { return }
+            present(destination)
         case let .duplicate(session):
             Task { await sessionStore.duplicateSessionInCurrentWorkspace(session) }
         case let .compactContext(session):
             Task { await sessionStore.compactSessionContext(session) }
-        case let .presentReview(session):
-            present(.review(session))
         case let .handoffToWorktree(session):
             Task { await sessionStore.handoffSessionToWorktree(session) }
         case let .scheduleReminder(session, interval):
@@ -299,15 +298,27 @@ private struct SessionRowActionController {
 
 /// 会话管理 Sheet 使用单一枚举路由，避免重命名和 Review 各自维护布尔状态。
 enum SessionActionPresentation: Identifiable, Equatable {
-    case rename(AgentSession)
-    case review(AgentSession)
+    case rename(AgentSession, hostScope: HostScope)
+    case review(AgentSession, hostScope: HostScope)
 
-    var id: String {
+    enum ID: Hashable {
+        case rename(HostSessionLease)
+        case review(HostSessionLease)
+    }
+
+    var id: ID {
         switch self {
-        case .rename(let session):
-            return "rename:\(session.id)"
-        case .review(let session):
-            return "review:\(session.id)"
+        case .rename(let session, let hostScope):
+            return .rename(HostSessionLease(hostScope: hostScope, sessionID: session.id))
+        case .review(let session, let hostScope):
+            return .review(HostSessionLease(hostScope: hostScope, sessionID: session.id))
+        }
+    }
+
+    var hostScope: HostScope {
+        switch self {
+        case .rename(_, let hostScope), .review(_, let hostScope):
+            return hostScope
         }
     }
 }
@@ -323,6 +334,7 @@ final class SessionActionSheetPresenter: ObservableObject {
 /// 纯值类型驱动的会话菜单内容，不持有 `@EnvironmentObject sessionStore` 或独立 `.sheet`。
 struct SessionActionMenuBody: View {
     let state: SessionRowActionState
+    let hostScope: HostScope
     let onAction: (SessionRowAction) -> Void
 
     var body: some View {
@@ -433,7 +445,7 @@ struct SessionActionMenuBody: View {
                 Divider()
 
                 Button {
-                    onAction(.presentRename(session))
+                    onAction(.presentSheet(.rename(session, hostScope: hostScope)))
                 } label: {
                     Label(L10n.text("ui.rename"), systemImage: "pencil")
                 }
@@ -456,7 +468,7 @@ struct SessionActionMenuBody: View {
                 .disabled(!state.canCompactContext)
 
                 Button {
-                    onAction(.presentReview(session))
+                    onAction(.presentSheet(.review(session, hostScope: hostScope)))
                 } label: {
                     Label(L10n.text("ui.start_code_review"), systemImage: "checklist.checked")
                 }
@@ -515,11 +527,13 @@ struct SessionActionMenuContent: View {
     @EnvironmentObject private var sessionStore: SessionStore
 
     let session: AgentSession
+    let hostScope: HostScope
     @Binding var presentation: SessionActionPresentation?
 
     var body: some View {
         SessionActionMenuBody(
-            state: SessionRowActionState(session: session, sessionStore: sessionStore)
+            state: SessionRowActionState(session: session, sessionStore: sessionStore),
+            hostScope: hostScope
         ) { action in
             SessionRowActionDispatcher.perform(action, in: sessionStore) { destination in
                 presentation = destination
@@ -544,14 +558,22 @@ struct CurrentSessionRefreshMenuButton: View {
 
 private struct SessionActionSheetsModifier: ViewModifier {
     @Binding var presentation: SessionActionPresentation?
+    let appStore: AppStore
 
     func body(content: Content) -> some View {
         content.sheet(item: $presentation) { destination in
-            switch destination {
-            case .rename(let session):
-                SessionRenameSheet(session: session)
-            case .review(let session):
-                SessionReviewSheet(session: session)
+            Group {
+                switch destination {
+                case .rename(let session, let hostScope):
+                    SessionRenameSheet(session: session, hostScope: hostScope)
+                case .review(let session, let hostScope):
+                    SessionReviewSheet(session: session, hostScope: hostScope)
+                }
+            }
+            .onReceive(appStore.$activeHostState.map(\.scope).removeDuplicates()) { hostScope in
+                if presentation?.id == destination.id, destination.hostScope != hostScope {
+                    presentation = nil
+                }
             }
         }
     }
@@ -561,12 +583,13 @@ private struct SessionActionSheetsModifier: ViewModifier {
 /// 彻底移除每行的 `@EnvironmentObject sessionStore` 订阅与独立 `.sheet`。
 struct SessionRowSharedActionsModifier: ViewModifier {
     let state: SessionRowActionState
+    let hostScope: HostScope
     let onAction: (SessionRowAction) -> Void
 
     func body(content: Content) -> some View {
         content
             .contextMenu {
-                SessionActionMenuBody(state: state, onAction: onAction)
+                SessionActionMenuBody(state: state, hostScope: hostScope, onAction: onAction)
             }
             // 自定义动作与上下文菜单使用同一份快照与页面共享处理器；标签始终反映当前状态，
             // regular iPad 即使不启用 swipe 也保留完整的 VoiceOver 等价入口。
@@ -597,19 +620,20 @@ private struct SessionActionsContextMenuModifier: ViewModifier {
     @EnvironmentObject private var sessionStore: SessionStore
     @State private var presentation: SessionActionPresentation?
     let session: AgentSession
+    let hostScope: HostScope
 
     func body(content: Content) -> some View {
         let state = SessionRowActionState(session: session, sessionStore: sessionStore)
 
         content
             .modifier(
-                SessionRowSharedActionsModifier(state: state) { action in
+                SessionRowSharedActionsModifier(state: state, hostScope: hostScope) { action in
                     SessionRowActionDispatcher.perform(action, in: sessionStore) { destination in
                         presentation = destination
                     }
                 }
             )
-            .sessionActionSheets(presentation: $presentation)
+            .sessionActionSheets(presentation: $presentation, appStore: sessionStore.appStore)
     }
 }
 
@@ -687,20 +711,22 @@ private struct SessionRowSwipeActionsModifier: ViewModifier {
 
 extension View {
     func sessionActionSheets(
-        presentation: Binding<SessionActionPresentation?>
+        presentation: Binding<SessionActionPresentation?>,
+        appStore: AppStore
     ) -> some View {
-        modifier(SessionActionSheetsModifier(presentation: presentation))
+        modifier(SessionActionSheetsModifier(presentation: presentation, appStore: appStore))
     }
 
     func sessionRowActions(
         state: SessionRowActionState,
+        hostScope: HostScope,
         onAction: @escaping (SessionRowAction) -> Void
     ) -> some View {
-        modifier(SessionRowSharedActionsModifier(state: state, onAction: onAction))
+        modifier(SessionRowSharedActionsModifier(state: state, hostScope: hostScope, onAction: onAction))
     }
 
-    func sessionRowActions(_ session: AgentSession) -> some View {
-        modifier(SessionActionsContextMenuModifier(session: session))
+    func sessionRowActions(_ session: AgentSession, hostScope: HostScope) -> some View {
+        modifier(SessionActionsContextMenuModifier(session: session, hostScope: hostScope))
     }
 
     func sessionRowSwipeActions(
