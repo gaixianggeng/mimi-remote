@@ -711,11 +711,17 @@ final class HarnessHostEventObserverTests: XCTestCase {
             endpoint: "https://foreground-resume.example.invalid", token: "fixture"
         ))
         let catalog = MockSessionStoreClient(projects: [], sessions: [])
+        var probeCount = 0
+        catalog.runtimeChannelDiagnosticsHandler = {
+            probeCount += 1
+            return [:]
+        }
+        let initialTime = Date(timeIntervalSince1970: 2_000)
+        var now = initialTime
         let store = SessionStore(
             appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
-            clientFactory: { catalog }
+            clientFactory: { catalog }, sessionListNow: { now }
         )
-        let initialTime = Date(timeIntervalSince1970: 2_000)
         let ttl = SessionStore.runtimeChannelCapabilityRefreshCooldown
         catalog.runtimeChannelErrors = ["deepseek"]
         await store.refreshAppServerModelOptions(channelCapabilityCooldown: ttl, now: initialTime)
@@ -733,7 +739,9 @@ final class HarnessHostEventObserverTests: XCTestCase {
         store.suspendForBackground()
         appStore.suspendCredentialsForBackground()
         try await appStore.restoreCredentialsForForeground()
+        now = initialTime.addingTimeInterval(3)
         await store.resumeFromForeground()
+        XCTAssertEqual(probeCount, 3, "30 秒内回前台不重探通道能力")
         XCTAssertEqual(appStore.activeHostScope, hostScope)
         XCTAssertEqual(clients.count, 2)
         let resumed = try XCTUnwrap(clients.last)
@@ -753,6 +761,51 @@ final class HarnessHostEventObserverTests: XCTestCase {
         try await appStore.restoreCredentialsForForeground()
         await store.resumeFromForeground()
         XCTAssertEqual(clients.count, 2, "明确禁用的通道回前台时不应重挂")
+    }
+
+    func testForegroundRechecksExpiredCapabilityBeforeStartingHarnessThatWasDisabledInBackground() async throws {
+        var clients: [FakeHarnessSessionClient] = []
+        let appStore = makeIsolatedAppStoreForHarnessHostEvents { _, _ in
+            let client = FakeHarnessSessionClient()
+            clients.append(client)
+            return client
+        }
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://disabled-harness.example.invalid", token: "fixture"
+        ))
+        let catalog = MockSessionStoreClient(
+            projects: [], sessions: [], runtimeChannelAvailability: ["codex": true, "deepseek": true]
+        )
+        var now = Date(timeIntervalSince1970: 3_000)
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { catalog }, sessionListNow: { now }
+        )
+        let hostScope = appStore.activeHostScope
+        let ttl = SessionStore.runtimeChannelCapabilityRefreshCooldown
+        await store.refreshAppServerModelOptions(channelCapabilityCooldown: ttl, now: now)
+        XCTAssertEqual(clients.first?.startHostEventsCallCount, 1)
+
+        store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        catalog.runtimeChannelAvailability["deepseek"] = false
+        now = now.addingTimeInterval(ttl + 1)
+        let probe = PreparedConnectionGate()
+        defer { Task { await probe.release() } }
+        catalog.runtimeChannelDiagnosticsHandler = {
+            await probe.wait()
+            return [:]
+        }
+        try await appStore.restoreCredentialsForForeground()
+        await store.resumeFromForeground()
+        await probe.waitUntilStarted()
+        XCTAssertEqual(appStore.activeHostScope, hostScope)
+        XCTAssertEqual(clients.count, 1, "新 bundle 必须等到拿到最新通道状态才能开流")
+
+        await probe.release()
+        await waitFor { !store.isNativeHarnessDirectoryEnabled }
+        XCTAssertFalse(store.isNativeHarnessDirectoryEnabled)
+        XCTAssertEqual(clients.count, 1, "后台期间关闭的通道不能重新打开")
     }
 
     func testForegroundRetriesAnInterruptedFirstWorkspaceProbeWithoutReopeningTheTab() async throws {
@@ -1114,7 +1167,7 @@ final class HarnessHostEventObserverTests: XCTestCase {
             hostContext: context
         ))
         fixture.store.availableRuntimeProviders.insert("deepseek")
-        fixture.store.installNativeHarnessHostEvents()
+        fixture.store.recordNativeHarnessAvailability(true, at: fixture.store.sessionListNow())
         return client
     }
 

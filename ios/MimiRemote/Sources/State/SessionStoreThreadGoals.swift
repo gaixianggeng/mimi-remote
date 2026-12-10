@@ -76,7 +76,8 @@ extension SessionStore {
     /// 聚合刷新与单通道重试共用同一套判定。未知探测不覆盖已知结果。
     func refreshRuntimeChannelCapabilities(
         using client: any SessionStoreAPIClient,
-        hostScope: HostScope
+        hostScope: HostScope,
+        now: Date
     ) async -> RuntimeChannelCapabilityProbeOutcome {
         let probe = beginRuntimeCapabilityProbe(hostScope: hostScope)
         var observations: [String: [RuntimeCapabilityField: Bool]] = [:]
@@ -95,9 +96,9 @@ extension SessionStore {
         guard isCurrentRuntimeCapabilityProbe(probe) else { return .cancelledOrStale }
         let diagnostics = await client.runtimeChannelDiagnostics()
         guard isCurrentRuntimeCapabilityProbe(probe) else { return .cancelledOrStale }
-        applyRuntimeCapabilityObservations(observations, diagnostics: diagnostics, probe: probe)
+        applyRuntimeCapabilityObservations(observations, diagnostics: diagnostics, probe: probe, now: now)
         if observations[Self.nativeHarnessRuntimeProvider]?[.availability] == nil {
-            restoreNativeHarnessHostEvents()
+            restoreNativeHarnessHostEvents(now: now)
         }
         return allObserved ? .completedAllObserved : .completedWithErrors
     }
@@ -115,7 +116,9 @@ extension SessionStore {
         guard isCurrentRuntimeCapabilityProbe(probe), let available = observation[.availability] else { return false }
         let diagnostics = await client.runtimeChannelDiagnostics()
         guard isCurrentRuntimeCapabilityProbe(probe) else { return false }
-        applyRuntimeCapabilityObservations([provider: observation], diagnostics: diagnostics, probe: probe)
+        applyRuntimeCapabilityObservations(
+            [provider: observation], diagnostics: diagnostics, probe: probe, now: sessionListNow()
+        )
         // 一个过时的重试不能借用较新请求的成功来切换页面筛选。
         guard runtimeCapabilityProbeHistory.isLatestAvailability(probe.revision, for: provider) else { return false }
         return available
@@ -123,7 +126,8 @@ extension SessionStore {
 
     func retireRuntimeCapabilityRefreshForBackground() {
         let hostScope = appStore.activeHostScope
-        if appServerModelRefreshLease?.hostScope == hostScope, nativeHarnessHostEventsScope != hostScope {
+        if appServerModelRefreshLease?.hostScope == hostScope,
+           nativeHarnessAvailabilityObservation?.hostScope != hostScope {
             interruptedNativeHarnessProbeScope = hostScope
         }
         appServerModelRefreshLease = nil
@@ -162,7 +166,8 @@ extension SessionStore {
     private func applyRuntimeCapabilityObservations(
         _ observations: [String: [RuntimeCapabilityField: Bool]],
         diagnostics: [String: RuntimeChannelDiagnostic],
-        probe: RuntimeCapabilityProbe
+        probe: RuntimeCapabilityProbe,
+        now: Date
     ) {
         var projections: [RuntimeCapabilityField: Set<String>] = [
             .availability: availableRuntimeProviders,
@@ -200,14 +205,8 @@ extension SessionStore {
            runtimeChannelDiagnosticsByProvider != diagnostics {
             runtimeChannelDiagnosticsByProvider = diagnostics
         }
-        if nativeHarnessAvailability != nil, interruptedNativeHarnessProbeScope == probe.hostScope {
-            interruptedNativeHarnessProbeScope = nil
-        }
-        if nativeHarnessAvailability == true {
-            installNativeHarnessHostEvents()
-        } else if nativeHarnessAvailability == false {
-            stopNativeHarnessHostEvents(onlyIfUnavailable: true)
-            stopNativeHarnessDirectory()
+        if let nativeHarnessAvailability {
+            recordNativeHarnessAvailability(nativeHarnessAvailability, at: now)
         }
     }
 

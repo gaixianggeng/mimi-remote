@@ -3094,7 +3094,7 @@ extension SessionStore {
         isRefreshingPermissionProfiles = false
         runtimeCapabilityProbeHistory.retire()
         interruptedNativeHarnessProbeScope = nil
-        nativeHarnessHostEventsScope = nil
+        nativeHarnessAvailabilityObservation = nil
         availableRuntimeProviders = ["codex"]
         runtimeChannelDiagnosticsByProvider = [:]
         threadGoalRuntimeProviders = ["codex"]
