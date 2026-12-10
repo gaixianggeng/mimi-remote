@@ -694,7 +694,7 @@ final class WorkspaceSwipeFetchGateController {
     }
 }
 
-/// 非发布引用盒子：隔离工作区 Tab 切回时的目录 30s 冷却、已定位 `(hostScope, workspaceID)` 与目录调用权，
+/// 非发布引用盒子：隔离工作区 Tab 切回时的目录 30s 冷却、正文翻页定位与目录调用权，
 /// 写入不触发 `WorkspaceRootView.body` 重算。
 @MainActor
 final class WorkspaceTabReenterCoordinator {
@@ -704,7 +704,6 @@ final class WorkspaceTabReenterCoordinator {
     private var lastCatalogSuccessHostScope: HostScope?
     private var lastCatalogSuccessDate: Date?
     private var lastPositionedPagerTarget: (hostScope: HostScope, workspaceID: String)?
-    private var lastPositionedStripTarget: (hostScope: HostScope, workspaceID: String)?
 
     func shouldSkipAutomaticCatalogRefresh(
         hostScope: HostScope,
@@ -740,27 +739,77 @@ final class WorkspaceTabReenterCoordinator {
         return true
     }
 
-    func shouldPositionStrip(hostScope: HostScope, workspaceID: String) -> Bool {
-        if let last = lastPositionedStripTarget,
-           last.hostScope == hostScope,
-           last.workspaceID == workspaceID {
-            return false
-        }
-        lastPositionedStripTarget = (hostScope, workspaceID)
-        return true
-    }
-
-    func recordPositionedSelection(hostScope: HostScope, workspaceID: String?) {
+    func recordPositionedPagerSelection(hostScope: HostScope, workspaceID: String?) {
         guard let workspaceID else {
             invalidatePositioning()
             return
         }
         lastPositionedPagerTarget = (hostScope, workspaceID)
-        lastPositionedStripTarget = (hostScope, workspaceID)
     }
 
     func invalidatePositioning() {
         lastPositionedPagerTarget = nil
-        lastPositionedStripTarget = nil
+    }
+}
+
+/// 每个横滚视图持有自己的非发布可见性记录，重建后由新视图的几何重新确认。
+@MainActor
+final class WorkspaceStripPositioning {
+    struct Target: Hashable {
+        let hostScope: HostScope
+        let workspaceID: String
+    }
+
+    private var visibleTarget: Target?
+
+    func recordVisibility(_ isVisible: Bool?, for target: Target) {
+        guard let isVisible else { return }
+        visibleTarget = isVisible ? target : nil
+    }
+
+    func shouldPosition(_ target: Target) -> Bool {
+        visibleTarget != target
+    }
+
+    nonisolated static func horizontalVisibility(chipFrame: CGRect, viewport: CGSize?) -> Bool? {
+        guard let viewport, viewport.width > 0, viewport.height > 0,
+              chipFrame.width > 0, chipFrame.minX.isFinite, chipFrame.maxX.isFinite else { return nil }
+        return chipFrame.maxX > 0 && chipFrame.minX < viewport.width
+    }
+}
+
+struct WorkspaceStripScrollReader<Content: View>: View {
+    let selection: () -> WorkspaceStripPositioning.Target?
+    @ViewBuilder let content: (ScrollViewProxy, WorkspaceStripPositioning) -> Content
+    @State private var positioning = WorkspaceStripPositioning()
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            content(proxy, positioning)
+                .task {
+                    guard let target = selection(), positioning.shouldPosition(target) else { return }
+                    // 容器刚挂载时给内容一次布局机会，并拒绝已经离开或被替换的定位请求。
+                    await Task.yield()
+                    guard !Task.isCancelled, selection() == target, positioning.shouldPosition(target) else { return }
+                    proxy.scrollTo(target.workspaceID, anchor: .center)
+                }
+        }
+    }
+}
+
+struct WorkspaceStripChipVisibilityProbe: View {
+    let onVisibilityChange: (Bool?) -> Void
+
+    var body: some View {
+        Color.clear
+            .onGeometryChange(for: Bool?.self) { geometry in
+                // 只测条带内的横向裁剪，父级 Tab 隐藏或切页的位移不会改变坐标。
+                let space = NamedCoordinateSpace.scrollView(axis: .horizontal)
+                return WorkspaceStripPositioning.horizontalVisibility(
+                    chipFrame: geometry.frame(in: space), viewport: geometry.bounds(of: space)?.size
+                )
+            } action: { onVisibilityChange($0) }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 }
