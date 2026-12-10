@@ -152,7 +152,6 @@ struct UnifiedWorkbenchShell: View {
                 if !appStore.canEnterWorkbench && !appStore.hasNoConfiguredHost && !didApplyDebugLaunchRoute {
                     openConnectionSettings(layout: layout)
                 }
-                synchronizeSidebarLifecycle(usesCompactNavigation: layout.usesCompactNavigation)
             }
             .task(id: pendingRelaySetupTaskID) {
                 applyPendingRelaySetup(layout: layout)
@@ -161,15 +160,14 @@ struct UnifiedWorkbenchShell: View {
                 applyPendingManagedConnectionRoute(layout: layout)
             }
             .onChange(
-                of: sidebarLifecycleObservations(usesCompactNavigation: layout.usesCompactNavigation)
-            ) { _, observations in
-                synchronizeSidebarLifecycle(
-                    observations: observations,
-                    usesCompactNavigation: layout.usesCompactNavigation
-                )
+                of: sidebarLifecycleInput(usesCompactNavigation: layout.usesCompactNavigation),
+                initial: true
+            ) { _, input in
+                guard input.usesCompactNavigation == (lastCompactNavigation ?? layout.usesCompactNavigation),
+                      input.hostScope == appStore.activeHostScope else { return }
+                sidebarHighlightCoordinator.synchronize(input)
             }
             .onChange(of: appStore.activeHostScope.profileID) { _, _ in
-                synchronizeSidebarLifecycle(usesCompactNavigation: layout.usesCompactNavigation)
                 workspaceRuntimeSelection.reset()
                 workspaceBrowseSelection.reset()
                 // 会话 ID 只在同一台电脑内唯一，换电脑后旧历史不能再用于 ⌘[ / ⌘]。
@@ -983,7 +981,7 @@ struct UnifiedWorkbenchShell: View {
             session: session,
             kind: kind,
             isSelected: navigationState.selection == .session(session.id),
-            isRecentlyCompleted: sidebarHighlightCoordinator.highlightedSessionID == session.id,
+            isRecentlyCompleted: sidebarHighlightCoordinator.isHighlighted(session.id, in: appStore.activeHostScope),
             completionObservedAt: sessionStore.historyCompletionObservedAtBySessionID[session.id],
             // 各分区只在组头显示项目头像；运行分区同时隐藏后续同项目的重复状态菊花。
             // 派生子会话例外：它们挂在父会话下，自己的运行状态必须看得见。
@@ -1019,10 +1017,9 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    private func sidebarLifecycleObservations(
-        usesCompactNavigation: Bool
-    ) -> [SessionLifecycleObservation] {
-        WorkbenchShellSidebarComputationPolicy.sidebarLifecycleObservations(
+    private func sidebarLifecycleInput(usesCompactNavigation: Bool) -> SessionSidebarLifecycleInput {
+        let hostScope = appStore.activeHostScope
+        let observations = WorkbenchShellSidebarComputationPolicy.sidebarLifecycleObservations(
             usesCompactNavigation: usesCompactNavigation
         ) {
             sessionStore.sessions.map { session in
@@ -1032,20 +1029,10 @@ struct UnifiedWorkbenchShell: View {
                 )
             }
         }
-    }
-
-    private func synchronizeSidebarLifecycle(
-        observations: [SessionLifecycleObservation]? = nil,
-        usesCompactNavigation: Bool
-    ) {
-        guard WorkbenchShellSidebarComputationPolicy.shouldComputeSidebarData(
-            usesCompactNavigation: usesCompactNavigation
-        ) else {
-            return
-        }
-        sidebarHighlightCoordinator.observe(
-            profileID: appStore.activeHostScope.profileID,
-            observations: observations ?? sidebarLifecycleObservations(usesCompactNavigation: false)
+        return SessionSidebarLifecycleInput(
+            usesCompactNavigation: usesCompactNavigation,
+            hostScope: hostScope,
+            observations: observations
         )
     }
 
@@ -1700,6 +1687,10 @@ struct UnifiedWorkbenchShell: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             lastCompactNavigation = layout.usesCompactNavigation
+            // 即使两次换树落在同一轮渲染，也要按每次实际提交暂停或重建观察基线。
+            sidebarHighlightCoordinator.synchronize(
+                sidebarLifecycleInput(usesCompactNavigation: layout.usesCompactNavigation)
+            )
             handleLayoutModeChange(
                 usesCompactNavigation: layout.usesCompactNavigation,
                 layout: layout

@@ -83,6 +83,86 @@ final class WorkbenchLayoutModeCommitTests: XCTestCase {
         XCTAssertEqual(commits, 1)
     }
 
+    func testSidebarCompletionRebaselinesAfterCommittedCompactLayout() throws {
+        let scope = HostScope(profileID: "host", installationID: "installation", generation: 1)
+        let pending = SessionLifecycleObservation(id: "pending", phase: .waiting)
+        let finished = SessionLifecycleObservation(id: pending.id, phase: .completion)
+        let liveWaiting = SessionLifecycleObservation(id: "live", phase: .waiting)
+        let liveFinished = SessionLifecycleObservation(id: liveWaiting.id, phase: .completion)
+        var expiryActions: [@MainActor () -> Void] = []
+        var cancelledExpiries: [Int] = []
+        let highlights = SessionSidebarHighlightCoordinator { expire in
+            let index = expiryActions.count
+            expiryActions.append(expire)
+            return { cancelledExpiries.append(index) }
+        }
+        let gate = makeGate()
+
+        func observe(_ observations: [SessionLifecycleObservation], compact: Bool = false) {
+            highlights.synchronize(SessionSidebarLifecycleInput(
+                usesCompactNavigation: compact, hostScope: scope, observations: observations
+            ))
+        }
+
+        observe([pending, liveWaiting])
+        let endNarrowing = gate.sizeTransitionWillBegin()
+        gate.request { observe([], compact: true) }
+        runScheduled()
+
+        // 提议缩窄时宽屏仍在显示，必须继续处理实时完成。
+        observe([pending, liveFinished])
+        XCTAssertTrue(highlights.isHighlighted(liveFinished.id, in: scope))
+        let previousExpiry = try XCTUnwrap(expiryActions.first)
+
+        endNarrowing()
+        XCTAssertNil(highlights.highlightedSessionID)
+        XCTAssertEqual(cancelledExpiries, [0])
+        // 紧凑布局期间经过旧高亮截止时间，另一个会话也已经完成。
+        observe([finished, liveFinished], compact: true)
+        previousExpiry()
+        XCTAssertNil(highlights.highlightedSessionID)
+        XCTAssertEqual(expiryActions.count, 1)
+
+        gate.request { observe([finished, liveFinished]) }
+        runScheduled()
+        XCTAssertNil(highlights.highlightedSessionID, "恢复宽屏时先以当前终态建立基线")
+
+        observe([pending, liveFinished])
+        observe([finished, liveFinished])
+        XCTAssertTrue(highlights.isHighlighted(finished.id, in: scope))
+        XCTAssertEqual(expiryActions.count, 2)
+        let currentExpiry = try XCTUnwrap(expiryActions.last)
+        currentExpiry()
+        XCTAssertNil(highlights.highlightedSessionID)
+    }
+
+    func testSupersededCompactProposalKeepsTheWideSidebarBaseline() {
+        let scope = HostScope(profileID: "host", installationID: "installation", generation: 1)
+        let waiting = SessionLifecycleObservation(id: "session", phase: .waiting)
+        let completed = SessionLifecycleObservation(id: waiting.id, phase: .completion)
+        let highlights = SessionSidebarHighlightCoordinator { _ in {} }
+        let gate = makeGate()
+
+        highlights.synchronize(SessionSidebarLifecycleInput(
+            usesCompactNavigation: false, hostScope: scope, observations: [waiting]
+        ))
+        let endTransition = gate.sizeTransitionWillBegin()
+        gate.request {
+            highlights.synchronize(SessionSidebarLifecycleInput(
+                usesCompactNavigation: true, hostScope: scope, observations: []
+            ))
+        }
+        // 过渡尚未结束，宽度已经回到已提交的宽屏布局。
+        gate.request {}
+        runScheduled()
+        endTransition()
+
+        highlights.synchronize(SessionSidebarLifecycleInput(
+            usesCompactNavigation: false, hostScope: scope, observations: [completed]
+        ))
+        XCTAssertTrue(highlights.isHighlighted(completed.id, in: scope))
+    }
+
     func testHandoffRestoresFocusAndPanelForSameScopeOnce() {
         let handoff = ComposerLayoutHandoff()
         let scope = ComposerDraftScopeKey.session("session-a")
