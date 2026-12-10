@@ -1192,6 +1192,16 @@ extension View {
     func workbenchProminentActionStyle() -> some View {
         buttonStyle(.borderedProminent)
     }
+
+    /// 局部主操作覆盖默认深色的控件高亮，其他外观继续继承现有 tint。
+    @ViewBuilder
+    func codexDarkPrimaryActionTint(_ tokens: ThemeTokens) -> some View {
+        if tokens.usesCodexDarkPalette {
+            tint(tokens.primaryAction)
+        } else {
+            self
+        }
+    }
 }
 
 extension View {
@@ -1708,7 +1718,7 @@ extension View {
 /// 服务端 primary / secondary 槽位变化而展示不同的三个圆环。
 struct CombinedUsageItem: Identifiable {
     /// Codex 用低饱和墨蓝，Claude 两个窗口用陶土色深浅，Gemini 两个窗口用玉青色深浅，与梅子紫热力图和暖白底同温。
-    /// 深色外观整体提亮一档，否则墨蓝和玉青会沉进 #1F1F1F 的卡片底。
+    /// 深色外观整体提亮一档，在默认深色的 #0E0E10 画布和 #1A1B1E 卡片上均清楚可辨。
     private struct Palette {
         let codex: Color
         let claudeLong: Color

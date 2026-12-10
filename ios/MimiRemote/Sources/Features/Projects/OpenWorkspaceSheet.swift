@@ -316,7 +316,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                 }
                 .quickLookPreview($model.previewURL)
         }
-        .tint(tokens.primaryAction)
+        .tint(tokens.accentHighlight)
         // 目录浏览、路径条与说明文字共用一张画布，行本身不再另铺白底：
         // 一屏只有一层底色时，20 多行的节奏才由行距和分隔线决定，而不是由色块堆叠决定。
         .presentationBackground(tokens.sidebarBackground)
@@ -649,7 +649,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                             Text(L10n.text("ui.try_again"))
                                 .font(themeStore.uiFont(size: 13, weight: .semibold))
                         }
-                        .foregroundStyle(tokens.accent)
+                        .foregroundStyle(tokens.accentHighlight)
                         .frame(minHeight: 32)
                         .contentShape(Rectangle())
                     }
@@ -1073,12 +1073,12 @@ struct WorkspaceCurrentDirectoryCard: View {
                     .font(themeStore.uiFont(size: 14, weight: .semibold))
                     .lineLimit(1)
             }
-            .foregroundStyle(tokens.accent)
+            .foregroundStyle(tokens.accentHighlight)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
             .background(tokens.accentSoft, in: Capsule())
             .overlay {
-                Capsule().strokeBorder(tokens.accent.opacity(0.16), lineWidth: 1)
+                Capsule().strokeBorder(tokens.accentHighlight.opacity(0.16), lineWidth: 1)
             }
             .accessibilityElement(children: .combine)
             .accessibilityLabel(crumb.name)

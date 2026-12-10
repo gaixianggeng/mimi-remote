@@ -266,7 +266,7 @@ struct DoctorView: View {
         }
         .settingsCanvasBackground(tokens: tokens)
         .navigationTitle(L10n.text("ui.diagnosis"))
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         .task {
             guard doctorState == .idle else {
                 return
@@ -316,7 +316,7 @@ struct DoctorView: View {
                     }
                 }
                 .buttonStyle(.bordered)
-                .tint(tokens.accent)
+                .tint(tokens.accentHighlight)
                 .disabled(activeOperation != nil)
             }
 

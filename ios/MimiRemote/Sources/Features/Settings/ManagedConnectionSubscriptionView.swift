@@ -72,7 +72,7 @@ struct ManagedConnectionSubscriptionView: View {
         .settingsDetailPage(tokens: tokens)
         .navigationTitle(L10n.text("ui.managed_subscription_title"))
         .navigationBarTitleDisplayMode(.inline)
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         .sensoryFeedback(.success, trigger: isEntitled) { _, entitled in entitled }
         .task {
             if entitlementStore.products.isEmpty {
@@ -177,7 +177,7 @@ struct ManagedConnectionSubscriptionView: View {
                 SettingsValueLabel(
                     title: L10n.text("ui.managed_transfer_add_device"),
                     systemImage: "qrcode",
-                    titleTint: tokens.accent
+                    titleTint: tokens.accentHighlight
                 )
             }
             .buttonStyle(.plain)
@@ -359,7 +359,7 @@ struct ManagedConnectionSubscriptionView: View {
                 ConnectionRowLabel(
                     title: L10n.text("ui.relay_enabled_short"),
                     systemImage: "checkmark.circle.fill",
-                    iconTint: tokens.accent
+                    iconTint: tokens.accentHighlight
                 )
                 .settingsStandardListRow()
                 if canSwitchToFree {
@@ -370,7 +370,7 @@ struct ManagedConnectionSubscriptionView: View {
                             title: L10n.text(sessionStore.isSwitchingToFreeRelay
                                 ? "ui.relay_switching" : "ui.relay_switch_to_free"),
                             systemImage: "arrow.uturn.backward",
-                            titleTint: tokens.accent
+                            titleTint: tokens.accentHighlight
                         )
                     }
                     .buttonStyle(.plain)
@@ -398,7 +398,7 @@ struct ManagedConnectionSubscriptionView: View {
                     ConnectionRowLabel(
                         title: L10n.text("ui.relay_enable_current"),
                         systemImage: "network.badge.shield.half.filled",
-                        titleTint: tokens.accent
+                        titleTint: tokens.accentHighlight
                     )
                 }
                 .buttonStyle(.plain)
@@ -649,7 +649,7 @@ struct ManagedConnectionSubscriptionView: View {
                 SettingsValueLabel(
                     title: L10n.text("ui.managed_transfer_scan_row"),
                     systemImage: "qrcode.viewfinder",
-                    titleTint: tokens.accent
+                    titleTint: tokens.accentHighlight
                 )
                 .padding(.vertical, wrappedRowPadding)
             }

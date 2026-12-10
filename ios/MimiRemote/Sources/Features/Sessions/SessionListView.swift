@@ -1515,7 +1515,7 @@ struct SessionReviewSheet: View {
                 }
             }
         }
-        .tint(tokens.primaryAction)
+        .tint(tokens.accentHighlight)
         .interactiveDismissDisabled(isSubmitting)
         .presentationDetents([.medium, .large])
     }

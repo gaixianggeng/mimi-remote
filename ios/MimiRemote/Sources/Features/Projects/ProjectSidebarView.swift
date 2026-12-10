@@ -77,7 +77,7 @@ private struct ProjectSidebarContentView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(tokens.sidebarBackground)
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         .overlay(alignment: .trailing) {
             if horizontalSizeClass == .regular {
                 Rectangle()
@@ -490,11 +490,11 @@ private struct ProjectSidebarContentView: View {
                 .accessibilityLabel(L10n.text("ui.new_session"))
         }
         .font(themeStore.uiFont(size: 13, weight: .semibold))
-        .foregroundStyle(tokens.accent)
-        .background(tokens.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .foregroundStyle(tokens.accentHighlight)
+        .background(tokens.accentHighlight.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(tokens.accent.opacity(0.26), lineWidth: 1)
+                .stroke(tokens.accentHighlight.opacity(0.26), lineWidth: 1)
         }
     }
 
@@ -659,13 +659,13 @@ private struct SidebarEmptyMessage: View {
                     }
                 }
                 .font(themeStore.uiFont(size: 12, weight: .semibold))
-                .foregroundStyle(tokens.accent)
+                .foregroundStyle(tokens.accentHighlight)
                 .padding(.horizontal, 10)
                 .frame(height: 30)
-                .background(tokens.accent.opacity(0.1), in: Capsule())
+                .background(tokens.accentHighlight.opacity(0.1), in: Capsule())
                 .overlay {
                     Capsule()
-                        .stroke(tokens.accent.opacity(0.24), lineWidth: 1)
+                        .stroke(tokens.accentHighlight.opacity(0.24), lineWidth: 1)
                 }
                 .buttonStyle(.plain)
                 .padding(.top, 4)
@@ -788,7 +788,7 @@ private struct ProjectRow: View, Equatable {
                     .font(themeStore.uiFont(size: 15, weight: .medium))
                     .symbolRenderingMode(.hierarchical)
                     .frame(width: 20)
-                    .foregroundStyle(isUnavailable ? tokens.warning : (isActiveProject ? tokens.accent : tokens.tertiaryText))
+                    .foregroundStyle(isUnavailable ? tokens.warning : (isActiveProject ? tokens.accentHighlight : tokens.tertiaryText))
                 Text(project.name)
                     .font(themeStore.uiFont(size: 15, weight: isActiveProject ? .semibold : .medium))
                     .foregroundStyle(isUnavailable ? tokens.tertiaryText : (isActiveProject ? tokens.primaryText : tokens.secondaryText))
@@ -811,7 +811,7 @@ private struct ProjectRow: View, Equatable {
                 } else if isSelected {
                     Image(systemName: "checkmark.circle.fill")
                         .font(themeStore.uiFont(size: 13, weight: .semibold))
-                        .foregroundStyle(tokens.accent)
+                        .foregroundStyle(tokens.accentHighlight)
                 }
             }
             .contentShape(Rectangle())
@@ -869,12 +869,12 @@ private struct ProjectRow: View, Equatable {
                 isHovered: isHovered,
                 selectedTint: tokens.selectionFill,
                 hoverTint: tokens.sidebarHoverFill,
-                selectedAccent: tokens.accent
+                selectedAccent: tokens.accentHighlight
             )
         }
         .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(isSelected ? tokens.accent.opacity(0.34) : Color.clear, lineWidth: 1)
+                .stroke(isSelected ? tokens.accentHighlight.opacity(0.34) : Color.clear, lineWidth: 1)
         }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onHover { isHovered = $0 }
@@ -976,12 +976,12 @@ private struct SessionRow: View, Equatable {
                 isHovered: isHovered,
                 selectedTint: tokens.selectionFill,
                 hoverTint: tokens.sidebarHoverFill,
-                selectedAccent: tokens.accent
+                selectedAccent: tokens.accentHighlight
             )
         }
         .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(isSelected ? tokens.accent.opacity(0.32) : Color.clear, lineWidth: 1)
+                .stroke(isSelected ? tokens.accentHighlight.opacity(0.32) : Color.clear, lineWidth: 1)
         }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onHover { isHovered = $0 }

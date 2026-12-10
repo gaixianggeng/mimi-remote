@@ -646,6 +646,7 @@ struct UnifiedWorkbenchShell: View {
                 presentSheet(.settings)
             }
             .buttonStyle(.borderedProminent)
+            .codexDarkPrimaryActionTint(tokens)
             .foregroundStyle(tokens.primaryActionForeground)
             .controlSize(.small)
             .accessibilityIdentifier("connection.repairPairing")

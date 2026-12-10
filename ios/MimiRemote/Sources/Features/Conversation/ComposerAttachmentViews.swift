@@ -187,7 +187,7 @@ struct AttachmentPreviewSheet: View {
                 detail: path + L10n.text("ui.it_is_read_by_the_local_agentd_when"),
                 tokens: tokens
             )
-            Button {
+            let previewButton = Button {
                 Task { await previewLocalImage(path: path) }
             } label: {
                 if previewingLocalImagePath == path {
@@ -198,6 +198,14 @@ struct AttachmentPreviewSheet: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(previewingLocalImagePath != nil || path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+            if tokens.usesCodexDarkPalette {
+                previewButton
+                    .tint(tokens.primaryAction)
+                    .foregroundStyle(tokens.primaryActionForeground)
+            } else {
+                previewButton
+            }
 
             if let localImagePreviewError {
                 Text(localImagePreviewError)
@@ -344,7 +352,7 @@ private struct FileUploadJobRow: View {
         let tokens = themeStore.tokens(for: colorScheme)
         HStack(spacing: 10) {
             statusIcon
-                .foregroundStyle(job.phase == .failed ? Color.red : tokens.accent)
+                .foregroundStyle(job.phase == .failed ? Color.red : tokens.accentHighlight)
                 .frame(width: 24, height: 24)
 
             VStack(alignment: .leading, spacing: 4) {
@@ -378,7 +386,7 @@ private struct FileUploadJobRow: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(tokens.fileCardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(tokens.border.opacity(0.72), lineWidth: 0.75)
@@ -394,7 +402,7 @@ private struct FileUploadJobRow: View {
         let tokens = themeStore.tokens(for: colorScheme)
         if job.phase == .uploading {
             ProgressView(value: job.progress)
-                .tint(tokens.accent)
+                .tint(tokens.accentHighlight)
                 .accessibilityLabel(L10n.text("ui.upload_progress"))
                 .accessibilityValue(Text(job.progress, format: .percent))
         } else {
@@ -608,7 +616,7 @@ struct AddContentPanel: View {
             } else {
                 Image(systemName: "plus")
                     .font(themeStore.uiFont(.callout, weight: .bold))
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                     .frame(width: 44, height: 44)
                     .background(tokens.selectionFill, in: Circle())
                     .accessibilityHidden(true)
@@ -852,7 +860,7 @@ struct AddContentPanel: View {
             VStack(spacing: 6) {
                 Image(systemName: systemImage)
                     .font(themeStore.uiFont(size: 17, weight: .semibold))
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                     .frame(width: 38, height: 38)
                     .background(innerIconCircleFill(tokens: tokens), in: Circle())
 
@@ -891,7 +899,7 @@ struct AddContentPanel: View {
             HStack(spacing: 10) {
                 Image(systemName: systemImage)
                     .font(themeStore.uiFont(size: 16, weight: .semibold))
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                     .frame(width: 36, height: 36)
                     .background(innerIconCircleFill(tokens: tokens), in: Circle())
 
@@ -934,7 +942,7 @@ struct AddContentPanel: View {
             HStack(spacing: 12) {
                 Image(systemName: systemImage)
                     .font(themeStore.uiFont(size: 19, weight: .semibold))
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                     .frame(width: 44, height: 44)
                     .background(tokens.selectionFill, in: Circle())
 
@@ -997,7 +1005,7 @@ struct AddContentPanel: View {
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     if plugin.enabled {
                                         Image(systemName: "plus.circle.fill")
-                                            .foregroundStyle(tokens.accent)
+                                            .foregroundStyle(tokens.accentHighlight)
                                     } else {
                                         Text(L10n.text("ui.deactivated"))
                                             .font(themeStore.uiFont(.caption2, weight: .semibold))
@@ -1035,7 +1043,7 @@ struct AddContentPanel: View {
                         HStack(spacing: 11) {
                             Image(systemName: mode.systemImage)
                                 .font(themeStore.uiFont(.callout, weight: .semibold))
-                                .foregroundStyle(tokens.accent)
+                                .foregroundStyle(tokens.accentHighlight)
                                 .frame(width: 38, height: 38)
                                 .background(
                                     tokens.selectionFill,
@@ -1055,7 +1063,7 @@ struct AddContentPanel: View {
 
                             if selectedPermissionMode == mode {
                                 Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(tokens.accent)
+                                    .foregroundStyle(tokens.accentHighlight)
                             }
                         }
                         .padding(10)
@@ -1088,7 +1096,7 @@ struct AddContentPanel: View {
                         HStack(spacing: 11) {
                             Image(systemName: "bolt.fill")
                                 .font(themeStore.uiFont(.callout, weight: .semibold))
-                                .foregroundStyle(tokens.accent)
+                                .foregroundStyle(tokens.accentHighlight)
                                 .frame(width: 36, height: 36)
                                 .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                             Text(shortcut)
@@ -1097,7 +1105,7 @@ struct AddContentPanel: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .multilineTextAlignment(.leading)
                             Image(systemName: "plus.circle.fill")
-                                .foregroundStyle(tokens.accent)
+                                .foregroundStyle(tokens.accentHighlight)
                         }
                         .padding(10)
                         .background(innerCardFill(tokens: tokens), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -1175,7 +1183,7 @@ struct AddContentPanel: View {
     private func pluginIcon(tokens: ThemeTokens) -> some View {
         Image(systemName: "at")
             .font(themeStore.uiFont(size: 17, weight: .bold))
-            .foregroundStyle(tokens.accent)
+            .foregroundStyle(tokens.accentHighlight)
             .frame(width: 38, height: 38)
             .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }

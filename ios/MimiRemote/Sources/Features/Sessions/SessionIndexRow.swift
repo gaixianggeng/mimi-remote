@@ -166,7 +166,7 @@ struct SessionUnreadIndicator: View {
         let tokens = themeStore.tokens(for: colorScheme)
 
         Circle()
-            .fill(tokens.primaryAction)
+            .fill(tokens.accentHighlight)
             .frame(width: 7, height: 7)
             .overlay {
                 Circle()
@@ -268,7 +268,7 @@ struct SessionRowStateGlyph: View {
                     Circle()
                         .trim(from: 0.08, to: 0.86)
                         .stroke(
-                            tokens.primaryAction,
+                            tokens.accentHighlight,
                             style: StrokeStyle(lineWidth: 2, lineCap: .round)
                         )
                         .rotationEffect(
@@ -414,7 +414,7 @@ struct SessionPinnedBadge: View {
             .foregroundStyle(tokens.primaryActionForeground)
             .frame(width: side, height: side)
             .background(
-                tokens.primaryAction,
+                tokens.accentHighlight,
                 in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
             )
             .overlay {

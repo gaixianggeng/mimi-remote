@@ -530,7 +530,7 @@ private struct LogLineRow: View {
     private func rowTint(tokens: ThemeTokens) -> Color {
         switch line.kind {
         case .command:
-            return tokens.accent
+            return tokens.accentHighlight
         case .assistant:
             return tokens.success
         case .system, .warning:
@@ -543,7 +543,7 @@ private struct LogLineRow: View {
     private func rowBackground(tokens: ThemeTokens) -> Color {
         switch line.kind {
         case .command:
-            return tokens.accent.opacity(0.10)
+            return tokens.accentHighlight.opacity(0.10)
         case .assistant:
             return tokens.success.opacity(0.08)
         case .system:
@@ -558,7 +558,7 @@ private struct LogLineRow: View {
     private func rowBorder(tokens: ThemeTokens) -> Color {
         switch line.kind {
         case .command:
-            return tokens.accent.opacity(0.18)
+            return tokens.accentHighlight.opacity(0.18)
         case .assistant:
             return tokens.success.opacity(0.16)
         case .system, .warning:

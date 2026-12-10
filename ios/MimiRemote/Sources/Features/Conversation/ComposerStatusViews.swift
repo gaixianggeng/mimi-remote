@@ -57,7 +57,7 @@ struct QueuedTurnEditorSheet: View {
                         ForEach(Array(attachments.enumerated()), id: \.offset) { index, item in
                             HStack(spacing: 10) {
                                 Image(systemName: queuedAttachmentIcon(item))
-                                    .foregroundStyle(tokens.accent)
+                                    .foregroundStyle(tokens.accentHighlight)
                                 Text(item.previewText)
                                     .lineLimit(1)
                                 Spacer()
@@ -228,7 +228,7 @@ extension QueuedTurnEntry {
         case .waiting:
             return tokens.secondaryText
         case .dispatching:
-            return tokens.accent
+            return tokens.accentHighlight
         case .needsConfirmation:
             return tokens.warning
         }
@@ -770,7 +770,7 @@ struct ComposerStatusTray: View {
                     .buttonStyle(.borderless)
                     .controlSize(.small)
                     .font(themeStore.uiFont(.caption, weight: .semibold))
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                     .accessibilityHint(notice)
                 }
             }
@@ -791,7 +791,7 @@ struct ComposerStatusTray: View {
                         if notice.isBusy {
                             Text(L10n.text("ui.session_owned_elsewhere_busy"))
                                 .font(themeStore.uiFont(.caption2, weight: .medium))
-                                .foregroundStyle(tokens.accent)
+                                .foregroundStyle(tokens.accentHighlight)
                         }
                     }
                     .lineLimit(1)
@@ -817,7 +817,7 @@ struct ComposerStatusTray: View {
                     }
                     .buttonStyle(.borderless)
                     .font(themeStore.uiFont(.caption, weight: .semibold))
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                     .disabled(notice.isTakingOver)
                     .accessibilityHint(notice.message)
                 }
@@ -1057,7 +1057,7 @@ struct ComposerStatusTray: View {
         case .blocked, .usageLimited, .budgetLimited:
             return tokens.warning
         case .complete:
-            return tokens.accent
+            return tokens.accentHighlight
         }
     }
 
@@ -1237,6 +1237,7 @@ struct ComposerCardSurfaceModifier<CardShape: InsettableShape>: ViewModifier {
     let voiceAccentBorderColor: Color?
     let solidBorderColor: Color
     let borderWidth: CGFloat
+    var glassTint: Color? = nil
     var explicitResolvedSurface: ComposerCardResolvedSurface? = nil
     /// 宽档卡片放进 `GlassEffectContainer`，与顶栏胶囊同一套采样。
     /// 手机集成底栏不包：那里的玻璃已经能折射正文，多一层容器会改掉现有效果。
@@ -1300,7 +1301,7 @@ struct ComposerCardSurfaceModifier<CardShape: InsettableShape>: ViewModifier {
     private func liquidGlassSurface(_ content: Content) -> some View {
         if #available(iOS 26.0, *) {
             let glass = content
-                .glassEffect(.regular, in: shape)
+                .glassEffect(.regular.tint(glassTint), in: shape)
                 .overlay {
                     if let voiceAccentBorderColor {
                         shape.strokeBorder(voiceAccentBorderColor, lineWidth: borderWidth)

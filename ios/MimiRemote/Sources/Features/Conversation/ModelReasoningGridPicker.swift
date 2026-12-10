@@ -306,7 +306,7 @@ struct ModelReasoningGridPalette {
                 gridBorderWidth: 0.75,
                 gridLine: (colorScheme == .light ? Color.black : Color.white)
                     .opacity(colorScheme == .light ? 0.08 : 0.12),
-                selectedCellFill: tokens.accent.opacity(colorScheme == .light ? 0.10 : 0.12),
+                selectedCellFill: tokens.accentHighlight.opacity(colorScheme == .light ? 0.10 : 0.12),
                 primaryForeground: tokens.primaryText,
                 rowLabelForeground: tokens.primaryText.opacity(colorScheme == .light ? 0.78 : 0.80),
                 accentForeground: accentForeground,
@@ -315,7 +315,7 @@ struct ModelReasoningGridPalette {
                 dotForeground: (colorScheme == .light ? Color.black : Color.white)
                     .opacity(colorScheme == .light ? 0.34 : 0.42),
                 disabledDotForeground: (colorScheme == .light ? Color.black : Color.white).opacity(0.14),
-                selectedDotForeground: tokens.accent.opacity(0.36),
+                selectedDotForeground: tokens.accentHighlight.opacity(0.36),
                 accessibleMenuFill: pillFill,
                 accessibleEffortFill: pillFill,
                 accessibleRowBorder: pillBorder,
@@ -343,17 +343,17 @@ struct ModelReasoningGridPalette {
                 gridBorder: gridBorder,
                 gridBorderWidth: increasedContrast ? 1.0 : 0.75,
                 gridLine: tokens.border.opacity(0.46),
-                selectedCellFill: tokens.accent.opacity(0.055),
+                selectedCellFill: tokens.accentHighlight.opacity(0.055),
                 primaryForeground: tokens.primaryText,
                 rowLabelForeground: increasedContrast ? tokens.primaryText : tokens.secondaryText,
                 accentForeground: accentForeground,
                 inlineEffortForeground: increasedContrast
                     ? tokens.primaryText
-                    : tokens.tertiaryText.opacity(0.72),
+                    : tokens.tertiaryText.opacity(tokens.usesCodexDarkPalette ? 1 : 0.72),
                 disabledInlineEffortForeground: tokens.tertiaryText.opacity(0.24),
                 dotForeground: tokens.tertiaryText.opacity(0.34),
                 disabledDotForeground: tokens.tertiaryText.opacity(0.12),
-                selectedDotForeground: tokens.accent.opacity(0.3),
+                selectedDotForeground: tokens.accentHighlight.opacity(0.3),
                 accessibleMenuFill: tokens.elevatedSurface,
                 accessibleEffortFill: tokens.elevatedSurface.opacity(0.72),
                 accessibleRowBorder: increasedContrast ? border : nil,
@@ -391,7 +391,7 @@ struct ModelReasoningGridPalette {
             gridBorder: controlBorder,
             gridBorderWidth: strokeWidth,
             gridLine: tokens.border.opacity(increasedContrast ? 0.78 : 0.54),
-            selectedCellFill: tokens.accent.opacity(0.08),
+            selectedCellFill: tokens.accentHighlight.opacity(0.08),
             primaryForeground: tokens.primaryText,
             rowLabelForeground: readableSecondary,
             accentForeground: accentForeground,
@@ -399,7 +399,7 @@ struct ModelReasoningGridPalette {
             disabledInlineEffortForeground: tokens.primaryText.opacity(0.30),
             dotForeground: tokens.primaryText.opacity(increasedContrast ? 0.56 : 0.36),
             disabledDotForeground: tokens.primaryText.opacity(0.16),
-            selectedDotForeground: tokens.accent.opacity(0.36),
+            selectedDotForeground: tokens.accentHighlight.opacity(0.36),
             accessibleMenuFill: innerControlFill,
             accessibleEffortFill: innerControlFill,
             accessibleRowBorder: controlBorder,
@@ -1384,7 +1384,7 @@ private struct ModelReasoningPickerHeader: View {
         } label: {
             ZStack {
                 Circle()
-                    .fill(isAccelerated ? tokens.accent : palette.controlFill)
+                    .fill(isAccelerated ? tokens.accentHighlight : palette.controlFill)
 
                 Image(systemName: isAccelerated ? "bolt.fill" : "bolt")
                     .font(themeStore.uiFont(size: 14, weight: .semibold))
@@ -1401,7 +1401,7 @@ private struct ModelReasoningPickerHeader: View {
             .overlay {
                 Circle()
                     .strokeBorder(
-                        isAccelerated ? tokens.accent.opacity(0.88) : palette.controlBorder,
+                        isAccelerated ? tokens.accentHighlight.opacity(0.88) : palette.controlBorder,
                         lineWidth: palette.controlBorderWidth
                     )
             }
@@ -1740,16 +1740,16 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
 
         return ZStack {
             Circle()
-                .fill(tokens.accent.opacity(0.13))
+                .fill(tokens.accentHighlight.opacity(0.13))
                 .frame(width: haloDiameter, height: haloDiameter)
                 .blur(radius: haloBlur)
             Circle()
-                .fill(tokens.accent.gradient)
+                .fill(tokens.accentHighlight.gradient)
                 .frame(width: lensDiameter, height: lensDiameter)
                 .overlay {
                     Circle().strokeBorder(Color.white.opacity(0.58), lineWidth: 1)
                 }
-                .shadow(color: tokens.accent.opacity(0.28), radius: avoidsInlineLabel ? 3 : 5, y: avoidsInlineLabel ? 1 : 2)
+                .shadow(color: tokens.accentHighlight.opacity(0.28), radius: avoidsInlineLabel ? 3 : 5, y: avoidsInlineLabel ? 1 : 2)
             Circle()
                 .fill(Color.white.opacity(0.48))
                 .frame(width: highlightSize, height: highlightSize)

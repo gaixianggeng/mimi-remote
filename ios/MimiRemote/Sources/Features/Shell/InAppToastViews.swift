@@ -369,6 +369,7 @@ struct InAppToastCard: View {
                             }
                         }
                         .buttonStyle(.borderedProminent)
+                        .codexDarkPrimaryActionTint(tokens)
                         .foregroundStyle(tokens.primaryActionForeground)
                         .controlSize(.small)
                     }
@@ -641,6 +642,7 @@ struct ErrorPresentationBanner: View {
                     Label(L10n.text("ui.reconnect"), systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.borderedProminent)
+                .codexDarkPrimaryActionTint(tokens)
                 .foregroundStyle(tokens.primaryActionForeground)
                 .controlSize(.small)
                 .disabled(isReconnecting)
@@ -692,7 +694,7 @@ private struct FeedbackStatusIcon: View {
     private var tint: Color {
         switch style {
         case .info, .progress:
-            return tokens.accent
+            return tokens.accentHighlight
         case .success:
             return tokens.success
         case .failure:

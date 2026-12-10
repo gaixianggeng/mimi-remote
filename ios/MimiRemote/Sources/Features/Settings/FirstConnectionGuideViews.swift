@@ -27,7 +27,7 @@ struct FirstConnectionStepHeader: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 // 内层前景色优先，序号用主操作色，字号沿用分组标题样式。
                 Image(systemName: "\(step).circle.fill")
-                    .foregroundStyle(tokens.primaryAction)
+                    .foregroundStyle(tokens.accentHighlight)
                     .settingsSectionHeaderStyle()
                 Text(title)
                     .settingsSectionHeaderStyle()

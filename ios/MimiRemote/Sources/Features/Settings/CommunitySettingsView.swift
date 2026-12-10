@@ -114,7 +114,7 @@ struct CommunitySettingsView: View {
                             ? L10n.text("ui.community_qr_code_saved")
                             : L10n.text("ui.community_save_qr_code"),
                         systemImage: saveOutcome == .saved ? "checkmark" : "square.and.arrow.down",
-                        titleTint: tokens.accent
+                        titleTint: tokens.accentHighlight
                     )
                 }
                 .settingsStandardListRow()
@@ -131,7 +131,7 @@ struct CommunitySettingsView: View {
                                 : L10n.text("ui.community_copy_wechat_id"),
                             value: weChatID,
                             systemImage: didCopyWeChatID ? "checkmark" : "doc.on.doc",
-                            titleTint: tokens.accent
+                            titleTint: tokens.accentHighlight
                         )
                     }
                     .settingsStandardListRow()

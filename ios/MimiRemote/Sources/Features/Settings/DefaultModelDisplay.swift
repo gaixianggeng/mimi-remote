@@ -174,7 +174,7 @@ struct DefaultModelSettingsView: View {
         .settingsDetailPage(tokens: tokens)
         .navigationTitle(L10n.text("ui.default_model"))
         .navigationBarTitleDisplayMode(.inline)
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         .toolbar {
             // 与输入框模型菜单里的「刷新模型列表」同一条强制刷新路径。
             ToolbarItem(placement: .topBarTrailing) {
@@ -593,7 +593,7 @@ private struct DefaultRuntimeModelDetailView: View {
         .settingsDetailPage(tokens: tokens)
         .navigationTitle(runtime.settingsTitle)
         .navigationBarTitleDisplayMode(.inline)
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 if isRefreshing {
@@ -637,7 +637,7 @@ private struct DefaultRuntimeModelDetailView: View {
                 if isSelected {
                     Image(systemName: "checkmark")
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(tokens.accent)
+                        .foregroundStyle(tokens.accentHighlight)
                 }
             }
             .contentShape(Rectangle())

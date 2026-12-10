@@ -107,7 +107,7 @@ struct ComposerAutocompletePanel: View {
                 }
                 if isSelected, !isUnavailable {
                     Image(systemName: "return")
-                        .foregroundStyle(tokens.accent)
+                        .foregroundStyle(tokens.accentHighlight)
                 }
             }
             .padding(.horizontal, 8)
@@ -128,7 +128,7 @@ struct ComposerAutocompletePanel: View {
         case .command(let command):
             Image(systemName: command.systemImage)
                 .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(tokens.accent)
+                .foregroundStyle(tokens.accentHighlight)
                 .frame(width: 28, height: 28)
                 .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 .accessibilityHidden(true)

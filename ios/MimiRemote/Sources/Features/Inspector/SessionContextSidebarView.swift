@@ -851,7 +851,7 @@ private struct CommandActionButtonRow: View {
                 } else {
                     Image(systemName: queuedCount > 0 ? "clock.arrow.circlepath" : "play.circle.fill")
                         .font(themeStore.uiFont(.caption, weight: .semibold))
-                        .foregroundStyle(queuedCount > 0 ? tokens.secondaryText : tokens.accent)
+                        .foregroundStyle(queuedCount > 0 ? tokens.secondaryText : tokens.accentHighlight)
                         .frame(width: 18, height: 20)
                 }
                 VStack(alignment: .leading, spacing: 3) {

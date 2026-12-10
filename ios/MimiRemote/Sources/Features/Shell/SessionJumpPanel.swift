@@ -163,7 +163,7 @@ struct SessionJumpPanel: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .listRowBackground(isHighlighted ? tokens.accent.opacity(0.14) : Color.clear)
+        .listRowBackground(isHighlighted ? tokens.accentHighlight.opacity(0.14) : Color.clear)
         .accessibilityAddTraits(isHighlighted ? .isSelected : [])
     }
 

@@ -61,7 +61,7 @@ struct SessionInspectorView: View {
             Image(systemName: selectedSection.symbolName)
                 .font(themeStore.uiFont(size: 15, weight: .semibold))
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(tokens.accent)
+                .foregroundStyle(tokens.accentHighlight)
                 .frame(width: 34, height: 34)
                 .background(tokens.elevatedSurface.opacity(0.74), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .overlay {
@@ -305,15 +305,15 @@ private struct RuntimeActivityPanelView: View {
     private func tint(for kind: MessageKind, tokens: ThemeTokens) -> Color {
         switch kind {
         case .plan:
-            return tokens.accent
+            return tokens.accentHighlight
         case .approval:
             return tokens.warning
         case .userInput:
-            return tokens.accent
+            return tokens.accentHighlight
         case .error:
             return .red
         case .fileChangeSummary:
-            return tokens.accent
+            return tokens.accentHighlight
         default:
             return tokens.secondaryText
         }

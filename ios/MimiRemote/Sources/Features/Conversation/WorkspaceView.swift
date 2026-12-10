@@ -40,7 +40,7 @@ struct WorkspaceView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
-                .tint(tokens.accent)
+                .tint(tokens.accentHighlight)
             }
         }
         .padding(.horizontal, 22)

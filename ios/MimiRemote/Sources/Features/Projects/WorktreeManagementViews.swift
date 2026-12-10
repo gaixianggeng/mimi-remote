@@ -395,7 +395,7 @@ struct WorktreeCleanupPreviewRow: View {
         Button(action: onToggle) {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: isSelectable ? (isSelected ? "checkmark.circle.fill" : "circle") : "lock.shield.fill")
-                    .foregroundStyle(isSelectable ? tokens.accent : tokens.secondaryText)
+                    .foregroundStyle(isSelectable ? tokens.accentHighlight : tokens.secondaryText)
                     .font(themeStore.uiFont(size: 19, weight: .semibold))
                     .frame(width: 22)
 
@@ -647,7 +647,7 @@ struct WorktreeManagerRow: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Image(systemName: "square.stack.3d.up.fill")
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                     .frame(width: 20)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(item.workspace.name)

@@ -189,7 +189,8 @@ struct PhoneSessionFloatingCapsuleHeader<MoreMenuContent: View>: View {
                         tokens: tokens,
                         colorScheme: colorScheme,
                         reduceTransparency: reduceTransparency,
-                        interactive: true
+                        interactive: true,
+                        glassTint: tokens.chromeGlassTint
                     )
                 )
         }
@@ -236,7 +237,8 @@ struct PhoneSessionFloatingCapsuleHeader<MoreMenuContent: View>: View {
                 tokens: tokens,
                 colorScheme: colorScheme,
                 reduceTransparency: reduceTransparency,
-                interactive: false
+                interactive: false,
+                glassTint: tokens.chromeGlassTint
             )
         )
         .accessibilityElement(children: .ignore)
@@ -262,7 +264,8 @@ struct PhoneSessionFloatingCapsuleHeader<MoreMenuContent: View>: View {
                         tokens: tokens,
                         colorScheme: colorScheme,
                         reduceTransparency: reduceTransparency,
-                        interactive: true
+                        interactive: true,
+                        glassTint: tokens.chromeGlassTint
                     )
                 )
         }
@@ -351,6 +354,7 @@ struct PhoneFloatingGlassChromeModifier<ChromeShape: InsettableShape>: ViewModif
     let colorScheme: ColorScheme
     let reduceTransparency: Bool
     let interactive: Bool
+    var glassTint: Color? = nil
     var increasedContrast: Bool = false
     var opaqueFillColor: Color? = nil
     var accentBorderColor: Color? = nil
@@ -411,7 +415,7 @@ struct PhoneFloatingGlassChromeModifier<ChromeShape: InsettableShape>: ViewModif
         } else if #available(iOS 26.0, *) {
             content
                 .glassEffect(
-                    interactive ? .regular.interactive() : .regular,
+                    .regular.tint(glassTint).interactive(interactive),
                     in: shape
                 )
                 .overlay {

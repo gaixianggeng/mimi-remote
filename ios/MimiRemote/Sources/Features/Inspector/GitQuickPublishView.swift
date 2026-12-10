@@ -129,7 +129,7 @@ struct GitQuickPublishBox: View {
         .background(tokens.elevatedSurface.opacity(0.92), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(tokens.accent.opacity(0.24), lineWidth: 1)
+                .strokeBorder(tokens.accentHighlight.opacity(0.24), lineWidth: 1)
         }
     }
 
@@ -179,10 +179,10 @@ struct GitQuickPublishBox: View {
             if testFlightStatus?.capability.isIOSProject == true {
                 Text(L10n.text("ui.ios_project"))
                     .font(themeStore.uiFont(.caption2, weight: .semibold))
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
-                    .background(tokens.accent.opacity(0.12), in: Capsule())
+                    .background(tokens.accentHighlight.opacity(0.12), in: Capsule())
             }
             Spacer()
             if isWorking || isRefreshingTestFlight {
@@ -204,7 +204,7 @@ struct GitQuickPublishBox: View {
                 .foregroundStyle(
                     (status.behind ?? 0) > 0
                         ? tokens.warning
-                        : (status.hasChanges ? tokens.accent : tokens.success)
+                        : (status.hasChanges ? tokens.accentHighlight : tokens.success)
                 )
             VStack(alignment: .leading, spacing: 2) {
                 Text(status.hasChanges ? L10n.plural("ui.files_to_commit_count", count: status.files.count) : L10n.text("ui.workspace_submitted"))
@@ -258,7 +258,7 @@ struct GitQuickPublishBox: View {
                         .frame(width: 38, height: 38)
                 }
                 .buttonStyle(.borderless)
-                .foregroundStyle(tokens.accent)
+                .foregroundStyle(tokens.accentHighlight)
                 .help(L10n.text("ui.regenerate_commit_instructions_based_on_current_file"))
             }
             .background(tokens.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -357,7 +357,7 @@ struct GitQuickPublishBox: View {
 
     private func releaseJobTint(_ job: GitTestFlightJob, tokens: ThemeTokens) -> Color {
         switch job.state {
-        case "running": tokens.accent
+        case "running": tokens.accentHighlight
         case "succeeded": tokens.success
         default: tokens.warning
         }

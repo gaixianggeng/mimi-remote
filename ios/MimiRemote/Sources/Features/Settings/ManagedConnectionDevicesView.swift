@@ -82,7 +82,7 @@ struct ManagedConnectionDevicesView: View {
         .settingsDetailPage(tokens: tokens)
         .navigationTitle(L10n.text("ui.relay_service_title"))
         .navigationBarTitleDisplayMode(.inline)
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         .sensoryFeedback(.success, trigger: isMimiEnabled) { _, enabled in enabled }
         .task {
             sessionStore.syncComputerRelayChoice(force: true)
@@ -120,7 +120,7 @@ struct ManagedConnectionDevicesView: View {
             } label: {
                 ConnectionRowLabel(
                     title: L10n.text("ui.relay_switch_to_free"), value: L10n.text("ui.relay_tap_to_switch"),
-                    systemImage: "arrow.uturn.backward", titleTint: tokens.accent
+                    systemImage: "arrow.uturn.backward", titleTint: tokens.accentHighlight
                 )
             }
             .buttonStyle(.plain)
@@ -166,8 +166,8 @@ struct ManagedConnectionDevicesView: View {
             title: RelayServiceChoice.mimi.title,
             value: state.title,
             systemImage: state == .enabled ? "checkmark.circle.fill" : "network.badge.shield.half.filled",
-            titleTint: state == .readyToEnable ? tokens.accent : nil,
-            iconTint: state == .enabled ? tokens.accent : nil
+            titleTint: state == .readyToEnable ? tokens.accentHighlight : nil,
+            iconTint: state == .enabled ? tokens.accentHighlight : nil
         )
     }
 

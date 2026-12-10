@@ -90,6 +90,7 @@ struct ConnectionSpeedTestView: View {
                     .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
+                .codexDarkPrimaryActionTint(tokens)
                 .foregroundStyle(tokens.primaryActionForeground)
                 .settingsRow()
                 .disabled(!canRunTest)
@@ -156,7 +157,7 @@ struct ConnectionSpeedTestView: View {
         // 这一页还检查助手连通、鉴权和握手，叫「诊断」比「测速」更准确；
         // 分项指标与默认检测目标的重排留在下一轮。
         .navigationTitle(L10n.text("ui.connection_diagnostics"))
-        .tint(tokens.accent)
+        .tint(tokens.accentHighlight)
         .onAppear {
             guard !transientPreferences.didSelectInitialSpeedTestRoute else { return }
             transientPreferences.didSelectInitialSpeedTestRoute = true
@@ -698,7 +699,7 @@ struct ConnectionSpeedTestView: View {
 
     private func resultTone(tokens: ThemeTokens) -> Color {
         if isTesting {
-            return tokens.accent
+            return tokens.accentHighlight
         }
         if currentReport?.failedStage != nil {
             return tokens.warning

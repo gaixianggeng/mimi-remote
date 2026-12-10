@@ -711,7 +711,7 @@ struct InitialConnectionSettingsSections: View {
                     } label: {
                         Text(L10n.text("ui.switch_computer"))
                             .font(themeStore.uiFont(size: profileDetailPointSize, weight: .medium))
-                            .foregroundStyle(tokens.accent)
+                            .foregroundStyle(tokens.accentHighlight)
                             .padding(.horizontal, SettingsChoiceMetrics.capsuleHorizontalPadding)
                             .frame(minHeight: 30)
                             .overlay(Capsule().strokeBorder(tokens.groupRule, lineWidth: 1))

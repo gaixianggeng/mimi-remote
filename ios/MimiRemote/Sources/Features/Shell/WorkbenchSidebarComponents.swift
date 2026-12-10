@@ -335,7 +335,7 @@ struct WorkbenchSidebarDestinationButton: View {
             .overlay(alignment: .leading) {
                 if isSelected {
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(tokens.primaryAction)
+                        .fill(tokens.accentHighlight)
                         .frame(width: 3, height: 22)
                         .padding(.leading, 3)
                 }
@@ -759,7 +759,7 @@ struct SessionSidebarMonitorRow: View {
         .overlay(alignment: .leading) {
             if isSelected {
                 Capsule()
-                    .fill(tokens.primaryAction)
+                    .fill(tokens.accentHighlight)
                     .frame(width: 3)
                     .padding(.vertical, 7)
                     .padding(.leading, 1)

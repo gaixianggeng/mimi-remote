@@ -127,7 +127,7 @@ struct AgentQuestionOptionRow: View {
                 if isSelected {
                     Image(systemName: "checkmark.circle.fill")
                         .font(themeStore.uiFont(.callout, weight: .semibold))
-                        .foregroundStyle(tokens.accent)
+                        .foregroundStyle(tokens.accentHighlight)
                         .frame(width: 24, height: 24)
                 } else {
                     Text("\(index + 1)")
@@ -169,7 +169,7 @@ struct AgentQuestionOptionRow: View {
             .overlay {
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(
-                        isSelected ? tokens.accent.opacity(0.55) : tokens.border.opacity(0.75),
+                        isSelected ? tokens.accentHighlight.opacity(0.55) : tokens.border.opacity(0.75),
                         lineWidth: 1
                     )
             }
@@ -205,7 +205,7 @@ struct AgentQuestionOtherField: View {
         HStack(spacing: 10) {
             Image(systemName: isSecret ? "lock" : "pencil")
                 .font(themeStore.uiFont(.caption, weight: .semibold))
-                .foregroundStyle(isHighlighted ? tokens.accent : tokens.tertiaryText)
+                .foregroundStyle(isHighlighted ? tokens.accentHighlight : tokens.tertiaryText)
                 .frame(width: 24, height: 24)
 
             Group {
@@ -253,7 +253,7 @@ struct AgentQuestionOtherField: View {
         .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(
-                    isFocused ? tokens.accent.opacity(0.75) : (isHighlighted ? tokens.accent.opacity(0.5) : tokens.border.opacity(0.7)),
+                    isFocused ? tokens.accentHighlight.opacity(0.75) : (isHighlighted ? tokens.accentHighlight.opacity(0.5) : tokens.border.opacity(0.7)),
                     lineWidth: isFocused ? 1.25 : 1
                 )
         }
@@ -958,7 +958,7 @@ struct PendingApprovalActionCard: View {
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.shield")
                         .font(themeStore.uiFont(.caption, weight: .semibold))
-                        .foregroundStyle(tokens.accent)
+                        .foregroundStyle(tokens.accentHighlight)
                         .frame(width: 24, height: 24)
                         .background(
                             tokens.elevatedSurface,
@@ -1092,7 +1092,7 @@ struct PendingApprovalActionCard: View {
             HStack(spacing: 10) {
                 Image(systemName: systemImage)
                     .font(themeStore.uiFont(.caption, weight: .semibold))
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                     .frame(width: 24, height: 24)
                     .background(
                         tokens.elevatedSurface,
@@ -1486,7 +1486,7 @@ struct PendingUserInputResumeButton: View {
             HStack(spacing: 10) {
                 Image(systemName: "questionmark.bubble")
                     .font(themeStore.uiFont(.callout, weight: .semibold))
-                    .foregroundStyle(tokens.accent)
+                    .foregroundStyle(tokens.accentHighlight)
                     .frame(width: 28, height: 28)
                     .background(
                         tokens.elevatedSurface,
