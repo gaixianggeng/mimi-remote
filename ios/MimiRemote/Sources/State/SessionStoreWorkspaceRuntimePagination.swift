@@ -56,6 +56,24 @@ struct WorkspaceSingleRuntimeProjection: Equatable {
     let canLoadMore: Bool
 }
 
+/// 会话库列表页投影输入的轻量版本快照：
+/// 在 `WorkspaceProjectionRevisionSnapshot` 基础上补齐远端搜索结果、工作区目录列表与前台活跃态修订，
+/// 供 `SessionStore.sessionLibrarySessions` 与 `SessionListView` 的页面级缓存共享 O(1) 无变更判定。
+struct SessionLibraryProjectionRevisionSnapshot: Hashable {
+    let hostScope: HostScope
+    let sessionsRevision: UInt64
+    let remoteSessionSearchResultsRevision: UInt64
+    let archivedSessionIDsRevision: UInt64
+    let pinnedSessionIDsRevision: UInt64
+    let unreadHistorySessionIDsRevision: UInt64
+    let controlledGlobalSessionIDsRevision: UInt64
+    let workspaceDirectorySessionIDsRevision: UInt64
+    let recentWorkspacesRevision: UInt64
+    let foregroundActivityRevision: UInt64
+    let selectedSessionID: SessionID?
+    let normalizedSearchQuery: String
+}
+
 struct WorkspaceProjectionCacheMetrics: Equatable {
     var singleRuntimeDirectoryHitCount = 0
     var singleRuntimeDirectoryMissCount = 0
@@ -65,6 +83,10 @@ struct WorkspaceProjectionCacheMetrics: Equatable {
     var subagentOwnershipMissCount = 0
     var singleRuntimeReconciledHitCount = 0
     var singleRuntimeReconciledMissCount = 0
+    var sessionLibraryHitCount = 0
+    var sessionLibraryMissCount = 0
+    var openedWorkspaceSessionLibraryHitCount = 0
+    var openedWorkspaceSessionLibraryMissCount = 0
 }
 
 @MainActor
@@ -123,11 +145,42 @@ private final class SessionStoreWorkspaceProjectionCache {
         let projection: WorkspaceSingleRuntimeProjection
     }
 
+    struct SessionLibraryKey: Hashable {
+        let hostScope: HostScope
+        let sessionsRevision: UInt64
+        let remoteSessionSearchResultsRevision: UInt64
+        let archivedSessionIDsRevision: UInt64
+        let pinnedSessionIDsRevision: UInt64
+        let selectedSessionID: SessionID?
+        let normalizedSearchQuery: String
+        let searchLanguage: AppLanguage?
+    }
+
+    struct OpenedWorkspaceSessionLibraryKey: Hashable {
+        let libraryKey: SessionLibraryKey
+        let recentWorkspacesRevision: UInt64
+        let controlledGlobalSessionIDsRevision: UInt64
+        let workspaceDirectorySessionIDsRevision: UInt64
+    }
+
     private var hasInitialized = false
     private var retainedSessions: [AgentSession] = []
     private var retainedSessionsBaseAddress: UnsafeRawPointer?
     private var retainedSessionsCount = 0
     private var sessionsRevision: UInt64 = 0
+
+    private var retainedRemoteSearchResults: [AgentSession] = []
+    private var retainedRemoteSearchBaseAddress: UnsafeRawPointer?
+    private var retainedRemoteSearchCount = 0
+    private var remoteSessionSearchResultsRevision: UInt64 = 0
+
+    private var retainedRecentWorkspaces: [AgentWorkspace] = []
+    private var retainedRecentWorkspacesBaseAddress: UnsafeRawPointer?
+    private var retainedRecentWorkspacesCount = 0
+    private var recentWorkspacesRevision: UInt64 = 0
+
+    private var retainedForegroundActivityBySessionID: [SessionID: SessionForegroundActivity] = [:]
+    private var foregroundActivityRevision: UInt64 = 0
 
     private var retainedArchivedSessionIDs: Set<SessionID> = []
     private var archivedSessionIDsRevision: UInt64 = 0
@@ -151,6 +204,8 @@ private final class SessionStoreWorkspaceProjectionCache {
     private var multiRuntimeUnsortedCache: [MultiRuntimeDirectoryKey: [AgentSession]] = [:]
     private var subagentOwnershipCache: [SubagentOwnershipKey: [CanonicalSessionKey: SubagentOwnershipEvidence]] = [:]
     private var singleRuntimeReconciledCache: [SingleRuntimeReconciledKey: SingleRuntimeReconciledEntry] = [:]
+    private var sessionLibraryCache: (key: SessionLibraryKey, sessions: [AgentSession])?
+    private var openedWorkspaceSessionLibraryCache: (key: OpenedWorkspaceSessionLibraryKey, sessions: [AgentSession])?
 
     var metrics = WorkspaceProjectionCacheMetrics()
 
@@ -205,6 +260,43 @@ private final class SessionStoreWorkspaceProjectionCache {
         if !hasInitialized || retainedPinnedSessionIDs != store.pinnedSessionIDs {
             retainedPinnedSessionIDs = store.pinnedSessionIDs
             pinnedSessionIDsRevision &+= 1
+        }
+
+        let currentRemoteSearch = store.remoteSessionSearchResults
+        let currentRemoteSearchCount = currentRemoteSearch.count
+        let currentRemoteSearchAddress: UnsafeRawPointer? = currentRemoteSearchCount == 0
+            ? nil
+            : currentRemoteSearch.withUnsafeBufferPointer { UnsafeRawPointer($0.baseAddress) }
+        if !hasInitialized
+            || currentRemoteSearchCount != retainedRemoteSearchCount
+            || currentRemoteSearchAddress != retainedRemoteSearchBaseAddress {
+            retainedRemoteSearchResults = currentRemoteSearch
+            retainedRemoteSearchCount = currentRemoteSearchCount
+            retainedRemoteSearchBaseAddress = currentRemoteSearchCount == 0
+                ? nil
+                : retainedRemoteSearchResults.withUnsafeBufferPointer { UnsafeRawPointer($0.baseAddress) }
+            remoteSessionSearchResultsRevision &+= 1
+        }
+
+        let currentWorkspaces = store.recentWorkspaces
+        let currentWorkspacesCount = currentWorkspaces.count
+        let currentWorkspacesAddress: UnsafeRawPointer? = currentWorkspacesCount == 0
+            ? nil
+            : currentWorkspaces.withUnsafeBufferPointer { UnsafeRawPointer($0.baseAddress) }
+        if !hasInitialized
+            || currentWorkspacesCount != retainedRecentWorkspacesCount
+            || currentWorkspacesAddress != retainedRecentWorkspacesBaseAddress {
+            retainedRecentWorkspaces = currentWorkspaces
+            retainedRecentWorkspacesCount = currentWorkspacesCount
+            retainedRecentWorkspacesBaseAddress = currentWorkspacesCount == 0
+                ? nil
+                : retainedRecentWorkspaces.withUnsafeBufferPointer { UnsafeRawPointer($0.baseAddress) }
+            recentWorkspacesRevision &+= 1
+        }
+
+        if !hasInitialized || retainedForegroundActivityBySessionID != store.foregroundActivityBySessionID {
+            retainedForegroundActivityBySessionID = store.foregroundActivityBySessionID
+            foregroundActivityRevision &+= 1
         }
 
         hasInitialized = true
@@ -299,6 +391,80 @@ private final class SessionStoreWorkspaceProjectionCache {
             pageState: pageState,
             projection: computed
         )
+        return computed
+    }
+
+    func sessionLibraryRevisionSnapshot(for store: SessionStore) -> SessionLibraryProjectionRevisionSnapshot {
+        let base = revisionSnapshot(for: store)
+        return SessionLibraryProjectionRevisionSnapshot(
+            hostScope: store.appStore.activeHostScope,
+            sessionsRevision: base.sessionsRevision,
+            remoteSessionSearchResultsRevision: remoteSessionSearchResultsRevision,
+            archivedSessionIDsRevision: base.archivedSessionIDsRevision,
+            pinnedSessionIDsRevision: base.pinnedSessionIDsRevision,
+            unreadHistorySessionIDsRevision: base.unreadHistorySessionIDsRevision,
+            controlledGlobalSessionIDsRevision: base.controlledGlobalSessionIDsRevision,
+            workspaceDirectorySessionIDsRevision: base.workspaceDirectorySessionIDsRevision,
+            recentWorkspacesRevision: recentWorkspacesRevision,
+            foregroundActivityRevision: foregroundActivityRevision,
+            selectedSessionID: base.selectedSessionID,
+            normalizedSearchQuery: store.normalizedSessionSearchQuery
+        )
+    }
+
+    func sessionLibrarySessions(
+        for store: SessionStore,
+        compute: () -> [AgentSession]
+    ) -> [AgentSession] {
+        let revisions = sessionLibraryRevisionSnapshot(for: store)
+        let key = SessionLibraryKey(
+            hostScope: revisions.hostScope,
+            sessionsRevision: revisions.sessionsRevision,
+            remoteSessionSearchResultsRevision: revisions.remoteSessionSearchResultsRevision,
+            archivedSessionIDsRevision: revisions.archivedSessionIDsRevision,
+            pinnedSessionIDsRevision: revisions.pinnedSessionIDsRevision,
+            selectedSessionID: revisions.selectedSessionID,
+            normalizedSearchQuery: revisions.normalizedSearchQuery,
+            searchLanguage: revisions.normalizedSearchQuery.isEmpty ? nil : AppLanguage.stored()
+        )
+        if let cached = sessionLibraryCache, cached.key == key {
+            metrics.sessionLibraryHitCount &+= 1
+            return cached.sessions
+        }
+        metrics.sessionLibraryMissCount &+= 1
+        let computed = compute()
+        sessionLibraryCache = (key: key, sessions: computed)
+        return computed
+    }
+
+    func openedWorkspaceSessionLibrarySessions(
+        for store: SessionStore,
+        compute: () -> [AgentSession]
+    ) -> [AgentSession] {
+        let revisions = sessionLibraryRevisionSnapshot(for: store)
+        let libraryKey = SessionLibraryKey(
+            hostScope: revisions.hostScope,
+            sessionsRevision: revisions.sessionsRevision,
+            remoteSessionSearchResultsRevision: revisions.remoteSessionSearchResultsRevision,
+            archivedSessionIDsRevision: revisions.archivedSessionIDsRevision,
+            pinnedSessionIDsRevision: revisions.pinnedSessionIDsRevision,
+            selectedSessionID: revisions.selectedSessionID,
+            normalizedSearchQuery: revisions.normalizedSearchQuery,
+            searchLanguage: revisions.normalizedSearchQuery.isEmpty ? nil : AppLanguage.stored()
+        )
+        let key = OpenedWorkspaceSessionLibraryKey(
+            libraryKey: libraryKey,
+            recentWorkspacesRevision: revisions.recentWorkspacesRevision,
+            controlledGlobalSessionIDsRevision: revisions.controlledGlobalSessionIDsRevision,
+            workspaceDirectorySessionIDsRevision: revisions.workspaceDirectorySessionIDsRevision
+        )
+        if let cached = openedWorkspaceSessionLibraryCache, cached.key == key {
+            metrics.openedWorkspaceSessionLibraryHitCount &+= 1
+            return cached.sessions
+        }
+        metrics.openedWorkspaceSessionLibraryMissCount &+= 1
+        let computed = compute()
+        openedWorkspaceSessionLibraryCache = (key: key, sessions: computed)
         return computed
     }
 }
@@ -401,6 +567,24 @@ extension SessionStore {
 
     func workspaceProjectionRevisionSnapshot() -> WorkspaceProjectionRevisionSnapshot {
         SessionStoreWorkspaceProjectionCache.cache(for: self).revisionSnapshot(for: self)
+    }
+
+    func sessionLibraryProjectionRevisionSnapshot() -> SessionLibraryProjectionRevisionSnapshot {
+        SessionStoreWorkspaceProjectionCache.cache(for: self).sessionLibraryRevisionSnapshot(for: self)
+    }
+
+    func cachedSessionLibrarySessions(_ compute: () -> [AgentSession]) -> [AgentSession] {
+        SessionStoreWorkspaceProjectionCache.cache(for: self).sessionLibrarySessions(
+            for: self,
+            compute: compute
+        )
+    }
+
+    func cachedOpenedWorkspaceSessionLibrarySessions(_ compute: () -> [AgentSession]) -> [AgentSession] {
+        SessionStoreWorkspaceProjectionCache.cache(for: self).openedWorkspaceSessionLibrarySessions(
+            for: self,
+            compute: compute
+        )
     }
 
     func directoryScopedSessions(
