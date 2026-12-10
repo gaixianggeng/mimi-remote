@@ -94,6 +94,7 @@ extension SessionStore {
 
     var canCheckRuntimeAvailability: Bool {
         !isAppInBackground && !appStore.isCredentialMemorySuspended
+            && (!appStore.isTailcatExperimentModeEnabled || appStore.tailcatExperimentEndpoint != nil)
     }
 
     var confirmedRuntimeProviders: Set<String> {
@@ -194,7 +195,8 @@ extension SessionStore {
     /// 用户重试单个通道时先重读配置。后续只用发起时捕获的客户端。
     func retryRuntimeAvailability(_ runtimeProvider: String) async -> Bool {
         let provider = Self.normalizedRuntimeProvider(runtimeProvider)
-        guard RuntimeFeatureSupport.runtimeProviders.contains(provider), !Task.isCancelled else { return false }
+        guard RuntimeFeatureSupport.runtimeProviders.contains(provider),
+              !Task.isCancelled, canCheckRuntimeAvailability else { return false }
         let preflight = beginRuntimeCapabilityProbe(hostScope: appStore.activeHostScope)
         guard let client = try? clientFactory() else { return false }
         do {

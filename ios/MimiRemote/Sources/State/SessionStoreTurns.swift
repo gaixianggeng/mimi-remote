@@ -151,7 +151,7 @@ extension SessionStore {
         now: Date = Date()
     ) async {
         let hostScope = expectedHostScope ?? appStore.activeHostScope
-        guard !Task.isCancelled, !isAppInBackground, !appStore.isCredentialMemorySuspended,
+        guard !Task.isCancelled, canCheckRuntimeAvailability,
               appStore.activeHostScope == hostScope else { return }
 
         let capabilityCache = RuntimeChannelCapabilityRefreshCache.cache(for: self)
@@ -239,7 +239,8 @@ extension SessionStore {
     }
 
     private func ownsAppServerModelRefresh(_ lease: AppServerModelRefreshLease) -> Bool {
-        !Task.isCancelled && appStore.activeHostScope == lease.hostScope && appServerModelRefreshLease == lease
+        !Task.isCancelled && canCheckRuntimeAvailability
+            && appStore.activeHostScope == lease.hostScope && appServerModelRefreshLease == lease
     }
 
     /// 发送解析与 Composer 共用：目录里还没有该 Runtime 时按 Runtime 定向补拉一次。
