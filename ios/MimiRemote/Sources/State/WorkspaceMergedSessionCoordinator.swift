@@ -477,6 +477,24 @@ final class WorkspaceMergedSessionCoordinator {
         return true
     }
 
+    /// 切页时撤销上一选中工作区的在途合并刷新提交权，确保迟到响应不会回写并闪现；
+    /// 经由 `storeSlot` 推进槽位修订、清空投影缓存并通知本页观察槽退出 loading 态。
+    func cancelActiveRefresh(forWorkspaceID workspaceID: String) {
+        let matchingKeys = slots.compactMap { key, slot -> WorkspaceMergedPresentationKey? in
+            guard key.workspaceID == workspaceID, slot.activeInvocationID != nil || slot.isLoading else {
+                return nil
+            }
+            return key
+        }
+        for key in matchingKeys {
+            guard var slot = slots[key] else { continue }
+            slot.activeInvocationID = nil
+            slot.isLoading = false
+            slot.engine.normalizeLoadingStreams()
+            storeSlot(slot, for: key)
+        }
+    }
+
     func removeWorkspace(workspaceID: String) {
         let removedKeys = Set(slots.keys.filter { $0.workspaceID == workspaceID })
             .union(observationSlots.keys.filter { $0.workspaceID == workspaceID })

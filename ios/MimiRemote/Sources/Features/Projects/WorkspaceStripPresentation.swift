@@ -587,3 +587,325 @@ final class WorkspaceStripCenteringController {
         coordinator.cancelPending()
     }
 }
+
+/// D3 = (c) 工作区横滑拉取门控状态机（同时覆盖单运行时与「全部」模式）：
+/// - 横滑切页必须同时满足「距上一次选中页变化 ≥ 180ms」且「`scrollPhase == .idle`」才放行目标页首屏拉取；
+/// - 选中页再次变化时立刻返回需取消的上一页 ID 并撤回旧放行态，防止迟到结果闪现；
+/// - 邻页预取在目标页放行后再延后 300ms；
+/// - 硬规则：首次进入、显式点胶囊与目录恢复立刻放行，不等防抖。
+struct WorkspaceSwipeFetchGate: Equatable {
+    static let swipeDebounceInterval: TimeInterval = 0.18
+    static let neighborPrefetchDelay: TimeInterval = 0.30
+
+    enum TargetReadiness: Equatable {
+        case none
+        case ready(workspaceID: String)
+        case waitForIdle(workspaceID: String)
+        case waitForDebounce(workspaceID: String, remainingSeconds: TimeInterval)
+    }
+
+    private(set) var currentPhase: WorkspaceSwipeSignpost.ScrollPhaseTag = .idle
+    private(set) var selectedWorkspaceID: String?
+    private(set) var selectionChangedAt: TimeInterval?
+    private(set) var requiresSwipeGate: Bool = false
+    private(set) var committedFetchWorkspaceID: String?
+    private(set) var committedPrefetchWorkspaceID: String?
+    private(set) var generation: UInt64 = 0
+
+    init(initialWorkspaceID: String? = nil) {
+        self.selectedWorkspaceID = initialWorkspaceID
+        self.committedFetchWorkspaceID = initialWorkspaceID
+    }
+
+    @discardableResult
+    mutating func handleSelectionChange(
+        previousID: String?,
+        selectedID: String?,
+        isExplicitTap: Bool,
+        isRestore: Bool = false,
+        now: TimeInterval
+    ) -> (cancelledPreviousID: String?, readiness: TargetReadiness) {
+        let cancelledPreviousID: String? = (previousID != nil && previousID != selectedID) ? previousID : nil
+        selectedWorkspaceID = selectedID
+        generation &+= 1
+        committedPrefetchWorkspaceID = nil
+
+        guard let selectedID else {
+            requiresSwipeGate = false
+            selectionChangedAt = nil
+            committedFetchWorkspaceID = nil
+            return (cancelledPreviousID, .none)
+        }
+
+        // 硬规则：首次进入、显式点胶囊、目录恢复立刻请求，不等防抖。
+        if previousID == nil || isExplicitTap || isRestore {
+            requiresSwipeGate = false
+            selectionChangedAt = now
+            committedFetchWorkspaceID = selectedID
+            return (cancelledPreviousID, .ready(workspaceID: selectedID))
+        }
+
+        requiresSwipeGate = true
+        selectionChangedAt = now
+        committedFetchWorkspaceID = nil
+        return (cancelledPreviousID, evaluateTargetReadiness(now: now))
+    }
+
+    @discardableResult
+    mutating func handleScrollPhaseChange(
+        _ phase: WorkspaceSwipeSignpost.ScrollPhaseTag,
+        now: TimeInterval
+    ) -> TargetReadiness {
+        currentPhase = phase
+        if phase != .idle {
+            committedPrefetchWorkspaceID = nil
+        }
+        return evaluateTargetReadiness(now: now)
+    }
+
+    @discardableResult
+    mutating func evaluateTargetReadiness(now: TimeInterval) -> TargetReadiness {
+        guard let selectedID = selectedWorkspaceID else {
+            return .none
+        }
+        if committedFetchWorkspaceID == selectedID {
+            return .ready(workspaceID: selectedID)
+        }
+        if !requiresSwipeGate {
+            committedFetchWorkspaceID = selectedID
+            return .ready(workspaceID: selectedID)
+        }
+        let elapsed = selectionChangedAt.map { max(0, now - $0) } ?? 0
+        if elapsed + 0.0001 < Self.swipeDebounceInterval {
+            return .waitForDebounce(
+                workspaceID: selectedID,
+                remainingSeconds: max(0, Self.swipeDebounceInterval - elapsed)
+            )
+        }
+        guard currentPhase == .idle else {
+            return .waitForIdle(workspaceID: selectedID)
+        }
+        committedFetchWorkspaceID = selectedID
+        return .ready(workspaceID: selectedID)
+    }
+
+    @discardableResult
+    mutating func commitNeighborPrefetchIfCurrent(generation expectedGeneration: UInt64) -> String? {
+        guard generation == expectedGeneration,
+              currentPhase == .idle,
+              let targetID = committedFetchWorkspaceID,
+              targetID == selectedWorkspaceID else {
+            return nil
+        }
+        committedPrefetchWorkspaceID = targetID
+        return targetID
+    }
+
+    mutating func resetPendingTimers(preservingSelectedID workspaceID: String?) {
+        generation &+= 1
+        currentPhase = .idle
+        requiresSwipeGate = false
+        selectionChangedAt = nil
+        selectedWorkspaceID = workspaceID
+        committedFetchWorkspaceID = workspaceID
+        committedPrefetchWorkspaceID = nil
+    }
+}
+
+/// 驱动 D3 = (c) 防抖与 300ms 邻页延迟定时器的 `@MainActor` 控制器。
+@MainActor
+final class WorkspaceSwipeFetchGateController {
+    private(set) var gate: WorkspaceSwipeFetchGate
+    private var explicitTapWorkspaceID: String?
+    private var restoreWorkspaceID: String?
+    private var debounceTask: Task<Void, Never>?
+    private var neighborPrefetchTask: Task<Void, Never>?
+    private let nowProvider: () -> TimeInterval
+
+    init(
+        initialWorkspaceID: String?,
+        nowProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.gate = WorkspaceSwipeFetchGate(initialWorkspaceID: initialWorkspaceID)
+        self.nowProvider = nowProvider
+    }
+
+    func markExplicitTap(workspaceID: String) {
+        restoreWorkspaceID = nil
+        explicitTapWorkspaceID = workspaceID
+    }
+
+    func markRestore(workspaceID: String?) {
+        explicitTapWorkspaceID = nil
+        restoreWorkspaceID = workspaceID
+    }
+
+    func handleSelectionChange(
+        previousID: String?,
+        selectedID: String?,
+        onCancelPrevious: (String) -> Void,
+        onTargetCommit: @escaping @MainActor (String?) -> Void,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        let isExplicitTap = selectedID != nil && explicitTapWorkspaceID == selectedID
+        let isRestore = selectedID != nil && restoreWorkspaceID == selectedID
+        explicitTapWorkspaceID = nil
+        restoreWorkspaceID = nil
+
+        cancelTimers()
+        onPrefetchCommit(nil)
+
+        let result = gate.handleSelectionChange(
+            previousID: previousID,
+            selectedID: selectedID,
+            isExplicitTap: isExplicitTap,
+            isRestore: isRestore,
+            now: nowProvider()
+        )
+        if let cancelledPreviousID = result.cancelledPreviousID {
+            onCancelPrevious(cancelledPreviousID)
+        }
+        apply(
+            readiness: result.readiness,
+            onTargetCommit: onTargetCommit,
+            onPrefetchCommit: onPrefetchCommit
+        )
+    }
+
+    func handleScrollPhaseChange(
+        _ phase: WorkspaceSwipeSignpost.ScrollPhaseTag,
+        onTargetCommit: @escaping @MainActor (String?) -> Void,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        if phase != .idle {
+            neighborPrefetchTask?.cancel()
+            neighborPrefetchTask = nil
+            onPrefetchCommit(nil)
+        }
+        let readiness = gate.handleScrollPhaseChange(phase, now: nowProvider())
+        apply(
+            readiness: readiness,
+            onTargetCommit: onTargetCommit,
+            onPrefetchCommit: onPrefetchCommit
+        )
+    }
+
+    func scheduleInitialNeighborPrefetchIfNeeded(
+        selectedWorkspaceID: String?,
+        onTargetCommit: @escaping @MainActor (String?) -> Void,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        guard let selectedWorkspaceID else { return }
+        if !gate.requiresSwipeGate {
+            if gate.committedFetchWorkspaceID != selectedWorkspaceID {
+                gate.resetPendingTimers(preservingSelectedID: selectedWorkspaceID)
+            }
+            // 重新进入页面时（例如上次在防抖或 .idle 门控等待期间离开并被 cancelAndReset 重置），
+            // 即使内部 committedFetchWorkspaceID 已等于当前选中项，也要重新发布外部目标，避免冷页停留在 nil。
+            onTargetCommit(selectedWorkspaceID)
+        }
+        if gate.committedFetchWorkspaceID == selectedWorkspaceID,
+           gate.committedPrefetchWorkspaceID == nil,
+           gate.currentPhase == .idle,
+           neighborPrefetchTask == nil {
+            scheduleNeighborPrefetch(
+                generation: gate.generation,
+                onPrefetchCommit: onPrefetchCommit
+            )
+        }
+    }
+
+    func cancelAndReset(preservingSelectedID workspaceID: String?) {
+        cancelTimers()
+        explicitTapWorkspaceID = nil
+        restoreWorkspaceID = nil
+        gate.resetPendingTimers(preservingSelectedID: workspaceID)
+    }
+
+    private func apply(
+        readiness: WorkspaceSwipeFetchGate.TargetReadiness,
+        onTargetCommit: @escaping @MainActor (String?) -> Void,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        switch readiness {
+        case .none:
+            debounceTask?.cancel()
+            debounceTask = nil
+            onTargetCommit(nil)
+        case .ready(let workspaceID):
+            debounceTask?.cancel()
+            debounceTask = nil
+            onTargetCommit(workspaceID)
+            if gate.currentPhase == .idle,
+               gate.committedPrefetchWorkspaceID != workspaceID,
+               neighborPrefetchTask == nil {
+                scheduleNeighborPrefetch(
+                    generation: gate.generation,
+                    onPrefetchCommit: onPrefetchCommit
+                )
+            }
+        case .waitForIdle:
+            debounceTask?.cancel()
+            debounceTask = nil
+            onTargetCommit(nil)
+        case .waitForDebounce(_, let remainingSeconds):
+            onTargetCommit(nil)
+            scheduleDebounce(
+                generation: gate.generation,
+                remainingSeconds: remainingSeconds,
+                onTargetCommit: onTargetCommit,
+                onPrefetchCommit: onPrefetchCommit
+            )
+        }
+    }
+
+    private func scheduleDebounce(
+        generation expectedGeneration: UInt64,
+        remainingSeconds: TimeInterval,
+        onTargetCommit: @escaping @MainActor (String?) -> Void,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        debounceTask?.cancel()
+        let nanos = UInt64(max(0, remainingSeconds) * 1_000_000_000)
+        debounceTask = Task { @MainActor [weak self] in
+            if nanos > 0 {
+                try? await Task.sleep(nanoseconds: nanos)
+            }
+            guard let self, !Task.isCancelled, self.gate.generation == expectedGeneration else {
+                return
+            }
+            let readiness = self.gate.evaluateTargetReadiness(now: self.nowProvider())
+            self.apply(
+                readiness: readiness,
+                onTargetCommit: onTargetCommit,
+                onPrefetchCommit: onPrefetchCommit
+            )
+        }
+    }
+
+    private func scheduleNeighborPrefetch(
+        generation expectedGeneration: UInt64,
+        onPrefetchCommit: @escaping @MainActor (String?) -> Void
+    ) {
+        neighborPrefetchTask?.cancel()
+        let nanos = UInt64(WorkspaceSwipeFetchGate.neighborPrefetchDelay * 1_000_000_000)
+        neighborPrefetchTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard let self, !Task.isCancelled else { return }
+            guard let targetID = self.gate.commitNeighborPrefetchIfCurrent(
+                generation: expectedGeneration
+            ) else {
+                return
+            }
+            self.neighborPrefetchTask = nil
+            onPrefetchCommit(targetID)
+        }
+    }
+
+    private func cancelTimers() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        neighborPrefetchTask?.cancel()
+        neighborPrefetchTask = nil
+    }
+}

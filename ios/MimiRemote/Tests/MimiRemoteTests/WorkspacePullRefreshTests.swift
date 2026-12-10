@@ -118,6 +118,213 @@ final class WorkspacePullRefreshTests: XCTestCase {
         XCTAssertFalse(coordinator.isSwipeInFlight)
     }
 
+    func testWorkspaceSwipeFetchGateRequiresBothDebounceAndIdleRegardlessOfOrder() {
+        var gate = WorkspaceSwipeFetchGate(initialWorkspaceID: nil)
+
+        // 1. 首次进入（previousID == nil）：立刻放行，不等防抖。
+        let initial = gate.handleSelectionChange(
+            previousID: nil,
+            selectedID: "ws-0",
+            isExplicitTap: false,
+            now: 10.0
+        )
+        XCTAssertNil(initial.cancelledPreviousID)
+        XCTAssertEqual(initial.readiness, .ready(workspaceID: "ws-0"))
+        XCTAssertEqual(gate.committedFetchWorkspaceID, "ws-0")
+
+        // 2. 条件一先满足（先满 180ms，再回到 .idle）：
+        _ = gate.handleScrollPhaseChange(.tracking, now: 11.0)
+        let swipeA = gate.handleSelectionChange(
+            previousID: "ws-0",
+            selectedID: "ws-1",
+            isExplicitTap: false,
+            now: 11.0
+        )
+        XCTAssertEqual(swipeA.cancelledPreviousID, "ws-0", "切页必须取消上一页在途请求")
+        if case let .waitForDebounce(workspaceID, remaining) = swipeA.readiness {
+            XCTAssertEqual(workspaceID, "ws-1")
+            XCTAssertEqual(remaining, 0.18, accuracy: 0.001)
+        } else {
+            XCTFail("横滑刚开始应等待 180ms 防抖，实际：\(swipeA.readiness)")
+        }
+        XCTAssertNil(gate.committedFetchWorkspaceID)
+
+        // 满 180ms 但仍在减速：不能放行，必须继续等 .idle。
+        XCTAssertEqual(gate.handleScrollPhaseChange(.decelerating, now: 11.20), .waitForIdle(workspaceID: "ws-1"))
+        XCTAssertNil(gate.committedFetchWorkspaceID)
+        XCTAssertEqual(gate.evaluateTargetReadiness(now: 11.25), .waitForIdle(workspaceID: "ws-1"))
+        XCTAssertNil(gate.committedFetchWorkspaceID)
+
+        // 回到 .idle：两条件同时满足，立刻放行 ws-1。
+        XCTAssertEqual(gate.handleScrollPhaseChange(.idle, now: 11.30), .ready(workspaceID: "ws-1"))
+        XCTAssertEqual(gate.committedFetchWorkspaceID, "ws-1")
+        let gen1 = gate.generation
+        XCTAssertEqual(gate.commitNeighborPrefetchIfCurrent(generation: gen1), "ws-1")
+
+        // 3. 条件二先满足（先回到 .idle，再满 180ms）：
+        _ = gate.handleScrollPhaseChange(.tracking, now: 12.0)
+        let swipeB = gate.handleSelectionChange(
+            previousID: "ws-1",
+            selectedID: "ws-2",
+            isExplicitTap: false,
+            now: 12.0
+        )
+        XCTAssertEqual(swipeB.cancelledPreviousID, "ws-1")
+        XCTAssertNil(gate.committedFetchWorkspaceID)
+        XCTAssertNil(gate.committedPrefetchWorkspaceID)
+
+        // 60ms 时已回到 .idle，但距上次选页变化不足 180ms：不得放行。
+        if case let .waitForDebounce(workspaceID, remaining) = gate.handleScrollPhaseChange(.idle, now: 12.06) {
+            XCTAssertEqual(workspaceID, "ws-2")
+            XCTAssertEqual(remaining, 0.12, accuracy: 0.001)
+        } else {
+            XCTFail("先到 .idle 但不足 180ms 仍应继续等待防抖")
+        }
+        XCTAssertNil(gate.committedFetchWorkspaceID)
+
+        // 到达 180ms 且仍处于 .idle：放行 ws-2。
+        XCTAssertEqual(gate.evaluateTargetReadiness(now: 12.18), .ready(workspaceID: "ws-2"))
+        XCTAssertEqual(gate.committedFetchWorkspaceID, "ws-2")
+
+        // 4. 硬规则：点胶囊切换立刻请求，不等 180ms 防抖或 .idle。
+        _ = gate.handleScrollPhaseChange(.decelerating, now: 13.0)
+        let tap = gate.handleSelectionChange(
+            previousID: "ws-2",
+            selectedID: "ws-5",
+            isExplicitTap: true,
+            now: 13.0
+        )
+        XCTAssertEqual(tap.cancelledPreviousID, "ws-2")
+        XCTAssertEqual(tap.readiness, .ready(workspaceID: "ws-5"))
+        XCTAssertEqual(gate.committedFetchWorkspaceID, "ws-5")
+
+        // 旧代次的邻页预取不得误提交。
+        XCTAssertNil(gate.commitNeighborPrefetchIfCurrent(generation: gen1))
+    }
+
+    func testWorkspaceSwipeFetchGateControllerDelaysNeighborPrefetchAndCancelsPreviousSingleRuntimeTask() async throws {
+        let controller = WorkspaceSwipeFetchGateController(initialWorkspaceID: "ws-0")
+        var cancelledPreviousIDs: [String] = []
+        var committedTargetID: String? = "ws-0"
+        var committedPrefetchID: String?
+
+        // 模拟单运行时在途任务与 invocation token，验证切页立刻取消并拦截迟到提交。
+        let owner = WorkspaceSessionRefreshOwner()
+        var invocationTokens = WorkspaceSessionLoadInvocationTokens()
+        let hostScope = HostScope(profileID: "host-a", installationID: "inst-a", generation: 1)
+        let key0 = WorkspaceSessionPresentationKey(
+            hostScope: hostScope,
+            workspaceID: "ws-0",
+            workspacePath: "/code/ws-0",
+            runtimeProvider: "codex"
+        )
+        let token0 = invocationTokens.begin(for: key0)
+        let started0 = expectation(description: "ws-0 refresh started")
+        var observedCancellation = false
+        let inFlightTask = Task { @MainActor in
+            await owner.refresh(key: key0) {
+                started0.fulfill()
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                observedCancellation = true
+            }
+        }
+        await fulfillment(of: [started0], timeout: 2.0)
+
+        // 横滑切到 ws-1：立刻取消 ws-0 并撤回 ws-0 token，满足 ≥180ms 且 .idle 后才放行 ws-1，再晚 300ms 放行邻页预取。
+        controller.handleScrollPhaseChange(
+            .tracking,
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        controller.handleSelectionChange(
+            previousID: "ws-0",
+            selectedID: "ws-1",
+            onCancelPrevious: { prevID in
+                cancelledPreviousIDs.append(prevID)
+                owner.cancelAll(cause: .scopeChange)
+                invocationTokens.remove { $0.workspaceID == prevID }
+            },
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        await inFlightTask.value
+        XCTAssertEqual(cancelledPreviousIDs, ["ws-0"])
+        XCTAssertTrue(observedCancellation, "切页后上一页在途单运行时任务应立即被取消")
+        XCTAssertFalse(invocationTokens.isCurrent(token0, for: key0), "上一页迟到结果提交权应被撤销")
+        XCTAssertNil(committedTargetID)
+        XCTAssertNil(committedPrefetchID)
+
+        // 立刻回到 .idle（先满足 .idle，仍不足 180ms）
+        controller.handleScrollPhaseChange(
+            .idle,
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        XCTAssertNil(committedTargetID, "不足 180ms 不得提前放行目标页")
+
+        // 等待 180ms 放行目标页，此时邻页预取仍未到 300ms 窗口
+        try await waitForRefreshUI("满足 ≥180ms 且 .idle 后应放行 ws-1") { committedTargetID == "ws-1" }
+        XCTAssertNil(committedPrefetchID, "邻页预取必须再晚 300ms，不能与目标页同拍触发")
+
+        // 再等 300ms 后邻页预取放行
+        try await waitForRefreshUI("目标页放行再晚 300ms 后应放行邻页预取") { committedPrefetchID == "ws-1" }
+
+        // 点胶囊切换到 ws-3：同步立刻放行，不等 180ms。
+        controller.markExplicitTap(workspaceID: "ws-3")
+        controller.handleSelectionChange(
+            previousID: "ws-1",
+            selectedID: "ws-3",
+            onCancelPrevious: { cancelledPreviousIDs.append($0) },
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        XCTAssertEqual(committedTargetID, "ws-3", "点胶囊切换必须立刻请求，不等防抖")
+        XCTAssertNil(committedPrefetchID)
+        controller.cancelAndReset(preservingSelectedID: nil)
+    }
+
+    func testWorkspaceSwipeFetchGateControllerRepublishesCommittedTargetOnReappearAfterMidSwipeDisappear() async throws {
+        let controller = WorkspaceSwipeFetchGateController(initialWorkspaceID: "ws-0")
+        var committedTargetID: String? = "ws-0"
+        var committedPrefetchID: String?
+
+        // 横滑切页到 ws-1，尚未满足 180ms + .idle 门控时外部拉取目标仍为 nil。
+        controller.handleScrollPhaseChange(
+            .tracking,
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        controller.handleSelectionChange(
+            previousID: "ws-0",
+            selectedID: "ws-1",
+            onCancelPrevious: { _ in },
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        XCTAssertNil(committedTargetID)
+        XCTAssertNil(committedPrefetchID)
+
+        // 门控等待期间离开工作区（模拟 onDisappear）：取消定时器并将内部目标重置为 ws-1，外部状态此时仍为 nil。
+        controller.cancelAndReset(preservingSelectedID: "ws-1")
+        committedPrefetchID = nil
+        XCTAssertEqual(controller.gate.committedFetchWorkspaceID, "ws-1")
+        XCTAssertNil(committedTargetID)
+
+        // 重新进入工作区（模拟 onAppear）：必须立即重新发布外部目标，避免冷页永久停留在未加载态。
+        controller.scheduleInitialNeighborPrefetchIfNeeded(
+            selectedWorkspaceID: "ws-1",
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        XCTAssertEqual(committedTargetID, "ws-1", "重入工作区时必须同步重新发布已提交目标，触发冷页首屏加载")
+        XCTAssertNil(committedPrefetchID, "重入后邻页预取仍应延后 300ms")
+
+        try await waitForRefreshUI("重入后 300ms 应放行邻页预取") { committedPrefetchID == "ws-1" }
+        controller.cancelAndReset(preservingSelectedID: nil)
+    }
+
     private func assertRefreshOwnerCancellation(
         cancelsOwner: Bool, changesHost: Bool = false, changesPath: Bool = false,
         waiterCancelledBeforeStart: Bool = false
