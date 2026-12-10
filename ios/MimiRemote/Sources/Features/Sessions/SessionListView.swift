@@ -178,23 +178,17 @@ struct SessionListCalendarDayBucket: Hashable {
     let minimumDaysInFirstWeek: Int
     let timeZoneIdentifier: String
     let timeZoneSecondsFromGMT: Int
-    let era: Int
-    let year: Int
-    let month: Int
-    let day: Int
+    let startOfDay: Date
 
     init(date: Date, calendar: Calendar) {
         let tz = calendar.timeZone
-        let comps = calendar.dateComponents([.era, .year, .month, .day], from: date)
         self.calendarIdentifier = calendar.identifier
         self.firstWeekday = calendar.firstWeekday
         self.minimumDaysInFirstWeek = calendar.minimumDaysInFirstWeek
         self.timeZoneIdentifier = tz.identifier
         self.timeZoneSecondsFromGMT = tz.secondsFromGMT(for: date)
-        self.era = comps.era ?? 0
-        self.year = comps.year ?? 0
-        self.month = comps.month ?? 0
-        self.day = comps.day ?? 0
+        // 日界线使用日历自己的绝对时刻，农历平月与闰月的同一日号也会落在不同日。
+        self.startOfDay = calendar.startOfDay(for: date)
     }
 }
 

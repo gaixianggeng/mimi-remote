@@ -335,6 +335,36 @@ final class SessionListPresentationTests: XCTestCase {
         XCTAssertFalse(store.isEstablishingConnection)
     }
 
+    func testCalendarCacheSeparatesChineseLeapMonthFromRegularMonth() {
+        let gregorian = makeCalendar(timeZone: "Asia/Shanghai")
+        var chinese = Calendar(identifier: .chinese)
+        chinese.timeZone = gregorian.timeZone
+        let regular = makeDate(gregorian, year: 2025, month: 6, day: 25, hour: 16)
+        let leap = makeDate(gregorian, year: 2025, month: 7, day: 25, hour: 16)
+
+        XCTAssertEqual(chinese.component(.month, from: regular), chinese.component(.month, from: leap))
+        XCTAssertEqual(chinese.component(.day, from: regular), chinese.component(.day, from: leap))
+        XCTAssertFalse(chinese.isDate(regular, inSameDayAs: leap))
+        XCTAssertNotEqual(SessionListCalendarDayBucket(date: regular, calendar: chinese),
+                          SessionListCalendarDayBucket(date: leap, calendar: chinese))
+        XCTAssertEqual(SessionListCalendarDayBucket(date: leap, calendar: chinese),
+                       SessionListCalendarDayBucket(date: leap.addingTimeInterval(60), calendar: chinese))
+    }
+
+    func testCalendarCacheChangesAtLocalMidnightAndWithTimeZone() {
+        let shanghai = makeCalendar(timeZone: "Asia/Shanghai")
+        let utc = makeCalendar(timeZone: "Etc/UTC")
+        let before = makeDate(shanghai, year: 2025, month: 6, day: 1, hour: 23, minute: 59)
+        let after = before.addingTimeInterval(120)
+
+        XCTAssertNotEqual(SessionListCalendarDayBucket(date: before, calendar: shanghai),
+                          SessionListCalendarDayBucket(date: after, calendar: shanghai))
+        XCTAssertEqual(SessionListCalendarDayBucket(date: before, calendar: utc),
+                       SessionListCalendarDayBucket(date: after, calendar: utc))
+        XCTAssertNotEqual(SessionListCalendarDayBucket(date: after, calendar: shanghai),
+                          SessionListCalendarDayBucket(date: after, calendar: utc))
+    }
+
     func testDateBucketsPreferTodayAndYesterdayAtLocalMidnight() {
         let calendar = makeCalendar(timeZone: "Asia/Shanghai")
         let now = makeDate(calendar, year: 2025, month: 6, day: 2, hour: 0, minute: 15)
