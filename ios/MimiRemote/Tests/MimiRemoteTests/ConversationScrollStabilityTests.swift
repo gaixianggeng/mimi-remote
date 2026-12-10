@@ -381,6 +381,39 @@ final class ConversationScrollStabilityTests: XCTestCase {
         XCTAssertEqual(nativeAttempts, 1, "Repeated binding is not a new scroll intent")
     }
 
+    func testMountedZeroHeightViewportDefersNativeTailUntilSameLayoutIsReady() throws {
+        let rig = ScrollRig(connect: false)
+        rig.scope = ScopedSessionID(profileID: "profile", sessionID: "replacement")
+        rig.publish(changes: .historyReplacement)
+        let epoch = rig.controller.epoch
+        rig.report(offset: 0)
+
+        rig.scrollView.contentSize.height = 0
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.bind(scrollView: rig.scrollView, epoch: epoch)
+        var proxyAttempts = 0
+        var nativeAttempts = 0
+        rig.controller.connect(epoch: epoch) { command in
+            XCTAssertEqual(command.target, .tail)
+            if rig.controller.viewport.scrollToTail(animated: command.animated) {
+                nativeAttempts += 1
+            } else {
+                proxyAttempts += 1
+            }
+        }
+        rig.drain()
+        XCTAssertEqual(proxyAttempts, 1, "An empty native layout must leave the proxy fallback available")
+        XCTAssertEqual(nativeAttempts, 0)
+        XCTAssertFalse(rig.controller.isReadable, "A zero-height view at offset zero cannot confirm the tail")
+
+        rig.report(offset: 0)
+        rig.drain()
+        XCTAssertEqual(nativeAttempts, 1, "The now-usable viewport must recover at the original layout size")
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 1_200, accuracy: 4)
+        XCTAssertTrue(rig.controller.isReadable)
+    }
+
     func testLateNativeViewportDoesNotReplayProxyTailAfterReadingGesture() throws {
         let rig = ScrollRig(connect: false)
         rig.scope = ScopedSessionID(profileID: "profile", sessionID: "replacement")
@@ -562,10 +595,14 @@ final class ConversationScrollStabilityTests: XCTestCase {
         XCTAssertTrue(rig.controller.canReturnToTail)
     }
 
-    func testNativeViewportScrollsToActualBottomWithContentInset() {
+    func testNativeViewportScrollsToActualBottomWithContentInset() throws {
         let rig = ScrollRig()
         rig.scrollView.contentInset.bottom = 40
         rig.scrollView.contentOffset.y = 400
+        XCTAssertFalse(rig.controller.viewport.scrollToTail(animated: false))
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 400)
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
         XCTAssertTrue(rig.controller.viewport.scrollToTail(animated: false))
         XCTAssertEqual(rig.scrollView.contentOffset.y, 1_240, accuracy: 0.5)
     }

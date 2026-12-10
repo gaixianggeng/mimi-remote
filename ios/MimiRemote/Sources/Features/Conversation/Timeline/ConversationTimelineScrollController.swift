@@ -504,8 +504,7 @@ final class ConversationTimelineScrollController {
     }
 
     private func scheduleNativeTailHandoffIfReady() {
-        guard awaitingNativeTailHandoff, viewport.scrollView?.window != nil,
-              let native = viewport.metrics, native.contentHeight > 0 else { return }
+        guard awaitingNativeTailHandoff, let native = viewport.mountedTailMetrics else { return }
         awaitingNativeTailHandoff = false
         guard mode != .readingHistory, !isInteracting, !viewport.isUserScrolling else { return }
         metrics = native
@@ -532,10 +531,17 @@ final class ConversationTimelineScrollController {
 
     private func applyPending(allowProxyScroll: Bool = false) {
         let explicitReturn: Bool
-        if case .tail(_, .user) = pending { explicitReturn = true } else { explicitReturn = false }
+        let nativeTailMetrics: ConversationTimelineScrollMetrics?
+        if case let .tail(_, source) = pending {
+            explicitReturn = source == .user
+            nativeTailMetrics = viewport.mountedTailMetrics
+        } else {
+            explicitReturn = false
+            nativeTailMetrics = nil
+        }
         guard isActive, (explicitReturn || (!isInteracting && !viewport.isUserScrolling)),
               let pending, let execute, let scope,
-              let current = metrics ?? viewport.metrics, current.contentHeight > 0 else {
+              let current = nativeTailMetrics ?? metrics ?? viewport.metrics, current.contentHeight > 0 else {
             if self.pending != nil {
                 ConversationScrollDiagnostics.shared.record(
                     "scroll_pending",
@@ -584,7 +590,7 @@ final class ConversationTimelineScrollController {
             reason = .expansion
         }
         self.pending = nil
-        let usesNativeTailViewport = target == .tail && viewport.scrollView != nil
+        let usesNativeTailViewport = nativeTailMetrics != nil
         let key = CommandKey(
             target: target,
             layout: LayoutKey(current),
@@ -619,10 +625,10 @@ final class ConversationTimelineScrollController {
     private func confirmInitialPosition() {
         // 长 List 的尾部哨兵可能尚未实例化，不应让遮罩永久等待可见回调。
         // 已挂载的原生视口实际到达底部时，也足以完成首次可读交接。
-        let hasMountedNativeViewport = viewport.scrollView?.window != nil
-        guard mode == .initialPositioning, attemptedInitialPosition,
-              isTailVisible || hasMountedNativeViewport,
-              let current = viewport.metrics ?? metrics,
+        guard mode == .initialPositioning, attemptedInitialPosition else { return }
+        let native = viewport.mountedTailMetrics
+        guard isTailVisible || native != nil,
+              let current = native ?? metrics, current.contentHeight > 0,
               abs(current.maximumOffsetY - current.contentOffsetY) <= 4 else { return }
         mode = .followingTail
         isReadable = true
