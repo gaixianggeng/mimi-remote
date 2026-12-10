@@ -42378,13 +42378,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The current workspace is not a Git repository"
+            "value": "This folder isn’t a Git repository."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "当前工作区不是 Git 仓库"
+            "value": "这个目录不是 Git 仓库。"
           }
         }
       }
