@@ -493,6 +493,33 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(requests, ["codex", "claude", "agy", "deepseek", "claude", "agy", "deepseek"])
         XCTAssertEqual(Set(store.sessions.map(\.source)), expectedSources)
     }
+
+    func testGlobalLibrarySkipKeepsNativeRowsAndHealthyHostObservation() async {
+        let project = makeProject(id: "disabled-native-global")
+        let native = makeSession(id: "cached-native", projectID: project.id, title: "Native", status: "history",
+                                 source: "deepseek", runtimeProvider: "deepseek")
+        let codex = makeSession(id: "removed-codex", projectID: project.id, title: "Codex", status: "history", source: "codex")
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            controlledGlobalSessionsByRuntimeHandler: { runtime, _, _ in
+                if runtime == "deepseek" { throw HarnessNativeUnavailableError.directoryNotConfigured }
+                return SessionsPage(sessions: [])
+            }
+        )
+        let now = Date(timeIntervalSince1970: 100)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, sessionListNow: { now }
+        )
+        store.sessions = [native, codex]
+        store.controlledGlobalSessionIDs = [native.id, codex.id]
+
+        await store.refreshSessionLibraryIndex()
+
+        XCTAssertEqual(store.controlledGlobalSessionIDs, [native.id])
+        XCTAssertEqual(store.sessions.map(\.id), [native.id])
+        XCTAssertEqual(store.carStatusLastSuccessfulHostObservationAt, now)
+    }
 }
 
 actor InitialLibrarySleepGate {

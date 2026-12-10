@@ -1378,6 +1378,8 @@ extension SessionStore {
                         if round == 0, runtimeProvider == "codex", isControlledGlobalDiscoveryUnavailable(error) {
                             controlledGlobalDiscoveryUnavailable = true
                         }
+                        // 本轮跳过可选通道，不代表宿主传输失败，也不能结算该通道的旧会话。
+                        if (error as? HarnessNativeUnavailableError) == .directoryNotConfigured { continue }
                         if !isCancellationError(error) {
                             if Self.carStatusHostDidRespond(to: error) {
                                 recordCarStatusHostObservation(at: sessionListNow())
