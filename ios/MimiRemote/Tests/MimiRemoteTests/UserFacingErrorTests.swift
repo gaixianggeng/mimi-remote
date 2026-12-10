@@ -91,6 +91,27 @@ final class UserFacingErrorTests: XCTestCase {
         )
     }
 
+    func testConversationListReadFailuresHaveListScopedCopyAndRetainDetails() {
+        let listTimeout = CodexAppServerConnectionError.timeout(method: "thread/list", id: .int(17))
+        let listResponseMissing = CodexAppServerConnectionError.outcomeUnknown(
+            method: "thread/list", id: .int(18), cause: "connection closed"
+        )
+        for error in [listTimeout, listResponseMissing] {
+            let presentation = UserFacingError(error)
+            assertFriendly(presentation, .sessionListUnavailable)
+            XCTAssertEqual(presentation.message, L10n.text("ui.error_session_list_unavailable"))
+            XCTAssertEqual(presentation.technicalDetail, error.localizedDescription)
+            XCTAssertFalse(presentation.suggestsReconnect)
+        }
+
+        let sendResponseMissing = CodexAppServerConnectionError.outcomeUnknown(
+            method: "turn/start", id: .int(19), cause: "connection closed"
+        )
+        let sendPresentation = UserFacingError(sendResponseMissing)
+        assertFriendly(sendPresentation, .outcomeUnknown)
+        XCTAssertEqual(sendPresentation.message, L10n.text("ui.error_outcome_unknown"))
+    }
+
     func testAlreadyReadableErrorsKeepTheirOwnMessage() {
         let upstream = CodexAppServerError(
             code: -32000,

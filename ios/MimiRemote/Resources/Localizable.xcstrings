@@ -13770,6 +13770,23 @@
         }
       }
     },
+    "ui.error_session_list_unavailable": {
+      "comment": "A conversation-list request returned no usable response. Direct the user to refresh the list in Workspaces.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t load the conversation list. Refresh the list in Workspaces."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法加载会话列表。请在工作区刷新列表。"
+          }
+        }
+      }
+    },
     "ui.error_timed_out": {
       "comment": "Error category copy: the computer didn't answer in time.",
       "localizations": {
