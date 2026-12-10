@@ -675,6 +675,34 @@ final class ThemeStoreTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(contrastRatio(inactiveGlyph, inactiveFill), 3.0)
     }
 
+    func testVisibleNeutralSessionStatusMeetsContrastOnDefaultAndSelectedRows() {
+        let store = ThemeStore(defaults: defaults)
+        let schemes: [ColorScheme] = [.light, .dark]
+        let historical = AgentSessionDisplayStatus(
+            title: "History",
+            systemImage: "clock.arrow.circlepath",
+            tone: .neutral,
+            showsSpinner: false
+        )
+        var computerHeld = historical
+        computerHeld.staysVisibleInList = true
+
+        for preset in ThemePreset.allCases {
+            store.preset = preset
+            for scheme in schemes {
+                let tokens = store.tokens(for: scheme)
+                let foreground = SessionIndexRow.statusColor(for: computerHeld, tokens: tokens)
+                let context = "\(preset.rawValue) \(scheme)"
+                for background in [tokens.background, tokens.contentPanelBackground] {
+                    let selected = flatten(tokens.selectionFill, over: background)
+                    XCTAssertGreaterThanOrEqual(contrastRatio(foreground, background), 4.5, context)
+                    XCTAssertGreaterThanOrEqual(contrastRatio(foreground, selected), 4.5, context)
+                }
+                XCTAssertEqual(SessionIndexRow.statusColor(for: historical, tokens: tokens), tokens.tertiaryText)
+            }
+        }
+    }
+
     /// #416：强调色当小字前景时，每套深色都要在它实际落到的表面上达到 4.5:1。
     /// `primaryAction` 只为按钮底色校准，GitHub / Xcode / Gruvbox / 青草深色压在浮层和
     /// 选中磨砂胶囊上都不够；这些位置改用 accentText，这里逐个表面锁住。
