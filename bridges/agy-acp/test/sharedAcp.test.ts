@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
-import { SharedReadonlyAcp } from "../src/agy/binary.ts";
+import { defaultSpawnAgyTransport, SharedReadonlyAcp } from "../src/agy/binary.ts";
 import { FakeAgyWorld } from "./support/fake-agy.ts";
 
 function gate() {
@@ -25,6 +28,18 @@ function delayExit(close: () => Promise<void>) {
     },
   };
 }
+
+test("a missing agy executable rejects ACP startup with the spawn error", async () => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "mimi-missing-agy-"));
+  const executable = path.join(dir, "missing-agy");
+  const shared = new SharedReadonlyAcp(() => executable, defaultSpawnAgyTransport, () => ({}));
+  try {
+    await expect(shared.acquire()).rejects.toMatchObject({ code: "ENOENT" });
+  } finally {
+    await shared.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("a list deadline releases its cold-start waiter while a turn still needs the same startup", async () => {
   const world = new FakeAgyWorld();
