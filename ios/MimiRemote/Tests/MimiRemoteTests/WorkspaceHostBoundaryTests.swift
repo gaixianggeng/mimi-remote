@@ -4,6 +4,66 @@ import XCTest
 
 @MainActor
 final class WorkspaceHostBoundaryTests: XCTestCase {
+    func testExplicitCancelRevokesWorkspaceOpenBeforeViewTaskIsCancelled() async {
+        for lateError in [nil, URLError(.timedOut)] {
+            let workspace = AgentWorkspace(project: makeProject(id: "cancelled-workspace"))
+            let resolver = InitialLibrarySleepGate()
+            let client = MockSessionStoreClient(projects: [], sessions: [], resolveWorkspaceHandler: { _ in
+                await resolver.wait(0)
+                XCTAssertFalse(Task.isCancelled, "The resolver still owns a live task when its result arrives")
+                if let lateError { throw lateError }
+                return workspace
+            })
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }
+            )
+            let model = OpenWorkspaceSheetModel()
+            model.attach(sessionStore: store)
+            let opening = Task { await model.open(path: workspace.path) }
+            await resolver.waitUntilStarted()
+            XCTAssertTrue(model.isOpening)
+            XCTAssertTrue(model.cancelOpenBeforeCommit())
+            XCTAssertFalse(model.isOpening)
+            await resolver.release()
+
+            let result = await opening.value
+            XCTAssertNil(result)
+            XCTAssertFalse(model.isOpenCommitted)
+            XCTAssertNil(model.localError)
+            XCTAssertNil(store.errorMessage)
+            XCTAssertNil(store.selectedProjectID)
+            XCTAssertTrue(store.recentWorkspaces.isEmpty)
+        }
+    }
+
+    func testOpenWorkspaceSheetRetriesCancelledInitialBrowseOnReappearance() async {
+        let response = DirectoryListResponse(path: "/tmp/workspaces", parentPath: nil, entries: [], truncated: false)
+        for error in [CancellationError(), URLError(.cancelled)] as [Error] {
+            let cancelledClient = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: ["": .failure(error)])
+            let readyClient = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: ["": .success(response)])
+            var client = cancelledClient
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }
+            )
+            let model = OpenWorkspaceSheetModel()
+            model.attach(sessionStore: store)
+            model.updateManualPath("/tmp/draft")
+            await model.startInitialBrowseIfNeeded()
+            XCTAssertEqual(cancelledClient.requestedDirectoryPaths, [""])
+            XCTAssertNil(model.browsePath)
+            XCTAssertNil(model.browseError)
+
+            client = readyClient
+            await model.startInitialBrowseIfNeeded()
+            await model.startInitialBrowseIfNeeded()
+            XCTAssertEqual(readyClient.requestedDirectoryPaths, [""])
+            XCTAssertEqual(model.browsePath, response.path)
+            XCTAssertEqual(model.path, "/tmp/draft")
+        }
+    }
+
     private let root = AgentProject(id: "root", name: "Root", path: "/tmp/root")
 
     func testHostBoundaryClearsUnmountedComposerDeliveryOverride() {

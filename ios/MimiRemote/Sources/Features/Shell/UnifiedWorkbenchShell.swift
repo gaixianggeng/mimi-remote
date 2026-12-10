@@ -18,6 +18,7 @@ struct UnifiedWorkbenchShell: View {
 
     @Binding var showingInspector: Bool
     @Binding var restorationRoute: WorkbenchRestorationRoute
+    var interfaceIdiom: UIUserInterfaceIdiom? = nil
     @State var navigationState = WorkbenchNavigationState()
     @StateObject var settingsNavigation = SettingsNavigationState()
     @StateObject var settingsQRCodeScanner = ConnectionQRCodeScannerPresentation()
@@ -68,7 +69,7 @@ struct UnifiedWorkbenchShell: View {
         let tokens = themeStore.tokens(for: colorScheme)
 
         GeometryReader { proxy in
-            let interfaceIdiom = UIDevice.current.userInterfaceIdiom
+            let interfaceIdiom = interfaceIdiom ?? UIDevice.current.userInterfaceIdiom
             let makeLayout = { (keepsCompactNavigation: Bool?) in
                 WorkbenchLayout(
                     containerWidth: proxy.size.width,

@@ -1056,7 +1056,12 @@ extension SessionStore {
     }
 
     @discardableResult
-    func openWorkspaceOutcome(path: String) async -> WorkspaceOpenOutcome {
+    func openWorkspaceOutcome(
+        path: String,
+        isRequestCurrent: () -> Bool = { true },
+        didCommit: (() -> Void)? = nil
+    ) async -> WorkspaceOpenOutcome {
+        guard !Task.isCancelled, isRequestCurrent() else { return .cancelled }
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             let message = L10n.text("ui.please_enter_the_directory_path_in_the_development")
@@ -1069,7 +1074,7 @@ extension SessionStore {
             let resolvedWorkspace = try await workspaceHostClientFactory().resolveWorkspace(path: trimmed)
             // resolve 之后的 remember 会写入当前 Profile；必须先确认旧意图仍持有提交权，
             // 否则切主机或新导航会把上一台 Mac 的工作区持久化到新作用域。
-            guard !Task.isCancelled, isSelectionLeaseCurrent(openIntent) else {
+            guard !Task.isCancelled, isRequestCurrent(), isSelectionLeaseCurrent(openIntent) else {
                 return .cancelled
             }
             // resolve 的返回路径是 agentd realpath；同时带上用户输入路径，才能把旧版保存的
@@ -1088,6 +1093,7 @@ extension SessionStore {
             ) else {
                 return .cancelled
             }
+            didCommit?()
             setErrorMessage(nil)
             disconnectWebSocket()
             await refreshSessions(
@@ -1097,7 +1103,8 @@ extension SessionStore {
             )
             return .opened(workspaceID: workspace.id)
         } catch {
-            guard !isCancellationError(error), isSelectionLeaseCurrent(openIntent) else {
+            guard !Task.isCancelled, isRequestCurrent(), !isCancellationError(error),
+                  isSelectionLeaseCurrent(openIntent) else {
                 return .cancelled
             }
             let message = error.localizedDescription

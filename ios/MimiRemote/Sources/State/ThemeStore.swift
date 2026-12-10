@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private extension Color {
     /// 默认主题浅色的墨色 #2E2C2A，取自 Notion iOS 浅色截图的正文。
@@ -242,6 +243,13 @@ enum ThemeCodeFontPreset: String, CaseIterable, Identifiable {
             // Menlo 是 iOS/macOS 常见内置等宽字体，和 SF Mono 形成真正的字体族差异。
             return .custom("Menlo-Regular", size: size).weight(weight)
         }
+    }
+
+    func uiFont(size: CGFloat, weight: UIFont.Weight = .regular) -> UIFont {
+        if self == .menlo, let font = UIFont(name: "Menlo-Regular", size: size) {
+            return font
+        }
+        return .monospacedSystemFont(ofSize: size, weight: weight)
     }
 }
 

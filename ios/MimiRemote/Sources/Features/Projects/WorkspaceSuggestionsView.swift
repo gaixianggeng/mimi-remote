@@ -74,6 +74,7 @@ struct WorkspaceSuggestionsView: View {
                 .foregroundStyle(tokens.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.top, 16)
+                .accessibilityIdentifier("workspace.suggestions.footer")
         }
         .frame(maxWidth: 560, alignment: .leading)
         .frame(maxWidth: .infinity)
