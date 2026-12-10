@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"path/filepath"
 	"strings"
@@ -28,8 +29,15 @@ func runPreflight(args []string, stdout, stderr io.Writer) error {
 	stream := fs.Bool("progress-json", false, "流式输出检查进度")
 	fs.Func("assistant", "助手草稿", func(value string) error { return preflightChoice(o.Assistants, value, false) })
 	fs.Func("runtime-path", "程序草稿", func(value string) error { return preflightChoice(o.RuntimePaths, value, true) })
-	if err := fs.Parse(args[1:]); err != nil {
-		return invalidOnboardingRequest(err)
+	flagArgs := args[1:]
+	parseErr := fs.Parse(flagArgs)
+	if len(flagArgs) == 0 || errors.Is(parseErr, flag.ErrHelp) && !commandBool(flagArgs, "json") {
+		fmt.Fprintln(stderr, "用法：agentd preflight --json [选项]")
+		fs.SetOutput(stderr)
+		fs.PrintDefaults()
+	}
+	if parseErr != nil {
+		return invalidOnboardingRequest(parseErr)
 	}
 	if !*asJSON || fs.NArg() != 0 || o.Stage != "setup" && o.Stage != "pair" || strings.TrimSpace(o.ConfigPath) == "" {
 		return invalidOnboardingRequest(errors.New("请指定有效的预检参数"))
