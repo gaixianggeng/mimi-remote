@@ -18,6 +18,7 @@ import (
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 const maxPathMatchCacheEntries = 2048
+const useCanonicalAncestorIndex = runtime.GOOS != "windows" && runtime.GOOS != "plan9"
 
 type Project struct {
 	ID       string `json:"id"`
@@ -28,17 +29,18 @@ type Project struct {
 }
 
 type Registry struct {
-	mu                sync.RWMutex
-	projects          map[string]Project
-	list              []Project
-	pathCandidates    []projectPathCandidate
-	projectRefreshSeq map[string]uint64
-	indexGen          uint64
-	nextSeq           atomic.Uint64
-	cacheMu           sync.Mutex
-	cacheGen          uint64
-	pathMatchCache    map[string]projectPathMatchCacheEntry
-	pathMatchOrder    []string
+	mu                 sync.RWMutex
+	projects           map[string]Project
+	list               []Project
+	pathCandidates     []projectPathCandidate
+	pathCandidateIndex map[string]int
+	projectRefreshSeq  map[string]uint64
+	indexGen           uint64
+	nextSeq            atomic.Uint64
+	cacheMu            sync.Mutex
+	cacheGen           uint64
+	pathMatchCache     map[string]projectPathMatchCacheEntry
+	pathMatchOrder     []string
 }
 
 type projectPathCandidate struct {
@@ -72,7 +74,7 @@ func NewRegistry(configs []config.ProjectConfig) (*Registry, error) {
 	sort.Slice(registry.list, func(i, j int) bool {
 		return registry.list[i].Name < registry.list[j].Name
 	})
-	registry.pathCandidates = buildProjectPathCandidates(registry.list)
+	registry.rebuildPathCandidates()
 	return registry, nil
 }
 
@@ -235,7 +237,7 @@ func (r *Registry) applyRefreshedProject(next Project, obsSeq uint64) Project {
 			}
 			if prev.RealPath != next.RealPath || prev.Missing != next.Missing {
 				r.indexGen++
-				r.pathCandidates = buildProjectPathCandidates(r.list)
+				r.rebuildPathCandidates()
 				r.invalidatePathMatchCacheLocked(r.indexGen)
 			}
 		}
@@ -291,7 +293,24 @@ func (r *Registry) FindByCanonicalPathInMemory(canonicalPath string) (Project, b
 	if clean == "" || clean == "." || !filepath.IsAbs(clean) {
 		return Project{}, false
 	}
-	return r.findByCleanPath(clean)
+	if !useCanonicalAncestorIndex {
+		project, found, _ := r.findByCleanPathWithGen(clean)
+		return project, found
+	}
+
+	r.mu.RLock()
+	candidates, index := r.pathCandidates, r.pathCandidateIndex
+	r.mu.RUnlock()
+	for {
+		if i, found := index[clean]; found {
+			return candidates[i].project, true
+		}
+		parent := filepath.Dir(clean)
+		if parent == clean {
+			return Project{}, false
+		}
+		clean = parent
+	}
 }
 
 // MatchCanonicalPathInList 在预先刷新好的项目快照中按规范路径执行最长前缀匹配，
@@ -484,11 +503,6 @@ func (r *Registry) currentIndexGen() uint64 {
 	return gen
 }
 
-func (r *Registry) findByCleanPath(cleanPath string) (Project, bool) {
-	project, ok, _ := r.findByCleanPathWithGen(cleanPath)
-	return project, ok
-}
-
 func (r *Registry) findByCleanPathWithGen(cleanPath string) (Project, bool, uint64) {
 	r.mu.RLock()
 	candidates := r.pathCandidates
@@ -554,9 +568,11 @@ func touchPathMatchCacheKey(order []string, key string) []string {
 	return append(order, key)
 }
 
-func buildProjectPathCandidates(projects []Project) []projectPathCandidate {
-	candidates := make([]projectPathCandidate, 0, len(projects)*2)
-	for _, project := range projects {
+// rebuildPathCandidates publishes a new immutable snapshot. The caller owns
+// the unpublished registry or holds r.mu for writing.
+func (r *Registry) rebuildPathCandidates() {
+	candidates := make([]projectPathCandidate, 0, len(r.list)*2)
+	for _, project := range r.list {
 		candidates = appendProjectPathCandidate(candidates, project, project.RealPath)
 		if project.Path != "" && project.Path != project.RealPath {
 			candidates = appendProjectPathCandidate(candidates, project, project.Path)
@@ -567,7 +583,16 @@ func buildProjectPathCandidates(projects []Project) []projectPathCandidate {
 	sort.SliceStable(candidates, func(i, j int) bool {
 		return candidates[i].depth > candidates[j].depth
 	})
-	return candidates
+	r.pathCandidates = candidates
+	if useCanonicalAncestorIndex {
+		index := make(map[string]int, len(candidates))
+		for i, candidate := range candidates {
+			if _, exists := index[candidate.path]; !exists {
+				index[candidate.path] = i
+			}
+		}
+		r.pathCandidateIndex = index
+	}
 }
 
 func appendProjectPathCandidate(candidates []projectPathCandidate, project Project, path string) []projectPathCandidate {

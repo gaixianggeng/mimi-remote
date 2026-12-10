@@ -611,6 +611,127 @@ func TestAppServerHistoryMediaHandlerReturnsInvalidImageAsOriginal(t *testing.T)
 	}
 }
 
+func TestAppServerHistoryMediaHandlerPreservesSmallJPEGResponse(t *testing.T) {
+	small := testHistoryJPEG(t, 800, 600)
+	atLimit := testHistoryJPEG(t, appServerHistoryMediaDerivedMaxDimension, 960)
+	truncated := small[:len(small)/2]
+	if _, err := jpeg.DecodeConfig(bytes.NewReader(truncated)); err != nil {
+		t.Fatalf("截断夹具应保留可识别的 JPEG 头：%v", err)
+	}
+	if _, err := jpeg.Decode(bytes.NewReader(truncated)); err == nil {
+		t.Fatal("截断夹具不应完整解码")
+	}
+	for _, tt := range []struct {
+		name        string
+		contentType string
+		data        []byte
+	}{
+		{name: "small", contentType: "image/jpeg", data: small},
+		{name: "at_limit", contentType: "image/jpg", data: atLimit},
+		{name: "mismatched_mime", contentType: "image/png", data: small},
+		{name: "truncated", contentType: "image/jpeg", data: truncated},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			router := &Router{historyMedia: newAppServerHistoryMediaStore()}
+			id, ok := router.historyMedia.put(tt.contentType, tt.data)
+			if !ok {
+				t.Fatal("history media put 应成功")
+			}
+			path := "/api/app-server/history-media/" + id
+			original := httptest.NewRecorder()
+			router.appServerHistoryMediaHandler(original, httptest.NewRequest(http.MethodGet, path+"?original=1", nil))
+			preview := httptest.NewRecorder()
+			router.appServerHistoryMediaHandler(preview, httptest.NewRequest(http.MethodGet, path, nil))
+			if original.Code != http.StatusOK || preview.Code != http.StatusOK {
+				t.Fatalf("取图应成功：original=%d preview=%d", original.Code, preview.Code)
+			}
+			if !bytes.Equal(preview.Body.Bytes(), original.Body.Bytes()) {
+				t.Fatal("默认取图与原图的 JSON 响应应逐字节一致")
+			}
+			var body fileReadResponse
+			if err := json.Unmarshal(preview.Body.Bytes(), &body); err != nil {
+				t.Fatalf("响应应是 fileReadResponse：%v", err)
+			}
+			if body.ContentType != tt.contentType || body.ContentBase64 != base64.StdEncoding.EncodeToString(tt.data) ||
+				body.Size != int64(len(tt.data)) || body.OriginalByteCount != 0 {
+				t.Fatal("默认取图应保留原始 MIME、字节和大小信息")
+			}
+		})
+	}
+}
+
+func TestAppServerHistoryMediaHandlerStillDownsamplesLargeJPEG(t *testing.T) {
+	router := &Router{historyMedia: newAppServerHistoryMediaStore()}
+	original := testHistoryJPEG(t, appServerHistoryMediaDerivedMaxDimension+1, 32)
+	id, ok := router.historyMedia.put("image/jpeg", original)
+	if !ok {
+		t.Fatal("history media put 应成功")
+	}
+
+	rec := httptest.NewRecorder()
+	router.appServerHistoryMediaHandler(rec, httptest.NewRequest(http.MethodGet, "/api/app-server/history-media/"+id, nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("默认取图应成功，got=%d", rec.Code)
+	}
+	var body fileReadResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("响应应是 fileReadResponse：%v", err)
+	}
+	if body.ContentType != "image/jpeg" || body.OriginalByteCount != int64(len(original)) {
+		t.Fatal("大 JPEG 默认应降采样并标注原始字节数")
+	}
+	if bounds := decodeFileReadImage(t, body).Bounds(); max(bounds.Dx(), bounds.Dy()) != appServerHistoryMediaDerivedMaxDimension {
+		t.Fatalf("衍生图片应符合尺寸上限，bounds=%v", bounds)
+	}
+}
+
+func BenchmarkAppServerHistoryMediaHandlerSmallJPEG(b *testing.B) {
+	for _, fixture := range []struct {
+		name          string
+		width, height int
+	}{
+		{name: "800x600", width: 800, height: 600},
+		{name: "1600x1200", width: 1600, height: 1200},
+	} {
+		b.Run(fixture.name, func(b *testing.B) {
+			data := testHistoryJPEG(b, fixture.width, fixture.height)
+			router := &Router{historyMedia: newAppServerHistoryMediaStore()}
+			id, ok := router.historyMedia.put("image/jpeg", data)
+			if !ok {
+				b.Fatal("history media put 应成功")
+			}
+			path := "/api/app-server/history-media/" + id
+			original := httptest.NewRecorder()
+			router.appServerHistoryMediaHandler(original, httptest.NewRequest(http.MethodGet, path+"?original=1", nil))
+			wantSize := original.Body.Len()
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			b.ReportAllocs()
+			for b.Loop() {
+				rec := httptest.NewRecorder()
+				router.appServerHistoryMediaHandler(rec, req)
+				if rec.Code != http.StatusOK || rec.Body.Len() != wantSize {
+					b.Fatalf("取图未返回相同大小的成功响应：code=%d size=%d", rec.Code, rec.Body.Len())
+				}
+			}
+		})
+	}
+}
+
+func testHistoryJPEG(tb testing.TB, width, height int) []byte {
+	tb.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			img.SetNRGBA(x, y, color.NRGBA{R: uint8(x % 251), G: uint8(y % 241), B: uint8((x + y) % 239), A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+		tb.Fatalf("生成 JPEG 失败：%v", err)
+	}
+	return buf.Bytes()
+}
+
 func historyMediaURLFromNotification(t *testing.T, payload []byte) string {
 	t.Helper()
 	var root struct {

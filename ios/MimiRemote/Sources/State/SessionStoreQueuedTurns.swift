@@ -351,7 +351,10 @@ extension SessionStore {
         // dispatching + awaitingStart 已能阻止重复派发。只有 accepted 回调或 turn/started
         // 才能证明上游接收，派发窗口内不再乐观伪造 running。
         freshEmptyHistorySignatureBySessionID.removeValue(forKey: session.id)
-        setStatusMessage(L10n.text("ui.the_queued_message_has_been_sent_waiting_for"))
+        setStatusMessage(L10n.format(
+            "ui.the_queued_message_has_been_sent_waiting_for",
+            SessionRuntimePresentation(session: session).title
+        ))
     }
 
     func markQueuedTurnWaitingAfterDefiniteFailure(
@@ -369,45 +372,48 @@ extension SessionStore {
         setStatusMessage(message)
     }
 
-    func cancelQueuedRunningTurns(sessionID: SessionID, markMessagesFailed: Bool) {
+    @discardableResult
+    func cancelQueuedRunningTurns(sessionID: SessionID, markMessagesFailed: Bool) -> Bool {
         let queued = queuedRunningTurnsBySessionID[sessionID] ?? []
-        queuedGuidanceDispatchClientMessageIDs.subtract(queued.map(\.clientMessageID))
-        if let clientMessageID = queuedServerSubmissionAwaitingOutcomeBySessionID.removeValue(
-            forKey: sessionID
-        ) {
-            queuedServerSubmissionStartedBeforeOutcomeClientMessageIDs.remove(clientMessageID)
-        }
-        _ = mutateAndPersistQueuedTurns {
-            setQueuedTurns([], sessionID: sessionID)
-            let waitingIDs = Set(queued.lazy.filter { $0.dispatchState == .waiting }.map(\.clientMessageID))
-            if var boundaries = pendingPermissionTurnBoundariesBySessionID[sessionID] {
-                for boundary in boundaries where waitingIDs.contains(boundary.clientMessageID) {
-                    if markMessagesFailed {
-                        permissionTurnRetryRequirementsByClientMessageID[boundary.clientMessageID] = boundary
+        if !queued.isEmpty {
+            guard mutateAndPersistQueuedTurns({
+                queuedRunningTurnsBySessionID.removeValue(forKey: sessionID)
+                let waitingIDs = Set(queued.lazy.filter { $0.dispatchState == .waiting }.map(\.clientMessageID))
+                if var boundaries = pendingPermissionTurnBoundariesBySessionID[sessionID] {
+                    for boundary in boundaries where waitingIDs.contains(boundary.clientMessageID) {
+                        if markMessagesFailed {
+                            permissionTurnRetryRequirementsByClientMessageID[boundary.clientMessageID] = boundary
+                        }
+                    }
+                    // 未派发的边界随队列取消；已派发或结果不确定的边界仍须等精确 started。
+                    boundaries.removeAll { waitingIDs.contains($0.clientMessageID) }
+                    if boundaries.isEmpty {
+                        pendingPermissionTurnBoundariesBySessionID.removeValue(forKey: sessionID)
+                    } else {
+                        pendingPermissionTurnBoundariesBySessionID[sessionID] = boundaries
                     }
                 }
-                // 尚未派发的边界随队列一起取消；已派发或结果不确定的边界仍必须等精确 started。
-                boundaries.removeAll { waitingIDs.contains($0.clientMessageID) }
-                if boundaries.isEmpty {
-                    pendingPermissionTurnBoundariesBySessionID.removeValue(forKey: sessionID)
-                } else {
-                    pendingPermissionTurnBoundariesBySessionID[sessionID] = boundaries
-                }
-            }
+            }) else { return false }
         }
-        stopQueuedSessionMonitoringIfIdle(sessionID: sessionID)
+        // 只有持久化成功才清理派发追踪或把消息标成失败。
+        queuedGuidanceDispatchClientMessageIDs.subtract(queued.map(\.clientMessageID))
+        if let clientMessageID = queuedServerSubmissionAwaitingOutcomeBySessionID.removeValue(forKey: sessionID) {
+            queuedServerSubmissionStartedBeforeOutcomeClientMessageIDs.remove(clientMessageID)
+        }
+        queuedTurnStartedIDBySessionID.removeValue(forKey: sessionID)
         queuedTurnAwaitingStartSessionIDs.remove(sessionID)
         queuedTurnBlockedCompletionIDBySessionID.removeValue(forKey: sessionID)
-        guard markMessagesFailed else {
-            return
+        stopQueuedSessionMonitoringIfIdle(sessionID: sessionID)
+        if markMessagesFailed {
+            for item in queued {
+                conversationStore.updateSendStatus(
+                    clientMessageID: item.clientMessageID,
+                    sessionID: sessionID,
+                    status: .failed
+                )
+            }
         }
-        for item in queued {
-            conversationStore.updateSendStatus(
-                clientMessageID: item.clientMessageID,
-                sessionID: sessionID,
-                status: .failed
-            )
-        }
+        return true
     }
 
     func socketForQueuedDispatch(sessionID: SessionID) -> (any SessionWebSocketClient)? {
@@ -1255,6 +1261,12 @@ extension SessionStore {
         else {
             return
         }
+        let hostScope = appStore.activeHostScope
+        let queueProfileID = currentQueuedTurnProfileID
+        func isCurrentRecovery() -> Bool {
+            !Task.isCancelled && appStore.activeHostScope == hostScope
+                && currentQueuedTurnProfileID == queueProfileID
+        }
         let client: any SessionStoreAPIClient
         do {
             client = try clientFactory()
@@ -1265,10 +1277,12 @@ extension SessionStore {
         // 每个有待发项的 thread 只做一次有界快照/历史核对。这里宁可要求用户确认重试，
         // 也不在 client_message_id 是否已落库不明确时盲目重放。
         for sessionID in Array(queuedRunningTurnsBySessionID.keys) {
+            guard isCurrentRecovery() else { return }
             var authoritativeSession = sessionsByID[sessionID]
             if authoritativeSession == nil {
                 do {
                     let response = try await client.session(id: sessionID, afterSeq: replayWatermark(for: sessionID))
+                    guard isCurrentRecovery() else { return }
                     let aligned = session(response.session, in: nil)
                     upsert(aligned)
                     authoritativeSession = aligned
@@ -1293,22 +1307,29 @@ extension SessionStore {
             let hasPersistedAcceptedStartBarrier = currentQueue.contains {
                 $0.dispatchState == .waiting && $0.waitsForAcceptedTurnStart == true
             }
-            let hasOrphanPermissionBoundary = pendingPermissionTurnBoundariesBySessionID[sessionID]?
-                .contains(where: { !queuedClientMessageIDs.contains($0.clientMessageID) }) == true
-            if !reconcilableIDs.isEmpty
-                || hasOrphanPermissionBoundary
-                || hasPersistedAcceptedStartBarrier {
+            let orphanPermissionIDs = Set(
+                (pendingPermissionTurnBoundariesBySessionID[sessionID] ?? []).lazy
+                    .map(\.clientMessageID)
+                    .filter { !queuedClientMessageIDs.contains($0) }
+            )
+            let acceptedTurnIDs = Set(currentQueue.compactMap { item in
+                item.dispatchState == .waiting && item.waitsForAcceptedTurnStart == true ? item.expectedTurnID : nil
+            })
+            if !reconcilableIDs.isEmpty || !orphanPermissionIDs.isEmpty || hasPersistedAcceptedStartBarrier {
                 var deliveredIDs = Set<ClientMessageID>()
                 var startedTurnIDs = Set<TurnID>()
+                var permissionStartIDs = Set<ClientMessageID>()
                 var before: String?
                 var seenCursors = Set<String>()
                 while true {
-                    guard let page = try? await client.messagesPage(
+                    let result = try? await client.messagesPage(
                         sessionID: sessionID,
                         before: before,
                         limit: 60,
                         loadMode: .full
-                    ) else { break }
+                    )
+                    guard isCurrentRecovery() else { return }
+                    guard let page = result else { break }
                     deliveredIDs.formUnion(
                         Set(page.messages.compactMap(\.clientMessageID)).intersection(reconcilableIDs)
                     )
@@ -1318,15 +1339,22 @@ extension SessionStore {
                               !turnID.isEmpty else { return nil }
                         return turnID
                     })
+                    permissionStartIDs.formUnion(Self.permissionStartClientMessageIDs(in: page.messages))
                     reconcilePendingPermissionTurnBoundaries(
                         sessionID: sessionID,
-                        historyMessages: page.messages
+                        startedClientMessageIDs: permissionStartIDs
                     )
 
-                    // Durable receipt 可能早于最近一页。必须找到全部目标或读到 EOF，
-                    // 但仍只读不重发 queue/add。重复 cursor 直接停止，避免协议异常死循环。
-                    guard !reconcilableIDs.isEmpty,
-                          !reconcilableIDs.isSubset(of: deliveredIDs),
+                    // 早期收据、权限 started 和已接受回合都可能早于最近一页。
+                    // 最新页上先见到的证明也要保留，等 FIFO 头部成立再逐条应用。
+                    let needsOlderPermissionProof = pendingPermissionTurnBoundariesBySessionID[sessionID]?
+                        .contains {
+                            orphanPermissionIDs.contains($0.clientMessageID)
+                                && !permissionStartIDs.contains($0.clientMessageID)
+                        } == true
+                    guard !reconcilableIDs.isSubset(of: deliveredIDs)
+                            || !acceptedTurnIDs.isSubset(of: startedTurnIDs)
+                            || needsOlderPermissionProof,
                           page.hasMoreBefore,
                           let cursor = page.previousCursor?
                             .trimmingCharacters(in: .whitespacesAndNewlines),

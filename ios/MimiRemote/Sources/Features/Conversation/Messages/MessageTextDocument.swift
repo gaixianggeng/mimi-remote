@@ -10,12 +10,18 @@ extension NSAttributedString.Key {
 enum MessageTextContent: Equatable {
     case plain(String)
     case markdown([MarkdownBlock])
+    case foldedDiffCodeBlock(language: String?, displayedCode: String, fullCode: String)
+    case provisionalStreamingParagraph(String)
     case attributed(NSAttributedString)
 
     func document(style: MessageTextStyle) -> MessageTextDocument {
         switch self {
         case let .plain(text): return .plain(text, style: style)
         case let .markdown(blocks): return .markdown(blocks, style: style)
+        case let .foldedDiffCodeBlock(language, displayedCode, fullCode):
+            return .codeBlock(language: language, displayedCode: displayedCode, copyCode: fullCode, style: style)
+        case let .provisionalStreamingParagraph(text):
+            return MessageTextDocument(text: style.unformattedMarkdownParagraph(text), codeBlocks: [])
         case let .attributed(text): return MessageTextDocument(text: text, codeBlocks: [])
         }
     }
@@ -26,6 +32,12 @@ struct MessageTextDocument {
         let range: NSRange
         let text: String
         let language: String?
+    }
+
+    struct FoldableDiffBlock: Equatable {
+        let blockID: Int
+        let language: String?
+        let folding: ConversationFoldedOutput
     }
 
     let text: NSAttributedString
@@ -39,6 +51,49 @@ struct MessageTextDocument {
         var builder = MessageTextDocumentBuilder(style: style)
         builder.append(blocks)
         return Self(text: builder.text, codeBlocks: builder.codeBlocks)
+    }
+
+    static func foldableDiffBlock(for block: MarkdownBlock) -> FoldableDiffBlock? {
+        guard case .codeBlock(let language, let code) = block.kind,
+              ConversationOutputFoldingPolicy.isDiffLanguage(language)
+                  || ConversationOutputFoldingPolicy.containsUnifiedDiffHunk(code) else {
+            return nil
+        }
+        let folding = ConversationOutputFoldingPolicy.evaluate(code, kind: .diff)
+        guard folding.isFoldable else {
+            return nil
+        }
+        return FoldableDiffBlock(blockID: block.id, language: language, folding: folding)
+    }
+
+    static func codeBlock(
+        language: String?,
+        displayedCode: String,
+        copyCode: String? = nil,
+        style: MessageTextStyle
+    ) -> Self {
+        var builder = MessageTextDocumentBuilder(style: style)
+        builder.appendCode(displayedCode, language: language, copyText: copyCode, indent: 0)
+        return Self(text: builder.text, codeBlocks: builder.codeBlocks)
+    }
+
+    static func foldedDiffCodeBlock(
+        language: String?,
+        code: String,
+        isExpanded: Bool,
+        style: MessageTextStyle
+    ) -> (document: Self, folding: ConversationFoldedOutput) {
+        let folding = ConversationOutputFoldingPolicy.evaluate(code, kind: .diff)
+        let displayedCode = folding.displayedText(isExpanded: isExpanded)
+        return (
+            codeBlock(
+                language: language,
+                displayedCode: displayedCode,
+                copyCode: folding.fullText,
+                style: style
+            ),
+            folding
+        )
     }
 }
 
@@ -139,6 +194,10 @@ struct MessageTextStyle: Equatable {
             result.append(NSAttributedString(string: String(inline.attributed[run.range].characters), attributes: attributes))
         }
         return result
+    }
+
+    func unformattedMarkdownParagraph(_ text: String) -> NSAttributedString {
+        inline(MarkdownInlineText(attributed: AttributedString(text), plain: text, hasFormatting: false))
     }
 }
 
@@ -263,7 +322,7 @@ private struct MessageTextDocumentBuilder {
         }
     }
 
-    private mutating func appendCode(_ code: String, language: String?, indent: CGFloat) {
+    mutating func appendCode(_ code: String, language: String?, copyText: String? = nil, indent: CGFloat) {
         // 代码仍是同一份可选文字。页眉用无文字附件留位，复制时不混入语言标签和按钮。
         let header = NSTextAttachment()
         header.bounds = CGRect(x: 0, y: 0, width: 1, height: 38)
@@ -286,6 +345,10 @@ private struct MessageTextDocumentBuilder {
         let lastLine = (content.string as NSString).paragraphRange(for: NSRange(location: content.length - 1, length: 0))
         content.addAttribute(.paragraphStyle, value: lastParagraph, range: lastLine)
         appendParagraph(content)
-        codeBlocks.append(.init(range: NSRange(location: text.length - content.length, length: content.length), text: code, language: language))
+        codeBlocks.append(.init(
+            range: NSRange(location: text.length - content.length, length: content.length),
+            text: copyText ?? code,
+            language: language
+        ))
     }
 }

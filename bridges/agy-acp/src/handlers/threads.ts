@@ -5,6 +5,7 @@ import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import { decodeCursor, encodeCursor, readDirection, readLimit, type Direction } from "@mimi/appserver-kit/util/cursor.ts";
 import type { AgyCatalog, AgyHistoryStore, AgyThreadListMeta, SessionRecord } from "../agy/catalog.ts";
+import type { TranscriptActivityInfo } from "../agy/transcript.ts";
 import { USER_AGENT } from "../version.ts";
 
 export type AdapterThread = Thread & {
@@ -25,12 +26,13 @@ export interface LiveState {
 }
 
 export function desktopOwnerSummary(mtimeMs: number, pid: number | null = null): Record<string, unknown> {
+  const statusUpdatedAt = Number.isFinite(mtimeMs) && mtimeMs > 0 ? Math.floor(mtimeMs) : null;
   return {
     entrypoint: "desktop",
     kind: "desktop",
     status: "busy",
     pid,
-    statusUpdatedAt: new Date(mtimeMs).toISOString(),
+    statusUpdatedAt,
     waitingKind: null,
   };
 }
@@ -105,6 +107,7 @@ export interface LiveSource {
   activeTurnId(threadId: string): string | undefined;
   hasLiveProcess(threadId: string): boolean;
   loadedThreadIds(): string[];
+  onExternalActivity?(threadId: string, info: TranscriptActivityInfo): void;
 }
 
 export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistoryStore, liveSource?: LiveSource) {
@@ -117,6 +120,7 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
     }
     const ext = await catalog.externalActivity(threadId);
     if (ext?.externallyBusy) {
+      liveSource?.onExternalActivity?.(threadId, ext);
       return {
         live: {
           canAcceptDirectInput: false,

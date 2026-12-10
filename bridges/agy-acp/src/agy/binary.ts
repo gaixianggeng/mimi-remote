@@ -158,7 +158,7 @@ export function defaultSpawnAgyTransport(options: SpawnAgyAcpOptions): AcpTransp
     close() {
       if (closePromise) return closePromise;
       closePromise = new Promise<void>((resolve) => {
-        if (child.exitCode !== null || child.signalCode !== null) {
+        if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) {
           resolve();
           return;
         }
@@ -173,12 +173,11 @@ export function defaultSpawnAgyTransport(options: SpawnAgyAcpOptions): AcpTransp
           clearTimeout(killTimer);
           resolve();
         });
-        try {
-          child.stdin.end();
-          child.kill("SIGTERM");
-        } catch {
-          clearTimeout(killTimer);
-          resolve();
+        try { child.stdin.end(); } catch {
+          // The write side may already have been closed.
+        }
+        try { child.kill("SIGTERM"); } catch {
+          // Signal failure is not process exit. The timer and exit wait remain armed.
         }
       });
       return closePromise;
@@ -211,7 +210,7 @@ export async function startAgyAcpClient(
   }
 }
 
-type AcquireOptions = { timeoutMs?: number; signal?: AbortSignal; trackTurn?: boolean };
+type AcquireOptions = { timeoutMs?: number; signal?: AbortSignal; trackTurn?: boolean; replaySessionId?: string };
 
 /**
  * 每个 `appDataDir`（`antigravity-cli` / `antigravity`）只维护唯一一个常驻 `agy acp` 服务进程，
@@ -224,6 +223,7 @@ export class SharedReadonlyAcp {
   private connecting: { ready: Promise<AcpClient>; controller: AbortController; waiters: Set<symbol> } | undefined;
   private retiring: { client: AcpClient; exited: Promise<void> } | undefined;
   private readonly turnUsers = new Map<AcpClient, { count: number; onIdle?: () => void }>();
+  private readonly operationUsers = new Map<AcpClient, number>();
   private disposed = false;
   private readonly updateListeners = new Set<(sessionId: string, update: AcpSessionUpdate) => void>();
 
@@ -256,7 +256,7 @@ export class SharedReadonlyAcp {
     return this.acquireClient(options);
   }
 
-  private async acquireClient(options?: AcquireOptions, allowRetiringList = false): Promise<AcpClient> {
+  private async acquireClient(options?: AcquireOptions, allowRetiringList = false, trackOperation = false): Promise<AcpClient> {
     this.accountSuspension?.assertAvailable();
     if (this.disposed) {
       throw new RpcError(ErrorCode.internalError, "SharedReadonlyAcp has been closed");
@@ -268,17 +268,24 @@ export class SharedReadonlyAcp {
     if (this.retiring) {
       const { client, exited } = this.retiring;
       // 只有列表可复用仍由回合持有的旧客户端。最后一个回合释放后，所有请求都要等退出。
-      if (allowRetiringList && this.turnUsers.has(client) && !client.isClosed) return client;
-      await this.waitForAcquire(exited, signal);
-      return this.acquireClient(options, allowRetiringList);
-    }
-    if (this.client && !this.client.isClosed) {
-      if (options?.trackTurn) {
-        const users = this.turnUsers.get(this.client);
-        if (users) users.count++;
-        else this.turnUsers.set(this.client, { count: 1 });
+      if (allowRetiringList && this.turnUsers.has(client) && !client.isClosed) {
+        return this.claimClient(client, false, trackOperation);
       }
-      return this.client;
+      await this.waitForAcquire(exited, signal);
+      return this.acquireClient(options, allowRetiringList, trackOperation);
+    }
+    const client = this.client;
+    if (client && !client.isClosed) {
+      if (options?.replaySessionId && client.hasAbandonedReplay(options.replaySessionId)) {
+        if (this.turnUsers.has(client) || this.operationUsers.has(client) || client.hasPendingWork) {
+          client.assertReplayAvailable(options.replaySessionId);
+        }
+        // Wait for the process to exit before loading the quarantined session
+        // into a fresh transport. A healthy session never forces this restart.
+        await this.waitForAcquire(this.retire(client), signal);
+        return this.acquireClient(options, allowRetiringList, trackOperation);
+      }
+      return this.claimClient(client, options?.trackTurn === true, trackOperation);
     }
     if (!this.connecting) {
       const controller = new AbortController();
@@ -290,7 +297,7 @@ export class SharedReadonlyAcp {
     const flight = this.connecting;
     if (flight.controller.signal.aborted) {
       await this.waitForAcquire(flight.ready.catch(() => {}), signal);
-      return this.acquireClient(options, allowRetiringList);
+      return this.acquireClient(options, allowRetiringList, trackOperation);
     }
     const waiter = Symbol();
     flight.waiters.add(waiter);
@@ -306,7 +313,17 @@ export class SharedReadonlyAcp {
       flight.waiters.delete(waiter);
     }
     // 初始化完成后重新检查回收状态，并在交给回合前登记该客户端。
-    return this.acquireClient(options, allowRetiringList);
+    return this.acquireClient(options, allowRetiringList, trackOperation);
+  }
+
+  private claimClient(client: AcpClient, trackTurn: boolean, trackOperation: boolean): AcpClient {
+    if (trackTurn) {
+      const users = this.turnUsers.get(client);
+      if (users) users.count++;
+      else this.turnUsers.set(client, { count: 1 });
+    }
+    if (trackOperation) this.operationUsers.set(client, (this.operationUsers.get(client) ?? 0) + 1);
+    return client;
   }
 
   private async waitForAcquire<T>(pending: Promise<T>, signal?: AbortSignal, onCancel?: () => void): Promise<T> {
@@ -358,6 +375,7 @@ export class SharedReadonlyAcp {
       {
         onAccountSuspended,
         assertAccountAvailable: () => this.accountSuspension?.assertAvailable(generation),
+        canPublishAccountMetadata: () => this.accountSuspension?.isAvailable(generation) ?? true,
         onSessionUpdate: (sessionId, update) => {
           for (const listener of this.updateListeners) {
             listener(sessionId, update);
@@ -398,7 +416,7 @@ export class SharedReadonlyAcp {
     try {
       return await this.useClient(
         (client) => client.sessionList(timeoutMs, signal),
-        () => this.acquireClient({ timeoutMs, signal }, true),
+        () => this.acquireClient({ timeoutMs, signal }, true, true),
       );
     } catch (error) {
       if (!signal.aborted) throw error;
@@ -406,8 +424,8 @@ export class SharedReadonlyAcp {
     }
   }
 
-  use<T>(fn: (client: AcpClient) => Promise<T>, options?: { timeoutMs?: number; signal?: AbortSignal }): Promise<T> {
-    return this.useClient(fn, () => this.acquire(options), options?.signal);
+  use<T>(fn: (client: AcpClient) => Promise<T>, options?: Omit<AcquireOptions, "trackTurn">): Promise<T> {
+    return this.useClient(fn, () => this.acquireClient(options, false, true), options?.signal);
   }
 
   private async useClient<T>(
@@ -421,13 +439,18 @@ export class SharedReadonlyAcp {
         return await fn(client);
       } catch (error) {
         if (retireOnAbort?.aborted) {
-          if (!this.hasActiveTurn() && !this.turnUsers.has(client) && !client.hasPendingWork) void this.retire(client);
+          if (!this.hasActiveTurn() && !this.turnUsers.has(client) &&
+              this.operationUsers.get(client) === 1 && !client.hasPendingWork) void this.retire(client);
           throw error;
         }
         // 保留触发停用的原始 RPC 错误，不能用关闭后的重连错误覆盖它。
         if (attempt > 0 || !client.isClosed || this.disposed || this.accountSuspension?.suspended || isAgySuspension(error)) {
           throw error;
         }
+      } finally {
+        const operations = this.operationUsers.get(client) ?? 0;
+        if (operations > 1) this.operationUsers.set(client, operations - 1);
+        else this.operationUsers.delete(client);
       }
     }
   }

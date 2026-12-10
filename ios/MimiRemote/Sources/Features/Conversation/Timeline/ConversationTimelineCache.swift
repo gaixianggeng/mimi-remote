@@ -23,8 +23,15 @@ struct ConversationTimelineSourceVersions: Equatable {
     var historyEnrichment: UInt64 = 0
     var historyReplacement: UInt64 = 0
     var localSubmission: UInt64 = 0
+    // Scope-local predecessor for a store mutation that only extended the last streaming reply.
+    var streamingTailBaseRevision: UInt64? = nil
 
-    mutating func record(_ reasons: ConversationTimelineChangeReasons, revision: UInt64) {
+    mutating func record(
+        _ reasons: ConversationTimelineChangeReasons,
+        revision: UInt64,
+        extendsStreamingTail: Bool = false
+    ) {
+        streamingTailBaseRevision = extendsStreamingTail && reasons == .live ? self.revision : nil
         self.revision = revision
         if reasons.contains(.live) { live = revision }
         if reasons.contains(.historyPrepend) { historyPrepend = revision }
@@ -60,6 +67,32 @@ struct ConversationTimelineTailDescriptor: Equatable {
     let role: ConversationMessage.Role
     let kind: MessageKind
     let sendStatus: MessageSendStatus
+
+    init(
+        rowID: String?, messageID: UUID, clientMessageID: ClientMessageID?,
+        renderFingerprint: ConversationMessageRenderFingerprint, role: ConversationMessage.Role,
+        kind: MessageKind, sendStatus: MessageSendStatus
+    ) {
+        self.rowID = rowID
+        self.messageID = messageID
+        self.clientMessageID = clientMessageID
+        self.renderFingerprint = renderFingerprint
+        self.role = role
+        self.kind = kind
+        self.sendStatus = sendStatus
+    }
+
+    init(message: ConversationMessage, rowID: String?) {
+        self.init(
+            rowID: rowID,
+            messageID: message.id,
+            clientMessageID: message.clientMessageID,
+            renderFingerprint: message.renderFingerprint,
+            role: message.role,
+            kind: message.kind,
+            sendStatus: message.sendStatus
+        )
+    }
 }
 
 enum ConversationTimelineProjectionMode: Equatable {
@@ -153,7 +186,6 @@ final class ConversationTimelineItemCache {
             return cachedSnapshot
         }
 
-        let nextKeys = source.messages.map { ConversationTimelineCacheKey(message: $0) }
         let activeTurnChanged = cachedActiveTurn != activeTurn
         let sourceChanged = source.versions != deliveredVersions
         let providerChanged = cachedProvider.map { $0 != provider } ?? false
@@ -166,6 +198,12 @@ final class ConversationTimelineItemCache {
             locale: locale
         )
         let timestampContextChanged = cachedTimestampContext != nextTimestampContext
+        if !scopeChanged, !providerChanged, !detailModeChanged, !expansionChanged, !activeTurnChanged,
+           !timestampContextChanged, let snapshot = snapshotForStreamingTail(from: source) {
+            return snapshot
+        }
+
+        let nextKeys = source.messages.map { ConversationTimelineCacheKey(message: $0) }
         guard scopeChanged || sourceChanged || providerChanged || detailModeChanged || expansionChanged || activeTurnChanged || timestampContextChanged || nextKeys != keys else {
             return cachedSnapshot
         }
@@ -236,18 +274,7 @@ final class ConversationTimelineItemCache {
                 presentationReasons.insert(.historyReplacement)
             }
         }
-        let lastMessage = source.messages.last
-        let tail = lastMessage.map { message in
-            ConversationTimelineTailDescriptor(
-                rowID: nextRows.last?.id,
-                messageID: message.id,
-                clientMessageID: message.clientMessageID,
-                renderFingerprint: message.renderFingerprint,
-                role: message.role,
-                kind: message.kind,
-                sendStatus: message.sendStatus
-            )
-        }
+        let tail = source.messages.last.map { ConversationTimelineTailDescriptor(message: $0, rowID: nextRows.last?.id) }
 
         keys = nextKeys
         cachedProvider = provider
@@ -267,6 +294,37 @@ final class ConversationTimelineItemCache {
             changes: presentationReasons.isEmpty && rowsChanged ? .live : presentationReasons,
             projectionMode: projection.mode,
             projectedMessageCount: projection.projectedMessageCount,
+            revision: presentationRevision
+        )
+        return cachedSnapshot
+    }
+
+    private func snapshotForStreamingTail(from source: ConversationTimelineSourceSnapshot) -> ConversationTimelineSnapshot? {
+        guard source.versions.lifetime == deliveredVersions.lifetime,
+              source.versions.streamingTailBaseRevision == deliveredVersions.revision,
+              source.messages.count == keys.count,
+              let message = source.messages.last,
+              case .message(let previous)? = cachedSnapshot.rows.last,
+              previous.id == message.id else {
+            return nil
+        }
+
+        // The store changed only content, activity time, and revision. These
+        // fields do not affect grouping, row identity, or timestamp separators.
+        var rows = cachedSnapshot.rows
+        rows[rows.count - 1] = .message(message)
+        keys[keys.count - 1] = ConversationTimelineCacheKey(message: message)
+        deliveredVersions = source.versions
+        presentationRevision += 1
+        cachedSnapshot = ConversationTimelineSnapshot(
+            scope: source.scope,
+            rows: rows,
+            rowIDs: cachedSnapshot.rowIDs,
+            timestampSeparators: cachedSnapshot.timestampSeparators,
+            tail: ConversationTimelineTailDescriptor(message: message, rowID: rows.last?.id),
+            changes: .live,
+            projectionMode: .tail,
+            projectedMessageCount: 1,
             revision: presentationRevision
         )
         return cachedSnapshot
@@ -292,6 +350,7 @@ final class ConversationTimelineItemCache {
             || providerChanged
             || detailModeChanged
             || expansionChanged
+            || activeTurnChanged
             || reasons.containsHistoryChange
         if !requiresFullProjection,
            let projection = projectedTailRows(
@@ -302,8 +361,7 @@ final class ConversationTimelineItemCache {
                showsDetailedTranscript: showsDetailedTranscript,
                expandedProcessMessageIDs: expandedProcessMessageIDs,
                collapsedProcessMessageIDs: collapsedProcessMessageIDs,
-               activeTurn: activeTurn,
-               activeTurnChanged: activeTurnChanged
+               activeTurn: activeTurn
            ) {
             return projection
         }
@@ -329,13 +387,11 @@ final class ConversationTimelineItemCache {
         showsDetailedTranscript: Bool,
         expandedProcessMessageIDs: Set<UUID>,
         collapsedProcessMessageIDs: Set<UUID>,
-        activeTurn: ConversationTimelineActiveTurn?,
-        activeTurnChanged: Bool
+        activeTurn: ConversationTimelineActiveTurn?
     ) -> ConversationTimelineProjection? {
         guard !messages.isEmpty else { return nil }
-        let firstChangedIndex = Self.firstChangedIndex(nextKeys, previousKeys)
-        guard firstChangedIndex != nil || activeTurnChanged else { return nil }
-        let upperBound = min(firstChangedIndex ?? (messages.count - 1), messages.count - 1)
+        guard let firstChangedIndex = Self.firstChangedIndex(nextKeys, previousKeys) else { return nil }
+        let upperBound = min(firstChangedIndex, messages.count - 1)
         guard let boundaryIndex = messages[...upperBound].lastIndex(where: { $0.role == .user }) else {
             return nil
         }
@@ -343,6 +399,18 @@ final class ConversationTimelineItemCache {
         guard sharedPrefixCount == boundaryIndex,
               nextKeys[..<boundaryIndex].elementsEqual(previousKeys[..<boundaryIndex]) else {
             return nil
+        }
+        if activeTurn != nil, (previousKeys.lastIndex { $0.role == .user } ?? -1) < boundaryIndex {
+            // A new user message can collapse a process group in the retained prefix.
+            return nil
+        }
+        if boundaryIndex > 0 {
+            // A turn's final state can affect groups on either side of a steer.
+            let suffixTurns = Set(nextKeys[boundaryIndex...].compactMap(\.turnID))
+                .union(previousKeys[boundaryIndex...].compactMap(\.turnID))
+            if nextKeys[..<boundaryIndex].contains(where: { $0.turnID.map(suffixTurns.contains) ?? false }) {
+                return nil
+            }
         }
 
         let prefixRows: [ConversationTimelineItem]

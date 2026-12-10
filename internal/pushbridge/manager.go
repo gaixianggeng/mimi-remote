@@ -34,6 +34,16 @@ type Manager struct {
 	// liveActivities 是锁屏 / 灵动岛活动（#830）。它与审批、回复提醒共用设备注册与
 	// 在途投递计数，但失败互不影响。
 	liveActivities *LiveActivityEngine
+	// deviceLifecycle 串行同一主机上的设备登记、活动票据登记和设备退役。
+	// 退役按设备 ID 依次删除登记、句柄和活动票据，中间不能插入同 ID 的新登记，
+	// 否则旧退役会删掉新登记的活动票据（TLA+ PushDeviceRetirementOwnership）。
+	deviceLifecycle sync.Mutex
+	// approvalDeliveryMu 协调同一审批动作的 pending 与 resolved 异步投递顺序，
+	// 保证 resolved 不会先于在途 pending 抵达 Provider，且 resolved 开始后迟到的 pending 不再发出。
+	approvalDeliveryMu sync.Mutex
+	pendingInFlight    map[string]chan struct{}
+	resolvedDispatched map[string]struct{}
+	resolvedOrder      []string
 }
 
 type Options struct {
@@ -78,6 +88,7 @@ func NewManager(options Options) *Manager {
 	engine.dispatch = func(delivery func(context.Context)) { manager.Dispatch(delivery, PushDispatchTimeout) }
 	engine.deviceActive = manager.deviceActive
 	engine.enabled = manager.Enabled
+	engine.lifecycle = &manager.deviceLifecycle
 	manager.liveActivities = engine
 	return manager
 }
@@ -104,6 +115,46 @@ func (m *Manager) Client() *Client        { return m.client }
 func (m *Manager) ProfileID() string      { return m.profile }
 func (m *Manager) InstallationID() string { return m.install }
 func (m *Manager) HostTag() string        { return m.hostTag }
+
+// retireDeviceAfterRemove 只供测试在退役的中间步骤插入并发登记。
+var retireDeviceAfterRemove func()
+
+// RegisterDevice 登记设备，与 RetireDevice 串行。
+func (m *Manager) RegisterDevice(device Device) (Device, error) {
+	m.deviceLifecycle.Lock()
+	defer m.deviceLifecycle.Unlock()
+	return m.devices.Register(device)
+}
+
+// RetireDevice 注销设备并撤销它的句柄和活动票据。三步在同一临界区内完成。
+func (m *Manager) RetireDevice(deviceID string) error {
+	m.deviceLifecycle.Lock()
+	defer m.deviceLifecycle.Unlock()
+	_, removed, err := m.devices.Remove(deviceID)
+	if err != nil {
+		return err
+	}
+	if retireDeviceAfterRemove != nil {
+		retireDeviceAfterRemove()
+	}
+	if removed {
+		m.actions.RevokeDevice(deviceID)
+	}
+	m.liveActivities.RemoveDevice(deviceID)
+	return nil
+}
+
+// retireDeviceIfTicket 只在本地登记仍是投递所用票据时退役设备。
+func (m *Manager) retireDeviceIfTicket(deviceID string, ticket string) {
+	m.deviceLifecycle.Lock()
+	defer m.deviceLifecycle.Unlock()
+	if _, removed, err := m.devices.RemoveIfTicket(deviceID, ticket); err != nil {
+		log.Printf("push bridge 删除失效设备失败 err=%v", err)
+	} else if removed {
+		m.actions.RevokeDevice(deviceID)
+		m.liveActivities.RemoveDevice(deviceID)
+	}
+}
 
 func (m *Manager) LiveActivities() *LiveActivityEngine {
 	if m == nil {
@@ -198,6 +249,11 @@ func (m *Manager) PreparePending(request ApprovalRequest) (Action, PreparedDeliv
 	return action, func(ctx context.Context) {
 		// 与消息一致：定位记录在投递 goroutine 中落盘，审批 broker 的锁内不做磁盘写入。
 		m.routes.Flush()
+		done := m.enterPendingApprovalDelivery(action.ID)
+		if done == nil {
+			return
+		}
+		defer m.leavePendingApprovalDelivery(action.ID, done)
 		m.fanout(ctx, action, EventApprovalPending, devices)
 	}, true
 }
@@ -222,6 +278,9 @@ func (m *Manager) PrepareResolve(runtime string, sessionKey string, requestID st
 	return func(ctx context.Context) {
 		devices := m.devices.Active()
 		for _, action := range revoked {
+			if !m.waitPendingApprovalDelivery(ctx, action.ID) {
+				continue
+			}
 			m.fanout(ctx, action, EventApprovalResolved, devices)
 		}
 	}
@@ -253,6 +312,9 @@ func (m *Manager) PrepareResolveThread(runtime string, sessionKey string, thread
 	return func(ctx context.Context) {
 		devices := m.devices.Active()
 		for _, action := range revoked {
+			if !m.waitPendingApprovalDelivery(ctx, action.ID) {
+				continue
+			}
 			m.fanout(ctx, action, EventApprovalResolved, devices)
 		}
 	}
@@ -278,14 +340,26 @@ func (m *Manager) Decide(
 		m.actions.Fail(actionID)
 		return action, OutcomeProceed, err
 	}
-	m.actions.Settle(actionID, decision)
-	settled, _ := m.actions.Get(actionID)
+	settled, committed := m.actions.Settle(actionID, decision)
+	if !committed {
+		// 回执与已作废动作保持一致。成功写入连接不证明是哪一端解决了审批。
+		if settled.ID == "" {
+			action.State = StateExpired
+			settled = action
+		}
+		return settled, OutcomeGone, nil
+	}
 	// 其余设备上的旧通知必须被撤下：审批已经不可再操作。
-	go m.fanoutResolved(context.WithoutCancel(ctx), settled, deviceID)
+	m.Dispatch(func(deliveryCtx context.Context) {
+		m.fanoutResolved(deliveryCtx, settled, deviceID)
+	}, PushDispatchTimeout)
 	return settled, OutcomeProceed, nil
 }
 
 func (m *Manager) fanoutResolved(ctx context.Context, action Action, excludeDeviceID string) {
+	if !m.waitPendingApprovalDelivery(ctx, action.ID) {
+		return
+	}
 	devices := m.devices.Active()
 	filtered := make([]Device, 0, len(devices))
 	for _, device := range devices {
@@ -295,6 +369,58 @@ func (m *Manager) fanoutResolved(ctx context.Context, action Action, excludeDevi
 		filtered = append(filtered, device)
 	}
 	m.fanout(ctx, action, EventApprovalResolved, filtered)
+}
+
+func (m *Manager) enterPendingApprovalDelivery(actionID string) chan struct{} {
+	m.approvalDeliveryMu.Lock()
+	defer m.approvalDeliveryMu.Unlock()
+	if _, alreadyResolved := m.resolvedDispatched[actionID]; alreadyResolved {
+		return nil
+	}
+	done := make(chan struct{})
+	if m.pendingInFlight == nil {
+		m.pendingInFlight = map[string]chan struct{}{}
+	}
+	m.pendingInFlight[actionID] = done
+	return done
+}
+
+func (m *Manager) leavePendingApprovalDelivery(actionID string, done chan struct{}) {
+	m.approvalDeliveryMu.Lock()
+	if m.pendingInFlight[actionID] == done {
+		delete(m.pendingInFlight, actionID)
+	}
+	m.approvalDeliveryMu.Unlock()
+	close(done)
+}
+
+func (m *Manager) waitPendingApprovalDelivery(ctx context.Context, actionID string) bool {
+	m.approvalDeliveryMu.Lock()
+	if m.resolvedDispatched == nil {
+		m.resolvedDispatched = map[string]struct{}{}
+	}
+	if _, exists := m.resolvedDispatched[actionID]; !exists {
+		m.resolvedDispatched[actionID] = struct{}{}
+		m.resolvedOrder = append(m.resolvedOrder, actionID)
+		if len(m.resolvedOrder) > maxActions*2 {
+			evict := m.resolvedOrder[0]
+			copy(m.resolvedOrder, m.resolvedOrder[1:])
+			m.resolvedOrder[len(m.resolvedOrder)-1] = ""
+			m.resolvedOrder = m.resolvedOrder[:len(m.resolvedOrder)-1]
+			delete(m.resolvedDispatched, evict)
+		}
+	}
+	done := m.pendingInFlight[actionID]
+	m.approvalDeliveryMu.Unlock()
+	if done == nil {
+		return ctx.Err() == nil
+	}
+	select {
+	case <-done:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
 }
 
 // fanout 并行投递最多 8 台已注册设备。每台设备从同一时刻取得独立超时预算，
@@ -326,12 +452,7 @@ func (m *Manager) fanout(ctx context.Context, action Action, event string, devic
 			}
 			if err := m.notifyer(deviceCtx, notification); err != nil {
 				if errors.Is(err, ErrDeviceUnregistered) {
-					if _, removed, removeErr := m.devices.RemoveIfTicket(device.ID, device.Ticket); removeErr != nil {
-						log.Printf("push bridge 删除失效设备失败 err=%v", removeErr)
-					} else if removed {
-						m.actions.RevokeDevice(device.ID)
-						m.liveActivities.RemoveDevice(device.ID)
-					}
+					m.retireDeviceIfTicket(device.ID, device.Ticket)
 					return
 				}
 				// 推送失败绝不阻塞 runtime，也不重试：前台链路仍然可用。

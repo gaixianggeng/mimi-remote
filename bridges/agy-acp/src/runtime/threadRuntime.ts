@@ -24,6 +24,7 @@ import {
 } from "../agy/transcript.ts";
 import { desktopOwnerSummary } from "../handlers/threads.ts";
 import { selectPermissionOption, serverApprovalFor } from "./approvals.ts";
+import { transcriptRevisionOf } from "./externalWatcher.ts";
 import { LiveTurn, type TurnUsage } from "./liveTurn.ts";
 import { isAgyModeId, type AgyModeId, type AgyRunSettings } from "./settings.ts";
 import { toAcpPromptBlocks } from "./userInput.ts";
@@ -61,7 +62,7 @@ const INTERRUPT_GRACE_MS = 3_000;
 export interface RuntimeHost {
   publish(threadId: string, method: string, params: Record<string, unknown>): void;
   request(threadId: string, method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
-  acquireClient(appDataDirName?: string): Promise<AcpClient>;
+  acquireClient(appDataDirName?: string, replaySessionId?: string): Promise<AcpClient>;
   releaseClient?(client: AcpClient, appDataDirName?: string): void;
   retireClient?(client: AcpClient, appDataDirName?: string): Promise<void>;
   idleCloseMs: number;
@@ -113,6 +114,8 @@ export interface RuntimeHost {
   recordTurnClientId?(turnId: string, clientId: string): void;
   inspectTranscriptState?(threadId: string): Promise<TranscriptSnapshotResult | TranscriptTurnSnapshot | undefined>;
   externalActivity?(threadId: string, options?: { bypassProcessCache?: boolean }): Promise<TranscriptActivityInfo | undefined>;
+  onExternalActivityObserved?(threadId: string, info: TranscriptActivityInfo): void;
+  onOwnTurnSettled?(threadId: string): void;
 }
 
 export interface TurnStartRequest {
@@ -238,7 +241,8 @@ export class ThreadRuntime {
       this.threadId = open.sessionId;
       this.attachClient(client, this.threadId);
       this.historyTurns = [];
-      this.recordSessionMeta(open, true);
+      // 已创建的会话照常保留，旧代次的结果不能刷新账户级模型与额度信息。
+      this.recordSessionMeta(open, client.canPublishAccountMetadata);
       await this.applySessionControls(client, this.settings);
       this.scheduleIdleClose();
       return this.threadId;
@@ -280,7 +284,7 @@ export class ThreadRuntime {
       const { blocks, preview, promptHash, promptTruncated } = await toAcpPromptBlocks(req.input);
 
       // 缓存客户端也要重新登记，避免回合加入正在回收的进程。
-      client = await this.host.acquireClient(this.appDataDirName);
+      client = await this.host.acquireClient(this.appDataDirName, this.threadId);
       if (client !== this.client) {
         this.detachSessionHandlers();
         const { result, updates } = await client.sessionLoadWithReplay(this.threadId, this.cwd);
@@ -650,13 +654,22 @@ export class ThreadRuntime {
         return;
       }
       if (ext?.externallyBusy) {
+        const hasFile = Boolean(ext.path && ext.size > 0);
+        const mtimeMs = hasFile && Number.isFinite(ext.mtimeMs) && ext.mtimeMs > 0 ? Math.floor(ext.mtimeMs) : 0;
+        const revision = hasFile ? transcriptRevisionOf(ext.size, mtimeMs) : undefined;
+        this.host.onExternalActivityObserved?.(this.threadId, ext);
         this.host.publish(this.threadId, "thread/status/changed", {
           threadId: this.threadId,
           status: { type: "active", activeFlags: [] },
           canAcceptDirectInput: false,
           claudeOwner: desktopOwnerSummary(ext.mtimeMs, ext.holderPid ?? null),
+          externalActivity: "busy",
+          externalSyncReason: "ownership",
+          ...(revision ? { transcriptRevision: revision } : {}),
+          ...(mtimeMs > 0 ? { transcriptUpdatedAt: mtimeMs, updatedAt: Math.floor(mtimeMs / 1000) } : {}),
         });
       } else {
+        this.host.onOwnTurnSettled?.(this.threadId);
         this.host.publish(this.threadId, "thread/status/changed", {
           threadId: this.threadId,
           status: { type: "idle" },

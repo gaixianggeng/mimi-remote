@@ -141,51 +141,61 @@ extension SessionStore {
         setErrorMessage(nil)
     }
 
+    static let runtimeChannelCapabilityRefreshCooldown: TimeInterval = 30
+
     func refreshAppServerModelOptions(
         force: Bool = false,
-        expectedHostScope: HostScope? = nil
+        expectedHostScope: HostScope? = nil,
+        channelCapabilityCooldown: TimeInterval = 0,
+        now: Date = Date()
     ) async {
         let hostScope = expectedHostScope ?? appStore.activeHostScope
-        guard !Task.isCancelled, appStore.activeHostScope == hostScope else {
-            return
-        }
-        if isRefreshingAppServerModels {
+        guard !Task.isCancelled, appStore.activeHostScope == hostScope,
+              appServerModelRefreshLease?.hostScope != hostScope else { return }
+
+        let capabilityCache = RuntimeChannelCapabilityRefreshCache.cache(for: self)
+        let shouldSkipCapabilityProbe = !force
+            && capabilityCache.isFresh(for: hostScope, ttl: channelCapabilityCooldown, now: now)
+        if shouldSkipCapabilityProbe,
+           let appServerModelOptionsLastRefresh,
+           now.timeIntervalSince(appServerModelOptionsLastRefresh) < 300 {
             return
         }
 
-        isRefreshingAppServerModels = true
+        let lease = AppServerModelRefreshLease(hostScope: hostScope)
+        appServerModelRefreshLease = lease
         defer {
-            if appStore.activeHostScope == hostScope { isRefreshingAppServerModels = false }
+            if appServerModelRefreshLease == lease { appServerModelRefreshLease = nil }
         }
-        var didRefreshRuntimeAvailability = false
+        var didRefreshRuntimeAvailability = shouldSkipCapabilityProbe
         do {
             let client = try clientFactory()
-            // Runtime 入口以 config.channels 的真实可用性为准，不能依赖 model/list 是否成功。
-            // 即使模型列表处于 5 分钟缓存期，也要重新读取轻量 channel 元数据。
-            //
-            // **codex 也要探测。** 它同样可能被关掉（host 侧 `HasEnabledAgent()` 就允许
-            // 只剩 claude），写死成"恒可用"会让选择器在一个 codex 通道不可用的主机上
-            // 仍然提供 codex，而真正能用的 claude 不会顶上来。
-            guard await refreshRuntimeChannelCapabilities(using: client, hostScope: hostScope) else { return }
-            if availableRuntimeProviders.contains(Self.nativeHarnessRuntimeProvider) {
-                // 用户已启用、agentd 能力兼容且 Harness 健康后，才建立宿主级事件流。
-                // 这只观察上游，不拥有或停止 Harness 正在执行的任务。
-                installNativeHarnessHostEvents()
-            } else {
-                stopNativeHarnessHostEvents()
-                stopNativeHarnessDirectory()
+            if !shouldSkipCapabilityProbe {
+                // Runtime 入口以 config.channels 的真实可用性为准，不能依赖 model/list 是否成功。
+                // 即使模型列表处于 5 分钟缓存期，调用方未启用冷却或超出 30s TTL 时仍需刷新轻量 channel 元数据。
+                let capabilityOutcome = await refreshRuntimeChannelCapabilities(using: client, hostScope: hostScope)
+                guard capabilityOutcome != .cancelledOrStale,
+                      ownsAppServerModelRefresh(lease) else { return }
+                // 仅当全部通道都获得完整观测结果时才开启 30s 冷却；瞬时探测失败不得抑制恢复重探。
+                if capabilityOutcome == .completedAllObserved {
+                    capabilityCache.recordSuccess(hostScope: hostScope, at: now)
+                }
+                if availableRuntimeProviders.contains(Self.nativeHarnessRuntimeProvider) {
+                    installNativeHarnessHostEvents()
+                } else {
+                    stopNativeHarnessHostEvents(onlyIfUnavailable: true)
+                    stopNativeHarnessDirectory()
+                }
+                didRefreshRuntimeAvailability = true
             }
-            didRefreshRuntimeAvailability = true
             if !force,
                let appServerModelOptionsLastRefresh,
-               Date().timeIntervalSince(appServerModelOptionsLastRefresh) < 300 {
-                // 成功、空列表和失败都做短期负缓存。同一次 sendTurn 会经过发送入口和
-                // createSession 两层解析，失败时不能因此连续请求 model/list 两次。
+               now.timeIntervalSince(appServerModelOptionsLastRefresh) < 300 {
                 return
             }
             let options = try await client.modelOptions()
-            guard !Task.isCancelled, appStore.activeHostScope == hostScope else { return }
-            appServerModelOptionsLastRefresh = Date()
+            guard ownsAppServerModelRefresh(lease) else { return }
+            appServerModelOptionsLastRefresh = now
             // 聚合目录里某个 Runtime 缺席（次要通道这次没拉成）时，不能记成已刷新，也不能清掉
             // 它上一份目录；否则菜单会落到内置兜底，直到强制刷新才变成真实目录（#778）。
             let refreshedProviders = Set(options.map { Self.normalizedRuntimeProvider($0.runtimeProvider) })
@@ -211,21 +221,25 @@ extension SessionStore {
                 setStatusMessage(options.isEmpty ? L10n.text("ui.model_list_empty_using_built_in_options") : L10n.text("ui.model_list_refreshed"))
             }
         } catch {
-            guard !Task.isCancelled, appStore.activeHostScope == hostScope else { return }
+            guard ownsAppServerModelRefresh(lease) else { return }
             if !didRefreshRuntimeAvailability {
                 availableRuntimeProviders = ["codex"]
                 threadGoalRuntimeProviders = ["codex"]
                 preserveThreadPermissionRuntimeProviders = ["codex", "agy"]
                 turnSteerRuntimeProviders = ["codex", "claude"]
             }
-            appServerModelOptionsLastRefresh = Date()
+            appServerModelOptionsLastRefresh = now
             for provider in RuntimeFeatureSupport.runtimeProviders {
-                turnModelRefreshByRuntime[provider] = (hostScope, Date())
+                turnModelRefreshByRuntime[provider] = (hostScope, now)
             }
             if force {
                 setStatusMessage(L10n.text("ui.model_list_unavailable_continue_using_built_in_options"))
             }
         }
+    }
+
+    private func ownsAppServerModelRefresh(_ lease: AppServerModelRefreshLease) -> Bool {
+        !Task.isCancelled && appStore.activeHostScope == lease.hostScope && appServerModelRefreshLease == lease
     }
 
     /// 发送解析与 Composer 共用：目录里还没有该 Runtime 时按 Runtime 定向补拉一次。
@@ -275,35 +289,6 @@ extension SessionStore {
                 !refreshedProviders.contains(Self.normalizedRuntimeProvider($0.runtimeProvider))
             } + options
             retainedModelCatalogProviders.subtract(refreshedProviders)
-        }
-    }
-
-    /// 用户点到暂不可用的 Runtime 时只重探该通道；先尝试重读配置，避免沿用
-    /// Mac 端刚启用通道前的缓存。配置刷新失败仍可用旧快照重试健康探测，
-    /// 探测失败不撤销其他已确认可用的通道。
-    func retryRuntimeAvailability(_ runtimeProvider: String) async -> Bool {
-        let provider = Self.normalizedRuntimeProvider(runtimeProvider)
-        guard RuntimeFeatureSupport.runtimeProviders.contains(provider) else { return false }
-        let hostScope = appStore.activeHostScope
-        do {
-            _ = try? await appStore.activeRuntimeBundle?.refreshConfiguration()
-            let available = try await clientFactory().runtimeChannelAvailable(runtimeProvider: provider)
-            guard appStore.activeHostScope == hostScope else { return false }
-            if let client = try? clientFactory() {
-                let diagnostics = await client.runtimeChannelDiagnostics()
-                guard appStore.activeHostScope == hostScope else { return false }
-                runtimeChannelDiagnosticsByProvider = diagnostics
-            }
-            if available {
-                availableRuntimeProviders.insert(provider)
-                await refreshSingleRuntimeCapabilities(provider: provider, hostScope: hostScope)
-                if provider == Self.nativeHarnessRuntimeProvider {
-                    installNativeHarnessHostEvents()
-                }
-            }
-            return available
-        } catch {
-            return false
         }
     }
 
@@ -671,14 +656,20 @@ extension SessionStore {
             )
             return outcome
         }
+        func ownsResolution() -> Bool {
+            !Task.isCancelled && notificationNavigation.isCurrent(navigationIntent)
+                && !notificationNavigation.hasCommitted(navigationIntent)
+        }
         func unavailable(_ key: String, reason: String) -> SessionNotificationOpenOutcome {
+            guard notificationNavigation.isCurrent(navigationIntent) else {
+                return finish(.superseded, reason: "notification_replaced_before_feedback")
+            }
             let message = L10n.text(key)
             setStatusMessage(message)
             return finish(.unavailable(message: message), reason: reason)
         }
 
-        guard !Task.isCancelled, notificationNavigation.isCurrent(navigationIntent),
-              !notificationNavigation.hasCommitted(navigationIntent) else {
+        guard ownsResolution() else {
             return finish(.superseded, reason: "notification_replaced")
         }
         // 调用方在发网络请求前预留的意图若已过期，只有用户可见的导航才让通知让路；
@@ -703,7 +694,11 @@ extension SessionStore {
             resolution = "local"
         } else {
             do {
-                switch try await refreshSessionForNotification(route) {
+                let refreshed = try await refreshSessionForNotification(route)
+                guard ownsResolution() else {
+                    return finish(.superseded, reason: "notification_replaced_during_resolution")
+                }
+                switch refreshed {
                 case .found(let session):
                     targetSession = session
                     resolution = "refreshed"
@@ -719,6 +714,9 @@ extension SessionStore {
                     )
                 }
             } catch {
+                guard ownsResolution() else {
+                    return finish(.superseded, reason: "notification_replaced_during_resolution")
+                }
                 if terminateConnectionIfCredentialsInvalid(error) {
                     return finish(
                         .unavailable(message: L10n.text("ui.the_current_connection_credentials_have_expired_please_re")),
@@ -913,7 +911,8 @@ extension SessionStore {
             )
             guard isSelectionLeaseCurrent(selectionLease),
                   let refreshed = selectedSession else { return false }
-            if refreshed.cwdMissing == true || (refreshed.isRunning && !canControlSession(refreshed)) {
+            if refreshed.cwdMissing == true
+                || (refreshed.isRunning && !canControlSession(refreshed) && !refreshed.isHeldOnComputer) {
                 disconnectWebSocket()
             } else {
                 connectWebSocket(
@@ -941,10 +940,16 @@ extension SessionStore {
                 guard isSelectionLeaseCurrent(selectionLease) else { return false }
             }
         } else if session.isRunning {
-            // 其他客户端正在运行：只读观察，不建立可发送的事件通道。
+            // 其他客户端正在运行：先加载历史。AGY / Claude 电脑端持有会话建立只读订阅以接收
+            // `transcript_growth` / `released` 推送（输入框仍由 allowsDirectInput 锁定）；其他只读观察保持断链。
             await loadHistoryIfNeeded(for: session)
             guard isSelectionLeaseCurrent(selectionLease) else { return false }
-            disconnectWebSocket()
+            let latestSession = sessionsByID[session.id] ?? session
+            if latestSession.isHeldOnComputer {
+                connectWebSocket(latestSession, replayBufferedEvents: false, allowNonRunning: true)
+            } else {
+                disconnectWebSocket()
+            }
         } else {
             // 非运行会话有两种可能：真历史，或被瞬时 idle 误读降级的运行会话。
             // 已有缓存时先展示缓存、后台补一次最新页；失败和 savings notice 仍保持静默，
@@ -989,12 +994,14 @@ extension SessionStore {
             }
             guard isSelectionLeaseCurrent(selectionLease) else { return false }
             let latestSession = sessionsByID[session.id] ?? session
-            if latestSession.cwdMissing == true || (latestSession.isRunning && !canControlSession(latestSession)) {
+            if latestSession.cwdMissing == true
+                || (latestSession.isRunning && !canControlSession(latestSession) && !latestSession.isHeldOnComputer) {
                 disconnectWebSocket()
             } else {
                 connectWebSocket(latestSession, replayBufferedEvents: !didRefreshHistory, allowNonRunning: true)
             }
         }
+        reconcileExternalLiveSyncForSelectedSession()
         return true
     }
 
@@ -1749,6 +1756,7 @@ extension SessionStore {
         invalidatePreparedConnectionChange()
         cancelAllTurnCompletionReconciliations()
         pauseMissingAssistantReplyBackfills()
+        stopAllExternalLiveSync()
         isAppInBackground = true
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
@@ -1795,7 +1803,10 @@ extension SessionStore {
         setWebSocketStatus(.disconnected)
     }
 
-    func resumeFromForeground() async {
+    func resumeFromForeground(
+        failedTailcatPathGeneration: Int? = nil,
+        preparesForegroundRuntime: Bool = false
+    ) async {
 #if DEBUG
         guard !isDebugWorkbenchUISeedActive else {
             return
@@ -1804,7 +1815,10 @@ extension SessionStore {
         guard !Task.isCancelled else { return }
         isAppInBackground = false
         notifyForegroundResumed()
-        defer { resumeMissingAssistantReplyBackfillIfNeeded() }
+        defer {
+            resumeMissingAssistantReplyBackfillIfNeeded()
+            reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
+        }
         // 不用常驻 timer：App 每次回前台同步清理已触发提醒，离线或未配置时也能保持本地状态准确。
         reloadSessionReminders()
         guard appStore.isConfigured else {
@@ -1817,14 +1831,20 @@ extension SessionStore {
         let foregroundSelectionLease = currentSelectionLease()
         let recoveryGeneration = beginRecoveryHistoryGeneration()
         let reconnectSessionID = appLifecycleSuspendedSessionID ?? networkSuspendedSessionID
-        appLifecycleSuspendedSessionID = nil
-        networkSuspendedSessionID = nil
-        guard !isNetworkUnavailable else {
-            // 前台恢复时已知离线就不发 10 秒 REST 重试；把会话交还给 NWPath 恢复事件。
+        let waitingForTailcat = failedTailcatPathGeneration != nil && needsTailcatRouteForNetworkRecovery
+        guard !isNetworkUnavailable, !waitingForTailcat else {
+            // 路径或代理未就绪时保留会话，等到网络恢复后再发业务请求。
             if let reconnectSessionID, sessionsByID[reconnectSessionID] != nil {
                 networkSuspendedSessionID = reconnectSessionID
+                appLifecycleSuspendedSessionID = nil
             }
-            setStatusMessage(L10n.text("ui.the_network_is_unavailable_and_will_automatically_reconnect_682354fa"), presentation: .silent)
+            if isNetworkUnavailable {
+                setStatusMessage(L10n.text("ui.the_network_is_unavailable_and_will_automatically_reconnect_682354fa"), presentation: .silent)
+            } else if waitingForTailcat, let failedTailcatPathGeneration,
+                      failedTailcatPathGeneration != networkPathGeneration, networkReachabilityStatus == .satisfied {
+                // 前台探测仍在等待时到达的联网事件，已被后台状态挡住。退出后台后补上这一次恢复。
+                scheduleNetworkRecovery()
+            }
             return
         }
         var recoveryHistory: Task<Bool, Never>?
@@ -1848,7 +1868,7 @@ extension SessionStore {
         }
         // 回前台同样可能赶上 gateway 还没恢复；做几秒的高频重试，避免单次失败后又卡到下次切换。
         // 正常情况下首次 refreshAll 就成功（errorMessage 为 nil），立即返回，不会有额外开销。
-        await refreshUntilLoaded(maxWait: 10, autoAttach: false)
+        await refreshUntilLoaded(maxWait: 10, autoAttach: false, preparesForegroundRuntime: preparesForegroundRuntime)
         guard !Task.isCancelled, !isAppInBackground else {
             // 并行的恢复历史不继承本任务的取消。撤掉本代 job，迟到响应才不会在后台落地。
             recoveryHistory?.cancel()
@@ -1874,13 +1894,13 @@ extension SessionStore {
         guard !Task.isCancelled, !isAppInBackground else { return }
         ensureAllQueuedSessionMonitoring()
 
-        guard connectionTermination == nil,
+        guard recoveryGeneration == recoveryHistoryGeneration,
+              connectionTermination == nil,
               !appStore.requiresRePairing,
               !isNetworkUnavailable,
-              isSelectionLeaseCurrent(foregroundSelectionLease),
               let reconnectSessionID,
-              selectedSessionID == reconnectSessionID,
-              let session = sessionsByID[reconnectSessionID] else {
+              let session = sessionsByID[reconnectSessionID],
+              takeSuspendedWebSocket(for: reconnectSessionID, selection: foregroundSelectionLease) else {
             return
         }
         // 首屏已对账时合并旧状态，Item 明细继续按需补齐；读取失败仍需 full replay，不能静默
@@ -1901,11 +1921,14 @@ extension SessionStore {
             setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please"))
             return
         }
+        let hostScope = appStore.activeHostScope
         do {
             let client = try clientFactory()
             try await client.stopSession(id: session.id)
+            guard appStore.activeHostScope == hostScope else { return }
             applyStoppedSessionState(sessionID: session.id)
         } catch {
+            guard appStore.activeHostScope == hostScope else { return }
             // 远端已经不认识这个 thread / turn 时重试不会成功。本地必须按「已停止」收敛，
             // 否则会话会永久停在执行中并保留停止控件（gh-509）。
             guard ControlCommandFailure.classify(error).isStaleTarget else {
@@ -1925,9 +1948,40 @@ extension SessionStore {
         }
         clearForegroundActivity(sessionID: sessionID)
         clearRuntimeActivity(sessionID: sessionID)
-        cancelQueuedRunningTurns(sessionID: sessionID, markMessagesFailed: true)
+        let didCancelQueue = cancelQueuedRunningTurns(sessionID: sessionID, markMessagesFailed: true)
         conversationStore.appendSystem(L10n.text("ui.the_session_has_been_stopped"), sessionID: sessionID)
-        disconnectWebSocket()
-        setStatusMessage(L10n.text("ui.session_stopped"))
+        if connectedSessionID == sessionID || (connectedSessionID == nil && selectedSessionID == sessionID) {
+            disconnectWebSocket()
+        }
+        if didCancelQueue {
+            setStatusMessage(L10n.text("ui.session_stopped"))
+        }
+    }
+}
+
+/// 按 `SessionStore` 实例弱引用隔离的通道能力刷新 TTL 缓存（避免切回工作区 Tab 重复探测 config.channels）。
+@MainActor
+private final class RuntimeChannelCapabilityRefreshCache {
+    private static let table = NSMapTable<SessionStore, RuntimeChannelCapabilityRefreshCache>.weakToStrongObjects()
+
+    private var lastSuccessHostScope: HostScope?
+    private var lastSuccessDate: Date?
+
+    static func cache(for store: SessionStore) -> RuntimeChannelCapabilityRefreshCache {
+        if let existing = table.object(forKey: store) { return existing }
+        let created = RuntimeChannelCapabilityRefreshCache()
+        table.setObject(created, forKey: store)
+        return created
+    }
+
+    func isFresh(for hostScope: HostScope, ttl: TimeInterval, now: Date) -> Bool {
+        guard ttl > 0, lastSuccessHostScope == hostScope, let lastSuccessDate else { return false }
+        let elapsed = now.timeIntervalSince(lastSuccessDate)
+        return elapsed >= 0 && elapsed < ttl
+    }
+
+    func recordSuccess(hostScope: HostScope, at now: Date) {
+        lastSuccessHostScope = hostScope
+        lastSuccessDate = now
     }
 }

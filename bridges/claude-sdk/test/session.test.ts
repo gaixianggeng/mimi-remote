@@ -233,3 +233,136 @@ describe("serveConnection", () => {
     expect(ended).toHaveLength(1);
   });
 });
+
+test("a broken anonymous connection cleans subscriptions after in-flight handlers settle", async () => {
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  let resume!: () => void;
+  const waiting = new Promise<void>((resolve) => { resume = resolve; });
+  let finish!: () => void;
+  const finished = new Promise<void>((resolve) => { finish = resolve; });
+  const subscriptions = new Set<Session>();
+  const cleanupOrder: string[] = [];
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const router = new Router(new Map([
+    ["test/delayedRead", async (_, context) => {
+      enter();
+      await waiting;
+      subscriptions.add(context.session);
+      cleanupOrder.push("handler");
+      finish();
+      return {};
+    }],
+  ]), () => {});
+  const readError = new Error("synthetic input read failure");
+  const served = serveConnection(input, output, {
+    registry: new SessionRegistry(),
+    router,
+    log: () => {},
+    onAnonymousSessionEnd: (session) => {
+      cleanupOrder.push("cleanup");
+      subscriptions.delete(session);
+    },
+  }).catch((error: unknown) => error);
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "test/delayedRead" })}\n`);
+  await entered;
+  input.destroy(readError);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  resume();
+  expect(await served).toBe(readError);
+  await finished;
+  expect(cleanupOrder).toEqual(["handler", "cleanup"]);
+  expect(subscriptions.size).toBe(0);
+});
+
+test("reattach keeps admitted work and skips reads dequeued by a replaced connection", async () => {
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  let finish!: () => void;
+  const waiting = new Promise<void>((resolve) => { finish = resolve; });
+  let originalFinished = false;
+  let queuedReads = 0;
+  const registry = new SessionRegistry();
+  const deps = {
+    registry,
+    router: new Router(new Map([
+      ["test/read", async () => {
+        enter();
+        await waiting;
+        originalFinished = true;
+        return { source: "old request" };
+      }],
+      ["test/queuedRead", () => {
+        queuedReads += 1;
+        return {};
+      }],
+    ]), () => {}),
+    log: () => {},
+  };
+  const oldInput = new PassThrough();
+  const oldOutput = new PassThrough();
+  const old = serveConnection(oldInput, oldOutput, deps).catch((error: unknown) => error);
+  const attach = JSON.stringify({ jsonrpc: "2.0", method: "_alleycat/attach", params: { sessionKey: "same-session" } });
+  oldInput.write(`${attach}\n${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "test/read" })}\n`);
+  await entered;
+  const nextInput = new PassThrough();
+  const nextOutput = new PassThrough();
+  const frames: unknown[] = [];
+  nextOutput.on("data", (line) => frames.push(JSON.parse(String(line))));
+  const attached = new Promise<void>((resolve) => { nextOutput.once("data", () => resolve()); });
+  const next = serveConnection(nextInput, nextOutput, deps);
+  nextInput.write(attach + "\n");
+  await attached;
+
+  oldInput.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "test/queuedRead" }) + "\n");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  oldInput.end();
+  finish();
+  await old;
+  expect(originalFinished).toBe(true);
+  expect(queuedReads).toBe(0);
+  const { session } = registry.resolve("same-session");
+  expect(session.connectedGeneration).toBeDefined();
+  session.publish(note(2));
+  expect(frames).toHaveLength(2);
+  nextInput.end();
+  await next;
+});
+
+test("a detached named session is retained while a previously accepted request is still running", async () => {
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  let finish!: () => void;
+  const waiting = new Promise<void>((resolve) => { finish = resolve; });
+  const registry = new SessionRegistry({ idleTtlMs: 10 });
+  const deps = {
+    registry,
+    router: new Router(new Map([
+      ["test/read", async () => {
+        enter();
+        await waiting;
+        return {};
+      }],
+    ]), () => {}),
+    log: () => {},
+  };
+  const input = new PassThrough();
+  const served = serveConnection(input, new PassThrough(), deps).catch((error: unknown) => error);
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "_alleycat/attach", params: { sessionKey: "same-session" } })}\n`);
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "test/read" })}\n`);
+  await entered;
+  const original = registry.resolve("same-session").session;
+  const failure = new Error("synthetic read failure");
+  try {
+    input.destroy(failure);
+    expect(await served).toBe(failure);
+    registry.sweep(Date.now() + 100);
+    expect(registry.resolve("same-session").session).toBe(original);
+  } finally {
+    finish();
+  }
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  registry.sweep(Date.now() + 100);
+  expect(registry.size).toBe(0);
+});

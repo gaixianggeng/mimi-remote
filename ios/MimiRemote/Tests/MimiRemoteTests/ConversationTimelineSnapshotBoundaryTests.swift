@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import MimiRemote
 
@@ -38,6 +40,73 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         XCTAssertFalse(snapshot.changes.contains(.live))
         XCTAssertFalse(snapshot.changes.contains(.localSubmission))
         XCTAssertEqual(snapshot.rows.count, 1)
+    }
+
+    func testStreamingTailReuseMatchesFreshProjectionAcrossScopeRevisionGap() throws {
+        let store = ConversationStore()
+        store.activate(profileID: "profile")
+        let sessionID = "thread"
+        store.replaceHistorySnapshot([Self.history(id: "older", content: "Previous", createdAt: -7200)], sessionID: sessionID)
+        store.applyAssistantDelta(
+            AgentDelta(text: "First", role: .assistant, kind: .message),
+            metadata: Self.metadata(sequence: 1, revision: 1),
+            fallbackSessionID: sessionID
+        )
+        let cache = ConversationTimelineItemCache()
+        let initial = cache.snapshot(from: store.timelineSource(for: sessionID))
+        XCTAssertFalse(initial.timestampSeparators.isEmpty)
+
+        store.appendUser("Other thread", sessionID: "other")
+        store.applyAssistantDelta(
+            AgentDelta(text: " and second", role: .assistant, kind: .message),
+            metadata: Self.metadata(sequence: 2, revision: 2),
+            fallbackSessionID: sessionID
+        )
+        store.resetLiveTranscript(sessionID: sessionID)
+
+        let source = store.timelineSource(for: sessionID)
+        let updated = cache.snapshot(from: source)
+        let fresh = ConversationTimelineItemCache().snapshot(from: source)
+        XCTAssertEqual(updated.projectedMessageCount, 1)
+        XCTAssertEqual(updated.projectionMode, .tail)
+        XCTAssertEqual(updated.changes, .live)
+        XCTAssertEqual(updated.rows, fresh.rows)
+        XCTAssertEqual(updated.rowIDs, initial.rowIDs)
+        XCTAssertEqual(updated.timestampSeparators, initial.timestampSeparators)
+        XCTAssertEqual(updated.tail, fresh.tail)
+        guard case .message(let reply) = try XCTUnwrap(updated.rows.last) else {
+            return XCTFail("Expected a reply at the tail")
+        }
+        XCTAssertEqual(reply.content, "First and second")
+        XCTAssertEqual(reply.revision, 2)
+    }
+
+    func testFrozenProjectionFallsBackWhenAnEarlierRevisionWasNotDelivered() {
+        let store = ConversationStore()
+        store.activate(profileID: "profile")
+        let sessionID = "thread"
+        let cache = ConversationTimelineItemCache()
+        store.appendUser("Start", sessionID: sessionID)
+        let initial = cache.snapshot(from: store.timelineSource(for: sessionID))
+
+        for (index, text) in ["First", " and second"].enumerated() {
+            store.applyAssistantDelta(
+                AgentDelta(text: text, role: .assistant, kind: .message),
+                metadata: Self.metadata(sequence: Int64(index + 1), revision: index + 1),
+                fallbackSessionID: sessionID
+            )
+            store.resetLiveTranscript(sessionID: sessionID)
+            let frozen = cache.snapshot(from: store.timelineSource(for: sessionID), suspendingUpdates: true)
+            XCTAssertEqual(frozen.revision, initial.revision)
+        }
+
+        let source = store.timelineSource(for: sessionID)
+        let updated = cache.snapshot(from: source)
+        let fresh = ConversationTimelineItemCache().snapshot(from: source)
+        XCTAssertGreaterThan(updated.projectedMessageCount, 1)
+        XCTAssertEqual(updated.rows, fresh.rows)
+        XCTAssertEqual(updated.rowIDs, fresh.rowIDs)
+        XCTAssertEqual(updated.tail, fresh.tail)
     }
 
     func testFrozenSnapshotAccumulatesHistoryThenLiveReasons() {
@@ -364,6 +433,160 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         XCTAssertEqual(pad.visualDiameter, 48)
         XCTAssertEqual(pad.hitDiameter, 48)
         XCTAssertEqual(pad.symbolName, "arrow.down")
+    }
+
+    func testBackgroundTabGateFreezesProjectionAndFlushesLatestSnapshotOnForegroundReturn() throws {
+        let store = ConversationStore()
+        store.activate(profileID: "profile")
+        let sessionID = "thread"
+        let otherScope = ScopedSessionID(profileID: "profile", sessionID: "thread-other")
+        let cache = ConversationTimelineItemCache()
+        let scrollController = ConversationTimelineScrollController()
+
+        store.appendUser("帮我写一段长分析", sessionID: sessionID)
+        store.applyAssistantDelta(
+            AgentDelta(text: "开头内容", role: .assistant, kind: .message),
+            metadata: Self.metadata(sequence: 1, revision: 1),
+            fallbackSessionID: sessionID
+        )
+
+        let initialSource = store.timelineSource(for: sessionID)
+        let activeInput = { (source: ConversationTimelineSourceSnapshot) -> ConversationTimelinePresentationInput in
+            ConversationTimelinePresentationInput(
+                scope: source.scope,
+                revision: source.revision,
+                isInteracting: false,
+                provider: .codex,
+                showsDetailedTranscript: false,
+                expandedProcessMessageIDs: [],
+                collapsedProcessMessageIDs: [],
+                activeTurn: nil,
+                timestampFormattingGeneration: 0,
+                localeIdentifier: "zh_Hans_CN",
+                hourCycle: .zeroToTwentyThree,
+                calendarIdentifier: .gregorian,
+                timeZoneIdentifier: "Asia/Shanghai"
+            )
+        }
+
+        XCTAssertTrue(ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: true))
+        let initialIdentity = ConversationTimelineForegroundGate.snapshotIdentity(
+            isActive: true,
+            input: activeInput(initialSource)
+        )
+        XCTAssertEqual(initialIdentity, .active(activeInput(initialSource)))
+        let presented = cache.snapshot(from: initialSource)
+        XCTAssertTrue(scrollController.prepare(presented))
+        scrollController.snapshotWasPublished()
+
+        // 切到后台非活跃 Tab：identity 固定为 .suspended，不评估输入闭包，不触发投影，且忽略后台切 scope。
+        let chunks = ["，第一段", "，第二段", "，第三段", "\n\n```swift\nlet ok = true\n```"]
+        for (idx, chunk) in chunks.enumerated() {
+            store.applyAssistantDelta(
+                AgentDelta(text: chunk, role: .assistant, kind: .message),
+                metadata: Self.metadata(sequence: Int64(idx + 2), revision: idx + 2),
+                fallbackSessionID: sessionID
+            )
+            XCTAssertFalse(ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: false))
+            var evaluatedInput = false
+            let suspendedIdentity = ConversationTimelineForegroundGate.snapshotIdentity(
+                isActive: false,
+                input: {
+                    evaluatedInput = true
+                    return activeInput(store.timelineSource(for: sessionID))
+                }()
+            )
+            XCTAssertEqual(suspendedIdentity, .suspended)
+            XCTAssertFalse(evaluatedInput, "后台非活跃态不应构造前景快照输入")
+            let frozen = ConversationTimelineForegroundGate.displayedSnapshot(
+                presented: presented,
+                currentScope: otherScope,
+                isActive: false
+            )
+            XCTAssertEqual(frozen.revision, presented.revision)
+            XCTAssertEqual(frozen.rows, presented.rows)
+            XCTAssertEqual(
+                ConversationTimelineForegroundGate.renderedScope(
+                    presented: presented,
+                    currentScope: otherScope,
+                    isActive: false
+                ),
+                presented.scope
+            )
+        }
+
+        // Store 层在后台流式期间仍持续完整接收最新消息，不受视图暂停影响。
+        store.appendUser("后台队列追加消息", sessionID: sessionID)
+        let latestSource = store.timelineSource(for: sessionID)
+        XCTAssertEqual(latestSource.messages.count, 3)
+
+        // 切回前台活跃 Tab：identity 立即从 .suspended 切到 .active，同步 flush 最新完整快照。
+        let resumedIdentity = ConversationTimelineForegroundGate.snapshotIdentity(
+            isActive: true,
+            input: activeInput(latestSource)
+        )
+        XCTAssertNotEqual(resumedIdentity, .suspended)
+        XCTAssertTrue(ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: true))
+
+        let flushed = cache.snapshot(from: latestSource)
+        let fresh = ConversationTimelineItemCache().snapshot(from: latestSource)
+        XCTAssertTrue(scrollController.prepare(flushed))
+        scrollController.snapshotWasPublished()
+        XCTAssertEqual(flushed.rows, fresh.rows)
+        XCTAssertEqual(flushed.rowIDs, fresh.rowIDs)
+        XCTAssertEqual(flushed.tail, fresh.tail)
+
+        guard case .message(let assistantMessage) = flushed.rows[1] else {
+            return XCTFail("expected assistant streaming message at row 1")
+        }
+        XCTAssertEqual(
+            assistantMessage.content,
+            "开头内容，第一段，第二段，第三段\n\n```swift\nlet ok = true\n```"
+        )
+        guard case .message(let queuedUserMessage) = try XCTUnwrap(flushed.rows.last) else {
+            return XCTFail("expected follow-up user message at tail")
+        }
+        XCTAssertEqual(queuedUserMessage.content, "后台队列追加消息")
+    }
+
+    func testSessionBottomTabBarModifierPropagatesDetailActiveEnvironment() {
+        struct ActiveProbeView: View {
+            @Environment(\.phoneConversationDetailIsActive) private var isActive
+            let onRead: (Bool) -> Void
+
+            var body: some View {
+                Color.clear.onAppear { onRead(isActive) }
+            }
+        }
+
+        let cases: [(integrated: Bool, active: Bool)] = [
+            (true, false),
+            (true, true),
+            (false, false),
+            (false, true),
+        ]
+
+        for testCase in cases {
+            var observed: Bool?
+            let root = ActiveProbeView { observed = $0 }
+                .modifier(SessionBottomTabBarModifier(
+                    usesPhoneIntegratedBottomChrome: testCase.integrated,
+                    shouldHideTabBar: false,
+                    isActiveDetail: testCase.active
+                ))
+            let host = UIHostingController(rootView: root)
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            host.view.layoutIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            XCTAssertEqual(
+                observed,
+                testCase.active,
+                "integrated=\(testCase.integrated) active=\(testCase.active) 应透传 phoneConversationDetailIsActive"
+            )
+            window.isHidden = true
+        }
     }
 
     private static func history(

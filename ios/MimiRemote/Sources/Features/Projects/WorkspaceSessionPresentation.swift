@@ -9,36 +9,111 @@ struct WorkspaceSessionPresentationKey: Hashable {
 }
 
 /// 页面拥有列表刷新；SwiftUI 更新 refreshable/task 环境时取消等待者，不能取消有效请求。
-/// 真正离开页面、切主机或挂起凭据时由页面显式取消；同 key 的新请求撤销旧 owner。
+/// 真正离开页面、切主机或挂起凭据时由页面显式取消；切页时显式区分「当前选中页刷新」与「独立邻页预取」：
+/// - 上一选中页的在途刷新必须取消，不得按 `[index-1, index+1]` 距离保留；
+/// - 独立邻页预取按新选中页的保留窗口继续在途，越界预取立即取消；
+/// - 同 key 非强刷任务复用在途任务而非互相取消，手动强刷（`reuseInFlight: false`）仍撤销旧 owner。
 @MainActor
 final class WorkspaceSessionRefreshOwner {
-    private var tasks: [WorkspaceSessionPresentationKey: (id: UUID, task: Task<Void, Never>)] = [:]
+    enum RefreshKind: Equatable {
+        case selectedPage
+        case neighborPrefetch
+    }
+
+    private struct Entry {
+        let id: UUID
+        let task: Task<Void, Never>
+        var kind: RefreshKind
+    }
+
+    private var tasks: [WorkspaceSessionPresentationKey: Entry] = [:]
     private(set) var isActive = true
 
     func activate() { isActive = true }
 
     func deactivate() {
         isActive = false
-        cancelAll()
+        cancelAll(cause: .disappear)
     }
 
     func refresh(
         key: WorkspaceSessionPresentationKey,
+        kind: RefreshKind = .selectedPage,
+        reuseInFlight: Bool = false,
         allowsCancelledWaiter: Bool = false,
         operation: @escaping @MainActor () async -> Void
     ) async {
         guard isActive, allowsCancelledWaiter || !Task.isCancelled else { return }
-        tasks[key]?.task.cancel()
+        if var existing = tasks[key] {
+            if reuseInFlight {
+                // 当独立邻页预取被滑入的新选中页复用时，升级为 `.selectedPage`，
+                // 确保用户若再次离开该页，该在途任务仍会按上一选中页语义被取消。
+                if kind == .selectedPage, existing.kind != .selectedPage {
+                    existing.kind = .selectedPage
+                    tasks[key] = existing
+                }
+                await existing.task.value
+                return
+            }
+            existing.task.cancel()
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .pageTask,
+                mode: .single,
+                workspaceID: key.workspaceID,
+                runtime: key.runtimeProvider,
+                cause: .sameKeyReplaced
+            )
+        }
         let id = UUID()
         let task = Task { @MainActor in await operation() }
-        tasks[key] = (id, task)
+        tasks[key] = Entry(id: id, task: task, kind: kind)
         await task.value
         guard tasks[key]?.id == id else { return }
         tasks[key] = nil
     }
 
-    func cancelAll() {
-        tasks.values.forEach { $0.task.cancel() }
+    /// 切页时的定向取消：
+    /// - 所有 `.selectedPage` 在途任务一律取消（严禁因仍在 `[index-1, index+1]` 邻域内而保留上一页刷新）；
+    /// - 仅保留命中 `retainingPrefetchKeys`（且不属于 `previousWorkspaceID`）的独立 `.neighborPrefetch` 任务。
+    @discardableResult
+    func cancelForSelectionChange(
+        previousWorkspaceID: String?,
+        retainingPrefetchKeys: Set<WorkspaceSessionPresentationKey>,
+        cause: WorkspaceSwipeSignpost.CancelCause = .scopeChange
+    ) -> [WorkspaceSessionPresentationKey] {
+        var cancelledKeys: [WorkspaceSessionPresentationKey] = []
+        for (key, entry) in tasks {
+            let shouldRetain = entry.kind == .neighborPrefetch
+                && key.workspaceID != previousWorkspaceID
+                && retainingPrefetchKeys.contains(key)
+            if shouldRetain {
+                continue
+            }
+            entry.task.cancel()
+            tasks[key] = nil
+            cancelledKeys.append(key)
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .pageTask,
+                mode: .single,
+                workspaceID: key.workspaceID,
+                runtime: key.runtimeProvider,
+                cause: cause
+            )
+        }
+        return cancelledKeys
+    }
+
+    func cancelAll(cause: WorkspaceSwipeSignpost.CancelCause = .scopeChange) {
+        for (key, entry) in tasks {
+            entry.task.cancel()
+            WorkspaceSwipeSignpost.recordCancel(
+                layer: .pageTask,
+                mode: .single,
+                workspaceID: key.workspaceID,
+                runtime: key.runtimeProvider,
+                cause: cause
+            )
+        }
         tasks.removeAll()
     }
 }
@@ -48,7 +123,17 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
     var nextCursor: String?
     var hasMore = false
     var hasLoadedFirstPage = false
+    /// 仅观测：下一次单运行时「显示更多」的起始页索引（同页重试不递增，不参与业务判等）。
+    var observedNextPageIndex = 0
     private var canonicalSessionIDsBeforeFirstPage: Set<SessionID> = []
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessions == rhs.sessions
+            && lhs.nextCursor == rhs.nextCursor
+            && lhs.hasMore == rhs.hasMore
+            && lhs.hasLoadedFirstPage == rhs.hasLoadedFirstPage
+            && lhs.canonicalSessionIDsBeforeFirstPage == rhs.canonicalSessionIDsBeforeFirstPage
+    }
 
     mutating func replace(
         with page: SessionsPage,
@@ -59,6 +144,7 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
         hasMore = page.hasMore
         hasLoadedFirstPage = true
         canonicalSessionIDsBeforeFirstPage = canonicalSessionIDsBeforeLoad
+        observedNextPageIndex = Self.advancedPageDelta(for: page)
     }
 
     mutating func append(_ page: SessionsPage) {
@@ -66,6 +152,13 @@ struct WorkspaceRuntimeSessionPageState: Equatable {
         nextCursor = page.nextCursor
         hasMore = page.hasMore
         hasLoadedFirstPage = true
+        observedNextPageIndex &+= Self.advancedPageDelta(for: page)
+    }
+
+    /// 优先使用聚合分页循环带回的实际推进页数（同页重试不计入，但保留此前已推进页数）；
+    /// 原始单页响应（`observedAdvancedPageCount == nil`）回退按 `listMeta` 推导。
+    private static func advancedPageDelta(for page: SessionsPage) -> Int {
+        page.resolvedObservedAdvancedPageCount
     }
 
     func reconciledSessions(with canonicalSessions: [AgentSession]) -> [AgentSession] {
@@ -147,11 +240,21 @@ enum WorkspaceSessionRowMetrics {
 enum WorkspaceSessionFabMetrics {
     static let diameter: CGFloat = 54
     // 回到筛选行里的形态不再单独定尺寸：它与会话 tab 顶栏的新建按钮同为 44pt 磨砂圆（#563）。
-    /// 距屏幕右下两条边的留白，两个方向取同一个值，按钮才落在视觉上的角上。
     static let edgeInset: CGFloat = 20
+
+    /// 紧凑 iPad 的新建按钮与原生底栏并排，右侧仍沿用页面边距。
+    static func overlayInsets(tabletTabBarDrop: CGFloat?) -> EdgeInsets {
+        let bottom = tabletTabBarDrop.map { 12 - $0 } ?? edgeInset
+        return EdgeInsets(top: 0, leading: 0, bottom: bottom, trailing: edgeInset)
+    }
+
     /// 列表底部要额外让出的高度，保证最后一行能滚到浮起按钮**之上**被读到，
     /// 而不是永远压在按钮底下。柔化边缘只负责让它淡出，让不让得开是另一回事。
     static var contentBottomAllowance: CGFloat { diameter + edgeInset * 2 }
+}
+
+extension EnvironmentValues {
+    @Entry var workspaceSessionFabInsets = WorkspaceSessionFabMetrics.overlayInsets(tabletTabBarDrop: nil)
 }
 
 /// 会话按「现在要不要你」分三段。三段共用标题与留白节奏，状态差异由

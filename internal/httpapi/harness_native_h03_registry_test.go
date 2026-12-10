@@ -74,7 +74,7 @@ func TestHarnessNativeH03ClaimReturnsSnapshot(t *testing.T) {
 	if status, _ := harnessNativePolicyStatus(err); status != http.StatusConflict {
 		t.Fatalf("caller received registry's mutable pointer: %v", err)
 	}
-	r.release("e1")
+	r.release(pending)
 	again, _, err := r.claim("e1", 1)
 	if err != nil || again.SessionID != "session-a" {
 		t.Fatalf("snapshot modification leaked: %+v / %v", again, err)

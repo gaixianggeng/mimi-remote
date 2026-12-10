@@ -58,15 +58,18 @@ func StartForwarder(ctx context.Context, config ForwarderConfig) (*Forwarder, er
 	if err != nil {
 		return nil, err
 	}
+	observer := &startupProbeObserver{}
 	newClient := func() tunnelClient {
 		return &tailcat.Client{Server: tailcat.Addr(config.Address), Key: privateKey, Logf: logger.Discard}
 	}
-	client := newClient()
+	client := &tailcat.Client{Server: tailcat.Addr(config.Address), Key: privateKey, Logf: observer.logf}
 	pingContext, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if _, err := client.Ping(pingContext); err != nil {
+	_, pingErr := client.Ping(pingContext)
+	observer.stop()
+	if pingErr != nil {
 		client.Close()
-		return nil, fmt.Errorf("连接 Tailcat 服务端：%w", err)
+		return nil, observer.classify(pingErr)
 	}
 
 	listener, err := net.Listen("tcp", config.ListenAddr)
@@ -118,19 +121,11 @@ func (f *Forwarder) DiscoPing(ctx context.Context) (PathDiagnostic, error) {
 	if err != nil {
 		return PathDiagnostic{}, err
 	}
-	probeContext, cancel := context.WithTimeout(ctx, forwarderAttemptTimeout)
-	result, err := client.transport.DiscoPing(probeContext)
-	cancel()
+	result, err := probeClientWithRetry(ctx, client, forwarderAttemptTimeout)
 	if err != nil && ctx.Err() == nil {
-		// 用同一引擎再确认一次，避免单个瞬态探测错误关闭全部活动流。
-		probeContext, cancel = context.WithTimeout(ctx, forwarderAttemptTimeout)
-		result, err = client.transport.DiscoPing(probeContext)
-		cancel()
-		if err != nil && ctx.Err() == nil {
-			client, err = f.recoverClient(ctx, client)
-			if err == nil {
-				result, err = client.transport.DiscoPing(ctx)
-			}
+		client, err = f.recoverClient(ctx, client)
+		if err == nil {
+			result, err = client.transport.DiscoPing(ctx)
 		}
 	}
 	if err != nil {
@@ -228,9 +223,8 @@ func (f *Forwarder) proxy(localConn net.Conn, remotePort uint16) {
 		tunnelConn, err := client.transport.DialTCPPort(attemptContext, remotePort)
 		stopAttempt()
 		if err != nil && dialContext.Err() == nil {
-			// TCP 目标短暂不可达不代表 Tailcat 引擎已经失效。只有同一引擎的
-			// 限时存活确认也失败，才进入会关闭活动流的恢复流程。
-			if probeErr := f.confirmClientAlive(dialContext, client); probeErr != nil {
+			// TCP 目标短暂不可达时，先确认隧道确实失效，再关闭其他活动流。
+			if probeErr := confirmClientAlive(dialContext, client); probeErr != nil {
 				client, err = f.recoverClient(dialContext, client)
 			} else {
 				err = nil

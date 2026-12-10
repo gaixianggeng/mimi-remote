@@ -60,6 +60,508 @@ final class WorkspacePullRefreshTests: XCTestCase {
         try await assertRefreshOwnerCancellation(cancelsOwner: false, changesPath: true)
     }
 
+    func testWorkspaceTabReenterCoordinatorEnforces30sCooldownAvoidsLoadingFlashAndDeduplicatesPositioning() {
+        let coordinator = WorkspaceTabReenterCoordinator()
+        let hostA = HostScope(profileID: "host-a", installationID: "inst-a", generation: 1)
+        let hostB = HostScope(profileID: "host-b", installationID: "inst-b", generation: 1)
+        let t0 = Date(timeIntervalSince1970: 1_000)
+
+        // 1. 首次进入不短路；若已有缓存目录，begin(showsLoadingState: false) 不切为 .loading。
+        XCTAssertFalse(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostA,
+                hasCachedProjects: true,
+                now: t0
+            )
+        )
+        let firstInvocation = coordinator.catalogLoad.begin(showsLoadingState: false)
+        XCTAssertEqual(coordinator.catalogLoad.state, .idle, "已有缓存目录时静默刷新不得切 .loading")
+        XCTAssertTrue(
+            coordinator.catalogLoad.complete(firstInvocation, result: .loaded, hasCachedProjects: true)
+        )
+        XCTAssertEqual(coordinator.catalogLoad.state, .loaded)
+        coordinator.recordCatalogRefreshSuccess(hostScope: hostA, at: t0)
+
+        // 2. 30s 冷却期内同 Host 且有缓存目录直接短路；超出 30s、空目录、切 Host 或失效后恢复刷新。
+        XCTAssertTrue(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostA,
+                hasCachedProjects: true,
+                now: t0.addingTimeInterval(29.5)
+            )
+        )
+        XCTAssertFalse(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostA,
+                hasCachedProjects: true,
+                now: t0.addingTimeInterval(30.0)
+            )
+        )
+        XCTAssertFalse(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostA,
+                hasCachedProjects: false,
+                now: t0.addingTimeInterval(5)
+            )
+        )
+        XCTAssertFalse(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostB,
+                hasCachedProjects: true,
+                now: t0.addingTimeInterval(5)
+            )
+        )
+        coordinator.invalidateCatalogCooldown()
+        XCTAssertFalse(
+            coordinator.shouldSkipAutomaticCatalogRefresh(
+                hostScope: hostA,
+                hasCachedProjects: true,
+                now: t0.addingTimeInterval(5)
+            )
+        )
+
+        // 3. 再次静默刷新时，catalogLoad.state 保持 .loaded 不震荡。
+        let secondInvocation = coordinator.catalogLoad.begin(showsLoadingState: false)
+        XCTAssertEqual(coordinator.catalogLoad.state, .loaded)
+        XCTAssertTrue(
+            coordinator.catalogLoad.complete(secondInvocation, result: .loaded, hasCachedProjects: true)
+        )
+        XCTAssertEqual(coordinator.catalogLoad.state, .loaded)
+
+        // 4. 按需定位：首次挂载定位一次，切 Tab 返回同 (hostScope, workspaceID) 不重复定位；
+        //    切工作区、切 Host 或目录变化失效后重新定位。
+        XCTAssertTrue(coordinator.shouldPositionPager(hostScope: hostA, workspaceID: "ws-1"))
+        XCTAssertFalse(coordinator.shouldPositionPager(hostScope: hostA, workspaceID: "ws-1"))
+        XCTAssertTrue(coordinator.shouldPositionStrip(hostScope: hostA, workspaceID: "ws-1"))
+        XCTAssertFalse(coordinator.shouldPositionStrip(hostScope: hostA, workspaceID: "ws-1"))
+
+        coordinator.recordPositionedSelection(hostScope: hostA, workspaceID: "ws-2")
+        XCTAssertFalse(coordinator.shouldPositionPager(hostScope: hostA, workspaceID: "ws-2"))
+        XCTAssertFalse(coordinator.shouldPositionStrip(hostScope: hostA, workspaceID: "ws-2"))
+
+        XCTAssertTrue(coordinator.shouldPositionPager(hostScope: hostB, workspaceID: "ws-2"))
+        XCTAssertTrue(coordinator.shouldPositionStrip(hostScope: hostB, workspaceID: "ws-2"))
+
+        coordinator.invalidatePositioning()
+        XCTAssertTrue(coordinator.shouldPositionPager(hostScope: hostB, workspaceID: "ws-2"))
+        XCTAssertTrue(coordinator.shouldPositionStrip(hostScope: hostB, workspaceID: "ws-2"))
+    }
+
+    func testRefreshAppServerModelOptionsEnforces30sChannelCapabilityCooldownAndBypassesOnForceOrHostSwitch() async throws {
+        let appStore = makeIsolatedAppStore()
+        let project = AgentProject(id: "ttl-ws", name: "ttl-ws", path: "/workspace/ttl-ws")
+        let summary = try JSONDecoder().decode(
+            GitStatusResponse.self,
+            from: Data("{\"path\":\"/workspace/ttl-ws\",\"is_repository\":false,\"files\":[]}".utf8)
+        )
+        let client = PullRefreshClient(
+            projects: [project],
+            initialPage: SessionsPage(sessions: []),
+            gitProbe: PullRefreshGitProbe(),
+            gitSummary: summary
+        )
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let t0 = Date(timeIntervalSince1970: 2_000)
+
+        // 1. 首次刷新触发通道能力探测。
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0
+        )
+        let probesAfterFirst = client.runtimeChannelProbeCallCount
+        XCTAssertGreaterThan(probesAfterFirst, 0)
+
+        // 2. 30s 冷却期内再次进入工作区 Tab 直接短路，不重发通道能力探测。
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(15)
+        )
+        XCTAssertEqual(client.runtimeChannelProbeCallCount, probesAfterFirst)
+
+        // 3. 超出 30s TTL 后恢复探测。
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(31)
+        )
+        let probesAfterExpiry = client.runtimeChannelProbeCallCount
+        XCTAssertGreaterThan(probesAfterExpiry, probesAfterFirst)
+
+        // 4. force: true 立即绕过 30s 冷却。
+        await store.refreshAppServerModelOptions(
+            force: true,
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(35)
+        )
+        let probesAfterForce = client.runtimeChannelProbeCallCount
+        XCTAssertGreaterThan(probesAfterForce, probesAfterExpiry)
+
+        // 5. 切换 Host 立即绕过旧 Host 的 30s 冷却。
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://ttl-other-host.local:8787",
+            token: "ttl-other-token"
+        ))
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(36)
+        )
+        XCTAssertGreaterThan(client.runtimeChannelProbeCallCount, probesAfterForce)
+    }
+
+    func testRefreshAppServerModelOptionsDoesNotStartCapabilityCooldownAfterTransientProbeError() async throws {
+        let appStore = makeIsolatedAppStore()
+        let project = AgentProject(id: "ttl-err-ws", name: "ttl-err-ws", path: "/workspace/ttl-err-ws")
+        let summary = try JSONDecoder().decode(
+            GitStatusResponse.self,
+            from: Data("{\"path\":\"/workspace/ttl-err-ws\",\"is_repository\":false,\"files\":[]}".utf8)
+        )
+        let client = PullRefreshClient(
+            projects: [project],
+            initialPage: SessionsPage(sessions: []),
+            gitProbe: PullRefreshGitProbe(),
+            gitSummary: summary
+        )
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let t0 = Date(timeIntervalSince1970: 3_000)
+
+        // 1. 首次进页时 claude 通道探测瞬时失败：不能写入 30s 冷却，避免恢复后漏发现 claude。
+        client.setFailingRuntimeChannelProviders(["claude"])
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0
+        )
+        let probesAfterFailure = client.runtimeChannelProbeCallCount
+        XCTAssertGreaterThan(probesAfterFailure, 0)
+        XCTAssertFalse(store.availableRuntimeProviders.contains("claude"))
+
+        // 2. 5 秒后网络恢复再次切入（仍在 30s 窗口内）：必须重探并发现 claude。
+        client.setFailingRuntimeChannelProviders([])
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(5)
+        )
+        let probesAfterRecovery = client.runtimeChannelProbeCallCount
+        XCTAssertGreaterThan(probesAfterRecovery, probesAfterFailure, "瞬时失败后不得进入 30s 冷却")
+        XCTAssertTrue(store.availableRuntimeProviders.contains("claude"), "网络恢复后应立即发现 claude 通道")
+
+        // 3. 完整观测成功后，再过 5 秒（仍在 30s 冷却内）应正常短路跳过探测。
+        await store.refreshAppServerModelOptions(
+            channelCapabilityCooldown: SessionStore.runtimeChannelCapabilityRefreshCooldown,
+            now: t0.addingTimeInterval(10)
+        )
+        XCTAssertEqual(client.runtimeChannelProbeCallCount, probesAfterRecovery)
+    }
+
+    func testWorkspaceProjectChipPresentationExpandsSelectedChipOnFirstFrameAndFollowsSwipe() {
+        // 1. 首次进入工作区 Tab（尚未触发滚动几何回调或 onChange）：
+        //    即使 selectedWorkspaceID 仍为 nil，解析出的有效选中项目首帧即完全展开（selectionProgress == 1），
+        //    且在 measuredNameWidth 尚未测得时返回 nil 宽度，直接按自然宽度渲染，不会全员缩成小圆头像。
+        let firstFrameSelectedID = WorkspaceBrowseSelectionState.resolvedWorkspaceID(
+            current: nil,
+            retainedCurrent: nil,
+            remembered: nil,
+            activeProjectID: nil,
+            projectIDs: ["ws-a", "ws-b", "ws-c"]
+        )
+        XCTAssertEqual(firstFrameSelectedID, "ws-a")
+
+        let selectedFirstFrameProgress = WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+            reduceMotion: false,
+            slotProgress: nil,
+            isSelected: firstFrameSelectedID == "ws-a"
+        )
+        XCTAssertEqual(selectedFirstFrameProgress, 1, accuracy: 0.0001)
+        XCTAssertNil(
+            WorkspaceProjectChipPresentation.resolvedNameWidth(
+                measuredNameWidth: 0,
+                restingNameDisclosure: 0,
+                selectionProgress: selectedFirstFrameProgress
+            ),
+            "首帧选中胶囊在未测得文字宽度前应采用自然宽度，避免收缩为小圆头像"
+        )
+
+        let unselectedFirstFrameProgress = WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+            reduceMotion: false,
+            slotProgress: nil,
+            isSelected: firstFrameSelectedID == "ws-b"
+        )
+        XCTAssertEqual(unselectedFirstFrameProgress, 0, accuracy: 0.0001)
+        XCTAssertEqual(
+            WorkspaceProjectChipPresentation.resolvedNameWidth(
+                measuredNameWidth: 0,
+                restingNameDisclosure: 0,
+                selectionProgress: unselectedFirstFrameProgress
+            ),
+            0
+        )
+
+        // 2. 横滑过程中相邻两颗胶囊 1:1 跟手逐帧收缩/展开。
+        let leavingProgress = WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+            reduceMotion: false,
+            slotProgress: 0.65,
+            isSelected: true
+        )
+        let enteringProgress = WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+            reduceMotion: false,
+            slotProgress: 0.35,
+            isSelected: false
+        )
+        XCTAssertEqual(
+            WorkspaceProjectChipPresentation.resolvedNameWidth(
+                measuredNameWidth: 100,
+                restingNameDisclosure: 0,
+                selectionProgress: leavingProgress
+            ) ?? -1,
+            65,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            WorkspaceProjectChipPresentation.resolvedNameWidth(
+                measuredNameWidth: 100,
+                restingNameDisclosure: 0,
+                selectionProgress: enteringProgress
+            ) ?? -1,
+            35,
+            accuracy: 0.001
+        )
+
+        // 3. Reduce Motion 下忽略中间滑动进度，保持静态选中态。
+        XCTAssertEqual(
+            WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+                reduceMotion: true,
+                slotProgress: 0.35,
+                isSelected: true
+            ),
+            1,
+            accuracy: 0.0001
+        )
+        XCTAssertEqual(
+            WorkspaceProjectChipPresentation.resolvedSelectionProgress(
+                reduceMotion: true,
+                slotProgress: 0.35,
+                isSelected: false
+            ),
+            0,
+            accuracy: 0.0001
+        )
+    }
+
+    func testWorkspaceSwipeFetchGateRequiresBothDebounceAndIdleRegardlessOfOrder() {
+        var gate = WorkspaceSwipeFetchGate(initialWorkspaceID: nil)
+
+        // 1. 首次进入（previousID == nil）：立刻放行，不等防抖。
+        let initial = gate.handleSelectionChange(
+            previousID: nil,
+            selectedID: "ws-0",
+            isExplicitTap: false,
+            now: 10.0
+        )
+        XCTAssertNil(initial.cancelledPreviousID)
+        XCTAssertEqual(initial.readiness, .ready(workspaceID: "ws-0"))
+        XCTAssertEqual(gate.committedFetchWorkspaceID, "ws-0")
+
+        // 2. 条件一先满足（先满 180ms，再回到 .idle）：
+        _ = gate.handleScrollPhaseChange(.tracking, now: 11.0)
+        let swipeA = gate.handleSelectionChange(
+            previousID: "ws-0",
+            selectedID: "ws-1",
+            isExplicitTap: false,
+            now: 11.0
+        )
+        XCTAssertEqual(swipeA.cancelledPreviousID, "ws-0", "切页必须取消上一页在途请求")
+        if case let .waitForDebounce(workspaceID, remaining) = swipeA.readiness {
+            XCTAssertEqual(workspaceID, "ws-1")
+            XCTAssertEqual(remaining, 0.18, accuracy: 0.001)
+        } else {
+            XCTFail("横滑刚开始应等待 180ms 防抖，实际：\(swipeA.readiness)")
+        }
+        XCTAssertNil(gate.committedFetchWorkspaceID)
+
+        // 满 180ms 但仍在减速：不能放行，必须继续等 .idle。
+        XCTAssertEqual(gate.handleScrollPhaseChange(.decelerating, now: 11.20), .waitForIdle(workspaceID: "ws-1"))
+        XCTAssertNil(gate.committedFetchWorkspaceID)
+        XCTAssertEqual(gate.evaluateTargetReadiness(now: 11.25), .waitForIdle(workspaceID: "ws-1"))
+        XCTAssertNil(gate.committedFetchWorkspaceID)
+
+        // 回到 .idle：两条件同时满足，立刻放行 ws-1。
+        XCTAssertEqual(gate.handleScrollPhaseChange(.idle, now: 11.30), .ready(workspaceID: "ws-1"))
+        XCTAssertEqual(gate.committedFetchWorkspaceID, "ws-1")
+        let gen1 = gate.generation
+        XCTAssertEqual(gate.commitNeighborPrefetchIfCurrent(generation: gen1), "ws-1")
+
+        // 3. 条件二先满足（先回到 .idle，再满 180ms）：
+        _ = gate.handleScrollPhaseChange(.tracking, now: 12.0)
+        let swipeB = gate.handleSelectionChange(
+            previousID: "ws-1",
+            selectedID: "ws-2",
+            isExplicitTap: false,
+            now: 12.0
+        )
+        XCTAssertEqual(swipeB.cancelledPreviousID, "ws-1")
+        XCTAssertNil(gate.committedFetchWorkspaceID)
+        XCTAssertNil(gate.committedPrefetchWorkspaceID)
+
+        // 60ms 时已回到 .idle，但距上次选页变化不足 180ms：不得放行。
+        if case let .waitForDebounce(workspaceID, remaining) = gate.handleScrollPhaseChange(.idle, now: 12.06) {
+            XCTAssertEqual(workspaceID, "ws-2")
+            XCTAssertEqual(remaining, 0.12, accuracy: 0.001)
+        } else {
+            XCTFail("先到 .idle 但不足 180ms 仍应继续等待防抖")
+        }
+        XCTAssertNil(gate.committedFetchWorkspaceID)
+
+        // 到达 180ms 且仍处于 .idle：放行 ws-2。
+        XCTAssertEqual(gate.evaluateTargetReadiness(now: 12.18), .ready(workspaceID: "ws-2"))
+        XCTAssertEqual(gate.committedFetchWorkspaceID, "ws-2")
+
+        // 4. 硬规则：点胶囊切换立刻请求，不等 180ms 防抖或 .idle。
+        _ = gate.handleScrollPhaseChange(.decelerating, now: 13.0)
+        let tap = gate.handleSelectionChange(
+            previousID: "ws-2",
+            selectedID: "ws-5",
+            isExplicitTap: true,
+            now: 13.0
+        )
+        XCTAssertEqual(tap.cancelledPreviousID, "ws-2")
+        XCTAssertEqual(tap.readiness, .ready(workspaceID: "ws-5"))
+        XCTAssertEqual(gate.committedFetchWorkspaceID, "ws-5")
+
+        // 旧代次的邻页预取不得误提交。
+        XCTAssertNil(gate.commitNeighborPrefetchIfCurrent(generation: gen1))
+    }
+
+    func testWorkspaceSwipeFetchGateControllerDelaysNeighborPrefetchAndCancelsPreviousSingleRuntimeTask() async throws {
+        let controller = WorkspaceSwipeFetchGateController(initialWorkspaceID: "ws-0")
+        var cancelledPreviousIDs: [String] = []
+        var committedTargetID: String? = "ws-0"
+        var committedPrefetchID: String?
+
+        // 模拟单运行时在途任务与 invocation token，验证切页立刻取消并拦截迟到提交。
+        let owner = WorkspaceSessionRefreshOwner()
+        var invocationTokens = WorkspaceSessionLoadInvocationTokens()
+        let hostScope = HostScope(profileID: "host-a", installationID: "inst-a", generation: 1)
+        let key0 = WorkspaceSessionPresentationKey(
+            hostScope: hostScope,
+            workspaceID: "ws-0",
+            workspacePath: "/code/ws-0",
+            runtimeProvider: "codex"
+        )
+        let token0 = invocationTokens.begin(for: key0)
+        let started0 = expectation(description: "ws-0 refresh started")
+        var observedCancellation = false
+        let inFlightTask = Task { @MainActor in
+            await owner.refresh(key: key0) {
+                started0.fulfill()
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                observedCancellation = true
+            }
+        }
+        await fulfillment(of: [started0], timeout: 2.0)
+
+        // 横滑切到 ws-1：立刻取消 ws-0 并撤回 ws-0 token，满足 ≥180ms 且 .idle 后才放行 ws-1，再晚 300ms 放行邻页预取。
+        controller.handleScrollPhaseChange(
+            .tracking,
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        controller.handleSelectionChange(
+            previousID: "ws-0",
+            selectedID: "ws-1",
+            onCancelPrevious: { prevID in
+                cancelledPreviousIDs.append(prevID)
+                owner.cancelAll(cause: .scopeChange)
+                invocationTokens.remove { $0.workspaceID == prevID }
+            },
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        await inFlightTask.value
+        XCTAssertEqual(cancelledPreviousIDs, ["ws-0"])
+        XCTAssertTrue(observedCancellation, "切页后上一页在途单运行时任务应立即被取消")
+        XCTAssertFalse(invocationTokens.isCurrent(token0, for: key0), "上一页迟到结果提交权应被撤销")
+        XCTAssertNil(committedTargetID)
+        XCTAssertNil(committedPrefetchID)
+
+        // 立刻回到 .idle（先满足 .idle，仍不足 180ms）
+        controller.handleScrollPhaseChange(
+            .idle,
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        XCTAssertNil(committedTargetID, "不足 180ms 不得提前放行目标页")
+
+        // 等待 180ms 放行目标页，此时邻页预取仍未到 300ms 窗口
+        try await waitForRefreshUI("满足 ≥180ms 且 .idle 后应放行 ws-1") { committedTargetID == "ws-1" }
+        XCTAssertNil(committedPrefetchID, "邻页预取必须再晚 300ms，不能与目标页同拍触发")
+
+        // 再等 300ms 后邻页预取放行
+        try await waitForRefreshUI("目标页放行再晚 300ms 后应放行邻页预取") { committedPrefetchID == "ws-1" }
+
+        // 点胶囊切换到 ws-3：同步立刻放行，不等 180ms。
+        controller.markExplicitTap(workspaceID: "ws-3")
+        controller.handleSelectionChange(
+            previousID: "ws-1",
+            selectedID: "ws-3",
+            onCancelPrevious: { cancelledPreviousIDs.append($0) },
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        XCTAssertEqual(committedTargetID, "ws-3", "点胶囊切换必须立刻请求，不等防抖")
+        XCTAssertNil(committedPrefetchID)
+        controller.cancelAndReset(preservingSelectedID: nil)
+    }
+
+    func testWorkspaceSwipeFetchGateControllerRepublishesCommittedTargetOnReappearAfterMidSwipeDisappear() async throws {
+        let controller = WorkspaceSwipeFetchGateController(initialWorkspaceID: "ws-0")
+        var committedTargetID: String? = "ws-0"
+        var committedPrefetchID: String?
+
+        // 横滑切页到 ws-1，尚未满足 180ms + .idle 门控时外部拉取目标仍为 nil。
+        controller.handleScrollPhaseChange(
+            .tracking,
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        controller.handleSelectionChange(
+            previousID: "ws-0",
+            selectedID: "ws-1",
+            onCancelPrevious: { _ in },
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        XCTAssertNil(committedTargetID)
+        XCTAssertNil(committedPrefetchID)
+
+        // 门控等待期间离开工作区（模拟 onDisappear）：取消定时器并将内部目标重置为 ws-1，外部状态此时仍为 nil。
+        controller.cancelAndReset(preservingSelectedID: "ws-1")
+        committedPrefetchID = nil
+        XCTAssertEqual(controller.gate.committedFetchWorkspaceID, "ws-1")
+        XCTAssertNil(committedTargetID)
+
+        // 重新进入工作区（模拟 onAppear）：必须立即重新发布外部目标，避免冷页永久停留在未加载态。
+        controller.scheduleInitialNeighborPrefetchIfNeeded(
+            selectedWorkspaceID: "ws-1",
+            onTargetCommit: { committedTargetID = $0 },
+            onPrefetchCommit: { committedPrefetchID = $0 }
+        )
+        XCTAssertEqual(committedTargetID, "ws-1", "重入工作区时必须同步重新发布已提交目标，触发冷页首屏加载")
+        XCTAssertNil(committedPrefetchID, "重入后邻页预取仍应延后 300ms")
+
+        try await waitForRefreshUI("重入后 300ms 应放行邻页预取") { committedPrefetchID == "ws-1" }
+        controller.cancelAndReset(preservingSelectedID: nil)
+    }
+
     private func assertRefreshOwnerCancellation(
         cancelsOwner: Bool, changesHost: Bool = false, changesPath: Bool = false,
         waiterCancelledBeforeStart: Bool = false
@@ -243,24 +745,22 @@ final class WorkspacePullRefreshTests: XCTestCase {
         }
         host.view.frame = window.bounds
 
-        // 首屏稳定：会话已提交，目录 Git 摘要已按 TTL 落一次，刷新控件已挂上。
+        // 首屏稳定：会话与目录已提交，刷新控件已挂上；按 D5 不再批量触发 Git 摘要探测。
         try await waitForRefreshUI(
             "首屏未稳定：sessions=\(store.sessionsByID.keys.sorted())"
-                + " branch=\(store.workspaceGitSummaryByPath[workspacePath]?.branch ?? "nil")"
                 + " inFlight=\(store.sessionListFirstPageInFlightByKey.count)"
                 + " refreshControl=\(findRefreshControl(in: host.view) != nil)"
         ) {
             host.view.layoutIfNeeded()
             return store.sessionsByID[initialSession.id] != nil
                 && store.sessionsByID[refreshedSession.id] == nil
-                && store.workspaceGitSummaryByPath[workspacePath]?.branch == "initial"
+                && catalogProbe.hasCompleted("initial")
                 && store.sessionListFirstPageInFlightByKey.isEmpty
                 && findRefreshControl(in: host.view) != nil
         }
         let sessionRequestCountBeforePull = client.sessionPageCallCount
-        let gitRequestCountBeforePull = gitProbe.requestCount
         let projectRequestCountBeforePull = client.projectsCallCount
-        XCTAssertGreaterThan(gitRequestCountBeforePull, 0, "首屏应至少取过一次 Git 摘要，后面的断言才有意义")
+        XCTAssertEqual(gitProbe.requestCount, 0, "D5：进入工作区 Tab 不得批量请求 Git 摘要")
 
         let sessionGate = PullRefreshRequestGate()
         gitProbe.phase = "pull"
@@ -272,13 +772,10 @@ final class WorkspacePullRefreshTests: XCTestCase {
         let manualProject = AgentProject(id: project.id, name: "manual-catalog", path: project.path)
         client.holdNextSessionPage(with: sessionGate)
         client.holdNextProjects(with: manualCatalogGate, returning: [manualProject])
-        // 让摘要过期，确保“不请求 Git”确实来自下拉语义，而不是碰巧命中 TTL。
+        // 即使摘要时间戳已过期，下拉也不应请求 Git 摘要；
+        // workspaceGitSummaryUpdatedAtByPath 已去 @Published 且 SessionStore 不再转发 Git 变更，
+        // 写入该时间戳不会触发 SwiftUI 视图重建或取消下拉手势。
         store.workspaceGitSummaryUpdatedAtByPath[workspacePath] = .distantPast
-        // Store 的发布会更新 refreshable 环境。必须先等视图提交，避免刚发出的
-        // UIKit action 被尚未提交的旧视图更新取消，连会话请求都未开始就退出。
-        try await waitForRefreshUI("SwiftUI 未提交过期的 Git 摘要状态") {
-            viewObservation.gitSummaryUpdatedAt == .distantPast
-        }
         client.publish(SessionsPage(sessions: [refreshedSession, initialSession]))
         let refreshControl = try XCTUnwrap(findRefreshControl(in: host.view))
         try triggerPullRefresh(refreshControl)
@@ -324,16 +821,17 @@ final class WorkspacePullRefreshTests: XCTestCase {
         }
         XCTAssertEqual(
             gitProbe.requestCount,
-            gitRequestCountBeforePull,
-            "下拉不得请求工作区 Git 摘要：每个仓库都要在 Mac 上启动一组 git 子进程"
+            0,
+            "D5：下拉不得请求工作区 Git 摘要"
         )
 
         let foregroundCatalogGate = PullRefreshRequestGate()
-        gitProbe.phase = "foreground-fresh"
-        catalogProbe.phase = "foreground-fresh"
+        gitProbe.phase = "foreground-expired"
+        catalogProbe.phase = "foreground-expired"
         defer { foregroundCatalogGate.release() }
         let foregroundProject = AgentProject(id: project.id, name: "foreground-catalog", path: project.path)
         client.holdNextProjects(with: foregroundCatalogGate, returning: [foregroundProject])
+        store.workspaceGitSummaryUpdatedAtByPath[workspacePath] = .distantPast
         appStore.suspendCredentialsForBackground()
         XCTAssertTrue(appStore.isCredentialMemorySuspended)
         try await waitForRefreshUI("SwiftUI 未观察到后台凭据挂起") {
@@ -344,45 +842,17 @@ final class WorkspacePullRefreshTests: XCTestCase {
         try await waitForRefreshUI("恢复前台未触发目录同步") {
             foregroundCatalogGate.hasStarted
         }
-        // 紧邻响应放行设置时间，前面的 UI 调度耗时不能把这一轮的 TTL 耗尽。
-        store.workspaceGitSummaryUpdatedAtByPath[workspacePath] = Date()
         foregroundCatalogGate.release()
-        // projects 发布后 catalog 仍可能在调度 Git 子任务。必须等完整调用结束，
-        // 再改变 TTL 或取消页面任务，否则本用例会人为制造一次合法的取消后重试。
-        try await waitForRefreshUI("恢复前台目录及 Git TTL 检查未结束") {
+        try await waitForRefreshUI("恢复前台目录同步未结束") {
             foregroundCatalogGate.hasCompleted && store.projects == [foregroundProject]
                 && viewObservation.isSuspended == false
-                && catalogProbe.hasCompleted("foreground-fresh")
+                && catalogProbe.hasCompleted("foreground-expired")
         }
         XCTAssertEqual(
             gitProbe.requestCount,
-            gitRequestCountBeforePull,
-            "恢复前台的普通 catalog task 应命中 Git TTL"
+            0,
+            "D5：即使 TTL 已过期，前台恢复目录同步也不再批量请求工作区 Git 摘要：\(gitProbe.trace)"
         )
-
-        let expiredCatalogGate = PullRefreshRequestGate()
-        gitProbe.phase = "foreground-expired"
-        catalogProbe.phase = "foreground-expired"
-        defer { expiredCatalogGate.release() }
-        client.holdNextProjects(with: expiredCatalogGate, returning: [project])
-        store.workspaceGitSummaryUpdatedAtByPath[workspacePath] = .distantPast
-        appStore.suspendCredentialsForBackground()
-        try await waitForRefreshUI("SwiftUI 未观察到第二次凭据挂起") {
-            viewObservation.isSuspended == true
-        }
-        try await appStore.restoreCredentialsForForeground()
-        try await waitForRefreshUI("TTL 过期后的前台恢复未请求目录") {
-            expiredCatalogGate.hasStarted
-        }
-        expiredCatalogGate.release()
-        try await waitForRefreshUI("TTL 过期后的前台恢复未更新 Git 摘要") {
-            expiredCatalogGate.hasCompleted && store.projects == [project]
-                && catalogProbe.hasCompleted("foreground-expired")
-                && gitProbe.requestCount > gitRequestCountBeforePull
-                && store.refreshingWorkspaceGitSummaryPaths.isEmpty
-                && store.workspaceGitSummaryUpdatedAtByPath[workspacePath] != .distantPast
-        }
-        XCTAssertEqual(gitProbe.requestCount, gitRequestCountBeforePull + 1, "TTL 过期前台恢复：\(gitProbe.trace)")
     }
 
 }
@@ -505,6 +975,8 @@ private final class PullRefreshClient: SessionStoreAPIClient {
     private let lock = NSLock()
     private var projectsCallCountStorage = 0
     private var sessionPageCallCountStorage = 0
+    private var runtimeChannelProbeCallCountStorage = 0
+    private var failingRuntimeChannelProvidersStorage: Set<String> = []
     private var nextSessionGate: PullRefreshRequestGate?
     private var nextProjectsGate: PullRefreshRequestGate?
     // 首屏期间 Store 会经由 bootstrap、fastIndexed 和 authoritative 等多条路径请求会话，
@@ -518,6 +990,10 @@ private final class PullRefreshClient: SessionStoreAPIClient {
 
     var sessionPageCallCount: Int {
         lock.withLock { sessionPageCallCountStorage }
+    }
+
+    var runtimeChannelProbeCallCount: Int {
+        lock.withLock { runtimeChannelProbeCallCountStorage }
     }
 
     init(
@@ -548,8 +1024,19 @@ private final class PullRefreshClient: SessionStoreAPIClient {
         }
     }
 
+    func setFailingRuntimeChannelProviders(_ providers: Set<String>) {
+        lock.withLock { failingRuntimeChannelProvidersStorage = providers }
+    }
+
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
-        runtimeProvider == "codex" || runtimeProvider == "claude"
+        let shouldFail = lock.withLock {
+            runtimeChannelProbeCallCountStorage += 1
+            return failingRuntimeChannelProvidersStorage.contains(runtimeProvider)
+        }
+        if shouldFail {
+            throw URLError(.cannotConnectToHost)
+        }
+        return runtimeProvider == "codex" || runtimeProvider == "claude"
     }
 
     func projects() async throws -> [AgentProject] {

@@ -955,6 +955,38 @@ final class ThemeStoreTests: XCTestCase {
         let resetReloadedStore = ThemeStore(defaults: defaults)
         XCTAssertEqual(resetReloadedStore.interfaceStyle, .glass)
     }
+
+    func testPresetThemeTokensConformToEquatableAndReuseConstantValues() {
+        let store = ThemeStore(defaults: defaults)
+        var resolvedAll: [ThemeTokens] = []
+
+        for preset in ThemePreset.allCases {
+            store.mode = .system
+            store.preset = preset
+
+            let lightFirst = store.tokens(for: .light)
+            let lightSecond = store.tokens(for: .light)
+            let darkFirst = store.tokens(for: .dark)
+            let darkSecond = store.tokens(for: .dark)
+
+            XCTAssertEqual(lightFirst, lightSecond)
+            XCTAssertEqual(darkFirst, darkSecond)
+            XCTAssertNotEqual(lightFirst, darkFirst)
+
+            store.mode = .light
+            XCTAssertEqual(store.alwaysDarkTokens, darkFirst)
+
+            resolvedAll.append(lightFirst)
+            resolvedAll.append(darkFirst)
+        }
+
+        XCTAssertEqual(resolvedAll.count, ThemePreset.allCases.count * 2)
+        for lhsIndex in resolvedAll.indices {
+            for rhsIndex in resolvedAll.indices where lhsIndex < rhsIndex {
+                XCTAssertNotEqual(resolvedAll[lhsIndex], resolvedAll[rhsIndex])
+            }
+        }
+    }
 }
 
 @MainActor

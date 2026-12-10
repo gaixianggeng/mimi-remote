@@ -713,13 +713,97 @@ struct NavigationInteractivePopEnabler: UIViewControllerRepresentable {
     }
 }
 
-extension UnifiedWorkbenchShell {
-    /// 外接键盘快捷键（#828）：⌘O / ⌘F 跳转，⌘1～9 侧栏前 9 条，⌘N 新建，⌘. 停止，⌘[ / ⌘] 前后会话。
-    func keyboardCommandActions(layout: WorkbenchLayout) -> WorkbenchCommandActions {
-        let sidebarShortcuts = sidebarMonitorSections(now: Date())
+/// 紧凑底栏选中 Tab 的非发布持久化盒子：
+/// 仅在启动恢复时读一次，切 Tab 时静默写回 `UserDefaults`，不再通过 `@SceneStorage`
+/// 驱动第二轮 `UnifiedWorkbenchShell.body` 全树失效。
+@MainActor
+final class CompactSelectedTabPersistenceBox {
+    nonisolated static let defaultStorageKey = "workbench.compactSelectedTab.v1"
+
+    private let defaults: UserDefaults
+    private let storageKey: String
+    private var cachedRawValue: String?
+    private var hasLoaded = false
+
+    init(
+        defaults: UserDefaults = .standard,
+        storageKey: String = defaultStorageKey
+    ) {
+        self.defaults = defaults
+        self.storageKey = storageKey
+    }
+
+    func restoredTab(legacyRawValue: String? = nil) -> CompactWorkbenchTab? {
+        if !hasLoaded {
+            if let stored = defaults.string(forKey: storageKey),
+               let storedTab = CompactWorkbenchTab(rawValue: stored) {
+                cachedRawValue = storedTab.rawValue
+            } else if let legacyRawValue,
+                      let legacyTab = CompactWorkbenchTab(rawValue: legacyRawValue) {
+                // 升级后首启一次性迁移旧版 @SceneStorage 值到 UserDefaults；后续切换只写 UserDefaults。
+                cachedRawValue = legacyTab.rawValue
+                defaults.set(legacyTab.rawValue, forKey: storageKey)
+            } else {
+                cachedRawValue = nil
+            }
+            hasLoaded = true
+        }
+        guard let cachedRawValue, !cachedRawValue.isEmpty else {
+            return nil
+        }
+        return CompactWorkbenchTab(rawValue: cachedRawValue)
+    }
+
+    func record(_ tab: CompactWorkbenchTab) {
+        let rawValue = tab.rawValue
+        if hasLoaded, cachedRawValue == rawValue {
+            return
+        }
+        cachedRawValue = rawValue
+        hasLoaded = true
+        defaults.set(rawValue, forKey: storageKey)
+    }
+}
+
+/// 紧凑导航（iPhone 与窄分栏）没有侧栏；跳过侧栏快捷键排序与侧栏生命周期全量映射，
+/// 避免每次切 Tab 在主线程白跑全库排序与整数组 `Equatable` 比对。
+enum WorkbenchShellSidebarComputationPolicy {
+    static func shouldComputeSidebarData(usesCompactNavigation: Bool) -> Bool {
+        !usesCompactNavigation
+    }
+
+    static func sidebarShortcuts(
+        usesCompactNavigation: Bool,
+        monitorSections: () -> [SessionSidebarSection]
+    ) -> [WorkbenchCommandActions.SidebarShortcut] {
+        guard shouldComputeSidebarData(usesCompactNavigation: usesCompactNavigation) else {
+            return []
+        }
+        return monitorSections()
             .flatMap(\.sessions)
             .prefix(9)
             .map { WorkbenchCommandActions.SidebarShortcut(id: $0.id, title: $0.title) }
+    }
+
+    static func sidebarLifecycleObservations(
+        usesCompactNavigation: Bool,
+        makeObservations: () -> [SessionLifecycleObservation]
+    ) -> [SessionLifecycleObservation] {
+        guard shouldComputeSidebarData(usesCompactNavigation: usesCompactNavigation) else {
+            return []
+        }
+        return makeObservations()
+    }
+}
+
+extension UnifiedWorkbenchShell {
+    /// 外接键盘快捷键（#828）：⌘O / ⌘F 跳转，⌘1～9 侧栏前 9 条，⌘N 新建，⌘. 停止，⌘[ / ⌘] 前后会话。
+    func keyboardCommandActions(layout: WorkbenchLayout) -> WorkbenchCommandActions {
+        let sidebarShortcuts = WorkbenchShellSidebarComputationPolicy.sidebarShortcuts(
+            usesCompactNavigation: layout.usesCompactNavigation
+        ) {
+            sidebarMonitorSections(now: Date())
+        }
         let visibleID = navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation)
         let canStop = sessionStore.selectedSession.map { session in
             session.id == visibleID && session.isRunning && session.activeTurnID != nil
@@ -727,7 +811,7 @@ extension UnifiedWorkbenchShell {
         } ?? false
         let stopCurrentReply: (() -> Void)? = canStop ? { sessionStore.interruptSelectedTurn() } : nil
         return WorkbenchCommandActions(
-            sidebarShortcuts: Array(sidebarShortcuts),
+            sidebarShortcuts: sidebarShortcuts,
             openJumpPanel: { isSessionJumpPanelPresented = true },
             openSession: { open(.session($0), source: .sessions, layout: layout) },
             newSession: { presentSheet(.newSession) },
@@ -822,10 +906,7 @@ extension UnifiedWorkbenchShell {
             restorationRoute = commit.state.route
         }
         if layout.usesPhoneIntegratedBottomChrome {
-            let tabRawValue = commit.state.compactSelectedTab.rawValue
-            if storedCompactSelectedTabRawValue != tabRawValue {
-                storedCompactSelectedTabRawValue = tabRawValue
-            }
+            compactSelectedTabStorage.record(commit.state.compactSelectedTab)
         }
 
         switch commit.effect {

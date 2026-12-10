@@ -1,6 +1,20 @@
 import Foundation
 
 extension AppStore {
+    var hasVerifiedActiveTailcatRoute: Bool {
+        guard connectionStatus.isConnected, isTailcatExperimentModeEnabled, activeConnectionRoute == .tailcat,
+              let endpoint = tailcatExperimentEndpoint, activeRouteEndpoint == endpoint,
+              let verifiedTailcatRoute else { return false }
+        return verifiedTailcatRoute.generation == connectionGeneration
+            && verifiedTailcatRoute.credential == authenticatedCredentialFingerprint
+    }
+
+    func rememberVerifiedTailcatRoute() {
+        guard activeConnectionRoute == .tailcat, let credential = authenticatedCredentialFingerprint else { return }
+        // 进后台会清空内存凭据。回前台比对恢复后的凭据，同时拒绝已切换的主机或路由。
+        verifiedTailcatRoute = (connectionGeneration, credential)
+    }
+
     static func defaultConnectionRouteProbe(
         endpoint: String,
         token: String,
@@ -251,5 +265,11 @@ struct ConnectionProbeScope: Equatable {
 
     @MainActor func canVerify(_ store: AppStore) -> Bool {
         self == Self(store) && !store.isCredentialMemorySuspended && store.connectionTermination == nil
+    }
+
+    @MainActor func canVerifyAfterRouteChange(_ store: AppStore) -> Bool {
+        let current = Self(store)
+        return host == current.host && credentialGeneration == current.credentialGeneration
+            && tokenFingerprint == current.tokenFingerprint && current.canVerify(store)
     }
 }

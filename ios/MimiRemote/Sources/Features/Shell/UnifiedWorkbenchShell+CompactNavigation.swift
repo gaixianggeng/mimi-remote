@@ -20,6 +20,8 @@ extension UnifiedWorkbenchShell {
             isIOS26OrLater: isIOS26OrLater
         )
         let usesTabletBottomTabBar = UIDevice.current.userInterfaceIdiom == .pad && !hasSystemBottomTabBar
+        let tabletTabBarDrop = usesTabletBottomTabBar
+            ? WorkbenchPageLayout.compactTabletTabBarDrop(bottomSafeAreaInset: bottomSafeAreaInset) : nil
         // iPad 独立底栏用 safeAreaInset 留位，列表和浮动操作已拿到缩短后的内容区域。
         let bottomChromeClearance = hasSystemBottomTabBar
             ? WorkbenchPageLayout.compactBottomChromeClearance(
@@ -32,10 +34,14 @@ extension UnifiedWorkbenchShell {
             tokens: tokens,
             bottomContentMargin: bottomChromeClearance,
             hasSystemBottomTabBar: hasSystemBottomTabBar,
-            usesTabletBottomTabBar: usesTabletBottomTabBar
+            tabletTabBarDrop: tabletTabBarDrop
         )
         // 原生 Tab 保留系统交互；iOS 18–25 的 Tab 栏材质必须挂在 TabView 内部的根视图上才生效
         // （见 compactTabRoot / settingsPage），避免工作区嵌套横向分页时系统把 Tab 栏保持透明（#1108）。
+        .environment(
+            \.workspaceSessionFabInsets,
+            WorkspaceSessionFabMetrics.overlayInsets(tabletTabBarDrop: tabletTabBarDrop)
+        )
         .environment(\.workbenchBottomChromeClearance, bottomChromeClearance)
         .environment(\.workbenchHasCompactTabBar, true)
         .environment(\.workbenchHasBottomTabBar, hasSystemBottomTabBar)
@@ -51,7 +57,7 @@ extension UnifiedWorkbenchShell {
         tokens: ThemeTokens,
         bottomContentMargin: CGFloat,
         hasSystemBottomTabBar: Bool,
-        usesTabletBottomTabBar: Bool
+        tabletTabBarDrop: CGFloat?
     ) -> some View {
         let usesIndependentStacks = WorkbenchPageLayout.usesIndependentCompactNavigationStacks(
             hasBottomTabBar: hasSystemBottomTabBar
@@ -64,7 +70,7 @@ extension UnifiedWorkbenchShell {
                 tokens: tokens,
                 bottomContentMargin: bottomContentMargin,
                 usesIndependentStacks: usesIndependentStacks,
-                usesTabletBottomTabBar: usesTabletBottomTabBar
+                tabletTabBarDrop: tabletTabBarDrop
             )
         } else {
             // iPad 的会话详情从外层栈推入，转场时覆盖整个标签容器。
@@ -79,7 +85,7 @@ extension UnifiedWorkbenchShell {
                     tokens: tokens,
                     bottomContentMargin: bottomContentMargin,
                     usesIndependentStacks: false,
-                    usesTabletBottomTabBar: usesTabletBottomTabBar
+                    tabletTabBarDrop: tabletTabBarDrop
                 )
                 .navigationDestination(for: AppDestination.self) { destination in
                     compactDestination(
@@ -98,8 +104,9 @@ extension UnifiedWorkbenchShell {
         tokens: ThemeTokens,
         bottomContentMargin: CGFloat,
         usesIndependentStacks: Bool,
-        usesTabletBottomTabBar: Bool
+        tabletTabBarDrop: CGFloat?
     ) -> some View {
+        let usesTabletBottomTabBar = tabletTabBarDrop != nil
         let selection = compactTabBinding(layout: layout)
         return TabView(selection: selection) {
             compactTabRoot(
@@ -141,12 +148,12 @@ extension UnifiedWorkbenchShell {
         // 旧版 iPadOS 在窗口进入 compact size class 后会恢复系统底栏，重建控制器以重置隐藏状态。
         .id(usesTabletBottomTabBar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if usesTabletBottomTabBar && isOnCompactTabRoot {
+            if let tabletTabBarDrop, isOnCompactTabRoot {
                 CompactTabletTabBar(selection: selection, tint: tokens.accent)
                     .frame(maxWidth: 380)
                     .frame(height: WorkbenchPageLayout.compactTabBarVisualHeight)
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
+                    .padding(.bottom, -tabletTabBarDrop)
             }
         }
         .phoneTabBarMinimization(
@@ -275,6 +282,16 @@ private struct CompactTabletTopBarHider: UIViewControllerRepresentable {
             hideTopBar()
         }
 
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            hideTopBar()
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            hideTopBar()
+        }
+
         func hideTopBar() {
             guard let tabs = tabBarController, !tabs.isTabBarHidden else { return }
             tabs.setTabBarHidden(true, animated: false)
@@ -284,13 +301,14 @@ private struct CompactTabletTopBarHider: UIViewControllerRepresentable {
 
 private extension View {
     func hidesSystemWorkbenchTabBar(_ hidesTabBar: Bool) -> some View {
-        background {
-            if hidesTabBar {
-                CompactTabletTopBarHider()
-                    .frame(width: 0, height: 0)
-                    .accessibilityHidden(true)
+        toolbar(hidesTabBar ? .hidden : .automatic, for: .tabBar)
+            .background {
+                if hidesTabBar {
+                    CompactTabletTopBarHider()
+                        .frame(width: 0, height: 0)
+                        .accessibilityHidden(true)
+                }
             }
-        }
     }
 
     @ViewBuilder
@@ -379,7 +397,9 @@ struct SessionBottomTabBarModifier: ViewModifier {
                 }
                 .onDisappear { isKeyboardVisible = false }
         } else {
-            content.toolbar(shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
+            content
+                .environment(\.phoneConversationDetailIsActive, isActiveDetail)
+                .toolbar(shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
         }
     }
 }

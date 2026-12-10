@@ -6,13 +6,13 @@
 
 验证 iPad 不安装 Tailscale 客户端时，Mimi Remote 能否仅通过 Tailcat 连接 Mac 上的 `agentd`，并保持现有 HTTP、WebSocket、认证和大文件传输能力。
 
-当前固定使用 Tailcat `v0.7.0`。Tailcat 不使用 Tailscale 控制平面，但仍使用 Tailscale 的网络库和 DERP 中继。未配置自定义中继时，使用上游常量 `DefaultDERPMapURL`（`https://tailcat.dev/derpmap.json`），即 Tailcat 项目提供、由 Tailscale 运营的免费限速公共中继；Mimi Remote 不运营该中继。
+当前固定使用 Tailcat `v0.8.0`。Tailcat 不使用 Tailscale 控制平面，但仍使用 Tailscale 的网络库和 DERP 中继。未配置自定义中继时，使用上游常量 `DefaultDERPMapURL`（`https://tailcat.dev/derpmap.json`），即 Tailcat 项目提供、由 Tailscale 运营的免费限速公共中继；Mimi Remote 不运营该中继。
 
 ## 方案
 
 Mac 运行一个独立的 Tailcat sidecar。sidecar 只接受已经扫码配对的设备公钥，并且只把远端 `8787` 端口转发到本机 `127.0.0.1:8787`。sidecar 启停失败不会让 `agentd` 或现有 Tailscale 会话退出。
 
-iPad App 内嵌 Tailcat Go 客户端。客户端在本机打开一个随机 loopback 端口，Mimi Remote 的现有 HTTP 和 WebSocket 客户端只连接这个本地端口。每次连接都先经 DERP 发现对端并完成初始握手，再在网络允许时切换为点对点直连，否则继续经中继转发。随后直连也会产生初始连接阶段的网络元数据。流程以 [Tailcat v0.7.0 上游说明](https://github.com/tailscale/tailcat/blob/v0.7.0/README.md#connection-flow)为准。
+iPad App 内嵌 Tailcat Go 客户端。客户端在本机打开一个随机 loopback 端口，Mimi Remote 的现有 HTTP 和 WebSocket 客户端只连接这个本地端口。每次连接都先经 DERP 发现对端并完成初始握手，再在网络允许时切换为点对点直连，否则继续经中继转发。随后直连也会产生初始连接阶段的网络元数据。流程以 [Tailcat v0.8.0 上游说明](https://github.com/tailscale/tailcat/blob/v0.8.0/README.md#connection-flow)为准。
 
 回到前台时先检查已有隧道，健康时保留本地端口；一次短暂拨号或探测失败会先再次确认，持续失败才重建引擎。恢复只重试尚未发送业务字节的连接，不重放消息。切换电脑时，同一设备身份的旧引擎必须先关闭，再启动候选引擎；候选验证失败后串行恢复原线路。
 
@@ -272,7 +272,7 @@ iPhone 或 iPad 上，“连接诊断”页显示最近的连接失败，“复�
 
 ## 风险与优化
 
-- Tailcat `v0.7.0` 未承诺 API 或连接地址格式稳定。升级前必须重新构建和回归。
+- Tailcat `v0.8.0` 未承诺 API 或连接地址格式稳定。升级前必须重新构建和回归。
 - Tailcat `v0.6.0` 起地址默认携带 WireGuard 预共享密钥（PSK），且 `Server.Start` 每次启动都会生成新的 PSK。
   稳定服务和短期配对服务都显式关闭 PSK：已配对 iPad 持有的是无 PSK 地址，`v0.5.0` 客户端解析地址时会
   静默忽略 PSK 字段并在握手阶段超时。以后启用 PSK 必须同时满足三点：身份文件恢复原 PSK、iOS 设置最低

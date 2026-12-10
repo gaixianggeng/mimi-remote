@@ -212,6 +212,7 @@ actor CodexAppServerSessionRuntime {
     /// 丢弃配置的次数。Bundle 用它判断共享快照是否还有效：daemon 重载可能只让其中一个
     /// Runtime 断线，而能力判断读的是同一份 channels，所以任一端失效都要让另一个也重读。
     private(set) var configInvalidationSequence: UInt64 = 0
+    private(set) var isRetired = false
     var connection: CodexAppServerConnection?
     var connectionAttempt: CodexAppServerConnectionAttempt?
     var connectionAttemptWaiters: [UUID: CheckedContinuation<CodexAppServerPreparedConnection, Error>] = [:]
@@ -481,6 +482,9 @@ actor CodexAppServerSessionRuntime {
     /// 主机切换结束或候选验证失败时显式释放连接和 pump。
     /// 不能只依赖 deinit，否则短时间内可能同时残留多条业务 WebSocket。
     func shutdownForHostSwitch() async {
+        guard !isRetired else { return }
+        isRetired = true
+        invalidateConfigSnapshot()
         threadPermissionUpdateTasks.values.forEach { $0.task.cancel() }
         threadPermissionUpdateTasks.removeAll()
         await cancelConnectionAttempt()
@@ -590,11 +594,18 @@ actor CodexAppServerSessionRuntime {
         let useIndex = runtimeProvider == "codex" && !stateDBOnlyListUnavailable
             && !threadListScanCursors.contains(.init(cwd: nil, cursor: cursor))
         var page: SessionsPage
+        let globalBaseContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            workspaceID: WorkspaceSwipeSignpost.rpcContext?.workspaceID ?? "",
+            runtime: runtimeProvider,
+            mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background
+        )
         do {
-            let result = try await sendControlledGlobalThreadList(
-                builder.controlledGlobalThreadList(limit: limit, cursor: cursor, useStateDBOnly: useIndex),
-                cursor: cursor
-            )
+            let result = try await WorkspaceSwipeSignpost.$rpcContext.withValue(globalBaseContext) {
+                try await sendControlledGlobalThreadList(
+                    builder.controlledGlobalThreadList(limit: limit, cursor: cursor, useStateDBOnly: useIndex),
+                    cursor: cursor
+                )
+            }
             page = threadListPage(from: result, projects: projects, fallbackProject: nil)
             if !useIndex { rememberThreadListScanCursor(page, cwd: nil) }
             globalListVerifiedMissingSessionIDs.subtract(page.sessions.map(\.id))
@@ -607,10 +618,14 @@ actor CodexAppServerSessionRuntime {
             // 没有已知缺口的带游标空页直接续读；完整空首屏或已知缺口才确认历史。
             let needsEmptyPageVerification = cursor == nil && page.sessions.isEmpty && !page.hasMore
             if useIndex, needsEmptyPageVerification || !repairCandidates.isEmpty {
-                let scanned = try await sendControlledGlobalThreadList(
-                    builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
-                    cursor: cursor
-                )
+                var verifyContext = globalBaseContext
+                verifyContext.attemptKind = .fallbackScan
+                let scanned = try await WorkspaceSwipeSignpost.$rpcContext.withValue(verifyContext) {
+                    try await sendControlledGlobalThreadList(
+                        builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
+                        cursor: cursor
+                    )
+                }
                 page = threadListPage(from: scanned, projects: projects, fallbackProject: nil)
                 rememberThreadListScanCursor(page, cwd: nil)
                 globalListVerifiedMissingSessionIDs.formUnion(repairCandidates.intersection(
@@ -620,10 +635,14 @@ actor CodexAppServerSessionRuntime {
         } catch {
             guard useIndex, shouldFallbackFromStateDBOnlyList(error) else { throw error }
             stateDBOnlyListUnavailable = true
-            let result = try await sendControlledGlobalThreadList(
-                builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
-                cursor: cursor
-            )
+            var fallbackContext = globalBaseContext
+            fallbackContext.attemptKind = .fallbackScan
+            let result = try await WorkspaceSwipeSignpost.$rpcContext.withValue(fallbackContext) {
+                try await sendControlledGlobalThreadList(
+                    builder.controlledGlobalThreadList(limit: limit, cursor: cursor),
+                    cursor: cursor
+                )
+            }
             page = threadListPage(from: result, projects: projects, fallbackProject: nil)
             rememberThreadListScanCursor(page, cwd: nil)
         }
@@ -698,10 +717,17 @@ actor CodexAppServerSessionRuntime {
             try Task.checkCancellation()
             do {
                 // 同页 token 绑定签发连接。直接发一次，避免断线重连时再次发送旧 token。
-                let retried = try await searchConnection.send(
-                    builder.searchThreadListGlobally(query: searchTerm, limit: limit, cursor: retryToken),
-                    timeout: longRunningRequestTimeout
+                let retrySearchContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    runtime: runtimeProvider,
+                    mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                    isRetry: true
                 )
+                let retried = try await WorkspaceSwipeSignpost.$rpcContext.withValue(retrySearchContext) {
+                    try await searchConnection.send(
+                        builder.searchThreadListGlobally(query: searchTerm, limit: limit, cursor: retryToken),
+                        timeout: longRunningRequestTimeout
+                    )
+                }
                 try Task.checkCancellation()
                 page = threadListPage(from: retried, projects: projects, fallbackProject: nil)
                 disposition = SessionListMeta.resolvedDisposition(from: page.listMeta, isControlledGlobal: true)
@@ -1416,7 +1442,8 @@ actor CodexAppServerSessionRuntime {
             loadMode: .full,
             projects: config.projects,
             canHydrateTurnItems: runtimeSupportsMethod("thread/items/list", in: config),
-            canRefreshThreadMetadata: runtimeSupportsMethod("thread/read", in: config),
+            canRefreshThreadMetadata: contextsBySessionID[sessionID] == nil
+                && runtimeSupportsMethod("thread/read", in: config),
             recoveringInterruptedTurnID: nil
         )
     }
@@ -1436,11 +1463,16 @@ actor CodexAppServerSessionRuntime {
         let supportsThreadRead = canRefreshThreadMetadata ?? true
         let needsUncachedMetadata = contextsBySessionID[sessionID] == nil
         let wantsOpportunisticAgyRefresh = cursor == nil && runtimeProvider == "agy"
+        // Codex 非共享外部占锁会话打开首屏时补一次轻量 thread/read，向网关登记只读 rollout 活跃度监听。
+        let wantsCodexExternalHoldRefresh = cursor == nil
+            && runtimeProvider == "codex"
+            && contextsBySessionID[sessionID]?.session.writerHeldElsewhere == true
         let threadMetadata = try await threadMetadataForHistoryPage(
             sessionID: sessionID,
             builder: builder,
             projects: projects,
-            shouldRefresh: supportsThreadRead && (needsUncachedMetadata || wantsOpportunisticAgyRefresh),
+            shouldRefresh: supportsThreadRead
+                && (needsUncachedMetadata || wantsOpportunisticAgyRefresh || wantsCodexExternalHoldRefresh),
             allowDegradedFallback: !needsUncachedMetadata
         )
         var thread = threadMetadata ?? historyThreadShell(sessionID: sessionID, projects: projects)
@@ -1477,6 +1509,23 @@ actor CodexAppServerSessionRuntime {
             thread["canAcceptDirectInput"] = cachedThread["canAcceptDirectInput"]
             thread["claudeOwner"] = cachedThread["claudeOwner"]
             thread["cwdMissing"] = cachedThread["cwdMissing"]
+            thread["externalActivity"] = cachedThread["externalActivity"]
+            thread["transcriptRevision"] = cachedThread["transcriptRevision"]
+            thread["transcriptUpdatedAt"] = cachedThread["transcriptUpdatedAt"]
+        } else if runtimeProvider == "codex" {
+            let cachedThread = historyThreadShell(sessionID: sessionID, projects: projects)
+            if thread["writerHeldElsewhere"] == nil {
+                thread["writerHeldElsewhere"] = cachedThread["writerHeldElsewhere"]
+            }
+            if thread["externalActivity"] == nil {
+                thread["externalActivity"] = cachedThread["externalActivity"]
+            }
+            if thread["transcriptRevision"] == nil {
+                thread["transcriptRevision"] = cachedThread["transcriptRevision"]
+            }
+            if thread["transcriptUpdatedAt"] == nil {
+                thread["transcriptUpdatedAt"] = cachedThread["transcriptUpdatedAt"]
+            }
         }
         let validatedPage = try Self.validatedHistoryTurnsPage(object)
         let rawTurns = validatedPage.turns
@@ -1878,6 +1927,10 @@ actor CodexAppServerSessionRuntime {
                 // 再推送整条会话时会把提示清掉，直到下一次权威快照才恢复。
                 "canAcceptDirectInput": cached.canAcceptDirectInput.map { .bool($0) } ?? .null,
                 "cwdMissing": cached.cwdMissing.map { .bool($0) } ?? .null,
+                "writerHeldElsewhere": cached.writerHeldElsewhere.map { .bool($0) } ?? .null,
+                "externalActivity": cached.externalSyncState?.activity.map { .string($0.rawValue) } ?? .null,
+                "transcriptRevision": cached.externalSyncState?.transcriptRevision.map { .string($0) } ?? .null,
+                "transcriptUpdatedAt": cached.externalSyncState?.transcriptUpdatedAt.map { .int(Int64($0.timeIntervalSince1970 * 1_000)) } ?? .null,
                 "claudeOwner": cached.claudeOwner.map { owner in .object([
                     "entrypoint": owner.entrypoint.map { .string($0) } ?? .null,
                     "kind": owner.kind.map { .string($0) } ?? .null,
@@ -1969,15 +2022,21 @@ actor CodexAppServerSessionRuntime {
             if sortKey == "recency_at", shouldFallbackFromRecencySort(error) {
                 // 旧 agentd/Codex 不认识 recency_at 时，本连接只探测一次，之后稳定退回 updated_at。
                 recencySortUnavailable = true
-                return try await threadListPageWithIndexedFallback(
-                    cwd: cwd,
-                    cursor: cursor,
-                    limit: limit,
-                    builder: builder,
-                    projects: projects,
-                    fallbackProject: fallbackProject,
-                    consistency: consistency
+                let fallbackContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    runtime: runtimeProvider,
+                    attemptKind: .recencyFallback
                 )
+                return try await WorkspaceSwipeSignpost.$rpcContext.withValue(fallbackContext) {
+                    try await threadListPageWithIndexedFallback(
+                        cwd: cwd,
+                        cursor: cursor,
+                        limit: limit,
+                        builder: builder,
+                        projects: projects,
+                        fallbackProject: fallbackProject,
+                        consistency: consistency
+                    )
+                }
             }
             guard canUseIndexedList, shouldFallbackFromStateDBOnlyList(error) else {
                 throw error
@@ -2002,16 +2061,22 @@ actor CodexAppServerSessionRuntime {
         projects: [AgentProject],
         fallbackProject: AgentProject
     ) async throws -> SessionsPage {
-        let result = try await sendRecoveringFromStaleInitialization(
-            try builder.threadList(
-                cwd: cwd,
-                limit: limit,
-                cursor: cursor,
-                useStateDBOnly: false,
-                sortKey: preferredThreadListSortKey
-            ),
-            timeout: longRunningRequestTimeout
+        let scanContext = WorkspaceSwipeSignpost.derivedRPCContext(
+            runtime: runtimeProvider,
+            attemptKind: .fallbackScan
         )
+        let result = try await WorkspaceSwipeSignpost.$rpcContext.withValue(scanContext) {
+            try await sendRecoveringFromStaleInitialization(
+                try builder.threadList(
+                    cwd: cwd,
+                    limit: limit,
+                    cursor: cursor,
+                    useStateDBOnly: false,
+                    sortKey: preferredThreadListSortKey
+                ),
+                timeout: longRunningRequestTimeout
+            )
+        }
         let page = threadListPage(from: result, projects: projects, fallbackProject: fallbackProject)
         rememberThreadListScanCursor(page, cwd: cwd)
         return page
@@ -3694,11 +3759,13 @@ actor CodexAppServerSessionRuntime {
     }
 
     func ensureConfig(forceRefresh: Bool = false) async throws -> CodexAppServerConfigResponse {
+        try checkConnectionLifetime()
         if let config, !forceRefresh {
             return config
         }
-        let next = try await configProvider()
-        config = next
+        let generation = configInvalidationSequence
+        let next = try await fetchConfigSnapshot()
+        guard installConfigSnapshot(next, ifGenerationMatches: generation) else { throw CancellationError() }
         return next
     }
 
@@ -3726,6 +3793,15 @@ actor CodexAppServerSessionRuntime {
         let firstConnection = try await ensureConnection()
         try beforeSend(firstConnection)
         do {
+            if request.method == "thread/list" {
+                let runtimeContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                    runtime: runtimeProvider,
+                    mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background
+                )
+                return try await WorkspaceSwipeSignpost.$rpcContext.withValue(runtimeContext) {
+                    try await firstConnection.send(request, timeout: timeout)
+                }
+            }
             return try await firstConnection.send(request, timeout: timeout)
         } catch {
             if let threadID = Self.unauthorizedThreadID(in: request, error: error),
@@ -3734,7 +3810,14 @@ actor CodexAppServerSessionRuntime {
                 let current = try await ensureConnection()
                 try beforeSend(current)
                 do {
-                    return try await current.send(request, timeout: timeout)
+                    let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                        runtime: runtimeProvider,
+                        mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                        attemptKind: .reauth
+                    )
+                    return try await WorkspaceSwipeSignpost.$rpcContext.withValue(reauthContext) {
+                        try await current.send(request, timeout: timeout)
+                    }
                 } catch {
                     await retireCurrentConnectionAfterRecoverableError(current, error: error)
                     throw error
@@ -3744,7 +3827,14 @@ actor CodexAppServerSessionRuntime {
                 let secondConnection = try await ensureConnection()
                 try beforeSend(secondConnection)
                 do {
-                    return try await secondConnection.send(request, timeout: timeout)
+                    let retryContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                        runtime: runtimeProvider,
+                        mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                        attemptKind: .staleInitRetry
+                    )
+                    return try await WorkspaceSwipeSignpost.$rpcContext.withValue(retryContext) {
+                        try await secondConnection.send(request, timeout: timeout)
+                    }
                 } catch {
                     await retireCurrentConnectionAfterRecoverableError(secondConnection, error: error)
                     throw error

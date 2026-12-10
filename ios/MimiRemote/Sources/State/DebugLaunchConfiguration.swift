@@ -15,6 +15,8 @@ struct DebugLaunchConfiguration {
     let seedsQuietSidebarUI: Bool
     // TODO(工作区行样式评审): 只服务 A/B/C 三版对比截图，定稿后删除这两个字段。
     let seedsDenseWorkspaceUI: Bool
+    /// PR-1 工作区横滑离线性能夹具（可控分页响应 + 连续事件流，仅 DEBUG 生效）。
+    let seedsPerfWorkspaceUI: Bool
     let workspaceRowStyle: String?
     let hostPlatformPreview: HostPlatform?
     let endpoint: String?
@@ -116,12 +118,14 @@ struct DebugLaunchConfiguration {
             || boolValue(environment["MIMI_DEBUG_SEED_QUIET_SIDEBAR_UI"])
         let seedsDenseWorkspaceUI = arguments.contains("--debug-seed-dense-workspace-ui")
             || boolValue(environment["MIMI_DEBUG_SEED_DENSE_WORKSPACE_UI"])
+        let seedsPerfWorkspaceUI = arguments.contains("--debug-seed-perf-workspace-ui")
         let hostPlatformPreview = argumentValue(named: "--debug-host-platform", in: arguments)
             .map { HostPlatform(serverValue: $0) }
         return DebugLaunchConfiguration(
             opensWorkbenchWithoutPairing: arguments.contains("--debug-skip-pairing")
                 || boolValue(environment["MIMI_DEBUG_SKIP_PAIRING"])
-                || hostPlatformPreview != nil,
+                || hostPlatformPreview != nil
+                || seedsPerfWorkspaceUI,
             seedsWorkbenchUI: arguments.contains("--debug-seed-ui")
                 || boolValue(environment["MIMI_DEBUG_SEED_UI"])
                 || seedsQueuedTurnsUI
@@ -130,12 +134,14 @@ struct DebugLaunchConfiguration {
                 || seedsQuietSidebarUI
                 || seedsDenseWorkspaceUI,
             seedsStoreScreenshotUI: arguments.contains("--debug-seed-store-ui")
-                || boolValue(environment["MIMI_DEBUG_SEED_STORE_UI"]),
+                || boolValue(environment["MIMI_DEBUG_SEED_STORE_UI"])
+                || seedsPerfWorkspaceUI,
             seedsQueuedTurnsUI: seedsQueuedTurnsUI,
             seedsMCPApprovalUI: seedsMCPApprovalUI,
             seedsHistoryUnreadUI: seedsHistoryUnreadUI,
             seedsQuietSidebarUI: seedsQuietSidebarUI,
             seedsDenseWorkspaceUI: seedsDenseWorkspaceUI,
+            seedsPerfWorkspaceUI: seedsPerfWorkspaceUI,
             workspaceRowStyle: argumentValue(named: "--debug-workspace-row-style", in: arguments)
                 ?? environment["MIMI_DEBUG_WORKSPACE_ROW_STYLE"],
             hostPlatformPreview: hostPlatformPreview,

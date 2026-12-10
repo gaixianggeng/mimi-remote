@@ -175,14 +175,29 @@ export class AgyOverlay {
   private loaded = false;
   private data: OverlayData = { version: 1, sessions: {} };
   private readonly ephemeralWatermarks = new Map<string, OwnTurnTranscriptWatermark | null>();
+  private mutationChain: Promise<void> = Promise.resolve();
   private writeChain: Promise<void> = Promise.resolve();
+  private tmpSeq = 0;
+  private loading: Promise<void> | undefined;
 
-  constructor(private readonly filePath: string) {}
+  constructor(
+    private readonly filePath: string,
+    private readonly readText: (filePath: string) => Promise<string> = (target) => readFile(target, "utf8"),
+  ) {}
 
-  async load(): Promise<void> {
-    if (this.loaded) return;
+  /**
+   * 列表、打开会话与回合预留可能同时冷加载。并发调用共享同一次读取：
+   * 晚到的旧文件镜像不能覆盖已经确认的回合预留（TLA+ AgyOverlayColdLoad）。
+   */
+  load(): Promise<void> {
+    if (this.loaded) return Promise.resolve();
+    this.loading ??= this.readInitial();
+    return this.loading;
+  }
+
+  private async readInitial(): Promise<void> {
     try {
-      const raw = await readFile(this.filePath, "utf8");
+      const raw = await this.readText(this.filePath);
       const parsed = JSON.parse(raw) as Partial<OverlayData>;
       if (parsed && typeof parsed === "object" && parsed.sessions && typeof parsed.sessions === "object") {
         this.data = { version: 1, sessions: { ...parsed.sessions } };
@@ -234,7 +249,7 @@ export class AgyOverlay {
    * 发布回合前预留不可复用的回合序号与尝试 ID（B10）：
    * 即使本次尝试在用户消息落盘前失败，下一次成功尝试也不会复用同一 turnId。
    */
-  async reserveTurnAttempt(
+  reserveTurnAttempt(
     sessionId: string,
     info: {
       minTurnOrdinal: number;
@@ -246,46 +261,48 @@ export class AgyOverlay {
       startedAtMs?: number;
     },
   ): Promise<{ turnId: string; attemptId: string }> {
-    await this.load();
-    const current = this.data.sessions[sessionId] ?? {};
-    const existingMaxOrdinal = maxRecordedTurnOrdinal(sessionId, current);
-    // 未落盘的失败/中断尝试在历史中各自占有一个独立回合位，因此后续外部原生追加回合会占用
-    // `afterPersistedTurnCount + unpersistedCount` 之前的序号；新尝试必须从其后分配，绝不抢占外部回合 ID（B10）。
-    const allAttempts = [...(current.archivedTurnAttempts ?? []), ...(current.turnAttempts ?? [])];
-    const unpersistedCount = allAttempts.filter(
-      (entry) => entry.status !== "completed" && entry.status !== "inProgress" && entry.persisted !== true && Boolean(entry.syntheticTurn),
-    ).length;
-    const minVisibleOrdinal = info.afterPersistedTurnCount + unpersistedCount + 1;
-    const ordinal = Math.max(info.minTurnOrdinal, existingMaxOrdinal + 1, minVisibleOrdinal);
-    const attemptSeq = (current.nextAttemptSeq ?? 0) + 1;
-    const turnId = `${sessionId}:turn:${ordinal}`;
-    const attemptId = `${sessionId}:attempt:${attemptSeq}`;
-    const attempts = [...(current.turnAttempts ?? [])];
-    attempts.push({
-      attemptId,
-      turnId,
-      promptText: info.promptText,
-      ...(info.promptHash ? { promptHash: info.promptHash } : {}),
-      ...(info.promptTruncated !== undefined ? { promptTruncated: info.promptTruncated } : {}),
-      ...(info.clientId ? { clientId: info.clientId } : {}),
-      ...(info.startedAtMs !== undefined ? { startedAtMs: info.startedAtMs } : {}),
-      afterPersistedTurnCount: info.afterPersistedTurnCount,
-      status: "inProgress",
-      createdAt: Math.floor(Date.now() / 1000),
+    return this.enqueueMutation(async () => {
+      await this.load();
+      const current = this.data.sessions[sessionId] ?? {};
+      const existingMaxOrdinal = maxRecordedTurnOrdinal(sessionId, current);
+      // 未落盘的失败/中断尝试在历史中各自占有一个独立回合位，因此后续外部原生追加回合会占用
+      // `afterPersistedTurnCount + unpersistedCount` 之前的序号；新尝试必须从其后分配，绝不抢占外部回合 ID（B10）。
+      const allAttempts = [...(current.archivedTurnAttempts ?? []), ...(current.turnAttempts ?? [])];
+      const unpersistedCount = allAttempts.filter(
+        (entry) => entry.status !== "completed" && entry.status !== "inProgress" && entry.persisted !== true && Boolean(entry.syntheticTurn),
+      ).length;
+      const minVisibleOrdinal = info.afterPersistedTurnCount + unpersistedCount + 1;
+      const ordinal = Math.max(info.minTurnOrdinal, existingMaxOrdinal + 1, minVisibleOrdinal);
+      const attemptSeq = (current.nextAttemptSeq ?? 0) + 1;
+      const turnId = `${sessionId}:turn:${ordinal}`;
+      const attemptId = `${sessionId}:attempt:${attemptSeq}`;
+      const attempts = [...(current.turnAttempts ?? [])];
+      attempts.push({
+        attemptId,
+        turnId,
+        promptText: info.promptText,
+        ...(info.promptHash ? { promptHash: info.promptHash } : {}),
+        ...(info.promptTruncated !== undefined ? { promptTruncated: info.promptTruncated } : {}),
+        ...(info.clientId ? { clientId: info.clientId } : {}),
+        ...(info.startedAtMs !== undefined ? { startedAtMs: info.startedAtMs } : {}),
+        afterPersistedTurnCount: info.afterPersistedTurnCount,
+        status: "inProgress",
+        createdAt: Math.floor(Date.now() / 1000),
+      });
+      const pruned = pruneTurnAttempts(current.archivedTurnAttempts, attempts);
+      this.data.sessions[sessionId] = {
+        ...current,
+        nextTurnOrdinal: ordinal,
+        nextAttemptSeq: attemptSeq,
+        ...(pruned.archived ? { archivedTurnAttempts: pruned.archived } : {}),
+        turnAttempts: pruned.active,
+      };
+      await this.persist();
+      return { turnId, attemptId };
     });
-    const pruned = pruneTurnAttempts(current.archivedTurnAttempts, attempts);
-    this.data.sessions[sessionId] = {
-      ...current,
-      nextTurnOrdinal: ordinal,
-      nextAttemptSeq: attemptSeq,
-      ...(pruned.archived ? { archivedTurnAttempts: pruned.archived } : {}),
-      turnAttempts: pruned.active,
-    };
-    await this.persist();
-    return { turnId, attemptId };
   }
 
-  async recordSession(
+  recordSession(
     sessionId: string,
     patch: {
       cwd?: string;
@@ -315,7 +332,8 @@ export class AgyOverlay {
       ownTurnWatermark?: OwnTurnTranscriptWatermark | null;
     },
   ): Promise<void> {
-    await this.load();
+    return this.enqueueMutation(async () => {
+      await this.load();
     const current = this.data.sessions[sessionId] ?? {};
     let turnOutcomes = current.turnOutcomes;
     if (patch.turnOutcome) {
@@ -435,26 +453,36 @@ export class AgyOverlay {
         this.ephemeralWatermarks.delete(sessionId);
       }
     }
-    this.data.sessions[sessionId] = next;
-    await this.persist();
+      this.data.sessions[sessionId] = next;
+      await this.persist();
+    });
   }
 
   async setCustomTitle(sessionId: string, title: string): Promise<void> {
     await this.recordSession(sessionId, { customTitle: title });
   }
 
-  flush(): Promise<void> {
-    return this.writeChain;
+  async flush(): Promise<void> {
+    await this.mutationChain;
+    await this.writeChain;
+  }
+
+  private enqueueMutation<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.mutationChain.catch(() => {}).then(fn);
+    this.mutationChain = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   private persist(): Promise<void> {
     const snapshot = JSON.stringify(this.data, null, 2);
-    this.writeChain = this.writeChain.then(async () => {
+    const seq = ++this.tmpSeq;
+    const run = this.writeChain.catch(() => {}).then(async () => {
       await mkdir(path.dirname(this.filePath), { recursive: true });
-      const tmp = `${this.filePath}.tmp.${process.pid}`;
+      const tmp = `${this.filePath}.tmp.${process.pid}.${seq}`;
       await writeFile(tmp, snapshot, "utf8");
       await rename(tmp, this.filePath);
     });
-    return this.writeChain;
+    this.writeChain = run.then(() => undefined, () => undefined);
+    return run;
   }
 }

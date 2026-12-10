@@ -332,6 +332,52 @@ describe("mimi-agy-adapter end-to-end runtime", () => {
     }
   });
 
+  test.each(["same-account alignment", "suspension recheck"] as const)(
+    "session metadata applies across %s only if its client generation is still valid",
+    async (transition) => {
+      const paused = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const world = new FakeAgyWorld({
+        sessionNewMeta: async () => {
+          paused.resolve();
+          await release.promise;
+          return { antigravity: { tier: { name: "Google AI Ultra" } } };
+        },
+      });
+      const usage = parseAgyUsageOutput(JSON.stringify({
+        status: "SUCCESS",
+        groups: [{ name: "Gemini Models", buckets: [{ window: "5h", remaining_fraction: 0.8 }] }],
+      }));
+      const harness = await createTestHarness(world, {
+        startupAccountGeneration: 1,
+        fetchRateLimits: async () => usage,
+      });
+      try {
+        const opening = harness.rpc("thread/start", { cwd: workspaceDir });
+        await paused.promise;
+        const rechecking = transition === "suspension recheck";
+        if (rechecking) {
+          await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 1, suspended: true });
+          await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 2, suspended: false });
+        } else {
+          await harness.rpc(AGY_ACCOUNT_PROBE_METHOD, { generation: 2, alignOnly: true });
+        }
+        expect(await harness.rpc("account/rateLimits/read")).toMatchObject({
+          rateLimits: { planType: null, primary: { usedPercent: 20 } },
+        });
+        release.resolve();
+        await expect(opening).resolves.toHaveProperty("thread.id", "fake-agy-session-1");
+        expect(await harness.rpc("account/rateLimits/read")).toMatchObject({
+          rateLimits: { planType: rechecking ? null : "Google AI Ultra", primary: { usedPercent: 20 } },
+        });
+        expect(world.spawns).toHaveLength(1);
+      } finally {
+        release.resolve();
+        await harness.close();
+      }
+    },
+  );
+
   test("a prompt-only suspension retains the failed turn and stops further turns", async () => {
     const denial = "This service has been disabled in this account for violation of Terms of Service.";
     let prompts = 0;

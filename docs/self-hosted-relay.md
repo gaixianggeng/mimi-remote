@@ -17,7 +17,7 @@
 derper 是 Tailscale 开源的中转程序。安装时使用下面的版本，它与 Mimi 内置的 Tailcat 保持一致：
 
 ```bash
-go install tailscale.com/cmd/derper@v1.103.0-pre.0.20260916030321-a2263542f260
+go install tailscale.com/cmd/derper@v1.105.0-pre.0.20261118173401-6a92f86aceb2
 ```
 
 这条命令需要先安装 Go，所需的 Go 版本会自动下载。把生成的 `derper` 放到 `/usr/local/bin/`，再创建 `/etc/systemd/system/derper.service`：

@@ -539,7 +539,11 @@ extension SessionStore {
     // 都很快返回，所以用较短的固定退避高频轮询：后端一就绪就能在 ~1s 内被探测到并自愈，而不是用
     // 慢退避白等。按总时长封顶而非固定次数，后端晚十几二十秒才起来也能等到，不会提前放弃又卡回
     // “要杀进程”的老问题。
-    func refreshUntilLoaded(maxWait: TimeInterval, autoAttach: Bool) async {
+    func refreshUntilLoaded(
+        maxWait: TimeInterval,
+        autoAttach: Bool,
+        preparesForegroundRuntime: Bool = false
+    ) async {
         // 整个退避重试期都属于首屏的预热窗口：中途的 errorMessage 只是本轮尝试的结果，
         // 直到这里返回才可能成为对用户的结论。冷启动可能有多个循环并发跑，各自持有一份，
         // 先结束的那个不会替仍在重试的那个下结论。
@@ -548,7 +552,7 @@ extension SessionStore {
         let deadline = Date().addingTimeInterval(max(0, maxWait))
         var attempt = 0
         while true {
-            await refreshAll(autoAttach: autoAttach)
+            await refreshAll(autoAttach: autoAttach, preparesForegroundRuntime: preparesForegroundRuntime)
             if connectionTermination != nil || appStore.requiresRePairing {
                 return
             }
@@ -622,7 +626,26 @@ extension SessionStore {
         takeOverSession(session)
     }
 
-    func refreshAll(autoAttach: Bool = false) async {
+    var canPrepareTailcatForegroundRuntime: Bool {
+        selectedProjectID != nil && !isNetworkUnavailable && connectionTermination == nil
+            && !appStore.requiresRePairing && appStore.hasVerifiedActiveTailcatRoute
+            && inFlightConnectionChangeGeneration == nil
+    }
+
+    private func prepareForegroundRuntime(ifNeeded: Bool, scope: ConnectionProbeScope) async throws -> String? {
+        guard ifNeeded, !isAppInBackground, scope.canVerify(appStore),
+              let client = try? clientFactory() else { return nil }
+        do {
+            return try await client.prepareForegroundRuntime()
+        } catch {
+            guard !Task.isCancelled, !isAppInBackground, scope.canVerify(appStore) else { return nil }
+            // 一次配置查询超时就交给前台退避，避免紧接着等待第二次长超时。
+            if (error as? URLError)?.code == .timedOut || isCredentialInvalidatingError(error) { throw error }
+            return nil
+        }
+    }
+
+    func refreshAll(autoAttach: Bool = false, preparesForegroundRuntime: Bool = false) async {
 #if DEBUG
         guard !isDebugWorkbenchUISeedActive else {
             setStatusMessage(L10n.text("ui.debug_ui_sample_will_not_connect_to_the"))
@@ -644,6 +667,10 @@ extension SessionStore {
         }
         let requestedSelectionLease = currentSelectionLease()
         let requestedProjectID = requestedSelectionLease.projectID
+        let preparesRuntime = preparesForegroundRuntime && canPrepareTailcatForegroundRuntime
+        let probeScope = ConnectionProbeScope(appStore)
+        // 已验证线路可并行读取首选 Runtime 配置，列表仍使用正常业务连接。
+        async let preparedRuntime = prepareForegroundRuntime(ifNeeded: preparesRuntime, scope: probeScope)
         var foregroundLease = requestedSelectionLease
         var requestToken: Int?
         var requestProjectID: String?
@@ -687,6 +714,9 @@ extension SessionStore {
             }
             if validWorkspaceCompletions != workspaceSessionFirstPageCompletionByKey {
                 workspaceSessionFirstPageCompletionByKey = validWorkspaceCompletions
+            }
+            observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+                validProjectIDs.contains($0.key.workspaceID)
             }
             rebuildProjectSessionListSnapshots()
             let projectID = requestedProjectID.flatMap { id in
@@ -750,6 +780,8 @@ extension SessionStore {
                 }
                 return
             }
+            let runtimeProvider = try await preparedRuntime
+            guard !preparesRuntime || (probeScope.canVerify(appStore) && !Task.isCancelled && !isAppInBackground) else { return }
             activeWorkspace = workspace
             // refreshAll 也必须进入首屏列表 single-flight。否则它与前台轮询或手动刷新重叠时，
             // 会向 gateway 发出两个相同 thread/list，后发请求被保护策略拒绝为 -32080。
@@ -759,7 +791,8 @@ extension SessionStore {
                 limit: Self.initialSessionPageLimit,
                 reuseRecent: false,
                 consistency: consistency,
-                source: .bootstrap
+                source: .bootstrap,
+                runtimeProvider: runtimeProvider
             )
             let page = result.page
             guard connectionGeneration == appStore.connectionGeneration else {

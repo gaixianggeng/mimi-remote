@@ -452,6 +452,195 @@ final class MessageTextSelectionTests: XCTestCase {
         XCTAssertEqual(UIPasteboard.general.string, "需要复制的片段")
     }
 
+    func testProvisionalStreamingParagraphMatchesFullAttributedTextAndWrapping() {
+        let optimized = MessageTextView()
+        let full = MessageTextView()
+        var text = String(repeating: "Long answer with 中文, accents and emoji 🌿. ", count: 90)
+        optimized.apply(content: .provisionalStreamingParagraph(text), style: style)
+        full.apply(content: provisionalMarkdown(text), style: style)
+        assertSameTextLayout(optimized, full)
+
+        let updates: [(suffix: String, appendSeparately: Bool)] = [
+            ("换行边界 near the edge ", true),
+            ("👩", true), ("\u{200D}💻", false),
+            (" café", true), ("\u{301}", false),
+            (" العربية", true),
+            (" 🇨", true), ("🇳", false),
+            (" \r", true), ("\n", false),
+        ]
+        for (suffix, appendSeparately) in updates {
+            let previousAppends = optimized.provisionalAppendCountForTesting
+            text += suffix
+            optimized.apply(content: .provisionalStreamingParagraph(text), style: style)
+            full.apply(content: provisionalMarkdown(text), style: style)
+            XCTAssertEqual(optimized.provisionalAppendCountForTesting, previousAppends + (appendSeparately ? 1 : 0))
+            assertSameTextLayout(optimized, full, context: suffix.debugDescription)
+        }
+    }
+
+    func testProvisionalStreamingParagraphRebuildsOnRewriteStyleAndMarkdown() throws {
+        let view = MessageTextView()
+        let full = MessageTextView()
+        view.apply(content: .provisionalStreamingParagraph("Café 🌿"), style: style)
+        // A canonically equivalent prefix may have different byte offsets.
+        let rewritten = "Cafe\u{301} 🌿 tail"
+        view.apply(content: .provisionalStreamingParagraph(rewritten), style: style)
+        full.apply(content: provisionalMarkdown(rewritten), style: style)
+        assertSameTextLayout(view, full)
+
+        let enlarged = MessageTextStyle(markdown: .make(role: .assistant, colorScheme: .dark, fontScale: 1.25))
+        let enlargedText = rewritten + " continued"
+        view.apply(content: .provisionalStreamingParagraph(enlargedText), style: enlarged)
+        full.apply(content: provisionalMarkdown(enlargedText), style: enlarged)
+        assertSameTextLayout(view, full)
+
+        let markdownContent = MessageTextContent.markdown(MarkdownParser.shared.parse(
+            enlargedText + " with [a link](https://example.com).\n\n```swift\nlet value = 1\n```"
+        ).blocks)
+        view.apply(content: markdownContent, style: enlarged)
+        full.apply(content: markdownContent, style: enlarged)
+        assertSameTextLayout(view, full, comparesCodeHeader: true)
+        let linkRange = (view.textStorage.string as NSString).range(of: "a link")
+        XCTAssertNotEqual(linkRange.location, NSNotFound)
+        if linkRange.location != NSNotFound {
+            let previewURL = try XCTUnwrap(view.textStorage.attribute(.link, at: linkRange.location, effectiveRange: nil) as? URL)
+            XCTAssertEqual(previewURL, URL(string: "https://example.com"))
+        }
+        XCTAssertEqual(view.provisionalAppendCountForTesting, 0)
+    }
+
+    func testProvisionalStreamingParagraphUsesFullUpdateDuringMenuAndSelection() {
+        let view = MessageTextView()
+        let initial = "正文里有 🌿 和需要复制的片段。"
+        view.apply(content: .provisionalStreamingParagraph(initial), style: style)
+        view.frame = CGRect(x: 0, y: 0, width: 360, height: 200)
+        let window = host(view)
+        defer {
+            view.resignFirstResponder()
+            window.isHidden = true
+        }
+
+        let interaction = UIEditMenuInteraction(delegate: view)
+        let configuration = UIEditMenuConfiguration(identifier: nil, sourcePoint: .zero)
+        view.editMenuInteraction(interaction, willPresentMenuFor: configuration, animator: ImmediateMenuAnimator())
+        let whileMenu = initial + " 菜单显示时追加。"
+        view.apply(content: .provisionalStreamingParagraph(whileMenu), style: style)
+        view.editMenuInteraction(interaction, willDismissMenuFor: configuration, animator: ImmediateMenuAnimator())
+
+        view.beginSelection()
+        let selection = (initial as NSString).range(of: "需要复制的片段")
+        view.selectedRange = selection
+        let whileSelecting = whileMenu + " 选中文本时继续追加。"
+        view.apply(content: .provisionalStreamingParagraph(whileSelecting), style: style)
+        XCTAssertEqual(view.provisionalAppendCountForTesting, 0)
+        XCTAssertTrue(view.isSelectingMessageText)
+        XCTAssertEqual(view.selectedRange, selection)
+        XCTAssertEqual(view.textStorage.string, whileSelecting)
+        view.copy(nil)
+        XCTAssertEqual(UIPasteboard.general.string, "需要复制的片段")
+    }
+
+    func testProvisionalStreamingParagraphReportsNativeRenderingCost() {
+        let paragraph = "A long paragraph about measuring rendering cost, with ordinary text and 中文. "
+        for targetBytes in [4_096, 32_768, 131_072] {
+            let initial = String(repeating: paragraph, count: targetBytes / paragraph.utf8.count + 1)
+            let updates = (0...18).map { index in
+                initial + String(repeating: " Another few words.", count: index)
+            }
+            let baseline = updates.map(provisionalMarkdown)
+            let candidate = updates.map(MessageTextContent.provisionalStreamingParagraph)
+            _ = streamingParagraphTimings(baseline, expectedAppends: 0)
+            _ = streamingParagraphTimings(candidate, expectedAppends: updates.count - 1)
+            var fullSamples: [StreamingParagraphTiming] = []
+            var appendSamples: [StreamingParagraphTiming] = []
+            for round in 0..<4 {
+                for useAppend in [round.isMultiple(of: 2), !round.isMultiple(of: 2)] {
+                    if useAppend {
+                        appendSamples += streamingParagraphTimings(candidate, expectedAppends: updates.count - 1)
+                    } else {
+                        fullSamples += streamingParagraphTimings(baseline, expectedAppends: 0)
+                    }
+                }
+            }
+            print("TextKit streaming bytes=\(initial.utf8.count) samples=\(fullSamples.count) full=\(summarize(fullSamples)) append=\(summarize(appendSamples))")
+        }
+    }
+
+    private func provisionalMarkdown(_ text: String) -> MessageTextContent {
+        let inline = MarkdownInlineText(attributed: AttributedString(text), plain: text, hasFormatting: false)
+        return .markdown([MarkdownBlock(id: 0, sourceByteRange: 0..<text.utf8.count, kind: .paragraph(inline))])
+    }
+
+    private func assertSameTextLayout(
+        _ optimized: MessageTextView, _ full: MessageTextView,
+        comparesCodeHeader: Bool = false, context: String = "",
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertTrue(optimized.textStorage.string.utf8.elementsEqual(full.textStorage.string.utf8), context, file: file, line: line)
+        if comparesCodeHeader {
+            let range = (full.textStorage.string as NSString).range(of: "\u{FFFC}")
+            XCTAssertNotEqual(range.location, NSNotFound, file: file, line: line)
+            if range.location != NSNotFound {
+                let actual = NSMutableAttributedString(attributedString: optimized.textStorage)
+                let expected = NSMutableAttributedString(attributedString: full.textStorage)
+                let actualHeader = actual.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment
+                let expectedHeader = expected.attribute(.attachment, at: range.location, effectiveRange: nil) as? NSTextAttachment
+                XCTAssertNotNil(actualHeader, file: file, line: line)
+                XCTAssertNotNil(expectedHeader, file: file, line: line)
+                XCTAssertEqual(actualHeader?.bounds, expectedHeader?.bounds, file: file, line: line)
+                actual.removeAttribute(.attachment, range: range)
+                expected.removeAttribute(.attachment, range: range)
+                XCTAssertTrue(actual.isEqual(to: expected), file: file, line: line)
+            }
+        } else {
+            XCTAssertTrue(optimized.textStorage.isEqual(to: full.textStorage), context, file: file, line: line)
+        }
+        let widths: [CGFloat] = [580, 180, 360, 580]
+        for width in widths {
+            XCTAssertEqual(optimized.measuredSize(width: width, fillsWidth: true), full.measuredSize(width: width, fillsWidth: true), file: file, line: line)
+            XCTAssertEqual(
+                optimized.layoutManager.usedRect(for: optimized.textContainer),
+                full.layoutManager.usedRect(for: full.textContainer), file: file, line: line
+            )
+        }
+    }
+
+    private struct StreamingParagraphTiming {
+        let apply: TimeInterval
+        let layout: TimeInterval
+    }
+
+    private func streamingParagraphTimings(
+        _ inputs: [MessageTextContent], expectedAppends: Int
+    ) -> [StreamingParagraphTiming] {
+        let view = MessageTextView()
+        view.apply(content: inputs[0], style: style)
+        _ = view.measuredSize(width: 360, fillsWidth: true)
+        let textStyle = style
+        let timings = inputs.dropFirst().map { input in
+            let start = ProcessInfo.processInfo.systemUptime
+            view.apply(content: input, style: textStyle)
+            let applied = ProcessInfo.processInfo.systemUptime
+            _ = view.measuredSize(width: 360, fillsWidth: true)
+            return StreamingParagraphTiming(apply: applied - start, layout: ProcessInfo.processInfo.systemUptime - applied)
+        }
+        XCTAssertEqual(view.provisionalAppendCountForTesting, expectedAppends)
+        return timings
+    }
+
+    private func summarize(_ timings: [StreamingParagraphTiming]) -> String {
+        func percentile(_ fraction: Double, _ values: [TimeInterval]) -> Double {
+            let sorted = values.sorted()
+            return sorted[max(0, Int(ceil(fraction * Double(sorted.count))) - 1)] * 1_000
+        }
+        let totals = timings.map { $0.apply + $0.layout }
+        return String(
+            format: "applyP50=%.3fms layoutP50=%.3fms totalP50=%.3fms totalP95=%.3fms",
+            percentile(0.5, timings.map(\.apply)), percentile(0.5, timings.map(\.layout)),
+            percentile(0.5, totals), percentile(0.95, totals)
+        )
+    }
+
     func testReplacingSelectedContentDismissesSelectionInsteadOfCopyingWrongRange() {
         let view = MessageTextView()
         view.apply(.plain("原本选中的文字", style: style), style: style)

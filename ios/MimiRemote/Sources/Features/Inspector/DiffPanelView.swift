@@ -2,8 +2,36 @@ import SwiftUI
 
 struct DiffPanelView: View {
     @EnvironmentObject private var sessionStore: SessionStore
+
+    /// 工作区页传入显式 path 时不改写全局会话选择；Session Inspector 继续使用默认选择。
+    let workspacePath: String?
+
+    init(workspacePath: String? = nil) {
+        let normalized = workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.workspacePath = normalized?.isEmpty == false ? normalized : nil
+    }
+
+    var body: some View {
+        DiffPanelContentView(
+            workspaceGitStore: sessionStore.workspaceGitStore,
+            workspacePath: workspacePath
+        )
+    }
+
+    static var nonGitRepositoryEmptyStateText: String {
+        L10n.text("ui.the_current_workspace_is_not_a_git_repository")
+    }
+
+    static func nonGitRepositoryEmptyStateText(language: AppLanguage) -> String {
+        L10n.text("ui.the_current_workspace_is_not_a_git_repository", language: language)
+    }
+}
+
+private struct DiffPanelContentView: View {
+    @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var conversationStore: ConversationStore
     @EnvironmentObject private var themeStore: ThemeStore
+    @ObservedObject var workspaceGitStore: WorkspaceGitStore
     @Environment(\.colorScheme) private var colorScheme
     @State private var pendingRevertFile: GitFileStatus?
     @State private var pendingRevertHunkPatch: String?
@@ -19,13 +47,7 @@ struct DiffPanelView: View {
     @State private var isShowingQuickPublishConfirmation = false
     @State private var isShowingTestFlightConfirmation = false
 
-    /// 工作区页传入显式 path 时不改写全局会话选择；Session Inspector 继续使用默认选择。
     let workspacePath: String?
-
-    init(workspacePath: String? = nil) {
-        let normalized = workspacePath?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.workspacePath = normalized?.isEmpty == false ? normalized : nil
-    }
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -50,8 +72,8 @@ struct DiffPanelView: View {
                 Button {
                     Task {
                         guard let gitPath else { return }
-                        await sessionStore.refreshGitStatus(path: gitPath)
-                        await sessionStore.refreshPullRequestStatus(path: gitPath)
+                        await workspaceGitStore.refreshGitStatus(path: gitPath)
+                        await workspaceGitStore.refreshPullRequestStatus(path: gitPath)
                     }
                 } label: {
                     Label(L10n.text("ui.refresh_git_status"), systemImage: "arrow.clockwise")
@@ -91,19 +113,19 @@ struct DiffPanelView: View {
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
         }
-        .task(id: gitPath) {
+        .task(id: gitInspectionTaskKey) {
             commitMessage = ""
             lastGeneratedCommitMessage = ""
             guard let gitPath else { return }
-            await sessionStore.refreshGitStatus(path: gitPath)
+            await workspaceGitStore.refreshGitStatus(path: gitPath)
             updateCommitMessageSuggestion(force: true)
-            await sessionStore.refreshGitTestFlightStatus(path: gitPath)
+            await workspaceGitStore.refreshGitTestFlightStatus(path: gitPath)
         }
         .task(id: gitTestFlightStatus?.job?.id) {
             guard let gitPath, gitTestFlightStatus?.job?.isRunning == true else {
                 return
             }
-            await sessionStore.pollGitTestFlightRelease(path: gitPath)
+            await workspaceGitStore.pollGitTestFlightRelease(path: gitPath)
         }
         .onChange(of: gitStatus) { _, status in
             guard status?.hasChanges == true else {
@@ -116,7 +138,7 @@ struct DiffPanelView: View {
                 let message = quickPublishMessage
                 Task {
                     guard let gitPath else { return }
-                    _ = await sessionStore.quickPublishGitChanges(path: gitPath, message: message)
+                    _ = await workspaceGitStore.quickPublishGitChanges(path: gitPath, message: message)
                 }
             }
             Button(L10n.text("ui.cancel"), role: .cancel) {}
@@ -128,7 +150,7 @@ struct DiffPanelView: View {
                 let whatToTest = testFlightWhatToTest
                 Task {
                     guard let gitPath else { return }
-                    _ = await sessionStore.startGitTestFlightRelease(path: gitPath, whatToTest: whatToTest)
+                    _ = await workspaceGitStore.startGitTestFlightRelease(path: gitPath, whatToTest: whatToTest)
                 }
             }
             Button(L10n.text("ui.cancel"), role: .cancel) {}
@@ -142,7 +164,7 @@ struct DiffPanelView: View {
                     pendingRevertFile = nil
                     Task {
                         guard let gitPath else { return }
-                        await sessionStore.performGitAction(path: gitPath, action: .revert, files: [path])
+                        await workspaceGitStore.performGitAction(path: gitPath, action: .revert, files: [path])
                     }
                 }
             }
@@ -159,7 +181,7 @@ struct DiffPanelView: View {
                     pendingRevertHunkTitle = ""
                     Task {
                         guard let gitPath else { return }
-                        await sessionStore.performGitPatchAction(path: gitPath, action: .revertPatch, patch: patch)
+                        await workspaceGitStore.performGitPatchAction(path: gitPath, action: .revertPatch, patch: patch)
                     }
                 }
             }
@@ -195,9 +217,10 @@ struct DiffPanelView: View {
 
             if let status = gitStatus {
                 if !status.isRepository {
-                    ContentUnavailableView(L10n.text("ui.the_current_workspace_is_not_a_git_repository"), systemImage: "folder")
+                    ContentUnavailableView(DiffPanelView.nonGitRepositoryEmptyStateText, systemImage: "folder")
                         .font(themeStore.uiFont(.caption))
                         .padding(.top, 48)
+                        .accessibilityIdentifier("diffPanel.notGitRepository")
                 } else {
                     InspectorSummaryCard(
                         symbolName: "checklist",
@@ -215,7 +238,7 @@ struct DiffPanelView: View {
                         testFlightStatus: gitTestFlightStatus,
                         testFlightError: gitTestFlightError,
                         isWorking: gitControlIsWorking,
-                        isRefreshingTestFlight: sessionStore.isRefreshingGitTestFlightStatus,
+                        isRefreshingTestFlight: workspaceGitStore.isRefreshingGitTestFlightStatus,
                         onRegenerateMessage: {
                             updateCommitMessageSuggestion(force: true)
                         },
@@ -232,13 +255,13 @@ struct DiffPanelView: View {
                         pullRequestURL: pullRequestURL,
                         pullRequestStatus: pullRequestStatus,
                         pullRequestStatusError: pullRequestStatusError,
-                        isRefreshingPullRequestStatus: sessionStore.isRefreshingPullRequestStatus,
+                        isRefreshingPullRequestStatus: workspaceGitStore.isRefreshingPullRequestStatus,
                         isWorking: gitControlIsWorking,
                         canPublish: nonEmpty(status.branch) != nil,
                         onPush: {
                             Task {
                                 guard let gitPath else { return }
-                                await sessionStore.pushGitBranch(path: gitPath)
+                                await workspaceGitStore.pushGitBranch(path: gitPath)
                             }
                         },
                         onCreatePullRequest: {
@@ -246,7 +269,7 @@ struct DiffPanelView: View {
                             let body = pullRequestBody
                             Task {
                                 guard let gitPath else { return }
-                                await sessionStore.createPullRequest(
+                                await workspaceGitStore.createPullRequest(
                                     path: gitPath,
                                     title: title,
                                     body: body,
@@ -257,7 +280,7 @@ struct DiffPanelView: View {
                         onRefreshPullRequestStatus: {
                             Task {
                                 guard let gitPath else { return }
-                                await sessionStore.refreshPullRequestStatus(path: gitPath)
+                                await workspaceGitStore.refreshPullRequestStatus(path: gitPath)
                             }
                         },
                         reviewCommentCount: selectedReviewComments.count,
@@ -277,13 +300,13 @@ struct DiffPanelView: View {
                             onStage: { file in
                                 Task {
                                     guard let gitPath else { return }
-                                    await sessionStore.performGitAction(path: gitPath, action: .stage, files: [file.path])
+                                    await workspaceGitStore.performGitAction(path: gitPath, action: .stage, files: [file.path])
                                 }
                             },
                             onUnstage: { file in
                                 Task {
                                     guard let gitPath else { return }
-                                    await sessionStore.performGitAction(path: gitPath, action: .unstage, files: [file.path])
+                                    await workspaceGitStore.performGitAction(path: gitPath, action: .unstage, files: [file.path])
                                 }
                             },
                             onRevert: { file in
@@ -309,8 +332,8 @@ struct DiffPanelView: View {
                                 let message = commitMessage
                                 Task {
                                     guard let gitPath else { return }
-                                    await sessionStore.commitGitChanges(path: gitPath, message: message)
-                                    if sessionStore.gitActionError(for: gitPath) == nil {
+                                    await workspaceGitStore.commitGitChanges(path: gitPath, message: message)
+                                    if workspaceGitStore.gitActionError(for: gitPath) == nil {
                                         commitMessage = ""
                                     }
                                 }
@@ -326,7 +349,7 @@ struct DiffPanelView: View {
                             onPrimaryAction: { hunk in
                                 Task {
                                     guard let gitPath else { return }
-                                    await sessionStore.performGitPatchAction(
+                                    await workspaceGitStore.performGitPatchAction(
                                         path: gitPath,
                                         action: .unstagePatch,
                                         patch: hunk.patch
@@ -348,7 +371,7 @@ struct DiffPanelView: View {
                             onPrimaryAction: { hunk in
                                 Task {
                                     guard let gitPath else { return }
-                                    await sessionStore.performGitPatchAction(
+                                    await workspaceGitStore.performGitPatchAction(
                                         path: gitPath,
                                         action: .stagePatch,
                                         patch: hunk.patch
@@ -377,7 +400,7 @@ struct DiffPanelView: View {
                         )
                     }
                 }
-            } else if sessionStore.isRefreshingGitStatus {
+            } else if workspaceGitStore.isRefreshingGitStatus {
                 LoadingStateView(
                     message: L10n.text("ui.reading_git_status"),
                     size: .regular,
@@ -404,14 +427,14 @@ struct DiffPanelView: View {
     }
 
     private var gitControlIsWorking: Bool {
-        sessionStore.isRefreshingGitStatus
-            || sessionStore.isRunningGitAction
-            || sessionStore.isCommittingGitChanges
-            || sessionStore.isPushingGitBranch
-            || sessionStore.isQuickPublishingGitChanges
-            || sessionStore.isStartingGitTestFlightRelease
-            || sessionStore.isCreatingPullRequest
-            || sessionStore.isRefreshingPullRequestStatus
+        workspaceGitStore.isRefreshingGitStatus
+            || workspaceGitStore.isRunningGitAction
+            || workspaceGitStore.isCommittingGitChanges
+            || workspaceGitStore.isPushingGitBranch
+            || workspaceGitStore.isQuickPublishingGitChanges
+            || workspaceGitStore.isStartingGitTestFlightRelease
+            || workspaceGitStore.isCreatingPullRequest
+            || workspaceGitStore.isRefreshingPullRequestStatus
     }
 
     private var selectedReviewComments: [GitReviewComment] {
@@ -552,7 +575,7 @@ struct DiffPanelView: View {
         if !current.isEmpty {
             return current
         }
-        return sessionStore.gitQuickPublishResult(for: gitPath)?.message ?? ""
+        return workspaceGitStore.gitQuickPublishResult(for: gitPath)?.message ?? ""
     }
 
     private var quickPublishMessage: String {
@@ -572,40 +595,52 @@ struct DiffPanelView: View {
         lastGeneratedCommitMessage = next
     }
 
+    private struct GitInspectionTaskKey: Equatable {
+        let hostScope: HostScope
+        let path: String?
+    }
+
+    private var gitInspectionTaskKey: GitInspectionTaskKey {
+        GitInspectionTaskKey(
+            hostScope: sessionStore.appStore.activeHostScope,
+            path: gitPath
+        )
+    }
+
     private var gitPath: String? {
         workspacePath ?? sessionStore.selectedGitStatusPath
     }
 
     private var gitStatus: GitStatusResponse? {
-        sessionStore.gitStatus(for: gitPath)
+        workspaceGitStore.gitStatus(for: gitPath)
     }
 
     private var gitStatusError: String? {
-        sessionStore.gitStatusError(for: gitPath)
+        workspaceGitStore.gitStatusError(for: gitPath)
     }
 
     private var gitActionError: String? {
-        sessionStore.gitActionError(for: gitPath)
+        workspaceGitStore.gitActionError(for: gitPath)
     }
 
     private var gitTestFlightStatus: GitTestFlightStatusResponse? {
-        sessionStore.gitTestFlightStatus(for: gitPath)
+        workspaceGitStore.gitTestFlightStatus(for: gitPath)
     }
 
     private var gitTestFlightError: String? {
-        sessionStore.gitTestFlightError(for: gitPath)
+        workspaceGitStore.gitTestFlightError(for: gitPath)
     }
 
     private var pullRequestURL: String? {
-        sessionStore.pullRequestURL(for: gitPath)
+        workspaceGitStore.pullRequestURL(for: gitPath)
     }
 
     private var pullRequestStatus: GitPullRequestStatusResponse? {
-        sessionStore.pullRequestStatus(for: gitPath)
+        workspaceGitStore.pullRequestStatus(for: gitPath)
     }
 
     private var pullRequestStatusError: String? {
-        sessionStore.pullRequestStatusError(for: gitPath)
+        workspaceGitStore.pullRequestStatusError(for: gitPath)
     }
 
     private func nonEmpty(_ value: String?) -> String? {

@@ -38,6 +38,21 @@ extension ConversationStore {
         return converted
     }
 
+    /// 增量投影单个最新轮次（如旁观态自动同步）：复用稳定与不稳定消息 UUID，
+    /// 但不覆写全量历史投影缓存，避免下一次常规刷新误判整段前缀失效。
+    func projectedIncrementalHistoryMessages(_ history: [CodexHistoryMessage], sessionID: String) -> [ConversationMessage] {
+        let fallbackCreatedAts = deterministicHistoryCreatedAtFallbacks(for: history)
+        var unstableReuseBuckets = unstableHistoryReuseBuckets(sessionID: sessionID)
+        return history.indices.map { index in
+            projectHistoryMessage(
+                history[index],
+                sessionID: sessionID,
+                fallbackCreatedAt: fallbackCreatedAts[index],
+                unstableReuseBuckets: &unstableReuseBuckets
+            )
+        }
+    }
+
     private func incrementallyProjectedHistoryMessages(
         _ history: [CodexHistoryMessage],
         keys: [HistoryProjectionKey],

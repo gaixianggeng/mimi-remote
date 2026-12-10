@@ -1,7 +1,10 @@
 import os from "node:os";
 import path from "node:path";
+import { createHistoryHandlers } from "@mimi/appserver-kit/server/history.ts";
 import type { InitializeResponse } from "@mimi/appserver-kit/protocol/codex/InitializeResponse.ts";
+import type { OutboundFrame } from "@mimi/appserver-kit/rpc/frames.ts";
 import { Router, type Handler, type Logger } from "@mimi/appserver-kit/server/router.ts";
+import type { Session } from "@mimi/appserver-kit/session/session.ts";
 import {
   AgyVersionGate,
   defaultProbeAgy,
@@ -14,13 +17,13 @@ import { AgyCatalog, AgyHistoryStore, createAcpSessionBackend, type AgySessionBa
 import { acpCommandDiscovery, CommandCatalog, type DiscoverAgyCommands } from "./agy/commands.ts";
 import { appDataDirForOrigin, defaultAgyExecutable } from "./agy/env.ts";
 import { GitRepoIndex } from "./agy/git.ts";
+import { summarizeTurn } from "./agy/history.ts";
 import { acpModelDiscovery, ModelCatalog, type DiscoverAgyModels } from "./agy/models.ts";
 import { AgyOverlay } from "./agy/overlay.ts";
 import { AgyRateLimitCatalog, createCliRateLimitsFetcher, type FetchAgyRateLimits } from "./agy/rateLimits.ts";
 import { AGY_ACCOUNT_PROBE_METHOD, AgyAccountSuspension } from "./agy/suspension.ts";
 import { createAccountHandlers } from "./handlers/account.ts";
 import { createCommandHandlers } from "./handlers/commands.ts";
-import { createHistoryHandlers } from "./handlers/history.ts";
 import { createThreadHandlers } from "./handlers/threads.ts";
 import { createTurnHandlers } from "./handlers/turns.ts";
 import { ThreadManager } from "./runtime/manager.ts";
@@ -73,6 +76,10 @@ export interface AppOptions {
   env?: () => NodeJS.ProcessEnv;
   idleCloseMs?: number;
   externalWritePollMs?: number;
+  externalActivityPollMs?: number;
+  transcriptGrowthThrottleMs?: number;
+  transcriptWatchDebounceMs?: number;
+  broadcast?: (frame: OutboundFrame, subscribers: Iterable<Session>) => void;
   onOtherListDiagnostic?: (diag: OtherListDiagnostic) => void;
   onAccountSuspended?: (generation: number) => void;
   startupAccountGeneration?: number;
@@ -104,6 +111,7 @@ export function createApp(options: AppOptions): App {
   const spawnTransport = options.spawnTransport ?? defaultSpawnAgyTransport;
   const agyGate = new AgyVersionGate(agyExecutable, options.probeAgy ?? defaultProbeAgy, env);
   const overlay = new AgyOverlay(path.join(stateDir, "overlay.json"));
+  let closed = false;
   const git = new GitRepoIndex();
   const cliAppDataDir = appDataDirForOrigin("cli", env());
   const cliSuspension = new AgyAccountSuspension((generation) => {
@@ -131,7 +139,10 @@ export function createApp(options: AppOptions): App {
       cliSharedAcp,
       otherSharedAcp,
       env,
-      (sessionId) => managerRef?.get(sessionId)?.hasLiveProcess() ?? false,
+      (sessionId) => {
+        const runtime = managerRef?.get(sessionId);
+        return runtime?.isBusy() === true || runtime?.hasLiveProcess() === true;
+      },
       options.onOtherListDiagnostic,
     );
 
@@ -155,11 +166,16 @@ export function createApp(options: AppOptions): App {
   const sharedAcpFor = (appDataDirName?: string) =>
     otherSuspension !== cliSuspension && originFor(appDataDirName) === "other" ? otherSharedAcp : cliSharedAcp;
   const manager = new ThreadManager({
-    acquireClient: (appDataDirName) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true }),
+    acquireClient: (appDataDirName, replaySessionId) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true, replaySessionId }),
     releaseClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).release(client),
     retireClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).retire(client),
     ...(options.idleCloseMs !== undefined ? { idleCloseMs: options.idleCloseMs } : {}),
     ...(options.externalWritePollMs !== undefined ? { externalWritePollMs: options.externalWritePollMs } : {}),
+    ...(options.externalActivityPollMs !== undefined ? { externalActivityPollMs: options.externalActivityPollMs } : {}),
+    ...(options.transcriptGrowthThrottleMs !== undefined ? { transcriptGrowthThrottleMs: options.transcriptGrowthThrottleMs } : {}),
+    ...(options.transcriptWatchDebounceMs !== undefined ? { transcriptWatchDebounceMs: options.transcriptWatchDebounceMs } : {}),
+    ...(options.broadcast ? { broadcast: options.broadcast } : {}),
+    log: options.log,
     onSessionOpen: (open) => {
       models.observeSessionOpen(open);
       rateLimits.observePlanType(tierNameFromSessionMeta(open._meta));
@@ -167,12 +183,15 @@ export function createApp(options: AppOptions): App {
     onAvailableCommands: (cwd, cmds) => commands.observeLiveCommands(cwd, cmds),
     onOwnTurnWatermark: (threadId, watermark) => overlay.setEphemeralOwnTurnWatermark(threadId, watermark),
     onTurnPersisted: (threadId, patch) => {
+      if (closed) return;
       catalogRef?.invalidate();
       historyRef?.invalidate(threadId);
       if (patch.turnAttemptUpdate || patch.turnOutcome) {
         rateLimits.invalidateAfterTurn();
       }
-      void overlay.recordSession(threadId, patch);
+      void overlay.recordSession(threadId, patch).catch((err) => {
+        options.log(`overlay.recordSession failed thread=${threadId}: ${err instanceof Error ? err.message : String(err)}`);
+      });
     },
     reserveTurnAttempt: (threadId, info) => overlay.reserveTurnAttempt(threadId, info),
     existingTurnCount: (threadId, cwd, appDataDirName) =>
@@ -209,9 +228,11 @@ export function createApp(options: AppOptions): App {
     activeTurnId,
     hasLiveProcess: (threadId) => manager.get(threadId)?.hasLiveProcess() ?? false,
     loadedThreadIds: () => manager.loadedThreadIds(),
+    onExternalActivity: (threadId, info) => manager.observeExternalActivity(threadId, info),
   });
   const historyHandlers = createHistoryHandlers(
     history,
+    summarizeTurn,
     (threadId) => activeTurnId(threadId) !== undefined,
     async (threadId) => Boolean((await catalog.externalActivity(threadId))?.externallyBusy),
   );
@@ -299,6 +320,7 @@ export function createApp(options: AppOptions): App {
     rateLimits,
     async close() {
       await Promise.allSettled([manager.closeAll(), cliSharedAcp.close(), otherSharedAcp.close()]);
+      closed = true;
       await overlay.flush().catch(() => {});
     },
   };

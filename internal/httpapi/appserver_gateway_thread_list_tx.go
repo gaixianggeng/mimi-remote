@@ -404,7 +404,8 @@ func (r *Router) gatewayReadOnlyScopeForThreadListStageA(
 	if r != nil && r.projects != nil {
 		refreshed = r.projects.List()
 	}
-	res := r.gatewayReadOnlyScopeForThreadListStageAWithSnapshot(raw, managedRoot, disallowMissingFallback, refreshed)
+	matcher := projects.NewCanonicalPathSnapshotMatcher(refreshed)
+	res := r.gatewayReadOnlyScopeForThreadListStageAWithSnapshot(raw, managedRoot, disallowMissingFallback, &matcher)
 	return res.scope, res.dep, res.ancestorObjIDs, res.underManagedRoot, res.ok
 }
 
@@ -412,7 +413,7 @@ func (r *Router) gatewayReadOnlyScopeForThreadListStageAWithSnapshot(
 	raw string,
 	managedRoot string,
 	disallowMissingFallback bool,
-	refreshedProjects []projects.Project,
+	projectMatcher *projects.CanonicalPathSnapshotMatcher,
 ) stageAScopeProbeResult {
 	path := strings.TrimSpace(raw)
 	if path == "" || r == nil {
@@ -434,7 +435,7 @@ func (r *Router) gatewayReadOnlyScopeForThreadListStageAWithSnapshot(
 		dep, _ := r.probeManagedWorktreeLifecycleDepStageA(cleanReal, ancestorObjIDs)
 
 		// 阶段 A 锁外复用当次刷新快照匹配项目（支持符号链接改指与 Windows \\?\C:\... 归一化，且不写 pathMatchCache）。
-		if project, found := projects.MatchCanonicalPathInList(refreshedProjects, cleanReal); found {
+		if project, found := projectMatcher.Match(cleanReal); found {
 			return stageAScopeProbeResult{
 				scope:            gatewayScope{id: project.ID, realPath: cleanReal, project: project},
 				dep:              dep,
@@ -658,6 +659,7 @@ func (p *appServerGatewayPolicy) prepareGlobalThreadListStageA(
 		// 每次阶段 A 尝试仅刷新一次已配置项目快照，同页所有行共享该快照与目录探针缓存。
 		refreshedProjects = p.router.projects.List()
 	}
+	projectMatcher := projects.NewCanonicalPathSnapshotMatcher(refreshedProjects)
 	probeCache := map[string]stageAScopeProbeResult{}
 	dirStatCache := map[string]bool{}
 
@@ -695,7 +697,7 @@ func (p *appServerGatewayPolicy) prepareGlobalThreadListStageA(
 
 		res, cached := probeCache[cwd]
 		if !cached {
-			res = p.router.gatewayReadOnlyScopeForThreadListStageAWithSnapshot(cwd, stageA.managedRoot, disallowMissingFallback, refreshedProjects)
+			res = p.router.gatewayReadOnlyScopeForThreadListStageAWithSnapshot(cwd, stageA.managedRoot, disallowMissingFallback, &projectMatcher)
 			probeCache[cwd] = res
 		}
 		if p.onStageAAfterPathProbe != nil {
@@ -838,6 +840,7 @@ func (p *appServerGatewayPolicy) prepareScopedThreadListStageA(
 	if p.router != nil && p.router.projects != nil {
 		refreshedProjects = p.router.projects.List()
 	}
+	projectMatcher := projects.NewCanonicalPathSnapshotMatcher(refreshedProjects)
 	probeCache := map[string]stageAScopeProbeResult{}
 
 	// 核验 Scoped 请求锚点 pending.cwd（独立采集其托管 checkout 依赖与对象身份）。
@@ -847,7 +850,7 @@ func (p *appServerGatewayPolicy) prepareScopedThreadListStageA(
 			binding.pendingThread.cwd,
 			stageA.managedRoot,
 			disallowMissingFallback,
-			refreshedProjects,
+			&projectMatcher,
 		)
 		probeCache[binding.pendingThread.cwd] = anchorRes
 		stageA.anchorRealPath = anchorRes.scope.realPath
@@ -903,7 +906,7 @@ func (p *appServerGatewayPolicy) prepareScopedThreadListStageA(
 		}
 		res, cached := probeCache[cwd]
 		if !cached {
-			res = p.router.gatewayReadOnlyScopeForThreadListStageAWithSnapshot(cwd, stageA.managedRoot, disallowMissingFallback, refreshedProjects)
+			res = p.router.gatewayReadOnlyScopeForThreadListStageAWithSnapshot(cwd, stageA.managedRoot, disallowMissingFallback, &projectMatcher)
 			probeCache[cwd] = res
 		}
 		if p.onStageAAfterPathProbe != nil {
@@ -1778,6 +1781,7 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 	stageA threadListStageACandidates,
 	committed []committedThreadListRow,
 ) ([]byte, error) {
+	p.observeCodexThreadListWriterHolders(committed, stageA.writerHolders)
 	if binding.pendingThread.globalDiscovery {
 		safeItems := make([]map[string]any, 0, len(committed))
 		for _, row := range committed {
@@ -1788,6 +1792,7 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 				"cliVersion",
 				"canAcceptDirectInput", "cwdMissing",
 				"claudeOwner",
+				"externalActivity", "transcriptRevision", "transcriptUpdatedAt",
 				"spawnedFromThreadId",
 			)
 			proj := row.liveProject

@@ -81,11 +81,13 @@ func (g *LANGate) Invalidate(watching bool) {
 // Confirm runs for OS notifications, bounded periodic checks, and every LAN
 // issuance. It returns a public diagnostic code, or empty on success.
 func (g *LANGate) Confirm(ctx context.Context) string {
+	if ctx.Err() != nil {
+		return "probe_timeout"
+	}
 	select {
 	case g.slot <- struct{}{}:
 		defer func() { <-g.slot }()
 	case <-ctx.Done():
-		g.deny()
 		return "probe_timeout"
 	}
 	g.mu.Lock()
@@ -96,7 +98,7 @@ func (g *LANGate) Confirm(ctx context.Context) string {
 	}
 	code := g.probe(ctx)
 	if ctx.Err() != nil {
-		code = "probe_timeout"
+		return "probe_timeout"
 	}
 	g.mu.Lock()
 	if generation != g.generation {
@@ -114,16 +116,4 @@ func (g *LANGate) Confirm(ctx context.Context) string {
 		_ = c.Conn.Close()
 	}
 	return code
-}
-
-func (g *LANGate) deny() {
-	g.mu.Lock()
-	g.generation++
-	g.diagnostic = "probe_timeout"
-	live := g.live
-	g.live = nil
-	g.mu.Unlock()
-	for c := range live {
-		_ = c.Conn.Close()
-	}
 }

@@ -184,10 +184,22 @@ extension SessionStore {
                 switch status {
                 case .failed, .disconnected, .terminated:
                     await self?.flushRuntimeEvents(lease: eventLease)
+                    // 排空遗留事件期间可能已经切换主机或替换为新连接，必须重新核对所有权。
+                    guard self?.isCurrentWebSocketConnection(
+                        sessionID: session.id,
+                        generation: connectionGeneration,
+                        hostScope: hostScope
+                    ) == true else {
+                        return
+                    }
                 default:
                     break
                 }
-                self?.applyWebSocketStatus(status, sessionID: session.id)
+                self?.applyWebSocketStatus(
+                    status,
+                    sessionID: session.id,
+                    credentialFingerprint: credentialFingerprint
+                )
             }
         }
         let terminalStreamStore = terminalStreamStore
@@ -500,7 +512,11 @@ extension SessionStore {
         return webSocket
     }
 
-    func applyWebSocketStatus(_ status: WebSocketStatus, sessionID: String) {
+    func applyWebSocketStatus(
+        _ status: WebSocketStatus,
+        sessionID: String,
+        credentialFingerprint: String? = nil
+    ) {
         let correlation = diagnosticCorrelation(sessionID: sessionID)
         switch status {
         case .connected:
@@ -512,6 +528,11 @@ extension SessionStore {
             cancelWebSocketReconnect(resetAttempts: false)
             webSocketReconnectAttemptBySessionID.removeValue(forKey: sessionID)
             setActiveWriterConflict(false, sessionID: sessionID)
+            if sessionsByID[sessionID]?.isHeldOnComputer == true {
+                reconcileExternalLiveSyncForSelectedSession()
+            } else {
+                stopExternalLiveSync(sessionID: sessionID)
+            }
             setWebSocketStatus(.connected)
             if selectedSessionID == sessionID {
                 HostSwitchSignpost.event("conversation_realtime_ready")
@@ -569,6 +590,7 @@ extension SessionStore {
                 setWebSocketStatus(.failed(message))
                 if activeWriterConflict {
                     setErrorMessage(L10n.text("ui.codex_active_writer_conflict"))
+                    reconcileExternalLiveSyncForSelectedSession()
                 } else if policyRejected {
                     // 自动重连已停止：不能显示成「正在重连」，也不给只会重复被拒的重新连接按钮。
                     setErrorMessage(
@@ -592,7 +614,7 @@ extension SessionStore {
             )
             setActiveWriterConflict(false, sessionID: sessionID)
             if reason == .credentialsInvalid,
-               !appStore.isCurrentCredentialFingerprint(connectedCredentialFingerprint) {
+               !appStore.isCurrentCredentialFingerprint(credentialFingerprint ?? connectedCredentialFingerprint) {
                 // 旧 Runtime/空 Token 的迟到拒绝不是当前凭据结论；按普通断线交给现有恢复链路。
                 if connectedSessionID == sessionID {
                     connectedSessionID = nil
@@ -742,6 +764,7 @@ extension SessionStore {
             )
         }
         stopAllQueuedSessionMonitoring()
+        stopAllExternalLiveSync()
         let socket = webSocket
         webSocket = nil
         connectedSessionID = nil
@@ -1144,15 +1167,18 @@ extension SessionStore {
         }
         let runtimeNotification = runtimeNotification(for: event, fallbackSessionID: sessionID)
         // 电脑端持有方的状态变化先以会话快照落地（随后才是 sessionStatus），这里在快照落地前
-        // 记下它是否还在执行或等确认，落地后据此判断是否刚停下（#706）。
-        let computerHolderWorkingSessionID: SessionID? = {
-            guard case .session(let session) = event,
-                  let current = sessionsByID[session.id],
-                  current.isRunningOnComputer || current.isWaitingOnComputer
-            else {
+        // 记下变化前的会话，落地后统一交由旁观态增量同步协调器处理（开始、增长、空闲与释放）。
+        let previousSessionBeforeEvent: AgentSession? = {
+            guard case .session(let session) = event else {
                 return nil
             }
-            return session.id
+            return sessionsByID[session.id]
+        }()
+        let incomingSessionSyncState: (SessionID, ExternalSessionSyncState?)? = {
+            guard case .session(let session) = event else {
+                return nil
+            }
+            return (session.id, session.externalSyncState)
         }()
         HostSwitchSignpost.event("runtime_event_reducer_started")
         let output = await eventReducer.reduce(
@@ -1176,12 +1202,14 @@ extension SessionStore {
         applyEventReducerOutput(output)
         HostSwitchSignpost.event("runtime_event_store_committed")
         noteAppReviewSignals(for: event, fallbackSessionID: sessionID)
-        if let id = computerHolderWorkingSessionID,
-           let updated = sessionsByID[id],
-           !updated.isRunningOnComputer,
-           !updated.isWaitingOnComputer,
-           !updated.isRunning {
-            scheduleHistoryReconcileAfterComputerHolderStopped(sessionID: id)
+        if let (eventSessionID, syncState) = incomingSessionSyncState,
+           let updated = sessionsByID[eventSessionID] {
+            handleExternalSessionStatusUpdate(
+                sessionID: eventSessionID,
+                previous: previousSessionBeforeEvent,
+                updated: updated,
+                syncState: syncState
+            )
         }
         if case .turnCompleted(let metadata) = event {
             scheduleMissingAssistantReplyBackfillIfNeeded(
@@ -2023,6 +2051,9 @@ extension SessionStore {
         if retainedWorkspaceCompletions != workspaceSessionFirstPageCompletionByKey {
             workspaceSessionFirstPageCompletionByKey = retainedWorkspaceCompletions
         }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+            replacements[$0.key.workspaceID] == nil
+        }
 
         let workspacesByID = Dictionary(
             uniqueKeysWithValues: reconciliation.workspaces.map { ($0.id, $0) }
@@ -2085,7 +2116,7 @@ extension SessionStore {
         if loadedSessionWorkspaceIDs != preferences.sessionWorkspaceIDs {
             saveSessionListPreferences()
         }
-        rebuildSessionIndexes()
+        rebuildSessionIndexes(trigger: "preferences_reload")
     }
 
     func saveSessionListPreferences() {
@@ -2524,6 +2555,9 @@ extension SessionStore {
         if retainedWorkspaceCompletions != workspaceSessionFirstPageCompletionByKey {
             workspaceSessionFirstPageCompletionByKey = retainedWorkspaceCompletions
         }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = observedWorkspaceSessionFirstPageAdvancedPagesByKey.filter {
+            $0.key.workspaceID != project.id
+        }
         clearSessionReminders(forProjectID: project.id)
         sessions = sessions.filter { $0.projectID != project.id }
         clearWorkspaceUnavailable(project.id)
@@ -2769,6 +2803,7 @@ extension SessionStore {
             reason: reason
         )
         resumeMissingAssistantReplyBackfillIfNeeded()
+        reconcileExternalLiveSyncForSelectedSession()
         return committedLease
     }
 
@@ -2809,6 +2844,7 @@ extension SessionStore {
         }
         selectionGeneration &+= 1
         selectedSessionID = value
+        stopExternalLiveSync(exceptSessionID: value)
     }
 
     func setStatusMessage(_ value: String?, presentation: StatusFeedbackPresentation = .toast) {
@@ -2907,6 +2943,7 @@ extension SessionStore {
         stopAllQueuedSessionMonitoring()
         cancelAllTurnCompletionReconciliations()
         cancelAllMissingAssistantReplyBackfills()
+        stopAllExternalLiveSync()
         queuedRunningTurnsBySessionID.removeAll()
         pendingPermissionTurnBoundariesBySessionID.removeAll()
         permissionTurnRetryRequirementsByClientMessageID.removeAll()
@@ -2992,12 +3029,15 @@ extension SessionStore {
         if !workspaceSessionFirstPageCompletionByKey.isEmpty {
             workspaceSessionFirstPageCompletionByKey = [:]
         }
+        observedWorkspaceSessionFirstPageAdvancedPagesByKey = [:]
         workspaceDirectorySessionIDsByKey = [:]
         workspaceCreatedSessionIDsByKey = [:]
         sessionListCooldownUntilByBudgetKey = [:]
         sessionLibraryIndexRefreshJob?.task.cancel()
         sessionLibraryIndexRefreshJob = nil
         lastSessionLibraryIndexRefreshAt = nil
+        deferredSessionLibraryCommits.removeAll()
+        isWorkspaceHorizontalScrollActive = false
         sessionListReconciliationTasksByProjectID.values.forEach { $0.cancel() }
         sessionListReconciliationTasksByProjectID = [:]
         missingRunningSessionReconciliationTasksByID.values.forEach { $0.cancel() }
@@ -3033,8 +3073,7 @@ extension SessionStore {
         pendingUserInputRequestsBySessionID = [:]
         pendingUserInputFormStateCache.resetForSessionChange()
         deliveredRuntimeNotificationIDs = []
-        threadGoalErrorMessage = nil
-        isUpdatingThreadGoal = false
+        resetThreadGoalOperations()
         appServerModelOptions = []
         appServerModelOptionsLastRefresh = nil
         turnModelTasksByRuntime.values.forEach { $0.task.cancel() }
@@ -3048,6 +3087,7 @@ extension SessionStore {
         permissionProfilesRefreshGeneration += 1
         permissionProfilesRefreshRequestedCWD = nil
         isRefreshingPermissionProfiles = false
+        runtimeCapabilityProbeHistory.retire()
         availableRuntimeProviders = ["codex"]
         runtimeChannelDiagnosticsByProvider = [:]
         threadGoalRuntimeProviders = ["codex"]
@@ -3059,7 +3099,7 @@ extension SessionStore {
         isRefreshingAccountTokenActivity = false
         accountTokenUsageRefreshHostScope = nil
         refreshingUsageRuntimeProviders = []
-        isRefreshingAppServerModels = false
+        appServerModelRefreshLease = nil
         capabilityList = nil
         capabilityErrorMessage = nil
         isRefreshingCapabilities = false

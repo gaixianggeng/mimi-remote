@@ -308,17 +308,13 @@ func (c *harnessNativeStreamConn) shutdown() {
 		streams = append(streams, stream)
 	}
 	c.streams = map[string]*harnessNativeWSStream{}
-	// 整条连接退役也必须归还会话名额：漏了这条，断线重连就会一直撞全局上限。
-	for _, stream := range streams {
-		c.releaseSessionSlotLocked(stream)
-	}
 	c.mu.Unlock()
 
 	// 先关信号再等协程：顺序反了会死等还在 select 上的 relay。
 	close(c.closedCh)
 	c.stop()
 	for _, stream := range streams {
-		stream.close()
+		c.closeRetiredStream(stream)
 	}
 	c.wg.Wait()
 }
@@ -437,12 +433,9 @@ func (c *harnessNativeStreamConn) relay(ctx context.Context, client *harnessclie
 		select {
 		case frame, ok := <-stream.upstream.Frames():
 			if !ok {
-				if c.isCurrentStream(stream) {
-					// 本地主动退订不走这里。上游物理断流必须让手机感知，
-					// 不能留下“WS 保活但逻辑订阅已死”的连接。
-					c.writeStreamError(stream.streamID, harnessNativeWSError("gateway/service-unavailable", "Harness 订阅已断开，请重新连接"))
-					_ = c.conn.Close()
-				}
+				// 当前流的物理断开需要重连。已退订的旧流不能关闭替代连接。
+				c.writeCarrierForStream(stream, harnessNativeStreamErrorPayload(stream.streamID,
+					harnessNativeWSError("gateway/service-unavailable", "Harness 订阅已断开，请重新连接")), true)
 				return
 			}
 			if !c.isCurrentStream(stream) {
@@ -473,11 +466,11 @@ func (c *harnessNativeStreamConn) forwardFrame(
 	// 载体层错误必须如实上报。契约 §8 缺陷 2 的后果正是这里：丢掉它，一次上游
 	// 报错会伪装成一次静默超时，用户与诊断都看不出区别。
 	if remoteErr, isFailure := frame.CarrierFailure(); isFailure {
-		c.writeStreamError(stream.streamID, remoteErr)
+		c.writeBoundStreamError(stream, remoteErr)
 		return false
 	}
 	if frame.IsCarrierEnd() {
-		c.writeEnd(stream.streamID)
+		c.endStream(stream)
 		return false
 	}
 
@@ -506,18 +499,22 @@ func (c *harnessNativeStreamConn) forwardEventsFrame(
 			ClientID string `json:"clientId"`
 		}
 		if json.Unmarshal(frame.Raw, &ready) != nil || strings.TrimSpace(ready.ClientID) == "" {
-			c.writeStreamError(stream.streamID, harnessNativeWSError("gateway/result-invalid", "$events ready 缺少有效关联值"))
+			c.writeBoundStreamError(stream, harnessNativeWSError("gateway/result-invalid", "$events ready 缺少有效关联值"))
 			return false
 		}
 		c.mu.Lock()
+		if c.closed || c.streams[stream.streamID] != stream {
+			c.mu.Unlock()
+			return false
+		}
 		if c.clientID != "" && c.clientID != ready.ClientID {
 			c.mu.Unlock()
-			c.writeStreamError(stream.streamID, harnessNativeWSError("gateway/result-invalid", "$events 代次发生变化，请重新连接"))
+			c.writeBoundStreamError(stream, harnessNativeWSError("gateway/result-invalid", "$events 代次发生变化，请重新连接"))
 			return false
 		}
 		c.clientID = ready.ClientID
 		c.mu.Unlock()
-		c.writeItem(stream.streamID, json.RawMessage(`{"type":"ready"}`))
+		c.writeItem(stream, json.RawMessage(`{"type":"ready"}`))
 		return true
 
 	case harnessclient.FrameWaterfall:
@@ -531,7 +528,7 @@ func (c *harnessNativeStreamConn) forwardEventsFrame(
 		}
 		_ = json.Unmarshal(frame.Raw, &cancel)
 		if c.registry.cancelDelivered(cancel.EventID) {
-			c.writeItem(stream.streamID, frame.Raw)
+			c.writeItem(stream, frame.Raw)
 		}
 		return true
 
@@ -571,7 +568,7 @@ func (c *harnessNativeStreamConn) deliverWaterfall(
 	sessionID, _ := c.registry.attribute(request)
 	if sessionID == "" {
 		// 本层没有暂存队列；不能注释声称“稍后重试”，实际却静默丢失。
-		c.writeStreamError(stream.streamID, harnessNativeWSError("gateway/result-invalid", "交互缺少可验证的会话归属"))
+		c.writeBoundStreamError(stream, harnessNativeWSError("gateway/result-invalid", "交互缺少可验证的会话归属"))
 		return
 	}
 	// 归属只是候选，仍需用可信会话摘要证明它落在授权范围内。
@@ -584,6 +581,11 @@ func (c *harnessNativeStreamConn) deliverWaterfall(
 		return
 	}
 
+	c.mu.Lock()
+	if c.closed || c.streams[stream.streamID] != stream {
+		c.mu.Unlock()
+		return
+	}
 	delivery := c.registry.registerDelivery(harnessNativeInteraction{
 		EventID:    eventID,
 		SessionID:  sessionID,
@@ -591,15 +593,16 @@ func (c *harnessNativeStreamConn) deliverWaterfall(
 		Request:    request.Request,
 		Generation: c.generation,
 	})
+	c.mu.Unlock()
 	switch delivery {
 	case harnessNativeDeliveryNew:
-		c.writeItem(stream.streamID, frame.Raw)
+		c.writeItem(stream, frame.Raw)
 	case harnessNativeDeliveryDuplicate, harnessNativeDeliveryTerminal:
 		return
 	case harnessNativeDeliveryFull:
-		c.writeStreamError(stream.streamID, harnessNativeWSError("gateway/service-unavailable", "待应答交互已达上限"))
+		c.writeBoundStreamError(stream, harnessNativeWSError("gateway/service-unavailable", "待应答交互已达上限"))
 	default:
-		c.writeStreamError(stream.streamID, harnessNativeWSError("gateway/result-invalid", "交互身份与已投递请求不一致"))
+		c.writeBoundStreamError(stream, harnessNativeWSError("gateway/result-invalid", "交互身份与已投递请求不一致"))
 	}
 }
 
@@ -614,12 +617,12 @@ func (c *harnessNativeStreamConn) forwardFollowFrame(
 	awaitingSnapshot bool,
 ) bool {
 	if !awaitingSnapshot {
-		c.writeItem(stream.streamID, frame.Raw)
+		c.writeItem(stream, frame.Raw)
 		return true
 	}
 	if frame.Type != harnessclient.FrameSnapshot {
 		// 首帧不是 snapshot，说明订阅没有按契约打开。不下发任何内容。
-		c.writeStreamError(stream.streamID, harnessNativeWSError("gateway/result-invalid", "follow 首帧不是 snapshot"))
+		c.writeBoundStreamError(stream, harnessNativeWSError("gateway/result-invalid", "follow 首帧不是 snapshot"))
 		return false
 	}
 	var snapshot struct {
@@ -629,19 +632,19 @@ func (c *harnessNativeStreamConn) forwardFollowFrame(
 		} `json:"header"`
 	}
 	if err := json.Unmarshal(frame.Raw, &snapshot); err != nil {
-		c.writeStreamError(stream.streamID, harnessNativeWSError("gateway/result-invalid", "snapshot 头部无法解析"))
+		c.writeBoundStreamError(stream, harnessNativeWSError("gateway/result-invalid", "snapshot 头部无法解析"))
 		return false
 	}
 	if got := strings.TrimSpace(snapshot.Header.ID); got == "" || got != stream.sessionID {
-		c.writeStreamError(stream.streamID, harnessNativeWSError("gateway/result-invalid", "snapshot 归属与订阅目标不一致"))
+		c.writeBoundStreamError(stream, harnessNativeWSError("gateway/result-invalid", "snapshot 归属与订阅目标不一致"))
 		return false
 	}
 	cwd := strings.TrimSpace(snapshot.Header.CWD)
 	if _, ok := c.router.gatewayScopeForPath(cwd); cwd == "" || !ok {
-		c.writeStreamError(stream.streamID, harnessNativeWSError("gateway/result-invalid", "snapshot 的工作目录不在授权范围内"))
+		c.writeBoundStreamError(stream, harnessNativeWSError("gateway/result-invalid", "snapshot 的工作目录不在授权范围内"))
 		return false
 	}
-	c.writeItem(stream.streamID, frame.Raw)
+	c.writeItem(stream, frame.Raw)
 	return true
 }
 
@@ -677,11 +680,11 @@ func (c *harnessNativeStreamConn) forwardControlFrame(
 		if errors.Is(err, errHarnessNativeControlShape) {
 			code = "gateway/result-invalid"
 		}
-		c.writeStreamError(stream.streamID, harnessNativeWSError(code, "控制流无法安全校验，已停止该订阅"))
+		c.writeBoundStreamError(stream, harnessNativeWSError(code, "控制流无法安全校验，已停止该订阅"))
 		return false
 	}
 	if raw != nil {
-		c.writeItem(stream.streamID, raw)
+		c.writeItem(stream, raw)
 	}
 	return true
 }
@@ -694,28 +697,11 @@ func (c *harnessNativeStreamConn) handleCancel(frame harnessNativeWSClientFrame)
 		return
 	}
 	c.mu.Lock()
-	stream, ok := c.streams[streamID]
-	if ok {
-		delete(c.streams, streamID)
-		c.releaseSessionSlotLocked(stream)
-		if stream.endpoint == harnessclient.EndpointEvents {
-			c.clientID = ""
-			c.eventsStreamID = ""
-		}
-	}
+	stream := c.streams[streamID]
 	c.mu.Unlock()
-	if !ok {
-		// 退订一条不存在或已结束的订阅是空操作，不是错误：客户端与中继对
-		// "谁先发现流已结束"本来就有竞态。
-		return
-	}
-	// follow 是观察租约，不是交互授权。页面离开不得删除有效 pending。
-	stream.close()
-	c.writeEnd(streamID)
-	if stream.endpoint == harnessclient.EndpointEvents {
-		// 不在同一移动连接上复用旧 clientId 或旧 pending。结束帧必须先于关闭
-		// 写出：倒过来移动端只会收到 1006，无法区分正常退役与链路故障。
-		_ = c.conn.Close()
+	if stream != nil {
+		// follow 是观察租约，不是交互授权。退订不会删除待应答交互。
+		c.endStream(stream)
 	}
 }
 
@@ -736,20 +722,13 @@ func (c *harnessNativeStreamConn) handleRespond(ctx context.Context, frame harne
 		return
 	}
 	if result == harnessNativeClaimSettled {
-		// 契约：迟到应答是空操作而非错误。不转发（转发只会拿到上游
-		// lookup-not-found），也不谎报成功。
-		// 移动端按 `settled` 撤卡——但不能声称本端回答获胜（也许是另一端先答的）。
-		c.writeRespondOutcome(
-			eventID,
-			harnessNativeRespondOutcomeSettled,
-			harnessNativeWSError("harness/interaction-settled", "该交互已终结，应答是空操作"),
-		)
+		c.writeSettledResponse(eventID)
 		return
 	}
 
 	outcome, err := harnessNativeValidateOutcome(pending.Event, frame.Outcome)
 	if err != nil {
-		c.registry.release(eventID)
+		c.registry.release(pending)
 		// 形状非法 = 这次应答没有被上游看到，可以改条件重试。
 		c.writeRespondOutcome(eventID, harnessNativeRespondOutcomeRejected, harnessNativeRemoteErrorFrom(err))
 		return
@@ -757,10 +736,11 @@ func (c *harnessNativeStreamConn) handleRespond(ctx context.Context, frame harne
 
 	c.mu.Lock()
 	clientID := c.clientID
+	events := c.streams[c.eventsStreamID]
 	c.mu.Unlock()
-	if clientID == "" {
+	if clientID == "" || events == nil {
 		// 还没收到 ready，就没有可用的 clientId。不能猜一个。
-		c.registry.release(eventID)
+		c.registry.release(pending)
 		// 还没发出，明确未执行。
 		c.writeRespondOutcome(
 			eventID,
@@ -772,19 +752,27 @@ func (c *harnessNativeStreamConn) handleRespond(ctx context.Context, frame harne
 
 	client, err := c.router.harnessNativeClientFor(ctx)
 	if err != nil {
-		c.registry.release(eventID)
-		c.writeRespondOutcome(eventID, harnessNativeRespondOutcomeUnknown, harnessNativeRemoteErrorFrom(err))
+		if c.canSubmitResponse(ctx, pending, clientID, events) {
+			c.registry.release(pending)
+			c.writeRespondOutcome(eventID, harnessNativeRespondOutcomeUnknown, harnessNativeRemoteErrorFrom(err))
+		}
 		return
 	}
-	if err := c.router.harnessNativeAuthorizeSession(ctx, client, pending.SessionID, nil); err != nil {
+	authErr := c.router.harnessNativeAuthorizeSession(ctx, client, pending.SessionID, nil)
+	// 目录请求等待期间，事件流仍可能收到 cancel 或结束。
+	// 最后一次认领检查划定本地提交边界，之后的取消与上游回执按各自结果收尾。
+	if !c.canSubmitResponse(ctx, pending, clientID, events) {
+		return
+	}
+	if authErr != nil {
 		// 拒绝发送；暂时目录故障不应假装成用户拒绝。
-		c.registry.release(eventID)
+		c.registry.release(pending)
 		var policyErr *harnessNativePolicyError
-		if errors.As(err, &policyErr) && policyErr.status == http.StatusForbidden {
+		if errors.As(authErr, &policyErr) && policyErr.status == http.StatusForbidden {
 			c.registry.forgetSession(pending.SessionID)
 		}
 		// 授权拒绝 = 没转发，明确未执行。
-		c.writeRespondOutcome(eventID, harnessNativeRespondOutcomeRejected, harnessNativeRemoteErrorFrom(err))
+		c.writeRespondOutcome(eventID, harnessNativeRespondOutcomeRejected, harnessNativeRemoteErrorFrom(authErr))
 		return
 	}
 	if err := client.RespondOutcome(ctx, clientID, eventID, json.RawMessage(mustMarshalRaw(outcome))); err != nil {
@@ -792,8 +780,10 @@ func (c *harnessNativeStreamConn) handleRespond(ctx context.Context, frame harne
 		if errors.As(err, &remoteErr) {
 			// 明确的业务失败：上游看见了这次应答并拒绝了它，没生效。
 			// 只有这种才回 `rejected`，让移动端放回重试。
-			c.registry.release(eventID)
-			c.writeRespondOutcome(eventID, harnessNativeRespondOutcomeRejected, harnessNativeRemoteErrorFrom(err))
+			if c.canSubmitResponse(ctx, pending, clientID, events) {
+				c.registry.release(pending)
+				c.writeRespondOutcome(eventID, harnessNativeRespondOutcomeRejected, harnessNativeRemoteErrorFrom(err))
+			}
 			return
 		}
 		// HTTP 结果未知：**可能已经生效**。回 `unknown` 而不是 `rejected`——
@@ -804,10 +794,34 @@ func (c *harnessNativeStreamConn) handleRespond(ctx context.Context, frame harne
 		_ = c.conn.Close()
 		return
 	}
-	// 只有上游接受了才终结。服务器收到应答 != Harness 已接受。
-	c.registry.settle(eventID)
-	// 明确接受才回执。移动端收到它才撤卡；在此之前卡片停在"提交中"。
-	c.writeRespondOutcome(eventID, harnessNativeRespondOutcomeAccepted, nil)
+	// 仅结算与本次认领匹配的交互。已收到同一认领取消时，保留上游确认回执。
+	if c.registry.settle(pending) {
+		c.writeRespondOutcome(eventID, harnessNativeRespondOutcomeAccepted, nil)
+	}
+}
+
+// canSubmitResponse 在绑定和认领仍有效时才允许提交或报告明确失败。
+func (c *harnessNativeStreamConn) canSubmitResponse(ctx context.Context, pending *harnessNativeInteraction, clientID string, events *harnessNativeWSStream) bool {
+	c.mu.Lock()
+	if c.closed || c.clientID != clientID || c.streams[c.eventsStreamID] != events || ctx.Err() != nil {
+		c.mu.Unlock()
+		// 此检查只在发出前或收到明确拒绝后执行。旧认领可以安全解除。
+		c.registry.release(pending)
+		return false
+	}
+	result, current := c.registry.confirmClaim(pending)
+	c.mu.Unlock()
+	if current && result == harnessNativeClaimSettled {
+		c.writeSettledResponse(pending.EventID)
+		return false
+	}
+	return current
+}
+
+func (c *harnessNativeStreamConn) writeSettledResponse(eventID string) {
+	// 客户端撤卡，同时保留实际答复可能来自其他端的语义。
+	c.writeRespondOutcome(eventID, harnessNativeRespondOutcomeSettled,
+		harnessNativeWSError("harness/interaction-settled", "该交互已终结，应答是空操作"))
 }
 
 // 应答回执的结论判别值。
@@ -837,9 +851,9 @@ func (c *harnessNativeStreamConn) writeRespondOutcome(
 	remoteErr *harnessclient.RemoteError,
 ) {
 	c.mu.Lock()
-	streamID := c.eventsStreamID
+	stream := c.streams[c.eventsStreamID]
 	c.mu.Unlock()
-	if streamID == "" || eventID == "" {
+	if stream == nil || eventID == "" {
 		// 没有 `$events` 订阅就没有可归属的通道。失败时至少把原因如实发出去，
 		// 不静默吞掉；成功时无卡可撤，不回执也不影响正确性。
 		if remoteErr != nil {
@@ -855,43 +869,48 @@ func (c *harnessNativeStreamConn) writeRespondOutcome(
 	if remoteErr != nil {
 		payload["error"] = remoteErr
 	}
-	c.writeRespondFrame(streamID, payload)
+	c.writeRespondFrame(stream, payload)
 }
 
 // writeRespondFrame 写一帧应答回执。
 //
 // 走 `item` 载体而不是新的顶层 type：移动端只解 item/error/end 三种载体帧，
 // 复用 item 让回执与其它流帧共用同一条解码路径，不必为它新增一套判别。
-func (c *harnessNativeStreamConn) writeRespondFrame(streamID string, payload map[string]any) {
+func (c *harnessNativeStreamConn) writeRespondFrame(stream *harnessNativeWSStream, payload map[string]any) {
 	payload["type"] = harnessNativeFrameResponded
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
-	c.writeItem(streamID, raw)
+	c.writeItem(stream, raw)
 }
 
-// finishStream 在一条订阅结束时把它从表里摘掉并释放上游。
-//
-// 关闭移动端连接这件事只能由"摘除者"做一次。本地退订已经在 handleCancel 里
-// 摘掉了条目，它紧接着要写一帧 CarrierEnd 再关连接；如果这里也照关一次，两次
-// Close 就会和那次 writeEnd 抢同一连接（writeMu 只护写、不护关），移动端会
-// 只看到 1006 异常关闭而拿不到结束帧，看不出这是一次正常退役。
-func (c *harnessNativeStreamConn) finishStream(stream *harnessNativeWSStream) {
+// retireStream 摘除仍归这条流所有的登记。上游连接关闭后再归还全局名额。
+func (c *harnessNativeStreamConn) retireStream(stream *harnessNativeWSStream) bool {
 	c.mu.Lock()
-	retired := false
-	if current, ok := c.streams[stream.streamID]; ok && current == stream {
-		delete(c.streams, stream.streamID)
-		c.releaseSessionSlotLocked(stream)
-		retired = true
-		if stream.endpoint == harnessclient.EndpointEvents {
-			c.clientID = ""
-			c.eventsStreamID = ""
-		}
+	if c.streams[stream.streamID] != stream {
+		c.mu.Unlock()
+		return false
+	}
+	delete(c.streams, stream.streamID)
+	if stream.endpoint == harnessclient.EndpointEvents {
+		c.clientID = ""
+		c.eventsStreamID = ""
 	}
 	c.mu.Unlock()
+	c.closeRetiredStream(stream)
+	return true
+}
+
+func (c *harnessNativeStreamConn) closeRetiredStream(stream *harnessNativeWSStream) {
 	stream.close()
-	if retired && stream.endpoint == harnessclient.EndpointEvents {
+	c.mu.Lock()
+	c.releaseSessionSlotLocked(stream)
+	c.mu.Unlock()
+}
+
+func (c *harnessNativeStreamConn) finishStream(stream *harnessNativeWSStream) {
+	if c.retireStream(stream) && stream.endpoint == harnessclient.EndpointEvents {
 		_ = c.conn.Close()
 	}
 }
@@ -904,15 +923,15 @@ func (c *harnessNativeStreamConn) isCurrentStream(stream *harnessNativeWSStream)
 
 // --- 帧写出 ---
 
-func (c *harnessNativeStreamConn) writeItem(streamID string, value json.RawMessage) {
-	c.writeCarrier(map[string]any{
+func (c *harnessNativeStreamConn) writeItem(stream *harnessNativeWSStream, value json.RawMessage) {
+	c.writeCarrierForStream(stream, map[string]any{
 		"type":     harnessclient.CarrierItem,
-		"streamId": streamID,
+		"streamId": stream.streamID,
 		"value":    value,
-	})
+	}, false)
 }
 
-func (c *harnessNativeStreamConn) writeStreamError(streamID string, remoteErr *harnessclient.RemoteError) {
+func harnessNativeStreamErrorPayload(streamID string, remoteErr *harnessclient.RemoteError) map[string]any {
 	payload := map[string]any{
 		"type":  harnessclient.CarrierError,
 		"error": remoteErr,
@@ -920,26 +939,53 @@ func (c *harnessNativeStreamConn) writeStreamError(streamID string, remoteErr *h
 	if streamID != "" {
 		payload["streamId"] = streamID
 	}
-	c.writeCarrier(payload)
+	return payload
 }
 
-func (c *harnessNativeStreamConn) writeEnd(streamID string) {
-	c.writeCarrier(map[string]any{
+func (c *harnessNativeStreamConn) writeStreamError(streamID string, remoteErr *harnessclient.RemoteError) {
+	c.writeCarrierForStream(nil, harnessNativeStreamErrorPayload(streamID, remoteErr), false)
+}
+
+func (c *harnessNativeStreamConn) writeBoundStreamError(stream *harnessNativeWSStream, remoteErr *harnessclient.RemoteError) {
+	c.writeCarrierForStream(stream, harnessNativeStreamErrorPayload(stream.streamID, remoteErr), false)
+}
+
+// endStream 在发送终帧前摘除原流和归还名额。移动端收到 End 后可以立即复用
+// streamId。持有写锁到终帧发出，确保同 ID 的替代流也在终帧后开始写数据。
+func (c *harnessNativeStreamConn) endStream(stream *harnessNativeWSStream) {
+	raw, err := json.Marshal(map[string]string{
 		"type":     harnessclient.CarrierEnd,
-		"streamId": streamID,
+		"streamId": stream.streamID,
 	})
+	if err != nil {
+		return
+	}
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.retireStream(stream) {
+		c.writeRawCarrierLocked(raw, stream.endpoint == harnessclient.EndpointEvents)
+	}
 }
 
-// writeCarrier 写出一帧载体帧。写失败说明链路已断，关连接即可，不重试。
-func (c *harnessNativeStreamConn) writeCarrier(payload map[string]any) {
+// writeCarrierForStream 在同一写锁内核对流归属并发送。若旧流已经被摘除，即使
+// streamId 被再次使用，旧流也不能发送数据、错误或关闭载体。主动退订的 end 也
+// 使用这把锁，确保已开始写的旧流数据排在 end 之前。
+func (c *harnessNativeStreamConn) writeCarrierForStream(stream *harnessNativeWSStream, payload map[string]any, closeTransport bool) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	if stream != nil && !c.isCurrentStream(stream) {
+		return
+	}
+	c.writeRawCarrierLocked(raw, closeTransport)
+}
+
+func (c *harnessNativeStreamConn) writeRawCarrierLocked(raw []byte, closeTransport bool) {
 	_ = c.conn.SetWriteDeadline(time.Now().Add(harnessNativeWSWriteWait))
-	if err := c.conn.WriteMessage(websocket.TextMessage, raw); err != nil {
+	if err := c.conn.WriteMessage(websocket.TextMessage, raw); err != nil || closeTransport {
 		_ = c.conn.Close()
 	}
 }

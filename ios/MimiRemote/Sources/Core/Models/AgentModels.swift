@@ -115,6 +115,8 @@ struct AgentSession: Identifiable, Codable, Hashable {
     /// Codex 会话的 writer 被电脑上另一个 Codex 进程占着（通常是普通 Desktop “This Mac”）。只说明
     /// 占用，不代表正在运行，也不决定能否写入。nil 表示不知道；不持久化，冷启动后以列表为准。
     var writerHeldElsewhere: Bool? = nil
+    /// 电脑端外部持有/占用时的实时同步元数据（活跃态、transcript revision、触发原因）；仅内存态，不持久化。
+    var externalSyncState: ExternalSessionSyncState? = nil
     /// Claude 桌面版"主会话派生会话"的父会话线程 ID，只用于列表分组展示。
     /// 派生会话是完整会话，和 `parentThreadID`（子 Agent，只读）无关，不参与授权。
     var spawnedFromThreadID: String?
@@ -226,6 +228,7 @@ struct AgentSession: Identifiable, Codable, Hashable {
         canAcceptDirectInput: Bool? = nil,
         claudeOwner: ClaudeSessionOwner? = nil,
         writerHeldElsewhere: Bool? = nil,
+        externalSyncState: ExternalSessionSyncState? = nil,
         spawnedFromThreadID: String? = nil,
         sessionOrigin: String? = nil,
         cwdMissing: Bool? = nil,
@@ -273,6 +276,7 @@ struct AgentSession: Identifiable, Codable, Hashable {
         self.canAcceptDirectInput = canAcceptDirectInput
         self.claudeOwner = claudeOwner
         self.writerHeldElsewhere = writerHeldElsewhere
+        self.externalSyncState = externalSyncState
         let normalizedSpawnedFrom = spawnedFromThreadID?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.spawnedFromThreadID = normalizedSpawnedFrom?.isEmpty == false && normalizedSpawnedFrom != id
             ? normalizedSpawnedFrom
@@ -615,9 +619,27 @@ extension AgentSession {
             break
         }
 
-        // 被别处占用时不能显示成“历史记录”：那等于告诉用户这条会话已经结束。这里也不说“运行中”，
-        // 共享 App Server 看不到另一个实例里的回合。
+        // 被别处占用时不能显示成“历史记录”：那等于告诉用户这条会话已经结束。
+        // 服务端确认 rollout 正在写入（busy）或等待确认（waiting）时分层展示；静态占锁仍只说“已在电脑打开”，绝不假转圈。
         if writerHeldElsewhere == true {
+            if let reason = externalWaitingReason {
+                return AgentSessionDisplayStatus(
+                    title: reason.title,
+                    systemImage: "desktopcomputer",
+                    tone: .warning,
+                    showsSpinner: false,
+                    staysVisibleInList: true
+                )
+            }
+            if isExternallyRunningOnComputer {
+                return AgentSessionDisplayStatus(
+                    title: L10n.text("ui.running_on_computer"),
+                    systemImage: "desktopcomputer",
+                    tone: .active,
+                    showsSpinner: true,
+                    staysVisibleInList: true
+                )
+            }
             return AgentSessionDisplayStatus(
                 title: L10n.text("ui.session_open_on_computer"),
                 systemImage: "desktopcomputer",

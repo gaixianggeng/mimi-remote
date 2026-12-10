@@ -407,6 +407,88 @@ public sealed class OnboardingViewModelTests
         Assert.False(session.HasActiveTicket);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PairingPageRetirementPreventsLatePreflightFromPublishingGate(bool fails)
+    {
+        var valid = BuildWindowsReport("pair", true, true, serviceOk: true, tailscaleReady: true);
+        var retired = BuildWindowsReport("pair", false, false, serviceOk: false);
+        var pending = new TaskCompletionSource<OnboardingPreflightReport>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var gate = OnboardingGateState.Confirmed;
+        // Mimic ClientContext's publication barrier. No newer preflight starts
+        // when the user opens Overview, so the retiring page must cancel.
+        var backend = new FakePairingBackend(() => DateTimeOffset.UtcNow)
+        {
+            OnPreflightPair = async token =>
+            {
+                try
+                {
+                    var report = await pending.Task;
+                    token.ThrowIfCancellationRequested();
+                    gate = OnboardingNavigationGate.Evaluate(report);
+                    return report;
+                }
+                catch (IOException)
+                {
+                    token.ThrowIfCancellationRequested();
+                    gate = OnboardingNavigationGate.Evaluate(null);
+                    throw;
+                }
+            },
+            Report = valid,
+        };
+        using var session = new PairingSessionController(backend);
+        var page = new PageState();
+        session.SetActive(true);
+        var refresh = page.RunAsync(() => session.RefreshAsync());
+        session.SetActive(false);
+
+        if (fails)
+        {
+            pending.SetException(new IOException("fixture-preflight-failure"));
+        }
+        else
+        {
+            pending.SetResult(retired);
+        }
+        await refresh;
+
+        Assert.Equal(OnboardingGateState.Confirmed, gate);
+        Assert.Null(session.Report);
+        Assert.Equal(PairingSessionController.DefaultPrompt, session.Note);
+        Assert.False(session.CanGenerate);
+    }
+
+    [Fact]
+    public async Task PairingReactivationWaitsForFreshRouteEvidenceBeforeGenerating()
+    {
+        var valid = BuildWindowsReport("pair", true, true, serviceOk: true, tailscaleReady: true);
+        var pending = new TaskCompletionSource<OnboardingPreflightReport>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var backend = new FakePairingBackend(() => DateTimeOffset.UtcNow)
+        {
+            Report = valid,
+            OnPreflightPair = _ => pending.Task,
+        };
+        using var session = new PairingSessionController(backend);
+        var page = new PageState();
+        session.SetActive(true);
+        var firstRefresh = page.RunAsync(() => session.RefreshAsync());
+
+        // The view model preserves its outer RunAsync gate while activation
+        // changes and queues a refresh behind WhenIdle.
+        session.SetActive(false);
+        session.SetActive(true);
+        pending.SetResult(valid);
+        await firstRefresh;
+        Assert.False(session.CanGenerate);
+        Assert.Null(session.Report);
+
+        backend.OnPreflightPair = null;
+        await page.RunAsync(() => session.RefreshAsync());
+        Assert.True(session.CanGenerate);
+    }
+
     [Fact]
     public void AvailableCodexWithFailedAccountProbeShowsTheProbeDiagnostic()
     {
@@ -1396,6 +1478,7 @@ public sealed class OnboardingViewModelTests
     private sealed class FakePairingBackend(Func<DateTimeOffset> clock) : IPairingSessionBackend
     {
         public OnboardingPreflightReport Report { get; set; } = null!;
+        public Func<CancellationToken, Task<OnboardingPreflightReport>>? OnPreflightPair { get; set; }
         public PairingTicketReceipt? NextTicket { get; set; }
         public Task<PairingTicketReceipt>? PendingTicket { get; set; }
         public List<string> EnabledTransports { get; } = [];
@@ -1406,7 +1489,7 @@ public sealed class OnboardingViewModelTests
         public Func<string, Task>? OnEnableTransport { get; set; }
 
         public Task<OnboardingPreflightReport> PreflightPairAsync(CancellationToken cancellationToken) =>
-            Task.FromResult(Report);
+            OnPreflightPair?.Invoke(cancellationToken) ?? Task.FromResult(Report);
 
         public Task<PairingTicketReceipt> PairAsync(string network, CancellationToken cancellationToken) =>
             PendingTicket ?? Task.FromResult(NextTicket ?? new PairingTicketReceipt

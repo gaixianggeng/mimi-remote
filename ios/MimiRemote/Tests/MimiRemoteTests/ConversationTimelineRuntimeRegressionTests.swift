@@ -8,7 +8,7 @@ import XCTest
 /// fixture 只写入脱敏的本地历史，不连接真实 runtime，也不依赖某个滚动策略布尔函数。
 @MainActor
 final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
-    func testActiveProcessCollapsesWhenOnlySessionStatusChanges() async throws {
+    func testActiveProcessCollapsesByDefaultWhileCommentaryStaysVisible() async throws {
         for provider in [TimelineRuntimeProviderFixture.codex, .claude, .deepseek] {
             let fixture = try makeFixture(provider: provider)
             defer {
@@ -16,55 +16,61 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
                 ConversationTimelineViewport.testingViewObserver = nil
             }
             _ = try await waitForFirstReadableTail(in: fixture.host.view, provider: provider)
-            let steps: [CodexHistoryMessage] = (0..<2).map { (index: Int) -> CodexHistoryMessage in
-                let timestamp = Date(timeIntervalSince1970: Double(2_000 + index))
-                let ordinal = Int64(2_000 + index)
-                return CodexHistoryMessage(
-                    id: "live-process-\(index)", role: "assistant", kind: .commentary,
-                    content: index == 0 ? "检查配置" : "读取代码",
-                    createdAt: timestamp, turnID: "live-turn",
-                    timelineOrdinal: ordinal, turnLifecycle: .inProgress
-                )
-            }
+            let steps: [CodexHistoryMessage] = [
+                CodexHistoryMessage(
+                    id: "live-cmd-0", role: "system", kind: .commandSummary, content: "检查配置",
+                    activityPayload: ConversationActivityPayload(
+                        category: .runCommand, displayTitle: "检查配置", status: "completed"
+                    ),
+                    createdAt: Date(timeIntervalSince1970: 2_000), turnID: "live-turn",
+                    timelineOrdinal: 2_000, turnLifecycle: .inProgress
+                ),
+                CodexHistoryMessage(
+                    id: "live-cmd-1", role: "system", kind: .commandSummary, content: "读取代码",
+                    activityPayload: ConversationActivityPayload(
+                        category: .runCommand, displayTitle: "读取代码", status: "inProgress"
+                    ),
+                    createdAt: Date(timeIntervalSince1970: 2_001), turnID: "live-turn",
+                    timelineOrdinal: 2_001, turnLifecycle: .inProgress
+                ),
+                CodexHistoryMessage(
+                    id: "live-commentary-0", role: "assistant", kind: .commentary, content: "正在核对关键模块并运行验证。",
+                    createdAt: Date(timeIntervalSince1970: 2_002), turnID: "live-turn",
+                    timelineOrdinal: 2_002, turnLifecycle: .inProgress
+                ),
+            ]
             fixture.sessionStore.sessions[0].status = "running"
             fixture.sessionStore.sessions[0].activeTurnID = "live-turn"
             fixture.conversationStore.setHistory(steps, sessionID: fixture.primarySessionID)
             let source = fixture.conversationStore.timelineSource(for: fixture.primarySessionID)
             let first = try XCTUnwrap(source.messages.first { $0.stableID == steps[0].id })
             let second = try XCTUnwrap(source.messages.first { $0.stableID == steps[1].id })
-            let expandedDeadline = Date().addingTimeInterval(5)
-            var hasSeparateRows = false
+            let commentary = try XCTUnwrap(source.messages.first { $0.stableID == steps[2].id })
+            let deadline = Date().addingTimeInterval(5)
+            var matchesCollapsedWithCommentary = false
             repeat {
                 fixture.host.view.layoutIfNeeded()
                 if let firstView = fixture.markerViews.object(forKey: first.id as NSUUID),
                    let secondView = fixture.markerViews.object(forKey: second.id as NSUUID),
-                   firstView.window != nil, secondView.window != nil {
-                    hasSeparateRows = firstView !== secondView
+                   let commentaryView = fixture.markerViews.object(forKey: commentary.id as NSUUID),
+                   firstView.window != nil, secondView.window != nil, commentaryView.window != nil {
+                    matchesCollapsedWithCommentary = firstView === secondView && commentaryView !== firstView
                 }
-                if hasSeparateRows { break }
+                if matchesCollapsedWithCommentary { break }
                 try await Task.sleep(for: .milliseconds(16))
-            } while Date() < expandedDeadline
-            XCTAssertTrue(hasSeparateRows, "\(provider.label) 当前轮的两个过程步骤应各自显示")
+            } while Date() < deadline
+            XCTAssertTrue(
+                matchesCollapsedWithCommentary,
+                "\(provider.label) 进行中过程步骤应默认收起在同一个过程总览内，阶段性 commentary 保持独立显示"
+            )
 
-            // 不写入新消息，专门验证会话从 running 变为 idle 能触发 UI 重投影。
+            // 会话从 running 变为 idle 后继续保持收起与贴底稳定。
             fixture.sessionStore.sessions[0].status = "idle"
-            let collapsedDeadline = Date().addingTimeInterval(5)
-            var hasSharedSummary = false
-            repeat {
-                fixture.host.view.layoutIfNeeded()
-                if let firstView = fixture.markerViews.object(forKey: first.id as NSUUID),
-                   let secondView = fixture.markerViews.object(forKey: second.id as NSUUID),
-                   firstView.window != nil, secondView.window != nil {
-                    hasSharedSummary = firstView === secondView
-                }
-                if hasSharedSummary { break }
-                try await Task.sleep(for: .milliseconds(16))
-            } while Date() < collapsedDeadline
-            XCTAssertTrue(hasSharedSummary, "\(provider.label) 结束后两个步骤只共享同一个过程总览")
+            try await Task.sleep(for: .milliseconds(100))
             XCTAssertEqual(fixture.conversationStore.timelineSource(for: fixture.primarySessionID).revision, source.revision)
             let scrollView = try XCTUnwrap(conversationTimelineScrollView(in: fixture.host.view))
             try await assertReadableFramesStayAtTail(in: fixture.host.view, frameCount: 8,
-                                                     provider: provider, context: "过程自动收起")
+                                                     provider: provider, context: "进行中过程默认收起")
             XCTAssertLessThanOrEqual(distanceFromBottom(scrollView), 4)
         }
     }

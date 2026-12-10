@@ -1,3 +1,4 @@
+import Darwin
 import SwiftUI
 import UIKit
 
@@ -117,7 +118,7 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
     private var isMessageMenuPresented = false
     private var pendingSelection = false
     private var pressLocation = CGPoint.zero
-    private var document = MessageTextDocument(text: NSAttributedString(string: ""), codeBlocks: [])
+    private var codeBlocks: [MessageTextDocument.CodeBlock] = []
     private var messageStyle: MessageTextStyle?
     private var renderedContent: MessageTextContent?
     private var codeBackgrounds: [UIView] = []
@@ -127,6 +128,10 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
     private lazy var messagePress = UILongPressGestureRecognizer(target: self, action: #selector(showMessageMenu(_:)))
     private lazy var linkTap = UITapGestureRecognizer(target: self, action: #selector(openTappedLink(_:)))
     private lazy var outsideTap = UITapGestureRecognizer(target: self, action: #selector(dismissSelection))
+
+    #if DEBUG
+    private(set) var provisionalAppendCountForTesting = 0
+    #endif
 
     init() {
         let storage = NSTextStorage()
@@ -170,8 +175,39 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         // SwiftUI 会为尺寸探测和状态更新多次计算 body。正文与样式不变时，
         // 沿用当前 TextKit 文档，避免重复构建整段富文本、重设代码控件和触发布局。
         guard renderedContent != content || messageStyle != style else { return }
-        apply(content.document(style: style), style: style)
+        if !appendProvisionalParagraph(content, style: style) {
+            apply(content.document(style: style), style: style)
+        }
         renderedContent = content
+    }
+
+    private func appendProvisionalParagraph(_ content: MessageTextContent, style: MessageTextStyle) -> Bool {
+        guard !isSelectingMessageText, !isMessageMenuPresented, !pendingSelection, !isFirstResponder,
+              messageStyle == style,
+              case .provisionalStreamingParagraph(var previous) = renderedContent,
+              case .provisionalStreamingParagraph(var updated) = content else { return false }
+
+        // The exact prefix proves the byte offset even after a skipped UI
+        // update. A joining grapheme must be formatted as part of the paragraph.
+        let prefixByteCount = previous.utf8.count
+        let isExactAppend = updated.withUTF8 { updatedBytes in
+            previous.withUTF8 { previousBytes in
+                guard !previousBytes.isEmpty, updatedBytes.count > previousBytes.count,
+                      let oldBytes = previousBytes.baseAddress, let newBytes = updatedBytes.baseAddress else { return false }
+                return memcmp(oldBytes, newBytes, previousBytes.count) == 0
+            }
+        }
+        guard isExactAppend else { return false }
+        let bytes = updated.utf8
+        let suffixStart = bytes.index(bytes.startIndex, offsetBy: prefixByteCount)
+        guard let boundary = suffixStart.samePosition(in: updated) else { return false }
+        textStorage.append(style.unformattedMarkdownParagraph(String(updated[boundary...])))
+        invalidateIntrinsicContentSize()
+        setNeedsLayout()
+        #if DEBUG
+        provisionalAppendCountForTesting += 1
+        #endif
+        return true
     }
 
     func apply(_ updated: MessageTextDocument, style: MessageTextStyle) {
@@ -181,10 +217,10 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         linkTextAttributes = [.foregroundColor: style.linkColor]
         if style.markdown.underlinesLinks { linkTextAttributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
         let preserved = isSelectingMessageText
-            ? MessageTextSelectionPolicy.preservedRange(selectedRange, previous: document.text.string, updated: updated.text.string)
+            ? MessageTextSelectionPolicy.preservedRange(selectedRange, previous: textStorage.string, updated: updated.text.string)
             : nil
         let changed = !textStorage.isEqual(to: updated.text)
-        document = updated
+        codeBlocks = updated.codeBlocks
         if changed {
             // 流式追加继续使用同一个 TextKit 文档；已有选区只在其前面的文字未变时保留。
             if isSelectingMessageText && preserved == nil { dismissSelection() }
@@ -200,7 +236,7 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         textContainer.size = CGSize(width: width, height: .greatestFiniteMagnitude)
         layoutManager.ensureLayout(for: textContainer)
         let used = layoutManager.usedRect(for: textContainer)
-        return CGSize(width: fillsWidth ? width : max(1, min(width, ceil(used.maxX))), height: max(1, ceil(used.maxY) + (document.codeBlocks.last?.range.upperBound == textStorage.length ? 10 : 0)))
+        return CGSize(width: fillsWidth ? width : max(1, min(width, ceil(used.maxX))), height: max(1, ceil(used.maxY) + (codeBlocks.last?.range.upperBound == textStorage.length ? 10 : 0)))
     }
 
     override func layoutSubviews() {
@@ -355,12 +391,12 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
     }
 
     private func updateCodeControls() {
-        while codeBackgrounds.count > document.codeBlocks.count {
+        while codeBackgrounds.count > codeBlocks.count {
             codeBackgrounds.removeLast().removeFromSuperview()
             codeLabels.removeLast().removeFromSuperview()
             codeCopyButtons.removeLast().removeFromSuperview()
         }
-        while codeBackgrounds.count < document.codeBlocks.count {
+        while codeBackgrounds.count < codeBlocks.count {
             let background = UIView()
             background.isUserInteractionEnabled = false
             background.layer.cornerRadius = 8
@@ -378,7 +414,7 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
             codeCopyButtons.append(button)
         }
         guard let style = messageStyle else { return }
-        for (index, block) in document.codeBlocks.enumerated() {
+        for (index, block) in codeBlocks.enumerated() {
             codeBackgrounds[index].backgroundColor = UIColor(style.markdown.codeBackground)
             codeLabels[index].text = block.language
             codeLabels[index].font = style.font(size: 13)
@@ -388,7 +424,7 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
     }
 
     private func layoutCodeControls() {
-        for (index, block) in document.codeBlocks.enumerated() {
+        for (index, block) in codeBlocks.enumerated() {
             let glyphs = layoutManager.glyphRange(forCharacterRange: block.range, actualCharacterRange: nil)
             let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
             codeBackgrounds[index].frame = CGRect(x: 0, y: rect.minY, width: bounds.width, height: rect.height + 10)
@@ -398,7 +434,7 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
     }
 
     @objc private func copyCode(_ sender: UIButton) {
-        guard let index = codeCopyButtons.firstIndex(of: sender), document.codeBlocks.indices.contains(index) else { return }
-        UIPasteboard.general.string = document.codeBlocks[index].text
+        guard let index = codeCopyButtons.firstIndex(of: sender), codeBlocks.indices.contains(index) else { return }
+        UIPasteboard.general.string = codeBlocks[index].text
     }
 }

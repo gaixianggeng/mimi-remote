@@ -340,6 +340,50 @@ final class ConversationStore: ObservableObject {
         loadedHistorySessionIDs.insert(scopedSessionID)
     }
 
+    /// 旁观态增量合并电脑端最新轮次：
+    /// - 不重置完整历史投影缓存，不删除已有更早轮次；
+    /// - 复用已有 UUID（保留用户已展开的过程与工具卡片）；
+    /// - 无变化时零发布；有变化时以 `.live` 原因发布，配合时间线智能吸底与上翻锚点保持。
+    @discardableResult
+    func mergeExternalLiveTurnSnapshot(
+        _ history: [CodexHistoryMessage],
+        sessionID: String,
+        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:]
+    ) -> Bool {
+        guard !history.isEmpty else {
+            return false
+        }
+        let scopedSessionID = scopedSessionID(for: sessionID)
+        _ = flushPendingAssistantDelta(sessionID: sessionID)
+        let converted = projectedIncrementalHistoryMessages(history, sessionID: sessionID)
+        for message in converted {
+            if let stableID = message.stableID {
+                let key = stableCacheKey(stableID: stableID, sessionID: sessionID)
+                messageUUIDByStableMessageID[key] = message.id
+                if let revision = message.revision {
+                    revisionByStableMessageID[key] = max(revisionByStableMessageID[key] ?? revision, revision)
+                }
+            }
+        }
+        let current = messagesByScopedSessionID[scopedSessionID] ?? []
+        let merged = mergeHistory(
+            converted,
+            with: current,
+            sessionID: sessionID,
+            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
+            snapshotOrdering: .incrementalFragments
+        )
+        recordTurnLifecycles(from: merged, sessionID: sessionID)
+        if areMessagesEquivalent(current, merged) {
+            loadedHistorySessionIDs.insert(scopedSessionID)
+            touchConversationSession(scopedSessionID)
+            return false
+        }
+        setMessages(merged, sessionID: sessionID, changeReasons: .live)
+        loadedHistorySessionIDs.insert(scopedSessionID)
+        return true
+    }
+
     func appendUser(_ text: String, sessionID: String, createdAt: Date? = nil) {
         appendLocalUser(text, sessionID: sessionID, clientMessageID: nil, sendStatus: .sent, createdAt: createdAt)
     }
@@ -1146,6 +1190,11 @@ final class ConversationStore: ObservableObject {
         var list = messagesByScopedSessionID[scopedSessionID] ?? []
         if let index = messageIndex(stableID: pending.stableID, scopedSessionID: scopedSessionID)
             ?? messageIndex(uuid: pending.uuid, scopedSessionID: scopedSessionID) {
+            let extendsStreamingTail = index == list.count - 1
+                && list[index].role == .assistant
+                && list[index].kind == .message
+                && list[index].sendStatus == .sending
+                && pending.kind == .message
             let previousRetainedByteCount = estimatedRetainedByteCount(of: list[index])
             list[index].appendContent(pending.text)
             list[index].kind = pending.kind
@@ -1159,7 +1208,8 @@ final class ConversationStore: ObservableObject {
                 list,
                 scopedSessionID: scopedSessionID,
                 rebuildIndexes: false,
-                retainedByteDelta: retainedByteDelta
+                retainedByteDelta: retainedByteDelta,
+                extendsStreamingTail: extendsStreamingTail
             )
             return true
         }
@@ -1327,7 +1377,8 @@ final class ConversationStore: ObservableObject {
         scopedSessionID: ScopedSessionID,
         rebuildIndexes: Bool = true,
         retainedByteDelta: Int? = nil,
-        changeReasons: ConversationTimelineChangeReasons = .live
+        changeReasons: ConversationTimelineChangeReasons = .live,
+        extendsStreamingTail: Bool = false
     ) {
         touchConversationSession(scopedSessionID)
         if let retainedByteDelta,
@@ -1350,7 +1401,7 @@ final class ConversationStore: ObservableObject {
             let evictedMessages = nextMessagesBySessionID.removeValue(forKey: evictedSessionID) ?? []
             clearConversationSessionState(scopedSessionID: evictedSessionID, messages: evictedMessages)
         }
-        timelineSourceTracker.record(changeReasons, for: scopedSessionID)
+        timelineSourceTracker.record(changeReasons, for: scopedSessionID, extendsStreamingTail: extendsStreamingTail)
         messagesByScopedSessionID = nextMessagesBySessionID
         if rebuildIndexes {
             rebuildMessageIndexes(for: scopedSessionID, messages: list)

@@ -30,6 +30,31 @@ struct SessionsPage: Equatable {
     let hasMore: Bool
     let listMeta: SessionListMeta?
     let rawSortEvidenceBySessionID: [SessionID: RawSortEvidence]
+    /// 仅观测：本批聚合响应中实际推进的远端页数（`.samePageRetry` 不计入，`nil` 表示单页原始响应；不参与业务判等）。
+    let observedAdvancedPageCount: Int?
+
+    /// 仅观测：解析本页响应实际推进的远端页数；聚合响应优先使用 `observedAdvancedPageCount`，
+    /// 原始单页响应（`nil`）回退按 `listMeta` 推导（`.samePageRetry` 为 `0`，其余为 `1`）。
+    var resolvedObservedAdvancedPageCount: Int {
+        if let observed = observedAdvancedPageCount {
+            return max(0, observed)
+        }
+        if case .samePageRetry = SessionListMeta.resolvedDisposition(
+            from: listMeta,
+            isControlledGlobal: false
+        ) {
+            return 0
+        }
+        return 1
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.sessions == rhs.sessions
+            && lhs.nextCursor == rhs.nextCursor
+            && lhs.hasMore == rhs.hasMore
+            && lhs.listMeta == rhs.listMeta
+            && lhs.rawSortEvidenceBySessionID == rhs.rawSortEvidenceBySessionID
+    }
 
     init(response: SessionsResponse) {
         self.sessions = response.sessions
@@ -37,6 +62,7 @@ struct SessionsPage: Equatable {
         self.hasMore = response.hasMore ?? false
         self.listMeta = nil
         self.rawSortEvidenceBySessionID = [:]
+        self.observedAdvancedPageCount = nil
     }
 
     init(
@@ -44,13 +70,15 @@ struct SessionsPage: Equatable {
         nextCursor: String? = nil,
         hasMore: Bool = false,
         listMeta: SessionListMeta? = nil,
-        rawSortEvidenceBySessionID: [SessionID: RawSortEvidence] = [:]
+        rawSortEvidenceBySessionID: [SessionID: RawSortEvidence] = [:],
+        observedAdvancedPageCount: Int? = nil
     ) {
         self.sessions = sessions
         self.nextCursor = nextCursor
         self.hasMore = hasMore
         self.listMeta = listMeta
         self.rawSortEvidenceBySessionID = rawSortEvidenceBySessionID
+        self.observedAdvancedPageCount = observedAdvancedPageCount
     }
 }
 

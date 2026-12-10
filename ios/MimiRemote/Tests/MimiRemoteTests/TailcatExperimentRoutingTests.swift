@@ -630,11 +630,13 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         let prepared = await fixture.controller.prepareRoute(appStore: fixture.store)
         let usedFallback = await fixture.controller.useSavedRouteOnce(.tailscale, appStore: fixture.store)
         let recovered = await fixture.controller.recoverRouteFromForeground(appStore: fixture.store)
+        let refresh = await fixture.controller.refreshPathDiagnostic(appStore: fixture.store, reconnectIfNeeded: true)
         let startCallCount = await fixture.runtime.startCallCount()
 
         XCTAssertTrue(prepared)
         XCTAssertTrue(usedFallback)
         XCTAssertTrue(recovered)
+        XCTAssertNil(refresh)
         XCTAssertEqual(startCallCount, 1)
         XCTAssertEqual(fixture.controller.state, .usingTemporaryRoute(.tailscale))
         XCTAssertFalse(fixture.store.isTailcatExperimentModeEnabled)
@@ -2043,6 +2045,97 @@ final class TailcatExperimentRoutingTests: XCTestCase {
         XCTAssertTrue(endpoints.isEmpty)
         XCTAssertEqual(fixture.store.connectionStatus, initial)
         XCTAssertNil(fixture.store.lastError)
+    }
+
+    func testNetworkReturnStartsMissingTailcatRouteBeforeLoadingOfflineStartup() async throws {
+        let endpoint = "http://127.0.0.1:49152"
+        let fixture = try makeControllerFixture(startResults: [.success(endpoint)], managedProfile: true)
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let project = makeProject(id: "tailcat-offline-startup")
+        let path = TestNetworkPathStatusSource(initialStatus: .unsatisfied)
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            projectsHandler: {
+                XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, endpoint)
+                return [project]
+            },
+            messagesResult: []
+        )
+        let sessions = SessionStore(
+            appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller, clientFactory: { client }, networkPathStatusSource: path
+        )
+        XCTAssertNil(fixture.store.tailcatExperimentEndpoint)
+        XCTAssertNil(sessions.loadedWorkspaceCatalogScope)
+
+        path.emit(.satisfied)
+        path.emit(.satisfied)
+        try await waitForNetworkReachability(.satisfied, store: sessions)
+        let recovery = try XCTUnwrap(sessions.networkRecoveryTask)
+        await recovery.value
+
+        let starts = await fixture.runtime.startCallCount()
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, endpoint)
+        XCTAssertTrue(fixture.store.connectionStatus.isConnected)
+        XCTAssertEqual(sessions.loadedWorkspaceCatalogScope, fixture.store.activeHostScope)
+        XCTAssertNotNil(sessions.projectsByID[project.id])
+    }
+
+    func testNetworkReturnDuringFailedForegroundProbeReopensTailcatSession() async throws {
+        let firstEndpoint = "http://127.0.0.1:49152"
+        let restoredEndpoint = "http://127.0.0.1:49153"
+        let fixture = try makeControllerFixture(
+            startResults: [.success(firstEndpoint), .failure(.startFailed), .success(restoredEndpoint)],
+            localEndpointProbe: { _ in false }, managedProfile: true
+        )
+        defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+        let initialReady = await fixture.controller.prepareRoute(appStore: fixture.store)
+        XCTAssertTrue(initialReady)
+        let project = makeProject(id: "tailcat-foreground")
+        let running = makeSession(id: "tailcat-running", projectID: project.id, title: "Running", status: "running", source: "codex")
+        let client = MockSessionStoreClient(projects: [project], sessions: [running], messagesResult: [])
+        let path = TestNetworkPathStatusSource(initialStatus: .satisfied)
+        var sockets: [MockWebSocketClient] = []
+        let sessions = SessionStore(
+            appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+            tailcatExperimentController: fixture.controller, clientFactory: { client },
+            webSocketFactory: {
+                XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, sockets.isEmpty ? firstEndpoint : restoredEndpoint)
+                let socket = MockWebSocketClient()
+                sockets.append(socket)
+                return socket
+            },
+            networkPathStatusSource: path
+        )
+        sessions.selectedProjectID = project.id
+        await sessions.refreshAll()
+        sessions.takeOverSession(running)
+        await sessions.selectSession(running)
+        try XCTUnwrap(sockets.first).emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: sessions)
+
+        sessions.suspendForBackground()
+        path.emit(.unsatisfied)
+        try await waitForNetworkReachability(.unsatisfied, store: sessions)
+        let failedPathGeneration = sessions.networkPathGeneration
+        let foregroundReady = await fixture.controller.recoverRouteFromForeground(appStore: fixture.store)
+        XCTAssertFalse(foregroundReady)
+        XCTAssertNil(fixture.store.tailcatExperimentEndpoint)
+
+        // NWPath 已在线，但前台恢复尚未退出后台状态，这一帧不会直接启动重连。
+        path.emit(.satisfied)
+        try await waitForNetworkReachability(.satisfied, store: sessions)
+        XCTAssertNil(sessions.networkRecoveryTask)
+        await sessions.resumeFromForeground(failedTailcatPathGeneration: failedPathGeneration)
+        let recovery = try XCTUnwrap(sessions.networkRecoveryTask)
+        await recovery.value
+
+        let starts = await fixture.runtime.startCallCount()
+        XCTAssertEqual(starts, 3)
+        XCTAssertEqual(sockets.count, 2)
+        XCTAssertEqual(sockets.last?.connectedSessionIDs, [running.id])
+        XCTAssertEqual(fixture.store.tailcatExperimentEndpoint, restoredEndpoint)
     }
 
     func testCredentialTerminationWinsOverLateSuccessfulStartupProbe() async throws {

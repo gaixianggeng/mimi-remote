@@ -57,21 +57,37 @@ struct ConversationLiveStatus: Equatable {
         tokenCounter: TurnOutputTokenCounter?,
         readiness: ConversationReadiness
     ) -> ConversationLiveStatus? {
-        guard let session, session.isRunning || readiness == .sending else {
+        let showsForExternalActivity = session.map {
+            $0.isExternallyRunningOnComputer || $0.isExternallyWaitingOnComputer
+        } ?? false
+        guard let session, session.isRunning || showsForExternalActivity || readiness == .sending else {
             return nil
         }
         let phase = phase(session: session, messages: messages, foregroundActivity: foregroundActivity)
-        return ConversationLiveStatus(
-            phase: phase,
-            startedAt: startedAt(
+        let effectiveStartedAt: Date?
+        if readiness == .observingComputerRunning {
+            effectiveStartedAt = session.externalActivityStartedAt ?? startedAt(
+                runtimeActivity: runtimeActivity,
+                observedTurnStart: false,
+                activeTurnID: session.activeTurnID,
+                messages: messages
+            )
+        } else {
+            effectiveStartedAt = startedAt(
                 runtimeActivity: runtimeActivity,
                 observedTurnStart: tokenCounter?.observedTurnStart == true
                     && tokenCounter?.turnID == session.activeTurnID,
                 activeTurnID: session.activeTurnID,
                 messages: messages
-            ),
+            )
+        }
+        return ConversationLiveStatus(
+            phase: phase,
+            startedAt: effectiveStartedAt,
             lastActivityAt: runtimeActivity?.lastActivityAt,
-            outputTokens: tokenCounter?.displayOutputTokens(activeTurnID: session.activeTurnID),
+            outputTokens: readiness == .observingComputerRunning
+                ? nil
+                : tokenCounter?.displayOutputTokens(activeTurnID: session.activeTurnID),
             readiness: readiness
         )
     }
@@ -184,6 +200,15 @@ struct ConversationLiveStatus: Equatable {
     func text(at now: Date, includesTokens: Bool = true) -> String {
         // 创建、恢复历史和建立订阅时不展示缓存中上一轮的时长与 Token。
         if let title = readiness.title { return title }
+        if readiness == .observingComputerRunning {
+            let base = L10n.text("ui.live_status_computer_running_auto_sync")
+            switch phase {
+            case .planning, .exploring, .runningCommand, .editingFiles, .callingTools, .replying:
+                return "\(base) · \(phase.title)"
+            case .thinking, .waitingForApproval, .waitingForInput:
+                return base
+            }
+        }
         var parts: [String] = []
         if let startedAt {
             parts.append(ConversationTimelineDurationText.format(max(0, now.timeIntervalSince(startedAt))))

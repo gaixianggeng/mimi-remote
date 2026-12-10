@@ -108,6 +108,144 @@ final class FileUploadStoreTests: XCTestCase {
         XCTAssertEqual(offline.message, UserFacingError(URLError(.notConnectedToInternet)).message)
         XCTAssertTrue(offline.canRetry, "网络失败仍可原地重试")
     }
+
+    func testLateProgressCallbackDoesNotResurrectFailedJobOrCorruptRetry() async throws {
+        let controller = ControlledUploadExecutor()
+        let uploadStore = FileUploadStore(uploadExecutor: { file, endpoint, token, idempotencyKey, progress in
+            try await controller.upload(
+                file: file,
+                endpoint: endpoint,
+                token: token,
+                idempotencyKey: idempotencyKey,
+                progress: progress
+            )
+        })
+
+        let sourceDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("FileUploadStoreTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: sourceDirectory,
+            withIntermediateDirectories: true
+        )
+        defer { try? FileManager.default.removeItem(at: sourceDirectory) }
+        let sourceURL = sourceDirectory.appendingPathComponent("report.txt")
+        try Data("attempt fenced upload".utf8).write(to: sourceURL, options: .atomic)
+
+        let scope = ComposerDraftScopeKey.session("upload-fence-session")
+        var completedAttachments: [UploadedFileAttachment] = []
+        uploadStore.start(
+            selectedURL: sourceURL,
+            targetScope: scope,
+            endpoint: "http://127.0.0.1:8787",
+            token: "test-token"
+        ) { attachment, _ in
+            completedAttachments.append(attachment)
+        }
+
+        let attempt1Progress = await controller.waitForAttempt(1)
+        attempt1Progress(0.3)
+        let reachedAttempt1Progress = await waitUntil {
+            uploadStore.jobs.first?.phase == .uploading && uploadStore.jobs.first?.progress == 0.3
+        }
+        XCTAssertTrue(reachedAttempt1Progress)
+
+        await controller.finishAttempt(1, with: .failure(URLError(.networkConnectionLost)))
+        let reachedFailed = await waitUntil {
+            uploadStore.jobs.first?.phase == .failed
+        }
+        XCTAssertTrue(reachedFailed)
+        let jobID = try XCTUnwrap(uploadStore.jobs.first?.id)
+        XCTAssertEqual(uploadStore.jobs.first?.canRetry, true)
+
+        // Late MainActor progress Task from failed attempt 1 must not flip phase back to .uploading.
+        attempt1Progress(0.8)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertEqual(uploadStore.jobs.first?.phase, .failed)
+        XCTAssertEqual(uploadStore.jobs.first?.canRetry, true)
+        XCTAssertEqual(uploadStore.jobs.first?.progress, 0.3)
+
+        // Because the job stayed .failed, retry(id:) must be accepted and start attempt 2.
+        uploadStore.retry(id: jobID)
+        let attempt2Progress = await controller.waitForAttempt(2)
+        attempt2Progress(0.15)
+        let reachedAttempt2Progress = await waitUntil {
+            uploadStore.jobs.first?.phase == .uploading && uploadStore.jobs.first?.progress == 0.15
+        }
+        XCTAssertTrue(reachedAttempt2Progress)
+
+        // A delayed callback from attempt 1 must not overwrite attempt 2's progress either.
+        attempt1Progress(0.95)
+        for _ in 0..<5 {
+            await Task.yield()
+        }
+        XCTAssertEqual(uploadStore.jobs.first?.phase, .uploading)
+        XCTAssertEqual(uploadStore.jobs.first?.progress, 0.15)
+
+        await controller.finishAttempt(2, with: .success(FileUploadResponse(
+            uploadID: "upload-2",
+            name: "report.txt",
+            contentType: "text/plain; charset=utf-8",
+            size: 21,
+            sha256: String(repeating: "b", count: 64),
+            createdAt: Date(timeIntervalSince1970: 10),
+            expiresAt: Date(timeIntervalSince1970: 20),
+            downloadPath: "/api/file-uploads/upload-2"
+        )))
+        let finished = await waitUntil {
+            uploadStore.jobs.isEmpty
+        }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(completedAttachments.map(\.uploadID), ["upload-2"])
+    }
+}
+
+private actor ControlledUploadExecutor {
+    private var attemptCount = 0
+    private var progressHandlers: [Int: @Sendable (Double) -> Void] = [:]
+    private var attemptWaiters: [Int: [CheckedContinuation<@Sendable (Double) -> Void, Never>]] = [:]
+    private var completions: [Int: CheckedContinuation<FileUploadResponse, Error>] = [:]
+    private var queuedResults: [Int: Result<FileUploadResponse, Error>] = [:]
+
+    func upload(
+        file: PreparedFileUpload,
+        endpoint: String,
+        token: String,
+        idempotencyKey: String,
+        progress: @escaping @Sendable (Double) -> Void
+    ) async throws -> FileUploadResponse {
+        attemptCount += 1
+        let attempt = attemptCount
+        progressHandlers[attempt] = progress
+        let waiters = attemptWaiters.removeValue(forKey: attempt) ?? []
+        for waiter in waiters {
+            waiter.resume(returning: progress)
+        }
+        if let result = queuedResults.removeValue(forKey: attempt) {
+            return try result.get()
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            completions[attempt] = continuation
+        }
+    }
+
+    func waitForAttempt(_ attempt: Int) async -> @Sendable (Double) -> Void {
+        if let handler = progressHandlers[attempt] {
+            return handler
+        }
+        return await withCheckedContinuation { continuation in
+            attemptWaiters[attempt, default: []].append(continuation)
+        }
+    }
+
+    func finishAttempt(_ attempt: Int, with result: Result<FileUploadResponse, Error>) {
+        if let continuation = completions.removeValue(forKey: attempt) {
+            continuation.resume(with: result)
+        } else {
+            queuedResults[attempt] = result
+        }
+    }
 }
 
 private final class HangingFileUploadURLProtocol: URLProtocol {

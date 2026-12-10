@@ -30,6 +30,7 @@ export interface FakeAgyBehavior {
   sessions?: FakeStoredSession[];
   commands?: AcpAvailableCommand[];
   beforeListReply?: (appDataDirName: string) => Promise<void>;
+  sessionNewMeta?: () => Promise<Record<string, unknown>>;
   sessionNewError?: { code: number; message: string; data?: unknown };
   onPrompt?: (ctx: {
     session: FakeStoredSession;
@@ -220,6 +221,7 @@ export class FakeAgyWorld {
             replayUpdates: [],
           };
           this.sessions.set(sessionId, stored);
+          const meta = this.behavior.sessionNewMeta && await this.behavior.sessionNewMeta();
           sendFrame({
             jsonrpc: "2.0",
             id,
@@ -236,6 +238,7 @@ export class FakeAgyWorld {
                 ],
               },
               configOptions: structuredClone(DEFAULT_CONFIG_OPTIONS),
+              ...(meta ? { _meta: meta } : {}),
             },
           });
           queueMicrotask(() => {

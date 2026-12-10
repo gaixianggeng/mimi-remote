@@ -58,6 +58,9 @@ func applyWriterHolderAnnotationToMap(item map[string]any, threadID string, stat
 		return
 	}
 	delete(item, gatewayWriterHeldElsewhereField)
+	delete(item, gatewayExternalActivityField)
+	delete(item, gatewayTranscriptRevisionField)
+	delete(item, gatewayTranscriptUpdatedAtField)
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" || !gatewayThreadStatusIsNotLoaded(statusRaw) {
 		item[gatewayWriterHeldElsewhereField] = false
@@ -127,6 +130,105 @@ func (p *appServerGatewayPolicy) annotateWriterHolders(payload []byte) []byte {
 		return payload
 	}
 	result["data"] = data
+	resultRaw, err := json.Marshal(result)
+	if err != nil {
+		return payload
+	}
+	response["result"] = resultRaw
+	rewritten, err := json.Marshal(response)
+	if err != nil {
+		return payload
+	}
+	return rewritten
+}
+
+// observeCodexThreadReadWriterHolder 给 Codex 的 thread/read 响应补充 writerHeldElsewhere 与
+// 初始外部活跃快照（externalActivity / transcriptRevision / transcriptUpdatedAt），并在确认
+// 处于 notLoaded + writerHeldElsewhere 时登记 per-sink 外部活跃度监听；已加载会话则立停监听。
+func (p *appServerGatewayPolicy) observeCodexThreadReadWriterHolder(payload []byte, fallbackThreadID string) []byte {
+	if p == nil || p.router == nil || p.router.codexWriterLocks == nil || p.runtimeID != appServerRuntimeCodexID {
+		return payload
+	}
+	var response map[string]json.RawMessage
+	if json.Unmarshal(payload, &response) != nil {
+		return payload
+	}
+	var result map[string]json.RawMessage
+	if raw := response["result"]; len(raw) == 0 || json.Unmarshal(raw, &result) != nil {
+		return payload
+	}
+	var thread map[string]json.RawMessage
+	if raw := result["thread"]; len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &thread) != nil {
+		return payload
+	}
+
+	var threadID string
+	if rawID, ok := thread["id"]; ok {
+		_ = json.Unmarshal(rawID, &threadID)
+	}
+	if strings.TrimSpace(threadID) == "" {
+		if rawID, ok := thread["threadId"]; ok {
+			_ = json.Unmarshal(rawID, &threadID)
+		}
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		threadID = strings.TrimSpace(fallbackThreadID)
+	}
+	if threadID == "" {
+		return payload
+	}
+
+	// 清除任何不可信的上游同名字段，保证 Codex 外部占用字段只由本网关生成。
+	delete(thread, gatewayWriterHeldElsewhereField)
+	delete(thread, gatewayExternalActivityField)
+	delete(thread, gatewayTranscriptRevisionField)
+	delete(thread, gatewayTranscriptUpdatedAtField)
+
+	watcher := p.codexWatcher()
+	if !gatewayThreadStatusIsNotLoaded(thread["status"]) {
+		thread[gatewayWriterHeldElsewhereField] = json.RawMessage("false")
+		if watcher != nil {
+			watcher.MarkLoaded(threadID)
+		}
+	} else {
+		held, known := p.router.codexWriterLocks.HeldThreads([]string{threadID})
+		if _, isHeld := held[threadID]; isHeld {
+			thread[gatewayWriterHeldElsewhereField] = json.RawMessage("true")
+			var pathHint string
+			if rawPath, ok := thread["path"]; ok {
+				_ = json.Unmarshal(rawPath, &pathHint)
+			}
+			var snapshot codexRolloutSnapshot
+			if watcher != nil {
+				snapshot = watcher.WatchFromThreadRead(threadID, pathHint)
+			} else {
+				snapshot = probeCodexRolloutSnapshot(p.router.codexWriterLocks, threadID, pathHint, p.now())
+			}
+			if encoded, err := json.Marshal(snapshot.Activity); err == nil {
+				thread[gatewayExternalActivityField] = encoded
+			}
+			if snapshot.Revision != "" {
+				if encoded, err := json.Marshal(snapshot.Revision); err == nil {
+					thread[gatewayTranscriptRevisionField] = encoded
+				}
+				if encoded, err := json.Marshal(snapshot.UpdatedAtMs); err == nil {
+					thread[gatewayTranscriptUpdatedAtField] = encoded
+				}
+			}
+		} else if known {
+			thread[gatewayWriterHeldElsewhereField] = json.RawMessage("false")
+			if watcher != nil {
+				watcher.Unwatch(threadID)
+			}
+		}
+	}
+
+	threadRaw, err := json.Marshal(thread)
+	if err != nil {
+		return payload
+	}
+	result["thread"] = threadRaw
 	resultRaw, err := json.Marshal(result)
 	if err != nil {
 		return payload

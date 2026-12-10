@@ -1,6 +1,25 @@
 import Foundation
 
 extension CodexAppServerSessionRuntime {
+    func checkConnectionLifetime() throws {
+        guard !isRetired, !Task.isCancelled else { throw CancellationError() }
+    }
+
+    func fetchConfigSnapshot() async throws -> CodexAppServerConfigResponse {
+        try checkConnectionLifetime()
+        let snapshot = try await configProvider()
+        try checkConnectionLifetime()
+        return snapshot
+    }
+
+    func installConfigSnapshot(_ snapshot: CodexAppServerConfigResponse, ifGenerationMatches generation: UInt64) -> Bool {
+        guard !isRetired, configInvalidationSequence == generation, !Task.isCancelled else { return false }
+        // 选中会话可能已经读到同代次的完整配置，迟到的局部发现不能覆盖它。
+        if snapshot.configScope != nil, let config, config.configScope == nil { return true }
+        installConfigSnapshot(snapshot)
+        return true
+    }
+
     /// `handshakeTimeout` 只用于这次新建连接的 initialize，不改变之后请求的超时（#801）。
     func ensureConnection(handshakeTimeout: TimeInterval? = nil) async throws -> CodexAppServerConnection {
         if let connection {
@@ -297,25 +316,58 @@ extension CodexAppServerSessionRuntime {
             }
             for nextPage in runtimeProvider == "codex" ? [indexed, scanned] : [indexed] {
                 var cursor: String?
+                var observedPageIndex = 0
                 for _ in 0..<Self.threadReauthorizationMaxPages {
-                    guard let page = try? await nextPage(cursor) else { break }
+                    let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                        runtime: runtimeProvider,
+                        mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                        pageIndex: observedPageIndex,
+                        attemptKind: .reauth
+                    )
+                    guard let page = try? await WorkspaceSwipeSignpost.$rpcContext.withValue(reauthContext, operation: {
+                        try await nextPage(cursor)
+                    }) else { break }
                     seen.formUnion(page.sessions.map(\.id))
                     if seen.contains(threadID) { return seen }
                     guard let next = page.nextCursor, !next.isEmpty else { break }
+                    observedPageIndex &+= SessionListMeta.observedPageIndexDelta(
+                        listMeta: page.listMeta,
+                        previousCursor: cursor,
+                        nextCursor: next,
+                        hasMore: page.hasMore,
+                        isControlledGlobal: false,
+                        observedAdvancedPageCount: page.observedAdvancedPageCount
+                    )
                     cursor = next
                 }
             }
             return seen
         }
         var cursor: String?
+        var observedPageIndex = 0
         for _ in 0..<Self.threadReauthorizationMaxPages {
             let request = builder.controlledGlobalThreadList(limit: limit, cursor: cursor)
-            guard let object = (try? await sendControlledGlobalThreadList(request, cursor: cursor))??.objectValue else {
+            let reauthContext = WorkspaceSwipeSignpost.derivedRPCContext(
+                runtime: runtimeProvider,
+                mode: WorkspaceSwipeSignpost.rpcContext?.mode ?? .background,
+                pageIndex: observedPageIndex,
+                attemptKind: .reauth
+            )
+            guard let object = (try? await WorkspaceSwipeSignpost.$rpcContext.withValue(reauthContext, operation: {
+                try await sendControlledGlobalThreadList(request, cursor: cursor)
+            }))??.objectValue else {
                 break
             }
             seen.formUnion((object["data"]?.arrayValue ?? []).compactMap { $0.objectValue?["id"]?.stringValue })
             if seen.contains(threadID) { break }
             guard let next = object["nextCursor"]?.stringValue, !next.isEmpty else { break }
+            observedPageIndex &+= SessionListMeta.observedPageIndexDelta(
+                listMeta: SessionListMeta(json: object["listMeta"]),
+                previousCursor: cursor,
+                nextCursor: next,
+                hasMore: true,
+                isControlledGlobal: true
+            )
             cursor = next
         }
         return seen

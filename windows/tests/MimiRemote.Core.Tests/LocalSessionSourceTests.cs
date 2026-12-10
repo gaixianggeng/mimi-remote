@@ -105,6 +105,44 @@ public sealed class LocalSessionSourceTests
         Assert.Equal(2, claims);
     }
 
+    [Fact]
+    public async Task 迟到的认证失败保留后来取得的本机凭据()
+    {
+        var claims = 0;
+        var oldRequests = 0;
+        var firstReply = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondReply = new TaskCompletionSource<HttpResponseMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var bothStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var http = new HttpClient(new Handler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/api/pair/local")
+            {
+                var number = Interlocked.Increment(ref claims);
+                return Task.FromResult(Response($$"""{"token":"fixture-{{number}}"}"""));
+            }
+            if (request.Headers.Authorization?.Parameter == "fixture-1")
+            {
+                if (Interlocked.Increment(ref oldRequests) == 1) { return firstReply.Task; }
+                bothStarted.SetResult();
+                return secondReply.Task;
+            }
+            return Task.FromResult(Response("""{"result":{"ok":true,"value":{"items":[]}}}"""));
+        }));
+        using var source = new LocalSessionSource(8787, http);
+
+        var first = source.ListAsync("deepseek", null, 4, CancellationToken.None);
+        var second = source.ListAsync("deepseek", null, 4, CancellationToken.None);
+        await bothStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        firstReply.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        await Assert.ThrowsAsync<HttpRequestException>(() => first);
+        await source.ListAsync("deepseek", null, 4, CancellationToken.None);
+        secondReply.SetResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+        await Assert.ThrowsAsync<HttpRequestException>(() => second);
+        await source.ListAsync("deepseek", null, 4, CancellationToken.None);
+
+        Assert.Equal(2, claims);
+    }
+
     [Theory]
     [InlineData("http://100.64.0.1:9876", 9876)]
     [InlineData("http://host.invalid:8787", 8787)]

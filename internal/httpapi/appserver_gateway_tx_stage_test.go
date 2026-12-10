@@ -192,8 +192,8 @@ func TestBrokerSinkGenIsolationAndAttachTransitionWindow(t *testing.T) {
 		key:              "sess-sinkgen",
 		policy:           policy,
 		sink:             sink1,
-		activeTurns:      map[string]struct{}{},
-		startingTurns:    map[string]string{},
+		activeTurns:      map[brokerTurnKey]struct{}{},
+		startingTurns:    map[string]*brokerStartingTurn{},
 		pending:          map[string][]byte{},
 		pendingDelivered: map[string]*codexGatewaySink{},
 	}

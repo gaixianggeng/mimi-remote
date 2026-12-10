@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"testing/synctest"
 )
 
 func TestLANGateRevokesExistingSocketsAndPreservesOtherTransports(t *testing.T) {
@@ -84,5 +85,103 @@ func TestLANGateIgnoresProbeForPriorNetworkGeneration(t *testing.T) {
 	close(done)
 	if <-result == "" || gate.admit(&testConn{}) != nil {
 		t.Fatal("old Private result reopened LAN after a network event")
+	}
+}
+
+func TestLANGateWaiterCancelPreservesLiveSocketsAndActiveProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started, release := make(chan struct{}), make(chan struct{})
+		blockNext := false
+		gate := NewLANGate(func(context.Context) string {
+			if blockNext {
+				close(started)
+				<-release
+			}
+			return ""
+		})
+		gate.Invalidate(true)
+		if got := gate.Confirm(context.Background()); got != "" {
+			t.Fatalf("initial confirm=%q, want empty", got)
+		}
+		active := &testConn{}
+		admitted := gate.admit(active)
+		if admitted == nil {
+			t.Fatal("expected live LAN connection to be admitted")
+		}
+		defer func() { _ = admitted.Close() }()
+
+		blockNext = true
+		ownerResult := make(chan string, 1)
+		go func() { ownerResult <- gate.Confirm(context.Background()) }()
+		<-started
+
+		waiterCtx, cancelWaiter := context.WithCancel(context.Background())
+		waiterResult := make(chan string, 1)
+		go func() { waiterResult <- gate.Confirm(waiterCtx) }()
+		// Ensure the waiter goroutine is durably blocked on g.slot before canceling.
+		synctest.Wait()
+		cancelWaiter()
+
+		if got := <-waiterResult; got != "probe_timeout" {
+			t.Fatalf("canceled waiter=%q, want probe_timeout", got)
+		}
+		if active.closed || gate.Diagnostic() != "" {
+			t.Fatalf("waiter cancel revoked healthy gate: closed=%t diagnostic=%q", active.closed, gate.Diagnostic())
+		}
+
+		close(release)
+		if got := <-ownerResult; got != "" {
+			t.Fatalf("active probe=%q after waiter cancel, want empty", got)
+		}
+		if active.closed || gate.Diagnostic() != "" {
+			t.Fatalf("active probe did not preserve healthy gate: closed=%t diagnostic=%q", active.closed, gate.Diagnostic())
+		}
+	})
+}
+
+func TestLANGateOwnerCancelFailsClosedWithoutRevokingHealthyGate(t *testing.T) {
+	started := make(chan struct{})
+	probeMode := "allow"
+	gate := NewLANGate(func(ctx context.Context) string {
+		switch probeMode {
+		case "wait_cancel":
+			close(started)
+			<-ctx.Done()
+			return "probe_timeout"
+		case "timeout":
+			return "probe_timeout"
+		default:
+			return ""
+		}
+	})
+	gate.Invalidate(true)
+	if got := gate.Confirm(context.Background()); got != "" {
+		t.Fatalf("initial confirm=%q, want empty", got)
+	}
+	active := &testConn{}
+	admitted := gate.admit(active)
+	if admitted == nil {
+		t.Fatal("expected live LAN connection to be admitted")
+	}
+	defer func() { _ = admitted.Close() }()
+
+	probeMode = "wait_cancel"
+	ownerCtx, cancelOwner := context.WithCancel(context.Background())
+	ownerResult := make(chan string, 1)
+	go func() { ownerResult <- gate.Confirm(ownerCtx) }()
+	<-started
+	cancelOwner()
+
+	if got := <-ownerResult; got != "probe_timeout" {
+		t.Fatalf("canceled owner=%q, want probe_timeout", got)
+	}
+	if active.closed || gate.Diagnostic() != "" {
+		t.Fatalf("caller cancel revoked healthy gate: closed=%t diagnostic=%q", active.closed, gate.Diagnostic())
+	}
+
+	// A genuine internal probe timeout (non-canceled caller context) must still fail closed and revoke sockets.
+	probeMode = "timeout"
+	if got := gate.Confirm(context.Background()); got != "probe_timeout" || !active.closed || gate.Diagnostic() != "probe_timeout" {
+		t.Fatalf("internal probe timeout did not revoke gate: got=%q closed=%t diagnostic=%q", got, active.closed, gate.Diagnostic())
 	}
 }

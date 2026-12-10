@@ -207,6 +207,7 @@ struct VoiceTranscriptionResponse: Decodable, Hashable {
 }
 
 struct CodexAppServerConfigResponse: Codable {
+    let configScope: String?
     let gatewayWSURL: String
     let runtime: CodexAppServerRuntimeMetadata
     let channels: [CodexAppServerChannelMetadata]
@@ -214,6 +215,7 @@ struct CodexAppServerConfigResponse: Codable {
     let policy: CodexAppServerPolicyMetadata
 
     enum CodingKeys: String, CodingKey {
+        case configScope = "config_scope"
         case gatewayWSURL = "gateway_ws_url"
         case runtime
         case channels
@@ -226,8 +228,10 @@ struct CodexAppServerConfigResponse: Codable {
         runtime: CodexAppServerRuntimeMetadata,
         channels: [CodexAppServerChannelMetadata] = [],
         projects: [AgentProject],
-        policy: CodexAppServerPolicyMetadata
+        policy: CodexAppServerPolicyMetadata,
+        configScope: String? = nil
     ) {
+        self.configScope = configScope
         self.gatewayWSURL = gatewayWSURL
         self.runtime = runtime
         self.channels = channels
@@ -237,6 +241,7 @@ struct CodexAppServerConfigResponse: Codable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.configScope = try container.decodeIfPresent(String.self, forKey: .configScope)
         self.gatewayWSURL = try container.decode(String.self, forKey: .gatewayWSURL)
         self.runtime = try container.decode(CodexAppServerRuntimeMetadata.self, forKey: .runtime)
         self.channels = try container.decodeIfPresent([CodexAppServerChannelMetadata].self, forKey: .channels) ?? []

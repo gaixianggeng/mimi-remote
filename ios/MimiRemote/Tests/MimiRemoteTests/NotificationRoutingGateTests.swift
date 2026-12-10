@@ -189,4 +189,127 @@ final class NotificationRoutingGateTests: XCTestCase {
         XCTAssertNil(tracker.outcome(forActiveProfileID: "mac-b"))
         XCTAssertNil(tracker.outcome(forActiveProfileID: nil))
     }
+
+    @MainActor
+    func testRetiredForegroundTaskCannotRestoreCredentialsAfterBackgroundDuringReconcile() async throws {
+        let suiteName = "NotificationRoutingGateTests.CredRestore.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profile = ConnectionProfile(
+            id: "mac-a",
+            displayName: "Mac A",
+            endpoint: "http://100.64.0.10:8787",
+            lastSuccessfulAt: nil,
+            connectionRoute: .tailscale
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("secret-token-a", profileID: profile.id)
+
+        let appStore = AppStore(defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: false)
+        XCTAssertEqual(appStore.token, "secret-token-a")
+
+        // First background clears in-memory credentials.
+        appStore.suspendCredentialsForBackground()
+        XCTAssertEqual(appStore.token, "")
+        XCTAssertTrue(appStore.isCredentialMemorySuspended)
+
+        let reconcileGate = AsyncTestGate()
+        let originGeneration = appStore.credentialLifecycleGeneration
+        let foregroundTask = Task { @MainActor in
+            try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
+                appStore: appStore,
+                expectedLifecycleGeneration: originGeneration
+            ) {
+                await reconcileGate.enterAndWait()
+            }
+        }
+        await reconcileGate.waitUntilEntered()
+
+        // Scene returns to background while notification reconciliation is still suspended.
+        foregroundTask.cancel()
+        appStore.suspendCredentialsForBackground()
+        await reconcileGate.release()
+
+        do {
+            try await foregroundTask.value
+            XCTFail("retired foreground task must throw CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertEqual(appStore.token, "", "background-cleared token must stay empty")
+        XCTAssertTrue(appStore.isCredentialMemorySuspended, "suspended flag must remain set in background")
+    }
+
+    @MainActor
+    func testCanceledRestoreTaskWithoutGenerationChangeDoesNotRepublishToken() async throws {
+        let suiteName = "NotificationRoutingGateTests.CancelRestore.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let profile = ConnectionProfile(
+            id: "mac-a",
+            displayName: "Mac A",
+            endpoint: "http://100.64.0.10:8787",
+            lastSuccessfulAt: nil,
+            connectionRoute: .tailscale
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("secret-token-a", profileID: profile.id)
+
+        let appStore = AppStore(defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: false)
+        appStore.suspendCredentialsForBackground()
+        let originGeneration = appStore.credentialLifecycleGeneration
+
+        // Cancel a task before restoreCredentialsForForeground runs (generation unchanged).
+        let canceledTask = Task { @MainActor in
+            try await appStore.restoreCredentialsForForeground(
+                expectedLifecycleGeneration: originGeneration
+            )
+        }
+        canceledTask.cancel()
+
+        do {
+            try await canceledTask.value
+            XCTFail("canceled restore task must throw CancellationError")
+        } catch is CancellationError {
+            // expected
+        }
+        XCTAssertEqual(appStore.token, "")
+        XCTAssertTrue(appStore.isCredentialMemorySuspended)
+    }
+}
+
+private actor AsyncTestGate {
+    private var entered = false
+    private var enterWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+    func enterAndWait() async {
+        entered = true
+        let waiters = enterWaiters
+        enterWaiters = []
+        waiters.forEach { $0.resume() }
+        await withCheckedContinuation { continuation in
+            releaseContinuation = continuation
+        }
+    }
+
+    func waitUntilEntered() async {
+        guard !entered else { return }
+        await withCheckedContinuation { continuation in
+            enterWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        releaseContinuation?.resume()
+        releaseContinuation = nil
+    }
 }

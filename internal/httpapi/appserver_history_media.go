@@ -475,9 +475,18 @@ func historyMediaFileReadResponse(id string, contentType string, data []byte, or
 }
 
 func deriveHistoryMediaVariant(entry appServerHistoryMediaEntry) (appServerHistoryMediaVariant, bool) {
-	config, _, err := image.DecodeConfig(bytes.NewReader(entry.data))
+	config, format, err := image.DecodeConfig(bytes.NewReader(entry.data))
 	if err != nil || !withinImagePreviewBudget(config) {
 		return appServerHistoryMediaVariant{}, false
+	}
+	if format == "jpeg" && appServerHistoryMediaDerivedMaxDimension > 0 &&
+		max(config.Width, config.Height) <= appServerHistoryMediaDerivedMaxDimension {
+		contentType, _, _ := strings.Cut(entry.contentType, ";")
+		switch strings.ToLower(strings.TrimSpace(contentType)) {
+		case "image/jpeg", "image/jpg":
+			// JPEG 只有需要降采样时才生成衍生图。小图可直接走原始字节路径。
+			return appServerHistoryMediaVariant{}, false
+		}
 	}
 	return deriveImagePreview(entry.contentType, entry.data, nil)
 }

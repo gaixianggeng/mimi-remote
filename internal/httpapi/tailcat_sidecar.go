@@ -453,6 +453,11 @@ func (s *tailcatSidecarSupervisor) Pair(ctx context.Context) (tailcatStatus, err
 			return status, err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		var status tailcatStatus
+		s.applyConfigurationToStatus(&status)
+		return status, err
+	}
 	var status tailcatStatus
 	started := time.Now()
 	err := s.call(ctx, timeout, http.MethodPost, "/pair", nil, &status)
@@ -466,6 +471,10 @@ func (s *tailcatSidecarSupervisor) Pair(ctx context.Context) (tailcatStatus, err
 		log.Printf("tailcat pair: 辅助程序 %s 内未返回配对结果", elapsed)
 		s.pairTimedOut = true
 		err = tailcatPairPendingError(timeout)
+	case errors.Is(err, context.Canceled):
+		// 调用方取消后辅助程序同样会继续把配对节点建完；保留待取回标记，避免下次重试直接拆掉重建。
+		log.Printf("tailcat pair: 调用方在 %s 后取消等待，保留待取回标记", elapsed)
+		s.pairTimedOut = true
 	default:
 		log.Printf("tailcat pair: 辅助程序返回失败（耗时 %s）：%v", elapsed, err)
 	}
@@ -486,6 +495,10 @@ func (s *tailcatSidecarSupervisor) reclaimTimedOutPair(
 	if errors.Is(err, context.DeadlineExceeded) {
 		log.Printf("tailcat pair: 上一次的配对节点仍未建好")
 		return status, false, tailcatPairPendingError(timeout)
+	}
+	if errors.Is(err, context.Canceled) {
+		log.Printf("tailcat pair: 调用方取消取回，保留待取回标记")
+		return status, false, err
 	}
 	s.pairTimedOut = false
 	if err != nil || strings.TrimSpace(status.PairAddress) == "" {
@@ -567,14 +580,21 @@ func (s *tailcatSidecarSupervisor) rollbackDERPMap(
 	s.mu.Lock()
 	s.config = previousConfig
 	s.mu.Unlock()
+	restartFailed := false
 	if restoreError == nil && wasRunning {
 		// 新中继的就绪等待可能已经耗尽原请求 deadline。恢复必须使用独立
 		// 的短期上下文，否则会留下 enabled 但未运行的旧配置。
 		restoreCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		restoreError = s.start(restoreCtx)
 		cancel()
+		restartFailed = restoreError != nil
 	}
 	if restoreError != nil {
+		if restartFailed {
+			// 身份和原配置已恢复且仍为开启，只是这一次拉起失败（例如网络暂时不可达）。
+			// start 失败时 reap 不会接手，这里交给退避重启，否则要等重启 agentd 才恢复。
+			s.ensureRestartLoop()
+		}
 		return s.Status(ctx), fmt.Errorf("应用 Tailcat 中继失败：%v；恢复原中继也失败：%w", applyError, restoreError)
 	}
 	return s.Status(ctx), fmt.Errorf("应用 Tailcat 中继失败，已恢复原配置：%w", applyError)
