@@ -254,15 +254,7 @@ final class DashboardPreflightCoordinator {
         else { return }
         cancelInFlightPreflight()
         isExecutingAction = true
-        var completedObservation = false
-        defer {
-            isExecutingAction = false
-            if !completedObservation {
-                handledKey = nil
-            }
-        }
         await DashboardPresentation.performRecheck(store: store) {
-            completedObservation = true
             self.handledKey = Self.triggerKey(for: store)
             self.isExecutingAction = false
             await self.reloadPreflight(store: store)
@@ -273,15 +265,7 @@ final class DashboardPreflightCoordinator {
         guard !isExecutingAction, !store.isBusy else { return }
         cancelInFlightPreflight()
         isExecutingAction = true
-        var completedRepair = false
-        defer {
-            isExecutingAction = false
-            if !completedRepair {
-                handledKey = nil
-            }
-        }
         await store.repairAndStartService()
-        completedRepair = true
         handledKey = Self.triggerKey(for: store)
         isExecutingAction = false
         await reloadPreflight(store: store)

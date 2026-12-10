@@ -969,6 +969,95 @@ final class DashboardAndSettingsTests: XCTestCase {
         XCTAssertEqual(mutatingCalls.values, [])
     }
 
+    func testRetiredRecheckCannotReleaseNewRecheckAction() async throws {
+        try await assertRetiredActionCannotReleaseNewRecheck(expectedMutations: []) { coordinator, store in
+            await coordinator.performRecheck(store: store)
+        }
+    }
+
+    func testRetiredRepairCannotReleaseNewRecheckAction() async throws {
+        try await assertRetiredActionCannotReleaseNewRecheck(
+            expectedMutations: ["services.openLoginItemsSettings"]
+        ) { coordinator, store in
+            await coordinator.performRepairAndStart(store: store)
+        }
+    }
+
+    private func assertRetiredActionCannotReleaseNewRecheck(
+        expectedMutations: [String],
+        earlierAction: @escaping @MainActor (DashboardPreflightCoordinator, HostStore) async -> Void
+    ) async throws {
+        let mutatingCalls = EventRecorder()
+        let preflightCalls = CallCounter()
+        let readinessCalls = CallCounter()
+        let earlierPreflightGate = SuspendedStatusGate()
+        let newReadinessGate = SuspendedStatusGate()
+        let earlierPreflightEntered = expectation(description: "Earlier action entered preflight")
+        let newReadinessEntered = expectation(description: "New recheck entered passive readiness")
+        defer {
+            earlierPreflightGate.resume()
+            newReadinessGate.resume()
+        }
+
+        var agentState: ServiceRegistrationState = .requiresApproval
+        let notReady = Self.makeAgentStatus(processOK: true, serviceOK: false, serviceError: "服务尚未就绪")
+        let report = try Self.makeValidMacPairPreflightReport(serviceCode: "service_not_running")
+        let store = makeRecheckHostStore(
+            agentStatus: { agentState },
+            status: { notReady },
+            readiness: {
+                if readinessCalls.increment() == 1 {
+                    newReadinessEntered.fulfill()
+                    return await newReadinessGate.suspendReturning(notReady)
+                }
+                return notReady
+            },
+            preflight: { _, _ in
+                if preflightCalls.increment() == 1 {
+                    earlierPreflightEntered.fulfill()
+                    return await earlierPreflightGate.suspendReturning(report)
+                }
+                return report
+            },
+            mutatingCalls: mutatingCalls
+        )
+        store.owner = .none
+        store.lifecycle = .stopped
+
+        let coordinator = DashboardPreflightCoordinator()
+        let earlier = Task { await earlierAction(coordinator, store) }
+        await fulfillment(of: [earlierPreflightEntered], timeout: 3)
+        guard preflightCalls.current == 1 else { return }
+        XCTAssertEqual(mutatingCalls.values, expectedMutations)
+
+        // 旧操作正在等可被替换的预检，新检查应能开始主动观察。
+        agentState = .enabled
+        let recheck = Task { await coordinator.performRecheck(store: store) }
+        await fulfillment(of: [newReadinessEntered], timeout: 3)
+        guard readinessCalls.current == 1 else { return }
+        XCTAssertTrue(store.isRefreshingStatus)
+
+        earlierPreflightGate.resume()
+        await earlier.value
+        XCTAssertTrue(store.isRefreshingStatus)
+        // 与 DashboardView 的 .task(id:) 相同，一个新的生命周期键要求更新被动预检。
+        // 新检查仍拥有操作锁时，应由它结算后发出唯一一次预检。
+        store.lifecycle = .degraded("等待更新的服务状态")
+        await coordinator.handleLifecycleTask(store: store)
+        XCTAssertEqual(preflightCalls.current, 1, "旧操作收尾不能放开新检查的锁")
+
+        newReadinessGate.resume()
+        await recheck.value
+        await coordinator.handleLifecycleTask(store: store)
+        XCTAssertEqual(preflightCalls.current, 2, "新检查完成后只更新一次预检")
+        XCTAssertNotNil(coordinator.report)
+        XCTAssertEqual(mutatingCalls.values, expectedMutations)
+
+        await coordinator.performRecheck(store: store)
+        XCTAssertEqual(preflightCalls.current, 3, "新检查结束后应允许继续检查")
+        XCTAssertFalse(store.isRefreshingStatus)
+    }
+
     private func makeRecheckHostStore(
         configExists: Bool = true,
         agentStatus: @escaping @MainActor () -> ServiceRegistrationState,
