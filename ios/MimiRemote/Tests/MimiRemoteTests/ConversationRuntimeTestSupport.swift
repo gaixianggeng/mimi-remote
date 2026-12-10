@@ -1195,6 +1195,7 @@ func assertStabilizedConversationSnapshot<Content: View>(
     precision: Float = 0.98,
     contrast: UIAccessibilityContrast? = nil,
     named: String? = nil,
+    attachDiagnosticImage: Bool = false,
     file: StaticString = #filePath,
     testName: String = #function,
     line: UInt = #line
@@ -1232,6 +1233,15 @@ func assertStabilizedConversationSnapshot<Content: View>(
     host.view.layoutIfNeeded()
     let image = UIGraphicsImageRenderer(size: size).image { _ in
         host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+    }
+    if attachDiagnosticImage {
+        let pixels = try XCTUnwrap(image.pngData())
+        let attachment = XCTAttachment(data: pixels, uniformTypeIdentifier: "public.png")
+        attachment.name = "composer-render-\(Int(size.width))x\(Int(size.height))"
+        attachment.lifetime = .keepAlways
+        XCTContext.runActivity(named: "Capture the compared Composer frame") { activity in
+            activity.add(attachment)
+        }
     }
     assertSnapshot(
         of: image,

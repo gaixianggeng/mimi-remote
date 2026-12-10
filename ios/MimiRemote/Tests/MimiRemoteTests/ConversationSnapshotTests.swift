@@ -1062,7 +1062,8 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
         try await assertStabilizedConversationSnapshot(
             of: view,
-            size: CGSize(width: 1024, height: 768)
+            size: CGSize(width: 1024, height: 768),
+            attachDiagnosticImage: true
         )
     }
 
@@ -1129,7 +1130,8 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
         try await assertStabilizedConversationSnapshot(
             of: view,
-            size: CGSize(width: 420, height: 768)
+            size: CGSize(width: 420, height: 768),
+            attachDiagnosticImage: true
         )
     }
 
