@@ -703,10 +703,189 @@ STUB
   [[ "$(ls -A "$output")" == "Mimi Remote Mac.app" ]] || fail "复制失败后残留暂存 App。"
 }
 
+run_dmg_read_consistency_tests() {
+  python3 - "$ROOT_DIR/scripts/check-macos-installer.sh" "$TEMP_DIR" <<'PY'
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import selectors
+import subprocess
+import sys
+
+checker, scratch = sys.argv[1], Path(sys.argv[2])
+fixtures = scratch / "read-consistency-fixtures"
+fixtures.mkdir()
+output = scratch / "read-consistency-output"
+output.mkdir()
+alias = scratch / "read-consistency-alias"
+alias.symlink_to(output, target_is_directory=True)
+dmg = output / "Mimi-Remote-Mac.dmg"
+sha = dmg.with_suffix(".dmg.sha256")
+content = b"new DMG fixture\n"
+
+# 在内核确认读锁被发布者阻塞后通知测试进程提交 SHA，避免靠 sleep 碰并发窗口。
+(fixtures / "sitecustomize.py").write_text("""\
+import fcntl
+import os
+
+flock = fcntl.flock
+
+def observe_lock(fd, operation):
+    if operation == fcntl.LOCK_SH and os.getenv("TEST_DMG_WRITER_ACTIVE"):
+        try:
+            flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.write(2, b"reader waiting for writer\\n")
+        else:
+            raise AssertionError("reader did not lock the output directory")
+    flock(fd, operation)
+
+fcntl.flock = observe_lock
+""")
+hdiutil = fixtures / "hdiutil"
+hdiutil.write_text("""\
+#!/usr/bin/env python3
+import errno
+import fcntl
+import os
+from pathlib import Path
+import sys
+
+step = sys.argv[1]
+assert step in {"verify", "attach"}, sys.argv
+path = Path(sys.argv[-1])
+assert path == Path(os.environ["TEST_DMG_PATH"]), path
+print(f"hdiutil {step}", file=sys.stderr, flush=True)
+try:
+    assert not os.path.samestat(os.fstat(9), path.parent.stat()), f"{step} inherited the output lock"
+except OSError as exc:
+    assert exc.errno == errno.EBADF, exc
+directory = os.open(path.parent, os.O_RDONLY)
+try:
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        raise AssertionError("checker did not retain its read lock")
+finally:
+    os.close(directory)
+sys.exit(79 if step == "attach" else 0)
+""")
+hdiutil.chmod(0o755)
+
+env = dict(os.environ, PATH=f"{fixtures}{os.pathsep}{os.environ['PATH']}",
+           PYTHONPATH=str(fixtures), TEST_DMG_PATH=str(dmg.resolve()))
+command = ["bash", checker, str(alias / dmg.name)]
+
+def publish_sha(data):
+    staged = output / "staged.sha256"
+    staged.write_text(f"{hashlib.sha256(data).hexdigest()}  {dmg.name}\n")
+    staged.replace(sha)
+
+def check_writing(previous_sha, new_sha, *, before_dmg=False):
+    writer = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(writer, fcntl.LOCK_EX)
+        if before_dmg:
+            dmg.unlink()
+        else:
+            dmg.write_bytes(content)
+        sha.unlink(missing_ok=True)
+        if previous_sha is not None:
+            publish_sha(previous_sha)
+        with subprocess.Popen(command, env=dict(env, TEST_DMG_WRITER_ACTIVE="1"),
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True) as reader:
+            try:
+                with selectors.DefaultSelector() as events:
+                    events.register(reader.stderr, selectors.EVENT_READ)
+                    assert events.select(10), "checker 未进入 DMG 检查"
+                    first = reader.stderr.readline().strip()
+                assert first == "reader waiting for writer", f"checker 在 SHA 提交前读取了镜像：{first}"
+                if before_dmg:
+                    dmg.write_bytes(content)
+                publish_sha(new_sha)
+            finally:
+                fcntl.flock(writer, fcntl.LOCK_UN)
+            try:
+                stderr = reader.communicate(timeout=10)[1]
+            except subprocess.TimeoutExpired:
+                reader.kill()
+                reader.communicate()
+                raise
+            return reader.returncode, stderr
+    finally:
+        os.close(writer)
+
+status, stderr = check_writing(b"old DMG fixture\n", content)
+assert (status, stderr) == (79, "hdiutil verify\nhdiutil attach\n"), (status, stderr)
+
+# 首次发布在校验开始前没有 sidecar，但读者必须读取最终提交的 SHA 并拒绝真实的不匹配。
+status, stderr = check_writing(None, b"wrong DMG fixture\n")
+assert status == 1 and "checksum did NOT match" in stderr and "hdiutil attach" not in stderr, (status, stderr)
+
+status, stderr = check_writing(None, content, before_dmg=True)
+assert (status, stderr) == (79, "hdiutil verify\nhdiutil attach\n"), (status, stderr)
+
+# 从其他位置单独取得、没有 sidecar 的 DMG 仍可走到挂载。
+sha.unlink()
+standalone = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+assert (standalone.returncode, standalone.stderr) == (79, "hdiutil verify\nhdiutil attach\n"), standalone
+directory = os.open(output, os.O_RDONLY | os.O_DIRECTORY)
+try:
+    fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+finally:
+    os.close(directory)
+
+# SIGKILL 可以在 DMG rename 后留下已就绪的事务。由发布器恢复，检查器只能报出未提交。
+journal = output / f".{dmg.name}.transaction"
+journal.mkdir()
+ready = journal / "ready"
+ready.write_bytes(b"mimi-macos-dmg-publication-v1\n")
+new_sha = journal / "new.sha256"
+new_sha.write_bytes(b"staged SHA fixture\n")
+for with_sha in (False, True):
+    if with_sha:
+        publish_sha(content)
+    abandoned = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+    assert abandoned.returncode == 1 and "尚未提交" in abandoned.stderr, abandoned
+    assert "hdiutil verify" not in abandoned.stderr, abandoned
+    assert dmg.read_bytes() == content and new_sha.read_bytes() == b"staged SHA fixture\n"
+    assert ready.read_bytes() == b"mimi-macos-dmg-publication-v1\n" and sha.exists() == with_sha
+
+# 文件别名会把镜像读取指向另一个目录，而使用别名目录的锁和 sidecar。
+file_alias = scratch.resolve() / "Mimi-File-Alias.dmg"
+file_alias.symlink_to(dmg)
+linked = subprocess.run(["bash", checker, str(file_alias)], env=dict(env, TEST_DMG_PATH=str(file_alias)),
+                        capture_output=True, text=True, timeout=10)
+
+# 发布目录可读，恢复目录只有所有者能够进入。没有 SHA 时也不得把它当作独立 DMG。
+if os.geteuid() != 0:
+    sha.unlink()
+    journal.chmod(0)
+    try:
+        assert not os.access(journal, os.X_OK), journal
+        inaccessible = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+    finally:
+        journal.chmod(0o700)
+    assert inaccessible.returncode == 1 and "无法访问发布恢复目录" in inaccessible.stderr, (inaccessible, linked)
+    assert not inaccessible.stdout and "hdiutil verify" not in inaccessible.stderr, inaccessible
+assert linked.returncode == 1 and "请使用实际镜像路径" in linked.stderr, linked
+assert "hdiutil verify" not in linked.stderr, linked
+
+dmg.unlink()
+missing = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+assert missing.returncode == 2 and "用法" in missing.stderr, missing
+PY
+  echo "Mac DMG 校验器共享发布锁与 SHA 并发读取自测通过。"
+}
+
 run_macos_codesign_tests() {
   if [[ "$(uname -s)" != "Darwin" ]]; then
     fail "真实 codesign 行为测试只能在 macOS (Darwin) 上运行；非 macOS 环境请传 --static-only。"
   fi
+  run_dmg_read_consistency_tests
   for command_name in chmod codesign cp ditto file hdiutil lipo ln mktemp plutil python3 xcrun; do
     command -v "$command_name" >/dev/null 2>&1 || fail "缺少 macOS 测试命令 ${command_name}。"
   done

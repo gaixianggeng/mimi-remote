@@ -17,6 +17,7 @@ CHECK_TEMP_DIR=""
 MOUNT_DIR=""
 MOUNT_TARGET=""
 MOUNTED=0
+DMG_LOCK_FD_OPEN=0
 RESOLVED_SLICE_TEAM_ID=""
 VERIFIED_APP_TEAM_ID=""
 VERIFIED_DMG_TEAM_ID=""
@@ -24,12 +25,24 @@ macho_count=0
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT_DIR/scripts/macos-installer-signing.sh"
 
+without_dmg_lock_fd() {
+  if [[ "$DMG_LOCK_FD_OPEN" == "1" ]]; then
+    "$@" 9<&-
+  else
+    "$@"
+  fi
+}
+
 cleanup() {
   if [[ "$MOUNTED" == "1" ]]; then
-    if ! hdiutil detach "$MOUNT_TARGET" -quiet >/dev/null 2>&1; then
+    if ! without_dmg_lock_fd hdiutil detach "$MOUNT_TARGET" -quiet >/dev/null 2>&1; then
       # Finder 的运行态校验可能短暂占用卷；强制卸载仅针对本次只读校验挂载。
-      hdiutil detach "$MOUNT_TARGET" -force -quiet >/dev/null 2>&1 || true
+      without_dmg_lock_fd hdiutil detach "$MOUNT_TARGET" -force -quiet >/dev/null 2>&1 || true
     fi
+  fi
+  if [[ "$DMG_LOCK_FD_OPEN" == "1" ]]; then
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_UN)' || true
+    exec 9<&-
   fi
   if [[ -n "$CHECK_TEMP_DIR" && -d "$CHECK_TEMP_DIR" ]]; then
     rm -rf -- "$CHECK_TEMP_DIR"
@@ -563,36 +576,64 @@ if [[ "$CHECK_APP_ONLY" == "1" ]]; then
   CHECK_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mimi-check-macos-installer.XXXXXX")"
   APP_PATH="$(resolve_physical_dir "$TARGET_PATH")"
 else
-  DMG_PATH="$TARGET_PATH"
-  if [[ -z "$DMG_PATH" || ! -f "$DMG_PATH" ]]; then
+  if [[ -z "$TARGET_PATH" || "$TARGET_PATH" == */ ]] || ! DMG_DIR="$(resolve_physical_dir "$(dirname "$TARGET_PATH")" 2>/dev/null)"; then
     usage >&2
     exit 2
   fi
-  for command_name in arch awk codesign file find grep hdiutil lipo mktemp osascript plutil python3 sed shasum sips spctl strings sysctl xcrun; do
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "Mac 安装包校验失败：缺少命令 python3。" >&2
+    exit 127
+  fi
+  # 发布器排他锁住同一个物理目录。校验、挂载和公证检查期间由 Bash 保持此描述符打开。
+  exec 9< "$DMG_DIR"
+  DMG_LOCK_FD_OPEN=1
+  python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_SH)'
+  DMG_PATH="$DMG_DIR/$(basename "$TARGET_PATH")"
+  if [[ -L "$DMG_PATH" ]]; then
+    echo "Mac 安装包校验失败：DMG 文件是符号链接，请使用实际镜像路径：${DMG_PATH}。" >&2
+    exit 1
+  fi
+  if [[ ! -f "$DMG_PATH" ]]; then
+    usage >&2
+    exit 2
+  fi
+  for command_name in arch awk cmp codesign file find grep hdiutil lipo mktemp osascript plutil sed shasum sips spctl strings sysctl xcrun; do
     if ! command -v "$command_name" >/dev/null 2>&1; then
       echo "Mac 安装包校验失败：缺少命令 ${command_name}。" >&2
       exit 127
     fi
   done
-  CHECK_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mimi-check-macos-installer.XXXXXX")"
-  DMG_PATH="$(resolve_physical_dir "$(dirname "$DMG_PATH")")/$(basename "$DMG_PATH")"
 
-  hdiutil verify "$DMG_PATH" >/dev/null
+  DMG_JOURNAL="$DMG_DIR/.${DMG_PATH##*/}.transaction"
+  if [[ -d "$DMG_JOURNAL" && ! -x "$DMG_JOURNAL" ]]; then
+    echo "Mac 安装包校验失败：无法访问发布恢复目录，请由发布目录的维护者恢复产物：${DMG_JOURNAL}。" >&2
+    exit 1
+  fi
+  # 与发布器的提交边界一致：暂存 DMG 已移动且 SHA 仍在暂存时，只能由持排他锁的发布器恢复。
+  if [[ -f "$DMG_JOURNAL/ready" && -f "$DMG_JOURNAL/new.sha256" && ! -e "$DMG_JOURNAL/new.dmg" ]] \
+    && cmp -s "$DMG_JOURNAL/ready" - <<< 'mimi-macos-dmg-publication-v1'; then
+    echo "Mac 安装包校验失败：DMG 发布尚未提交，请重新运行发布流程恢复产物：${DMG_PATH}。" >&2
+    exit 1
+  fi
+
+  CHECK_TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mimi-check-macos-installer.XXXXXX")"
+
+  without_dmg_lock_fd hdiutil verify "$DMG_PATH" >/dev/null
   SHA_PATH="$DMG_PATH.sha256"
   if [[ -f "$SHA_PATH" ]]; then
     (
-      CDPATH= cd -P -- "$(dirname "$DMG_PATH")" >/dev/null
-      shasum -a 256 -c "$(basename "$SHA_PATH")" >/dev/null
+      CDPATH= cd -P -- "$DMG_DIR" >/dev/null
+      without_dmg_lock_fd shasum -a 256 -c "$(basename "$SHA_PATH")" >/dev/null
     )
   fi
 
   # --require-developer-id（含 --require-notarization）在 DMG 模式下必须验证镜像本体签名，
   # 避免未签名镜像裹着已签名 App 绕过检查。
   if [[ "$REQUIRE_DEVELOPER_ID" == "1" ]]; then
-    verify_dmg_image_signature "$DMG_PATH" ""
+    without_dmg_lock_fd verify_dmg_image_signature "$DMG_PATH" ""
   fi
 
-  ATTACH_OUTPUT="$(hdiutil attach -nobrowse -readonly "$DMG_PATH")"
+  ATTACH_OUTPUT="$(without_dmg_lock_fd hdiutil attach -nobrowse -readonly "$DMG_PATH")"
   MOUNT_TARGET="$(awk -F '\t' '$1 ~ /^\/dev\/disk/ { device=$1; sub(/[[:space:]]+$/, "", device); print device; exit }' <<<"$ATTACH_OUTPUT")"
   MOUNTED=1
   MOUNT_DIR="$(awk -F '\t' '$NF ~ /^\/Volumes\// { mount_path=$NF } END { print mount_path }' <<<"$ATTACH_OUTPUT")"
@@ -653,7 +694,7 @@ if [[ "$CHECK_APP_ONLY" != "1" ]]; then
   fi
 
   # 真实打开只读卷，验证 Finder 确实恢复了图标视图、窗口和位置。
-  if ! osascript - "$MOUNT_DIR" <<'APPLESCRIPT'
+  if ! without_dmg_lock_fd osascript - "$MOUNT_DIR" <<'APPLESCRIPT'
 on run argv
   set mountPath to item 1 of argv
   tell application "Finder"
@@ -764,19 +805,19 @@ if [[ "$CHECK_APP_ONLY" != "1" && "$REQUIRE_DEVELOPER_ID" == "1" ]]; then
 fi
 
 if [[ "$REQUIRE_NOTARIZATION" == "1" ]]; then
-  xcrun stapler validate "$DMG_PATH"
-  spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG_PATH"
-  spctl --assess --type execute --verbose=4 "$APP_PATH"
+  without_dmg_lock_fd xcrun stapler validate "$DMG_PATH"
+  without_dmg_lock_fd spctl --assess --type open --context context:primary-signature --verbose=4 "$DMG_PATH"
+  without_dmg_lock_fd spctl --assess --type execute --verbose=4 "$APP_PATH"
 fi
 
 # macOS 27 的前向兼容通知由 Rosetta 进程启动触发。Apple silicon 上显式选择
 # arm64，避免版本探针继承调用方的翻译架构偏好，反而由发布检查制造误报。
 run_native_version_probe() {
   if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == "1" ]]; then
-    /usr/bin/arch -arm64 "$@"
+    without_dmg_lock_fd /usr/bin/arch -arm64 "$@"
     return
   fi
-  "$@"
+  without_dmg_lock_fd "$@"
 }
 
 run_native_version_probe "$AGENT_PATH" version >/dev/null
