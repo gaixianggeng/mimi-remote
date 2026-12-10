@@ -693,3 +693,74 @@ final class WorkspaceSwipeFetchGateController {
         neighborPrefetchTask = nil
     }
 }
+
+/// 非发布引用盒子：隔离工作区 Tab 切回时的目录 30s 冷却、已定位 `(hostScope, workspaceID)` 与目录调用权，
+/// 写入不触发 `WorkspaceRootView.body` 重算。
+@MainActor
+final class WorkspaceTabReenterCoordinator {
+    static let catalogRefreshCooldown: TimeInterval = 30
+
+    var catalogLoad = WorkspaceCatalogLoadCoordinator()
+    private var lastCatalogSuccessHostScope: HostScope?
+    private var lastCatalogSuccessDate: Date?
+    private var lastPositionedPagerTarget: (hostScope: HostScope, workspaceID: String)?
+    private var lastPositionedStripTarget: (hostScope: HostScope, workspaceID: String)?
+
+    func shouldSkipAutomaticCatalogRefresh(
+        hostScope: HostScope,
+        hasCachedProjects: Bool,
+        now: Date
+    ) -> Bool {
+        guard hasCachedProjects,
+              lastCatalogSuccessHostScope == hostScope,
+              let lastDate = lastCatalogSuccessDate else {
+            return false
+        }
+        let elapsed = now.timeIntervalSince(lastDate)
+        return elapsed >= 0 && elapsed < Self.catalogRefreshCooldown
+    }
+
+    func recordCatalogRefreshSuccess(hostScope: HostScope, at now: Date) {
+        lastCatalogSuccessHostScope = hostScope
+        lastCatalogSuccessDate = now
+    }
+
+    func invalidateCatalogCooldown() {
+        lastCatalogSuccessHostScope = nil
+        lastCatalogSuccessDate = nil
+    }
+
+    func shouldPositionPager(hostScope: HostScope, workspaceID: String) -> Bool {
+        if let last = lastPositionedPagerTarget,
+           last.hostScope == hostScope,
+           last.workspaceID == workspaceID {
+            return false
+        }
+        lastPositionedPagerTarget = (hostScope, workspaceID)
+        return true
+    }
+
+    func shouldPositionStrip(hostScope: HostScope, workspaceID: String) -> Bool {
+        if let last = lastPositionedStripTarget,
+           last.hostScope == hostScope,
+           last.workspaceID == workspaceID {
+            return false
+        }
+        lastPositionedStripTarget = (hostScope, workspaceID)
+        return true
+    }
+
+    func recordPositionedSelection(hostScope: HostScope, workspaceID: String?) {
+        guard let workspaceID else {
+            invalidatePositioning()
+            return
+        }
+        lastPositionedPagerTarget = (hostScope, workspaceID)
+        lastPositionedStripTarget = (hostScope, workspaceID)
+    }
+
+    func invalidatePositioning() {
+        lastPositionedPagerTarget = nil
+        lastPositionedStripTarget = nil
+    }
+}
