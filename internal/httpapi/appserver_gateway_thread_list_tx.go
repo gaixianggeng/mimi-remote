@@ -1822,6 +1822,10 @@ func (p *appServerGatewayPolicy) buildThreadListResponsePayload(
 	for _, row := range committed {
 		itemMap := make(map[string]any, len(row.candidate.itemFields)+2)
 		for k, rawVal := range row.candidate.itemFields {
+			// searchPreview 是适配器仅用于网关全局搜索对齐的内部字段，不得透传给客户端。
+			if k == "searchPreview" {
+				continue
+			}
 			var decoded any
 			dec := json.NewDecoder(bytes.NewReader(rawVal))
 			dec.UseNumber()

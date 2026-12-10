@@ -23,12 +23,14 @@ import {
   copyNativeTranscriptTurnMeta,
   getNativeTranscriptTurnMeta,
   inspectTranscriptActivity,
+  readTranscriptFirstUserPreview,
   readTranscriptTurns,
   resolveTranscriptPath,
   snapshotTranscriptState,
   snapshotTranscriptStateDetailed,
   type OwnTurnTranscriptWatermark,
   type TranscriptActivityInfo,
+  type TranscriptFirstUserPreviewResult,
   type TranscriptSnapshotResult,
   type TranscriptTurnSnapshot,
 } from "./transcript.ts";
@@ -126,6 +128,7 @@ export interface AgySessionBackend {
     running: boolean,
     holderActive: boolean,
   ): Promise<Turn[]>;
+  readTranscriptFirstUserPreview?(transcriptPath: string): Promise<TranscriptFirstUserPreviewResult>;
 }
 
 async function statSizeAndMtime(targetPath: string | undefined): Promise<{ size: number; mtimeMs: number } | undefined> {
@@ -431,6 +434,10 @@ export function createAcpSessionBackend(
     loadTranscriptTurns(sessionId: string, cwd: string, transcriptPath: string, running: boolean, holderActive: boolean) {
       return readTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive);
     },
+
+    readTranscriptFirstUserPreview(transcriptPath: string) {
+      return readTranscriptFirstUserPreview(transcriptPath);
+    },
   };
 }
 
@@ -448,8 +455,27 @@ export interface CatalogDeps {
   inMemorySessions?: () => ReadonlyMap<string, { cwd: string; createdAt: number; updatedAt: number; title: string | null }>;
 }
 
+interface RecordPreviewMeta {
+  readonly hasOverlayPreview: boolean;
+  readonly transcriptPath?: string;
+  readonly revision?: string;
+}
+
+interface CachedTranscriptPreview {
+  readonly transcriptPath: string;
+  readonly revision: string;
+  readonly preview: string | null;
+}
+
+const TRANSCRIPT_PREVIEW_CACHE_LIMIT = 512;
+const MAX_CONCURRENT_TRANSCRIPT_PREVIEW_READS = 8;
+
 export class AgyCatalog {
   private cachedList: { at: number; result: AgyListSummariesResult } | undefined;
+  private readonly recordPreviewMeta = new WeakMap<SessionRecord, RecordPreviewMeta>();
+  private readonly previewCache = new Map<string, CachedTranscriptPreview>();
+  private activePreviewReads = 0;
+  private readonly previewReadWaiters: Array<() => void> = [];
 
   constructor(
     private readonly deps: CatalogDeps,
@@ -458,6 +484,71 @@ export class AgyCatalog {
 
   invalidate(): void {
     this.cachedList = undefined;
+  }
+
+  /**
+   * 仅为列表当页条目补充首条原生用户消息预览：
+   * - 优先保留已有 `overlay.preview`；
+   * - 缺失时按 transcript revision（path+size+mtime）查缓存，未命中才做有界头部读取；
+   * - 文件缺失、损坏或读取异常时静默回退到现有 preview（标题）。
+   */
+  async resolveListPreview(record: SessionRecord): Promise<string> {
+    const meta = this.recordPreviewMeta.get(record);
+    if (!meta || meta.hasOverlayPreview) {
+      return record.preview;
+    }
+    if (!meta.transcriptPath || !meta.revision) {
+      this.previewCache.delete(record.id);
+      return record.preview;
+    }
+    const cached = this.previewCache.get(record.id);
+    if (cached && cached.transcriptPath === meta.transcriptPath && cached.revision === meta.revision) {
+      this.previewCache.delete(record.id);
+      this.previewCache.set(record.id, cached);
+      return cached.preview || record.preview;
+    }
+    const reader = this.deps.backend.readTranscriptFirstUserPreview;
+    if (!reader) {
+      return record.preview;
+    }
+    // 各页共享文件读取额度。缓存命中不排队，冷读取依次接手空出的额度。
+    if (this.activePreviewReads < MAX_CONCURRENT_TRANSCRIPT_PREVIEW_READS) {
+      this.activePreviewReads += 1;
+    } else {
+      await new Promise<void>((resolve) => {
+        this.previewReadWaiters.push(resolve);
+      });
+    }
+    let result: TranscriptFirstUserPreviewResult;
+    try {
+      result = await reader(meta.transcriptPath);
+    } catch {
+      return record.preview;
+    } finally {
+      const next = this.previewReadWaiters.shift();
+      if (next) {
+        next();
+      } else {
+        this.activePreviewReads -= 1;
+      }
+    }
+    if (result.kind === "error") {
+      return record.preview;
+    }
+    const extracted = result.kind === "found" ? result.preview.trim() || null : null;
+    this.previewCache.delete(record.id);
+    if (this.previewCache.size >= TRANSCRIPT_PREVIEW_CACHE_LIMIT) {
+      const oldestKey = this.previewCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.previewCache.delete(oldestKey);
+      }
+    }
+    this.previewCache.set(record.id, {
+      transcriptPath: meta.transcriptPath,
+      revision: meta.revision,
+      preview: extracted,
+    });
+    return extracted || record.preview;
   }
 
   async externalActivity(
@@ -710,8 +801,9 @@ export class AgyCatalog {
     const cwdMissing = Boolean(cwd) && !(await checkDirExists(cwd));
     const gitInfo = cwd && !cwdMissing ? await this.deps.git.inspect(cwd) : { branch: null };
     const title = overlay?.customTitle?.trim() || mem?.title?.trim() || summary.title?.trim() || null;
-    const preview = overlay?.preview?.trim() || title || "";
-    return {
+    const overlayPreview = overlay?.preview?.trim() || "";
+    const preview = overlayPreview || title || "";
+    const record: SessionRecord = {
       id: summary.sessionId,
       cwd,
       cwdMissing,
@@ -724,6 +816,11 @@ export class AgyCatalog {
       archived: this.deps.overlay.isArchived(summary.sessionId),
       origin,
     };
+    this.recordPreviewMeta.set(record, {
+      hasOverlayPreview: Boolean(overlayPreview),
+      ...(disk?.transcriptPath ? { transcriptPath: disk.transcriptPath, revision: disk.signature } : {}),
+    });
+    return record;
   }
 }
 

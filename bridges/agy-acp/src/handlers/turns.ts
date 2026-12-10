@@ -178,7 +178,8 @@ export function createTurnHandlers(deps: TurnHandlerDeps) {
               claudeOwner: desktopOwnerSummary(ext.mtimeMs, ext.holderPid ?? null),
             }
           : { canAcceptDirectInput: true, status: { type: "idle" as const } };
-      const thread = toThread(record, [], live);
+      const preview = await catalog.resolveListPreview(record);
+      const thread = toThread(preview === record.preview ? record : { ...record, preview }, [], live);
       return {
         ...sessionResponse(thread, runtime, params),
         collaborationMode: null,
