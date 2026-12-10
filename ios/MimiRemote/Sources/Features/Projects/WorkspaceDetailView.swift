@@ -1,5 +1,16 @@
 import SwiftUI
 
+private struct WorkspaceOpenAllSessionsKey: EnvironmentKey {
+    static let defaultValue: (() -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var workspaceOpenAllSessions: (() -> Void)? {
+        get { self[WorkspaceOpenAllSessionsKey.self] }
+        set { self[WorkspaceOpenAllSessionsKey.self] = newValue }
+    }
+}
+
 enum WorkspaceSessionLoadState: Equatable {
     case idle
     case loading
@@ -277,6 +288,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
     @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
+    @Environment(\.workspaceOpenAllSessions) private var openAllSessions
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @ScaledMetric(relativeTo: .footnote) private var compactActionFontSize: CGFloat = 13
@@ -425,6 +437,23 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             if showsStatusLine {
                 statusLine
                     .padding(.bottom, 2)
+            }
+
+            if browseScope.singleRuntimeChoice == .codex, let openAllSessions {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(L10n.text("ui.workspace_current_directory_sessions"))
+                        .foregroundStyle(tokens.secondaryText)
+                        .accessibilityIdentifier("workspace.currentDirectorySessions")
+                    Button(action: openAllSessions) {
+                        Text(L10n.text("ui.view_all_sessions"))
+                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(tokens.accent)
+                    .accessibilityIdentifier("workspace.viewAllSessions")
+                }
+                .font(themeStore.uiFont(.caption))
             }
 
             if browseScope.isAll, let mergedPartialNotice, !mergedPartialNotice.isEmpty, !recentSessions.isEmpty {

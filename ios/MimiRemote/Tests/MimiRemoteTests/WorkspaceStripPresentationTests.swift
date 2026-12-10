@@ -1627,6 +1627,66 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         )
     }
 
+    @MainActor
+    func testCodexDirectoryScopeLinkOpensUnfilteredSessions() async throws {
+        let (appStore, sessionStore, _) = makeOpenWorkspaceTestStores()
+        try await sessionStore.refreshWorkspaceCatalog()
+        await sessionStore.refreshAppServerModelOptions()
+        let suite = "WorkspaceDirectoryScopeTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferenceKey = WorkspaceSessionRuntimeChoice.preferenceKey
+        let browseDefaultKey = WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey
+        defaults.set(WorkspaceSessionRuntimeChoice.codex.rawValue, forKey: preferenceKey)
+        defaults.set(false, forKey: browseDefaultKey)
+        let keychain = TestKeychainOperations()
+        var route = WorkbenchRestorationRoute.workspaces
+        let root = UnifiedWorkbenchShell(
+            showingInspector: .constant(false),
+            restorationRoute: Binding(get: { route }, set: { route = $0 })
+        )
+        .environment(\.horizontalSizeClass, .compact)
+        .defaultAppStorage(defaults)
+        .environmentObject(appStore)
+        .environmentObject(sessionStore)
+        .environmentObject(sessionStore.conversationStore)
+        .environmentObject(sessionStore.logStore)
+        .environmentObject(SessionContextStore())
+        .environmentObject(ThemeStore(defaults: defaults))
+        .environmentObject(WorkspaceAppearanceStore(defaults: defaults))
+        .environmentObject(SessionNotificationResponseAdapter())
+        .environmentObject(HostStatusStore())
+        .environmentObject(TailcatExperimentController(appStore: appStore))
+        .environmentObject(LockScreenApprovalStore(
+            defaults: defaults,
+            ticketStore: PushTicketStore(keychain: keychain),
+            identityStore: PushInstallationIdentityStore(keychain: keychain)
+        ))
+        .environmentObject(ManagedConnectionEntitlementStore(
+            storeKit: LiveManagedConnectionStoreKitClient(),
+            entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
+        ))
+
+        let testWindow = makePhoneTestWindow(rootView: root)
+        defer { testWindow.tearDown() }
+        let buttonID = "workspace.viewAllSessions"
+        let showsScopeLink = await waitUntil(timeout: .seconds(4)) {
+            testWindow.enforcePhoneBoundsAndLayout()
+            return self.findAccessibilityElement(identifier: buttonID, in: testWindow.window) != nil
+        }
+        XCTAssertTrue(showsScopeLink)
+        XCTAssertNotNil(findAccessibilityElement(identifier: "workspace.currentDirectorySessions", in: testWindow.window))
+        sessionStore.sessionSearchQuery = "previous session filter"
+        XCTAssertTrue(activateAccessibilityElement(identifier: buttonID, in: testWindow.window))
+        let clearedFilters = await waitUntil(timeout: .seconds(4)) {
+            testWindow.enforcePhoneBoundsAndLayout()
+            return route == .sessions && sessionStore.sessionSearchQuery.isEmpty
+        }
+        XCTAssertTrue(clearedFilters)
+        XCTAssertEqual(defaults.string(forKey: preferenceKey), WorkspaceSessionRuntimeChoice.codex.rawValue)
+        XCTAssertEqual(defaults.object(forKey: browseDefaultKey) as? Bool, false)
+    }
+
     // MARK: - Test Helpers
 
     private struct MeasuredScrollBottomExtent {

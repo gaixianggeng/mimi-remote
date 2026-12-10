@@ -59,6 +59,7 @@ struct UnifiedWorkbenchShell: View {
     private var defaultShowAllWorkspaceRuntimes = false
     @State private var workspaceRuntimeSelection = WorkspaceRuntimeSelectionState()
     @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionBox()
+    @State private var allSessionsRequestID: UUID?
     @State var sessionHistory = WorkbenchSessionHistory()
     @State var isSessionJumpPanelPresented = false
 
@@ -1180,6 +1181,7 @@ struct UnifiedWorkbenchShell: View {
             : nil
 
         return SessionListView(
+            allSessionsRequestID: $allSessionsRequestID,
             onNewSession: { source in
                 presentSheet(.newSession, source: source)
             },
@@ -1241,6 +1243,10 @@ struct UnifiedWorkbenchShell: View {
             preferredRuntime: preferredRuntime,
             browseSelection: workspaceBrowseSelection
         )
+        .environment(\.workspaceOpenAllSessions, {
+            allSessionsRequestID = UUID()
+            open(.sessions, layout: layout)
+        })
     }
 
     private func detailedTranscriptMenuToggle(_ selection: Binding<Bool>) -> some View {
