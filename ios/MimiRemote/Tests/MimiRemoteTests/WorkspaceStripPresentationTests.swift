@@ -602,11 +602,22 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             return XCTFail("Expected the open action to start resolving the directory")
         }
         await request.waitUntilStarted()
-        presenter.presentation = nil
+        guard let sheet = window.rootViewController?.presentedViewController,
+              let controller = sheet.presentationController else { return XCTFail("Expected the visible workspace sheet") }
+        XCTAssertTrue(
+            sheet.isModalInPresentation || controller.delegate?.presentationControllerShouldDismiss?(controller) == false,
+            "The active resolver must be protected from a swipe that starts before selection commits"
+        )
+        let cancelID = "workspace.open.cancel"
+        let cancel = findAccessibilityElement(identifier: cancelID, in: sheet.view)
+        XCTAssertEqual(cancel?.accessibilityTraits.contains(.notEnabled), false, "Cancel must remain available before commit")
+        guard activateAccessibilityElement(identifier: cancelID, in: sheet.view) else {
+            return XCTFail("Expected the toolbar Cancel to dismiss the pending request")
+        }
+        await request.release()
         guard await waitUntil(timeout: .seconds(3), condition: { window.rootViewController?.presentedViewController == nil }) else {
             return XCTFail("Expected the system sheet to dismiss while resolution was pending")
         }
-        await request.release()
         let finished = await waitUntil(timeout: .seconds(3)) { !model.isOpening }
         XCTAssertTrue(finished)
         XCTAssertEqual(store.selectedProjectID, selection)
@@ -1110,6 +1121,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             observedModels.last?.value?.isOpenCommitted == true && sessionStore.selectedProjectID == openedWorkspace.id
         }
         XCTAssertTrue(committedOpen, "An open committed before its page refresh must block interactive dismissal")
+        XCTAssertEqual(observedModels.last?.value?.cancelOpenBeforeCommit(), false)
         XCTAssertFalse(selectedWorkspaceChanges.contains(openedWorkspace.id), "The presenter still awaits the open result")
         await refresh.release()
 

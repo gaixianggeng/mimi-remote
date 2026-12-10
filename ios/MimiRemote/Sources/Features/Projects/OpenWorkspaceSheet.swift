@@ -43,7 +43,7 @@ final class OpenWorkspaceSheetModel: ObservableObject {
             }
         }
     }
-    @Published var isOpening = false
+    @Published private(set) var isOpening = false
     @Published private(set) var isOpenCommitted = false
     @Published var localError: String?
     @Published var presentationDetent = OpenWorkspaceSheet.compactPresentationDetent
@@ -65,6 +65,7 @@ final class OpenWorkspaceSheetModel: ObservableObject {
 
     // 快速连点目录时让最后一次请求胜出，避免慢响应把列表回写成旧目录。
     private var browseRequestID = 0
+    private var openRequestID: UUID?
     private weak var sessionStore: SessionStore?
 
     #if DEBUG
@@ -121,12 +122,6 @@ final class OpenWorkspaceSheetModel: ObservableObject {
     func openCurrentBrowsePath() async -> String? {
         guard let browsePath, !isOpening else { return nil }
         return await open(path: browsePath)
-    }
-
-    @discardableResult
-    func openTypedPath() async -> String? {
-        guard canOpenTypedPath else { return nil }
-        return await open(path: path)
     }
 
     func browse(to target: String) async {
@@ -195,20 +190,40 @@ final class OpenWorkspaceSheetModel: ObservableObject {
             localError = L10n.text("ui.please_enter_the_directory_path_in_the_development")
             return nil
         }
+        let requestID = UUID()
+        openRequestID = requestID
         isOpening = true
         isOpenCommitted = false
         localError = nil
-        defer { isOpening = false }
-        switch await sessionStore.openWorkspaceOutcome(path: targetPath, didCommit: { self.isOpenCommitted = true }) {
+        defer {
+            if openRequestID == requestID {
+                openRequestID = nil
+                isOpening = false
+            }
+        }
+        switch await sessionStore.openWorkspaceOutcome(
+            path: targetPath,
+            isRequestCurrent: { self.openRequestID == requestID },
+            didCommit: { self.isOpenCommitted = true }
+        ) {
         case .opened(let workspaceID):
             return workspaceID
         case .cancelled:
             // 关闭 Sheet、切主机或后台凭据挂起都属于生命周期取消；保留输入供用户恢复后重试。
             return nil
         case .failed(let message):
+            guard openRequestID == requestID, !Task.isCancelled else { return nil }
             localError = userFacingOpenWorkspaceError(message, path: targetPath)
             return nil
         }
+    }
+
+    func cancelOpenBeforeCommit() -> Bool {
+        guard !isOpenCommitted else { return false }
+        // 关闭动画和任务取消都可能迟到，先撤销解析结果的提交权。
+        openRequestID = nil
+        isOpening = false
+        return true
     }
 
     func finishOpenPresentation() {
@@ -277,9 +292,9 @@ struct OpenWorkspaceSheet: View {
 }
 
 private struct OpenWorkspaceSheetContent: View, Equatable {
-    private enum OpenAction: Equatable {
-        case currentDirectory
-        case manualPath
+    private struct OpenAction: Equatable {
+        let id = UUID()
+        let path: String
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -287,6 +302,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var themeStore: ThemeStore
     @State private var openAction: OpenAction?
+    @State private var isDismissing = false
     @ObservedObject var model: OpenWorkspaceSheetModel
     let onOpened: (String) -> Void
 
@@ -319,7 +335,9 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                         WorkspaceOpenCurrentDirectoryToolbarButton(
                             isOpening: model.isOpening,
                             isDisabled: model.browsePath == nil || model.isOpening || model.isBrowsing,
-                            action: { requestOpen(.currentDirectory) }
+                            action: {
+                                if let path = model.browsePath { requestOpen(path) }
+                            }
                         )
                     }
                 }
@@ -328,21 +346,18 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                 }
                 .quickLookPreview($model.previewURL)
         }
-        // 交互式关闭会取消视图任务，迟到的解析结果无法再切换工作区。
+        // 提交动作触发重绘时先阻止系统下滑，再由视图任务提交解析。
         .task(id: pendingOpenAction) {
-            guard let action = pendingOpenAction else { return }
+            guard let action = pendingOpenAction, openAction == action else { return }
             defer {
-                openAction = nil
-                model.finishOpenPresentation()
+                if openAction == action {
+                    openAction = nil
+                    model.finishOpenPresentation()
+                }
             }
-            let workspaceID: String?
-            switch action {
-            case .currentDirectory:
-                workspaceID = await model.openCurrentBrowsePath()
-            case .manualPath:
-                workspaceID = await model.openTypedPath()
-            }
-            guard let workspaceID, !Task.isCancelled else { return }
+            guard let workspaceID = await model.open(path: action.path),
+                  openAction == action, !Task.isCancelled else { return }
+            isDismissing = true
             onOpened(workspaceID)
             dismiss()
         }
@@ -356,25 +371,31 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
             selection: $model.presentationDetent
         )
         .presentationDragIndicator(.visible)
-        // 已经切换工作区时，等待呈现方接收结果；此前结束 Sheet 会取消解析。
-        .interactiveDismissDisabled(model.isOpenCommitted)
+        .interactiveDismissDisabled(pendingOpenAction != nil || isDismissing || model.isOpenCommitted)
+        .accessibilityAction(.escape) { cancelAndDismiss() }
     }
 
-    private func requestOpen(_ action: OpenAction) {
-        guard openAction == nil, !model.isOpening else { return }
-        openAction = action
+    private func requestOpen(_ path: String) {
+        guard openAction == nil, !model.isOpening, !isDismissing,
+              !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        openAction = OpenAction(path: path)
+    }
+
+    private func cancelAndDismiss() {
+        guard !isDismissing, model.cancelOpenBeforeCommit() else { return }
+        isDismissing = true
+        openAction = nil
+        dismiss()
     }
 
     private func cancelButton(tokens: ThemeTokens) -> some View {
-        Button(L10n.text("ui.cancel"), role: .cancel) {
-            dismiss()
-        }
+        Button(L10n.text("ui.cancel"), role: .cancel, action: cancelAndDismiss)
         .buttonStyle(.plain)
         .font(themeStore.uiFont(size: 15))
         .foregroundStyle(tokens.secondaryText)
         .frame(minWidth: 44, minHeight: 44)
-        // 显式取消按钮保留打开期间的禁用状态；系统关闭手势由视图任务处理。
-        .disabled(model.isOpening)
+        .disabled(model.isOpenCommitted || isDismissing)
+        .keyboardShortcut(.cancelAction)
         .accessibilityIdentifier("workspace.open.cancel")
     }
 
@@ -583,7 +604,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                                 model.handleManualPathFocusChange(isFocused)
                             },
                             onSubmit: {
-                                requestOpen(.manualPath)
+                                requestOpen(model.path)
                             }
                         )
                         // 路径是等宽内容：斜杠与层级在等宽字下才对得齐，也更容易核对粘贴结果。
@@ -599,7 +620,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                         }
 
                         Button {
-                            requestOpen(.manualPath)
+                            requestOpen(model.path)
                         } label: {
                             Text(model.isOpening ? L10n.text("ui.opening") : L10n.text("ui.open_the_input_path"))
                                 .font(themeStore.uiFont(size: 14, weight: .semibold))
