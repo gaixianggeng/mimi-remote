@@ -288,15 +288,14 @@ struct WorkbenchGlassSurfaceModifier<ChromeShape: InsettableShape>: ViewModifier
                 .background {
                     ZStack {
                         shape.fill(tokens.elevatedSurface)
-                        if tintLevel > 0 {
-                            shape.fill(
-                                WorkbenchChromeMaterial<ChromeShape>.selectionTint(
-                                    tokens: tokens,
-                                    reduceTransparency: true,
-                                    level: tintLevel
-                                )
+                        // 始终保留固定视图结构，tintLevel == 0 时由透明色承担，避免跨 0 触发结构性分支重建。
+                        shape.fill(
+                            WorkbenchChromeMaterial<ChromeShape>.selectionTint(
+                                tokens: tokens,
+                                reduceTransparency: true,
+                                level: tintLevel
                             )
-                        }
+                        )
                     }
                 }
                 .overlay {
@@ -315,15 +314,13 @@ struct WorkbenchGlassSurfaceModifier<ChromeShape: InsettableShape>: ViewModifier
                 .background {
                     ZStack {
                         shape.fill(WorkbenchMaterial.surface)
-                        if tintLevel > 0 {
-                            shape.fill(
-                                WorkbenchChromeMaterial<ChromeShape>.selectionTint(
-                                    tokens: tokens,
-                                    reduceTransparency: false,
-                                    level: tintLevel
-                                )
+                        shape.fill(
+                            WorkbenchChromeMaterial<ChromeShape>.selectionTint(
+                                tokens: tokens,
+                                reduceTransparency: false,
+                                level: tintLevel
                             )
-                        }
+                        )
                     }
                 }
                 .overlay {
@@ -346,15 +343,13 @@ struct WorkbenchGlassSurfaceModifier<ChromeShape: InsettableShape>: ViewModifier
         } else if #available(iOS 26.0, *) {
             content
                 .background {
-                    if tintLevel > 0 {
-                        shape.fill(
-                            WorkbenchChromeMaterial<ChromeShape>.selectionTint(
-                                tokens: tokens,
-                                reduceTransparency: false,
-                                level: tintLevel
-                            )
+                    shape.fill(
+                        WorkbenchChromeMaterial<ChromeShape>.selectionTint(
+                            tokens: tokens,
+                            reduceTransparency: false,
+                            level: tintLevel
                         )
-                    }
+                    )
                 }
                 .glassEffect(
                     interactive ? .regular.interactive() : .regular,
@@ -365,15 +360,13 @@ struct WorkbenchGlassSurfaceModifier<ChromeShape: InsettableShape>: ViewModifier
                 .background {
                     ZStack {
                         shape.fill(.ultraThinMaterial)
-                        if tintLevel > 0 {
-                            shape.fill(
-                                WorkbenchChromeMaterial<ChromeShape>.selectionTint(
-                                    tokens: tokens,
-                                    reduceTransparency: false,
-                                    level: tintLevel
-                                )
+                        shape.fill(
+                            WorkbenchChromeMaterial<ChromeShape>.selectionTint(
+                                tokens: tokens,
+                                reduceTransparency: false,
+                                level: tintLevel
                             )
-                        }
+                        )
                     }
                 }
                 .overlay {

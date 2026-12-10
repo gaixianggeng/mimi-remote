@@ -48,9 +48,67 @@ enum WorkspaceProjectChipIconExclusions {
     }
 }
 
+/// D2 材质 A 胶囊底板：仅选中项保留完整玻璃与阴影，非选中项使用轻量底板（无模糊、无阴影）。
+/// 放在 `.background` 层中，保持前景 `HStack` 视图身份稳定，确保停稳后 spring 展开名称平滑过渡。
+private struct WorkspaceProjectChipBackdrop: View {
+    let isSelected: Bool
+    let tokens: ThemeTokens
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.themeInterfaceStyle) private var interfaceStyle
+
+    private var increasedContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    var body: some View {
+        switch WorkspaceStripChipChromePolicy.surfaceMode(isSelected: isSelected) {
+        case .fullGlass:
+            Color.clear
+                .workbenchGlassSurface(
+                    shape: Capsule(),
+                    tokens: tokens,
+                    tintLevel: 1,
+                    interactive: true
+                )
+        case .lightweightBackdrop:
+            Capsule()
+                .fill(lightweightFill)
+                .overlay {
+                    Capsule()
+                        .strokeBorder(
+                            lightweightBorder,
+                            lineWidth: (reduceTransparency || increasedContrast) ? 0.75 : 0.5
+                        )
+                }
+        }
+    }
+
+    private var lightweightFill: Color {
+        if reduceTransparency || increasedContrast {
+            return tokens.elevatedSurface
+        }
+        if interfaceStyle == .classic {
+            return tokens.surface.opacity(colorScheme == .light ? 0.86 : 0.78)
+        }
+        return tokens.elevatedSurface.opacity(colorScheme == .light ? 0.68 : 0.56)
+    }
+
+    private var lightweightBorder: Color {
+        if reduceTransparency || increasedContrast {
+            return tokens.border.opacity(increasedContrast ? 0.72 : 0.52)
+        }
+        return colorScheme == .light
+            ? Color.black.opacity(0.06)
+            : Color.white.opacity(0.10)
+    }
+}
+
 /// 44pt 的项目胶囊：选中项展开成带名称的胶囊，其余收缩成头像圆，整行只占一条控件带。
-/// 原来 316×138pt 卡片上有三个可见操作，胶囊只留得下“选中”；Git 变更、换图标和移除目录
-/// 都是低频操作，收进长按菜单。分支与 Git 状态改由页面的状态行承担。
+/// D2（材质 A + 宽度 B）：拖动期不跟手改宽，停稳后 spring 展开名称；
+/// 仅选中保留完整玻璃与阴影，非选中改用轻量底板，并移除外层组 `.opacity` 波形衰减。
 struct WorkspaceProjectChip: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -61,14 +119,12 @@ struct WorkspaceProjectChip: View {
     let displayedIcon: WorkspaceProjectIconContent
     let allProjectIDs: [String]
     let isUnavailable: Bool
+    /// 逻辑选中态（用于无障碍语义）。
     let isSelected: Bool
-    /// 距选中项的档数。只用来做透明度和图标微缩的衰减，不改变行高——
-    /// 行高一旦随选中位置起伏，横向滚动时整条控件带会上下抖动。
-    let distanceFromSelection: Int
-    /// 宽屏信息密度底值。名称可半展开，但选中材质仍只读取分页进度。
+    /// 呈现展开与材质选中态：拖动期保持冻结，停稳或点击胶囊后以 spring 切换。
+    let isExpanded: Bool
+    /// 宽屏信息密度底值。名称可半展开，但选中材质仍只随 `isExpanded` 切换。
     let restingNameDisclosure: CGFloat
-    /// 当前胶囊专属的滚动过渡槽；仅当本胶囊位于受影响邻域内时才会产生属性更新。
-    let transitionSlot: WorkspaceChipTransitionSlot?
     let allowsCustomization: Bool
     let tokens: ThemeTokens
     let action: () -> Void
@@ -80,14 +136,13 @@ struct WorkspaceProjectChip: View {
     @State private var measuredNameWidth: CGFloat = 0
 
     var body: some View {
-        let progress = selectionProgress
         let restingNameWidth = min(
             measuredNameWidth,
             WorkspaceStripLayout.restingNameWidth
         ) * restingNameDisclosure
-        let nameWidth = restingNameWidth + (measuredNameWidth - restingNameWidth) * progress
+        let nameWidth = isExpanded ? measuredNameWidth : restingNameWidth
         let restingNameOpacity = min(1, restingNameDisclosure * 1.6)
-        let nameOpacity = restingNameOpacity + (1 - restingNameOpacity) * progress
+        let nameOpacity: CGFloat = isExpanded ? 1 : restingNameOpacity
 
         Button(action: action) {
             HStack(spacing: 0) {
@@ -96,10 +151,7 @@ struct WorkspaceProjectChip: View {
                 Text(project.name)
                     .font(themeStore.uiFont(.subheadline, weight: .semibold))
                     .foregroundStyle(
-                        tokens.secondaryText.mix(
-                            with: tokens.primaryText,
-                            by: Double(progress)
-                        )
+                        isExpanded ? tokens.primaryText : tokens.secondaryText
                     )
                     .lineLimit(1)
                     .fixedSize()
@@ -124,25 +176,15 @@ struct WorkspaceProjectChip: View {
                             }
                     }
             }
-            .padding(.horizontal, 8 + 4 * progress)
+            .padding(.horizontal, isExpanded ? 12 : 8)
             .frame(height: WorkspaceStripLayout.chipHeight)
-            // 统一使用交互式透明玻璃胶囊；中性提亮和名称宽度读取同一份 0...1 进度，
-            // 旧项目退场与新项目进入同帧发生。
             .contentShape(Capsule())
-            .workbenchGlassSurface(
-                shape: Capsule(),
-                tokens: tokens,
-                tintLevel: Double(progress),
-                interactive: true
-            )
-            // 波形衰减：越远离选中项越淡。只动透明度，不动行高——
-            // 行高一旦随选中位置起伏，横向滚动时整条控件带会上下抖。
-            .opacity(
-                WorkspacePagerTransition.chipOpacity(
-                    visualDistance: visualDistance,
-                    restingNameDisclosure: restingNameDisclosure
+            .background {
+                WorkspaceProjectChipBackdrop(
+                    isSelected: isExpanded,
+                    tokens: tokens
                 )
-            )
+            }
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .contextMenu { contextActions }
@@ -169,21 +211,6 @@ struct WorkspaceProjectChip: View {
         .accessibilityLabel(accessibilitySummary)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("workspace.card.\(project.id)")
-    }
-
-    /// Reduce Motion 下只在分页落定后静态切换；正常模式读取本胶囊专属槽位。
-    private var selectionProgress: CGFloat {
-        guard !reduceMotion, let progress = transitionSlot?.selectionProgress else {
-            return isSelected ? 1 : 0
-        }
-        return progress
-    }
-
-    private var visualDistance: CGFloat {
-        guard !reduceMotion, let distance = transitionSlot?.clampedVisualDistance else {
-            return CGFloat(distanceFromSelection)
-        }
-        return distance
     }
 
     @ViewBuilder

@@ -285,7 +285,10 @@ struct WorkspaceRootView: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.themeInterfaceStyle) private var interfaceStyle
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
@@ -315,6 +318,9 @@ struct WorkspaceRootView: View {
     private let preferredRuntime: WorkspaceSessionRuntimeChoice
 
     @State private var selectedWorkspaceID: String?
+    /// D2 宽度 B：拖动期冻结胶囊展开与材质，停稳回到 `.idle` 后再以 spring 展开新选中项。
+    @State private var presentedChipWorkspaceID: String?
+    @State private var chipExpansionController: WorkspaceChipExpansionController
     @Binding private var browseScope: WorkspaceSessionBrowseScope
     @State private var catalogLoad = WorkspaceCatalogLoadCoordinator()
     @State private var manualCatalogRefreshTask: Task<Void, Never>?
@@ -372,6 +378,10 @@ struct WorkspaceRootView: View {
         // 初值来自 Shell 记住的浏览选择（或预览、快照的固定值）：首帧分页就停在该工作区，
         // 不会先渲染第一页再跳转；它不在目录中时由 synchronizeSelection 回落。
         _selectedWorkspaceID = State(initialValue: initialWorkspaceID)
+        _presentedChipWorkspaceID = State(initialValue: initialWorkspaceID)
+        _chipExpansionController = State(
+            initialValue: WorkspaceChipExpansionController(initialWorkspaceID: initialWorkspaceID)
+        )
     }
 
     init(
@@ -518,6 +528,12 @@ struct WorkspaceRootView: View {
                 let cancelledSet = Set(cancelledKeys)
                 sessionLoadInvocationTokens.remove { cancelledSet.contains($0) }
             }
+            applyPresentedChipWorkspaceUpdate(
+                chipExpansionController.handleSelectionChange(
+                    previousID: previousID,
+                    selectedID: selectedID
+                )
+            )
             dragSignpostTracker.recordSelectionChange(
                 previousID: previousID, nextID: selectedID,
                 isExplicitTap: selectedID != nil && pendingHapticWorkspaceID == selectedID,
@@ -528,6 +544,13 @@ struct WorkspaceRootView: View {
         .onDisappear {
             dragSignpostTracker.endIfActive(selectedID: selectedWorkspaceID)
             sessionStore.setWorkspaceHorizontalScrollActive(false)
+            applyPresentedChipWorkspaceUpdate(
+                chipExpansionController.handleSelectionChange(
+                    previousID: selectedWorkspaceID,
+                    selectedID: selectedWorkspaceID,
+                    isRestore: true
+                )
+            )
             sessionRefreshOwner.deactivate()
             cancelManualCatalogRefresh()
         }
@@ -869,7 +892,14 @@ struct WorkspaceRootView: View {
 #endif
         }
         .onScrollPhaseChange { _, phase in
-            dragSignpostTracker.handlePhaseChange(.init(phase), selectedID: selectedWorkspaceID, browseScope: browseScope.id)
+            let phaseTag = WorkspaceSwipeSignpost.ScrollPhaseTag(phase)
+            dragSignpostTracker.handlePhaseChange(phaseTag, selectedID: selectedWorkspaceID, browseScope: browseScope.id)
+            applyPresentedChipWorkspaceUpdate(
+                chipExpansionController.handleScrollPhaseChange(
+                    phaseTag,
+                    selectedWorkspaceID: selectedWorkspaceID
+                )
+            )
             switch phase {
             case .tracking, .interacting, .decelerating:
                 if !pagerSelectionIsUserDriven {
@@ -1127,8 +1157,27 @@ struct WorkspaceRootView: View {
         .accessibilityLabel(L10n.text("ui.workspace_list"))
     }
 
-    /// 所有项目始终保留同一份 View 身份；名称不插入/移除，而是按分页进度裁切宽度，
-    /// 这样反向横滑可以直接沿当前画面恢复，不会重建 HStack 或跳回逻辑选中态。
+    @ViewBuilder
+    private func chipStripGlassContainer<Content: View>(
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        let usesGlassContainer = WorkspaceStripChipChromePolicy.usesGlassEffectContainer(
+            interfaceStyle: interfaceStyle,
+            reduceTransparency: reduceTransparency,
+            increasedContrast: colorSchemeContrast == .increased,
+            supportsLiquidGlass: WorkbenchGlassChromeStyle.supportsSystemLiquidGlass
+        )
+        if usesGlassContainer, #available(iOS 26.0, *) {
+            // spacing: 0 让顶栏胶囊共享同一组 Liquid Glass 渲染通道，同时保持各胶囊边界分离不粘连。
+            GlassEffectContainer(spacing: 0) {
+                content()
+            }
+        } else {
+            content()
+        }
+    }
+
+    /// 所有项目始终保留同一份 View 身份；D2 宽度 B 在拖动期冻结胶囊宽度，停稳后以 spring 展开名称。
     private func projectChips(
         tokens: ThemeTokens,
         restingNameDisclosure: CGFloat
@@ -1150,98 +1199,97 @@ struct WorkspaceRootView: View {
                 profileID: profileID,
                 projectIDs: projectIDs
             )
-        let selectedIndex = projects.firstIndex { $0.id == selectedWorkspaceID }
 
         // 胶囊数量等于本机工作区数量，且每个都很轻；用 HStack 而不是 LazyHStack，
         // 否则选中项展开时宽度动画会因为懒加载复用而跳变。
-        return HStack(spacing: WorkspaceStripLayout.chipSpacing) {
-            if (catalogLoad.state == .loading || sessionStore.isEstablishingConnection)
-                && projects.isEmpty {
-                ForEach(0..<4, id: \.self) { index in
-                    let placeholderID = "loading-\(index)"
-                    let placeholderIcon: WorkspaceProjectIconContent = iconStyle.usesCharacters
-                        ? .character(
-                            appearanceStore.character(
-                                style: iconStyle,
-                                profileID: profileID,
-                                projectID: placeholderID
-                            )
-                        )
-                        : .emoji(
-                            appearanceStore.emoji(
-                                profileID: profileID,
-                                projectID: placeholderID
-                            )
-                        )
-                    WorkspaceProjectChip(
-                        project: AgentProject(
-                            id: placeholderID,
-                            name: L10n.text("ui.loading_workspace"),
-                            path: "/Users/you/code/project"
-                        ),
-                        profileID: profileID,
-                        appearanceStore: appearanceStore,
-                        iconStyle: iconStyle,
-                        displayedIcon: placeholderIcon,
-                        allProjectIDs: [],
-                        isUnavailable: false,
-                        isSelected: index == 0,
-                        distanceFromSelection: index,
-                        restingNameDisclosure: restingNameDisclosure,
-                        transitionSlot: nil,
-                        allowsCustomization: false,
-                        tokens: tokens,
-                        action: {},
-                        onOpenGitChanges: {},
-                        onConfirmRemove: {}
-                    )
-                    .redacted(reason: .placeholder)
-                }
-            } else {
-                ForEach(Array(projects.enumerated()), id: \.element.id) { projectIndex, project in
-                    let displayedIcon: WorkspaceProjectIconContent = if iconStyle.usesCharacters {
-                        .character(
-                            characterAssignments[project.id]
-                                ?? appearanceStore.character(
+        return chipStripGlassContainer {
+            HStack(spacing: WorkspaceStripLayout.chipSpacing) {
+                if (catalogLoad.state == .loading || sessionStore.isEstablishingConnection)
+                    && projects.isEmpty {
+                    ForEach(0..<4, id: \.self) { index in
+                        let placeholderID = "loading-\(index)"
+                        let placeholderIcon: WorkspaceProjectIconContent = iconStyle.usesCharacters
+                            ? .character(
+                                appearanceStore.character(
                                     style: iconStyle,
                                     profileID: profileID,
-                                    projectID: project.id
+                                    projectID: placeholderID
                                 )
+                            )
+                            : .emoji(
+                                appearanceStore.emoji(
+                                    profileID: profileID,
+                                    projectID: placeholderID
+                                )
+                            )
+                        WorkspaceProjectChip(
+                            project: AgentProject(
+                                id: placeholderID,
+                                name: L10n.text("ui.loading_workspace"),
+                                path: "/Users/you/code/project"
+                            ),
+                            profileID: profileID,
+                            appearanceStore: appearanceStore,
+                            iconStyle: iconStyle,
+                            displayedIcon: placeholderIcon,
+                            allProjectIDs: [],
+                            isUnavailable: false,
+                            isSelected: index == 0,
+                            isExpanded: index == 0,
+                            restingNameDisclosure: restingNameDisclosure,
+                            allowsCustomization: false,
+                            tokens: tokens,
+                            action: {},
+                            onOpenGitChanges: {},
+                            onConfirmRemove: {}
                         )
-                    } else {
-                        .emoji(
-                            emojiAssignments[project.id]
-                                ?? appearanceStore.emoji(profileID: profileID, projectID: project.id)
-                        )
+                        .redacted(reason: .placeholder)
                     }
-                    WorkspaceProjectChip(
-                        project: project,
-                        profileID: profileID,
-                        appearanceStore: appearanceStore,
-                        iconStyle: iconStyle,
-                        displayedIcon: displayedIcon,
-                        allProjectIDs: projectIDs,
-                        isUnavailable: sessionStore.isWorkspaceUnavailable(project.id),
-                        isSelected: selectedWorkspaceID == project.id,
-                        distanceFromSelection: selectedIndex.map { abs($0 - projectIndex) } ?? 0,
-                        restingNameDisclosure: restingNameDisclosure,
-                        transitionSlot: pagerTransitionState.slot(for: projectIndex),
-                        allowsCustomization: true,
-                        tokens: tokens
-                    ) {
-                        // 工作区页面只更新本地浏览选择，避免切换胶囊时意外改变当前会话上下文。
-                        selectWorkspace(project)
-                    } onOpenGitChanges: {
-                        gitInspectionTarget = WorkspaceGitInspectionTarget(project: project)
-                    } onConfirmRemove: {
-                        removeWorkspace(project)
+                } else {
+                    ForEach(projects) { project in
+                        let displayedIcon: WorkspaceProjectIconContent = if iconStyle.usesCharacters {
+                            .character(
+                                characterAssignments[project.id]
+                                    ?? appearanceStore.character(
+                                        style: iconStyle,
+                                        profileID: profileID,
+                                        projectID: project.id
+                                    )
+                            )
+                        } else {
+                            .emoji(
+                                emojiAssignments[project.id]
+                                    ?? appearanceStore.emoji(profileID: profileID, projectID: project.id)
+                            )
+                        }
+                        WorkspaceProjectChip(
+                            project: project,
+                            profileID: profileID,
+                            appearanceStore: appearanceStore,
+                            iconStyle: iconStyle,
+                            displayedIcon: displayedIcon,
+                            allProjectIDs: projectIDs,
+                            isUnavailable: sessionStore.isWorkspaceUnavailable(project.id),
+                            isSelected: selectedWorkspaceID == project.id,
+                            isExpanded: presentedChipWorkspaceID == project.id,
+                            restingNameDisclosure: restingNameDisclosure,
+                            allowsCustomization: true,
+                            tokens: tokens
+                        ) {
+                            // 工作区页面只更新本地浏览选择，避免切换胶囊时意外改变当前会话上下文。
+                            selectWorkspace(project)
+                        } onOpenGitChanges: {
+                            gitInspectionTarget = WorkspaceGitInspectionTarget(project: project)
+                        } onConfirmRemove: {
+                            removeWorkspace(project)
+                        }
+                        .id(project.id)
                     }
-                    .id(project.id)
-                }
 
-                // 「添加工作区」跟着胶囊一起横滚，而不是钉在行尾：
-                // 它必须待在它所添加的那个列表里面，「在这一排后面再加一个」才成立。
-                addWorkspaceChip(tokens: tokens)
+                    // 「添加工作区」跟着胶囊一起横滚，而不是钉在行尾：
+                    // 它必须待在它所添加的那个列表里面，「在这一排后面再加一个」才成立。
+                    addWorkspaceChip(tokens: tokens)
+                }
             }
         }
         .padding(.vertical, 8)
@@ -1287,6 +1335,12 @@ struct WorkspaceRootView: View {
     }
     /// 目录恢复和数据同步不代表用户发起了导航；禁止隐式动画，避免首次进入工作区自行滑动。
     private func restoreWorkspaceSelection(_ id: String?) {
+        let chipUpdate = chipExpansionController.handleSelectionChange(
+            previousID: selectedWorkspaceID,
+            selectedID: id,
+            isRestore: true
+        )
+        applyPresentedChipWorkspaceUpdate(chipUpdate)
         guard selectedWorkspaceID != id else { return }
         pendingHapticWorkspaceID = nil
         suppressedHapticWorkspaceID = id
@@ -1294,6 +1348,26 @@ struct WorkspaceRootView: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             selectedWorkspaceID = id
+        }
+    }
+
+    private func applyPresentedChipWorkspaceUpdate(
+        _ animation: WorkspaceChipExpansionCoordinator.UpdateAnimation?
+    ) {
+        guard let animation else { return }
+        let targetID = chipExpansionController.coordinator.presentedWorkspaceID
+        guard presentedChipWorkspaceID != targetID else { return }
+        switch animation {
+        case .none:
+            var transaction = Transaction(animation: nil)
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                presentedChipWorkspaceID = targetID
+            }
+        case .spring:
+            withAnimation(workspaceSelectionAnimation) {
+                presentedChipWorkspaceID = targetID
+            }
         }
     }
 
