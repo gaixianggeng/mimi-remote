@@ -984,4 +984,102 @@ extension ConversationActivityDetailProjectionTests {
         XCTAssertEqual(ConversationOutputFoldingPolicy.kind(for: commandMessage, text: "stdout"), .toolOutput)
         XCTAssertEqual(ConversationOutputFoldingPolicy.kind(for: commandMessage, text: shortDiff), .diff)
     }
+
+    func testO21FoldedDiffCodeBlockPreservesFullSourceForCopyAction() throws {
+        let tokens = ThemeStore().tokens(for: .light)
+        let style = MessageTextStyle(
+            markdown: MarkdownStyle.make(role: .assistant, colorScheme: .light, fontScale: 1, tokens: tokens)
+        )
+
+        // 4 个 hunk 的 diff 折叠态仅渲染前 3 个 hunk，但 codeBlocks.text 必须保留完整 4 个 hunk 供复制按钮使用。
+        let fourHunkDiff = (1...4).map { idx in
+            "@@ -\(idx * 10),2 +\(idx * 10),2 @@\n-old-\(idx)\n+new-\(idx)"
+        }.joined(separator: "\n")
+        let foldedFourHunks = ConversationOutputFoldingPolicy.evaluate(fourHunkDiff, kind: .diff)
+        XCTAssertTrue(foldedFourHunks.isFoldable)
+
+        let contentDoc = MessageTextContent.foldedDiffCodeBlock(
+            language: "diff",
+            displayedCode: foldedFourHunks.collapsedText,
+            fullCode: foldedFourHunks.fullText
+        ).document(style: style)
+        XCTAssertFalse(contentDoc.text.string.contains("+new-4"), "折叠渲染正文不应包含第 4 个 hunk")
+        XCTAssertEqual(try XCTUnwrap(contentDoc.codeBlocks.first).text, fourHunkDiff, "折叠态复制源码必须保留完整 4 个 hunk")
+
+        // 单 hunk 45 行折叠态仅渲染前 40 行，但 codeBlocks.text 必须保留完整补丁避免破坏 patch header/body 一致性。
+        let singleLongHunk = "@@ -1,45 +1,45 @@\n" + (1...45).map { "+line-\($0)" }.joined(separator: "\n")
+        let helperDoc = MessageTextDocument.foldedDiffCodeBlock(
+            language: "diff",
+            code: singleLongHunk,
+            isExpanded: false,
+            style: style
+        )
+        XCTAssertTrue(helperDoc.folding.isFoldable)
+        XCTAssertFalse(helperDoc.document.text.string.contains("+line-41"))
+        XCTAssertEqual(try XCTUnwrap(helperDoc.document.codeBlocks.first).text, singleLongHunk)
+    }
+
+    func testO21FoldingHandlesCRLFAndCRLineEndingsAcrossAllCategories() {
+        XCTAssertTrue(ConversationOutputFoldingPolicy.logicalLines(in: "\r\n").isEmpty)
+        XCTAssertEqual(
+            ConversationOutputFoldingPolicy.logicalLines(in: "a\r\n\r\nb\r\n").map(String.init),
+            ["a", "", "b"]
+        )
+        XCTAssertEqual(
+            ConversationOutputFoldingPolicy.logicalLines(in: "x\ry\nz\r\n").map(String.init),
+            ["x", "y", "z"]
+        )
+
+        // 工具输出：CRLF 20 行不折叠，25 行折叠至 20 行
+        let crlf20 = (1...20).map { "line-\($0)" }.joined(separator: "\r\n") + "\r\n"
+        XCTAssertFalse(
+            ConversationOutputFoldingPolicy.evaluate(crlf20, kind: .toolOutput).isFoldable,
+            "CRLF 20 行工具输出不应折叠"
+        )
+        let crlf25 = (1...25).map { "line-\($0)" }.joined(separator: "\r\n") + "\r\n"
+        let foldedCrlf25 = ConversationOutputFoldingPolicy.evaluate(crlf25, kind: .toolOutput)
+        XCTAssertTrue(foldedCrlf25.isFoldable, "CRLF 25 行工具输出必须触发 O21 20 行折叠")
+        XCTAssertEqual(foldedCrlf25.totalLineCount, 25)
+        XCTAssertEqual(foldedCrlf25.hiddenLineCount, 5)
+        XCTAssertTrue(foldedCrlf25.collapsedText.contains("line-20"))
+        XCTAssertFalse(foldedCrlf25.collapsedText.contains("line-21"))
+        XCTAssertEqual(foldedCrlf25.displayedText(isExpanded: true), crlf25)
+
+        // reasoning：CRLF 30 行不折叠，31 行折叠至 30 行
+        let crlfReasoning30 = (1...30).map { "think-\($0)" }.joined(separator: "\r\n")
+        XCTAssertFalse(ConversationOutputFoldingPolicy.evaluate(crlfReasoning30, kind: .reasoning).isFoldable)
+        let crlfReasoning31 = crlfReasoning30 + "\r\nthink-31"
+        let foldedCrlfReasoning = ConversationOutputFoldingPolicy.evaluate(crlfReasoning31, kind: .reasoning)
+        XCTAssertTrue(foldedCrlfReasoning.isFoldable)
+        XCTAssertEqual(foldedCrlfReasoning.hiddenLineCount, 1)
+        XCTAssertFalse(foldedCrlfReasoning.collapsedText.contains("think-31"))
+
+        // 单 hunk：CRLF 40 行不折叠，41 行折叠至 40 行
+        let crlfHunk40 = "@@ -1,40 +1,40 @@\r\n" + (1...40).map { "+c\($0)" }.joined(separator: "\r\n") + "\r\n"
+        XCTAssertFalse(ConversationOutputFoldingPolicy.evaluate(crlfHunk40, kind: .diff).isFoldable)
+        let crlfHunk41 = "@@ -1,41 +1,41 @@\r\n" + (1...41).map { "+c\($0)" }.joined(separator: "\r\n") + "\r\n"
+        let foldedCrlfHunk41 = ConversationOutputFoldingPolicy.evaluate(crlfHunk41, kind: .diff)
+        XCTAssertTrue(foldedCrlfHunk41.isFoldable)
+        XCTAssertEqual(foldedCrlfHunk41.totalHunkCount, 1)
+        XCTAssertEqual(foldedCrlfHunk41.hiddenLineCount, 1)
+        XCTAssertFalse(foldedCrlfHunk41.collapsedText.contains("+c41"))
+
+        // multi-hunk：CRLF 3 个 hunk 不折叠，4 个 hunk 折叠至前 3 个
+        let crlf3Hunks = (1...3).map { idx in
+            "@@ -\(idx),2 +\(idx),2 @@\r\n-a\(idx)\r\n+b\(idx)"
+        }.joined(separator: "\r\n") + "\r\n"
+        let foldedCrlf3 = ConversationOutputFoldingPolicy.evaluate(crlf3Hunks, kind: .diff)
+        XCTAssertFalse(foldedCrlf3.isFoldable)
+        XCTAssertEqual(foldedCrlf3.totalHunkCount, 3)
+
+        let crlf4Hunks = (1...4).map { idx in
+            "@@ -\(idx),2 +\(idx),2 @@\r\n-a\(idx)\r\n+b\(idx)"
+        }.joined(separator: "\r\n") + "\r\n"
+        let foldedCrlf4 = ConversationOutputFoldingPolicy.evaluate(crlf4Hunks, kind: .diff)
+        XCTAssertTrue(foldedCrlf4.isFoldable, "CRLF 4 个 hunk 必须触发 multi-hunk 前 3 个折叠")
+        XCTAssertEqual(foldedCrlf4.totalHunkCount, 4)
+        XCTAssertEqual(foldedCrlf4.hiddenHunkCount, 1)
+        XCTAssertTrue(foldedCrlf4.collapsedText.contains("+b3"))
+        XCTAssertFalse(foldedCrlf4.collapsedText.contains("+b4"))
+    }
 }

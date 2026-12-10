@@ -363,23 +363,22 @@ struct ConversationMessageContent: View {
                             fillsWidth: message.role == .assistant,
                             galleryContext: context
                         )
-                    case .foldableDiff(let block, let diff):
+                    case .foldableDiff(_, let diff):
                         let isExpanded = expandedFoldedBlockIDs.contains(diff.blockID)
-                        let displayedBlock = MarkdownBlock(
-                            id: block.id,
-                            sourceByteRange: block.sourceByteRange,
-                            kind: .codeBlock(
-                                language: diff.language,
-                                code: diff.folding.displayedText(isExpanded: isExpanded)
-                            ),
-                            rawHTML: block.rawHTML
+                        let textStyle = MessageTextStyle(
+                            markdown: style,
+                            fontPreset: themeStore.uiFontPreset,
+                            codeFontPreset: themeStore.codeFontPreset
                         )
                         VStack(alignment: .leading, spacing: 4) {
-                            MessageMarkdownBody(
-                                blocks: [displayedBlock],
-                                style: style,
-                                fillsWidth: message.role == .assistant,
-                                galleryContext: context
+                            MessageSelectableText(
+                                content: .foldedDiffCodeBlock(
+                                    language: diff.language,
+                                    displayedCode: diff.folding.displayedText(isExpanded: isExpanded),
+                                    fullCode: diff.folding.fullText
+                                ),
+                                style: textStyle,
+                                fillsWidth: message.role == .assistant
                             )
                             ConversationFoldToggleButton(
                                 isExpanded: isExpanded,

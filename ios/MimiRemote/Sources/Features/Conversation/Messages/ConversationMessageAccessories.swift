@@ -881,19 +881,49 @@ enum ConversationOutputFoldingPolicy {
 
     static func logicalLines(in text: String) -> [Substring] {
         guard !text.isEmpty else { return [] }
-        var body = text[...]
-        if body.last == "\n" {
-            body = body.dropLast()
-            if body.last == "\r" {
-                body = body.dropLast()
+        let scalars = text.unicodeScalars
+        var end = scalars.endIndex
+        // 仅剥离末尾单个换行符（兼容 \r\n、\n、\r），保留正文中间所有空行。
+        if end > scalars.startIndex {
+            let lastIdx = scalars.index(before: end)
+            if scalars[lastIdx] == "\n" {
+                end = lastIdx
+                if end > scalars.startIndex {
+                    let prevIdx = scalars.index(before: end)
+                    if scalars[prevIdx] == "\r" {
+                        end = prevIdx
+                    }
+                }
+            } else if scalars[lastIdx] == "\r" {
+                end = lastIdx
             }
-        } else if body.last == "\r" {
-            body = body.dropLast()
         }
-        guard !body.isEmpty else { return [] }
-        return body.split(separator: "\n", omittingEmptySubsequences: false).map { line in
-            line.last == "\r" ? line.dropLast() : line
+        guard end > scalars.startIndex else { return [] }
+
+        var lines: [Substring] = []
+        var lineStart = scalars.startIndex
+        var cursor = scalars.startIndex
+        while cursor < end {
+            let scalar = scalars[cursor]
+            if scalar == "\n" {
+                lines.append(text[lineStart..<cursor])
+                cursor = scalars.index(after: cursor)
+                lineStart = cursor
+            } else if scalar == "\r" {
+                lines.append(text[lineStart..<cursor])
+                let next = scalars.index(after: cursor)
+                if next < end, scalars[next] == "\n" {
+                    cursor = scalars.index(after: next)
+                } else {
+                    cursor = next
+                }
+                lineStart = cursor
+            } else {
+                cursor = scalars.index(after: cursor)
+            }
         }
+        lines.append(text[lineStart..<end])
+        return lines
     }
 
     static func evaluate(_ text: String, kind: ConversationOutputFoldingKind) -> ConversationFoldedOutput {
