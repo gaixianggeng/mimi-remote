@@ -285,7 +285,7 @@ final class SessionStorePublishBudgetTests: XCTestCase {
     }
 
     func testColdLibrarySettlesWhenCurrentDeferredDirectoryPublishes() async {
-        await verifyDeferredDirectoryPublication(flushAfterNextArrives: true, invalidate: nil)
+        await verifyDeferredDirectoryPublication(sequence: .idleAfterNextArrives, invalidate: nil)
     }
 
     func testColdLibraryWaitsForCurrentDirectoryAfterDeferredWorkspaceRemap() async {
@@ -293,18 +293,37 @@ final class SessionStorePublishBudgetTests: XCTestCase {
     }
 
     func testColdLibraryQueuesReplacementWhenDeferredWorkspaceRemapsDuringDrag() async {
-        await verifyDeferredDirectoryPublication(flushAfterNextArrives: true, invalidate: remapDeferredWorkspace)
+        await verifyDeferredDirectoryPublication(sequence: .idleAfterNextArrives, invalidate: remapDeferredWorkspace)
     }
 
     func testColdLibraryWaitsForCurrentDirectoryAfterDeferredLineageChanges() async {
-        await verifyDeferredDirectoryPublication { store, workspace in
-            let key = store.workspaceSessionFirstPageKey(for: workspace)
-            let previousLineage = store.sessionListRequestLineageByWorkspaceKey[key]
-            XCTAssertNotNil(previousLineage)
-            store.sessionListRequestLineageByWorkspaceKey[key] = UUID()
-            XCTAssertNotEqual(store.sessionListRequestLineageByWorkspaceKey[key], previousLineage)
-            XCTAssertTrue(store.isCurrentWorkspaceIdentity(workspace))
+        await verifyDeferredDirectoryPublication(invalidate: replaceDeferredLineage)
+    }
+
+    func testColdLibraryPublishesAlreadyReturnedNextPageWhenFirstLineageExpiresAtIdle() async {
+        await verifyDeferredDirectoryPublication(
+            sequence: .invalidateAfterNextArrives,
+            invalidate: replaceDeferredLineage
+        )
+    }
+
+    func testColdLibraryPublishesAlreadyReturnedNextPageWhenFirstBecomesSubagent() async {
+        await verifyDeferredDirectoryPublication(sequence: .invalidateAfterNextArrives) { store, workspace in
+            var child = self.makeBudgetSession(workspace.id, projectID: workspace.id, source: "codex")
+            child.parentThreadID = "parent-session"
+            store.upsert(child)
+            XCTAssertEqual(store.sessionsByID[child.id]?.parentThreadID, "parent-session")
+            XCTAssertTrue(store.sessionLibrarySessions.isEmpty)
         }
+    }
+
+    private func replaceDeferredLineage(_ store: SessionStore, _ workspace: AgentWorkspace) {
+        let key = store.workspaceSessionFirstPageKey(for: workspace)
+        let previousLineage = store.sessionListRequestLineageByWorkspaceKey[key]
+        XCTAssertNotNil(previousLineage)
+        store.sessionListRequestLineageByWorkspaceKey[key] = UUID()
+        XCTAssertNotEqual(store.sessionListRequestLineageByWorkspaceKey[key], previousLineage)
+        XCTAssertTrue(store.isCurrentWorkspaceIdentity(workspace))
     }
 
     private func remapDeferredWorkspace(_ store: SessionStore, _ workspace: AgentWorkspace) {
@@ -317,8 +336,14 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         XCTAssertFalse(store.isCurrentWorkspaceIdentity(workspace))
     }
 
+    private enum DeferredDirectorySequence {
+        case idleBeforeNextArrives
+        case idleAfterNextArrives
+        case invalidateAfterNextArrives
+    }
+
     private func verifyDeferredDirectoryPublication(
-        flushAfterNextArrives: Bool = false,
+        sequence: DeferredDirectorySequence = .idleBeforeNextArrives,
         invalidate: ((SessionStore, AgentWorkspace) -> Void)?
     ) async {
         let empty = AgentWorkspace(project: makeProject(id: "empty-before-deferred-directory"))
@@ -347,6 +372,9 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         let profileID = appStore.activeHostScope.profileID
         store.recentWorkspaces = workspaces
         store.setWorkspaceHorizontalScrollActive(true)
+        var sessionsPublishCount = 0
+        let observation = store.$sessions.dropFirst().sink { _ in sessionsPublishCount += 1 }
+        defer { observation.cancel() }
 
         let refresh = Task { await store.refreshSessionLibraryIndex() }
         await nextRequest.waitUntilStarted()
@@ -354,31 +382,43 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         XCTAssertTrue(store.sessionLibrarySessions.isEmpty)
         XCTAssertFalse(store.settledInitialSessionLibraryProfileIDs.contains(profileID))
 
-        invalidate?(store, first)
-        let firstIsCurrent = invalidate == nil
-        if flushAfterNextArrives {
+        let firstIsListable = invalidate == nil
+        if sequence != .invalidateAfterNextArrives {
+            invalidate?(store, first)
+        }
+        if sequence != .idleBeforeNextArrives {
             await nextRequest.release()
             await slowRequest.waitUntilStarted()
             XCTAssertTrue(store.sessionLibrarySessions.isEmpty)
-            if firstIsCurrent {
-                XCTAssertEqual(store.deferredSessionLibraryCommits.count, 1, "A valid queued first page is enough while dragging")
-            }
+            XCTAssertEqual(sessionsPublishCount, 0)
+            XCTAssertEqual(store.deferredSessionLibraryCommits.count, 1)
         }
+        if sequence == .invalidateAfterNextArrives {
+            invalidate?(store, first)
+        }
+        XCTAssertFalse(store.settledInitialSessionLibraryProfileIDs.contains(profileID))
+
+        let publishesBeforeIdle = sessionsPublishCount
         store.setWorkspaceHorizontalScrollActive(false)
-        let expectedAtIdle = firstIsCurrent ? [first.id] : (flushAfterNextArrives ? [next.id] : [])
-        XCTAssertEqual(store.sessionLibrarySessions.map(\.id), expectedAtIdle)
+        var expectedAtIdle: Set<SessionID> = firstIsListable ? [first.id] : []
+        if sequence != .idleBeforeNextArrives {
+            expectedAtIdle.insert(next.id)
+        }
+        XCTAssertEqual(Set(store.sessionLibrarySessions.map(\.id)), expectedAtIdle)
+        XCTAssertEqual(sessionsPublishCount - publishesBeforeIdle, expectedAtIdle.isEmpty ? 0 : 1)
         XCTAssertEqual(
             store.settledInitialSessionLibraryProfileIDs.contains(profileID), !expectedAtIdle.isEmpty,
             "Dropping an obsolete deferred page must not settle the initial library"
         )
 
-        if !flushAfterNextArrives {
+        if sequence == .idleBeforeNextArrives {
             await nextRequest.release()
             await slowRequest.waitUntilStarted()
         }
+        let expectedBeforeSlow: Set<SessionID> = firstIsListable ? [first.id, next.id] : [next.id]
         XCTAssertEqual(
-            store.sessionLibrarySessions.map(\.id), firstIsCurrent ? [first.id] : [next.id],
-            "If the first result was dropped, the next usable directory must publish while another is pending"
+            Set(store.sessionLibrarySessions.map(\.id)), expectedBeforeSlow,
+            "The next usable directory must publish while another is pending"
         )
         XCTAssertTrue(store.settledInitialSessionLibraryProfileIDs.contains(profileID))
         XCTAssertTrue(client.requestedControlledGlobalRuntimes.isEmpty)
@@ -386,7 +426,7 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         await slowRequest.release()
         await refresh.value
         await emptyStateTimeout.release()
-        XCTAssertEqual(Set(store.sessionLibrarySessions.map(\.id)), Set(firstIsCurrent ? [first.id, next.id, slow.id] : [next.id, slow.id]))
+        XCTAssertEqual(Set(store.sessionLibrarySessions.map(\.id)), expectedBeforeSlow.union([slow.id]))
     }
 
     func testColdLibraryPublishesBeforeSlowRuntimeInSameDirectoryReturns() async {

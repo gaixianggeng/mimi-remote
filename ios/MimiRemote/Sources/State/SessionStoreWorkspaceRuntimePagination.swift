@@ -1023,16 +1023,6 @@ extension SessionStore {
         }
     }
 
-    func hasCurrentDeferredFirstDirectoryPage(hostScope: HostScope, generation: Int) -> Bool {
-        deferredSessionLibraryCommits.contains { commit in
-            guard case let .directoryBatch(entries, queuedHost, queuedGeneration, _, _, settlement) = commit,
-                  queuedHost == hostScope, queuedGeneration == generation, settlement == .firstUsablePage else {
-                return false
-            }
-            return entries.contains { hasListableSessionLibraryPage($0) }
-        }
-    }
-
     func hasListableSessionLibraryPage(_ entry: SessionLibraryDirectoryBatchEntry) -> Bool {
         guard isCurrentWorkspaceIdentity(entry.workspace) else { return false }
         let runtime = Self.normalizedRuntimeProvider(entry.runtimeProvider)
@@ -1060,8 +1050,24 @@ extension SessionStore {
             return
         }
         if isWorkspaceHorizontalScrollActive {
+            var queuedEntries = entries
+            // 停稳前旧页仍可能失效。把已到的候选页按顺序放入同一批，停稳时逐页校验并一次发布。
+            if settlement == .firstUsablePage,
+               case .directoryBatch(
+                   var previousEntries, let previousScope, let previousGeneration,
+                   let previousConsistency, let previousRestart, let previousSettlement
+               ) = deferredSessionLibraryCommits.last,
+               previousScope == hostScope,
+               previousGeneration == generation,
+               previousConsistency == consistency,
+               previousRestart == restartsFromFirst,
+               previousSettlement == .firstUsablePage {
+                deferredSessionLibraryCommits.removeLast()
+                previousEntries.append(contentsOf: entries)
+                queuedEntries = previousEntries
+            }
             deferredSessionLibraryCommits.append(.directoryBatch(
-                entries: entries,
+                entries: queuedEntries,
                 hostScope: hostScope,
                 generation: generation,
                 consistency: consistency,
@@ -1098,7 +1104,7 @@ extension SessionStore {
         var nextIndexByID = sessionIndexByID
         var allPreparedSessions: [AgentSession] = []
         var acceptedEntries: [(entry: SessionLibraryDirectoryBatchEntry, normalizedRuntime: String)] = []
-        var acceptedListablePage = false
+        var acceptedFirstPageIDs: Set<SessionID> = []
 
         for entry in entries {
             guard isCurrentWorkspaceIdentity(entry.workspace) else { continue }
@@ -1154,8 +1160,8 @@ extension SessionStore {
                 resolvedPageSessions = pageSessions
             }
             let prepared = resolvedPageSessions.map(sessionPreparedForStorage)
-            if settlement == .firstUsablePage, !acceptedListablePage {
-                acceptedListablePage = prepared.contains { pageIDs.contains($0.id) && isListableSession($0) }
+            if settlement == .firstUsablePage {
+                acceptedFirstPageIDs.formUnion(pageIDs)
             }
             if !prepared.isEmpty {
                 allPreparedSessions.append(contentsOf: prepared)
@@ -1199,7 +1205,10 @@ extension SessionStore {
             }
             clearWorkspaceUnavailable(entry.workspace.id)
         }
-        if settlement == .completedDirectoryPhase || acceptedListablePage {
+        // 以整批落库后的行判断是否可展示。稀疏页可能继承到最新的子会话归属。
+        if settlement == .completedDirectoryPhase || acceptedFirstPageIDs.contains(where: { id in
+            sessionsByID[id].map(isListableSession) == true
+        }) {
             settleInitialSessionLibrary(profileID: hostScope.profileID)
         }
     }

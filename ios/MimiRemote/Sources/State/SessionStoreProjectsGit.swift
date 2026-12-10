@@ -1246,9 +1246,6 @@ extension SessionStore {
                     needsPriorityContent = false
                 }
                 guard needsFirstLibraryContent || needsPriorityContent else { return }
-                // 拖动中只有仍有效的待提交首屏占用这次机会；过期首屏要让下一页接替。
-                guard !self.isWorkspaceHorizontalScrollActive
-                        || !self.hasCurrentDeferredFirstDirectoryPage(hostScope: hostScope, generation: generation) else { return }
                 self.commitOrDeferSessionLibraryDirectoryBatch(
                     collectedDirectoryEntries,
                     hostScope: hostScope,
