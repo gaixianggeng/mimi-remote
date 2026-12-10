@@ -1227,8 +1227,7 @@ extension SessionStore {
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !isAppInBackground,
                   !Task.isCancelled else { return }
-            var publishFirstPage = needsFirstLibraryContent
-                || (workspace.id == priorityWorkspace?.id && priorityWorkspaceNeedsContent)
+            var needsPriorityContent = workspace.id == priorityWorkspace?.id && priorityWorkspaceNeedsContent
             let outcome = await refreshDirectoryScopedSessionLibrary(
                 workspace: workspace,
                 consistency: consistency,
@@ -1241,19 +1240,27 @@ extension SessionStore {
             ) { entry in
                 collectedDirectoryEntries.append(entry)
                 // 首个可展示的运行时页立即提交，不等待同目录的其它通道或后续目录。
-                guard publishFirstPage, self.isCurrentWorkspaceIdentity(workspace),
+                guard needsFirstLibraryContent || needsPriorityContent,
                       self.hasListableSessionLibraryPage(entry) else { return }
+                if needsFirstLibraryContent, self.sessions.contains(where: self.isListableSession) {
+                    needsFirstLibraryContent = false
+                }
+                if needsPriorityContent, self.directoryScopedSessionsUnsorted(
+                    workspaceID: workspace.id,
+                    runtimeProviders: RuntimeFeatureSupport.runtimeProviders
+                ).contains(where: self.isListableSession) {
+                    needsPriorityContent = false
+                }
+                guard needsFirstLibraryContent || needsPriorityContent else { return }
                 self.commitOrDeferSessionLibraryDirectoryBatch(
                     collectedDirectoryEntries,
                     hostScope: hostScope,
                     generation: generation,
                     consistency: consistency,
                     restartsFromFirst: authoritative,
-                    settlesInitialLibraryProfileID: hostScope.profileID
+                    settlement: .firstUsablePage
                 )
                 collectedDirectoryEntries.removeAll(keepingCapacity: true)
-                publishFirstPage = false
-                needsFirstLibraryContent = false
             }
             guard appStore.activeHostScope == hostScope,
                   appStore.connectionGeneration == generation, !isAppInBackground,
@@ -1270,7 +1277,7 @@ extension SessionStore {
             generation: generation,
             consistency: consistency,
             restartsFromFirst: authoritative,
-            settlesInitialLibraryProfileID: succeededRequestCount > 0 ? hostScope.profileID : nil
+            settlement: succeededRequestCount > 0 ? .completedDirectoryPhase : nil
         )
 
         // 再用最多 4 页、每页 50 条的有界全局发现补齐外部 Worktree。
@@ -1443,18 +1450,6 @@ extension SessionStore {
         }
 
 
-    }
-
-    private func hasListableSessionLibraryPage(_ entry: SessionLibraryDirectoryBatchEntry) -> Bool {
-        let runtime = Self.normalizedRuntimeProvider(entry.runtimeProvider)
-        if let lineage = entry.requestLineage,
-           !isCurrentSessionListRequestLineage(lineage, workspace: entry.workspace, runtimeProvider: runtime) {
-            return false
-        }
-        return entry.page.sessions.contains { session in
-            Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == runtime
-                && isListableSession(session)
-        }
     }
 
     func isControlledGlobalDiscoveryUnavailable(_ error: Error) -> Bool {
