@@ -98,11 +98,11 @@ enum SessionIndexRowDensity: Equatable {
 }
 
 struct SessionRuntimePresentation: Equatable {
-    enum Kind: Equatable {
+    enum Kind: String {
         case codex
         case claude
-        case antigravity
-        case deepSeek
+        case antigravity = "agy"
+        case deepSeek = "deepseek"
     }
 
     let kind: Kind
@@ -112,18 +112,26 @@ struct SessionRuntimePresentation: Equatable {
     }
 
     init(runtimeProvider: String?, source: String) {
-        let provider = runtimeProvider?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawValue = provider?.isEmpty == false ? provider : source
-        switch CodexAppServerSessionRuntime.normalizedRuntimeProvider(rawValue) {
-        case "claude":
-            kind = .claude
-        case "agy":
-            kind = .antigravity
-        case "deepseek":
-            kind = .deepSeek
-        default:
-            kind = .codex
+        let provider = CodexAppServerSessionRuntime.normalizedRuntimeProvider(runtimeProvider?.trimmedNonEmpty ?? source)
+        kind = Kind(rawValue: provider) ?? .codex
+    }
+
+    private init(kind: Kind) {
+        self.kind = kind
+    }
+
+    static func listPresentation(for session: AgentSession) -> Self? {
+        // 仅有明确但未识别的 provider 才显示未知。旧会话仍按来源决定标记。
+        guard let explicitProvider = session.runtimeProvider?.trimmedNonEmpty else {
+            return Self(session: session)
         }
+        let provider = CodexAppServerSessionRuntime.normalizedRuntimeProvider(explicitProvider)
+        return Kind(rawValue: provider).map(Self.init(kind:))
+    }
+
+    static func listAccessibilityTitle(for session: AgentSession) -> String {
+        listPresentation(for: session)?.title
+            ?? L10n.format("ui.labeled_value", L10n.text("ui.runtime"), L10n.text("ui.unknown"))
     }
 
     var title: String {
@@ -643,7 +651,7 @@ struct SessionIndexRow: View {
         let tokens = themeStore.tokens(for: colorScheme)
 
         HStack(alignment: .center, spacing: density.stateGutterSpacing) {
-            leadingGutter()
+            leadingGutter(tokens: tokens)
 
             VStack(alignment: .leading, spacing: density.contentSpacing) {
                 if session.cwdMissing == true {
@@ -896,7 +904,7 @@ struct SessionIndexRow: View {
     }
 
     @ViewBuilder
-    private func leadingGutter() -> some View {
+    private func leadingGutter(tokens: ThemeTokens) -> some View {
         switch leadingSlot {
         case .state:
             SessionRowStateGlyph(
@@ -906,10 +914,16 @@ struct SessionIndexRow: View {
             )
             .frame(width: density.stateGutterWidth, alignment: .center)
         case .runtimeIcon:
-            RuntimeBrandMarkIcon(
-                mark: SessionRuntimePresentation(session: session).brandMark,
-                size: SessionIndexRowDensity.runtimeIconSize
-            )
+            Group {
+                if let mark = SessionRuntimePresentation.listPresentation(for: session)?.brandMark {
+                    RuntimeBrandMarkIcon(mark: mark, size: SessionIndexRowDensity.runtimeIconSize)
+                } else {
+                    Image(systemName: "cpu")
+                        .font(.system(size: SessionIndexRowDensity.runtimeIconSize, weight: .medium))
+                        .foregroundStyle(tokens.secondaryText)
+                        .accessibilityHidden(true)
+                }
+            }
             .frame(width: density.stateGutterWidth, height: density.stateGutterWidth)
         case .none:
             // 不占位：HStack 不会为空视图留间距，标题从行内边距处开始。

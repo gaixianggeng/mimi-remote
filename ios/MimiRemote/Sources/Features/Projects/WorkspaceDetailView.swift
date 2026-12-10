@@ -829,7 +829,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             sessionStatus: session.status,
             isUnread: isUnread,
             showsNeutralHistoryStatus: false,
-            runtime: browseScope.isAll ? SessionRuntimePresentation(session: session).title : nil,
+            runtime: browseScope.isAll ? SessionRuntimePresentation.listAccessibilityTitle(for: session) : nil,
             identity: identity
         )
     }

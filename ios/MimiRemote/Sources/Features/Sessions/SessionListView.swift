@@ -1355,7 +1355,7 @@ struct SessionListView: View {
                     isUnread: isUnread,
                     showsNeutralHistoryStatus: false,
                     statusIsVisible: false,
-                    runtime: SessionRuntimePresentation(session: session).title,
+                    runtime: SessionRuntimePresentation.listAccessibilityTitle(for: session),
                     identity: "\(L10n.text("ui.project")) \(session.project)"
                 )
             )
