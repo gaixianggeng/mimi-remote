@@ -42,6 +42,8 @@ var managedServicePlatform = runtime.GOOS
 
 const serveHTTPDrainTimeout = 5 * time.Second
 
+const agentdCommands = "preflight、up、setup、start、restart、stop、status、logs、pair、tailcat、network、workspace、runtime、repair-codex-session、handoff-command、codex-front、serve、doctor、diagnostics、check-config、version"
+
 func main() {
 	if onboardingJSONCommand(os.Args) {
 		log.SetOutput(io.Discard)
@@ -56,6 +58,12 @@ func run(args []string) error {
 }
 
 func runCommand(args []string, stdout, stderr, notice io.Writer) error {
+	if len(args) == 2 && (args[1] == "help" || isCommandHelpFlag(args[1])) {
+		fmt.Fprintln(stdout, "用法：agentd <命令> [选项]")
+		fmt.Fprintln(stdout, "可用命令："+agentdCommands)
+		fmt.Fprintln(stdout, "查看子命令选项：agentd <命令> --help")
+		return nil
+	}
 	cmd := "serve"
 	if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 		cmd = args[1]
@@ -117,8 +125,12 @@ func runCommand(args []string, stdout, stderr, notice io.Writer) error {
 	case "serve":
 		return runServe(args)
 	default:
-		return fmt.Errorf("未知命令 %q，可用命令：preflight、up、setup、start、restart、stop、status、logs、pair、tailcat、network、workspace、runtime、repair-codex-session、handoff-command、codex-front、serve、doctor、diagnostics、check-config、version", cmd)
+		return fmt.Errorf("未知命令 %q，可用命令：%s", cmd, agentdCommands)
 	}
+}
+
+func isCommandHelpFlag(arg string) bool {
+	return arg == "-h" || arg == "-help" || arg == "--help"
 }
 
 func runSetup(args []string) error {
