@@ -564,6 +564,9 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         consistency: SessionListConsistency
     ) async throws -> SessionsPage {
         if let native = bundle.nativeClient(for: runtimeProvider) {
+            guard try await bundle.nativeHarnessConfigured() else {
+                throw HarnessNativeUnavailableError.directoryNotConfigured
+            }
             let page = try await native.sessionsPage(
                 workspace: workspace,
                 cursor: cursor,
@@ -596,6 +599,9 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         limit: Int?
     ) async throws -> SessionsPage {
         if let native = bundle.nativeClient(for: runtimeProvider) {
+            guard try await bundle.nativeHarnessConfigured() else {
+                throw HarnessNativeUnavailableError.directoryNotConfigured
+            }
             let page = try await native.controlledGlobalSessionsPage(cursor: cursor, limit: limit)
             bundle.routes.remember(page.sessions)
             return page
@@ -643,7 +649,7 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
                 let page: ThreadSearchPage
                 if let native = bundle.nativeClient(for: provider) {
                     // 原生通道与 Codex wire 完全无关：它失败只把自己记成 unavailable。
-                    guard try await native.channelAvailable() else { continue }
+                    guard try await runtimeChannelAvailable(runtimeProvider: provider) else { continue }
                     page = try await native.searchSessions(query: query, cursor: nil, limit: limit)
                 } else {
                     guard let runtime else { continue }

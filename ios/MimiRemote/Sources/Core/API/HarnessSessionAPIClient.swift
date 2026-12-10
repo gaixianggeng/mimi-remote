@@ -206,6 +206,8 @@ enum HarnessNativeUnavailableError: Error, LocalizedError, Equatable {
     case notImplemented(operation: String)
     /// Harness 不支持该操作，必须显式拒绝而不是降级成普通请求。
     case unsupported(operation: String)
+    /// 完整宿主配置表明原生目录通道未启用或不可用。
+    case directoryNotConfigured
     /// 宿主声明了 DeepSeek，但没有当前 App 所需的原生协议能力。
     case agentdUpgradeRequired
 
@@ -217,6 +219,8 @@ enum HarnessNativeUnavailableError: Error, LocalizedError, Equatable {
             return L10n.format("harness.native_not_implemented", operation)
         case .unsupported(let operation):
             return L10n.format("harness.native_unsupported", operation)
+        case .directoryNotConfigured:
+            return L10n.text("ui.runtime_diagnostic_channel_unavailable_message")
         case .agentdUpgradeRequired:
             return L10n.text("harness.agentd_upgrade_required")
         }

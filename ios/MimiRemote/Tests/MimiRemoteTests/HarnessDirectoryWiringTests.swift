@@ -112,7 +112,7 @@ final class HarnessDirectoryWiringTests: XCTestCase {
     ///
     /// Harness Spy 与 Codex transport Spy 相互独立：只断言结果不足以发现默认重载
     /// 偷偷落到 Codex；这里同时证明 Harness 被调用且 Codex 完全未被触碰。
-    func testAvailableNativeChannelExplicitlyRoutesThroughHarness() async throws {
+    func testNativeDirectoryRepeatHonorsUpdatedConfiguration() async throws {
         let project = AgentProject(id: "h05-project", name: "H05 Workspace", path: "/h05/workspace")
         let workspace = AgentWorkspace(project: project)
         let appStore = makeIsolatedAppStoreForHarnessWiring()
@@ -121,21 +121,24 @@ final class HarnessDirectoryWiringTests: XCTestCase {
         let harness = FakeHarnessSessionClient()
         harness.sessionsPageResult = .success(page([session(id: "h05-native-route")]))
         let codexSpy = HarnessDirectoryCodexTransportSpy()
-        let config = makeDirectAppServerConfig(project: project)
+        var channelEnabled = true
         func runtime(_ provider: String, transport: CodexAppServerTransport) -> CodexAppServerSessionRuntime {
             CodexAppServerSessionRuntime(
                 endpoint: "http://127.0.0.1:8787",
                 token: "fixture",
                 runtimeProvider: provider,
                 transportFactory: { transport },
-                configProvider: { config }
+                configProvider: {
+                    makeDirectAppServerConfig(project: project, channels: [makeNativeChannel(enabled: channelEnabled)])
+                }
             )
         }
-        let routingClient = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: AppServerRuntimeBundle(
+        let bundle = AppServerRuntimeBundle(
             codexRuntime: runtime("codex", transport: codexSpy),
             claudeRuntime: runtime("claude", transport: FakeCodexAppServerTransport()),
             harness: harness
-        ))
+        )
+        let routingClient = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: bundle)
         let store = SessionStore(
             appStore: appStore,
             conversationStore: ConversationStore(),
@@ -153,9 +156,25 @@ final class HarnessDirectoryWiringTests: XCTestCase {
         )
 
         XCTAssertEqual(harness.sessionsPageCallCount, 1, "目录刷新必须命中 Harness Spy")
+        XCTAssertTrue(store.sessions.contains { $0.id == "h05-native-route" })
+
+        channelEnabled = false
+        await bundle.codex.invalidateConfigSnapshot()
+        let directory = try XCTUnwrap(store.nativeHarnessDirectory)
+        XCTAssertTrue(store.isNativeHarnessDirectoryEnabled, "模拟已启动协调器上的旧 UI 可用性状态")
+        harness.sessionsPageResult = .success(page([]))
+
+        // 走与前台定时兜底相同的刷新入口，不依赖实时时钟。
+        directory.refresh(manual: false)
+        await directory.waitForInFlightRequest()
+
+        XCTAssertEqual(harness.sessionsPageCallCount, 1, "关闭后重复刷新不能触达原生目录")
+        XCTAssertEqual(harness.channelAvailableCallCount, 0)
         let codexTouchCount = await codexSpy.touchCount()
         XCTAssertEqual(codexTouchCount, 0, "目录刷新不得落到默认 Codex 重载")
         XCTAssertTrue(store.sessions.contains { $0.id == "h05-native-route" })
+        XCTAssertEqual(store.directoryScopedSessions(workspaceID: workspace.id, runtimeProvider: "deepseek").map(\.id),
+                       ["h05-native-route"])
     }
 
     // MARK: - 2. 失败语义
