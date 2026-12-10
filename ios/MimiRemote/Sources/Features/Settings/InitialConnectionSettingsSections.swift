@@ -188,6 +188,7 @@ struct InitialConnectionSettingsSections: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.deviceConnectionPhase) private var deviceConnectionPhase
     @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
     @Environment(\.enterWorkbenchFromInitialSetup) private var enterWorkbenchFromInitialSetup
@@ -384,9 +385,18 @@ struct InitialConnectionSettingsSections: View {
         DeviceRouteProbeState(appStore: appStore, presentation: devicePresentation)
     }
 
+    private var usesLANDeviceProbe: Bool { DeviceLANRouteProbeTarget(appStore) != nil }
+
+    private var automaticLANRouteProbeTarget: DeviceLANRouteProbeTarget? {
+        guard probesRouteAutomatically, scenePhase == .active, deviceConnectionPhase == .settled,
+              appStore.isConfigured, !automaticRouteProbeState.waitsForConnection else { return nil }
+        return DeviceLANRouteProbeTarget(appStore)
+    }
+
     /// 切到这台电脑就该直接看到延迟，不必先点刷新；30 秒内已有结果就不重复打扰网络。
     private func autoRefreshRouteProbeIfNeeded() async {
-        guard probesRouteAutomatically, mode == .deviceHome, appStore.isConfigured else { return }
+        guard probesRouteAutomatically, mode == .deviceHome, appStore.isConfigured,
+              !usesLANDeviceProbe else { return }
         // 新鲜度按电脑判断：上一台电脑 10 秒前测过，不等于这一台不用测。
         guard !automaticRouteProbeState.waitsForConnection else { return }
         if routeProbeBelongsToActiveProfile && !(appStore.connectionStatus.isConnected && routeProbeFailed) {
@@ -408,6 +418,10 @@ struct InitialConnectionSettingsSections: View {
 
         if let current = model.current {
             currentComputerSection(current, tokens: tokens)
+                .task(id: automaticLANRouteProbeTarget) {
+                    guard automaticLANRouteProbeTarget != nil else { return }
+                    await DeviceLANRouteProbeTarget.pollWhileVisible { await refreshRouteProbe() }
+                }
             otherComputersSection(model.others, ownsPresentation: false)
         } else if !model.others.isEmpty {
             // 忘记当前电脑后仍会留下已保存的其它电脑；此时由这一组承接确认弹窗。
@@ -491,7 +505,9 @@ struct InitialConnectionSettingsSections: View {
         RouteStatusRow(
             value: devicePresentation.pendingRouteTitle ?? routeProbeSummary,
             isFailed: !devicePresentation.isConnecting && routeProbeFailed,
-            isBusy: !devicePresentation.isConnecting && draft.isProbingRoute,
+            isBusy: !devicePresentation.isConnecting && (
+                usesLANDeviceProbe ? draft.isManuallyProbingRoute : draft.isProbingRoute
+            ),
             isEnabled: appStore.isConfigured && !devicePresentation.isConnecting
         ) {
             Task { await refreshRouteProbe(reconnectIfNeeded: true) }
@@ -500,7 +516,8 @@ struct InitialConnectionSettingsSections: View {
 
     /// 只承认为当前电脑探测出的结果；持久化的 Tailcat 历史和上一台电脑的结果都不算。
     private var routeProbeBelongsToActiveProfile: Bool {
-        draft.routeProbeProfileID != nil
+        if usesLANDeviceProbe { return currentLANRouteProbe != nil }
+        return draft.routeProbeProfileID != nil
             && draft.routeProbeProfileID == appStore.activeConnectionProfileID
             && draft.measuredRouteGeneration == appStore.connectionGeneration
             && !(appStore.connectionStatus.isConnected && measuredRouteFailed
@@ -538,41 +555,21 @@ struct InitialConnectionSettingsSections: View {
     /// Tailcat 走 disco-ping + health 计时（controller 持久化历史）；
     /// 回退线路走 tailscaleNetworkPath + 同样的 health 计时，两边口径一致。
     private func refreshRouteProbe(reconnectIfNeeded: Bool = false) async {
-        await draft.runRouteProbe(appStore: appStore, manual: reconnectIfNeeded) {
+        await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore, manual: reconnectIfNeeded) {
             if appStore.isTailcatExperimentModeEnabled {
                 return await tailcatController.refreshPathDiagnostic(
                     appStore: appStore,
                     reconnectIfNeeded: reconnectIfNeeded
                 ).map(DeviceRouteMeasurement.tailcat)
             }
-            return await measureFallbackRoute()
+            guard appStore.isConfigured, let client = try? appStore.client() else { return nil }
+            if usesLANDeviceProbe {
+                return await FallbackRouteProbe.measureLAN {
+                    _ = try await client.health(timeout: 5)
+                }.map(DeviceRouteMeasurement.fallback)
+            }
+            return await FallbackRouteProbe.measure(using: client, appStore: appStore).map(DeviceRouteMeasurement.fallback)
         }
-    }
-
-    private func measureFallbackRoute() async -> DeviceRouteMeasurement? {
-        guard appStore.isConfigured, let client = try? appStore.client() else { return nil }
-        let scope = ConnectionProbeScope(appStore)
-        let startedAt = Date()
-        var httpMillis: Int?
-        var succeeded = false
-        do {
-            _ = try await client.health()
-            httpMillis = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
-            succeeded = true
-        } catch is CancellationError {
-            return nil
-        } catch {
-            succeeded = false
-        }
-        guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return nil }
-        let path = try? await client.tailscaleNetworkPath()
-        return .fallback(FallbackRouteProbe(
-            checkedAt: Date(),
-            pathKind: path?.kind,
-            relayRegion: path?.relayRegion,
-            httpMillis: httpMillis,
-            succeeded: succeeded
-        ))
     }
 
     /// 其它电脑和添加电脑回答的是同一个问题：「还能连哪台」。合成一组：已保存的电脑在上，
@@ -736,8 +733,15 @@ struct InitialConnectionSettingsSections: View {
         .accessibilityIdentifier("settings.profile.\(item.id)")
     }
 
+    private var currentLANRouteProbe: FallbackRouteProbe? {
+        draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore)
+    }
+
     private var devicePresentation: DeviceConnectionPresentation {
-        DeviceConnectionPresentation(appStore: appStore, sessionStore: sessionStore, phase: deviceConnectionPhase)
+        DeviceConnectionPresentation(
+            appStore: appStore, sessionStore: sessionStore, phase: deviceConnectionPhase,
+            lanRouteProbe: mode == .deviceHome ? currentLANRouteProbe : nil
+        )
     }
 
     private func computerGlyph(_ item: ConnectionProfileSettingsItem) -> some View {

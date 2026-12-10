@@ -140,6 +140,187 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(draft.measuredRouteGeneration, store.connectionGeneration)
     }
 
+    func testVisibleLANProbeClearsStaleLatencyAndRecoversDeviceHeadline() async throws {
+        let (appStore, sessionStore) = try makeLANDeviceStores()
+        let draft = ConnectionSettingsDraft()
+        let originalStatus = appStore.connectionStatus
+        let originalEndpoint = appStore.connectionEndpoint
+        var displayed: [ConnectionStatus] = []
+        var latencies: [Int?] = []
+        var intervals: [Duration] = []
+        var requestCount = 0
+
+        await DeviceLANRouteProbeTarget.pollWhileVisible(sleep: { duration in
+            intervals.append(duration)
+            if intervals.count == 3 { throw CancellationError() }
+        }) {
+            requestCount += 1
+            await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+                await FallbackRouteProbe.measureLAN {
+                    if requestCount == 2 { throw URLError(.cannotConnectToHost) }
+                }.map(DeviceRouteMeasurement.fallback)
+            }
+            let sample = draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore)
+            displayed.append(DeviceConnectionPresentation(
+                appStore: appStore, sessionStore: sessionStore, phase: .settled, lanRouteProbe: sample
+            ).status)
+            latencies.append(sample?.httpMillis)
+        }
+
+        XCTAssertEqual(intervals, [.seconds(30), .seconds(30), .seconds(30)])
+        XCTAssertEqual(displayed, [originalStatus, .failed(L10n.text("ui.route_probe_failed")), originalStatus])
+        XCTAssertEqual(latencies.map { $0 != nil }, [true, false, true])
+        XCTAssertEqual(appStore.connectionStatus, originalStatus)
+        XCTAssertEqual(appStore.connectionEndpoint, originalEndpoint)
+        XCTAssertFalse(appStore.requiresRePairing)
+    }
+
+    func testLANHealthDoesNotTreatCredentialsOrConfigurationAsReachabilityFailure() async throws {
+        let (appStore, sessionStore) = try makeLANDeviceStores()
+        let draft = ConnectionSettingsDraft()
+        let originalStatus = appStore.connectionStatus
+        let errors: [Error] = [
+            AgentAPIError.server(status: 401, message: ""),
+            AgentAPIError.server(status: 403, message: ""),
+            AgentAPIError.invalidEndpoint
+        ]
+        for error in errors {
+            await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore, manual: true) {
+                await FallbackRouteProbe.measureLAN { throw error }.map(DeviceRouteMeasurement.fallback)
+            }
+            let sample = try XCTUnwrap(draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore))
+            XCTAssertFalse(sample.succeeded)
+            XCTAssertFalse(sample.isReachabilityFailure)
+            XCTAssertNil(sample.httpMillis)
+            XCTAssertEqual(DeviceConnectionPresentation(
+                appStore: appStore, sessionStore: sessionStore, phase: .settled, lanRouteProbe: sample
+            ).status, originalStatus)
+        }
+        let cancelled = await FallbackRouteProbe.measureLAN { throw URLError(.cancelled) }
+        XCTAssertNil(cancelled)
+        XCTAssertFalse(appStore.requiresRePairing)
+
+        // 公共健康请求通过也不能覆盖已经确定的网关验证失败。
+        appStore.connectionStatus = .failed("gateway unavailable")
+        await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+            await FallbackRouteProbe.measureLAN {}.map(DeviceRouteMeasurement.fallback)
+        }
+        XCTAssertNil(draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore))
+        XCTAssertEqual(appStore.connectionStatus, .failed("gateway unavailable"))
+    }
+
+    func testLateLANProbeCannotOverwriteAnEndpointChangeOrNewLiveSocket() async throws {
+        let (appStore, sessionStore) = try makeLANDeviceStores()
+        let draft = ConnectionSettingsDraft()
+        let originalStatus = appStore.connectionStatus
+        func startFailedProbe(_ gate: TailcatLocalProbeGate) -> Task<Void, Never> {
+            Task {
+                await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+                    _ = await gate.probe()
+                    return await FallbackRouteProbe.measureLAN {
+                        throw URLError(.cannotConnectToHost)
+                    }.map(DeviceRouteMeasurement.fallback)
+                }
+            }
+        }
+
+        let scope = ConnectionProbeScope(appStore)
+        let revision = appStore.connectionStatusRevision
+        let endpointGate = TailcatLocalProbeGate()
+        let oldEndpoint = startFailedProbe(endpointGate)
+        await endpointGate.waitForProbe()
+        appStore.activeRouteEndpoint = "http://192.168.0.11:8787"
+        XCTAssertEqual(ConnectionProbeScope(appStore), scope)
+        XCTAssertEqual(appStore.connectionStatusRevision, revision)
+        await endpointGate.finish(false)
+        await oldEndpoint.value
+        XCTAssertNil(draft.fallbackRouteProbe, "同一档案切换端点也要丢弃旧端点的结果")
+
+        let socketGate = TailcatLocalProbeGate()
+        let oldSocket = startFailedProbe(socketGate)
+        await socketGate.waitForProbe()
+        sessionStore.webSocket = MockWebSocketClient()
+        sessionStore.connectedHostScope = appStore.activeHostScope
+        sessionStore.connectedCredentialFingerprint = appStore.authenticatedCredentialFingerprint
+        sessionStore.webSocketConnectionGeneration += 1
+        sessionStore.webSocketStatus = .connected
+        await socketGate.finish(false)
+        await oldSocket.value
+        XCTAssertNil(draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore))
+        XCTAssertEqual(appStore.connectionStatus, originalStatus)
+
+        // 同一个旧 socket 一直标为 connected，并不是本轮探测期间获得的新证据。
+        await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+            await FallbackRouteProbe.measureLAN {
+                throw URLError(.cannotConnectToHost)
+            }.map(DeviceRouteMeasurement.fallback)
+        }
+        XCTAssertEqual(draft.currentLANRouteProbe(
+            appStore: appStore, sessionStore: sessionStore
+        )?.isReachabilityFailure, true)
+    }
+
+    func testManualLANProbeSupersedesCancelledAutomaticProbe() async throws {
+        let (appStore, sessionStore) = try makeLANDeviceStores()
+        let draft = ConnectionSettingsDraft()
+        let automaticGate = TailcatLocalProbeGate()
+        let manualGate = TailcatLocalProbeGate()
+        let automatic = Task {
+            await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+                _ = await automaticGate.probe()
+                return .fallback(FallbackRouteProbe(
+                    checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: nil, succeeded: false,
+                    isReachabilityFailure: true
+                ))
+            }
+        }
+        await automaticGate.waitForProbe()
+        XCTAssertFalse(draft.isManuallyProbingRoute)
+
+        let manual = Task {
+            await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore, manual: true) {
+                _ = await manualGate.probe()
+                return .fallback(FallbackRouteProbe(
+                    checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: 21, succeeded: true
+                ))
+            }
+        }
+        try await waitUntil { draft.isManuallyProbingRoute }
+        await automaticGate.finish(false)
+        await manualGate.waitForProbe()
+        XCTAssertNil(draft.fallbackRouteProbe, "取消的自动结果不能覆盖开始等待的手动请求")
+        await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+            XCTFail("周期探测不能取代手动请求")
+            return nil
+        }
+        await manualGate.finish(true)
+        await automatic.value
+        await manual.value
+        XCTAssertFalse(draft.isManuallyProbingRoute)
+        XCTAssertEqual(draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore)?.httpMillis, 21)
+    }
+
+    private func makeLANDeviceStores() throws -> (AppStore, SessionStore) {
+        let suiteName = "LANDeviceConnection.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        let profile = ConnectionProfile(
+            id: "test-lan", displayName: "Mac", endpoint: "http://192.168.0.10:8787",
+            lastSuccessfulAt: nil, connectionRoute: .lan
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("token", profileID: profile.id)
+        let appStore = AppStore(defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: false)
+        appStore.connectionStatus = .connected("already verified")
+        let sessionStore = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        return (appStore, sessionStore)
+    }
+
     func testCancelledPreflightKeepsPreviousStatusInsteadOfIdle() async throws {
         let suiteName = "ConnectionStatusReconciliationTests.CancelledPreflight.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

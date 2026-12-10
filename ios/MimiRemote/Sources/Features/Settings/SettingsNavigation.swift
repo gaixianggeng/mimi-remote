@@ -23,7 +23,10 @@ struct DeviceConnectionPresentation {
     var pendingRouteTitle: String? { isConnecting ? L10n.text("ui.waiting") : nil }
 
     @MainActor
-    init(appStore: AppStore, sessionStore: SessionStore, phase: DeviceConnectionPhase) {
+    init(
+        appStore: AppStore, sessionStore: SessionStore, phase: DeviceConnectionPhase,
+        lanRouteProbe: FallbackRouteProbe? = nil
+    ) {
         if let termination = appStore.connectionTermination ?? sessionStore.connectionTermination {
             status = .failed(termination.message)
             title = termination.title
@@ -45,7 +48,9 @@ struct DeviceConnectionPresentation {
                 // 后台之前的 .connected 对本次恢复还不是证据。
                 status = .testing
             } else if appStore.connectionStatus.isConnected {
-                status = appStore.connectionStatus
+                status = phase == .settled && lanRouteProbe?.isReachabilityFailure == true
+                    ? .failed(L10n.text("ui.route_probe_failed"))
+                    : appStore.connectionStatus
             } else if sessionStore.isEstablishingConnection || (hasSavedHost && phase == .startup) {
                 status = .testing
             } else {
@@ -153,6 +158,97 @@ struct FallbackRouteProbe: Equatable {
     let relayRegion: String?
     let httpMillis: Int?
     let succeeded: Bool
+    var isReachabilityFailure = false
+
+    @MainActor
+    static func measureLAN(health: () async throws -> Void) async -> Self? {
+        let startedAt = Date()
+        do {
+            try await health()
+            guard !Task.isCancelled else { return nil }
+            let millis = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
+            return Self(checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: millis, succeeded: true)
+        } catch {
+            guard !AppStore.isConnectionProbeCancellation(error) else { return nil }
+            return Self(
+                checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: nil, succeeded: false,
+                isReachabilityFailure: ConnectionFailureGuidance.isReachabilityFailure(error)
+            )
+        }
+    }
+
+    @MainActor
+    static func measure(using client: AgentAPIClient, appStore: AppStore) async -> Self? {
+        let scope = ConnectionProbeScope(appStore)
+        let startedAt = Date()
+        var httpMillis: Int?
+        var succeeded = false
+        do {
+            _ = try await client.health()
+            httpMillis = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
+            succeeded = true
+        } catch is CancellationError {
+            return nil
+        } catch {
+            succeeded = false
+        }
+        guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return nil }
+        let path = try? await client.tailscaleNetworkPath()
+        return Self(
+            checkedAt: Date(), pathKind: path?.kind, relayRegion: path?.relayRegion,
+            httpMillis: httpMillis, succeeded: succeeded
+        )
+    }
+}
+
+/// 普通局域网的状态只在当前设备页显示。巡检不改变全局网关连接、线路或凭据。
+struct DeviceLANRouteProbeTarget: Equatable {
+    let scope: ConnectionProbeScope
+    let endpoint: String
+
+    @MainActor
+    init?(_ appStore: AppStore) {
+        let endpoint = appStore.connectionEndpoint
+        guard !appStore.isTailcatExperimentModeEnabled,
+              appStore.activeConnectionRoute == .configured,
+              appStore.activeConnectionProfile?.connectionRoute == .lan,
+              ConnectionProfileRoute.fromEndpoint(endpoint) == .lan else { return nil }
+        scope = ConnectionProbeScope(appStore)
+        self.endpoint = endpoint
+    }
+
+    @MainActor
+    static func pollWhileVisible(
+        sleep: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        refresh: () async -> Void
+    ) async {
+        while !Task.isCancelled {
+            await refresh()
+            guard !Task.isCancelled else { return }
+            do { try await sleep(.seconds(30)) } catch { return }
+        }
+    }
+}
+
+private struct DeviceLANRouteObservation {
+    let target: DeviceLANRouteProbeTarget
+    let statusRevision: UInt64
+    let connectedSocketGeneration: Int?
+
+    @MainActor
+    func belongs(to appStore: AppStore) -> Bool {
+        target.scope.canVerify(appStore) && target == DeviceLANRouteProbeTarget(appStore)
+            && statusRevision == appStore.connectionStatusRevision
+    }
+
+    @MainActor
+    static func liveSocketGeneration(_ sessionStore: SessionStore?, appStore: AppStore) -> Int? {
+        guard let sessionStore, sessionStore.webSocket != nil, sessionStore.webSocketStatus == .connected,
+              sessionStore.connectedHostScope == appStore.activeHostScope,
+              let fingerprint = sessionStore.connectedCredentialFingerprint,
+              appStore.isCurrentCredentialFingerprint(fingerprint) else { return nil }
+        return sessionStore.webSocketConnectionGeneration
+    }
 }
 
 /// 配对成功时若仍在全屏扫码页内展示完成态，等扫码页关闭后再执行返回或续接中转配置。
@@ -236,6 +332,8 @@ final class ConnectionSettingsDraft: ObservableObject {
     // 结果记着属于哪台电脑：切换后不能拿 A 的路径和延迟冒充 B 的。
     @Published private(set) var activeRouteProbeID: UUID?
     var isProbingRoute: Bool { activeRouteProbeID != nil }
+    var isManuallyProbingRoute: Bool { isProbingRoute && manualRouteProbeScope != nil }
+    private var lanRouteObservation: DeviceLANRouteObservation?
     private var routeProbeTask: Task<Void, Never>?
     private var manualRouteProbeScope: ConnectionProbeScope?
     var measuredRouteGeneration: Int?
@@ -254,6 +352,7 @@ final class ConnectionSettingsDraft: ObservableObject {
     /// 新请求排在旧操作后；被更近请求取代的等待者不会再发起测量。
     func runRouteProbe(
         appStore: AppStore,
+        sessionStore: SessionStore? = nil,
         manual: Bool = false,
         measure: @escaping @MainActor () async -> DeviceRouteMeasurement?
     ) async {
@@ -261,13 +360,21 @@ final class ConnectionSettingsDraft: ObservableObject {
             return
         }
         let scope = ConnectionProbeScope(appStore)
+        let lanTarget = DeviceLANRouteProbeTarget(appStore)
         let id = UUID()
         let previous = routeProbeTask
         previous?.cancel()
         let task = Task { @MainActor in
             await previous?.value
-            guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return }
+            guard !Task.isCancelled, scope == ConnectionProbeScope(appStore),
+                  lanTarget == nil || lanTarget == DeviceLANRouteProbeTarget(appStore) else { return }
             let revision = appStore.connectionStatusRevision
+            let lanObservation = lanTarget.map {
+                DeviceLANRouteObservation(
+                    target: $0, statusRevision: revision,
+                    connectedSocketGeneration: DeviceLANRouteObservation.liveSocketGeneration(sessionStore, appStore: appStore)
+                )
+            }
             guard let measurement = await measure(), !Task.isCancelled else { return }
             let measuredScope: ConnectionProbeScope
             let measuredRevision: UInt64
@@ -278,9 +385,11 @@ final class ConnectionSettingsDraft: ObservableObject {
                 measuredRevision = result.statusRevision ?? revision
                 tailcatRouteProbe = result.diagnostic
             case .fallback(let result):
-                guard scope == ConnectionProbeScope(appStore) else { return }
+                guard scope == ConnectionProbeScope(appStore),
+                      lanObservation?.belongs(to: appStore) ?? true else { return }
                 measuredScope = scope
                 measuredRevision = revision
+                lanRouteObservation = lanObservation
                 fallbackRouteProbe = result
             }
             routeProbeProfileID = appStore.activeConnectionProfileID
@@ -300,6 +409,18 @@ final class ConnectionSettingsDraft: ObservableObject {
             manualRouteProbeScope = nil
             activeRouteProbeID = nil
         }
+    }
+
+    func currentLANRouteProbe(appStore: AppStore, sessionStore: SessionStore) -> FallbackRouteProbe? {
+        guard !sessionStore.isNetworkUnavailable, sessionStore.connectionTermination == nil,
+              let observation = lanRouteObservation, observation.belongs(to: appStore),
+              let probe = fallbackRouteProbe else { return nil }
+        // 在途探测后新连上的会话是更强的证据；已挂着的旧 socket 可能还没有发现掉线。
+        if !probe.succeeded,
+           let generation = DeviceLANRouteObservation.liveSocketGeneration(sessionStore, appStore: appStore),
+           generation != observation.connectedSocketGeneration { return nil }
+        // /healthz 不校验网关凭据，不能把验证失败的档案显示成已连接。
+        return probe.succeeded && !appStore.connectionStatus.isConnected ? nil : probe
     }
 
     func setConnectionAttemptError(
