@@ -962,7 +962,7 @@ struct UnifiedWorkbenchShell: View {
                 }
             }
         }
-        .sessionRowActions(session)
+        .sessionRowActions(session, hostScope: appStore.activeHostScope)
         // 竖线对齐行首的状态标记；子行缩进后，它的状态标记正好落在父行图标下方。
         .sessionHierarchyRow(row, expansion: sessionStore.sessionHierarchyExpansion, guideX: 14, contentInset: 8)
         .sessionRowSwipeActions(session)
@@ -1271,6 +1271,7 @@ struct UnifiedWorkbenchShell: View {
             Divider()
             SessionActionMenuContent(
                 session: session,
+                hostScope: appStore.activeHostScope,
                 presentation: $sessionActionPresentation
             )
         }
@@ -1442,6 +1443,7 @@ struct UnifiedWorkbenchShell: View {
                                         Divider()
                                         SessionActionMenuContent(
                                             session: session,
+                                            hostScope: appStore.activeHostScope,
                                             presentation: $sessionActionPresentation
                                         )
                                     } label: {
@@ -1490,7 +1492,7 @@ struct UnifiedWorkbenchShell: View {
             shouldHideTabBar: shouldHideTabBar || hidesTabBarForRelatedSession,
             isActiveDetail: isDetailActiveOnScreen
         ))
-        .sessionActionSheets(presentation: $sessionActionPresentation)
+        .sessionActionSheets(presentation: $sessionActionPresentation, appStore: appStore)
         .environment(
             \.openSubagentSession,
             OpenSubagentSessionAction { subagent in

@@ -432,13 +432,16 @@ extension SessionArchiveReconciliationTests {
         }
 
         // 1. 共享 Sheet 精准绑定目标行归属（Rename -> rowA, Review -> rowB）
-        dispatch(.presentRename(rowA))
-        XCTAssertEqual(sharedPresentation, .rename(rowA))
-        XCTAssertEqual(sharedPresentation?.id, "rename:row-a")
+        let hostScope = store.appStore.activeHostScope
+        let rename = SessionActionPresentation.rename(rowA, hostScope: hostScope)
+        dispatch(.presentSheet(rename))
+        XCTAssertEqual(sharedPresentation, rename)
+        XCTAssertEqual(sharedPresentation?.id, .rename(HostSessionLease(hostScope: hostScope, sessionID: rowA.id)))
 
-        dispatch(.presentReview(rowB))
-        XCTAssertEqual(sharedPresentation, .review(rowB))
-        XCTAssertEqual(sharedPresentation?.id, "review:row-b")
+        let review = SessionActionPresentation.review(rowB, hostScope: hostScope)
+        dispatch(.presentSheet(review))
+        XCTAssertEqual(sharedPresentation, review)
+        XCTAssertEqual(sharedPresentation?.id, .review(HostSessionLease(hostScope: hostScope, sessionID: rowB.id)))
 
         // 2. 置顶仅作用于目标行
         dispatch(.togglePinned(rowA))
@@ -495,8 +498,9 @@ extension SessionArchiveReconciliationTests {
             runtimeProvider: "codex"
         )
         let state = SessionRowActionState(session: session)
-        let rowModifier = SessionRowSharedActionsModifier(state: state, onAction: { _ in })
-        let menuBody = SessionActionMenuBody(state: state, onAction: { _ in })
+        let hostScope = HostScope(profileID: "mirror-profile", installationID: "mirror-installation", generation: 1)
+        let rowModifier = SessionRowSharedActionsModifier(state: state, hostScope: hostScope, onAction: { _ in })
+        let menuBody = SessionActionMenuBody(state: state, hostScope: hostScope, onAction: { _ in })
         let tokens = ThemeStore().tokens(for: .light)
         let swipeModifier = SessionRowSharedSwipeActionsModifier(
             state: state,

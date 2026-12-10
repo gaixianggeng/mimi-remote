@@ -531,6 +531,77 @@ final class OperationFeedbackStoreTests: XCTestCase {
         XCTAssertEqual(store.operationFeedback?.kind, .failure)
     }
 
+    func testSessionActionSheetsCannotSubmitToTheSameIDAfterHostSwitch() async throws {
+        let appStore = makeIsolatedAppStore()
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://host-a.example.test", token: "test-token-a",
+            profileTarget: .newProfile(id: "host-a", displayName: "Host A"), installationID: "installation-a"
+        ))
+        let sessionA = makeCodexSession(title: "会话 A")
+        let sessionB = makeCodexSession(title: "会话 B")
+        let clientA = MockSessionStoreClient(projects: [], sessions: [sessionA])
+        let clientB = MockSessionStoreClient(projects: [], sessions: [sessionB])
+        let scopeA = appStore.activeHostScope
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { appStore.activeHostScope == scopeA ? clientA : clientB }
+        )
+        store.upsert(sessionA)
+        var actionFromA: SessionActionPresentation?
+        let staleMenuAction = SessionRowAction.presentSheet(.rename(sessionA, hostScope: scopeA))
+        SessionRowActionDispatcher.perform(staleMenuAction, in: store) { actionFromA = $0 }
+        XCTAssertEqual(actionFromA, .rename(sessionA, hostScope: scopeA))
+
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://host-b.example.test", token: "test-token-b",
+            profileTarget: .newProfile(id: "host-b", displayName: "Host B"), installationID: "installation-b"
+        ))
+        let previousScopeB = appStore.activeHostScope
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://host-b.example.test", token: "test-token-b",
+            profileTarget: .existingProfile(id: "host-b"), installationID: "installation-b"
+        ))
+        let scopeB = appStore.activeHostScope
+        XCTAssertEqual(previousScopeB.profileID, scopeB.profileID)
+        XCTAssertNotEqual(previousScopeB.generation, scopeB.generation)
+        XCTAssertEqual(sessionA.id, sessionB.id)
+        store.upsert(sessionB)
+        XCTAssertNotEqual(actionFromA?.id, SessionActionPresentation.rename(sessionB, hostScope: scopeB).id)
+
+        SessionRowActionDispatcher.perform(staleMenuAction, in: store) { _ in
+            XCTFail("上一台电脑的菜单动作不能打开弹窗")
+        }
+
+        let feedbackBeforeStaleSubmit = store.operationFeedback?.id
+        for staleScope in [scopeA, previousScopeB] {
+            let renameFailure = await store.renameSessionReportingFailure(
+                sessionA, name: "旧弹窗的名称", hostScope: staleScope
+            )
+            let didStartReview = await store.startReview(
+                sessionA, target: .uncommittedChanges, hostScope: staleScope
+            )
+            XCTAssertNotNil(renameFailure)
+            XCTAssertFalse(didStartReview)
+        }
+        XCTAssertEqual(store.sessionsByID[sessionB.id]?.title, sessionB.title)
+        XCTAssertEqual(store.operationFeedback?.id, feedbackBeforeStaleSubmit)
+        XCTAssertTrue(clientA.requestedThreadNames.isEmpty)
+        XCTAssertTrue(clientA.requestedSessionReviews.isEmpty)
+        XCTAssertTrue(clientB.requestedThreadNames.isEmpty)
+        XCTAssertTrue(clientB.requestedSessionReviews.isEmpty)
+
+        let renameFailure = await store.renameSessionReportingFailure(sessionB, name: "新名称", hostScope: scopeB)
+        let didStartReview = await store.startReview(sessionB, target: .uncommittedChanges, hostScope: scopeB)
+        XCTAssertNil(renameFailure)
+        XCTAssertTrue(didStartReview)
+        XCTAssertEqual(clientB.requestedThreadNames, [RequestedThreadName(threadID: sessionB.id, name: "新名称")])
+        XCTAssertEqual(clientB.requestedSessionReviews, [
+            RequestedSessionReview(threadID: sessionB.id, target: .uncommittedChanges, delivery: .inline)
+        ])
+    }
+
     func testCompactionFailureOffersRetryThatRunsTheOperationAgain() async {
         let session = makeCodexSession()
         let store = makeStore(client: MockSessionStoreClient(projects: [], sessions: [session]))

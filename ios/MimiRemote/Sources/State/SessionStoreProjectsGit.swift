@@ -759,10 +759,26 @@ extension SessionStore {
         await renameSessionReportingFailure(session, name: name) == nil
     }
 
+    func isSessionActionHostCurrent(_ scope: HostScope) -> Bool {
+        guard !Task.isCancelled, appStore.activeHostScope == scope else { return false }
+        // 淘汰临时连接时，新档案与凭据可能先于新的 HostScope 生效。拒绝混合状态。
+        if let activeProfileID = appStore.activeConnectionProfileID {
+            return activeProfileID == scope.profileID
+        }
+        return true
+    }
+
     /// 重命名会话；失败时返回已经写入状态通道的失败反馈，成功返回 nil。
     ///
     /// 重命名弹窗需要就地展示失败原因并保留输入，不能只依赖会被后续写入覆盖的全局提示（#508）。
-    func renameSessionReportingFailure(_ session: AgentSession, name: String) async -> OperationFeedback? {
+    func renameSessionReportingFailure(
+        _ session: AgentSession,
+        name: String,
+        hostScope: HostScope? = nil
+    ) async -> OperationFeedback? {
+        let scope = hostScope ?? appStore.activeHostScope
+        guard isSessionActionHostCurrent(scope) else { return Self.staleHostOperationFeedback }
+
         let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard supportsCodexThreadManagement(session), !normalized.isEmpty else {
             return reportOperationFailure(.described(L10n.text("ui.session_name_cannot_be_empty")))
@@ -770,25 +786,21 @@ extension SessionStore {
         guard normalized.utf8.count <= 256 else {
             return reportOperationFailure(.described(L10n.text("ui.session_name_cannot_exceed_256_bytes")))
         }
-        let lease: ProjectsGitHostLease
         do {
-            lease = try captureProjectsGitHostLease()
-        } catch {
-            return reportOperationFailure(error) { L10n.format("ui.rename_failed_value", $0) }
-        }
-        do {
+            let lease = try captureProjectsGitHostLease()
+            guard isSessionActionHostCurrent(scope) else { return Self.staleHostOperationFeedback }
             try await lease.client.setThreadName(threadID: session.id, name: normalized)
-            guard canApplyProjectsGitResult(lease) else { return Self.staleHostOperationFeedback }
+            guard isSessionActionHostCurrent(scope) else { return Self.staleHostOperationFeedback }
             // 名称由 app-server 持久化；再读一次权威 thread，立即刷新侧栏，不维护第二份本地标题。
             let refreshed = try? await lease.client.session(id: session.id, afterSeq: nil)
-            guard canApplyProjectsGitResult(lease) else { return Self.staleHostOperationFeedback }
+            guard isSessionActionHostCurrent(scope) else { return Self.staleHostOperationFeedback }
             if let refreshed {
                 upsert(refreshed.session)
             }
             setStatusMessage(L10n.format("ui.session_renamed_to_value", normalized))
             return nil
         } catch {
-            guard canApplyProjectsGitResult(lease) else { return Self.staleHostOperationFeedback }
+            guard isSessionActionHostCurrent(scope) else { return Self.staleHostOperationFeedback }
             return reportOperationFailure(error) { L10n.format("ui.rename_failed_value", $0) }
         }
     }
@@ -832,7 +844,14 @@ extension SessionStore {
     }
 
     @discardableResult
-    func startReview(_ session: AgentSession, target: CodexAppServerReviewTarget) async -> Bool {
+    func startReview(
+        _ session: AgentSession,
+        target: CodexAppServerReviewTarget,
+        hostScope: HostScope? = nil
+    ) async -> Bool {
+        let scope = hostScope ?? appStore.activeHostScope
+        guard isSessionActionHostCurrent(scope) else { return false }
+
         let latestSession = sessionsByID[session.id] ?? session
         guard supportsCodexThreadManagement(latestSession) else {
             reportOperationFailure(.described(L10n.text("ui.the_current_running_channel_does_not_support_codex")))
@@ -851,25 +870,20 @@ extension SessionStore {
             return false
         }
 
-        let lease: ProjectsGitHostLease
         do {
-            lease = try captureProjectsGitHostLease()
-        } catch {
-            reportOperationFailure(error) { L10n.format("ui.review_startup_failed_value", $0) }
-            return false
-        }
-        do {
+            let lease = try captureProjectsGitHostLease()
+            guard isSessionActionHostCurrent(scope) else { return false }
             _ = try await lease.client.startReview(
                 threadID: latestSession.id,
                 target: normalizedTarget,
                 // 产品入口始终在原会话内执行，不能由调用方切换成 detached。
                 delivery: .inline
             )
-            guard canApplyProjectsGitResult(lease) else { return false }
+            guard isSessionActionHostCurrent(scope) else { return false }
             setStatusMessage(L10n.format("ui.review_started_for_value_value", latestSession.title, reviewTargetDescription(normalizedTarget)))
             return true
         } catch {
-            guard canApplyProjectsGitResult(lease) else { return false }
+            guard isSessionActionHostCurrent(scope) else { return false }
             reportOperationFailure(error) { L10n.format("ui.review_startup_failed_value", $0) }
             return false
         }
