@@ -985,7 +985,7 @@ struct SessionIndexRow: View {
     private func statusLabel(tokens: ThemeTokens) -> some View {
         Text(status.title)
             .font(themeStore.uiFont(size: metadataPointSize, weight: .semibold))
-            .foregroundStyle(statusColor(tokens: tokens))
+            .foregroundStyle(Self.statusColor(for: status, tokens: tokens))
             .lineLimit(1)
             .fixedSize(horizontal: true, vertical: false)
             .accessibilityLabel(status.title)
@@ -1037,11 +1037,12 @@ struct SessionIndexRow: View {
         )
     }
 
-    private func statusColor(tokens: ThemeTokens) -> Color {
+    static func statusColor(for status: AgentSessionDisplayStatus, tokens: ThemeTokens) -> Color {
         switch status.tone {
         case .active: return tokens.secondaryText
         case .warning: return tokens.warning
         case .danger: return .red
+        case .neutral where status.staysVisibleInList: return tokens.primaryText
         case .complete, .neutral: return tokens.tertiaryText
         }
     }
