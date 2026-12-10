@@ -4265,6 +4265,23 @@
         }
       }
     },
+    "ui.archive_outcome_unknown": {
+      "comment": "The conversation archive request was sent, but its result could not be confirmed.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t confirm whether the conversation was archived. Refresh the list before trying again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认会话是否已归档。请先刷新会话列表，再决定是否重试。"
+          }
+        }
+      }
+    },
     "ui.archived": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -45843,6 +45860,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "取消归档"
+          }
+        }
+      }
+    },
+    "ui.unarchive_outcome_unknown": {
+      "comment": "The conversation unarchive request was sent, but its result could not be confirmed.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t confirm whether the conversation was unarchived. Refresh the list before trying again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认会话是否已取消归档。请先刷新会话列表，再决定是否重试。"
           }
         }
       }
