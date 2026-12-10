@@ -346,24 +346,26 @@ struct ConversationMessageContent: View {
         blocks: [MarkdownBlock], style: MarkdownStyle, context: ConversationImageGalleryContext?,
         isProvisionalPlainStreaming: Bool = false
     ) -> some View {
-        let chunks = markdownContentChunks(for: blocks)
-        if chunks.count == 1, case .standard(let singleBlocks) = chunks[0] {
+        let chunks = Self.markdownContentChunks(for: blocks)
+        if chunks.count == 1, case .standard(_, let singleBlocks) = chunks[0] {
             MessageMarkdownBody(
                 blocks: singleBlocks, style: style, fillsWidth: message.role == .assistant,
                 galleryContext: context, isProvisionalPlainStreaming: isProvisionalPlainStreaming
             )
         } else {
+            let galleryContext = context ?? ConversationImageGalleryCollector.context(from: blocks)
             VStack(alignment: .leading, spacing: style.blockSpacing) {
                 ForEach(chunks) { chunk in
                     switch chunk {
-                    case .standard(let runBlocks):
+                    case .standard(let startIndex, let runBlocks):
                         MessageMarkdownBody(
                             blocks: runBlocks,
                             style: style,
                             fillsWidth: message.role == .assistant,
-                            galleryContext: context
+                            blockIndexOffset: startIndex,
+                            galleryContext: galleryContext
                         )
-                    case .foldableDiff(_, let diff):
+                    case .foldableDiff(let diff):
                         let isExpanded = expandedFoldedBlockIDs.contains(diff.blockID)
                         let textStyle = MessageTextStyle(
                             markdown: style,
@@ -372,11 +374,7 @@ struct ConversationMessageContent: View {
                         )
                         VStack(alignment: .leading, spacing: 4) {
                             MessageSelectableText(
-                                content: .foldedDiffCodeBlock(
-                                    language: diff.language,
-                                    displayedCode: diff.folding.displayedText(isExpanded: isExpanded),
-                                    fullCode: diff.folding.fullText
-                                ),
+                                content: diff.textContent(isExpanded: isExpanded),
                                 style: textStyle,
                                 fillsWidth: message.role == .assistant
                             )
@@ -398,36 +396,39 @@ struct ConversationMessageContent: View {
         }
     }
 
-    private enum MarkdownContentChunk: Identifiable {
-        case standard([MarkdownBlock])
-        case foldableDiff(MarkdownBlock, MessageTextDocument.FoldableDiffBlock)
+    enum MarkdownContentChunk: Identifiable {
+        case standard(startIndex: Int, blocks: [MarkdownBlock])
+        case foldableDiff(MessageTextDocument.FoldableDiffBlock)
 
         var id: String {
             switch self {
-            case .standard(let blocks):
+            case .standard(_, let blocks):
                 return "standard-\(blocks.first?.id ?? 0)"
-            case .foldableDiff(_, let diff):
+            case .foldableDiff(let diff):
                 return "diff-\(diff.blockID)"
             }
         }
     }
 
-    private func markdownContentChunks(for blocks: [MarkdownBlock]) -> [MarkdownContentChunk] {
+    static func markdownContentChunks(for blocks: [MarkdownBlock]) -> [MarkdownContentChunk] {
         var chunks: [MarkdownContentChunk] = []
-        var pendingStandard: [MarkdownBlock] = []
-        for block in blocks {
-            if let diff = MessageTextDocument.foldableDiffBlock(for: block) {
-                if !pendingStandard.isEmpty {
-                    chunks.append(.standard(pendingStandard))
-                    pendingStandard.removeAll()
-                }
-                chunks.append(.foldableDiff(block, diff))
-            } else {
-                pendingStandard.append(block)
+        var standardStartIndex = 0
+        for (index, block) in blocks.enumerated() {
+            guard let diff = MessageTextDocument.foldableDiffBlock(for: block) else { continue }
+            if standardStartIndex < index {
+                chunks.append(.standard(
+                    startIndex: standardStartIndex,
+                    blocks: Array(blocks[standardStartIndex..<index])
+                ))
             }
+            chunks.append(.foldableDiff(diff))
+            standardStartIndex = index + 1
         }
-        if !pendingStandard.isEmpty {
-            chunks.append(.standard(pendingStandard))
+        if standardStartIndex < blocks.endIndex {
+            chunks.append(.standard(
+                startIndex: standardStartIndex,
+                blocks: Array(blocks[standardStartIndex...])
+            ))
         }
         return chunks
     }

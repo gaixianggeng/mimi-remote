@@ -7,6 +7,8 @@ struct MessageMarkdownBody: View {
     let style: MarkdownStyle
     var fillsWidth = true
     var blockPathPrefix: [Int] = []
+    // 因 diff 折叠拆段时，图库仍按整条消息中的块位置查找图片。
+    var blockIndexOffset = 0
     var galleryContext: ConversationImageGalleryContext?
     var isProvisionalPlainStreaming = false
 
@@ -22,13 +24,17 @@ struct MessageMarkdownBody: View {
                         block: block,
                         style: style,
                         selectable: true,
-                        blockPath: blockPathPrefix + [segment.startIndex]
+                        blockPath: blockPath(at: segment.startIndex)
                     )
                 }
             }
         }
         .fixedSize(horizontal: false, vertical: true)
         .environment(\.conversationImageGalleryContext, context)
+    }
+
+    func blockPath(at index: Int) -> [Int] {
+        blockPathPrefix + [blockIndexOffset + index]
     }
 
     private func textContent(for segment: Segment) -> MessageTextContent {
