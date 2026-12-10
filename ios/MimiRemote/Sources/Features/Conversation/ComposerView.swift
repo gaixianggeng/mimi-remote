@@ -14,6 +14,11 @@ enum VoiceTranscriptionDefaults {
     }
 }
 
+private struct ComposerModelObservation: Equatable {
+    let menuOptions: [CodexAppServerModelOption]
+    let sessionSelection: HarnessModelSelection?
+}
+
 struct ComposerView: View {
     // 相关实现按职责分布在 Composer* 扩展文件中；这些成员保持 module-internal，
     // 仅用于跨文件扩展协作，不构成对外 API。
@@ -251,7 +256,7 @@ struct ComposerView: View {
                 options: composerState.turnOptions,
                 modelOptions: modelOptionsForMenu
             ) { options in
-                composerState.updateTurnOptions { $0 = options }
+                composerState.applyAdvancedTurnOptions(options)
             }
         }
         .sheet(item: $previewingAttachment) { item in
@@ -412,7 +417,12 @@ struct ComposerView: View {
 
     /// 草稿与模型选择的保存、上传完成和外部追加的正文。
     func composerDraftObservers(_ content: AnyView) -> some View {
-        content
+        let modelObservation = ComposerModelObservation(
+            menuOptions: modelOptionsForMenu,
+            sessionSelection: sessionStore.selectedSession?.harnessModelSelection
+        )
+
+        return content
         .onChange(of: isPhoneDetailActive) { _, isActive in
             handlePhoneDetailActiveChange(isActive)
         }
@@ -450,9 +460,12 @@ struct ComposerView: View {
             enforceComposerTurnSettingsPolicy()
             clampModelSelectionToSelectedSessionRuntime()
         }
-        .onChange(of: modelOptionsForMenu) { _, _ in
-            // model/list 刷新后能力元数据可能变化；立即清理当前模型已不支持的推理强度。
-            guard activeComposerDraftScope == currentComposerDraftScope else {
+        .onChange(of: modelObservation) { previous, current in
+            // 目录变化仍需校验全部模型选择；会话投影变化只刷新继承会话模型的选择。
+            guard activeComposerDraftScope == currentComposerDraftScope,
+                  previous.menuOptions != current.menuOptions
+                    || composerState.turnOptions.harnessComposerModelSource == .session
+            else {
                 return
             }
             clampModelSelectionToSelectedSessionRuntime()
@@ -661,7 +674,9 @@ struct ComposerView: View {
             // local:* 只是创建接口返回前的临时身份。服务端 ID 回来时迁移当前可见草稿，
             // 避免用户正在输入的追加指令和模型选择被新 scope 的默认值覆盖。
             sessionStore.saveComposerDraft(outgoingDraft, for: nextScope)
-            sessionStore.saveComposerModelSelection(outgoingModelSelection, for: nextScope)
+            if outgoingModelSelection.harnessModelSource != .draftDefault {
+                sessionStore.saveComposerModelSelection(outgoingModelSelection, for: nextScope)
+            }
             sessionStore.saveComposerPermissionSelection(outgoingPermissionSelection, for: nextScope)
             sessionStore.removeComposerDraft(for: previousScope)
             sessionStore.removeComposerModelSelection(for: previousScope)

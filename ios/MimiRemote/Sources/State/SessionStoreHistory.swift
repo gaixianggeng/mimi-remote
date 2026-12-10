@@ -48,7 +48,7 @@ extension SessionStore {
             ? payload
             : await payloadResolvingRequiredModel(payload, submissionContext: submissionContext)
         guard appStore.activeHostScope == hostScope else { return false }
-        if !payload.isEmpty, let error = RuntimeFeatureSupport.submissionError(for: payload) {
+        if !payload.isEmpty, let error = RuntimeFeatureSupport.submissionError(for: payload, session: submissionContext.session) {
             if isSelectionLeaseCurrent(createIntent) { setErrorMessage(error) }
             return false
         }
@@ -195,7 +195,11 @@ extension SessionStore {
                 mimiTaskProposal: mimiTaskProposal
             ))
             guard appStore.activeHostScope == hostScope else { return false }
-            let responseSession = self.session(response.session, in: workspace)
+            var responseSession = self.session(response.session, in: workspace)
+            if responseSession.id == nativeResumeID, responseSession.harnessModelSelection == nil {
+                responseSession.harnessModelSelection = sessionsByID[responseSession.id]?.harnessModelSelection
+                    ?? resume?.harnessModelSelection
+            }
             let queuesInitialInput = response.requiresQueuedInitialInput == true
             let initialInputAlreadyStarted = response.initialInputAlreadyStarted == true
             if let clientMessageID {
@@ -3266,6 +3270,16 @@ extension SessionStore {
         items.map { session($0, in: workspace) }
     }
 
+    func sessionPreservingHarnessModel(_ incoming: AgentSession) -> AgentSession {
+        // 搜索或其他稀疏目录项没有模型投影，不能擦掉同一主机的已知模型。
+        guard incoming.harnessModelSelection == nil,
+              RuntimeFeatureSupport.isDeepSeek(incoming.runtimeProvider ?? incoming.source),
+              let known = sessionsByID[incoming.id]?.harnessModelSelection else { return incoming }
+        var updated = incoming
+        updated.harnessModelSelection = known
+        return updated
+    }
+
     func session(_ item: AgentSession, in workspace: AgentWorkspace?) -> AgentSession {
         guard let workspace else {
             return alignSessionToKnownWorkspace(item)
@@ -3279,6 +3293,7 @@ extension SessionStore {
             status: item.status,
             source: item.source,
             runtimeProvider: item.runtimeProvider,
+            harnessModelSelection: item.harnessModelSelection,
             resumeID: item.resumeID,
             createdAt: item.createdAt,
             updatedAt: item.updatedAt,

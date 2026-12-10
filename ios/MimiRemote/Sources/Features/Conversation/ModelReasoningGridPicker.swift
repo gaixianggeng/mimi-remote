@@ -4,6 +4,7 @@ import UIKit
 struct ModelReasoningGridSelection: Equatable {
     let modelID: String
     let effort: CodexAppServerReasoningEffort?
+    var provider: String? = nil
 }
 
 enum ModelReasoningGridKind: Equatable {
@@ -527,10 +528,7 @@ struct ModelReasoningGridLayout: Equatable {
         guard let effort = effort(for: models[modelRow], column: effortColumn) else {
             return nil
         }
-        return ModelReasoningGridSelection(
-            modelID: models[modelRow].model,
-            effort: effort
-        )
+        return ModelReasoningGridSelection(option: models[modelRow], effort: effort)
     }
 
     /// 选中圆点（及外环光晕）的几何位置：普通格居中 26pt；带内联档位标签（如 Luna `max`）的格子
@@ -544,7 +542,7 @@ struct ModelReasoningGridLayout: Equatable {
               modelRowCount > 0,
               size.width > 0,
               size.height > 0,
-              let row = models.firstIndex(where: { $0.model == selection.modelID }),
+              let row = models.firstIndex(where: selection.matches),
               let column = effortColumn(for: effort, option: models[row]),
               ModelReasoningGridCatalog.isStandardEffortAvailable(
                   effort,
@@ -587,7 +585,7 @@ struct ModelReasoningGridLayout: Equatable {
               modelRowCount > 0,
               size.width > 0,
               size.height > 0,
-              let row = models.firstIndex(where: { $0.model == selection.modelID }),
+              let row = models.firstIndex(where: selection.matches),
               let column = effortColumn(for: effort, option: models[row]),
               inlineEffortLabel(for: models[row], column: column) != nil
         else {
@@ -1002,6 +1000,7 @@ enum ModelReasoningGridCatalog {
         fallbackRuntimeProvider: String?,
         to turnOptions: inout CodexAppServerTurnOptions
     ) {
+        turnOptions.harnessComposerModelSource = nil
         turnOptions.runtimeProvider = option.runtimeProvider ?? fallbackRuntimeProvider
         turnOptions.model = preservesServerDefault ? nil : option.model
         turnOptions.modelProvider = preservesServerDefault ? nil : option.provider
@@ -1341,10 +1340,8 @@ private struct ModelReasoningPickerHeader: View {
 
     private var activeOption: CodexAppServerModelOption? {
         // All Models 可以选中网格前三项之外的模型；速度能力必须从完整目录读取。
-        ModelReasoningGridCatalog.selectedOption(
-            modelID: selection.modelID,
-            options: options
-        )
+        if layout.kind == .deepSeek { return options.first(where: selection.matches) }
+        return ModelReasoningGridCatalog.selectedOption(modelID: selection.modelID, options: options)
     }
 
     private var serviceTiers: [CodexAppServerModelServiceTier] {
@@ -1453,7 +1450,8 @@ private struct ModelReasoningPickerHeader: View {
             } label: {
                 Label(
                     preservesServerDefault ? L10n.text("ui.default_model") : option.menuTitle,
-                    systemImage: preservesServerDefault && selectedModelID == nil ? "checkmark" : "cpu"
+                    systemImage: preservesServerDefault && selectedModelID == nil
+                        && (layout.kind != .deepSeek || selection.matches(option)) ? "checkmark" : "cpu"
                 )
             }
         }
@@ -1489,6 +1487,7 @@ private struct ModelReasoningPickerHeader: View {
         let modelMatches = preservesServerDefault
             ? selectedModelID == nil
             : selectedModelID?.caseInsensitiveCompare(option.model) == .orderedSame
+        if layout.kind == .deepSeek, !selection.matches(option) { return false }
         if effort == nil {
             return modelMatches && selection.modelID.caseInsensitiveCompare(option.model) == .orderedSame
         }
@@ -1646,7 +1645,7 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
                 layout: layout
             )
         } ?? false
-        let candidate = ModelReasoningGridSelection(modelID: option.model, effort: effort)
+        let candidate = ModelReasoningGridSelection(option: option, effort: effort)
         let selected = isAvailable && activeSelection == candidate
 
         return Button {
@@ -1785,7 +1784,7 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
             .onEnded { value in
                 isDragging = false
                 guard let candidate = candidate(at: value.location, size: size),
-                      let option = layout.model(matching: candidate.modelID)
+                      let option = layout.models.first(where: candidate.matches)
                 else {
                     withAnimation(dragSettleAnimation) {
                         dragPoint = nil
@@ -1912,7 +1911,7 @@ private struct ModelReasoningAccessiblePicker: View {
                     } label: {
                         Label(
                             ModelReasoningGridCatalog.shortTitle(for: option, kind: layout.kind),
-                            systemImage: option.model == activeOption?.model ? "checkmark" : "cpu"
+                            systemImage: option.id == activeOption?.id ? "checkmark" : "cpu"
                         )
                     }
                 }
@@ -1982,6 +1981,7 @@ private struct ModelReasoningAccessiblePicker: View {
     }
 
     private var activeOption: CodexAppServerModelOption? {
-        layout.model(matching: selection.modelID) ?? layout.models.first
+        if layout.kind == .deepSeek { return layout.models.first(where: selection.matches) }
+        return layout.model(matching: selection.modelID) ?? layout.models.first
     }
 }

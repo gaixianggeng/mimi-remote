@@ -343,12 +343,8 @@ extension SessionStore {
         submissionContext: TurnSubmissionContext? = nil
     ) async -> CodexAppServerTurnPayload {
         var resolved = payload
-        let lockedRuntimeProvider: String?
-        if let submissionContext {
-            lockedRuntimeProvider = runtimeProviderForTurn(session: submissionContext.session)
-        } else {
-            lockedRuntimeProvider = selectedSessionRuntimeProviderForTurn()
-        }
+        let session = submissionContext.map(\.session) ?? selectedSession
+        let lockedRuntimeProvider = runtimeProviderForTurn(session: session)
         if let lockedRuntimeProvider {
             let requestedRuntimeProvider = Self.normalizedRuntimeProvider(resolved.options.runtimeProvider)
             if requestedRuntimeProvider != lockedRuntimeProvider {
@@ -361,6 +357,10 @@ extension SessionStore {
                 resolved.options.runtimeProvider = Self.payloadRuntimeProvider(lockedRuntimeProvider)
             }
         }
+        if RuntimeFeatureSupport.inheritsHarnessModel(resolved.options, for: session) {
+            resolved.options = resolved.options.sanitizedForRuntimePolicy()
+            return resolved
+        }
         if resolved.options.modelSelectionPolicy == .allowUnlisted,
            let model = resolved.options.model?.trimmingCharacters(in: .whitespacesAndNewlines),
            !model.isEmpty {
@@ -368,13 +368,14 @@ extension SessionStore {
             resolved.options = resolved.options.sanitizedForRuntimePolicy()
             return resolved
         }
-        let isLocalDraft = submissionContext.map { $0.session?.isLocalDraft == true }
-            ?? (selectedSession?.isLocalDraft == true)
+        let isLocalDraft = session?.isLocalDraft == true
         // 草稿的 nil 是 Codex 的兼容写法；部分目录不能把它隐式改成其他 Runtime。
         // 草稿仍允许用户显式选择 Runtime，没有会话的新入口保留原有默认项推断。
         let targetRuntimeProvider = lockedRuntimeProvider
             ?? Self.explicitRuntimeProvider(resolved.options.runtimeProvider)
             ?? (isLocalDraft ? "codex" : nil)
+        let requestedHarnessProvider = RuntimeFeatureSupport.isDeepSeek(targetRuntimeProvider)
+            ? resolved.options.modelProvider?.trimmedNonEmpty : nil
         if appServerModelOptions.isEmpty || targetRuntimeProvider != nil {
             await prepareTurnModelOptions(
                 runtimeProvider: targetRuntimeProvider ?? "codex",
@@ -395,7 +396,7 @@ extension SessionStore {
             candidateOptions = options
             if options.isEmpty {
                 resolved.options.model = nil
-                resolved.options.modelProvider = nil
+                resolved.options.modelProvider = requestedHarnessProvider
             }
         } else {
             candidateOptions = options.isEmpty ? allOptions : options
@@ -418,7 +419,10 @@ extension SessionStore {
             return resolved
         }
 
-        guard let selected = candidateOptions.first(where: \.isDefault) ?? candidateOptions.first else {
+        guard requestedHarnessProvider == nil,
+              let selected = candidateOptions.first(where: \.isDefault) ?? candidateOptions.first else {
+            // 只保留明确选择的 provider，校验就能区分目录失配和双空值的会话继承。
+            if requestedHarnessProvider != nil { resolved.options.model = nil }
             resolved.options = resolved.options.sanitizedForRuntimePolicy()
             return resolved
         }
@@ -470,10 +474,6 @@ extension SessionStore {
                 self?.setErrorMessage(for: error)
             }
         }
-    }
-
-    func selectedSessionRuntimeProviderForTurn() -> String? {
-        runtimeProviderForTurn(session: selectedSession)
     }
 
     static func explicitRuntimeProvider(_ rawValue: String?) -> String? {
@@ -1211,7 +1211,7 @@ extension SessionStore {
             : payload
         guard isSubmissionHostCurrent(submissionContext) else { return false }
         guard !isAwaitingSessionCreation(targetSession) else { return false }
-        if let error = RuntimeFeatureSupport.submissionError(for: payload) {
+        if let error = RuntimeFeatureSupport.submissionError(for: payload, session: targetSession) {
             setErrorMessage(error)
             return false
         }
@@ -1507,6 +1507,10 @@ extension SessionStore {
             }
             let payload = message.turnPayload ?? CodexAppServerTurnPayload(prompt: prompt)
             let resolvedPayload = await payloadResolvingRequiredModel(payload)
+            if let error = RuntimeFeatureSupport.submissionError(for: resolvedPayload, session: session) {
+                setErrorMessage(error)
+                return false
+            }
             let persistedRetryRequirement = permissionTurnRetryRequirementsByClientMessageID[clientMessageID]
             let pendingRetryRequirement = pendingPermissionTurnBoundariesBySessionID[session.id]?
                 .first(where: { $0.clientMessageID == clientMessageID })
