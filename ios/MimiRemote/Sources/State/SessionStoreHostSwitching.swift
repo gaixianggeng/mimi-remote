@@ -7,6 +7,20 @@ enum PairingLinkAttempt: Equatable {
     case failed(String)
 }
 
+/// 外部链接等待前台时可以被接替，已经获准准备连接的链接保留展示所有权。
+struct PairingLinkAttemptOwnership {
+    struct Feedback {
+        let connectionStatus: ConnectionStatus
+        let connectionError: String?
+        let route: ConnectionProfileRoute?
+        let onboardingError: MappedPairingError?
+        let reportedFailure: String?
+    }
+
+    let id = UUID()
+    let previousFeedback: Feedback
+}
+
 /// 换电脑请求之间的取代关系（#801）。一台电脑握手慢时，用户可以改选或取消，
 /// 不必等它的预热时限耗尽；配对、改地址等其它连接变更仍然互斥。
 struct ConnectionSwitchSupersession {
@@ -15,7 +29,7 @@ struct ConnectionSwitchSupersession {
     /// 在途的连接变更是不是换电脑：只有换电脑可以被新的换电脑取代。
     var inFlightIsSwitch = false
     /// 等在途变更回收的请求，变更结束时统一唤醒。
-    var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    var idleWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
 }
 
 struct HostSwitchNotice: Equatable {
@@ -104,7 +118,15 @@ extension SessionStore {
 
     func resetConnectionForSettingsChange(clearData: Bool = false) {
         invalidatePreparedConnectionChange()
+        if let attemptID = activePairingLinkAttempt?.id {
+            activePairingLinkAttempt = nil
+            connectionSwitchSupersession.idleWaiters.removeValue(forKey: attemptID)?.resume()
+            if pairingLinkAttempt == .connecting {
+                pairingLinkAttempt = .idle
+            }
+        }
         hostSwitchNotice = nil
+        lastReportedPairingLinkFailure = nil
         lastPairingLinkRoute = nil
         lastPairingOnboardingError = nil
         connectionTermination = nil
@@ -322,7 +344,7 @@ extension SessionStore {
                 throw ConnectionProfileError.operationInProgress
             }
             invalidatePreparedConnectionChange()
-            await withCheckedContinuation { connectionSwitchSupersession.idleWaiters.append($0) }
+            await withCheckedContinuation { connectionSwitchSupersession.idleWaiters[requestID] = $0 }
             guard connectionSwitchSupersession.latestRequestID == requestID, !Task.isCancelled else {
                 throw CancellationError()
             }
@@ -425,16 +447,35 @@ extension SessionStore {
         _ url: URL,
         foregroundWaitTimeoutNanoseconds: UInt64 = 5_000_000_000
     ) async {
+        if let generation = externalPairingPreparationGeneration,
+           generation == inFlightConnectionChangeGeneration,
+           generation == connectionChangeGeneration {
+            return
+        }
         let reportsToFirstConnectionPage = appStore.activeConnectionProfile == nil
+        let previousAttempt = activePairingLinkAttempt
+        let previousFeedback = previousAttempt?.previousFeedback ?? pairingLinkFeedback()
+        let attempt = PairingLinkAttemptOwnership(previousFeedback: previousFeedback)
+        activePairingLinkAttempt = attempt
+        if let previousAttempt {
+            connectionSwitchSupersession.idleWaiters.removeValue(forKey: previousAttempt.id)?.resume()
+        }
+        lastReportedPairingLinkFailure = nil
         lastPairingLinkRoute = ConnectionProfileRoute.fromPairingURL(url)
         lastPairingOnboardingError = nil
         if reportsToFirstConnectionPage {
             pairingLinkAttempt = .connecting
         }
         await waitForForegroundResumeIfNeeded(timeoutNanoseconds: foregroundWaitTimeoutNanoseconds)
-        let wasConfigured = appStore.isConfigured
+        guard activePairingLinkAttempt?.id == attempt.id else { return }
         do {
-            _ = try await applyPairingURL(url)
+            await waitForRetiredPairingPreparation(attemptID: attempt.id)
+            try Task.checkCancellation()
+            guard activePairingLinkAttempt?.id == attempt.id else { return }
+            let wasConfigured = appStore.isConfigured
+            _ = try await applyPairingURL(url, pairingLinkAttemptID: attempt.id)
+            guard activePairingLinkAttempt?.id == attempt.id else { return }
+            activePairingLinkAttempt = nil
             lastPairingLinkRoute = nil
             lastPairingOnboardingError = nil
             if RelayServiceChoice.fromPairingURL(url) == .mimi {
@@ -445,32 +486,74 @@ extension SessionStore {
             }
             // 首次 URL 配对要覆盖 Tailscale / gateway 冷启动窗口；已有档案修复只做短等待。
             _ = await refreshAfterConnectionCommit(maxWait: wasConfigured ? 10 : 45)
-        } catch let pairingError as PairingOnboardingAPIError {
-            lastPairingOnboardingError = pairingError.mapped
-            let message = pairingError.userFacingMessage
+        } catch {
+            guard activePairingLinkAttempt?.id == attempt.id else { return }
+            activePairingLinkAttempt = nil
+            let pairingError = error as? PairingOnboardingAPIError
+            if pairingError == nil,
+               !isCredentialInvalidatingError(error),
+               CodexAppServerConnection.isDiagnosticCancellation(error) {
+                let feedbackIsCurrent = previousFeedback.connectionStatus == appStore.connectionStatus
+                    && previousFeedback.connectionError == appStore.lastError
+                let feedback = feedbackIsCurrent ? previousFeedback : nil
+                lastReportedPairingLinkFailure = feedback?.reportedFailure
+                lastPairingLinkRoute = feedback?.route
+                lastPairingOnboardingError = feedback?.onboardingError
+                if reportsToFirstConnectionPage {
+                    pairingLinkAttempt = feedback?.reportedFailure.map(PairingLinkAttempt.failed) ?? .idle
+                }
+                return
+            }
+
+            lastPairingOnboardingError = pairingError?.mapped
+            let message = pairingError?.userFacingMessage ?? error.localizedDescription
             // 401 短票等配对失败绝不破坏已连接的既有档案或触发凭据失效。
             if appStore.activeConnectionProfile == nil || !appStore.connectionStatus.isConnected {
                 appStore.connectionStatus = .failed(message)
             }
             appStore.lastError = message
             if reportsToFirstConnectionPage {
+                lastReportedPairingLinkFailure = message
                 pairingLinkAttempt = .failed(message)
-            }
-        } catch {
-            lastPairingOnboardingError = nil
-            if appStore.activeConnectionProfile == nil || !appStore.connectionStatus.isConnected {
-                appStore.connectionStatus = .failed(error.localizedDescription)
-            }
-            appStore.lastError = error.localizedDescription
-            if reportsToFirstConnectionPage {
-                pairingLinkAttempt = .failed(error.localizedDescription)
             }
         }
     }
 
+    private func waitForRetiredPairingPreparation(attemptID: UUID) async {
+        guard let generation = externalPairingPreparationGeneration,
+              generation == inFlightConnectionChangeGeneration,
+              generation != connectionChangeGeneration else { return }
+        // 已失效的外部配对仍会占用准备槽直到回收。新链接等这一项，不排到其它连接操作后面。
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                guard !Task.isCancelled, activePairingLinkAttempt?.id == attemptID,
+                      inFlightConnectionChangeGeneration == generation else {
+                    continuation.resume()
+                    return
+                }
+                connectionSwitchSupersession.idleWaiters[attemptID] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.connectionSwitchSupersession.idleWaiters.removeValue(forKey: attemptID)?.resume()
+            }
+        }
+    }
+
+    private func pairingLinkFeedback() -> PairingLinkAttemptOwnership.Feedback {
+        PairingLinkAttemptOwnership.Feedback(
+            connectionStatus: appStore.connectionStatus,
+            connectionError: appStore.lastError,
+            route: lastPairingLinkRoute,
+            onboardingError: lastPairingOnboardingError,
+            // 首次配对页会消费失败事件。只重放已发布且仍有效的外部配对错误。
+            reportedFailure: lastReportedPairingLinkFailure == appStore.lastError ? lastReportedPairingLinkFailure : nil
+        )
+    }
+
     @discardableResult
-    func applyPairingURL(_ url: URL) async throws -> Bool {
-        let changed = try await performPreparedConnectionChange {
+    func applyPairingURL(_ url: URL, pairingLinkAttemptID: UUID? = nil) async throws -> Bool {
+        let changed = try await performPreparedConnectionChange(pairingLinkAttemptID: pairingLinkAttemptID) {
             if let controller = self.tailcatExperimentController,
                try TailcatPairingLink.parse(url) != nil {
                 return try await controller.preparePairingURL(
@@ -558,9 +641,16 @@ extension SessionStore {
     func performPreparedConnectionChange(
         switchTargetProfileID: String? = nil,
         isNavigationCurrent: @escaping () -> Bool = { true },
+        pairingLinkAttemptID: UUID? = nil,
         _ prepare: @escaping () async throws -> PreparedConnectionSettings
     ) async throws -> Bool {
+        if let pairingLinkAttemptID, activePairingLinkAttempt?.id != pairingLinkAttemptID {
+            throw CancellationError()
+        }
         let operationGeneration = try beginPreparedConnectionChange(isSwitch: switchTargetProfileID != nil)
+        if pairingLinkAttemptID != nil {
+            externalPairingPreparationGeneration = operationGeneration
+        }
         if let switchTargetProfileID {
             connectionSwitchTargetGeneration = operationGeneration
             setConnectionSwitchTargetProfileID(switchTargetProfileID)
@@ -614,8 +704,12 @@ extension SessionStore {
                 appStore: appStore
             )
             // 失败时恢复验证前的展示状态，但若等待期间旧 WS 已进入鉴权终态，必须保留
-            // 新终态；否则一次失败的切换会把“访问码已失效”错误覆盖回已连接。
-            if connectionTermination == previousSessionTermination,
+            // 新终态。外部链接的后续尝试接手后，旧准备也不再改写展示。
+            let ownsPairingFeedback = pairingLinkAttemptID == nil
+                || (activePairingLinkAttempt?.id == pairingLinkAttemptID
+                    && operationGeneration == connectionChangeGeneration)
+            if ownsPairingFeedback,
+               connectionTermination == previousSessionTermination,
                appStore.connectionTermination == previousAppTermination {
                 appStore.connectionStatus = previousStatus
                 appStore.lastError = previousError
@@ -623,9 +717,10 @@ extension SessionStore {
                 appStore.lastConnectionTestReport = previousReport
                 appStore.recentConnectionTestReports = previousRecentReports
             }
-            // 被改选、取消或退后台撤销的候选，底层可能以 URLError.cancelled 等形式结束；
-            // 统一按取消上报，界面不把用户自己的改选显示成切换失败（#801）。
-            if Task.isCancelled || error is CancellationError || operationGeneration != connectionChangeGeneration {
+            // 失效代次不能再上报；仍有效的外部配对由调用方区分取消与明确失败。
+            // 其它连接操作沿用现有退出行为（#801）。
+            if operationGeneration != connectionChangeGeneration
+                || (pairingLinkAttemptID == nil && (Task.isCancelled || error is CancellationError)) {
                 throw CancellationError()
             }
             throw error
@@ -654,8 +749,9 @@ extension SessionStore {
             setConnectionSwitchTargetProfileID(nil)
         }
         inFlightConnectionChangeGeneration = nil
+        externalPairingPreparationGeneration = nil
         connectionSwitchSupersession.inFlightIsSwitch = false
-        let waiters = connectionSwitchSupersession.idleWaiters
+        let waiters = connectionSwitchSupersession.idleWaiters.values
         connectionSwitchSupersession.idleWaiters.removeAll()
         waiters.forEach { $0.resume() }
     }
@@ -686,8 +782,11 @@ extension SessionStore {
             }
         }
         connectionTermination = nil
-        lastPairingLinkRoute = nil
-        lastPairingOnboardingError = nil
+        if activePairingLinkAttempt == nil {
+            lastReportedPairingLinkFailure = nil
+            lastPairingLinkRoute = nil
+            lastPairingOnboardingError = nil
+        }
         appLifecycleSuspendedSessionID = nil
         networkSuspendedSessionID = nil
         // 必须在三个 Store 仍指向旧 Profile 时退役旧 socket；disconnect 会把旧主机中
