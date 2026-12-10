@@ -47,7 +47,11 @@ final class DeepSeekComposerPolicyTests: XCTestCase {
             let options = CodexAppServerTurnOptions(runtimeProvider: "deepseek", sandboxMode: mode)
                 .sanitizedForRuntimePolicy()
             XCTAssertEqual(options.sandboxMode, mode)
-            XCTAssertNotNil(RuntimeFeatureSupport.submissionError(for: .init(prompt: "test", options: options)))
+            XCTAssertTrue(RuntimeFeatureSupport.requiresDeepSeekFullAccess(options))
+            XCTAssertEqual(
+                RuntimeFeatureSupport.submissionError(for: .init(prompt: "test", options: options)),
+                L10n.text("ui.deepseek_requires_full_access")
+            )
         }
         XCTAssertEqual(RuntimeFeatureSupport.permissionModes(for: "deepseek"), [.fullAccess])
         XCTAssertFalse(RuntimeFeatureSupport.supportsAttachments(for: "deepseek"))
@@ -62,6 +66,7 @@ final class DeepSeekComposerPolicyTests: XCTestCase {
         var inherited = options
         inherited.preservesThreadPermissionSettings = true
         inherited.sandboxMode = .readOnly
+        XCTAssertFalse(RuntimeFeatureSupport.requiresDeepSeekFullAccess(inherited))
         XCTAssertNil(RuntimeFeatureSupport.submissionError(for: .init(prompt: "test", options: inherited)))
     }
 

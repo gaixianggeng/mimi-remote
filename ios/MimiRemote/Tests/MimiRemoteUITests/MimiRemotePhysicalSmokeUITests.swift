@@ -10,7 +10,18 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
     override func setUpWithError() throws {
         continueAfterFailure = false
         app = XCUIApplication()
-        if name.contains("testLiveH12FormalHarnessPathWithoutNativeFlag") {
+        if name.contains("testDeepSeekBlockedSendShowsPermissionGuidanceWithoutClearingDraft") {
+            app.launchArguments += [
+                "--debug-seed-perf-workspace-ui",
+                "--debug-seed-store-ui",
+                "--debug-open-workspaces",
+                "--debug-perf-page-state=warm",
+                "--debug-perf-harness",
+                "-workspace.defaultShowAllRuntimes", "1",
+                "-workspace.enabledRuntimes", "codex,claude,deepseek",
+                "-app.language", "zh-Hans"
+            ]
+        } else if name.contains("testLiveH12FormalHarnessPathWithoutNativeFlag") {
             // 这里故意不传 --test-native-harness。正式接入必须只靠宿主返回的
             // channel 能力和用户已经启用的 Harness 模块进入原生客户端。
             app.launchArguments += [
@@ -54,6 +65,27 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         // 改变下一个用例的导航层级和可点击区域。
         XCUIDevice.shared.orientation = .portrait
         app = nil
+    }
+
+    func testDeepSeekBlockedSendShowsPermissionGuidanceWithoutClearingDraft() throws {
+        let row = app.descendant(identifier: "workspace.session.perf-ws-00-deepseek-root-00")
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
+
+        let input = app.descendant(identifier: "composer.textInput")
+        XCTAssertTrue(input.waitForExistence(timeout: 10))
+        input.tap()
+        let draft = "Check the session permissions."
+        input.typeText(draft)
+        let send = app.descendant(identifier: "composer.send")
+        XCTAssertTrue(send.waitForExistence(timeout: 5) && send.isEnabled)
+        send.tap()
+
+        let alert = app.alerts["发送失败"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5), "被拦截的发送应立即显示权限指引")
+        XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "权限菜单")).firstMatch.exists)
+        alert.buttons["知道了"].tap()
+        XCTAssertEqual(input.value as? String, draft)
     }
 
     func testLaunchAndQRScannerCanBePresentedRepeatedly() throws {

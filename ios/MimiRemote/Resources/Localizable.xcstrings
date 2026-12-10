@@ -11182,13 +11182,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "DeepSeek supports Full Access only. Select it explicitly in the permissions menu; Harness still requests approvals."
+            "value": "DeepSeek requires Full File Access. Select Full File Access from the permissions menu, then tap Send again. Harness still requests approvals."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "DeepSeek 仅支持完全访问，请在权限菜单中明确选择；审批仍由 Harness 发起"
+            "value": "DeepSeek 需要完全文件访问。请在权限菜单中选择「完全文件访问」，然后重新发送。审批仍由 Harness 发起。"
           }
         }
       }

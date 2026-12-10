@@ -22,7 +22,20 @@ extension ComposerView {
 
     @inline(never)
     func composerPresentationsBox(_ content: AnyView) -> AnyView {
-        AnyView(composerPresentations(content))
+        let presented = AnyView(composerPresentations(content))
+        return AnyView(
+            presented.alert(
+                L10n.text("ui.sending_failed"),
+                isPresented: Binding(
+                    get: { deepSeekPermissionAlertLease.map(sessionStore.isSelectionLeaseCurrent) == true },
+                    set: { if !$0 { deepSeekPermissionAlertLease = nil } }
+                )
+            ) {
+                Button(L10n.text("ui.got_it"), role: .cancel) {}
+            } message: {
+                Text(L10n.text("ui.deepseek_requires_full_access"))
+            }
+        )
     }
 
     @inline(never)
