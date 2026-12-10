@@ -44,6 +44,7 @@ final class OpenWorkspaceSheetModel: ObservableObject {
         }
     }
     @Published var isOpening = false
+    @Published private(set) var isOpenCommitted = false
     @Published var localError: String?
     @Published var presentationDetent = OpenWorkspaceSheet.compactPresentationDetent
     /// 手动输入是备用通道，默认折叠成一行，首屏完整留给目录列表。
@@ -64,7 +65,6 @@ final class OpenWorkspaceSheetModel: ObservableObject {
 
     // 快速连点目录时让最后一次请求胜出，避免慢响应把列表回写成旧目录。
     private var browseRequestID = 0
-    private var hasStartedInitialBrowse = false
     private weak var sessionStore: SessionStore?
 
     #if DEBUG
@@ -111,8 +111,8 @@ final class OpenWorkspaceSheetModel: ObservableObject {
     }
 
     func startInitialBrowseIfNeeded() async {
-        guard !hasStartedInitialBrowse else { return }
-        hasStartedInitialBrowse = true
+        // 取消不会留下路径或错误；同一个模型再次呈现时仍要尝试加载。
+        guard !Task.isCancelled, browsePath == nil, browseError == nil else { return }
         // 默认进入服务端浏览根（第一个 scan root），失败时仍可手动输入路径。
         await browse(to: "")
     }
@@ -189,16 +189,17 @@ final class OpenWorkspaceSheetModel: ObservableObject {
 
     @discardableResult
     func open(path: String) async -> String? {
-        guard let sessionStore, !isOpening else { return nil }
+        guard let sessionStore, !isOpening, !Task.isCancelled else { return nil }
         let targetPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetPath.isEmpty else {
             localError = L10n.text("ui.please_enter_the_directory_path_in_the_development")
             return nil
         }
         isOpening = true
+        isOpenCommitted = false
         localError = nil
         defer { isOpening = false }
-        switch await sessionStore.openWorkspaceOutcome(path: targetPath) {
+        switch await sessionStore.openWorkspaceOutcome(path: targetPath, didCommit: { self.isOpenCommitted = true }) {
         case .opened(let workspaceID):
             return workspaceID
         case .cancelled:
@@ -208,6 +209,10 @@ final class OpenWorkspaceSheetModel: ObservableObject {
             localError = userFacingOpenWorkspaceError(message, path: targetPath)
             return nil
         }
+    }
+
+    func finishOpenPresentation() {
+        isOpenCommitted = false
     }
 
     private func userFacingBrowseError(_ error: Error) -> String {
@@ -272,10 +277,16 @@ struct OpenWorkspaceSheet: View {
 }
 
 private struct OpenWorkspaceSheetContent: View, Equatable {
+    private enum OpenAction: Equatable {
+        case currentDirectory
+        case manualPath
+    }
+
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @EnvironmentObject private var themeStore: ThemeStore
+    @State private var openAction: OpenAction?
     @ObservedObject var model: OpenWorkspaceSheetModel
     let onOpened: (String) -> Void
 
@@ -285,6 +296,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let pendingOpenAction = openAction
 
         NavigationStack {
             directoryBrowser
@@ -307,7 +319,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                         WorkspaceOpenCurrentDirectoryToolbarButton(
                             isOpening: model.isOpening,
                             isDisabled: model.browsePath == nil || model.isOpening || model.isBrowsing,
-                            action: openCurrentBrowsePath
+                            action: { requestOpen(.currentDirectory) }
                         )
                     }
                 }
@@ -315,6 +327,24 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                     await model.startInitialBrowseIfNeeded()
                 }
                 .quickLookPreview($model.previewURL)
+        }
+        // 交互式关闭会取消视图任务，迟到的解析结果无法再切换工作区。
+        .task(id: pendingOpenAction) {
+            guard let action = pendingOpenAction else { return }
+            defer {
+                openAction = nil
+                model.finishOpenPresentation()
+            }
+            let workspaceID: String?
+            switch action {
+            case .currentDirectory:
+                workspaceID = await model.openCurrentBrowsePath()
+            case .manualPath:
+                workspaceID = await model.openTypedPath()
+            }
+            guard let workspaceID, !Task.isCancelled else { return }
+            onOpened(workspaceID)
+            dismiss()
         }
         .tint(tokens.primaryAction)
         // 目录浏览、路径条与说明文字共用一张画布，行本身不再另铺白底：
@@ -326,30 +356,13 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
             selection: $model.presentationDetent
         )
         .presentationDragIndicator(.visible)
+        // 已经切换工作区时，等待呈现方接收结果；此前结束 Sheet 会取消解析。
+        .interactiveDismissDisabled(model.isOpenCommitted)
     }
 
-    private func openCurrentBrowsePath() {
-        let model = model
-        let onOpened = onOpened
-        let dismissAction = dismiss
-        Task {
-            if let workspaceID = await model.openCurrentBrowsePath() {
-                onOpened(workspaceID)
-                dismissAction()
-            }
-        }
-    }
-
-    private func openTypedPath() {
-        let model = model
-        let onOpened = onOpened
-        let dismissAction = dismiss
-        Task {
-            if let workspaceID = await model.openTypedPath() {
-                onOpened(workspaceID)
-                dismissAction()
-            }
-        }
+    private func requestOpen(_ action: OpenAction) {
+        guard openAction == nil, !model.isOpening else { return }
+        openAction = action
     }
 
     private func cancelButton(tokens: ThemeTokens) -> some View {
@@ -360,7 +373,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
         .font(themeStore.uiFont(size: 15))
         .foregroundStyle(tokens.secondaryText)
         .frame(minWidth: 44, minHeight: 44)
-        // 打开请求完成前禁止关闭弹窗，避免后台任务在取消后仍切换当前工作区。
+        // 显式取消按钮保留打开期间的禁用状态；系统关闭手势由视图任务处理。
         .disabled(model.isOpening)
         .accessibilityIdentifier("workspace.open.cancel")
     }
@@ -433,6 +446,13 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
             } else if let browseError = model.browseError {
                 browseNotice(browseError) {
                     Task { await model.browse(to: model.browsePath ?? "") }
+                }
+            } else if model.browsePath == nil {
+                browseStatusBlock {
+                    Button(L10n.text("ui.retry")) {
+                        Task { await model.startInitialBrowseIfNeeded() }
+                    }
+                    .buttonStyle(.bordered)
                 }
             } else if model.browseEntries.isEmpty {
                 browseStatusBlock {
@@ -556,14 +576,14 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                                 get: { model.path },
                                 set: { model.updateManualPath($0) }
                             ),
-                            fontSize: themeStore.scaledFontSize(13),
+                            font: themeStore.codeFontPreset.uiFont(size: themeStore.scaledFontSize(13)),
                             textColor: UIColor(tokens.primaryText),
                             placeholderColor: UIColor(tokens.tertiaryText),
                             onFocusChange: { isFocused in
                                 model.handleManualPathFocusChange(isFocused)
                             },
                             onSubmit: {
-                                openTypedPath()
+                                requestOpen(.manualPath)
                             }
                         )
                         // 路径是等宽内容：斜杠与层级在等宽字下才对得齐，也更容易核对粘贴结果。
@@ -579,7 +599,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                         }
 
                         Button {
-                            openTypedPath()
+                            requestOpen(.manualPath)
                         } label: {
                             Text(model.isOpening ? L10n.text("ui.opening") : L10n.text("ui.open_the_input_path"))
                                 .font(themeStore.uiFont(size: 14, weight: .semibold))
@@ -707,7 +727,7 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
 struct OpenWorkspaceManualPathTextField: UIViewRepresentable {
     let placeholder: String
     @Binding var text: String
-    let fontSize: CGFloat
+    let font: UIFont
     let textColor: UIColor
     let placeholderColor: UIColor
     let onFocusChange: (Bool) -> Void
@@ -766,7 +786,6 @@ struct OpenWorkspaceManualPathTextField: UIViewRepresentable {
     }
 
     private func applyAppearance(to textField: UITextField) {
-        let font = UIFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
         if textField.font != font {
             textField.font = font
         }

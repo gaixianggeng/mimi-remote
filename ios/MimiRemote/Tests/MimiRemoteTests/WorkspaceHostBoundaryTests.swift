@@ -4,6 +4,33 @@ import XCTest
 
 @MainActor
 final class WorkspaceHostBoundaryTests: XCTestCase {
+    func testOpenWorkspaceSheetRetriesCancelledInitialBrowseOnReappearance() async {
+        let response = DirectoryListResponse(path: "/tmp/workspaces", parentPath: nil, entries: [], truncated: false)
+        for error in [CancellationError(), URLError(.cancelled)] as [Error] {
+            let cancelledClient = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: ["": .failure(error)])
+            let readyClient = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: ["": .success(response)])
+            var client = cancelledClient
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }
+            )
+            let model = OpenWorkspaceSheetModel()
+            model.attach(sessionStore: store)
+            model.updateManualPath("/tmp/draft")
+            await model.startInitialBrowseIfNeeded()
+            XCTAssertEqual(cancelledClient.requestedDirectoryPaths, [""])
+            XCTAssertNil(model.browsePath)
+            XCTAssertNil(model.browseError)
+
+            client = readyClient
+            await model.startInitialBrowseIfNeeded()
+            await model.startInitialBrowseIfNeeded()
+            XCTAssertEqual(readyClient.requestedDirectoryPaths, [""])
+            XCTAssertEqual(model.browsePath, response.path)
+            XCTAssertEqual(model.path, "/tmp/draft")
+        }
+    }
+
     private let root = AgentProject(id: "root", name: "Root", path: "/tmp/root")
 
     func testHostBoundaryClearsUnmountedComposerDeliveryOverride() {

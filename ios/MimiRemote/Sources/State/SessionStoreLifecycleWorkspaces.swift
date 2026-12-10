@@ -1056,7 +1056,7 @@ extension SessionStore {
     }
 
     @discardableResult
-    func openWorkspaceOutcome(path: String) async -> WorkspaceOpenOutcome {
+    func openWorkspaceOutcome(path: String, didCommit: (() -> Void)? = nil) async -> WorkspaceOpenOutcome {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             let message = L10n.text("ui.please_enter_the_directory_path_in_the_development")
@@ -1088,6 +1088,7 @@ extension SessionStore {
             ) else {
                 return .cancelled
             }
+            didCommit?()
             setErrorMessage(nil)
             disconnectWebSocket()
             await refreshSessions(
@@ -1097,7 +1098,7 @@ extension SessionStore {
             )
             return .opened(workspaceID: workspace.id)
         } catch {
-            guard !isCancellationError(error), isSelectionLeaseCurrent(openIntent) else {
+            guard !Task.isCancelled, !isCancellationError(error), isSelectionLeaseCurrent(openIntent) else {
                 return .cancelled
             }
             let message = error.localizedDescription

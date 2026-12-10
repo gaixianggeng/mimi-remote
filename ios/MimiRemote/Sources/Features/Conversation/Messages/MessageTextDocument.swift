@@ -134,10 +134,7 @@ struct MessageTextStyle: Equatable {
     func font(size: CGFloat = 17, weight: UIFont.Weight = .regular, code: Bool = false) -> UIFont {
         let pointSize = markdown.scaled(size)
         if code {
-            if codeFontPreset == .menlo, let font = UIFont(name: "Menlo-Regular", size: pointSize) {
-                return font
-            }
-            return .monospacedSystemFont(ofSize: pointSize, weight: weight)
+            return codeFontPreset.uiFont(size: pointSize, weight: weight)
         }
         let font = UIFont.systemFont(ofSize: pointSize, weight: weight)
         let design: UIFontDescriptor.SystemDesign
