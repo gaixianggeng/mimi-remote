@@ -316,6 +316,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/WorkspaceGitStoreTests \
   -only-testing:MimiRemoteTests/WorkspaceGitSummaryTests \
   -only-testing:MimiRemoteTests/WorkspaceHostBoundaryTests \
+  -only-testing:MimiRemoteTests/WorktreeHandoffCancellationTests \
   -only-testing:MimiRemoteTests/SessionArchiveReconciliationTests \
   -only-testing:MimiRemoteTests/LocalCompletionSupersededTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testManualWorkspaceRefreshRestartsFromFirstCursor \

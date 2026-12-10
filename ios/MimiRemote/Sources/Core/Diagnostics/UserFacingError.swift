@@ -270,6 +270,9 @@ extension UserFacingError {
         if error is DecodingError {
             return .invalidResponse
         }
+        if case CodexAppServerSessionRuntimeError.forkResultUnconfirmed = error {
+            return .outcomeUnknown
+        }
         if let apiError = error as? AgentAPIError {
             switch apiError {
             case .invalidEndpoint, .insecurePublicHTTPEndpoint:

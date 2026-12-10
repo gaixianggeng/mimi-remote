@@ -163,7 +163,7 @@ extension AppStore {
             )
         } catch {
             guard scope.canVerify(self) else { return .cancelled }
-            if CodexAppServerConnection.isDiagnosticCancellation(error) {
+            if CodexAppServerConnection.isExplicitCancellation(error) {
                 if affectsConnectionStatus {
                     restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
                 }

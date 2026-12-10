@@ -1089,7 +1089,7 @@ final class AppStore: ObservableObject {
         }
 
         func recordFailure(_ kind: ConnectionTestStageTiming.Kind, since startedAt: Date, error: Error) throws -> Never {
-            guard !CodexAppServerConnection.isDiagnosticCancellation(error) else { throw error }
+            guard !CodexAppServerConnection.isExplicitCancellation(error) else { throw error }
             appendStage(kind, since: startedAt, status: .failed(error.localizedDescription))
             try publishReport()
             throw error
@@ -1106,7 +1106,7 @@ final class AppStore: ObservableObject {
                 gatewayDiagnosticsError = nil
             } catch {
                 gatewayDiagnostics = nil
-                gatewayDiagnosticsError = CodexAppServerConnection.isDiagnosticCancellation(error) ? nil : error.localizedDescription
+                gatewayDiagnosticsError = CodexAppServerConnection.isExplicitCancellation(error) ? nil : error.localizedDescription
             }
         }
 
@@ -1159,7 +1159,7 @@ final class AppStore: ObservableObject {
             )
             appendStage(.appServerGateway, since: gatewayStartedAt, status: .succeeded)
         } catch {
-            guard !CodexAppServerConnection.isDiagnosticCancellation(error) else { throw error }
+            guard !CodexAppServerConnection.isExplicitCancellation(error) else { throw error }
             appendStage(.appServerGateway, since: gatewayStartedAt, status: .failed(error.localizedDescription))
             await captureGatewayDiagnostics(client: client, gatewayStartedAt: gatewayStartedAt)
             if route == .tailscale {

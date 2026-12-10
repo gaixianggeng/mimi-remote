@@ -27,6 +27,7 @@ enum CodexAppServerSessionRuntimeError: LocalizedError {
     case threadSearchUnavailable
     case threadGoalsUnavailable
     case turnSteerUnavailable
+    case forkResultUnconfirmed
     case projectNotFound(String)
     case projectRequired
     case sessionNotFound(SessionID)
@@ -53,6 +54,8 @@ enum CodexAppServerSessionRuntimeError: LocalizedError {
             return L10n.text("ui.the_current_running_channel_does_not_support_goals")
         case .turnSteerUnavailable:
             return L10n.text("ui.the_current_running_channel_does_not_support_steer")
+        case .forkResultUnconfirmed:
+            return L10n.text("ui.error_outcome_unknown")
         case .projectNotFound(let projectID):
             return L10n.format("ui.the_project_does_not_exist_or_is_not", projectID)
         case .projectRequired:
@@ -1392,10 +1395,12 @@ actor CodexAppServerSessionRuntime {
             }
             throw error
         }
-        guard let thread = threadObject(from: result) else {
-            throw AgentAPIError.invalidResponse
+        // 成功响应可能已经创建了副本。缺少可用 thread 时仍不能安全地再创建一次。
+        guard let thread = threadObject(from: result),
+              let session = try? agentSession(from: thread, projects: projects, fallbackProject: project),
+              !session.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw CodexAppServerSessionRuntimeError.forkResultUnconfirmed
         }
-        let session = try agentSession(from: thread, projects: projects, fallbackProject: project)
         emitActivePermissionProfile(from: result, threadID: session.id)
         rememberForkedSession(session)
         return session
