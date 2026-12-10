@@ -345,6 +345,9 @@ struct InitialConnectionSettingsSections: View {
                 sessionStore.pairingLinkAttempt = .idle
             }
         }
+        .onChange(of: sessionStore.connectionSwitchTargetProfileID) { _, id in
+            if id != nil { draft.hostSwitchFailure = nil }
+        }
         .onChange(of: appStore.activeConnectionProfileID) { _, _ in
             loadInitialConnectionIfNeeded()
         }
@@ -357,7 +360,10 @@ struct InitialConnectionSettingsSections: View {
         .onDisappear {
             copyConnectionTask?.cancel()
             copyFeedbackTask?.cancel()
-            if mode == .deviceHome { draft.hostSwitchFailure = nil }
+            if mode == .deviceHome {
+                draft.hostSwitchFailure = nil
+                if sessionStore.pairingSwitchFailure?.retryURL == nil { sessionStore.pairingSwitchFailure = nil }
+            }
         }
         .task {
             // 根启动任务负责自动配对和提交；这里与它复用同一个探测 Task，只更新设置页提示，
@@ -586,12 +592,18 @@ struct InitialConnectionSettingsSections: View {
             showsDivider: !ownsPresentation
         )
 
+        let switchFailure = (sessionStore.pairingSwitchFailure?.failure ?? draft.hostSwitchFailure)?
+            .resolvingDisplayNames(in: appStore.connectionProfiles)
         let rows = Group {
             ForEach(items) { item in
                 otherComputerRow(item)
-                if let failure = draft.hostSwitchFailure, failure.targetProfileID == item.id {
+                if let failure = switchFailure, failure.targetProfileID == item.id {
                     HostSwitchFailureInlineRow(failure: failure)
                 }
+            }
+            // 新安装在提交前没有已保存行；验证失败仍用同一条设置页内联反馈。
+            if let failure = switchFailure, !items.contains(where: { $0.id == failure.targetProfileID }) {
+                HostSwitchFailureInlineRow(failure: failure)
             }
             if sessionStore.isConnectionSwitchInProgress {
                 Button {
@@ -760,7 +772,7 @@ struct InitialConnectionSettingsSections: View {
         _ item: ConnectionProfileSettingsItem,
         tokens: ThemeTokens
     ) -> some View {
-        Text(item.profile.displayName)
+        Text(item.displayName)
             .font(themeStore.uiFont(size: profileTitlePointSize, weight: .semibold))
             .foregroundStyle(tokens.primaryText)
             .fixedSize(horizontal: false, vertical: true)
@@ -774,10 +786,12 @@ struct InitialConnectionSettingsSections: View {
     ) -> Text {
         let tokens = themeStore.tokens(for: colorScheme)
         let stateText = Text(state).foregroundStyle(stateTint)
-        guard let platformName = item.profile.hostPlatform.displayName else {
-            return stateText
+        var details = [item.profile.hostPlatform.displayName].compactMap { $0 }
+        if appStore.connectionProfiles.contains(where: { $0.id != item.id && $0.displayName == item.profile.displayName }) {
+            details.append(HostSwitchConnectionMethod.forHostSwitch(profile: item.profile).displayTitle)
         }
-        return Text("\(platformName) · ").foregroundStyle(tokens.secondaryText) + stateText
+        guard !details.isEmpty else { return stateText }
+        return Text(details.joined(separator: " · ") + " · ").foregroundStyle(tokens.secondaryText) + stateText
     }
 
     /// 重命名、查看连接信息和移除都属于低频管理动作，收进「更多」而不是摆在行里。
@@ -806,12 +820,12 @@ struct InitialConnectionSettingsSections: View {
                 .accessibilityIdentifier("settings.connection.repairQRCode")
                 Divider()
                 Button(L10n.text("ui.forget_this_mac"), role: .destructive) {
-                    pendingRemovalConfirmation = .forgettingCurrent(item.profile)
+                    pendingRemovalConfirmation = ConnectionCredentialRemovalConfirmation(item: item)
                 }
                 .accessibilityIdentifier("settings.connection.forget")
             } else {
                 Button(L10n.text("ui.delete"), role: .destructive) {
-                    pendingRemovalConfirmation = .deletingSavedProfile(item.profile)
+                    pendingRemovalConfirmation = ConnectionCredentialRemovalConfirmation(item: item)
                 }
                 .accessibilityIdentifier("settings.profile.delete.\(item.id)")
             }
@@ -824,7 +838,7 @@ struct InitialConnectionSettingsSections: View {
                 .contentShape(Rectangle())
         }
         .disabled(isSavingConnection || profileOperationID != nil)
-        .accessibilityLabel(L10n.format("ui.manage_value", item.profile.displayName))
+        .accessibilityLabel(L10n.format("ui.manage_value", item.displayName))
     }
 
     /// 连接方式在配对那一刻就由链接决定了（想换局域网就得用局域网链接重新配对），
@@ -1651,7 +1665,7 @@ struct InitialConnectionSettingsSections: View {
         let targetProfile = appStore.connectionProfiles.first(where: { $0.id == id })
         let targetRoute = targetProfile?.routeForHostSwitch
         let targetMethod = HostSwitchConnectionMethod.forHostSwitch(profile: targetProfile)
-        let targetName = targetProfile?.displayName ?? L10n.text("ui.this_mac")
+        let targetName = appStore.connectionProfiles.computerDisplayName(for: id) ?? L10n.text("ui.this_mac")
         setConnectionAttemptError(nil, route: nil, forAddComputer: false)
         profileOperationID = id
         // 被改选取代的旧切换会晚一步结束，不能清掉新选择的进度。
@@ -1707,12 +1721,7 @@ struct InitialConnectionSettingsSections: View {
         pendingRemovalConfirmation = nil
         switch confirmation.target {
         case .current(let expectedProfileID):
-            guard expectedProfileID == appStore.activeConnectionProfileID else {
-                // 弹窗展示期间连接可能被 URL Scheme 或其它入口切换；不能误删后来成为当前的档案。
-                localError = L10n.text("ui.the_current_mac_has_changed_please_try_again")
-                return
-            }
-            await clearPairing()
+            await clearPairing(expectedProfileID: expectedProfileID)
         case .savedProfile(let profileID):
             await deleteConnectionProfile(id: profileID)
         }
@@ -1946,9 +1955,9 @@ struct InitialConnectionSettingsSections: View {
         return didLoad
     }
 
-    private func clearPairing() async {
+    private func clearPairing(expectedProfileID: String) async {
         do {
-            try await sessionStore.clearCurrentConnectionProfile()
+            try await sessionStore.clearCurrentConnectionProfile(expectedProfileID: expectedProfileID)
             endpoint = appStore.endpoint
             token = appStore.token
             localError = nil

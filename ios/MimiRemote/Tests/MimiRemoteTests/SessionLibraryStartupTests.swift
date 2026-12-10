@@ -315,7 +315,7 @@ extension ConversationDataFlowTests {
         XCTAssertFalse(store.settledInitialSessionLibraryProfileIDs.contains("library-profile-a"))
         XCTAssertFalse(store.initialSessionLibraryGateTimeoutScheduledProfileIDs.contains("library-profile-a"))
         XCTAssertTrue(store.settledInitialSessionLibraryProfileIDs.contains("library-profile-b"))
-        try await store.clearCurrentConnectionProfile()
+        try await store.clearCurrentConnectionProfile(expectedProfileID: "library-profile-b")
         XCTAssertFalse(store.settledInitialSessionLibraryProfileIDs.contains("library-profile-b"))
         XCTAssertFalse(store.initialSessionLibraryGateTimeoutScheduledProfileIDs.contains("library-profile-b"))
 

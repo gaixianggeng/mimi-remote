@@ -513,6 +513,7 @@ extension TailcatExperimentRoutingTests {
         bridgeAvailable: Bool = true,
         managedConnectionEventReporter: (any ManagedConnectionEventReporting)? = nil,
         routeProbe: ConnectionRouteProbe? = nil,
+        routeVersionProbe: ConnectionRouteVersionProbe? = nil,
         agentAPISession: URLSession = .shared
     ) throws -> (
         controller: TailcatExperimentController,
@@ -556,6 +557,7 @@ extension TailcatExperimentRoutingTests {
             tokenStore: tokenStore,
             prefersLocalConnection: false,
             routeProbe: routeProbe ?? { _, _, _ in },
+            routeVersionProbe: routeVersionProbe,
             agentAPISession: agentAPISession
         )
         let controller = TailcatExperimentController(

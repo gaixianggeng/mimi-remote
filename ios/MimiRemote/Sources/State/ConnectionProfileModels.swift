@@ -503,9 +503,27 @@ struct ConnectionProfile: Codable, Identifiable, Equatable {
     }
 }
 
+extension Array where Element == ConnectionProfile {
+    func computerDisplayName(for profile: ConnectionProfile) -> String {
+        computerDisplayName(for: profile.id) ?? profile.displayName
+    }
+
+    /// 按存盘顺序给菜单中同名、同连接方式的电脑编号。历史档案直接沿用已有数组顺序。
+    func computerDisplayName(for profileID: String?) -> String? {
+        guard let index = firstIndex(where: { $0.id == profileID }) else { return nil }
+        let profile = self[index]
+        let method = HostSwitchConnectionMethod.forHostSwitch(profile: profile)
+        let ordinal = self[..<index].lazy.filter {
+            $0.displayName == profile.displayName && HostSwitchConnectionMethod.forHostSwitch(profile: $0) == method
+        }.count + 1
+        return ordinal == 1 ? profile.displayName : "\(profile.displayName) (\(ordinal))"
+    }
+}
+
 struct ConnectionProfileSettingsItem: Identifiable, Equatable {
     let profile: ConnectionProfile
     let isCurrent: Bool
+    let displayName: String
 
     var id: String { profile.id }
     var canSwitch: Bool { !isCurrent }
@@ -525,7 +543,13 @@ struct ConnectionProfileSettingsModel: Equatable {
                 if lhsDate != rhsDate { return lhsDate > rhsDate }
                 return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
             }
-            .map { ConnectionProfileSettingsItem(profile: $0, isCurrent: $0.id == activeProfileID) }
+            .map { profile in
+                ConnectionProfileSettingsItem(
+                    profile: profile,
+                    isCurrent: profile.id == activeProfileID,
+                    displayName: profiles.computerDisplayName(for: profile)
+                )
+            }
         current = items.first(where: \.isCurrent)
         others = items.filter { !$0.isCurrent }
         // 设置概览展示所有已保存设备；当前仍只有一个激活连接。
@@ -582,31 +606,22 @@ struct ConnectionTransferLink: Equatable {
 /// 这里只保存目标和文案，不持有删除闭包，确保第一次点击按钮只会进入确认态。
 struct ConnectionCredentialRemovalConfirmation: Identifiable, Equatable {
     enum Target: Equatable {
-        case current(profileID: String?)
+        case current(profileID: String)
         case savedProfile(profileID: String)
     }
 
     let target: Target
-    let displayName: String?
+    let displayName: String
 
-    static func forgettingCurrent(_ profile: ConnectionProfile?) -> Self {
-        Self(
-            target: .current(profileID: profile?.id),
-            displayName: profile?.displayName
-        )
-    }
-
-    static func deletingSavedProfile(_ profile: ConnectionProfile) -> Self {
-        Self(
-            target: .savedProfile(profileID: profile.id),
-            displayName: profile.displayName
-        )
+    init(item: ConnectionProfileSettingsItem) {
+        target = item.isCurrent ? .current(profileID: item.id) : .savedProfile(profileID: item.id)
+        displayName = item.displayName
     }
 
     var id: String {
         switch target {
         case .current(let profileID):
-            return "forget-current:\(profileID ?? "legacy")"
+            return "forget-current:\(profileID)"
         case .savedProfile(let profileID):
             return "delete-profile:\(profileID)"
         }
@@ -617,18 +632,16 @@ struct ConnectionCredentialRemovalConfirmation: Identifiable, Equatable {
         case .current:
             return L10n.text("ui.forgot_your_current_mac")
         case .savedProfile:
-            return L10n.format("ui.delete_value_c193903e", displayName ?? L10n.text("ui.this_mac"))
+            return L10n.format("ui.delete_value_c193903e", displayName)
         }
     }
 
     var message: String {
         switch target {
         case .current:
-            let targetName = displayName.map { "“\($0)”" } ?? L10n.text("ui.current_mac")
-            return L10n.format("ui.this_will_delete_value_s_access_code_from", targetName)
+            return L10n.format("ui.this_will_delete_value_s_access_code_from", "“\(displayName)”")
         case .savedProfile:
-            let targetName = displayName ?? L10n.text("ui.this_mac")
-            return L10n.format("ui.this_will_delete_value_s_connection_profile_and", targetName)
+            return L10n.format("ui.this_will_delete_value_s_connection_profile_and", displayName)
         }
     }
 
@@ -652,6 +665,7 @@ enum ConnectionProfileError: LocalizedError, Equatable {
     case preparedContextConsumed
     case preparedContextMismatch
     case cannotDeleteCurrent
+    case currentProfileChanged
     case operationInProgress
     case invalidDisplayName
     case displayNameTooLong(maximum: Int)
@@ -676,6 +690,8 @@ enum ConnectionProfileError: LocalizedError, Equatable {
             return L10n.text("ui.prepared_connection_mismatch")
         case .cannotDeleteCurrent:
             return L10n.text("ui.please_switch_to_another_mac_before_deleting_this")
+        case .currentProfileChanged:
+            return L10n.text("ui.the_current_mac_has_changed_please_try_again")
         case .operationInProgress:
             return L10n.text("ui.another_mac_connection_operation_is_still_in_progress")
         case .invalidDisplayName:
@@ -694,6 +710,7 @@ enum ConnectionProfileError: LocalizedError, Equatable {
             .preparedContextConsumed,
             .preparedContextMismatch,
             .cannotDeleteCurrent,
+            .currentProfileChanged,
             .operationInProgress,
             .invalidDisplayName,
         ].compactMap(\.errorDescription)
@@ -713,6 +730,12 @@ enum ConnectionProfileError: LocalizedError, Equatable {
                 message.count > parts[0].count + parts[1].count
         }
     }
+}
+
+/// 系统链接先验证安装身份，再通知切换界面目标是谁。预热和提交只接受解析后的档案目标。
+enum ConnectionProfileSelection {
+    case specified(PreparedConnectionProfileTarget)
+    case pairingLink(newProfileID: String, didResolve: (_ profileID: String, _ name: String?) -> Void)
 }
 
 enum PreparedConnectionProfileTarget: Equatable {
