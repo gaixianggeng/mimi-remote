@@ -3,6 +3,69 @@ import XCTest
 
 @MainActor
 final class ConversationMessageDeliveryUncertaintyTests: XCTestCase {
+    func testListReadTimeoutPreservesPendingImageMessageUntilAcknowledgement() async throws {
+        let project = makeProject(id: "list-timeout-project")
+        let workspace = AgentWorkspace(project: project)
+        let session = makeSession(
+            id: "list-timeout-thread", projectID: project.id, title: "Test conversation",
+            status: "running", source: "codex"
+        )
+        let listError = CodexAppServerConnectionError.outcomeUnknown(
+            method: "thread/list", id: .int(20), cause: L10n.text("ui.request_timed_out_after_sending")
+        )
+        let appStore = makeIsolatedAppStore()
+        appStore.token = "test-token"
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [session], messagesResult: [],
+            workspaceSessionsError: [workspace.id: listError],
+            resolveResults: [workspace.path: .success(workspace)]
+        )
+        let conversationStore = ConversationStore()
+        let socket = MockWebSocketClient()
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: conversationStore,
+            logStore: LogStore(),
+            recentWorkspaceStore: makeRecentWorkspaceStore(workspaces: [workspace], endpoint: appStore.endpoint),
+            clientFactory: { client },
+            webSocketFactory: { socket }
+        )
+
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(session)
+        await store.selectSession(session)
+        socket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: store)
+        let payload = CodexAppServerTurnPayload(input: [
+            .text("Check this image"), .image(url: "data:image/png;base64,AA==", detail: .high)
+        ])
+        let sent = await store.sendTurn(payload)
+        XCTAssertTrue(sent)
+        try await waitForSentTurnCount(1, socket: socket)
+        let clientMessageID = try XCTUnwrap(socket.sentTurns.first?.clientMessageID)
+        XCTAssertNil(store.errorPresentation)
+        let workspaceRequestCount = client.requestedWorkspaceIDs.filter { $0 == workspace.id }.count
+
+        await store.refreshAll(autoAttach: false)
+
+        XCTAssertGreaterThan(client.requestedWorkspaceIDs.filter { $0 == workspace.id }.count, workspaceRequestCount)
+        XCTAssertEqual(store.errorPresentation?.message, L10n.text("ui.error_session_list_unavailable"))
+        XCTAssertEqual(store.errorPresentation?.technicalDetail, listError.localizedDescription)
+        XCTAssertEqual(store.webSocketStatus, .connected)
+        let pending = try XCTUnwrap(conversationStore.messages(for: session.id).first { $0.clientMessageID == clientMessageID })
+        XCTAssertEqual(pending.sendStatus, .sending)
+        XCTAssertEqual(pending.turnPayload?.input, payload.input)
+
+        socket.onTurnSendOutcome?(clientMessageID, .accepted(turnID: "list-timeout-accepted-turn"))
+        let updated = try await waitForConversationMessages(in: conversationStore, sessionID: session.id) { messages in
+            messages.contains { $0.clientMessageID == clientMessageID && $0.sendStatus == .sent }
+        }
+        let accepted = try XCTUnwrap(updated.first { $0.clientMessageID == clientMessageID })
+        XCTAssertEqual(accepted.turnID, "list-timeout-accepted-turn")
+        XCTAssertEqual(accepted.turnPayload?.input, payload.input)
+        XCTAssertEqual(socket.sentTurns.count, 1)
+    }
+
     func testDisconnectMarksDirectAndGuidedMessagesUncertainButKeepsQueuedMessage() {
         let store = ConversationStore()
         store.appendLocalUser("direct", sessionID: "thread", clientMessageID: "direct", sendStatus: .sending)

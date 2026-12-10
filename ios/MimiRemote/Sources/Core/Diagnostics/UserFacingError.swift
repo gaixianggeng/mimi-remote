@@ -15,6 +15,7 @@ enum UserFacingErrorCategory: String, Equatable, Sendable {
     /// 链路断开且已经在自动重连：这是进行中的状态，不是需要用户处理的错误。
     case reconnecting
     case timedOut
+    case sessionListUnavailable
     case authenticationExpired
     case permissionDenied
     /// 电脑端版本过旧或当前通道不支持这项操作。
@@ -209,6 +210,8 @@ extension UserFacingError {
             return L10n.text("ui.error_reconnecting")
         case .timedOut:
             return L10n.text("ui.error_timed_out")
+        case .sessionListUnavailable:
+            return L10n.text("ui.error_session_list_unavailable")
         case .authenticationExpired:
             return ConnectionTerminationStatus.credentialsInvalid.message
         case .permissionDenied:
@@ -288,6 +291,8 @@ extension UserFacingError {
                 return .connectionLost
             case .duplicateRequestID:
                 return .unknown
+            case .timeout("thread/list", _), .outcomeUnknown("thread/list", _, _):
+                return .sessionListUnavailable
             case .timeout:
                 return .timedOut
             case .outcomeUnknown:
