@@ -85,6 +85,9 @@ func (c *runtimeStatusSnapshotCache) preflightAccounts() map[string]string {
 			accounts[s.ID] = "upstream_unavailable"
 		case s.State == runtimeStateSignedOut:
 			accounts[s.ID] = "signed_out"
+		case s.ID == "codex" && s.State == runtimeStateAvailable && s.AuthMode == "api_key" &&
+			s.Reason == setup.PreflightCodexAPIKeyUnverified:
+			accounts[s.ID] = setup.PreflightCodexAPIKeyUnverified
 		case s.State == runtimeStateConnected || s.State == runtimeStateAvailable && (s.ID == "deepseek" && s.Reason == "ready" || s.ID == "agy" && (s.Reason == "" || s.Reason == "quota_refresh_in_progress")):
 			accounts[s.ID] = "connected"
 		case s.ID == "deepseek" && s.Reason == "models_unavailable":
