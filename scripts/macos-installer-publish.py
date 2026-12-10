@@ -146,31 +146,49 @@ class DmgPublication:
         if not exists_as_file(source_dmg) or not exists_as_file(source_sha):
             raise ValueError(f"暂存目录缺少 DMG 或 SHA：{source}。")
 
+        interruptions = []
+        original_handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+
+        def remember_interrupt(signum, _frame):
+            if not interruptions:
+                interruptions.append(signum)
+
+        def check_interrupt():
+            if interruptions:
+                raise PublishInterrupted(interruptions[0])
+
         try:
             self.prepare(source_dmg, source_sha)
+            # 替换正式 DMG 前就改为记录信号，避免补偿时被新的异步异常打断。
+            # 复制暂存文件期间仍可立即中断。
+            for signum in original_handlers:
+                signal.signal(signum, remember_interrupt)
+            check_interrupt()
             os.replace(self.new_dmg, self.dmg)
             sync_dir(self.dmg.parent)
             sync_dir(self.journal)
+            check_interrupt()
             # 两个固定文件名各自原子替换。SHA 替换是提交边界，读者必须核对摘要并在不匹配时重试。
             os.replace(self.new_sha, self.sha)
             sync_dir(self.dmg.parent)
             sync_dir(self.journal)
-        except BaseException:
+        except BaseException as exc:
             try:
-                # 二次 INT/TERM 留到补偿之后处理。强制终止则由下一次持锁发布恢复。
-                blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
-                try:
-                    self.recover()
-                finally:
-                    signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
-            except (OSError, ValueError) as exc:
-                print(f"DMG 恢复失败（{exc}），恢复目录：{self.journal}。", file=sys.stderr)
+                self.recover()
+            except (OSError, ValueError) as recovery_error:
+                print(f"DMG 恢复失败（{recovery_error}），恢复目录：{self.journal}。", file=sys.stderr)
+            if not isinstance(exc, KeyboardInterrupt):
+                check_interrupt()
             raise
-
-        try:
-            self.recover()
-        except (OSError, ValueError) as exc:
-            print(f"警告：DMG 和 SHA 已提交，清理恢复目录 {self.journal} 失败：{exc}。", file=sys.stderr)
+        else:
+            try:
+                self.recover()
+            except (OSError, ValueError) as exc:
+                print(f"警告：DMG 和 SHA 已提交，清理恢复目录 {self.journal} 失败：{exc}。", file=sys.stderr)
+        finally:
+            for signum, handler in original_handlers.items():
+                signal.signal(signum, handler)
+        check_interrupt()
 
 
 def swap_dirs(source, target):

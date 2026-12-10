@@ -639,16 +639,39 @@ main = runpy.run_path(sys.argv[0])["main"]
 replace = os.replace
 rmtree = shutil.rmtree
 flock = fcntl.flock
+publish_code = main.__globals__["DmgPublication"].publish.__code__
+recovery_trigger = main.__globals__["PublishInterrupted"] if step == "two_signals" else OSError
+rollback_started = False
 
 
 def replace_with_fault(src, dst):
-    if step == "sha_replace" and Path(src).name == "new.sha256":
+    artifact = Path(src).name
+    if step in ("sha_replace", "signal_during_io_recovery") and artifact == "new.sha256":
         raise OSError("injected sha_replace failure")
     replace(src, dst)
-    if Path(src).name == "new.dmg" and step in ("SIGINT", "SIGTERM", "SIGKILL"):
-        os.kill(os.getpid(), getattr(signal, step))
-    if Path(src).name == "new.sha256" and step == "SIGKILL_after_sha":
-        os.kill(os.getpid(), signal.SIGKILL)
+    if artifact == "new.dmg":
+        if step in ("SIGINT", "SIGTERM", "SIGKILL"):
+            os.kill(os.getpid(), getattr(signal, step))
+        elif step == "two_signals":
+            os.kill(os.getpid(), signal.SIGTERM)
+        elif step == "keyboard_interrupt":
+            raise KeyboardInterrupt()
+    if artifact == "new.sha256" and step in ("SIGKILL_after_sha", "SIGTERM_after_sha"):
+        os.kill(os.getpid(), getattr(signal, step.split("_", 1)[0]))
+
+
+def interrupt_when_recovery_starts(frame, event, args):
+    global rollback_started
+    if frame.f_code is not publish_code:
+        return None
+    if event == "exception" and isinstance(args[1], recovery_trigger):
+        rollback_started = True
+    elif event == "line" and rollback_started:
+        # 在这条指令边界同步调用已安装的处理器，不依赖 Python 何时派发信号。
+        sys.settrace(None)
+        signal.getsignal(signal.SIGINT)(signal.SIGINT, frame)
+        print("sent recovery interrupt", flush=True)
+    return interrupt_when_recovery_starts
 
 
 def fail_swap(src, dst):
@@ -676,6 +699,8 @@ def controlled_lock(fd, flags):
 
 
 os.replace = replace_with_fault
+if step in ("two_signals", "signal_during_io_recovery"):
+    sys.settrace(interrupt_when_recovery_starts)
 if step == "before_app_swap":
     main.__globals__["swap_dirs"] = fail_swap
 if step == "signal_after_app_swap":
@@ -705,18 +730,26 @@ def run(step, mode, target, source, status):
 
 
 def assert_old_pair():
-    assert dmg.read_text() == "old-dmg\n"
-    assert sha.read_text() == "old-sha  Mimi-Remote-Mac.dmg\n"
+    assert dmg.read_text() == "old-dmg\n", "未恢复上一版 DMG"
+    assert sha.read_text() == "old-sha  Mimi-Remote-Mac.dmg\n", "未保留上一版 SHA"
     assert (output / "keep-me.txt").read_text() == "keep-existing-user-file\n"
     assert not journal.exists()
 
 
-for fault, status in (("sha_replace", 1), ("SIGINT", 130), ("SIGTERM", 143)):
+for fault, status in (("sha_replace", 1), ("SIGINT", 130), ("SIGTERM", 143), ("keyboard_interrupt", 130)):
     run(fault, "dmg", output, stage_dmg, status)
     assert_old_pair()
     fresh_out = root / ("fresh-out-" + fault)
     run(fault, "dmg", fresh_out, stage_dmg, status)
     assert not list(fresh_out.iterdir())
+
+for fault, status in (("two_signals", 143), ("signal_during_io_recovery", 130)):
+    result = subprocess.run(command(fault, "dmg", output, stage_dmg), capture_output=True, text=True, timeout=15)
+    assert_old_pair()
+    assert result.returncode == status and "sent recovery interrupt" in result.stdout, result
+    fresh_out = root / ("fresh-out-" + fault)
+    result = run(fault, "dmg", fresh_out, stage_dmg, status)
+    assert "sent recovery interrupt" in result.stdout and not list(fresh_out.iterdir())
 
 # SIGKILL 无法捕获，下一次发布必须先恢复旧 DMG，随后允许重新提交。
 run("SIGKILL", "dmg", output, stage_dmg, -signal.SIGKILL)
@@ -739,6 +772,12 @@ run("sha_replace", "dmg", output, stage_dmg, 1)
 assert dmg.read_text() == "new-dmg-v2\n"
 assert sha.read_text() == "deadbeef  Mimi-Remote-Mac.dmg\n"
 assert not journal.exists()
+
+fresh_out = root / "fresh-out-SIGTERM-after-sha"
+run("SIGTERM_after_sha", "dmg", fresh_out, stage_dmg, 143)
+assert (fresh_out / dmg.name).read_bytes() == (stage_dmg / dmg.name).read_bytes()
+assert (fresh_out / sha.name).read_bytes() == (stage_dmg / sha.name).read_bytes()
+assert not (fresh_out / journal.name).exists()
 
 source_app = stage_app / app.name
 source_app.chmod(0o755)
