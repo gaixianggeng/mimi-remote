@@ -61,7 +61,7 @@ self_test() (
 [ "$TAILSCALE_BE_CLI" = true ] && [ "$#" = 2 ] && [ "$1" = ip ] && [ "$2" = -4 ] || exit 1
 case "${0##*/}" in
   tailscale) echo 100.64.0.1 ;;
-  *) printf '%s\n' "${STUB_IP:-100.64.0.2}" ;;
+  *) printf '%s\n' "$STUB_IP" ;;
 esac
 STUB
   cp "$root/bin/tailscale" "$MIMI_TAILSCALE_BUNDLE_BIN"
@@ -70,7 +70,7 @@ STUB
     echo "PATH Tailscale CLI assertion failed" >&2
     exit 1
   }
-  [[ "$(PATH="$root/empty" tailscale_ipv4)" == 100.64.0.2 ]] || {
+  [[ "$(PATH="$root/empty" STUB_IP=100.64.0.2 tailscale_ipv4)" == 100.64.0.2 ]] || {
     echo "bundle Tailscale CLI assertion failed" >&2
     exit 1
   }
