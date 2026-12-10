@@ -671,13 +671,17 @@ extension SessionStore {
         func isCurrent() -> Bool {
             !Task.isCancelled && probeScope == ConnectionProbeScope(appStore)
         }
-        var hostDidRespond = false
-        defer {
-            if hostDidRespond,
-               probeScope == ConnectionProbeScope(appStore) {
-                // 连接刚被证明可用：立即补会话库，节流仍由 IfStale 负责。
-                Task { @MainActor [weak self] in await self?.refreshSessionLibraryIndexIfStale() }
+        var didObserveHost = false
+        func finish(_ outcome: ConnectionFirstLoadOutcome) -> ConnectionFirstLoadOutcome {
+            guard isCurrent() else { return .cancelled }
+            if didObserveHost, outcome != .cancelled {
+                // 已收到目录且本轮未取消时才补会话库，节流仍由 IfStale 负责。
+                Task { @MainActor [weak self] in
+                    guard let self, probeScope == ConnectionProbeScope(appStore) else { return }
+                    await refreshSessionLibraryIndexIfStale()
+                }
             }
+            return outcome
         }
         let requestedSelectionLease = currentSelectionLease()
         let requestedProjectID = requestedSelectionLease.projectID
@@ -688,12 +692,10 @@ extension SessionStore {
         var requestToken: Int?
         var requestProjectID: String?
         var activeWorkspace: AgentWorkspace?
-        var didObserveHost = false
         let hostRequestStartedAt = sessionListNow()
         do {
             let fetchedProjects = try await workspaceHostClientFactory().projects()
             guard isCurrent() else { return .cancelled }
-            hostDidRespond = true
             scheduleInitialSessionLibraryGateTimeout(profileID: hostScope.profileID)
             didObserveHost = true
             recordCarStatusHostObservation(at: sessionListNow())
@@ -768,7 +770,7 @@ extension SessionStore {
                     setErrorMessage(nil)
                 }
                 await reconcilePersistedQueuedTurns()
-                return isCurrent() ? settledConnectionFirstLoadOutcome : .cancelled
+                return finish(settledConnectionFirstLoadOutcome)
             }
 
             requestProjectID = projectID
@@ -789,7 +791,7 @@ extension SessionStore {
                     setStatusMessage(L10n.text("ui.the_workspace_has_expired_please_reopen_it"))
                     setErrorMessage(nil)
                 }
-                return settledConnectionFirstLoadOutcome
+                return finish(settledConnectionFirstLoadOutcome)
             }
             let runtimeProvider = try await preparedRuntime
             guard isCurrent(), !preparesRuntime || (probeScope.canVerify(appStore) && !isAppInBackground) else {
@@ -853,7 +855,7 @@ extension SessionStore {
                 return .cancelled
             }
             if terminateConnectionIfCredentialsInvalid(error) {
-                return .failed
+                return finish(.failed)
             }
             if !didObserveHost {
                 if Self.carStatusHostDidRespond(to: error) {
@@ -870,13 +872,13 @@ extension SessionStore {
                     workspace: activeWorkspace,
                     error: error,
                     reportForeground: isSelectionLeaseCurrent(foregroundLease),
-                    canApplyAfterAvailabilityCheck: { probeScope == ConnectionProbeScope(appStore) }
+                    canApplyAfterAvailabilityCheck: isCurrent
                 )
             } else if isSelectionLeaseCurrent(foregroundLease) {
                 setErrorMessage(for: error, origin: .connectionProbe)
             }
         }
-        return isCurrent() ? settledConnectionFirstLoadOutcome : .cancelled
+        return finish(settledConnectionFirstLoadOutcome)
     }
 
     private var settledConnectionFirstLoadOutcome: ConnectionFirstLoadOutcome {

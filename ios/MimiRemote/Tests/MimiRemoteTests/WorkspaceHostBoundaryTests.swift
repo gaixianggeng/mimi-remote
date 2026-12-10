@@ -48,10 +48,17 @@ final class WorkspaceHostBoundaryTests: XCTestCase {
         try await switchHost(appStore)
         let committedScope = appStore.activeHostScope
         let committedStatus = appStore.connectionStatus
+        let libraryRequest = expectation(description: "取消首屏后不会启动全局会话库遍历")
+        libraryRequest.isInverted = true
+        libraryRequest.assertForOverFulfill = false
         let client = MockSessionStoreClient(
             projects: [root],
             sessions: [],
-            workspaceSessionsError: [root.id: URLError(.cancelled)]
+            workspaceSessionsError: [root.id: URLError(.cancelled)],
+            controlledGlobalSessionsByRuntimeHandler: { _, _, _ in
+                libraryRequest.fulfill()
+                return SessionsPage(sessions: [])
+            }
         )
         let host = WorkspaceHostProbe(projects: [root])
         let store = SessionStore(
@@ -74,6 +81,8 @@ final class WorkspaceHostBoundaryTests: XCTestCase {
         XCTAssertEqual(appStore.activeHostScope, committedScope)
         XCTAssertEqual(appStore.connectionStatus, committedStatus)
         XCTAssertTrue(appStore.isConfigured)
+        await fulfillment(of: [libraryRequest], timeout: 0.75)
+        XCTAssertEqual(client.requestedWorkspaceIDs, [root.id])
     }
 
     func testCommittedConnectionRefreshDoesNotReportLoadedAfterHostReplacement() async throws {
@@ -188,6 +197,74 @@ final class WorkspaceHostBoundaryTests: XCTestCase {
         XCTAssertTrue(appStore.connectionStatus.isConnected)
         XCTAssertNil(appStore.lastError)
         XCTAssertNil(store.errorMessage)
+    }
+
+    func testCommittedConnectionCancellationDuringAvailabilityRecheckDoesNotPublishFailure() async throws {
+        let appStore = makeIsolatedAppStore()
+        try await switchHost(appStore)
+        let status = appStore.connectionStatus
+        let workspace = AgentWorkspace(project: root)
+        let availability = PreparedConnectionGate()
+        let client = MockSessionStoreClient(
+            projects: [root],
+            sessions: [],
+            workspaceSessionsError: [root.id: URLError(.timedOut)],
+            resolveWorkspaceHandler: { _ in
+                await availability.wait()
+                return workspace
+            }
+        )
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client },
+            sessionListSleep: { _ in }
+        )
+        _ = store.rememberWorkspace(workspace)
+        let refresh = Task { await store.refreshAfterConnectionCommitOutcome(maxWait: 0) }
+        await availability.waitUntilStarted()
+        refresh.cancel()
+        await availability.release()
+        let outcome = await refresh.value
+
+        XCTAssertEqual(outcome, .cancelled)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertNil(appStore.lastError)
+        XCTAssertEqual(appStore.connectionStatus, status)
+    }
+
+    func testCompletedFirstLoadKeepsLibraryRefreshAfterSuccessOrNetworkFailure() async throws {
+        for pageError in [nil, URLError(.timedOut)] {
+            let appStore = makeIsolatedAppStore()
+            try await switchHost(appStore)
+            let workspace = AgentWorkspace(project: root)
+            let libraryRequest = expectation(description: "目录已加载时仍会启动全局会话库遍历")
+            libraryRequest.assertForOverFulfill = false
+            let client = MockSessionStoreClient(
+                projects: [root],
+                sessions: [],
+                workspaceSessionsError: pageError.map { [root.id: $0] } ?? [:],
+                resolveWorkspaceHandler: { _ in workspace },
+                controlledGlobalSessionsByRuntimeHandler: { _, _, _ in
+                    libraryRequest.fulfill()
+                    return SessionsPage(sessions: [])
+                }
+            )
+            let store = SessionStore(
+                appStore: appStore,
+                conversationStore: ConversationStore(),
+                logStore: LogStore(),
+                clientFactory: { client },
+                sessionListSleep: { _ in }
+            )
+            _ = store.rememberWorkspace(workspace)
+
+            let outcome = await store.refreshAfterConnectionCommitOutcome(maxWait: 0)
+
+            XCTAssertEqual(outcome, pageError == nil ? .loaded : .failed)
+            await fulfillment(of: [libraryRequest], timeout: 3)
+        }
     }
 
     func testHostBoundaryClearsUnmountedComposerDeliveryOverride() {
