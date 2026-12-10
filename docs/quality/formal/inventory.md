@@ -111,7 +111,7 @@
 | iOS Live Activity 票据登记与档案换绑 | 签发或登记期间关闭开关或同档案重配后，旧操作仍向新主机登记或发布 `.ready`。已修复。 | `ios/MimiRemote/Sources/State/LiveActivityCoordinator.swift:issueAndRegister/registerStartTokenIfNeeded` |
 | Claude 冷启动与外部持有方 | 冷启动期间出现的桌面持有方被缓存为已知，本地查询启动后不再复核，可能同时写入。待处理。 | `bridges/claude-sdk/src/runtime/{manager,ownership,threadRuntime}.ts` |
 | Agy 外部写入冲突后的取消 | ACP 不响应取消且保持输出时，回合与租约没有超时结算。待处理。 | `bridges/agy-acp/src/runtime/threadRuntime.ts` 的外部写入失败路径 |
-| iOS 可重试错误的回合归属 | 带重试标记的错误可能清除当前回合的审批并标记失败，上游仍在运行。待处理。 | `ios/MimiRemote/Sources/State/EventReducer.swift`，`SessionStoreConnection.swift` |
+| iOS 自动重试错误的回合归属 | app-server 明确发送 `willRetry: true` 时显示非终态提示，保留当前回合与等待中的审批或输入。真实终态仍结算并通知。已修复。 | `ios/MimiRemote/Sources/Core/Models/AgentEvent.swift`，`ConversationDataFlowTests/testAppServerAutomaticRetryPreservesTurnAndPendingInteractionUntilTerminalError` |
 | 共享历史游标与修订后的历史 | 失败尝试结算后序号重排，续页可能跳过或重复一条。待处理。 | `bridges/appserver-kit/src/server/history.ts`，`bridges/agy-acp/src/agy/catalog.ts` |
 | Tailcat 临时配对节点取消后取回 | 调用方取消 `/pair` 或取消 `/status` 取回后丢失待取回标记或误重发 `/pair`。已修复。 | `internal/httpapi/tailcat_sidecar.go:Pair/reclaimTimedOutPair` |
 | 锁屏审批 pending 与 resolved 投递顺序 | 独立 goroutine 并发导致迟到 `pending` 在 `resolved` 之后送达。已修复。 | `internal/pushbridge/manager.go:PreparePending/PrepareResolve/fanoutResolved` |
