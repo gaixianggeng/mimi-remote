@@ -672,16 +672,20 @@ extension SessionStore {
             !Task.isCancelled && probeScope == ConnectionProbeScope(appStore)
         }
         var didObserveHost = false
+        var shouldRefreshSessionLibrary = false
         func finish(_ outcome: ConnectionFirstLoadOutcome) -> ConnectionFirstLoadOutcome {
             guard isCurrent() else { return .cancelled }
-            if didObserveHost, outcome != .cancelled {
-                // 已收到目录且本轮未取消时才补会话库，节流仍由 IfStale 负责。
+            shouldRefreshSessionLibrary = didObserveHost && outcome != .cancelled
+            return outcome
+        }
+        // 上面的结果先确认是否需要补会话库；等下方的首屏准备任务完成清理后才启动后台刷新。
+        defer {
+            if shouldRefreshSessionLibrary, isCurrent() {
                 Task { @MainActor [weak self] in
                     guard let self, probeScope == ConnectionProbeScope(appStore) else { return }
                     await refreshSessionLibraryIndexIfStale()
                 }
             }
-            return outcome
         }
         let requestedSelectionLease = currentSelectionLease()
         let requestedProjectID = requestedSelectionLease.projectID
