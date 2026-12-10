@@ -441,6 +441,10 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
             .slashCommands(cwd: cwd, sandboxMode: sandboxMode, forceReload: forceReload)
     }
 
+    func refreshRuntimeConfiguration() async throws {
+        try await bundle.refreshConfiguration()
+    }
+
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
         if let native = bundle.nativeClient(for: runtimeProvider) {
             guard try await bundle.nativeHarnessConfigured() else { return false }

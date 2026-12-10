@@ -563,6 +563,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     let messagesError: Error?
     var modelOptionsResult: [CodexAppServerModelOption]
     var modelOptionsError: Error?
+    var runtimeConfigurationRefreshHandler: (() async throws -> Void)?
     var runtimeChannelAvailability: [String: Bool]
     /// 各 Runtime 通道是否声明 thread/goal/*；默认与真实 agentd 一致，只有 Codex 声明（#791）。
     var runtimeThreadGoalSupport: [String: Bool] = ["codex": true]
@@ -859,6 +860,10 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
             return options
         }
         return try await modelOptions()
+    }
+
+    func refreshRuntimeConfiguration() async throws {
+        try await runtimeConfigurationRefreshHandler?()
     }
 
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {

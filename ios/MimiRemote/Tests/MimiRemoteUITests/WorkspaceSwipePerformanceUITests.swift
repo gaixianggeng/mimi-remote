@@ -573,6 +573,51 @@ final class WorkspaceSwipePerformanceUITests: XCTestCase {
         return metrics
     }
 
+    func testDeepSeekOnlyWorkspaceCanFilterAndCreateWithoutOpeningNewSessionForm() {
+        launchFixture(
+            mode: "single", pageState: "cold", pageDelayMs: 0,
+            extraArguments: ["--debug-perf-deepseek-only"]
+        )
+        let create = descendant(identifier: "workspace.sessions.newSession")
+        let ready = NSPredicate { candidate, _ in
+            guard let button = candidate as? XCUIElement else { return false }
+            return button.exists && button.isEnabled && (button.value as? String)?.contains("DeepSeek") == true
+        }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: ready, object: create)], timeout: 10), .completed)
+
+        let runtime = descendant(identifier: "workspace.sessions.runtime.deepseek")
+        if !runtime.exists {
+            descendant(identifier: "workspace.sessions.runtimePicker").tap()
+        }
+        XCTAssertTrue(runtime.waitForExistence(timeout: 10))
+        runtime.tap()
+        create.tap()
+        XCTAssertTrue(descendant(identifier: "composer.textInput").waitForExistence(timeout: 10))
+    }
+
+    func testDeepSeekOnlyNewSessionFormCanCreateWithoutOpeningWorkspace() {
+        app = XCUIApplication()
+        app.launchArguments = [
+            "--debug-seed-perf-workspace-ui", "--debug-seed-store-ui", "--debug-perf-deepseek-only", "--debug-open-sessions",
+            "-workspace.enabledRuntimes", "codex,claude,agy,deepseek",
+            "-workspace.preferredRuntime", "codex",
+            "-app.language", "en",
+        ]
+        app.launch()
+        let openForm = descendant(identifier: "sessions.newSession")
+        XCTAssertTrue(openForm.waitForExistence(timeout: 10))
+        openForm.tap()
+        let runtime = descendant(identifier: "newSession.runtime")
+        XCTAssertTrue(runtime.waitForExistence(timeout: 10))
+        XCTAssertTrue(runtime.label.contains("DeepSeek"))
+        XCTAssertFalse(descendant(identifier: "newSession.runtimeUnavailable").exists)
+        let create = descendant(identifier: "newSession.create")
+        XCTAssertTrue(create.isEnabled)
+        create.tap()
+        XCTAssertTrue(create.waitForNonExistence(timeout: 10))
+        XCTAssertTrue(descendant(identifier: "composer.textInput").waitForExistence(timeout: 10))
+    }
+
     // MARK: - 辅助方法
 
     private func launchFixture(

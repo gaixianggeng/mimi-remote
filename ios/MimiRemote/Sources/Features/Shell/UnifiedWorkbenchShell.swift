@@ -1232,7 +1232,7 @@ struct UnifiedWorkbenchShell: View {
                     workspaceRuntimeSelection.resolvedBrowseScope(
                         preferredRuntime: preferredRuntime,
                         defaultShowAllRuntimes: defaultShowAllWorkspaceRuntimes,
-                        availableRuntimeProviders: sessionStore.availableRuntimeProviders,
+                        availableRuntimeProviders: sessionStore.confirmedRuntimeProviders,
                         enabledRuntimes: enabledSet
                     )
                 },

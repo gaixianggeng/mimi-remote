@@ -8,12 +8,17 @@ enum RuntimeCapabilityField: Hashable {
 }
 
 struct RuntimeCapabilityProbeHistory {
+    private(set) var hostScope: HostScope?
     private var latestRevision: UInt64 = 0
     private var retiredThrough: UInt64 = 0
     private var lastKnownByProvider: [String: [RuntimeCapabilityField: UInt64]] = [:]
     private var lastDiagnosticsRevision: UInt64 = 0
 
-    mutating func begin() -> UInt64 {
+    mutating func begin(in hostScope: HostScope) -> UInt64 {
+        if self.hostScope != hostScope {
+            retire()
+            self.hostScope = hostScope
+        }
         latestRevision += 1
         return latestRevision
     }
@@ -36,6 +41,10 @@ struct RuntimeCapabilityProbeHistory {
 
     func isLatestAvailability(_ revision: UInt64, for provider: String) -> Bool {
         lastKnownByProvider[provider]?[.availability] == revision
+    }
+
+    func hasAvailability(for provider: String, since revision: UInt64) -> Bool {
+        (lastKnownByProvider[provider]?[.availability] ?? 0) >= revision
     }
 
     mutating func acceptDiagnostics(_ revision: UInt64) -> Bool {
@@ -62,7 +71,7 @@ extension SessionStore {
         RuntimeFeatureSupport.supportsTurnSteer(for: runtimeProvider ?? "codex", declaredBy: turnSteerRuntimeProviders)
     }
 
-    private struct RuntimeCapabilityProbe {
+    fileprivate struct RuntimeCapabilityProbe {
         let hostScope: HostScope
         let revision: UInt64
     }
@@ -73,6 +82,73 @@ extension SessionStore {
         case completedAllObserved
     }
 
+    enum RuntimeAvailabilityCheck {
+        case cancelledOrStale
+        case failed
+        case checked(Observation)
+
+        struct Observation {
+            fileprivate let probe: RuntimeCapabilityProbe
+        }
+    }
+
+    var confirmedRuntimeProviders: Set<String> {
+        guard runtimeCapabilityProbeHistory.hostScope == appStore.activeHostScope,
+              !isAppInBackground, !appStore.isCredentialMemorySuspended else { return [] }
+        return availableRuntimeProviders.filter { runtimeCapabilityProbeHistory.hasAvailability(for: $0, since: 1) }
+    }
+
+    func runtimeAvailability(since observation: RuntimeAvailabilityCheck.Observation) -> [String: Bool] {
+        let probe = observation.probe
+        guard isCurrentRuntimeCapabilityProbe(probe) else { return [:] }
+        return RuntimeFeatureSupport.runtimeProviders.reduce(into: [:]) { availability, provider in
+            guard runtimeCapabilityProbeHistory.hasAvailability(for: provider, since: probe.revision) else { return }
+            availability[provider] = availableRuntimeProviders.contains(provider)
+        }
+    }
+
+    func checkRuntimeAvailability(
+        expectedHostScope: HostScope,
+        now: Date
+    ) async -> RuntimeAvailabilityCheck {
+        guard !Task.isCancelled, appStore.activeHostScope == expectedHostScope else { return .cancelledOrStale }
+        let preflight = beginRuntimeCapabilityProbe(hostScope: expectedHostScope)
+        guard isCurrentRuntimeCapabilityProbe(preflight) else { return .cancelledOrStale }
+        guard let client = try? clientFactory() else { return .failed }
+        do {
+            try await client.refreshRuntimeConfiguration()
+        } catch {
+            return isCurrentRuntimeCapabilityProbe(preflight) ? .failed : .cancelledOrStale
+        }
+        guard isCurrentRuntimeCapabilityProbe(preflight) else { return .cancelledOrStale }
+        // After the configuration read, supersede probes that started from the earlier snapshot.
+        let probe = beginRuntimeCapabilityProbe(hostScope: expectedHostScope)
+        let outcome = await observeAndPublishRuntimeCapabilities(using: client, probe: probe, now: now)
+        switch outcome {
+        case .cancelledOrStale:
+            return .cancelledOrStale
+        case .completedAllObserved:
+            RuntimeChannelCapabilityRefreshCache.cache(for: self)
+                .recordSuccess(hostScope: expectedHostScope, at: now, freshConfiguration: true)
+            return .checked(.init(probe: probe))
+        case .completedWithErrors:
+            return .checked(.init(probe: probe))
+        }
+    }
+
+    func refreshWorkspaceRuntimeAvailability(expectedHostScope: HostScope, now: Date) async {
+        if RuntimeChannelCapabilityRefreshCache.cache(for: self).isFresh(
+            for: expectedHostScope, ttl: Self.runtimeChannelCapabilityRefreshCooldown, now: now,
+            requiringFreshConfiguration: true
+        ), hasFreshNativeHarnessAvailability(for: expectedHostScope, at: now),
+           RuntimeFeatureSupport.runtimeProviders.allSatisfy({
+               runtimeCapabilityProbeHistory.hasAvailability(for: $0, since: 1)
+           }) {
+            return
+        }
+        _ = await checkRuntimeAvailability(expectedHostScope: expectedHostScope, now: now)
+    }
+
     /// 聚合刷新与单通道重试共用同一套判定。未知探测不覆盖已知结果。
     func refreshRuntimeChannelCapabilities(
         using client: any SessionStoreAPIClient,
@@ -80,6 +156,14 @@ extension SessionStore {
         now: Date
     ) async -> RuntimeChannelCapabilityProbeOutcome {
         let probe = beginRuntimeCapabilityProbe(hostScope: hostScope)
+        return await observeAndPublishRuntimeCapabilities(using: client, probe: probe, now: now)
+    }
+
+    private func observeAndPublishRuntimeCapabilities(
+        using client: any SessionStoreAPIClient,
+        probe: RuntimeCapabilityProbe,
+        now: Date
+    ) async -> RuntimeChannelCapabilityProbeOutcome {
         var observations: [String: [RuntimeCapabilityField: Bool]] = [:]
         var allObserved = !RuntimeFeatureSupport.runtimeProviders.isEmpty
         for provider in RuntimeFeatureSupport.runtimeProviders {
@@ -107,11 +191,15 @@ extension SessionStore {
     func retryRuntimeAvailability(_ runtimeProvider: String) async -> Bool {
         let provider = Self.normalizedRuntimeProvider(runtimeProvider)
         guard RuntimeFeatureSupport.runtimeProviders.contains(provider), !Task.isCancelled else { return false }
-        let probe = beginRuntimeCapabilityProbe(hostScope: appStore.activeHostScope)
+        let preflight = beginRuntimeCapabilityProbe(hostScope: appStore.activeHostScope)
         guard let client = try? clientFactory() else { return false }
-        let bundle = appStore.activeRuntimeBundle
-        _ = try? await bundle?.refreshConfiguration()
-        guard isCurrentRuntimeCapabilityProbe(probe) else { return false }
+        do {
+            try await client.refreshRuntimeConfiguration()
+        } catch {
+            return false
+        }
+        guard isCurrentRuntimeCapabilityProbe(preflight) else { return false }
+        let probe = beginRuntimeCapabilityProbe(hostScope: preflight.hostScope)
         let observation = await observeRuntimeCapabilities(provider, using: client, probe: probe)
         guard isCurrentRuntimeCapabilityProbe(probe), let available = observation[.availability] else { return false }
         let diagnostics = await client.runtimeChannelDiagnostics()
@@ -136,7 +224,7 @@ extension SessionStore {
     }
 
     private func beginRuntimeCapabilityProbe(hostScope: HostScope) -> RuntimeCapabilityProbe {
-        RuntimeCapabilityProbe(hostScope: hostScope, revision: runtimeCapabilityProbeHistory.begin())
+        RuntimeCapabilityProbe(hostScope: hostScope, revision: runtimeCapabilityProbeHistory.begin(in: hostScope))
     }
 
     private func isCurrentRuntimeCapabilityProbe(_ probe: RuntimeCapabilityProbe) -> Bool {
@@ -177,11 +265,15 @@ extension SessionStore {
             .steer: turnSteerRuntimeProviders,
         ]
         var nativeHarnessAvailability: Bool?
+        var didObserveAvailability = false
         for (provider, decisions) in observations {
             for (field, supported) in decisions
             where runtimeCapabilityProbeHistory.accept(probe.revision, for: field, provider: provider) {
-                if field == .availability, provider == Self.nativeHarnessRuntimeProvider {
-                    nativeHarnessAvailability = supported
+                if field == .availability {
+                    didObserveAvailability = true
+                    if provider == Self.nativeHarnessRuntimeProvider {
+                        nativeHarnessAvailability = supported
+                    }
                 }
                 if supported {
                     projections[field, default: []].insert(provider)
@@ -192,6 +284,9 @@ extension SessionStore {
         }
         if let providers = projections[.availability], availableRuntimeProviders != providers {
             availableRuntimeProviders = providers
+        } else if didObserveAvailability {
+            // A fresh observation can confirm a provider already present in the display fallback.
+            runtimeAvailabilityUpdateCount &+= 1
         }
         if let providers = projections[.goals], threadGoalRuntimeProviders != providers {
             threadGoalRuntimeProviders = providers
