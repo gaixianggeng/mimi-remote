@@ -35,34 +35,111 @@ extension SessionStore {
     /// 不像会话页面那样随页面开关——那样既收不到跨会话审批，退订还会关掉整条共享连接
     /// （中继规定一条移动连接只绑定一个 `$events` 生命周期）。
     ///
-    /// 幂等：宿主激活、切回前台、重连都可以安全重复调用。
-    func installNativeHarnessHostEvents() {
-        guard isNativeHarnessDirectoryEnabled else { return }
-        guard let client = appStore.nativeHarnessClientForActiveHost() else { return }
-        // 旧客户端异步退役前仍可能送达尾包；归属固定为安装时的宿主与代次。
+    /// 只有明确的当前宿主探测结果才续期。瞬时失败保留已打开的流，也不为过期结果新开流。
+    func recordNativeHarnessAvailability(_ available: Bool, at now: Date) {
         let hostScope = appStore.activeHostScope
+        nativeHarnessAvailabilityObservation = (hostScope, now)
+        if interruptedNativeHarnessProbeScope == hostScope {
+            interruptedNativeHarnessProbeScope = nil
+        }
+        if available {
+            restoreNativeHarnessHostEvents(now: now)
+        } else {
+            stopNativeHarnessHostEvents(onlyIfUnavailable: true)
+            stopNativeHarnessDirectory()
+        }
+    }
+
+    func hasFreshNativeHarnessAvailability(for hostScope: HostScope, at now: Date) -> Bool {
+        guard let observation = nativeHarnessAvailabilityObservation,
+              observation.hostScope == hostScope else { return false }
+        let age = now.timeIntervalSince(observation.observedAt)
+        return age >= 0 && age < Self.runtimeChannelCapabilityRefreshCooldown
+    }
+
+    /// 不阻塞历史与列表恢复。若上一次观察已过期，或首次探测被后台撤销，先确认通道仍启用。
+    func resumeNativeHarnessHostEvents() {
+        let hostScope = appStore.activeHostScope
+        let now = sessionListNow()
+        if hasFreshNativeHarnessAvailability(for: hostScope, at: now) {
+            restoreNativeHarnessHostEvents(now: now)
+            return
+        }
+        guard nativeHarnessRecovery == nil,
+              interruptedNativeHarnessProbeScope == hostScope
+                || nativeHarnessAvailabilityObservation?.hostScope == hostScope else { return }
+        let credentialGeneration = appStore.credentialLifecycleGeneration
+        let recoveryID = UUID()
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.nativeHarnessRecovery?.id == recoveryID { self.nativeHarnessRecovery = nil }
+            }
+            @MainActor func needsObservation() -> Bool {
+                !Task.isCancelled && self.nativeHarnessRecovery?.id == recoveryID
+                    && self.appStore.activeHostScope == hostScope
+                    && self.appStore.credentialLifecycleGeneration == credentialGeneration
+                    && !self.isAppInBackground && !self.isNetworkUnavailable
+                    && self.connectionTermination == nil && !self.appStore.requiresRePairing
+                    && !self.hasFreshNativeHarnessAvailability(for: hostScope, at: self.sessionListNow())
+            }
+            guard needsObservation() else { return }
+            await self.refreshAppServerModelOptions(
+                expectedHostScope: hostScope,
+                channelCapabilityCooldown: Self.runtimeChannelCapabilityRefreshCooldown,
+                now: self.sessionListNow()
+            )
+            // 通道探测的瞬时错误与工作区列表是否成功无关。沿用前台恢复的短退避，
+            // 后续只重探 Harness；明确启用或禁用都会结束本轮恢复。
+            for delay in [UInt64(300_000_000), 900_000_000] {
+                guard needsObservation() else { return }
+                await self.sessionListSleep(delay)
+                guard needsObservation() else { return }
+                _ = await self.retryRuntimeAvailability(Self.nativeHarnessRuntimeProvider)
+            }
+        }
+        nativeHarnessRecovery = (recoveryID, task)
+    }
+
+    func cancelNativeHarnessRecovery() {
+        nativeHarnessRecovery?.task.cancel()
+        nativeHarnessRecovery = nil
+    }
+
+    func restoreNativeHarnessHostEvents(now: Date) {
+        let hostScope = appStore.activeHostScope
+        guard isNativeHarnessDirectoryEnabled, hasFreshNativeHarnessAvailability(for: hostScope, at: now),
+              !isAppInBackground, !isNetworkUnavailable,
+              let client = appStore.nativeHarnessClientForActiveHost() else { return }
+        // 后台挂起会换掉 bundle，HostScope 仍相同。退役客户端的尾包也必须被隔离。
+        let currentOwner: @MainActor () -> SessionStore? = { [weak self, weak client] in
+            guard let self, let client, self.appStore.activeHostScope == hostScope,
+                  self.appStore.activeRuntimeBundle?.harness === client,
+                  self.nativeHarnessAvailabilityObservation?.hostScope == hostScope,
+                  self.isNativeHarnessDirectoryEnabled, !self.isAppInBackground else { return nil }
+            return self
+        }
         client.setHostInteractionSinks(
-            events: { [weak self] event in
-                guard let self, self.appStore.activeHostScope == hostScope else { return }
-                self.deliverNativeHostEvent(event, hostScope: hostScope)
+            events: { event in
+                guard let owner = currentOwner(),
+                      let sessionID = owner.metadata(for: event)?.sessionID else { return }
+                let lease = HostSessionLease(hostScope: hostScope, sessionID: sessionID)
+                Task { @MainActor in
+                    await currentOwner()?.applyRuntimeEvent(event, lease: lease) { currentOwner() != nil }
+                }
             },
-            changed: { [weak self] in
-                guard let self, self.appStore.activeHostScope == hostScope else { return }
-                self.objectWillChange.send()
-            },
-            rejected: { [weak self] sessionID, eventID, outcome, message in
-                guard let self, self.appStore.activeHostScope == hostScope else { return }
-                self.handleNativeInteractionRejected(
+            changed: { currentOwner()?.objectWillChange.send() },
+            rejected: { sessionID, eventID, outcome, message in
+                currentOwner()?.handleNativeInteractionRejected(
                     sessionID: sessionID,
                     eventID: eventID,
                     outcome: outcome,
                     message: message
                 )
             },
-            failed: { [weak self] message in
-                guard let self, self.appStore.activeHostScope == hostScope else { return }
+            failed: { message in
                 // 通道错误没有可信会话归属，只显示宿主错误，不解锁任何会话的待办。
-                self.setErrorMessage(message)
+                currentOwner()?.setErrorMessage(message)
             }
         )
         // 当前方法已经在 MainActor 上。直接启动使健康探测完成与宿主观察建立保持有序，
@@ -72,6 +149,11 @@ extension SessionStore {
 
     /// 宿主退役或通道变为不可用时停止观察。页面切换保留宿主级订阅。
     func stopNativeHarnessHostEvents(onlyIfUnavailable: Bool = false) {
+        guard !onlyIfUnavailable || !isNativeHarnessDirectoryEnabled else { return }
+        if !onlyIfUnavailable {
+            cancelNativeHarnessRecovery()
+            nativeHarnessAvailabilityObservation = nil
+        }
         guard let client = appStore.activeRuntimeBundle?.harness else { return }
         Task { @MainActor [weak self] in
             if onlyIfUnavailable,
@@ -111,19 +193,6 @@ extension SessionStore {
         }
         setErrorMessage(message)
         objectWillChange.send()
-    }
-
-    /// 把一条宿主级交互事件送进既有事件通道。
-    ///
-    /// 走 `applyRuntimeEvent` 而不是另建一条 UI 路径：会话归属由事件自己的 metadata 决定
-    /// （见 `HarnessInteractionProjection`），因此**无需**当前打开的是哪个会话，
-    /// 未打开的会话也能正确落到它自己的待办与时间线上。
-    private func deliverNativeHostEvent(_ event: AgentEvent, hostScope: HostScope) {
-        guard let sessionID = metadata(for: event)?.sessionID else { return }
-        let lease = HostSessionLease(hostScope: hostScope, sessionID: sessionID)
-        Task { @MainActor in
-            await self.applyRuntimeEvent(event, lease: lease)
-        }
     }
 
     /// 为一个工作区发起原生目录刷新。
