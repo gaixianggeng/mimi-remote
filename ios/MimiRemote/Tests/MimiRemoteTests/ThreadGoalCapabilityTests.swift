@@ -296,6 +296,61 @@ final class ThreadGoalCapabilityTests: XCTestCase {
         XCTAssertFalse(store.supportsThreadGoals(runtimeProvider: "claude"))
     }
 
+    func testGoalRefreshTimeoutShowsReadableFeedbackAndKeepsCurrentGoal() async {
+        let error = CodexAppServerConnectionError.timeout(method: "thread/goal/get", id: .int(21))
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: makeIsolatedAppStore(), client: client)
+        let goal = seedGoalTestSession("Current goal", in: store)
+        client.threadGoalHandler = { _ in throw error }
+
+        await store.refreshSelectedThreadGoal()
+
+        XCTAssertEqual(store.threadGoalErrorMessage, UserFacingError.message(for: .timedOut))
+        XCTAssertEqual(store.selectedThreadGoal, goal)
+        XCTAssertNil(store.errorPresentation)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
+
+    func testGoalUpdateWithUnconfirmedOutcomeShowsReadableFeedbackAndKeepsDiagnostics() async {
+        let error = CodexAppServerConnectionError.outcomeUnknown(
+            method: "thread/goal/set", id: .int(22), cause: "WebSocket connection closed"
+        )
+        let client = MockSessionStoreClient(
+            projects: [], sessions: [], threadGoalSetResults: ["shared-thread": .failure(error)]
+        )
+        let store = makeGoalTestStore(appStore: makeIsolatedAppStore(), client: client)
+        let goal = seedGoalTestSession("Current goal", in: store)
+
+        let updated = await store.setThreadGoal(
+            threadID: goal.threadID, objective: "Updated goal", status: nil, tokenBudget: nil
+        )
+
+        XCTAssertFalse(updated)
+        XCTAssertEqual(store.threadGoalErrorMessage, UserFacingError.message(for: .outcomeUnknown))
+        XCTAssertEqual(store.errorPresentation?.category, .outcomeUnknown)
+        XCTAssertEqual(store.errorPresentation?.technicalDetail, error.localizedDescription)
+        XCTAssertEqual(store.selectedThreadGoal, goal)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
+
+    func testGoalClearRejectionShowsReadableFeedbackAndKeepsDiagnostics() async {
+        let error = CodexAppServerConnectionError.appServer(CodexAppServerError(
+            code: -32602, message: "JSON-RPC rejected thread/goal/clear parameters", data: nil
+        ))
+        let client = MockSessionStoreClient(projects: [], sessions: [])
+        let store = makeGoalTestStore(appStore: makeIsolatedAppStore(), client: client)
+        let goal = seedGoalTestSession("Current goal", in: store)
+        client.clearThreadGoalHandler = { _ in throw error }
+
+        await store.clearSelectedThreadGoal()
+
+        XCTAssertEqual(store.threadGoalErrorMessage, UserFacingError.message(for: .rejected))
+        XCTAssertEqual(store.errorPresentation?.category, .rejected)
+        XCTAssertEqual(store.errorPresentation?.technicalDetail, error.localizedDescription)
+        XCTAssertEqual(store.selectedThreadGoal, goal)
+        XCTAssertFalse(store.isUpdatingThreadGoal)
+    }
+
     func testLateGoalRefreshAfterSwitchingBackPreservesNewGeneration() async throws {
         let firstGate = PreparedConnectionGate()
         let currentGate = PreparedConnectionGate()
