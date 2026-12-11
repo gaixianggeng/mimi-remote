@@ -1312,10 +1312,10 @@ extension SessionStore {
         } catch {
             guard !Task.isCancelled, appStore.activeHostScope == hostScope else { return false }
             if allowActiveWriterConflict {
-                // writer 冲突卡片没有详情入口，暂保留服务端原因原文，便于判断能否改为复制。
+                // 失败留在原会话卡片，沿用 App 的可读错误说明。
                 writerConflictForkErrorByLease[sourceConflictLease] = L10n.format(
                     "ui.duplicate_session_failed_value",
-                    error.localizedDescription
+                    UserFacingError(error).message
                 )
             } else {
                 reportOperationFailure(error) { L10n.format("ui.duplicate_session_failed_value", $0) }

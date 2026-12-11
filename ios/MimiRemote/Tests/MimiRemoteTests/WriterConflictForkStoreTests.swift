@@ -303,6 +303,24 @@ final class WriterConflictForkStoreTests: XCTestCase {
         XCTAssertTrue(fixture.client.requestedSessionForks.isEmpty)
     }
 
+    func testForkAvailabilityFailureShowsReadableErrorInline() async {
+        let fixture = makeFixture(
+            sourceStatus: "running",
+            historyError: AgentAPIError.server(status: 503, message: "JSON-RPC history unavailable")
+        )
+        fixture.store.setActiveWriterConflict(true, sessionID: fixture.source.id)
+
+        await fixture.store.prepareSelectedWriterConflictForkAvailability()
+
+        XCTAssertEqual(fixture.store.selectedWriterConflictForkAvailability, .failed)
+        XCTAssertEqual(
+            fixture.store.selectedWriterConflictForkErrorMessage,
+            L10n.format("ui.writer_conflict_fork_check_failed_value", L10n.text("ui.error_host_error"))
+        )
+        XCTAssertTrue(fixture.store.hasActiveWriterConflict(sessionID: fixture.source.id))
+        XCTAssertTrue(fixture.client.requestedSessionForks.isEmpty)
+    }
+
     func testRunningOrReadOnlySessionCannotBypassForkGuard() async {
         let running = makeFixture(sourceStatus: "running")
 
@@ -323,7 +341,7 @@ final class WriterConflictForkStoreTests: XCTestCase {
     }
 
     func testForkFailureStaysInlineAndConcurrentOperationIsRejected() async {
-        let failure = AgentAPIError.server(status: 409, message: "fork rejected")
+        let failure = AgentAPIError.server(status: 409, message: "JSON-RPC fork rejected")
         let fixture = makeFixture(
             sourceStatus: "history",
             forkResult: .failure(failure)
@@ -344,8 +362,9 @@ final class WriterConflictForkStoreTests: XCTestCase {
 
         XCTAssertFalse(duplicated)
         XCTAssertEqual(fixture.client.requestedSessionForks.count, 1)
-        XCTAssertTrue(
-            fixture.store.selectedWriterConflictForkErrorMessage?.contains("fork rejected") == true
+        XCTAssertEqual(
+            fixture.store.selectedWriterConflictForkErrorMessage,
+            L10n.format("ui.duplicate_session_failed_value", L10n.text("ui.error_rejected"))
         )
         XCTAssertTrue(fixture.store.hasActiveWriterConflict(sessionID: fixture.source.id))
         XCTAssertEqual(fixture.store.selectedSessionID, fixture.source.id)
@@ -1444,6 +1463,7 @@ final class WriterConflictForkStoreTests: XCTestCase {
     private func makeFixture(
         sourceStatus: String,
         historyPage: HistoryMessagesPage? = nil,
+        historyError: Error? = nil,
         forkResult: Result<AgentSession, Error>? = nil
     ) -> WriterConflictForkFixture {
         let project = makeProject(id: "proj-writer-fork")
@@ -1459,6 +1479,7 @@ final class WriterConflictForkStoreTests: XCTestCase {
             source: source,
             project: project,
             historyPage: historyPage,
+            historyError: historyError,
             forkResult: forkResult
         )
     }
@@ -1476,6 +1497,7 @@ final class WriterConflictForkStoreTests: XCTestCase {
         source: AgentSession,
         project: AgentProject,
         historyPage: HistoryMessagesPage?,
+        historyError: Error? = nil,
         forkResult: Result<AgentSession, Error>?
     ) -> WriterConflictForkFixture {
         let workspace = AgentWorkspace(project: project)
@@ -1493,7 +1515,8 @@ final class WriterConflictForkStoreTests: XCTestCase {
             sessions: [source],
             sessionForkResults: [sourceThreadID: forkResult ?? .success(forked)],
             historyPages: historyPage.map { [sourceThreadID: $0] } ?? [:],
-            resolveResults: [project.path: .success(workspace)]
+            resolveResults: [project.path: .success(workspace)],
+            messagesError: historyError
         )
         let appStore = makeIsolatedAppStore()
         let store = SessionStore(
