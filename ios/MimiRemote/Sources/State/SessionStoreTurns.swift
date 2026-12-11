@@ -1811,7 +1811,8 @@ extension SessionStore {
 
     func resumeFromForeground(
         failedTailcatPathGeneration: Int? = nil,
-        preparesForegroundRuntime: Bool = false
+        preparesForegroundRuntime: Bool = false,
+        resumesRemoteWork: Bool = true
     ) async {
 #if DEBUG
         guard !isDebugWorkbenchUISeedActive else {
@@ -1821,12 +1822,13 @@ extension SessionStore {
         guard !Task.isCancelled else { return }
         isAppInBackground = false
         notifyForegroundResumed()
+        // 不用常驻 timer：App 每次回前台同步清理已触发提醒，离线或未配置时也能保持本地状态准确。
+        reloadSessionReminders()
+        guard resumesRemoteWork else { return }
         defer {
             resumeMissingAssistantReplyBackfillIfNeeded()
             reconcileExternalLiveSyncForSelectedSession(triggerImmediateIfBusy: true)
         }
-        // 不用常驻 timer：App 每次回前台同步清理已触发提醒，离线或未配置时也能保持本地状态准确。
-        reloadSessionReminders()
         guard appStore.isConfigured else {
             return
         }
@@ -1963,37 +1965,5 @@ extension SessionStore {
         if didCancelQueue {
             setStatusMessage(L10n.text("ui.session_stopped"))
         }
-    }
-}
-
-/// 按 `SessionStore` 实例弱引用隔离的通道能力刷新 TTL 缓存（避免切回工作区 Tab 重复探测 config.channels）。
-@MainActor
-final class RuntimeChannelCapabilityRefreshCache {
-    private static let table = NSMapTable<SessionStore, RuntimeChannelCapabilityRefreshCache>.weakToStrongObjects()
-
-    private var lastSuccessHostScope: HostScope?
-    private var lastSuccessDate: Date?
-    private var lastSuccessHadFreshConfiguration = false
-
-    static func cache(for store: SessionStore) -> RuntimeChannelCapabilityRefreshCache {
-        if let existing = table.object(forKey: store) { return existing }
-        let created = RuntimeChannelCapabilityRefreshCache()
-        table.setObject(created, forKey: store)
-        return created
-    }
-
-    func isFresh(
-        for hostScope: HostScope, ttl: TimeInterval, now: Date, requiringFreshConfiguration: Bool = false
-    ) -> Bool {
-        guard ttl > 0, lastSuccessHostScope == hostScope, let lastSuccessDate else { return false }
-        guard !requiringFreshConfiguration || lastSuccessHadFreshConfiguration else { return false }
-        let elapsed = now.timeIntervalSince(lastSuccessDate)
-        return elapsed >= 0 && elapsed < ttl
-    }
-
-    func recordSuccess(hostScope: HostScope, at now: Date, freshConfiguration: Bool = false) {
-        lastSuccessHostScope = hostScope
-        lastSuccessDate = now
-        lastSuccessHadFreshConfiguration = freshConfiguration
     }
 }

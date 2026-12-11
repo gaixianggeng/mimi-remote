@@ -369,11 +369,11 @@ final class AppStore: ObservableObject {
         if debugLaunchConfiguration.restoreStoreScreenshotCredentials(token: &token, isCredentialMemorySuspended: &isCredentialMemorySuspended, connectionStatus: &connectionStatus, lastError: &lastError) { return }
 #endif
         try Task.checkCancellation()
-        let lifecycleGeneration = expectedLifecycleGeneration ?? credentialLifecycleGeneration
-        guard credentialLifecycleGeneration == lifecycleGeneration else { throw CancellationError() }
+        let scope = ForegroundCredentialRestoreScope(self, expectedLifecycleGeneration: expectedLifecycleGeneration)
+        guard scope.isCurrent(self) else { throw CancellationError() }
         let suspensionTask = credentialSuspensionTask
         await suspensionTask?.value
-        guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration else { throw CancellationError() }
+        guard !Task.isCancelled, scope.isCurrent(self) else { throw CancellationError() }
         credentialSuspensionTask = nil
         guard let profileID = activeConnectionProfileID,
               connectionProfiles.contains(where: { $0.id == profileID }) else {
@@ -383,8 +383,7 @@ final class AppStore: ObservableObject {
             }
             do {
                 let restoredLegacyToken = try await credentialVault.legacyToken()
-                guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration,
-                      connectionProfiles.isEmpty else {
+                guard !Task.isCancelled, scope.isCurrent(self), connectionProfiles.isEmpty else {
                     throw CancellationError()
                 }
                 let trimmedLegacy = restoredLegacyToken.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -395,11 +394,11 @@ final class AppStore: ObservableObject {
                 hasPendingKeychainRecovery = false
                 isCredentialMemorySuspended = false
             } catch {
-                if !(error is CancellationError), credentialLifecycleGeneration == lifecycleGeneration {
-                    isCredentialMemorySuspended = false
-                    if (error as? TokenStoreError)?.isMissingEntitlement == true {
-                        hasPendingKeychainRecovery = false
-                    }
+                let disposition = scope.failureDisposition(error, for: self)
+                guard disposition != .cancelled else { throw CancellationError() }
+                isCredentialMemorySuspended = false
+                if disposition == .deferred || (error as? TokenStoreError)?.isMissingEntitlement == true {
+                    hasPendingKeychainRecovery = disposition == .deferred
                 }
                 throw error
             }
@@ -411,20 +410,18 @@ final class AppStore: ObservableObject {
                 throw ConnectionProfileError.missingToken
             }
             // await 期间若再次进入后台、取消恢复或切换连接，旧 Token 不得重新出现在内存中。
-            guard !Task.isCancelled, credentialLifecycleGeneration == lifecycleGeneration,
-                  activeConnectionProfileID == profileID else {
+            guard !Task.isCancelled, scope.isCurrent(self) else {
                 throw CancellationError()
             }
             token = restoredToken
             hasPendingKeychainRecovery = false
             isCredentialMemorySuspended = false
         } catch {
-            // 真正的凭据读取失败仍应退出工作台；取消或新的后台代次继续保留挂起状态。
-            if !(error is CancellationError), credentialLifecycleGeneration == lifecycleGeneration {
-                isCredentialMemorySuspended = false
-                if (error as? TokenStoreError)?.isMissingEntitlement != true {
-                    hasPendingKeychainRecovery = true
-                }
+            // 已退役的恢复保留挂起状态。仍在前台的读取取消保留重试入口，让用户可以换电脑。
+            guard scope.failureDisposition(error, for: self) != .cancelled else { throw CancellationError() }
+            isCredentialMemorySuspended = false
+            if (error as? TokenStoreError)?.isMissingEntitlement != true {
+                hasPendingKeychainRecovery = true
             }
             throw error
         }
@@ -1365,15 +1362,25 @@ final class AppStore: ObservableObject {
                 return true
             } catch {
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
-                if Self.isConnectionProbeCancellation(error) {
+                let isSavedCandidate = candidate.route == .configured ||
+                    AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
+                    AgentAPIClient.normalizedEndpoint(normalizedEndpoint)
+                let cancelledByProbe = isSavedCandidate
+                    ? CodexAppServerConnection.isExplicitCancellation(error)
+                    : Self.isConnectionProbeCancellation(error)
+                if cancelledByProbe || Task.isCancelled {
+                    if let confirmedFailure = retainedConfiguredPreflightFailure(
+                        current: isSavedCandidate && !cancelledByProbe ? error : nil,
+                        previous: configuredRouteError, snapshot: probeSnapshot
+                    ) {
+                        return finishConnectionPreflight(with: confirmedFailure, usesTailcatExperiment: usesTailcatExperiment)
+                    }
                     restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
                     return false
                 }
                 // loopback 可能运行着另一个用户配置；本机 Token 不匹配时继续尝试档案地址，
                 // 不能提前把仍有效的 Tailscale 凭据标记为失效。
-                if candidate.route == .configured ||
-                    AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
-                    AgentAPIClient.normalizedEndpoint(normalizedEndpoint) {
+                if isSavedCandidate {
                     // DNS 身份不匹配后仍可验证 IP，但后续超时不能覆盖确定的身份或鉴权错误。
                     if configuredRouteError.map(Self.isTransientGatewayProbeFailure) != false
                         || !Self.isTransientGatewayProbeFailure(error) {
@@ -1400,20 +1407,7 @@ final class AppStore: ObservableObject {
 
         guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
         let finalError = configuredRouteError ?? URLError(.cannotConnectToHost)
-        if connectionStatus.isConnected, Self.isTransientGatewayProbeFailure(finalError) {
-            return true
-        }
-        if !usesTailcatExperiment { resetConnectionRoute() }
-        if !usesTailcatExperiment, acceptsCredentialInvalidation(finalError) {
-            markCredentialsInvalid()
-            return false
-        }
-        if usesTailcatExperiment {
-            onTailcatPreflightFailure?(finalError)
-        }
-        connectionStatus = .failed(finalError.localizedDescription)
-        lastError = finalError.localizedDescription
-        return false
+        return finishConnectionPreflight(with: finalError, usesTailcatExperiment: usesTailcatExperiment)
     }
 
     /// Catalyst 只探测固定 loopback 健康端点，不扫描局域网，也不读取服务端配置文件。
@@ -1930,7 +1924,7 @@ final class AppStore: ObservableObject {
         activeConnectionRoute = route
     }
 
-    private func resetConnectionRoute() {
+    func resetConnectionRoute() {
         activeRouteEndpoint = isTailcatExperimentModeEnabled ? tailcatExperimentEndpoint : nil
         activeConnectionRoute = isTailcatExperimentModeEnabled ? .tailcat : .configured
         resetDirectRuntime()

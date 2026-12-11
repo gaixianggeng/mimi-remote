@@ -7,6 +7,79 @@ import XCTest
 @testable import MimiRemote
 
 final class SessionListPresentationTests: XCTestCase {
+    @MainActor
+    func testUnrecognizedRuntimeRowDoesNotDisplayCodexGlyph() throws {
+        let suiteName = "SessionListPresentationTests.UnknownRuntime.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let themeStore = ThemeStore(defaults: defaults)
+
+        func render(
+            provider: String?,
+            width: CGFloat,
+            colorScheme: ColorScheme,
+            dynamicTypeSize: DynamicTypeSize
+        ) throws -> UIImage {
+            let row = SessionIndexRow(
+                session: makeSession(id: "runtime-row", runtimeProvider: provider),
+                foregroundActivity: nil,
+                isSelected: false,
+                isPinned: false,
+                isArchived: false,
+                reminder: nil,
+                isObserving: false,
+                density: .resolved(availableWidth: width, dynamicTypeSize: dynamicTypeSize),
+                leadingSlot: .runtimeIcon
+            )
+            .environmentObject(themeStore)
+            .environment(\.colorScheme, colorScheme)
+            .environment(\.dynamicTypeSize, dynamicTypeSize)
+            .frame(width: width)
+            return try XCTUnwrap(ImageRenderer(content: row).uiImage)
+        }
+
+        let layouts: [(CGFloat, ColorScheme, DynamicTypeSize)] = [
+            (375, .light, .large),
+            (744, .dark, .large),
+            (1_366, .light, .accessibility3)
+        ]
+        for (width, colorScheme, dynamicTypeSize) in layouts {
+            let codex = try render(provider: "codex", width: width, colorScheme: colorScheme, dynamicTypeSize: dynamicTypeSize)
+            let unknown = try render(provider: "future-runtime", width: width, colorScheme: colorScheme, dynamicTypeSize: dynamicTypeSize)
+            let legacy = try render(provider: nil, width: width, colorScheme: colorScheme, dynamicTypeSize: dynamicTypeSize)
+            XCTAssertEqual(unknown.size, codex.size)
+            let codexPixels = try XCTUnwrap(codex.pngData())
+            XCTAssertEqual(try XCTUnwrap(legacy.pngData()), codexPixels)
+            XCTAssertNotEqual(try XCTUnwrap(unknown.pngData()), codexPixels, "Unexpected Codex glyph at \(width)pt")
+        }
+    }
+
+    func testSessionIndexRuntimeIdentityPreservesAliasesAndLegacyFallback() {
+        let cases: [(provider: String?, source: String, mark: RuntimeBrandMark, title: String)] = [
+            (" OpenAI ", "local", .openAI, L10n.text("ui.runtime_default")),
+            ("claude-code", "codex", .claude, L10n.text("ui.runtime_optional")),
+            ("antigravity-cli", "local", .antigravity, "Antigravity"),
+            ("dsh", "local", .deepSeek, "DeepSeek"),
+            (nil, "local", .openAI, L10n.text("ui.runtime_default")),
+            (nil, "openai", .openAI, L10n.text("ui.runtime_default")),
+            ("  ", "anthropic", .claude, L10n.text("ui.runtime_optional"))
+        ]
+        for testCase in cases {
+            let session = makeSession(id: "runtime-row", source: testCase.source, runtimeProvider: testCase.provider)
+            XCTAssertEqual(SessionRuntimePresentation.listPresentation(for: session)?.brandMark, testCase.mark)
+            XCTAssertEqual(SessionRuntimePresentation.listAccessibilityTitle(for: session), testCase.title)
+        }
+
+        let session = makeSession(id: "future-row", source: "codex", runtimeProvider: " future-runtime ")
+        XCTAssertNil(SessionRuntimePresentation.listPresentation(for: session))
+        XCTAssertEqual(
+            SessionRuntimePresentation.listAccessibilityTitle(for: session),
+            L10n.format("ui.labeled_value", L10n.text("ui.runtime"), L10n.text("ui.unknown"))
+        )
+        // 输入框等其他载体继续沿用原来的运行时呈现。
+        XCTAssertEqual(SessionRuntimePresentation(session: session).brandMark, .openAI)
+    }
+
     func testWorkspaceIdentityAppearsOnlyWhenDirectoriesDiffer() {
         let main = makeSession(id: "main", project: "mimi", dir: "/work/mimi")
         let another = makeSession(id: "another", project: "mimi", dir: "/work/mimi")
@@ -1865,6 +1938,7 @@ final class SessionListPresentationTests: XCTestCase {
         preview: String? = nil,
         status: String = SessionStatus.history.rawValue,
         source: String = "codex",
+        runtimeProvider: String? = nil,
         createdAt: Date? = nil,
         updatedAt: Date? = nil,
         recencyAt: Date? = nil,
@@ -1879,6 +1953,7 @@ final class SessionListPresentationTests: XCTestCase {
             title: title ?? id,
             status: status,
             source: source,
+            runtimeProvider: runtimeProvider,
             resumeID: nil,
             createdAt: createdAt,
             updatedAt: updatedAt,

@@ -96,6 +96,39 @@ extension AppStore {
         return false
     }
 
+    /// 探测被取消时只保留已收到的鉴权或安装身份错误。新的连接结论始终优先。
+    func retainedConfiguredPreflightFailure(
+        current: Error?, previous: Error?, snapshot: ConnectionProbeSnapshot
+    ) -> Error? {
+        guard connectionStatusRevision == snapshot.revision &+ 1 else { return nil }
+        return [current, previous].compactMap { $0 }.first { error in
+            if acceptsCredentialInvalidation(error) { return true }
+            switch error as? ConnectionProfileError {
+            case .installationIdentityRequired?, .installationIdentityMismatch?:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    func finishConnectionPreflight(with error: Error, usesTailcatExperiment: Bool) -> Bool {
+        if connectionStatus.isConnected, Self.isTransientGatewayProbeFailure(error) {
+            return true
+        }
+        if !usesTailcatExperiment { resetConnectionRoute() }
+        if !usesTailcatExperiment, acceptsCredentialInvalidation(error) {
+            markCredentialsInvalid()
+            return false
+        }
+        if usesTailcatExperiment {
+            onTailcatPreflightFailure?(error)
+        }
+        connectionStatus = .failed(error.localizedDescription)
+        lastError = error.localizedDescription
+        return false
+    }
+
     static func isTransientGatewayProbeFailure(_ error: Error) -> Bool {
         if case let AgentAPIError.server(status, _) = error {
             return [502, 503, 504].contains(status)
