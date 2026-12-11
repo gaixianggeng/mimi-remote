@@ -40,6 +40,53 @@ final class UserFacingErrorTests: XCTestCase {
         XCTAssertFalse(offline.suggestsReconnect, "离线由网络横幅负责，不在错误横幅上重复给重连入口")
     }
 
+    @MainActor
+    func testVoiceTranscriptionNetworkFailuresUseReadableCopyAndCanRetry() {
+        let composer = ComposerView()
+        let cases: [(URLError.Code, String)] = [
+            (.notConnectedToInternet, "ui.connection_diagnosis_no_network"),
+            (.cannotConnectToHost, "ui.error_host_unreachable"),
+            (.dnsLookupFailed, "ui.error_host_unreachable"),
+            (.networkConnectionLost, "ui.error_connection_lost")
+        ]
+        for (code, messageKey) in cases {
+            let error = URLError(code)
+            XCTAssertEqual(
+                composer.userFacingVoiceTranscriptionError(error),
+                L10n.format("ui.speech_transcription_failed", L10n.text(messageKey))
+            )
+            XCTAssertTrue(ComposerView.isRetryableVoiceTranscriptionError(error))
+        }
+    }
+
+    @MainActor
+    func testVoiceTranscriptionKeepsItsSpecificFailureGuidance() {
+        let composer = ComposerView()
+        let noSpeech = AgentAPIError.server(status: 422, message: "没有识别到语音内容")
+        let limited = AgentAPIError.server(status: 429, message: #"{"retry_after_seconds":15}"#)
+        let timeout = AgentAPIError.server(status: 504, message: "request timed out")
+        let disabledMessage = "Codex 在 Mimi 中已关闭，语音转写不可用"
+        let loginMessage = "Please run codex login"
+        let disabled = AgentAPIError.server(status: 503, message: disabledMessage)
+        let login = AgentAPIError.server(status: 503, message: loginMessage)
+
+        XCTAssertEqual(
+            composer.userFacingVoiceTranscriptionError(noSpeech),
+            L10n.text("ui.no_clear_voice_was_recognized_please_hold_down")
+        )
+        XCTAssertEqual(
+            composer.userFacingVoiceTranscriptionError(limited),
+            L10n.plural("ui.speech_retry_seconds_count", count: 15)
+        )
+        XCTAssertEqual(
+            composer.userFacingVoiceTranscriptionError(timeout),
+            L10n.text("ui.the_speech_transcription_request_timed_out_please_try")
+        )
+        XCTAssertTrue(composer.userFacingVoiceTranscriptionError(disabled).contains(disabledMessage))
+        XCTAssertTrue(composer.userFacingVoiceTranscriptionError(login).contains(loginMessage))
+        XCTAssertFalse(ComposerView.isRetryableVoiceTranscriptionError(login))
+    }
+
     func testHTTPStatusIsTranslatedAndOnlyKeptInDetails() {
         let serverError = UserFacingError(AgentAPIError.server(status: 500, message: "internal error"))
         assertFriendly(serverError, .hostError)
