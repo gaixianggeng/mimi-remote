@@ -9,7 +9,7 @@ final class ClaudeTakeoverTests: XCTestCase {
     }
 
     private final class ClientFailureSwitch {
-        var shouldFail = false
+        var error: Error?
     }
 
     private struct HeldStore {
@@ -372,13 +372,21 @@ final class ClaudeTakeoverTests: XCTestCase {
 
     func testClientConstructionFailureIsVisibleAfterReturning() async throws {
         let fixture = await makeHeldStore(id: "claude_client_failure", supportsTakeover: true)
-        fixture.clientFailure.shouldFail = true
+        let serverError = AgentAPIError.server(status: 500, message: "JSON-RPC internal failure")
+        fixture.clientFailure.error = serverError
         let taken = await fixture.store.takeOverHeldClaudeSession(sessionID: fixture.held.id)
         XCTAssertFalse(taken)
         fixture.store.setStatusMessage(nil)
         fixture.store.setSelectedSessionID(nil)
         fixture.store.setSelectedSessionID(fixture.held.id)
-        XCTAssertNotNil(fixture.store.selectedOwnershipNotice?.failureMessage)
+        XCTAssertEqual(
+            fixture.store.selectedOwnershipNotice?.failureMessage,
+            L10n.format("ui.take_over_failed_value", UserFacingError(serverError).message)
+        )
+        XCTAssertFalse(
+            try XCTUnwrap(fixture.store.selectedOwnershipNotice?.failureMessage)
+                .contains(serverError.localizedDescription)
+        )
         XCTAssertFalse(fixture.store.claudeTakeoverIsBlocked(for: fixture.held))
     }
 
@@ -1322,7 +1330,7 @@ final class ClaudeTakeoverTests: XCTestCase {
                 endpoint: appStore.endpoint
             ),
             clientFactory: {
-                if clientFailure.shouldFail { throw AgentAPIError.invalidResponse }
+                if let error = clientFailure.error { throw error }
                 return client
             },
             webSocketFactory: {

@@ -173,7 +173,7 @@ extension SessionStore {
         setStatusMessage(message)
     }
 
-    /// bridge 的结构化失败原因映射成可操作的提示；其余错误保留原文。
+    /// bridge 的结构化失败原因映射成可操作的提示；其余请求错误隐藏协议细节。
     func claudeTakeoverFailureMessage(_ error: Error) -> String {
         if let failure = CodexAppServerThreadTakeoverResult.failure(from: error) {
             switch failure.reason {
@@ -194,7 +194,7 @@ extension SessionStore {
                 break
             }
         }
-        return L10n.format("ui.take_over_failed_value", error.localizedDescription)
+        return L10n.format("ui.take_over_failed_value", UserFacingError(error).message)
     }
 
     // MARK: - 在电脑上继续（#726）
