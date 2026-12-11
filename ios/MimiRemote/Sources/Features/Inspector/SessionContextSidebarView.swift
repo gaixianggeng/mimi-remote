@@ -54,6 +54,7 @@ struct SessionContextSidebarView: View {
     @Environment(\.openSubagentSession) private var openSubagentSession
     @State private var pendingCommandAction: AgentCommandAction?
     @State private var goalEditor: ThreadGoalEditorDraft?
+    @State private var isSubagentGroupExpanded = false
 
     private var context: SessionContextSnapshot? {
         contextStore.context(for: sessionStore.selectedSessionID) ?? sessionStore.selectedSession?.context
@@ -429,17 +430,50 @@ struct SessionContextSidebarView: View {
     }
 
     private func subagentSection(_ subagents: [SessionContextSubagent]) -> some View {
-        Section(L10n.text("ui.sub_agent")) {
+        let shouldCollapse = SwarmMemberPresentation.shouldCollapse(memberCount: subagents.count)
+        let visibleSubagents: [SessionContextSubagent] = {
+            guard shouldCollapse, !isSubagentGroupExpanded else { return subagents }
+            return Array(subagents.prefix(2))
+        }()
+
+        return Section(L10n.text("ui.sub_agent")) {
             if subagents.isEmpty {
                 ContextEmptyRow(title: L10n.text("ui.no_sub_agents_yet"))
             } else {
-                ForEach(subagents) { subagent in
+                if shouldCollapse {
+                    Button {
+                        isSubagentGroupExpanded.toggle()
+                    } label: {
+                        HStack {
+                            Text(
+                                isSubagentGroupExpanded
+                                    ? L10n.format("ui.collapse_child_sessions_count", "\(subagents.count)")
+                                    : L10n.format("ui.expand_child_sessions_count", "\(subagents.count)")
+                            )
+                            .font(themeStore.uiFont(.caption, weight: .medium))
+                            Spacer(minLength: 8)
+                            Image(systemName: isSubagentGroupExpanded ? "chevron.up" : "chevron.down")
+                                .font(themeStore.uiFont(.caption2, weight: .semibold))
+                        }
+                        .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("context.subagent.collapseToggle")
+                    .accessibilityLabel(
+                        isSubagentGroupExpanded
+                            ? L10n.format("ui.collapse_child_sessions_count", "\(subagents.count)")
+                            : L10n.format("ui.expand_child_sessions_count", "\(subagents.count)")
+                    )
+                }
+
+                ForEach(visibleSubagents) { subagent in
                     Button {
                         openSubagentSession(subagent)
                     } label: {
                         SubagentContextRow(
                             subagent: subagent,
-                            statusText: subagent.status.map(statusText)
+                            statusText: memberStatusText(for: subagent)
                         )
                     }
                     .buttonStyle(.plain)
@@ -455,15 +489,31 @@ struct SessionContextSidebarView: View {
 
     private func subagentAccessibilityLabel(_ subagent: SessionContextSubagent) -> String {
         [
-            subagent.displayName,
+            SwarmMemberPresentation.displayName(for: subagent),
             subagent.role,
-            subagent.status.map(statusText),
+            memberStatusText(for: subagent),
             subagent.statusMessage,
             subagent.canAcceptDirectInput == true ? nil : L10n.text("ui.read_only"),
         ]
         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
         .joined(separator: " · ")
+    }
+
+    private func memberStatusText(for subagent: SessionContextSubagent) -> String {
+        if SwarmMemberPresentation.isAwaitingApproval(status: subagent.status, statusMessage: subagent.statusMessage) {
+            return L10n.text("ui.pending_approval")
+        }
+        if SwarmMemberPresentation.isCancelled(status: subagent.status, statusMessage: subagent.statusMessage) {
+            return L10n.text("ui.canceled")
+        }
+        if SwarmMemberPresentation.isFailed(status: subagent.status) {
+            return L10n.text("ui.abnormal")
+        }
+        if let status = subagent.status {
+            return statusText(status)
+        }
+        return L10n.text("ui.to_be_confirmed")
     }
 
     private func statusText(_ status: SessionContextStatus) -> String {
@@ -479,7 +529,7 @@ struct SessionContextSidebarView: View {
 
     private func statusText(_ status: String) -> String {
         switch status {
-        case "active", "running", "inProgress", "in_progress", "started":
+        case "active", "running", "inProgress", "in_progress", "started", "pendingInit", "pending_init":
             return L10n.text("ui.running")
         case "idle":
             return L10n.text("ui.free")
@@ -487,12 +537,14 @@ struct SessionContextSidebarView: View {
             return L10n.text("ui.complete")
         case "notLoaded", "history":
             return L10n.text("ui.history")
-        case "systemError", "failed":
+        case "systemError", "failed", "errored", "error":
             return L10n.text("ui.abnormal")
         case "waiting_for_approval":
             return L10n.text("ui.pending_approval")
         case "waiting_for_input":
             return L10n.text("ui.to_be_entered")
+        case "cancelled", "canceled", "interrupted", "killed", "shutdown":
+            return L10n.text("ui.canceled")
         case "closed":
             return L10n.text("ui.ended")
         case "unknown", "":
@@ -998,34 +1050,42 @@ private struct SubagentContextRow: View {
         subagent.canAcceptDirectInput != true
     }
 
-    private var normalizedStatus: String {
-        subagent.status?.lowercased() ?? ""
+    private var awaitingApproval: Bool {
+        SwarmMemberPresentation.isAwaitingApproval(status: subagent.status, statusMessage: subagent.statusMessage)
     }
 
     private var statusSymbolName: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return "circle.fill"
-        case "completed", "complete", "success", "succeeded":
-            return "checkmark.circle.fill"
-        case "systemerror", "failed":
-            return "exclamationmark.triangle.fill"
-        default:
-            return "circle"
+        if awaitingApproval { return "exclamationmark.shield.fill" }
+        if SwarmMemberPresentation.isCancelled(status: subagent.status, statusMessage: subagent.statusMessage) {
+            return "xmark.circle.fill"
         }
+        if SwarmMemberPresentation.isFailed(status: subagent.status) {
+            return "exclamationmark.triangle.fill"
+        }
+        if SwarmMemberPresentation.isCompleted(status: subagent.status) {
+            return "checkmark.circle.fill"
+        }
+        if SwarmMemberPresentation.isRunning(status: subagent.status) {
+            return "circle.fill"
+        }
+        return "circle"
     }
 
     private func statusColor(tokens: ThemeTokens) -> Color {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return tokens.tint(for: .active)
-        case "completed", "complete", "success", "succeeded":
-            return .green
-        case "systemerror", "failed":
-            return .red
-        default:
+        if awaitingApproval { return tokens.warning }
+        if SwarmMemberPresentation.isCancelled(status: subagent.status, statusMessage: subagent.statusMessage) {
             return tokens.tertiaryText
         }
+        if SwarmMemberPresentation.isFailed(status: subagent.status) {
+            return .red
+        }
+        if SwarmMemberPresentation.isCompleted(status: subagent.status) {
+            return .green
+        }
+        if SwarmMemberPresentation.isRunning(status: subagent.status) {
+            return tokens.tint(for: .active)
+        }
+        return tokens.tertiaryText
     }
 
     var body: some View {
@@ -1043,7 +1103,7 @@ private struct SubagentContextRow: View {
                 )
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(subagent.displayName)
+                Text(SwarmMemberPresentation.displayName(for: subagent))
                     .font(themeStore.uiFont(.caption, weight: .medium))
                     .foregroundStyle(tokens.primaryText)
                     .lineLimit(2)
@@ -1084,6 +1144,7 @@ private struct SubagentContextRow: View {
                 .padding(.top, 5)
         }
         .padding(.vertical, 4)
+        .accessibilityIdentifier("context.subagent.row.\(subagent.id)")
     }
 }
 

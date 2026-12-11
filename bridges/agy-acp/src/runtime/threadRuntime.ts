@@ -15,6 +15,12 @@ import { updatesToTurns } from "../agy/history.ts";
 import type { PersistedToolMapping } from "../agy/overlay.ts";
 import { isAgySuspension } from "../agy/suspension.ts";
 import {
+  appendSwarmRosterToTurns,
+  parseAgyChildToolCallId,
+  readAgySwarmMembers,
+  swarmMembersHaveBackgroundWork,
+} from "../agy/swarm.ts";
+import {
   detectExternalConcurrentWrite,
   type ExternalWriteBaseline,
   type OwnTurnTranscriptWatermark,
@@ -58,6 +64,8 @@ function normalizeTranscriptInspection(
 
 const DEFAULT_EXTERNAL_WRITE_POLL_MS = 500;
 const INTERRUPT_GRACE_MS = 3_000;
+const SWARM_BACKGROUND_POLL_MS = 1_500;
+const SWARM_BACKGROUND_MAX_WAIT_MS = 30 * 60_000;
 
 export interface RuntimeHost {
   publish(threadId: string, method: string, params: Record<string, unknown>): void;
@@ -289,7 +297,11 @@ export class ThreadRuntime {
         this.detachSessionHandlers();
         const { result, updates } = await client.sessionLoadWithReplay(this.threadId, this.cwd);
         this.attachClient(client, this.threadId);
-        this.historyTurns = updatesToTurns(this.threadId, this.cwd, updates, false);
+        this.historyTurns = await appendSwarmRosterToTurns({
+          rootSessionId: this.threadId,
+          origin: this.sessionOrigin(),
+          turns: updatesToTurns(this.threadId, this.cwd, updates, false),
+        });
         this.recordSessionMeta(result, false);
       }
 
@@ -502,6 +514,10 @@ export class ThreadRuntime {
         };
         res = await client.sessionPrompt(this.threadId, blocks, promptAbort.signal);
         this.persisted = true;
+        // coordinator prompt 返回后 worker 可能仍在跑；结算前继续跟踪花名册与子工具。
+        if (!turn.explicitlyInterrupted && !this.externalWriteConflict) {
+          await this.awaitSwarmBackgroundWork(turn, promptAbort.signal);
+        }
       }
       if (turn.finished) return;
       const conflict = this.externalWriteConflict;
@@ -791,12 +807,32 @@ export class ThreadRuntime {
     }
     const boundTurnId = boundTurn?.id ?? `${this.threadId}:approval`;
     const approvalId = params.toolCall.toolCallId;
+    const childCall = parseAgyChildToolCallId(
+      approvalId,
+      boundTurn?.knownSwarmChildIds() ?? new Set(),
+      { rootSessionId: this.threadId, swarmActive: Boolean(boundTurn?.hasBackgroundWork() || boundTurn?.knownSwarmChildIds().size) },
+    );
+    if (childCall && boundTurn) {
+      boundTurn.registerKnownChildren([
+        {
+          conversationId: childCall.childSessionId,
+          name: boundTurn.memberLabel(childCall.childSessionId) ?? childCall.childSessionId.slice(0, 8),
+          status: "running",
+          statusMessage: `${boundTurn.memberLabel(childCall.childSessionId) ?? `@${childCall.childSessionId.slice(0, 8)}`} awaiting approval`,
+        },
+      ]);
+      boundTurn.noteMemberApproval(childCall.childSessionId, true);
+    }
+    const swarmMemberLabel = childCall
+      ? (boundTurn?.memberLabel(childCall.childSessionId) ?? `@${childCall.childSessionId.slice(0, 8)}`)
+      : undefined;
     const itemId = boundTurn?.itemIdForToolCall(approvalId);
     const spec = serverApprovalFor(params, {
       threadId: this.threadId,
       turnId: boundTurnId,
       cwd: this.cwd,
       ...(itemId ? { itemId } : {}),
+      ...(swarmMemberLabel ? { swarmMemberLabel } : {}),
     });
 
     const requestKey = `${approvalId || "approval"}:${++this.approvalRequestSeq}`;
@@ -877,6 +913,9 @@ export class ThreadRuntime {
     } finally {
       signal.removeEventListener("abort", onUpstreamAbort);
       this.pendingApprovals.delete(requestKey);
+      if (childCall && boundTurn) {
+        boundTurn.noteMemberApproval(childCall.childSessionId, false);
+      }
       const sameActiveTurn = !boundTurn || (this.currentTurn === boundTurn && !boundTurn.finished);
       const hasRemainingApprovalsForTurn = [...this.pendingApprovals.values()].some((entry) => entry.turn === boundTurn);
       if (
@@ -1080,6 +1119,52 @@ export class ThreadRuntime {
       if (this.externalWriteCheckInFlight === entry) {
         this.externalWriteCheckInFlight = undefined;
       }
+    }
+  }
+
+  private sessionOrigin(): "cli" | "other" {
+    return this.appDataDirName === "antigravity" ? "other" : "cli";
+  }
+
+  private async refreshSwarmMembers(turn: LiveTurn): Promise<boolean> {
+    const members = await readAgySwarmMembers({
+      rootSessionId: this.threadId,
+      origin: this.sessionOrigin(),
+    });
+    if (members.length === 0) return turn.hasBackgroundWork();
+    turn.registerKnownChildren(
+      members.map((member) => ({
+        conversationId: member.conversationId,
+        name: member.name,
+        status: member.status,
+        statusMessage: member.statusMessage,
+      })),
+    );
+    return swarmMembersHaveBackgroundWork(members) || turn.hasBackgroundWork();
+  }
+
+  private async awaitSwarmBackgroundWork(turn: LiveTurn, signal: AbortSignal): Promise<void> {
+    const startedAt = Date.now();
+    let stillBusy = await this.refreshSwarmMembers(turn);
+    if (!stillBusy && !turn.hasBackgroundWork()) return;
+    this.host.publish(this.threadId, "thread/status/changed", {
+      threadId: this.threadId,
+      status: { type: "active", activeFlags: [] },
+    });
+    while (!signal.aborted && !turn.explicitlyInterrupted && !this.externalWriteConflict) {
+      if (Date.now() - startedAt > SWARM_BACKGROUND_MAX_WAIT_MS) break;
+      stillBusy = await this.refreshSwarmMembers(turn);
+      if (!stillBusy && !turn.hasBackgroundWork()) break;
+      this.cancelIdleClose();
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, SWARM_BACKGROUND_POLL_MS);
+        timer.unref?.();
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
     }
   }
 

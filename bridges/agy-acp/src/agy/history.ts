@@ -172,7 +172,7 @@ export function updatesToTurns(
         });
         turn.toolStates.set(itemId, merged);
         const existingIndex = turn.toolIndices.get(itemId);
-        const item = acpToolToThreadItem(merged, cwd, true);
+        const item = acpToolToThreadItem(merged, cwd, true, sessionId);
         if (existingIndex !== undefined) {
           turn.items[existingIndex] = item;
         } else {
@@ -205,7 +205,7 @@ export function updatesToTurns(
     const finalizedItems = draft.items.map((item) => {
       const state = draft.toolStates.get(item.id);
       if (!state) return item;
-      return acpToolToThreadItem(state, cwd, isActiveTurn);
+      return acpToolToThreadItem(state, cwd, isActiveTurn, sessionId);
     });
     const status: TurnStatus = isActiveTurn ? "inProgress" : "completed";
     return {

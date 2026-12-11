@@ -16,6 +16,7 @@ import {
 import { directoryExists, normalizeNativeCwd, type GitRepoIndex } from "./git.ts";
 import { updatesToTurns } from "./history.ts";
 import { parseTurnOrdinal, type AgyOverlay, type PersistedToolMapping, type TurnAttemptRecord, type TurnOutcomeRecord } from "./overlay.ts";
+import { appendSwarmRosterToTurns } from "./swarm.ts";
 import { toolItemFingerprint, toolItemOutputFingerprint } from "./tools.ts";
 import {
   areNativeToolsProvablySerial,
@@ -902,6 +903,11 @@ export class AgyHistoryStore {
     let turns = this.applyKnownTurnOutcomes(sessionId, nativeTurns);
     turns = this.applyKnownToolMappings(sessionId, turns);
     turns = this.attachKnownClientIds(turns);
+    turns = await appendSwarmRosterToTurns({
+      rootSessionId: sessionId,
+      origin: record.origin,
+      turns,
+    });
 
     let maxTurnOrdinal = nativeTurnCount;
     for (const turn of turns) {

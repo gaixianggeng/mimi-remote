@@ -698,7 +698,11 @@ struct PendingApprovalActionCard: View {
         } label: {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Label("\(L10n.text("ui.waiting_for_approval")) · \(kindLabel)", systemImage: "exclamationmark.shield")
+                    Label(
+                        swarmMemberLabel.map { "\(L10n.text("ui.waiting_for_approval")) · \(kindLabel) · \($0)" }
+                            ?? "\(L10n.text("ui.waiting_for_approval")) · \(kindLabel)",
+                        systemImage: "exclamationmark.shield"
+                    )
                         .font(themeStore.uiFont(.subheadline, weight: .semibold))
                         .foregroundStyle(tokens.primaryText)
                         .lineLimit(2)
@@ -755,17 +759,26 @@ struct PendingApprovalActionCard: View {
         return title == summaryTitle ? nil : title
     }
 
+    private var swarmMemberLabel: String? {
+        SwarmMemberPresentation.memberLabel(from: approval.title, approval.body)
+    }
+
     private var summaryTitle: String {
+        let base: String
         switch approval.kind {
         case "command":
-            return L10n.text("ui.agent_requests_to_execute_a_command")
+            base = L10n.text("ui.agent_requests_to_execute_a_command")
         case "file_change":
-            return L10n.text("ui.agent_requests_to_modify_a_file")
+            base = L10n.text("ui.agent_requests_to_modify_a_file")
         case "permission":
-            return L10n.text("ui.agent_requests_elevated_privileges")
+            base = L10n.text("ui.agent_requests_elevated_privileges")
         default:
-            return approval.title
+            base = approval.title
         }
+        if let swarmMemberLabel {
+            return "\(swarmMemberLabel) · \(base)"
+        }
+        return base
     }
 
     private var kindLabel: String {
@@ -816,6 +829,22 @@ struct PendingApprovalActionCard: View {
                 .padding(.vertical, 3)
                 .background(tokens.elevatedSurface, in: Capsule())
                 .fixedSize(horizontal: true, vertical: false)
+
+            if let swarmMemberLabel {
+                Text(swarmMemberLabel)
+                    .font(themeStore.uiFont(.caption2, weight: .semibold))
+                    .foregroundStyle(tokens.warning)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(tokens.warning.opacity(0.12), in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(tokens.warning.opacity(0.28), lineWidth: 1)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityIdentifier("approval.swarmMember")
+                    .accessibilityLabel("\(L10n.text("ui.sub_agent")) \(swarmMemberLabel)")
+            }
 
             if let riskLabel {
                 Text(riskLabel)

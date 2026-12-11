@@ -1,8 +1,18 @@
+import type { CollabAgentStatus } from "@mimi/appserver-kit/protocol/codex/v2/CollabAgentStatus.ts";
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import type { AcpPromptResult, AcpSessionUpdate } from "../acp/types.ts";
+import {
+  buildSwarmCollabItem,
+  collabStatusForTool,
+  identifyAgySwarmTool,
+  parseAgyChildToolCallId,
+  swarmAddChildSessionIds,
+  swarmMemberActivityMessage,
+  swarmWorkerLabel,
+} from "../agy/swarm.ts";
 import {
   acpToolToThreadItem,
   formatPlanMarkdown,
@@ -49,6 +59,15 @@ export class LiveTurn {
   private readonly completedItems: ThreadItem[] = [];
   private contextWindow: number | null = null;
   private contextUsed: number | null = null;
+  /** 已知 swarm / 子代理成员会话 ID，用于 demux `childId:callId`。 */
+  private readonly knownChildSessionIds = new Set<string>();
+  private readonly memberLabels = new Map<string, string>();
+  private readonly memberActivity = new Map<string, { status: CollabAgentStatus; message: string | null }>();
+  private readonly openChildToolIds = new Set<string>();
+  private readonly awaitingApprovalChildIds = new Set<string>();
+  private swarmRosterItemId: string | null = null;
+  private swarmWaitOpen = false;
+  private swarmActive = false;
 
   constructor(
     readonly id: string,
@@ -56,6 +75,107 @@ export class LiveTurn {
     private readonly cwd: string,
     private readonly emit: Emit,
   ) {}
+
+  knownSwarmChildIds(): ReadonlySet<string> {
+    return this.knownChildSessionIds;
+  }
+
+  memberLabel(childSessionId: string): string | undefined {
+    return this.memberLabels.get(childSessionId);
+  }
+
+  noteMemberApproval(childSessionId: string, pending: boolean): void {
+    if (!this.knownChildSessionIds.has(childSessionId)) return;
+    if (pending) this.awaitingApprovalChildIds.add(childSessionId);
+    else this.awaitingApprovalChildIds.delete(childSessionId);
+    const label = this.memberLabels.get(childSessionId) ?? `@${childSessionId.slice(0, 8)}`;
+    this.memberActivity.set(childSessionId, {
+      status: pending ? "running" : (this.memberActivity.get(childSessionId)?.status ?? "running"),
+      message: pending ? `${label} awaiting approval` : (this.memberActivity.get(childSessionId)?.message ?? label),
+    });
+    this.publishSwarmRoster();
+  }
+
+  registerKnownChildren(members: ReadonlyArray<{ conversationId: string; name: string; status: CollabAgentStatus; statusMessage: string }>): void {
+    for (const member of members) {
+      this.knownChildSessionIds.add(member.conversationId);
+      this.memberLabels.set(member.conversationId, member.name.startsWith("@") ? member.name : `@${member.name}`);
+      this.memberActivity.set(member.conversationId, {
+        status: member.status,
+        message: member.statusMessage,
+      });
+    }
+    if (members.length > 0) this.publishSwarmRoster();
+  }
+
+  /** coordinator prompt 已返回但 swarm worker / swarm_wait 仍在进行时保持后台活跃。 */
+  hasBackgroundWork(): boolean {
+    if (this.swarmWaitOpen) return true;
+    if (this.openChildToolIds.size > 0) return true;
+    if (this.awaitingApprovalChildIds.size > 0) return true;
+    for (const activity of this.memberActivity.values()) {
+      if (activity.status === "running" || activity.status === "pendingInit") return true;
+    }
+    return false;
+  }
+
+  private publishSwarmRoster(): void {
+    const childIds = [...this.knownChildSessionIds];
+    if (childIds.length === 0) return;
+    const labels = Object.fromEntries(
+      childIds.map((id) => [id, this.memberLabels.get(id) ?? `@${id.slice(0, 8)}`]),
+    );
+    const activityByChild = Object.fromEntries(
+      childIds.map((id) => [
+        id,
+        this.memberActivity.get(id) ?? { status: "running" as const, message: labels[id] ?? null },
+      ]),
+    );
+    const anyRunning = childIds.some((id) => {
+      const status = activityByChild[id]?.status;
+      return status === "running" || status === "pendingInit" || this.awaitingApprovalChildIds.has(id);
+    });
+    const itemId = this.swarmRosterItemId ?? `${this.id}:swarm-roster`;
+    const isNew = this.swarmRosterItemId === null;
+    this.swarmRosterItemId = itemId;
+    const item = buildSwarmCollabItem({
+      itemId,
+      senderThreadId: this.threadId,
+      childIds,
+      labels,
+      status: anyRunning ? "inProgress" : "completed",
+      activityByChild,
+    });
+    if (isNew) this.emitStarted(item);
+    else this.emitCompleted(item);
+  }
+
+  private rememberChildrenFromItem(item: ThreadItem, state: AcpToolState): void {
+    if (item.type !== "collabAgentToolCall") return;
+    item.receiverThreadIds.forEach((childId, index) => {
+      if (childId.startsWith("swarm-pending:")) return;
+      this.knownChildSessionIds.add(childId);
+      const label = swarmWorkerLabel(state, childId, index);
+      this.memberLabels.set(childId, label);
+      const agentState = item.agentsStates[childId];
+      this.memberActivity.set(childId, {
+        status: agentState?.status ?? "running",
+        message: agentState?.message ?? label,
+      });
+    });
+  }
+
+  private updateChildActivityFromTool(childSessionId: string, state: AcpToolState, terminal: boolean): void {
+    const label = this.memberLabels.get(childSessionId) ?? `@${childSessionId.slice(0, 8)}`;
+    const message = `${label}: ${swarmMemberActivityMessage(state)}`;
+    this.memberActivity.set(childSessionId, {
+      status: collabStatusForTool(state, !terminal),
+      message,
+    });
+    if (terminal) this.openChildToolIds.delete(`${childSessionId}:${state.toolCallId}`);
+    else this.openChildToolIds.add(`${childSessionId}:${state.toolCallId}`);
+    this.publishSwarmRoster();
+  }
 
   private nextUserItemId(): string {
     this.userSeq += 1;
@@ -171,7 +291,7 @@ export class LiveTurn {
         });
       }
       for (const state of this.toolStates.values()) {
-        liveItems.push(acpToolToThreadItem(state, this.cwd, !done));
+        liveItems.push(acpToolToThreadItem(state, this.cwd, !done, this.threadId));
       }
     }
     return {
@@ -242,6 +362,38 @@ export class LiveTurn {
         const rawToolCallId = typeof update.toolCallId === "string" ? update.toolCallId : "";
         if (!rawToolCallId) return;
         this.closeOpenText();
+
+        // Worker 工具复用 coordinator sessionId，且以 `childId:bareId` 前缀复用；
+        // 不得泄漏到主时间线，只更新对应成员状态。
+        const childCall = parseAgyChildToolCallId(rawToolCallId, this.knownChildSessionIds, {
+          rootSessionId: this.threadId,
+          swarmActive: this.swarmActive,
+        });
+        if (childCall) {
+          this.swarmActive = true;
+          this.knownChildSessionIds.add(childCall.childSessionId);
+          if (!this.memberLabels.has(childCall.childSessionId)) {
+            this.memberLabels.set(childCall.childSessionId, `@${childCall.childSessionId.slice(0, 8)}`);
+          }
+          const childRawId = `${childCall.childSessionId}:${childCall.bareToolCallId}`;
+          const itemId = this.itemIdForToolCall(childRawId);
+          const merged = mergeToolState(this.toolStates.get(childRawId), {
+            toolCallId: itemId,
+            title: typeof update.title === "string" ? update.title : undefined,
+            kind: typeof update.kind === "string" ? update.kind : undefined,
+            status: typeof update.status === "string" ? update.status : undefined,
+            content: Array.isArray(update.content) ? update.content : undefined,
+            locations: Array.isArray(update.locations) ? update.locations : undefined,
+            rawInput: update.rawInput && typeof update.rawInput === "object" ? (update.rawInput as Record<string, unknown>) : undefined,
+            rawOutput: update.rawOutput,
+          });
+          const terminal = merged.status === "completed" || merged.status === "failed";
+          if (terminal) this.toolStates.delete(childRawId);
+          else this.toolStates.set(childRawId, merged);
+          this.updateChildActivityFromTool(childCall.childSessionId, merged, terminal);
+          return;
+        }
+
         const itemId = this.itemIdForToolCall(rawToolCallId);
         const isFirst = !this.toolStates.has(rawToolCallId);
         const merged = mergeToolState(this.toolStates.get(rawToolCallId), {
@@ -255,7 +407,12 @@ export class LiveTurn {
           rawOutput: update.rawOutput,
         });
         const terminal = merged.status === "completed" || merged.status === "failed";
-        const item = acpToolToThreadItem(merged, this.cwd, !terminal);
+        const item = acpToolToThreadItem(merged, this.cwd, !terminal, this.threadId);
+        const swarm = identifyAgySwarmTool(merged);
+        if (swarm) this.swarmActive = true;
+        if (swarm?.tool === "swarm_wait") {
+          this.swarmWaitOpen = !terminal;
+        }
         if (isFirst) {
           if (!this.toolInvocationIndex.has(itemId)) {
             this.toolInvocationIndex.set(itemId, this.nextToolInvocationIndex++);
@@ -267,12 +424,20 @@ export class LiveTurn {
             }
           }
           this.toolStates.set(rawToolCallId, merged);
-          this.emitStarted(acpToolToThreadItem({ ...merged, status: "in_progress" }, this.cwd, true));
+          const started = acpToolToThreadItem({ ...merged, status: "in_progress" }, this.cwd, true, this.threadId);
+          this.rememberChildrenFromItem(started, merged);
+          this.emitStarted(started);
         } else {
           this.toolStates.set(rawToolCallId, merged);
         }
         if (terminal) {
           this.toolStates.delete(rawToolCallId);
+          this.rememberChildrenFromItem(item, merged);
+          // swarm add 完成后用真实 conversation_id 刷新花名册。
+          for (const childId of swarmAddChildSessionIds(merged)) {
+            this.knownChildSessionIds.add(childId);
+          }
+          if (item.type === "collabAgentToolCall") this.publishSwarmRoster();
           this.emitCompleted(item);
         }
         return;
@@ -326,14 +491,30 @@ export class LiveTurn {
     this.finished = true;
     this.completedAt = nowSeconds();
     this.closeOpenText();
-    for (const state of this.toolStates.values()) {
-      this.emitCompleted(acpToolToThreadItem(state, this.cwd, false));
+    for (const [rawId, state] of this.toolStates.entries()) {
+      const childCall = parseAgyChildToolCallId(rawId, this.knownChildSessionIds, {
+        rootSessionId: this.threadId,
+        swarmActive: this.swarmActive,
+      });
+      if (childCall) {
+        this.updateChildActivityFromTool(childCall.childSessionId, state, true);
+        continue;
+      }
+      this.emitCompleted(acpToolToThreadItem(state, this.cwd, false, this.threadId));
     }
     this.toolStates.clear();
+    this.swarmWaitOpen = false;
+    this.openChildToolIds.clear();
 
     const stopReason = result?.stopReason;
     if (this.explicitlyInterrupted) {
       this.status = "interrupted";
+      for (const [childId, activity] of this.memberActivity) {
+        if (activity.status === "running" || activity.status === "pendingInit") {
+          this.memberActivity.set(childId, { status: "interrupted", message: activity.message });
+        }
+      }
+      if (this.knownChildSessionIds.size > 0) this.publishSwarmRoster();
     } else if (errorMessage) {
       this.status = "failed";
     } else if (stopReason === "cancelled") {

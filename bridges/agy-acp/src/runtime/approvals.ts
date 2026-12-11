@@ -1,4 +1,5 @@
 import type { AcpPermissionOption, AcpRequestPermissionParams, AcpRequestPermissionResult } from "../acp/types.ts";
+import { withSwarmApprovalAttribution } from "../agy/swarm.ts";
 import { extractDiffChanges, type AcpToolState } from "../agy/tools.ts";
 
 export interface ApprovalContext {
@@ -6,6 +7,8 @@ export interface ApprovalContext {
   turnId: string;
   cwd: string;
   itemId?: string;
+  /** Swarm 成员展示名（如 `@worker-1`），用于审批卡与主会话审批区分。 */
+  swarmMemberLabel?: string;
 }
 
 export interface ServerApprovalSpec {
@@ -158,14 +161,22 @@ export function serverApprovalFor(
   const alwaysAllowLabel = persistentAllowOption?.name?.trim() || null;
   const alwaysAllowScopeUncertain = persistentAllowOption ? persistentClassification === "uncertain" : undefined;
 
+  const attributedTitle = withSwarmApprovalAttribution(tool.title, context.swarmMemberLabel);
   const common = {
     threadId: context.threadId,
     turnId: context.turnId,
     itemId: context.itemId ?? tool.toolCallId,
     startedAtMs: Date.now(),
-    reason: tool.title ?? null,
+    reason: attributedTitle ?? null,
     inputSummary: summarizeInput(tool.rawInput),
-    toolName: tool.title || kind,
+    toolName: attributedTitle || kind,
+    ...(context.swarmMemberLabel
+      ? {
+          swarmMember: context.swarmMemberLabel,
+          agentNickname: context.swarmMemberLabel,
+          sourceKind: "swarm_member",
+        }
+      : {}),
     ...(alwaysAllowLabel ? { alwaysAllowLabel } : {}),
     ...(alwaysAllowScopeUncertain !== undefined ? { alwaysAllowScopeUncertain } : {}),
   };
@@ -209,6 +220,7 @@ export function serverApprovalFor(
   const rawCommand =
     (typeof tool.rawInput?.CommandLine === "string" && tool.rawInput.CommandLine)
     || (typeof tool.rawInput?.command === "string" && tool.rawInput.command)
+    || attributedTitle
     || tool.title
     || `${kind} ${summarizeInput(tool.rawInput)}`;
 
@@ -219,7 +231,7 @@ export function serverApprovalFor(
       kind: "command",
       approvalId: null,
       environmentId: null,
-      command: rawCommand,
+      command: withSwarmApprovalAttribution(rawCommand, context.swarmMemberLabel) ?? rawCommand,
       cwd: context.cwd,
       availableDecisions,
       path: tool.locations?.[0]?.path ?? null,

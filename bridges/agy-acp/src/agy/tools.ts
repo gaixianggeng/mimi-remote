@@ -4,6 +4,15 @@ import type { CommandAction } from "@mimi/appserver-kit/protocol/codex/v2/Comman
 import type { FileUpdateChange } from "@mimi/appserver-kit/protocol/codex/v2/FileUpdateChange.ts";
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
 import type { AcpPlanEntry, AcpToolCallContent, AcpToolCallLocation, AcpToolCallStatus } from "../acp/types.ts";
+import {
+  buildSwarmCollabItem,
+  collabStatusForTool,
+  identifyAgySwarmTool,
+  isAgySubagentLaunchTool,
+  normalizeAgySwarmToolState,
+  swarmAddChildSessionIds,
+  swarmWorkerLabel,
+} from "./swarm.ts";
 
 const SAFE_TOOL_CALL_ID = /^[A-Za-z0-9._-]{1,80}$/;
 
@@ -82,9 +91,11 @@ export interface AcpToolState {
   rawOutput?: unknown;
 }
 
-const MAX_TOOL_OUTPUT_CHARS = 16 * 1024;
-const MAX_DIFF_CHARS = 24 * 1024;
-const MAX_ARG_STRING_CHARS = 4 * 1024;
+// Swarm / xcodebuild 等长跑工具常产出远大于 16KB 的日志；保留更多正文，
+// 仍设硬顶避免单条事件撑爆手机端与 WS 帧。截断文案必须可读。
+const MAX_TOOL_OUTPUT_CHARS = 256 * 1024;
+const MAX_DIFF_CHARS = 64 * 1024;
+const MAX_ARG_STRING_CHARS = 8 * 1024;
 
 function truncateText(text: string, limit: number): string {
   if (text.length <= limit) return text;
@@ -218,24 +229,77 @@ export function mergeToolState(prev: AcpToolState | undefined, next: Partial<Acp
   };
 }
 
-export function acpToolToThreadItem(state: AcpToolState, cwd: string, stillRunning = true): ThreadItem {
-  const kind = state.kind ?? "other";
-  const hasDiff = (state.content ?? []).some((entry) => entry.type === "diff");
+export function acpToolToThreadItem(
+  state: AcpToolState,
+  cwd: string,
+  stillRunning = true,
+  senderThreadId?: string,
+): ThreadItem {
+  const normalized = normalizeAgySwarmToolState(state);
+  if (isAgySubagentLaunchTool(normalized)) {
+    const childIds = swarmAddChildSessionIds(normalized);
+    const provisionalIds =
+      childIds.length > 0
+        ? childIds
+        : stillRunning
+          ? [`swarm-pending:${normalized.toolCallId}`]
+          : [];
+    if (provisionalIds.length > 0) {
+      const labels: Record<string, string> = {};
+      provisionalIds.forEach((childId, index) => {
+        labels[childId] = swarmWorkerLabel(normalized, childId, index);
+      });
+      const terminal = normalized.status === "completed" || normalized.status === "failed";
+      return buildSwarmCollabItem({
+        itemId: normalized.toolCallId,
+        senderThreadId: senderThreadId ?? "",
+        childIds: provisionalIds,
+        labels,
+        status: !stillRunning && !terminal
+          ? "interrupted"
+          : normalized.status === "failed"
+            ? "failed"
+            : terminal
+              ? "completed"
+              : "inProgress",
+        prompt: strField(normalized.rawInput, "prompt", "Prompt", "task") ?? null,
+        model: strField(
+          (normalized.rawOutput && typeof normalized.rawOutput === "object"
+            ? (normalized.rawOutput as Record<string, unknown>)
+            : undefined) ?? normalized.rawInput,
+          "model",
+        ) ?? null,
+        activityByChild: Object.fromEntries(
+          provisionalIds.map((childId, index) => [
+            childId,
+            {
+              status: collabStatusForTool(normalized, stillRunning && !terminal),
+              message: labels[childId] ?? swarmWorkerLabel(normalized, childId, index),
+            },
+          ]),
+        ),
+      });
+    }
+  }
+
+  const swarm = identifyAgySwarmTool(normalized);
+  const kind = normalized.kind ?? "other";
+  const hasDiff = (normalized.content ?? []).some((entry) => entry.type === "diff");
 
   if (kind === "edit" || kind === "delete" || kind === "move" || hasDiff) {
     return {
       type: "fileChange",
-      id: state.toolCallId,
-      changes: extractDiffChanges(state),
-      status: patchStatusOf(state.status, stillRunning),
+      id: normalized.toolCallId,
+      changes: extractDiffChanges(normalized),
+      status: patchStatusOf(normalized.status, stillRunning),
     };
   }
 
   if (kind === "execute" || kind === "read" || kind === "search") {
-    const locPath = state.locations?.[0]?.path ?? strField(state.rawInput, "Path", "path", "file_path");
+    const locPath = normalized.locations?.[0]?.path ?? strField(normalized.rawInput, "Path", "path", "file_path");
     const cmdLine =
-      strField(state.rawInput, "CommandLine", "command")
-      ?? state.title
+      strField(normalized.rawInput, "CommandLine", "command")
+      ?? normalized.title
       ?? (locPath ? `${kind} ${locPath}` : kind);
     const actions: CommandAction[] =
       kind === "read" && locPath
@@ -245,36 +309,39 @@ export function acpToolToThreadItem(state: AcpToolState, cwd: string, stillRunni
               {
                 type: "search",
                 command: cmdLine,
-                query: strField(state.rawInput, "query", "pattern", "Query") ?? cmdLine,
+                query: strField(normalized.rawInput, "query", "pattern", "Query") ?? cmdLine,
                 path: locPath ?? null,
               },
             ]
           : [];
     return {
       type: "commandExecution",
-      id: state.toolCallId,
+      id: normalized.toolCallId,
       pluginId: null,
       scriptPath: null,
       command: cmdLine,
       cwd,
       processId: null,
       source: "agent",
-      status: commandStatusOf(state.status, stillRunning),
+      status: commandStatusOf(normalized.status, stillRunning),
       commandActions: actions,
-      aggregatedOutput: extractTextOutput(state),
-      exitCode: state.status === "completed" || state.status === "failed" ? extractExitCode(state) : null,
+      aggregatedOutput: extractTextOutput(normalized),
+      exitCode: normalized.status === "completed" || normalized.status === "failed" ? extractExitCode(normalized) : null,
       durationMs: null,
     };
   }
 
-  const output = extractTextOutput(state);
-  const status = dynamicStatusOf(state.status, stillRunning);
+  const output = extractTextOutput(normalized);
+  const status = dynamicStatusOf(normalized.status, stillRunning);
+  const toolName = swarm
+    ? swarm.tool
+    : normalized.title?.trim() || kind;
   return {
     type: "dynamicToolCall",
-    id: state.toolCallId,
-    namespace: "antigravity",
-    tool: state.title?.trim() || kind,
-    arguments: (sanitizeToolArguments(state.rawInput) as unknown) as JsonValue,
+    id: normalized.toolCallId,
+    namespace: swarm ? "antigravity.swarm" : "antigravity",
+    tool: toolName,
+    arguments: (sanitizeToolArguments(normalized.rawInput) as unknown) as JsonValue,
     status,
     contentItems: output ? [{ type: "inputText", text: output }] : null,
     success: status === "completed" ? true : status === "failed" ? false : null,
