@@ -84,11 +84,10 @@ struct LogTailView: View {
             contentType: SessionLogExportDocument.contentType,
             defaultFilename: exportFilename
         ) { result in
-            switch result {
-            case .success:
+            if let message = Self.exportFailureMessage(for: result) {
+                exportErrorMessage = message
+            } else {
                 exportStatusMessage = L10n.text("ui.log_exported_contains_only_current_cache_window")
-            case .failure(let error):
-                exportErrorMessage = L10n.format("ui.log_export_failed_value", error.localizedDescription)
             }
         }
         .alert(L10n.text("ui.unable_to_export_logs"), isPresented: exportErrorBinding) {
@@ -96,6 +95,15 @@ struct LogTailView: View {
         } message: {
             Text(exportErrorMessage ?? L10n.text("ui.please_try_again_later"))
         }
+    }
+
+    static func exportFailureMessage(
+        for result: Result<URL, Error>,
+        language: AppLanguage = .stored()
+    ) -> String? {
+        guard case .failure = result else { return nil }
+        // 系统错误可能包含目标文件信息，弹窗只提供可执行的下一步。
+        return L10n.text("ui.log_export_save_failed", language: language)
     }
 
     private var sessionSubtitle: String {

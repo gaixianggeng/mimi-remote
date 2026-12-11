@@ -20188,19 +20188,19 @@
         }
       }
     },
-    "ui.log_export_failed_value": {
-      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+    "ui.log_export_save_failed": {
+      "comment": "Alert message shown when the session log could not be saved.",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Log export failed: %@"
+            "value": "Try exporting again and choose a different folder."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "日志导出失败：%@"
+            "value": "请重新导出并选择其他文件夹。"
           }
         }
       }

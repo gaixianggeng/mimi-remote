@@ -274,6 +274,28 @@ final class LogStoreTests: XCTestCase {
         XCTAssertFalse(payload.content.localizedCaseInsensitiveContains("keychain"))
     }
 
+    func testSessionLogExportFailureSuggestsAnotherFolderInBothLanguages() {
+        let error = NSError(
+            domain: NSCocoaErrorDomain,
+            code: CocoaError.fileWriteNoPermission.rawValue,
+            userInfo: [NSLocalizedDescriptionKey: "Synthetic writer diagnostic"]
+        )
+
+        XCTAssertEqual(
+            LogTailView.exportFailureMessage(for: .failure(error), language: .english),
+            "Try exporting again and choose a different folder."
+        )
+        XCTAssertEqual(
+            LogTailView.exportFailureMessage(for: .failure(error), language: .simplifiedChinese),
+            "请重新导出并选择其他文件夹。"
+        )
+    }
+
+    func testSessionLogExportSuccessHasNoFailureMessage() {
+        let destination = URL(fileURLWithPath: "synthetic-export.log")
+        XCTAssertNil(LogTailView.exportFailureMessage(for: .success(destination)))
+    }
+
     func testSessionLogExportFilenameBoundsUnsafeMultibyteTitle() throws {
         let title = String(repeating: "😀", count: 200) + "/../../坏文件\\名:?%*|\"<>\n"
         let session = makeSession(id: "sess_filename", title: title)
