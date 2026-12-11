@@ -48,6 +48,7 @@ jobs:
           set -euo pipefail
           xcode_version="$(xcodebuild -version)"
           printf '%s\n' "$xcode_version"
+          [[ "$xcode_version" == $'Xcode 26.6\nBuild version 17F113' ]]
           xcrun simctl list runtimes
 
           iphoneos_sdk="$(xcrun --sdk iphoneos --show-sdk-build-version)"
@@ -57,6 +58,13 @@ jobs:
           xcode_key="$(printf '%s\n%s\n' "$xcode_version" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
           echo "tailcat_key=$tailcat_key" >> "$GITHUB_OUTPUT"
           echo "xcode_key=$xcode_key" >> "$GITHUB_OUTPUT"
+
+          xcrun simctl list runtimes -j | ruby -rjson -e '
+            runtime = JSON.parse(STDIN.read).fetch("runtimes").find do |item|
+              item["identifier"] == "com.apple.CoreSimulator.SimRuntime.iOS-26-2" && item["isAvailable"]
+            end
+            abort "Missing iOS 26.2 build 23C54" unless runtime&.fetch("buildversion") == "23C54"
+          '
 
           # 必须与 ios-ci.yml 的 PR 回归保持同一 runtime（check-critical-regressions.sh 校验）。
           simulator_id="$(xcrun simctl list devices available -j | ruby -rjson -e '
@@ -92,6 +100,7 @@ jobs:
           key: ios-spm-derived-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode_key }}-${{ hashFiles('ios/MimiRemote/MimiRemote.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
 
       - name: Run full MimiRemoteTests
+        if: ${{ !(github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1304-clear-gray-snapshot-recording') }}
         # 全部测试类（含全部快照类）按类核对执行数；失败用例重试一次，重试后通过的记为抖动（warning），
         # 两次都失败才判失败。不匹配的快照就地重录并作为 artifact 上传，只要有重录就判失败。
         # 重录图需逐张核对后再提交，见 docs/critical-user-journey-regressions.md。
@@ -101,7 +110,7 @@ jobs:
           --record-failed-snapshots
 
       - name: Upload results
-        if: always()
+        if: always() && !(github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1304-clear-gray-snapshot-recording')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ios-full-tests-${{ github.run_id }}-${{ github.run_attempt }}
@@ -111,6 +120,65 @@ jobs:
             ${{ runner.temp }}/ios-full-suite/rerecorded-snapshots.txt
             ${{ runner.temp }}/ios-full-suite/rerecorded-snapshots/
           if-no-files-found: ignore
+          retention-days: 14
+
+      # Temporary recording lane for #1304. Keep it off the product PR branch.
+      - name: Record changed snapshots in the canonical Simulator
+        if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1304-clear-gray-snapshot-recording'
+        timeout-minutes: 32
+        env:
+          TEST_RUNNER_SNAPSHOT_TESTING_RECORD: failed
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__
+          output="$RUNNER_TEMP/clear-gray-snapshots"
+          mkdir -p "$output"
+          args=()
+          for baseline_dir in "$root"/*; do
+            [[ -d "$baseline_dir" ]] || continue
+            args+=("-only-testing:MimiRemoteTests/${baseline_dir##*/}")
+          done
+          args+=("-only-testing:MimiRemoteTests/ThemeStoreTests")
+
+          bash ./scripts/ios-dev.sh test \
+            -resultBundlePath "$output/snapshots.xcresult" \
+            -collect-test-diagnostics never \
+            -testLanguage zh-Hans -testRegion CN \
+            -parallel-testing-enabled NO "${args[@]}" 2>&1 |
+            awk '/^Test (Case|Suite) / || /^Testing started/ || /^\*\* TEST / { print; fflush() }'
+
+      - name: Collect recorded snapshots and test results
+        if: always() && (github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1304-clear-gray-snapshot-recording')
+        shell: bash
+        run: |
+          set -euo pipefail
+          root=ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__
+          output="$RUNNER_TEMP/clear-gray-snapshots"
+          mkdir -p "$output/rerecorded-snapshots"
+          git diff --name-only --diff-filter=M -- "$root/" > "$output/rerecorded-snapshots.txt"
+          while IFS= read -r path; do
+            [[ "$path" == "$root/"*.png && -f "$path" && ! -L "$path" ]]
+            mkdir -p "$output/rerecorded-snapshots/$(dirname "$path")"
+            cp "$path" "$output/rerecorded-snapshots/$path"
+          done < "$output/rerecorded-snapshots.txt"
+          test -d "$output/snapshots.xcresult"
+          xcrun xcresulttool get test-results summary --path "$output/snapshots.xcresult" > "$output/summary.json"
+          xcrun xcresulttool get test-results tests --path "$output/snapshots.xcresult" > "$output/tests.json"
+          git rev-parse HEAD^ > "$output/source-sha.txt"
+
+      - name: Upload results
+        if: always() && (github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1304-clear-gray-snapshot-recording')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clear-gray-snapshots-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/clear-gray-snapshots/rerecorded-snapshots/
+            ${{ runner.temp }}/clear-gray-snapshots/rerecorded-snapshots.txt
+            ${{ runner.temp }}/clear-gray-snapshots/summary.json
+            ${{ runner.temp }}/clear-gray-snapshots/tests.json
+            ${{ runner.temp }}/clear-gray-snapshots/source-sha.txt
+          if-no-files-found: error
           retention-days: 14
 
       - name: Prune DerivedData before cache save
