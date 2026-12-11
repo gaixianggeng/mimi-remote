@@ -85,6 +85,38 @@ final class AgentAPIClientRequestTests: XCTestCase {
         )
     }
 
+    func testFilePreviewErrorPresentationUsesReadableRequestFailureMessages() {
+        let decodingError = DecodingError.dataCorrupted(
+            .init(codingPath: [], debugDescription: "Invalid preview fixture")
+        )
+        let cases: [(Error, String)] = [
+            (URLError(.notConnectedToInternet), "ui.connection_diagnosis_no_network"),
+            (URLError(.cannotConnectToHost), "ui.error_host_unreachable"),
+            (AgentAPIError.server(status: 500, message: "JSON-RPC preview fixture"), "ui.error_host_error"),
+            (AgentAPIError.decoding(decodingError), "ui.error_invalid_response")
+        ]
+
+        for (error, key) in cases {
+            XCTAssertEqual(FilePreviewErrorPresentation.message(for: error), L10n.text(key))
+        }
+    }
+
+    func testFilePreviewErrorPresentationKeepsSpecificPreviewGuidance() {
+        let olderHost = L10n.text("ui.the_current_agentd_version_does_not_support_file")
+        for status in [404, 405] {
+            let error = AgentAPIError.server(status: status, message: "Legacy preview fixture")
+            XCTAssertEqual(FilePreviewErrorPresentation.message(for: error), olderHost)
+        }
+        XCTAssertEqual(
+            FilePreviewErrorPresentation.message(for: AgentAPIError.server(status: 413, message: "Too large")),
+            L10n.text("ui.the_file_is_too_large_and_preview_is")
+        )
+        XCTAssertEqual(
+            FilePreviewErrorPresentation.message(for: FilePreviewStoreError.invalidPayload),
+            L10n.text("ui.file_preview_content_is_invalid")
+        )
+    }
+
     func testFileImageVariantsKeepLegacyBodyAndUseConditionalRequestHeader() async throws {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AgentAPIRequestStubURLProtocol.self]
