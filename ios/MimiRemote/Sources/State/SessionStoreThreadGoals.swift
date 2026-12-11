@@ -369,7 +369,7 @@ extension SessionStore {
             }
         } catch {
             guard acceptsThreadGoalResult(operationID, in: hostScope) else { return }
-            threadGoalErrorMessage = error.localizedDescription
+            threadGoalErrorMessage = UserFacingError(error).message
         }
     }
 
@@ -415,7 +415,7 @@ extension SessionStore {
             return true
         } catch {
             guard acceptsThreadGoalResult(operationID, in: hostScope) else { return false }
-            threadGoalErrorMessage = error.localizedDescription
+            threadGoalErrorMessage = UserFacingError(error).message
             setErrorMessage(for: error)
             return false
         }
@@ -447,7 +447,7 @@ extension SessionStore {
             setStatusMessage(L10n.text("ui.target_cleared"))
         } catch {
             guard acceptsThreadGoalResult(operationID, in: hostScope) else { return }
-            threadGoalErrorMessage = error.localizedDescription
+            threadGoalErrorMessage = UserFacingError(error).message
             setErrorMessage(for: error)
         }
     }
