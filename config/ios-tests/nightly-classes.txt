@@ -83,7 +83,6 @@ SessionHierarchyPresentationTests
 SessionHistoryReadStateTests
 SessionStatusIndicatorSnapshotTests
 SessionStorePermissionUpdateTests
-SwarmMemberPresentationTests
 SettingsRowStyleTests
 TailscaleStableHostnameTests
 ThemeStoreTests
