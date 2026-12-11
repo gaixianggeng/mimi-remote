@@ -1060,9 +1060,11 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     func testComposerStatusTrayCrowdedState() async throws {
         let view = await makeComposerStatusTrayCrowdedView(width: 1024, height: 768)
 
+        // 1024pt 的首帧偶尔出现合成色差。同一窗口内的第二次绘制与原基准一致。
         try await assertStabilizedConversationSnapshot(
             of: view,
-            size: CGSize(width: 1024, height: 768)
+            size: CGSize(width: 1024, height: 768),
+            warmUpRenderer: true
         )
     }
 

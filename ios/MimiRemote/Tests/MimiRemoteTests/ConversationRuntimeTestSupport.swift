@@ -1191,6 +1191,7 @@ func assertStabilizedConversationSnapshot<Content: View>(
     precision: Float = 0.98,
     contrast: UIAccessibilityContrast? = nil,
     named: String? = nil,
+    warmUpRenderer: Bool = false,
     file: StaticString = #filePath,
     testName: String = #function,
     line: UInt = #line
@@ -1226,9 +1227,14 @@ func assertStabilizedConversationSnapshot<Content: View>(
     // 先让原生文字完成显示周期，再截取已定位的窗口，避免重挂视图触发屏外裁剪。
     try await Task.sleep(nanoseconds: 100_000_000)
     host.view.layoutIfNeeded()
-    let image = UIGraphicsImageRenderer(size: size).image { _ in
-        host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+    let renderer = UIGraphicsImageRenderer(size: size)
+    func drawSnapshot() -> UIImage {
+        renderer.image { _ in
+            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+        }
     }
+    if warmUpRenderer { _ = drawSnapshot() }
+    let image = drawSnapshot()
     assertSnapshot(
         of: image,
         as: .image(precision: precision),
