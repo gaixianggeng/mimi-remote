@@ -219,7 +219,7 @@ final class OpenWorkspaceSheetModel: ObservableObject {
             return nil
         case .failed(let message):
             guard openRequestID == requestID, !Task.isCancelled else { return nil }
-            localError = userFacingOpenWorkspaceError(message, path: targetPath)
+            localError = Self.userFacingOpenFailure(message, path: targetPath)
             return nil
         }
     }
@@ -251,18 +251,17 @@ final class OpenWorkspaceSheetModel: ObservableObject {
         return failure.message
     }
 
-    private func userFacingOpenWorkspaceError(_ message: String?, path: String) -> String {
-        let fallback = L10n.format("ui.unable_to_open_value", path)
-        guard let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return fallback
-        }
+    static func userFacingOpenFailure(_ message: String?, path: String? = nil) -> String {
+        let fallback = path.map { L10n.format("ui.unable_to_open_value", $0) }
+            ?? L10n.text("ui.error_unknown")
+        guard let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return fallback }
         let lowercased = message.lowercased()
-        if lowercased.contains("allowlist") ||
+        if let path, lowercased.contains("allowlist") ||
             message.contains("允许范围") ||
             message.contains("HTTP 403") {
             return L10n.format("ui.value_is_not_yet_within_the_authorized_scope", path)
         }
-        return message
+        return UserFacingError(rawMessage: message).message
     }
 }
 
