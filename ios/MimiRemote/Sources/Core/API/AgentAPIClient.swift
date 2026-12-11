@@ -300,7 +300,12 @@ enum FilePreviewErrorPresentation {
         if case AgentAPIError.server(let status, _) = error, status == 413 {
             return L10n.text("ui.the_file_is_too_large_and_preview_is")
         }
-        return error.localizedDescription
+        let failure = UserFacingError(error)
+        if failure.category == .offline {
+            // 预览失败后用户可以重新打开文件，离线提示对应主动重试。
+            return L10n.text("ui.connection_diagnosis_no_network")
+        }
+        return failure.message
     }
 
     private static func message(for error: FileAccessAPIError) -> String {
