@@ -1362,15 +1362,25 @@ final class AppStore: ObservableObject {
                 return true
             } catch {
                 guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
-                if Self.isConnectionProbeCancellation(error) {
+                let isSavedCandidate = candidate.route == .configured ||
+                    AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
+                    AgentAPIClient.normalizedEndpoint(normalizedEndpoint)
+                let cancelledByProbe = isSavedCandidate
+                    ? CodexAppServerConnection.isExplicitCancellation(error)
+                    : Self.isConnectionProbeCancellation(error)
+                if cancelledByProbe || Task.isCancelled {
+                    if let confirmedFailure = retainedConfiguredPreflightFailure(
+                        current: isSavedCandidate && !cancelledByProbe ? error : nil,
+                        previous: configuredRouteError, snapshot: probeSnapshot
+                    ) {
+                        return finishConnectionPreflight(with: confirmedFailure, usesTailcatExperiment: usesTailcatExperiment)
+                    }
                     restoreConnectionStatusAfterCancelledProbe(probeSnapshot)
                     return false
                 }
                 // loopback 可能运行着另一个用户配置；本机 Token 不匹配时继续尝试档案地址，
                 // 不能提前把仍有效的 Tailscale 凭据标记为失效。
-                if candidate.route == .configured ||
-                    AgentAPIClient.normalizedEndpoint(candidate.endpoint) ==
-                    AgentAPIClient.normalizedEndpoint(normalizedEndpoint) {
+                if isSavedCandidate {
                     // DNS 身份不匹配后仍可验证 IP，但后续超时不能覆盖确定的身份或鉴权错误。
                     if configuredRouteError.map(Self.isTransientGatewayProbeFailure) != false
                         || !Self.isTransientGatewayProbeFailure(error) {
@@ -1397,20 +1407,7 @@ final class AppStore: ObservableObject {
 
         guard acceptsPreflightResult(scope, snapshot: probeSnapshot) else { return false }
         let finalError = configuredRouteError ?? URLError(.cannotConnectToHost)
-        if connectionStatus.isConnected, Self.isTransientGatewayProbeFailure(finalError) {
-            return true
-        }
-        if !usesTailcatExperiment { resetConnectionRoute() }
-        if !usesTailcatExperiment, acceptsCredentialInvalidation(finalError) {
-            markCredentialsInvalid()
-            return false
-        }
-        if usesTailcatExperiment {
-            onTailcatPreflightFailure?(finalError)
-        }
-        connectionStatus = .failed(finalError.localizedDescription)
-        lastError = finalError.localizedDescription
-        return false
+        return finishConnectionPreflight(with: finalError, usesTailcatExperiment: usesTailcatExperiment)
     }
 
     /// Catalyst 只探测固定 loopback 健康端点，不扫描局域网，也不读取服务端配置文件。
@@ -1927,7 +1924,7 @@ final class AppStore: ObservableObject {
         activeConnectionRoute = route
     }
 
-    private func resetConnectionRoute() {
+    func resetConnectionRoute() {
         activeRouteEndpoint = isTailcatExperimentModeEnabled ? tailcatExperimentEndpoint : nil
         activeConnectionRoute = isTailcatExperimentModeEnabled ? .tailcat : .configured
         resetDirectRuntime()

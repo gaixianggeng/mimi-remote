@@ -48,6 +48,261 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(appStore.connectionProfiles.count, 1)
     }
 
+    func testCancelledPairingLinkRestoresPriorStateWithoutReportingFailure() async throws {
+        let gate = RouteProbeGate()
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in try await gate.wait() })
+
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+        XCTAssertEqual(store.pairingLinkAttempt, .connecting)
+
+        opening.cancel()
+        gate.fail(CancellationError())
+        await opening.value
+
+        XCTAssertEqual(appStore.connectionStatus, .idle)
+        XCTAssertNil(appStore.lastError)
+        XCTAssertEqual(store.pairingLinkAttempt, .idle)
+        XCTAssertNil(store.lastPairingLinkRoute)
+        XCTAssertTrue(appStore.connectionProfiles.isEmpty)
+    }
+
+    func testTransportCancellationDoesNotProducePairingFailure() async throws {
+        let errors: [Error] = [
+            URLError(.cancelled),
+            CodexAppServerConnectionError.transport(URLError(.cancelled))
+        ]
+        for error in errors {
+            let (store, appStore) = makeStores(routeProbe: { _, _, _ in throw error })
+            await store.openPairingLink(Self.tokenLink)
+
+            XCTAssertEqual(appStore.connectionStatus, .idle)
+            XCTAssertNil(appStore.lastError)
+            XCTAssertEqual(store.pairingLinkAttempt, .idle)
+            XCTAssertNil(store.lastPairingLinkRoute)
+            XCTAssertTrue(appStore.connectionProfiles.isEmpty)
+        }
+    }
+
+    func testCancelledExternalPairingKeepsSavedConnectionAndPriorError() async throws {
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in throw URLError(.cancelled) })
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://100.64.0.30:8787",
+            token: "existing-token"
+        ))
+        appStore.markLiveConnectionEstablished()
+        let savedProfile = try XCTUnwrap(appStore.activeConnectionProfile)
+        let previousStatus = appStore.connectionStatus
+        appStore.lastError = "existing feedback"
+
+        await store.openPairingLink(Self.tokenLink)
+
+        XCTAssertEqual(appStore.activeConnectionProfile?.id, savedProfile.id)
+        XCTAssertEqual(appStore.connectionStatus, previousStatus)
+        XCTAssertEqual(appStore.lastError, "existing feedback")
+        XCTAssertEqual(store.pairingLinkAttempt, .idle)
+        XCTAssertNil(store.lastPairingLinkRoute)
+    }
+
+    func testCancelledPairingRetryRestoresPreviouslyDisplayedFailure() async throws {
+        let gate = RouteProbeGate()
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in try await gate.wait() })
+        await store.openPairingLink(Self.expiredTicketLink)
+        let priorMessage = try XCTUnwrap(appStore.lastError)
+        XCTAssertEqual(store.pairingLinkAttempt, .failed(priorMessage))
+        store.pairingLinkAttempt = .idle  // 首次配对页消费错误后会重置该状态。
+        let lanLink = try XCTUnwrap(URL(
+            string: "mimiremote://pair?endpoint=http%3A%2F%2F192.168.1.20%3A8787&token=test-token"
+        ))
+
+        let opening = Task { await store.openPairingLink(lanLink) }
+        try await waitUntil { gate.isWaiting }
+        XCTAssertEqual(store.lastPairingLinkRoute, .lan)
+        gate.fail(URLError(.cancelled))
+        await opening.value
+
+        XCTAssertEqual(store.pairingLinkAttempt, .failed(priorMessage))
+        XCTAssertEqual(store.lastPairingLinkRoute, .tailscale)
+        XCTAssertEqual(appStore.connectionStatus, .failed(priorMessage))
+        XCTAssertEqual(appStore.lastError, priorMessage)
+    }
+
+    func testCancelledPairingDoesNotPublishHiddenPreflightFailure() async throws {
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in throw URLError(.cancelled) })
+        let message = "local preflight feedback"
+        appStore.connectionStatus = .failed(message)
+        appStore.lastError = message
+
+        await store.openPairingLink(Self.tokenLink)
+
+        XCTAssertEqual(store.pairingLinkAttempt, .idle)
+        XCTAssertNil(store.lastPairingLinkRoute)
+        XCTAssertNil(store.lastPairingOnboardingError)
+        XCTAssertEqual(appStore.connectionStatus, .failed(message))
+        XCTAssertEqual(appStore.lastError, message)
+    }
+
+    func testOlderCancelledSameRoutePairingDoesNotReplaceNewerProgress() async throws {
+        let gate = RouteProbeGate()
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in try await gate.wait() })
+        store.suspendForBackground()
+
+        let older = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { store.foregroundResumeWaiters.count == 1 }
+        let newer = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { store.foregroundResumeWaiters.count == 2 }
+
+        older.cancel()
+        await older.value
+        XCTAssertEqual(store.pairingLinkAttempt, .connecting)
+        XCTAssertEqual(store.lastPairingLinkRoute, .tailscale)
+        XCTAssertNil(appStore.lastError)
+
+        await store.resumeFromForeground()
+        try await waitUntil { gate.isWaiting }
+        gate.fail(URLError(.cancelled))
+        await newer.value
+        XCTAssertEqual(store.pairingLinkAttempt, .idle)
+        XCTAssertNil(store.lastPairingLinkRoute)
+        XCTAssertNil(appStore.lastError)
+    }
+
+    func testAdmittedPairingKeepsFeedbackWhenAnotherLinkArrives() async throws {
+        let gate = RouteProbeGate()
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in try await gate.wait() })
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+
+        await store.openPairingLink(Self.expiredTicketLink)
+        XCTAssertEqual(store.pairingLinkAttempt, .connecting)
+        XCTAssertEqual(store.lastPairingLinkRoute, .tailscale)
+        XCTAssertNil(appStore.lastError)
+
+        gate.fail(URLError(.cannotConnectToHost))
+        await opening.value
+        XCTAssertEqual(store.pairingLinkAttempt, .failed(URLError(.cannotConnectToHost).localizedDescription))
+    }
+
+    func testNewPairingWaitsForRetiredPreparationAndCommits() async throws {
+        let gate = RouteProbeGate()
+        let firstEndpoint = "http://100.64.0.1:8787"
+        let secondEndpoint = "http://192.168.1.20:8787"
+        var probedEndpoints: [String] = []
+        let (store, appStore) = makeStores(routeProbe: { endpoint, _, _ in
+            probedEndpoints.append(endpoint)
+            if endpoint == firstEndpoint {
+                try await gate.wait()
+            }
+        })
+        let older = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+        store.suspendForBackground()
+        await store.resumeFromForeground()
+
+        let lanLink = try XCTUnwrap(URL(
+            string: "mimiremote://pair?endpoint=http%3A%2F%2F192.168.1.20%3A8787&token=test-token"
+        ))
+        let newer = Task { await store.openPairingLink(lanLink) }
+        try await waitUntil { !store.connectionSwitchSupersession.idleWaiters.isEmpty }
+        XCTAssertEqual(store.pairingLinkAttempt, .connecting)
+        XCTAssertEqual(store.lastPairingLinkRoute, .lan)
+        XCTAssertEqual(probedEndpoints, [firstEndpoint])
+
+        gate.fail(AgentAPIError.credentialsInvalid(status: 401))
+        await older.value
+        await newer.value
+
+        XCTAssertEqual(probedEndpoints, [firstEndpoint, secondEndpoint])
+        XCTAssertEqual(appStore.connectionProfiles.map(\.endpoint), [secondEndpoint])
+        XCTAssertEqual(store.pairingLinkAttempt, .idle)
+        XCTAssertNil(store.lastPairingLinkRoute)
+        XCTAssertNil(appStore.lastError)
+    }
+
+    func testCancellingLinkWaitingForRetiredPreparationReleasesWaiter() async throws {
+        let gate = RouteProbeGate()
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in try await gate.wait() })
+        let older = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+        store.suspendForBackground()
+        await store.resumeFromForeground()
+
+        let waiting = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { !store.connectionSwitchSupersession.idleWaiters.isEmpty }
+        waiting.cancel()
+        await waiting.value
+        XCTAssertTrue(store.connectionSwitchSupersession.idleWaiters.isEmpty)
+        XCTAssertEqual(store.pairingLinkAttempt, .idle)
+        XCTAssertNil(store.lastPairingLinkRoute)
+
+        gate.fail(URLError(.cannotConnectToHost))
+        await older.value
+        XCTAssertNil(appStore.lastError)
+        XCTAssertEqual(appStore.connectionStatus, .idle)
+    }
+
+    func testSuspendedPairingDiscardsLateCredentialFailure() async throws {
+        let gate = RouteProbeGate()
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in try await gate.wait() })
+        await store.openPairingLink(Self.expiredTicketLink)
+        let oldMessage = try XCTUnwrap(appStore.lastError)
+        XCTAssertEqual(store.pairingLinkAttempt, .failed(oldMessage))
+        store.pairingLinkAttempt = .idle
+
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+
+        store.suspendForBackground()
+        await store.resumeFromForeground()
+        let currentMessage = "updated foreground feedback"
+        appStore.connectionStatus = .failed(currentMessage)
+        appStore.lastError = currentMessage
+        gate.fail(AgentAPIError.credentialsInvalid(status: 401))
+        await opening.value
+
+        XCTAssertEqual(store.pairingLinkAttempt, .idle)
+        XCTAssertNil(store.lastPairingLinkRoute)
+        XCTAssertNil(store.lastPairingOnboardingError)
+        XCTAssertEqual(appStore.connectionStatus, .failed(currentMessage))
+        XCTAssertEqual(appStore.lastError, currentMessage)
+        XCTAssertTrue(appStore.connectionProfiles.isEmpty)
+    }
+
+    func testCurrentPairingReportsCredentialFailureRacingTaskCancellation() async throws {
+        let gate = RouteProbeGate()
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in try await gate.wait() })
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+
+        opening.cancel()
+        let failure = AgentAPIError.credentialsInvalid(status: 401)
+        gate.fail(failure)
+        await opening.value
+
+        XCTAssertEqual(store.pairingLinkAttempt, .failed(failure.localizedDescription))
+        XCTAssertEqual(appStore.connectionStatus, .failed(failure.localizedDescription))
+        XCTAssertEqual(appStore.lastError, failure.localizedDescription)
+    }
+
+    func testSettingsResetPreventsOldPairingFeedbackRestore() async throws {
+        let gate = RouteProbeGate()
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in try await gate.wait() })
+        await store.openPairingLink(Self.expiredTicketLink)
+        let opening = Task { await store.openPairingLink(Self.tokenLink) }
+        try await waitUntil { gate.isWaiting }
+
+        store.resetConnectionForSettingsChange()
+        appStore.connectionStatus = .failed("updated connection feedback")
+        appStore.lastError = "updated connection feedback"
+        gate.fail(URLError(.cancelled))
+        await opening.value
+
+        XCTAssertEqual(store.pairingLinkAttempt, .idle)
+        XCTAssertNil(store.lastPairingLinkRoute)
+        XCTAssertEqual(appStore.connectionStatus, .failed("updated connection feedback"))
+        XCTAssertEqual(appStore.lastError, "updated connection feedback")
+    }
+
     func testConfiguredAppLeavesFirstConnectionPageStateUntouched() async throws {
         let (store, appStore) = makeStores(routeProbe: { _, _, _ in })
         _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(

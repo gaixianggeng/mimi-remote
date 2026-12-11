@@ -54,6 +54,38 @@ struct RuntimeCapabilityProbeHistory {
     }
 }
 
+/// 按 `SessionStore` 实例弱引用隔离的通道能力刷新 TTL 缓存（避免切回工作区 Tab 重复探测 config.channels）。
+@MainActor
+final class RuntimeChannelCapabilityRefreshCache {
+    private static let table = NSMapTable<SessionStore, RuntimeChannelCapabilityRefreshCache>.weakToStrongObjects()
+
+    private var lastSuccessHostScope: HostScope?
+    private var lastSuccessDate: Date?
+    private var lastSuccessHadFreshConfiguration = false
+
+    static func cache(for store: SessionStore) -> RuntimeChannelCapabilityRefreshCache {
+        if let existing = table.object(forKey: store) { return existing }
+        let created = RuntimeChannelCapabilityRefreshCache()
+        table.setObject(created, forKey: store)
+        return created
+    }
+
+    func isFresh(
+        for hostScope: HostScope, ttl: TimeInterval, now: Date, requiringFreshConfiguration: Bool = false
+    ) -> Bool {
+        guard ttl > 0, lastSuccessHostScope == hostScope, let lastSuccessDate else { return false }
+        guard !requiringFreshConfiguration || lastSuccessHadFreshConfiguration else { return false }
+        let elapsed = now.timeIntervalSince(lastSuccessDate)
+        return elapsed >= 0 && elapsed < ttl
+    }
+
+    func recordSuccess(hostScope: HostScope, at now: Date, freshConfiguration: Bool = false) {
+        lastSuccessHostScope = hostScope
+        lastSuccessDate = now
+        lastSuccessHadFreshConfiguration = freshConfiguration
+    }
+}
+
 // 线程目标（thread/goal/*）：按通道声明的能力判断入口，并读写选中会话的目标（#791）。
 extension SessionStore {
     func supportsThreadGoals(runtimeProvider: String?) -> Bool {
@@ -101,6 +133,14 @@ extension SessionStore {
         guard runtimeCapabilityProbeHistory.hostScope == appStore.activeHostScope,
               canCheckRuntimeAvailability else { return [] }
         return availableRuntimeProviders.filter { runtimeCapabilityProbeHistory.hasAvailability(for: $0, since: 1) }
+    }
+
+    var confirmedUnavailableRuntimeProviders: Set<String> {
+        guard runtimeCapabilityProbeHistory.hostScope == appStore.activeHostScope,
+              canCheckRuntimeAvailability else { return [] }
+        return Set(RuntimeFeatureSupport.runtimeProviders.filter {
+            !availableRuntimeProviders.contains($0) && runtimeCapabilityProbeHistory.hasAvailability(for: $0, since: 1)
+        })
     }
 
     func runtimeAvailability(since observation: RuntimeAvailabilityCheck.Observation) -> [String: Bool] {

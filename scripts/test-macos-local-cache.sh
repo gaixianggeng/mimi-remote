@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+real_cargo="$(command -v cargo || true)"
 TEMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mimi-macos-local-cache.XXXXXX")"
 trap 'rm -rf "$TEMP_DIR"' EXIT
 fixture="$TEMP_DIR/repo"
@@ -19,6 +20,7 @@ cp "$ROOT_DIR/scripts/check-macos-notices.sh" "$fixture/scripts/"
 cp "$ROOT_DIR/THIRD_PARTY_NOTICES.md" "$fixture/"
 cp "$ROOT_DIR/macos/MimiRemoteMac/Scripts/"{build-local,embed-agentd,install-local}.sh \
   "$fixture/macos/MimiRemoteMac/Scripts/"
+cp "$ROOT_DIR/macos/MimiRemoteMac/Scripts/build-embedded-claude-bridge.py" "$fixture/macos/MimiRemoteMac/Scripts/"
 cp "$ROOT_DIR/macos/MimiRemoteMac/Resources/LaunchAgents/com.gaixianggeng.mimi.mac.agentd.plist" \
   "$fixture/macos/MimiRemoteMac/Resources/LaunchAgents/"
 cp "$ROOT_DIR/bridges/claude-sdk/.bun-version" "$fixture/bridges/claude-sdk/"
@@ -108,6 +110,31 @@ STUB
 cat > "$TEMP_DIR/bin/cargo" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
+if [[ -n "${FIXTURE_REAL_CARGO:-}" ]]; then
+  printf '%s\n' "$1" >> "$FIXTURE_CARGO_LOG"
+  previous=""
+  for argument in "$@"; do
+    if [[ "$previous" == --target-dir ]]; then
+      lock_status=0
+      MIMI_DEVELOPMENT_CACHE_LOCK_WAIT_SECONDS=0 \
+        bash "$FIXTURE_LOCK_SCRIPT" "$argument.lock" -- true >/dev/null 2>&1 || lock_status=$?
+      [[ "$lock_status" -eq 75 ]] || { echo "Cargo 未持有共享 Rust target 锁。" >&2; exit 1; }
+      break
+    fi
+    previous="$argument"
+  done
+  "$FIXTURE_REAL_CARGO" "$@"
+  if [[ "$1" == build && "${FIXTURE_INTERRUPT_BUILD:-0}" == 1 ]]; then
+    kill -TERM "$$"
+  fi
+  if [[ "$1" == build && -n "${FIXTURE_MUTATE_SOURCE:-}" ]]; then
+    printf '\n// Modified during Cargo build\n' >> "$FIXTURE_MUTATE_SOURCE"
+  fi
+  exit 0
+fi
+if [[ "$1" == clean ]]; then
+  exit 0
+fi
 target=""
 target_dir=""
 profile="debug"
@@ -168,6 +195,53 @@ chmod +x "$output"
 STUB
 chmod +x "$TEMP_DIR/bin/"* "$TEMP_DIR/go-root/bin/go"
 
+make_cargo_workspace() {
+  local root="$1" revision="$2" crate
+  local crate_root="$root/bridges/claude/crates"
+  cat > "$root/Cargo.toml" <<'TOML'
+[workspace]
+members = ["bridges/claude/crates/bridge-core", "bridges/claude/crates/claude-bridge", "bridges/claude/crates/codex-proto"]
+resolver = "3"
+TOML
+  for crate in bridge-core claude-bridge codex-proto; do
+    mkdir -p "$crate_root/$crate/src"
+    printf '[package]\nname = "alleycat-%s"\nversion = "0.1.0"\nedition = "2024"\n' "$crate" \
+      > "$crate_root/$crate/Cargo.toml"
+  done
+  cat >> "$crate_root/claude-bridge/Cargo.toml" <<'TOML'
+[dependencies]
+alleycat-codex-proto = { path = "../codex-proto" }
+alleycat-bridge-core = { path = "../bridge-core" }
+TOML
+  printf 'pub fn fixture_bridge_core() {}\n' > "$crate_root/bridge-core/src/lib.rs"
+  printf 'include!("checkout.rs");\n' > "$crate_root/codex-proto/src/lib.rs"
+  printf 'pub fn checkout() -> &\x27static str { "%s" }\n' "$revision" > "$crate_root/codex-proto/src/checkout.rs"
+  cat > "$crate_root/claude-bridge/src/main.rs" <<'RS'
+fn main() {
+    alleycat_bridge_core::fixture_bridge_core();
+    println!("{}", alleycat_codex_proto::checkout());
+}
+RS
+  cat > "$root/Cargo.lock" <<'TOML'
+version = 4
+
+[[package]]
+name = "alleycat-bridge-core"
+version = "0.1.0"
+
+[[package]]
+name = "alleycat-claude-bridge"
+version = "0.1.0"
+dependencies = ["alleycat-bridge-core", "alleycat-codex-proto"]
+
+[[package]]
+name = "alleycat-codex-proto"
+version = "0.1.0"
+TOML
+}
+
+make_cargo_workspace "$fixture" "current"
+
 old_app="$MACOS_DERIVED_DATA_PATH/Build/Products/Release/Mimi Remote Mac.app"
 mkdir -p "$old_app"
 printf 'other-worktree\n' > "$old_app/revision"
@@ -220,6 +294,123 @@ env "GOCACHE=$caller_go_cache" "${embed_env[@]}" bash "$embed_script" >/dev/null
 printf '\nUpdated source notices\n' >> "$fixture/THIRD_PARTY_NOTICES.md"
 env "${embed_env[@]}" CONFIGURATION=Release bash "$embed_script" >/dev/null
 cmp "$fixture/THIRD_PARTY_NOTICES.md" "$bundled_notices"
+
+if [[ "$(uname -s)" == Darwin ]]; then
+  [[ -x "$real_cargo" ]] || { echo "Mac 内嵌缓存自测缺少 cargo。" >&2; exit 1; }
+  old_checkout="$TEMP_DIR/old-checkout"
+  cp -R "$fixture" "$old_checkout"
+  make_cargo_workspace "$old_checkout" "old"
+  export FIXTURE_CARGO_LOG="$TEMP_DIR/cargo.log"
+  native_arch="$(uname -m)"
+  case "$native_arch" in
+    arm64) native_target=aarch64-apple-darwin ;;
+    x86_64) native_target=x86_64-apple-darwin ;;
+  esac
+  # 原版 embed 会先创建这个目录，Cargo 只会在其子目录写缓存标记。
+  real_rust_target="$TEMP_DIR/real-embed/Debug/rust/debug/$native_target"
+  mkdir -p "$real_rust_target"
+  with_fixture_cargo() {
+    env -u CARGO_BUILD_BUILD_DIR -u CARGO_BUILD_TARGET_DIR -u CARGO_TARGET_DIR \
+      -u RUSTC_WRAPPER -u RUSTC_WORKSPACE_WRAPPER \
+      "FIXTURE_REAL_CARGO=$real_cargo" CARGO_HOME="$TEMP_DIR/real-cargo-home" \
+      CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0 "$@"
+  }
+  real_embed() (
+    local checkout="$1" build_dir="$2" cache_dir="${3:-$TEMP_DIR/real-embed}"
+    cd "$checkout"
+    with_fixture_cargo env "${embed_env[@]}" "SRCROOT=$checkout/macos/MimiRemoteMac" \
+      "ARCHS=$native_arch" "TARGET_BUILD_DIR=$build_dir" "MACOS_EMBED_CACHE_DIR=$cache_dir" \
+      bash "$checkout/macos/MimiRemoteMac/Scripts/embed-agentd.sh"
+  )
+  old_build="$TEMP_DIR/old-build"
+  current_build="$TEMP_DIR/current-build"
+  bundled_bridge="Mimi Remote Mac.app/Contents/Resources/alleycat-claude-bridge"
+  real_embed "$old_checkout" "$old_build" > "$TEMP_DIR/old-cargo.log" 2>&1 \
+    || { cat "$TEMP_DIR/old-cargo.log" >&2; exit 1; }
+  [[ "$("$old_build/$bundled_bridge" --version)" == "old" ]]
+  # 在测试缓存中保留 Cargo 写下的子目录标记，模拟升级前尚无根标记或源码指纹。
+  rm -f -- "$real_rust_target/CACHEDIR.TAG" "$real_rust_target/.mimi-claude-bridge-inputs"
+  [[ -s "$real_rust_target/$native_target/CACHEDIR.TAG" ]]
+  real_embed "$fixture" "$current_build" > "$TEMP_DIR/current-cargo.log" 2>&1 \
+    || { cat "$TEMP_DIR/current-cargo.log" >&2; exit 1; }
+  [[ "$("$current_build/$bundled_bridge" --version)" == "current" ]] \
+    || { echo "Mac 内嵌缓存自测失败：当前工作树仍使用旧工作树的 Claude bridge。" >&2; exit 1; }
+  cmp "$real_rust_target/$native_target/CACHEDIR.TAG" "$real_rust_target/CACHEDIR.TAG"
+
+  : > "$FIXTURE_CARGO_LOG"
+  real_embed "$fixture" "$current_build" "$TEMP_DIR/fresh-embed" > "$TEMP_DIR/fresh-cargo.log" 2>&1 \
+    || { cat "$TEMP_DIR/fresh-cargo.log" >&2; exit 1; }
+  [[ "$("$current_build/$bundled_bridge" --version)" == "current" ]]
+  [[ "$(cat "$FIXTURE_CARGO_LOG")" == build ]]
+  [[ -s "$TEMP_DIR/fresh-embed/Debug/rust/debug/$native_target/CACHEDIR.TAG" ]]
+
+  # 两次用原生 target 模拟切片构建，检查不同工作区快照是否会在 lipo 前被拒绝。
+  slice_dir="$TEMP_DIR/bridge-slices"
+  mkdir -p "$slice_dir"
+  stage_slice() (
+    cd "$fixture"
+    with_fixture_cargo bash "$FIXTURE_LOCK_SCRIPT" "$real_rust_target.lock" -- \
+      python3 "$fixture/macos/MimiRemoteMac/Scripts/build-embedded-claude-bridge.py" \
+        "$fixture" "$TEMP_DIR/bin/cargo" "$native_target" debug "$real_rust_target" "$slice_dir/$1" "$slice_dir/inputs"
+  )
+  stage_slice first > "$TEMP_DIR/first-slice.log" 2>&1 || { cat "$TEMP_DIR/first-slice.log" >&2; exit 1; }
+  [[ "$("$slice_dir/first" --version)" == "current" ]]
+  fixture_source="$fixture/bridges/claude/crates/codex-proto/src/checkout.rs"
+  cp "$fixture_source" "$TEMP_DIR/original-checkout.rs"
+  printf 'pub fn checkout() -> &\x27static str { "updated" }\n' > "$fixture_source"
+  : > "$FIXTURE_CARGO_LOG"
+  if stage_slice second > "$TEMP_DIR/second-slice.log" 2>&1; then
+    echo "Rust 源码变化后仍允许混合的 Claude bridge 切片。" >&2
+    exit 1
+  fi
+  grep -Fq '架构切片的 Rust 构建输入不一致' "$TEMP_DIR/second-slice.log"
+  [[ ! -e "$slice_dir/second" && ! -s "$FIXTURE_CARGO_LOG" ]]
+  cp "$TEMP_DIR/original-checkout.rs" "$fixture_source"
+
+  identical_checkout="$TEMP_DIR/identical-checkout"
+  cp -R "$fixture" "$identical_checkout"
+  : > "$FIXTURE_CARGO_LOG"
+  real_embed "$identical_checkout" "$current_build" > "$TEMP_DIR/identical-cargo.log" 2>&1 \
+    || { cat "$TEMP_DIR/identical-cargo.log" >&2; exit 1; }
+  [[ "$("$current_build/$bundled_bridge" --version)" == "current" ]]
+  [[ "$(cat "$FIXTURE_CARGO_LOG")" == build ]]
+
+  # 旧工作树先成功重编 path 依赖，再故意让二进制编译失败。
+  old_main="$old_checkout/bridges/claude/crates/claude-bridge/src/main.rs"
+  printf 'fn main() { alleycat_codex_proto::missing_fixture_api(); }\n' > "$old_main"
+  if real_embed "$old_checkout" "$old_build" > "$TEMP_DIR/broken-cargo.log" 2>&1; then
+    echo "有编译错误的临时工作树意外成功。" >&2
+    exit 1
+  fi
+  grep -Fq 'missing_fixture_api' "$TEMP_DIR/broken-cargo.log"
+  [[ ! -e "$real_rust_target/.mimi-claude-bridge-inputs" ]]
+  : > "$FIXTURE_CARGO_LOG"
+  real_embed "$fixture" "$current_build" > "$TEMP_DIR/recovered-cargo.log" 2>&1 \
+    || { cat "$TEMP_DIR/recovered-cargo.log" >&2; exit 1; }
+  [[ "$("$current_build/$bundled_bridge" --version)" == "current" ]]
+  [[ "$(cat "$FIXTURE_CARGO_LOG")" == $'clean\nbuild' ]]
+
+  # Cargo 已经重写缓存但尚未向构建器报告成功时中断，仍不能复用上一轮的指纹。
+  cp "$fixture/bridges/claude/crates/claude-bridge/src/main.rs" "$old_main"
+  if FIXTURE_INTERRUPT_BUILD=1 real_embed "$old_checkout" "$old_build" > "$TEMP_DIR/interrupted-cargo.log" 2>&1; then
+    echo "Cargo 中断后意外报告构建成功。" >&2
+    exit 1
+  fi
+  grep -Fq 'SIGTERM' "$TEMP_DIR/interrupted-cargo.log"
+  [[ ! -e "$real_rust_target/.mimi-claude-bridge-inputs" ]]
+  real_embed "$fixture" "$current_build" > "$TEMP_DIR/recovered-interrupt-cargo.log" 2>&1 \
+    || { cat "$TEMP_DIR/recovered-interrupt-cargo.log" >&2; exit 1; }
+  [[ "$("$current_build/$bundled_bridge" --version)" == "current" ]]
+
+  if FIXTURE_MUTATE_SOURCE="$fixture_source" real_embed "$fixture" "$current_build" \
+      > "$TEMP_DIR/source-change-cargo.log" 2>&1; then
+    echo "Cargo 构建期间源码变化后仍下发了缓存产物。" >&2
+    exit 1
+  fi
+  grep -Fq 'Rust 构建输入在构建期间发生变化' "$TEMP_DIR/source-change-cargo.log"
+  [[ ! -e "$real_rust_target/.mimi-claude-bridge-inputs" ]]
+fi
+
 printf ' \t\n' > "$fixture/THIRD_PARTY_NOTICES.md"
 if env "${embed_env[@]}" bash "$embed_script" > "$TEMP_DIR/blank-notices.log" 2>&1; then
   echo "Mac 内嵌自测失败：空白许可源文件被放行。" >&2
