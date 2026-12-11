@@ -8,6 +8,95 @@ import XCTest
 /// fixture 只写入脱敏的本地历史，不连接真实 runtime，也不依赖某个滚动策略布尔函数。
 @MainActor
 final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
+    func testRuntimeErrorCardsRevealTechnicalDetailsWithoutHidingReadableReasons() async throws {
+        let technical = L10n.format("ui.run_error_value", "HTTP 503 from https://provider.example.invalid/run")
+        let readable = L10n.format("ui.run_error_value", "The context limit was exceeded. Start a new conversation.")
+        let messages = [technical, readable].map {
+            ConversationMessage(role: .system, kind: .error, content: $0)
+        }
+        let layout = ConversationLayout(containerWidth: 600, horizontalSizeClass: .regular)
+        let client = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: []))
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+            logStore: LogStore(), clientFactory: { client }
+        )
+        let suite = "RuntimeErrorCardTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let view = VStack(spacing: 12) {
+            ForEach(messages) { message in
+                MessageRow(
+                    message: message, themeVersion: 0, layout: layout,
+                    showsActiveDeliveryStatus: false, showsCrossSessionOrigin: false,
+                    skills: [], retry: { _ in }, stop: {}, previewFile: { _ in throw CancellationError() }
+                )
+            }
+        }
+        .frame(width: 600)
+        .environmentObject(store)
+        .environmentObject(ThemeStore(defaults: defaults))
+        .environment(\.accessibilityEnabled, true)
+        let host = UIHostingController(rootView: view)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        _ = try await waitForRuntimeErrorCardElement(readable, in: window)
+        XCTAssertNil(runtimeErrorCardElement(technical, in: window))
+        _ = try await waitForRuntimeErrorCardElement(L10n.text("ui.error_run_failed"), in: window)
+        let show = try await waitForRuntimeErrorCardElement(L10n.text("ui.show_details"), in: window)
+        XCTAssertTrue(show.accessibilityActivate())
+        let hide = try await waitForRuntimeErrorCardElement(L10n.text("ui.hide_details"), in: window)
+        _ = try await waitForRuntimeErrorCardElement(technical, in: window)
+        XCTAssertNotNil(runtimeErrorCardElement(readable, in: window))
+
+        XCTAssertTrue(hide.accessibilityActivate())
+        _ = try await waitForRuntimeErrorCardElement(L10n.text("ui.show_details"), in: window)
+        XCTAssertNil(runtimeErrorCardElement(technical, in: window))
+    }
+
+    private func waitForRuntimeErrorCardElement(_ label: String, in window: UIWindow) async throws -> NSObject {
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            window.layoutIfNeeded()
+            if let element = runtimeErrorCardElement(label, in: window) {
+                return element
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < deadline
+        return try XCTUnwrap(runtimeErrorCardElement(label, in: window), "Missing accessibility label: \(label)")
+    }
+
+    private func runtimeErrorCardElement(_ label: String, in root: UIView) -> NSObject? {
+        var visited: Set<ObjectIdentifier> = []
+        func search(_ object: NSObject) -> NSObject? {
+            guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+            if object.accessibilityLabel == label { return object }
+            for case let child as NSObject in object.accessibilityElements ?? [] {
+                if let match = search(child) { return match }
+            }
+            let count = object.accessibilityElementCount()
+            if count != NSNotFound && count > 0 {
+                for index in 0..<count {
+                    if let child = object.accessibilityElement(at: index) as? NSObject,
+                       let match = search(child) { return match }
+                }
+            }
+            for subview in (object as? UIView)?.subviews ?? [] {
+                if let match = search(subview) { return match }
+            }
+            return nil
+        }
+        return search(root)
+    }
+
     func testActiveProcessCollapsesByDefaultWhileCommentaryStaysVisible() async throws {
         for provider in [TimelineRuntimeProviderFixture.codex, .claude, .deepseek] {
             let fixture = try makeFixture(provider: provider)

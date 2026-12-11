@@ -242,6 +242,13 @@ struct RuntimeSummaryCard: View {
             activityContent(payload)
         } else if message.kind == .plan {
             planMarkdownContent
+        } else if message.kind == .error {
+            RuntimeErrorCardContent(
+                content: message.content,
+                font: themeStore.uiFont(.caption),
+                foreground: tokens.secondaryText
+            )
+            .id(message.renderFingerprint)
         } else if message.kind == .reasoningSummary || message.kind == .commandSummary || message.kind == .fileChangeSummary {
             ConversationFoldableOutputView(
                 text: message.content,
@@ -256,7 +263,7 @@ struct RuntimeSummaryCard: View {
             Text(message.content)
                 .font(themeStore.uiFont(.caption))
                 .foregroundStyle(tokens.secondaryText)
-                .lineLimit(message.kind == .error ? nil : 3)
+                .lineLimit(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -594,6 +601,31 @@ struct RuntimeSummaryCard: View {
 
     private var tokens: ThemeTokens {
         themeStore.tokens(for: colorScheme)
+    }
+}
+
+private struct RuntimeErrorCardContent: View {
+    let content: String
+    let font: Font
+    let foreground: Color
+    @State private var showsDetail = false
+
+    var body: some View {
+        let presentation = UserFacingError(runtimeFailureMessage: content)
+        let hasTechnicalDetail = presentation.technicalDetail != nil
+        VStack(alignment: .leading, spacing: 4) {
+            Text(hasTechnicalDetail ? presentation.message : content)
+                .font(font)
+                .foregroundStyle(foreground)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+            if hasTechnicalDetail {
+                TechnicalDetailToggle(isExpanded: $showsDetail)
+                if showsDetail {
+                    TechnicalDetailPanel(detail: content)
+                }
+            }
+        }
     }
 }
 
