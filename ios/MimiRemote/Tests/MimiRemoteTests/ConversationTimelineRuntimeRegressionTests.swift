@@ -48,18 +48,33 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
             defaults.removePersistentDomain(forName: suite)
         }
 
+        let copyDetails = L10n.text("ui.copy_error_details")
+        let copiedDetails = L10n.text("ui.error_details_copied")
         _ = try await waitForRuntimeErrorCardElement(readable, in: window)
         XCTAssertNil(runtimeErrorCardElement(technical, in: window))
+        XCTAssertNil(runtimeErrorCardElement(copyDetails, in: window))
         _ = try await waitForRuntimeErrorCardElement(L10n.text("ui.error_run_failed"), in: window)
         let show = try await waitForRuntimeErrorCardElement(L10n.text("ui.show_details"), in: window)
         XCTAssertTrue(show.accessibilityActivate())
-        let hide = try await waitForRuntimeErrorCardElement(L10n.text("ui.hide_details"), in: window)
-        _ = try await waitForRuntimeErrorCardElement(technical, in: window)
+
+        // 展开的详情可以直接复制原文，无需依赖 SwiftUI 滚动容器如何暴露文字节点。
+        let copy = try await waitForRuntimeErrorCardElement(copyDetails, in: window)
+        let pasteboard = UIPasteboard.general
+        let previousItems = pasteboard.items
+        defer { pasteboard.items = previousItems }
+        pasteboard.string = "Runtime error details copy fixture"
+        XCTAssertTrue(copy.accessibilityActivate())
+        _ = try await waitForRuntimeErrorCardElement(copiedDetails, in: window)
+        let appVersion = L10n.format("ui.app_version_value", SessionLogExportBuilder.currentAppVersion())
+        XCTAssertTrue(pasteboard.string == "\(appVersion)\n\(technical)", "详情应复制完整的运行失败原文")
         XCTAssertNotNil(runtimeErrorCardElement(readable, in: window))
 
+        let hide = try await waitForRuntimeErrorCardElement(L10n.text("ui.hide_details"), in: window)
         XCTAssertTrue(hide.accessibilityActivate())
         _ = try await waitForRuntimeErrorCardElement(L10n.text("ui.show_details"), in: window)
         XCTAssertNil(runtimeErrorCardElement(technical, in: window))
+        XCTAssertNil(runtimeErrorCardElement(copyDetails, in: window))
+        XCTAssertNil(runtimeErrorCardElement(copiedDetails, in: window))
     }
 
     private func waitForRuntimeErrorCardElement(_ label: String, in window: UIWindow) async throws -> NSObject {
