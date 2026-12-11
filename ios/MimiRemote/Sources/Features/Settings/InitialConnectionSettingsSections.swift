@@ -1760,7 +1760,8 @@ struct InitialConnectionSettingsSections: View {
             ) else {
                 return
             }
-        } catch is CancellationError {
+        } catch let error where CodexAppServerConnection.isExplicitCancellation(error) {
+            // 握手可能用传输错误包装取消；只有明确取消才清除提示。
             setConnectionAttemptError(nil, route: nil, forAddComputer: errorBelongsToAddComputer)
         } catch {
             let message = ConnectionFailureGuidance.message(
