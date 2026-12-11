@@ -810,6 +810,8 @@ struct ApprovalSummary: Codable, Hashable {
         let normalizedAlwaysLabel = alwaysAllowLabel?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let normalizedNickname = sourceSubagentNickname?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let normalizedRole = sourceSubagentRole?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalizedOwning = owningSessionID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let normalizedParent = parentSessionID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.id = id
         self.title = title
         self.body = normalizedBody.isEmpty ? nil : normalizedBody
@@ -820,8 +822,8 @@ struct ApprovalSummary: Codable, Hashable {
         self.persistentPermissionRules = persistentPermissionRules
         self.alwaysAllowLabel = normalizedAlwaysLabel.isEmpty ? nil : normalizedAlwaysLabel
         self.alwaysAllowScopeUncertain = alwaysAllowScopeUncertain
-        self.owningSessionID = owningSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-        self.parentSessionID = parentSessionID?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        self.owningSessionID = normalizedOwning.isEmpty ? nil : normalizedOwning
+        self.parentSessionID = normalizedParent.isEmpty ? nil : normalizedParent
         self.sourceSubagentNickname = normalizedNickname.isEmpty ? nil : normalizedNickname
         self.sourceSubagentRole = normalizedRole.isEmpty ? nil : normalizedRole
     }
