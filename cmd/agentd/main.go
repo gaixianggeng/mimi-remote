@@ -551,7 +551,10 @@ func runStatusWithWriters(args []string, stdout, stderr io.Writer) error {
 	}
 	var runtimeStatusCh chan runtimeStatusResult
 	if *refreshRuntime && !serviceStatus.Ready() {
-		return fmt.Errorf("强制刷新运行时状态失败：%w", serviceStatus.ReadyErr)
+		return statusReadinessError{
+			message: "强制刷新运行时状态失败：" + publicStatusError(serviceStatus.ReadyErr, result.Token),
+			cause:   serviceStatus.ReadyErr,
+		}
 	}
 	if *includeRuntime && serviceStatus.Ready() {
 		runtimeStatusCh = make(chan runtimeStatusResult, 1)
@@ -736,6 +739,14 @@ func printServiceStatus(w io.Writer, status agentServiceStatus, token string) {
 		fmt.Fprintf(w, "后台服务就绪：否（%s）\n", publicStatusError(status.ReadyErr, token))
 	}
 }
+
+type statusReadinessError struct {
+	message string
+	cause   error
+}
+
+func (e statusReadinessError) Error() string { return e.message }
+func (e statusReadinessError) Unwrap() error { return e.cause }
 
 func publicStatusError(err error, secrets ...string) string {
 	if err == nil {
