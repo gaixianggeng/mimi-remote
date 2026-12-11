@@ -144,7 +144,7 @@ extension SessionStore {
                     try queuedTurnStore.remove(profileID: profileID)
                     queuedTurnStorageErrorMessage = nil
                 } catch {
-                    reportQueuedTurnStorageError(error)
+                    reportQueuedTurnStorageError(error, fallback: L10n.text("ui.queue_cleanup_failed"))
                 }
             }
             clearConnectionData()
@@ -400,7 +400,7 @@ extension SessionStore {
         } catch {
             // 档案凭据已经按 AppStore 的事务边界删除；本地队列清理失败不回滚凭据，
             // 只显式提示残留，避免界面误以为 Mac 连接仍然存在。
-            reportQueuedTurnStorageError(error)
+            reportQueuedTurnStorageError(error, fallback: L10n.text("ui.queue_cleanup_failed"))
         }
     }
 

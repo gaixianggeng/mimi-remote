@@ -30658,6 +30658,22 @@
         }
       }
     },
+    "ui.queue_cleanup_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t clear the local queue. Unsent messages may still be on this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能清理本地队列，设备上可能还保留着待发消息。"
+          }
+        }
+      }
+    },
     "ui.queue_default": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -30688,6 +30704,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "排队到下一回合"
+          }
+        }
+      }
+    },
+    "ui.queue_free_space_before_retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Free up space on this device and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请释放设备存储空间后重试。"
+          }
+        }
+      }
+    },
+    "ui.queue_restore_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t restore queued messages. Try again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法恢复待发消息，请稍后重试。"
           }
         }
       }
