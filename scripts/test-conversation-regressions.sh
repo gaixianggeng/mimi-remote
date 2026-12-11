@@ -354,6 +354,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/SessionListPresentationTests \
   -only-testing:MimiRemoteTests/TokenUsageCardSnapshotTests \
   -only-testing:MimiRemoteTests/FileAttachmentModelsTests \
+  -only-testing:MimiRemoteTests/ComposerClipboardImageTests/testMountedAnnotationPreservesStrokeAlignmentWhenViewportResizes \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testConversationBubbleAlignment \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testDefaultDarkConversationPalette \
   -only-testing:MimiRemoteTests/ConversationSnapshotTests/testEmptyConversationShowsCurrentDirectoryAcrossAppearances \
