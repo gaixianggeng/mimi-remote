@@ -202,11 +202,14 @@ final class ConnectionBenchmarkTests: XCTestCase {
         )
         let dataset = ConnectionBenchmarkDataset(samples: [sample])
 
-        let data = try dataset.encodedExport(
-            generatedAt: Date(timeIntervalSince1970: 2),
-            appVersion: "1.0 (1)",
-            osVersion: "iOS 26"
-        )
+        let encoded = Result {
+            try dataset.encodedExport(
+                generatedAt: Date(timeIntervalSince1970: 2),
+                appVersion: "1.0 (1)",
+                osVersion: "iOS 26"
+            )
+        }
+        let data = try ConnectionBenchmarkExportFailure.preparing(encoded).get()
         let text = try XCTUnwrap(String(data: data, encoding: .utf8))
 
         XCTAssertFalse(text.contains(secretEndpoint))
@@ -215,6 +218,43 @@ final class ConnectionBenchmarkTests: XCTestCase {
         XCTAssertFalse(text.lowercased().contains("token"))
         XCTAssertTrue(text.contains("\"endpointCandidate\" : \"ip_address\""))
         XCTAssertTrue(text.contains("\"failureStage\" : \"health\""))
+    }
+
+    func testExportPreparationFailureAsksToRetryWithoutEncoderDetails() {
+        let encoderError = EncodingError.invalidValue(
+            "fixture",
+            .init(codingPath: [], debugDescription: "Synthetic encoder diagnostic 12345")
+        )
+        guard case .failure(let failure) = ConnectionBenchmarkExportFailure.preparing(.failure(encoderError)) else {
+            return XCTFail("An encoding failure must stop the export.")
+        }
+        XCTAssertEqual(
+            L10n.text(failure.messageKey, language: .english),
+            "The report couldn’t be created. Try exporting it again."
+        )
+        XCTAssertEqual(L10n.text(failure.messageKey, language: .simplifiedChinese), "无法生成报告，请重新导出。")
+    }
+
+    func testExportSaveFailureSuggestsAnotherFolderWithoutFileDetails() throws {
+        let destination = URL(fileURLWithPath: "/export-fixture/synthetic-report.json")
+        let writerError = NSError(
+            domain: NSCocoaErrorDomain,
+            code: CocoaError.fileWriteNoPermission.rawValue,
+            userInfo: [
+                NSLocalizedDescriptionKey: "Synthetic writer diagnostic 54321",
+                NSFilePathErrorKey: destination.path
+            ]
+        )
+        let failure = try XCTUnwrap(ConnectionBenchmarkExportFailure.saving(.failure(writerError)))
+        XCTAssertEqual(
+            L10n.text(failure.messageKey, language: .english),
+            "The report couldn’t be saved. Try exporting it to a different folder."
+        )
+        XCTAssertEqual(
+            L10n.text(failure.messageKey, language: .simplifiedChinese),
+            "无法保存报告，请在重新导出时选择其他文件夹。"
+        )
+        XCTAssertNil(ConnectionBenchmarkExportFailure.saving(.success(destination)))
     }
 
     func testInvalidRegionIsDiscardedInsteadOfPartiallyExported() {
