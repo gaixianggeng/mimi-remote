@@ -37,6 +37,11 @@ final class ConversationTimelineViewport {
         )
     }
 
+    var mountedTailMetrics: ConversationTimelineScrollMetrics? {
+        guard scrollView?.window != nil, let metrics, metrics.contentHeight > 0 else { return nil }
+        return metrics
+    }
+
     var isUserScrolling: Bool {
         guard let scrollView else { return false }
         return scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
@@ -51,7 +56,7 @@ final class ConversationTimelineViewport {
 
     @discardableResult
     func scrollToTail(animated: Bool) -> Bool {
-        guard let scrollView, let metrics else { return false }
+        guard let scrollView, let metrics = mountedTailMetrics else { return false }
         // 显式回底直接使用 List 的原生视口；尾部哨兵暂未布局也能到达实际最底部。
         scrollView.setContentOffset(
             CGPoint(x: scrollView.contentOffset.x, y: metrics.maximumOffsetY), animated: animated

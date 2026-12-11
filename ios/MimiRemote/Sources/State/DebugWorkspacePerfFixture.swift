@@ -43,6 +43,9 @@ struct DebugWorkspacePerfLaunchOptions: Equatable, Sendable {
             options.harnessWakeupIntervalMilliseconds = parsed
         }
         options.clientConfig.harnessEnabled = options.harnessEnabled
+        if arguments.contains("--debug-perf-deepseek-only") {
+            options.clientConfig.runtimeProvidersOverride = ["deepseek"]
+        }
         if let rawDelay = value(named: "--debug-perf-page-delay-ms", in: arguments)
             ?? environment["MIMI_DEBUG_PERF_PAGE_DELAY_MS"],
            let parsed = Int(rawDelay), parsed >= 0 {
@@ -454,7 +457,9 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
     }
 
     func applySeed(pageState: WorkspaceSwipeSignpost.PageState) {
-        sessionStore.availableRuntimeProviders = apiClient.availableRuntimeProviders
+        if options.clientConfig.runtimeProvidersOverride == nil {
+            sessionStore.availableRuntimeProviders = apiClient.availableRuntimeProviders
+        }
         sessionStore.setProjectsIfChanged(apiClient.seededProjects)
         sessionStore.setRecentWorkspacesIfChanged(apiClient.seededWorkspaces)
         sessionStore.sessionListFirstPageCacheByKey.removeAll()
@@ -573,10 +578,12 @@ final class DebugWorkspacePerfFixtureHost: ObservableObject {
 struct DebugWorkspacePerfFixtureView: View {
     @StateObject private var host: DebugWorkspacePerfFixtureHost
     @State private var showingInspector = false
-    @State private var restorationRoute: WorkbenchRestorationRoute = .workspaces
+    @State private var restorationRoute: WorkbenchRestorationRoute
 
     init(appStore: AppStore) {
         _host = StateObject(wrappedValue: DebugWorkspacePerfFixtureHost(appStore: appStore))
+        let opensSessions = ProcessInfo.processInfo.arguments.contains("--debug-open-sessions")
+        _restorationRoute = State(initialValue: opensSessions ? .sessions : .workspaces)
     }
 
     var body: some View {

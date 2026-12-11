@@ -141,6 +141,7 @@ final class SessionStore: ObservableObject {
     @Published var expandedProjectIDs: Set<String> = []
     @Published var showingAllSessionProjectIDs: Set<String> = []
     @Published var isLoading = false
+    var connectionFirstLoadLoadingID: UUID?
     // 加载完成只属于当前主机代次，切换主机后不能沿用旧目录的空态判断。
     @Published var loadedWorkspaceCatalogScope: HostScope?
     @Published var webSocketStatus: WebSocketStatus = .disconnected {
@@ -183,10 +184,9 @@ final class SessionStore: ObservableObject {
         SessionID: CodexAppServerTurnOptions.CollaborationMode
     ] = [:]
     @Published var isRefreshingPermissionProfiles = false
-    /// 当前主机实际可用的 Runtime 集合。Codex 恒为可用（它是 app-server 基线通道），
-    /// 其余 provider 由 config.channels 的真实可用性决定；新增 Runtime 只扩这个集合，
-    /// 不再为每个 provider 各开一个 Bool。
+    /// 能力探测完成前先给已有会话提供 Codex 展示兜底。创建入口另核对实际观测。
     @Published var availableRuntimeProviders: Set<String> = ["codex"]
+    @Published var runtimeAvailabilityUpdateCount: UInt64 = 0
     var runtimeCapabilityProbeHistory = RuntimeCapabilityProbeHistory()
     var nativeHarnessAvailabilityObservation: (hostScope: HostScope, observedAt: Date)?
     var interruptedNativeHarnessProbeScope: HostScope?
@@ -437,7 +437,7 @@ final class SessionStore: ObservableObject {
     var networkSuspendedSessionID: SessionID?
     var networkRecoveryTask: Task<Void, Never>?
     var appLifecycleSuspendedSessionID: SessionID?
-    var isAppInBackground = false
+    @Published var isAppInBackground = false
     /// 系统相机外链唤起时可能早于 `resumeFromForeground()` 抵达；按 ID 挂起直到前台恢复完成。
     var foregroundResumeWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     // 评分邀请（#842）只在 App 进程里装配；测试和预览中的 Store 保持 nil，不产生任何请求。

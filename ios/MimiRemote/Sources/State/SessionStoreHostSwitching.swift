@@ -492,7 +492,7 @@ extension SessionStore {
             let pairingError = error as? PairingOnboardingAPIError
             if pairingError == nil,
                !isCredentialInvalidatingError(error),
-               CodexAppServerConnection.isDiagnosticCancellation(error) {
+               CodexAppServerConnection.isExplicitCancellation(error) {
                 let feedbackIsCurrent = previousFeedback.connectionStatus == appStore.connectionStatus
                     && previousFeedback.connectionError == appStore.lastError
                 let feedback = feedbackIsCurrent ? previousFeedback : nil

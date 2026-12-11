@@ -1276,6 +1276,13 @@ struct AgentErrorPayload: Codable, Hashable {
     let message: String
     let code: String?
     let retryable: Bool?
+
+    var isNonBlockingClaudeRateLimitWarning: Bool {
+        message
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .hasPrefix("claude rate-limit status: allowed_warning")
+    }
 }
 
 enum ClaudeAuthenticationRecovery {

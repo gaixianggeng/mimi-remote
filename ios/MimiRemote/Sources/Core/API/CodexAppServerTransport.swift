@@ -708,8 +708,8 @@ actor CodexAppServerConnection {
         return nil
     }
 
-    /// 诊断只认底层明确返回的取消。任务被取消时已经收到的真实失败仍然有效。
-    nonisolated static func isDiagnosticCancellation(_ error: Error) -> Bool {
+    /// 识别底层明确返回的取消，保留同时到达的真实失败和已发送请求的未知结果。
+    nonisolated static func isExplicitCancellation(_ error: Error) -> Bool {
         var current = error
         for _ in 0..<8 {
             if isCancellationError(current) { return true }
@@ -1104,7 +1104,7 @@ actor CodexAppServerConnection {
         if isCredentialInvalidatingError(error) {
             return error
         }
-        if pending.preservesCancellation, Self.isDiagnosticCancellation(error) {
+        if pending.preservesCancellation, Self.isExplicitCancellation(error) {
             return error
         }
         return CodexAppServerConnectionError.outcomeUnknown(

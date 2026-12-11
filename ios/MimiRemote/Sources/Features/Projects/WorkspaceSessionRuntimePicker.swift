@@ -163,6 +163,13 @@ enum WorkspaceSessionRuntimeChoice: String, CaseIterable, Identifiable {
         }
     }
 
+    static func confirmedAvailable(
+        runtimeProviders: Set<String>,
+        enabledRuntimes: Set<Self>
+    ) -> [Self] {
+        allCases.filter { enabledRuntimes.contains($0) && runtimeProviders.contains($0.runtimeProvider) }
+    }
+
     func isAvailable(
         in runtimeProviders: Set<String>,
         enabledRuntimes: Set<Self> = Set(allCases)
@@ -256,13 +263,11 @@ struct WorkspaceRuntimePicker: View {
             if choices.count == 1, let onlyChoice = choices.first {
                 singleChoiceBadge(
                     choice: onlyChoice,
-                    enabledSet: enabledSet,
                     tokens: tokens
                 )
             } else {
                 multiChoiceStrip(
                     choices: choices,
-                    enabledSet: enabledSet,
                     tokens: tokens
                 )
             }
@@ -272,6 +277,7 @@ struct WorkspaceRuntimePicker: View {
         .accessibilityLabel(L10n.text("ui.runtime_provider"))
         .accessibilityIdentifier("workspace.sessions.runtimePicker")
         .task(id: enabledRuntimesRawValue) {
+            guard !availableRuntimeProviders.isEmpty else { return }
             await WorkspaceSessionRuntimeChoice.recheckUnavailable(
                 in: availableRuntimeProviders,
                 enabledRuntimes: enabledSet,
@@ -283,13 +289,9 @@ struct WorkspaceRuntimePicker: View {
     @ViewBuilder
     private func singleChoiceBadge(
         choice: WorkspaceSessionRuntimeChoice,
-        enabledSet: Set<WorkspaceSessionRuntimeChoice>,
         tokens: ThemeTokens
     ) -> some View {
-        let isAvailable = choice.isAvailable(
-            in: availableRuntimeProviders,
-            enabledRuntimes: enabledSet
-        )
+        let isAvailable = availableRuntimeProviders.contains(choice.runtimeProvider)
         let label = HStack(spacing: 6) {
             if retryingRuntime == choice {
                 ProgressView().controlSize(.mini).frame(width: 14, height: 14)
@@ -340,7 +342,6 @@ struct WorkspaceRuntimePicker: View {
 
     private func multiChoiceStrip(
         choices: [WorkspaceSessionRuntimeChoice],
-        enabledSet: Set<WorkspaceSessionRuntimeChoice>,
         tokens: ThemeTokens
     ) -> some View {
         let isAllSelected = browseScope.isAll
@@ -382,10 +383,7 @@ struct WorkspaceRuntimePicker: View {
 
             ForEach(choices) { choice in
                 let isSelected = browseScope == .single(choice)
-                let isAvailable = choice.isAvailable(
-                    in: availableRuntimeProviders,
-                    enabledRuntimes: enabledSet
-                )
+                let isAvailable = availableRuntimeProviders.contains(choice.runtimeProvider)
 
                 Button {
                     if isAvailable {
@@ -547,7 +545,6 @@ struct WorkspaceRuntimePopoverPicker: View {
             if choices.count == 1, let onlyChoice = choices.first {
                 singleChoiceHeader(
                     choice: onlyChoice,
-                    enabledSet: enabledSet,
                     tokens: tokens
                 )
             } else {
@@ -586,9 +583,10 @@ struct WorkspaceRuntimePopoverPicker: View {
                 .accessibilityValue(browseScope.listTitle)
                 .accessibilityIdentifier("workspace.sessions.runtimePicker")
                 .popover(isPresented: $isPresented, arrowEdge: .top) {
-                    popoverContent(tokens: tokens, choices: choices, enabledSet: enabledSet)
+                    popoverContent(tokens: tokens, choices: choices)
                         .presentationCompactAdaptation(.popover)
                         .task {
+                            guard !availableRuntimeProviders.isEmpty else { return }
                             await WorkspaceSessionRuntimeChoice.recheckUnavailable(
                                 in: availableRuntimeProviders,
                                 enabledRuntimes: enabledSet,
@@ -604,6 +602,7 @@ struct WorkspaceRuntimePopoverPicker: View {
             }
         }
         .task(id: enabledRuntimesRawValue) {
+            guard !availableRuntimeProviders.isEmpty else { return }
             await WorkspaceSessionRuntimeChoice.recheckUnavailable(
                 in: availableRuntimeProviders,
                 enabledRuntimes: enabledSet,
@@ -615,13 +614,9 @@ struct WorkspaceRuntimePopoverPicker: View {
     @ViewBuilder
     private func singleChoiceHeader(
         choice: WorkspaceSessionRuntimeChoice,
-        enabledSet: Set<WorkspaceSessionRuntimeChoice>,
         tokens: ThemeTokens
     ) -> some View {
-        let isAvailable = choice.isAvailable(
-            in: availableRuntimeProviders,
-            enabledRuntimes: enabledSet
-        )
+        let isAvailable = availableRuntimeProviders.contains(choice.runtimeProvider)
 
         // 用户只开启了 1 个模型时不再弹出单条目气泡：可用时作为静态标题对齐展示，
         // 暂不可用时直接行内点按重新检查。
@@ -685,8 +680,7 @@ struct WorkspaceRuntimePopoverPicker: View {
 
     private func popoverContent(
         tokens: ThemeTokens,
-        choices: [WorkspaceSessionRuntimeChoice],
-        enabledSet: Set<WorkspaceSessionRuntimeChoice>
+        choices: [WorkspaceSessionRuntimeChoice]
     ) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
@@ -708,10 +702,7 @@ struct WorkspaceRuntimePopoverPicker: View {
             // 只展示用户已开启的 Runtime；暂不可用的那个允许点击重探，
             // 不能让首次网络失败把筛选器锁死到 App 重启。
             ForEach(choices) { choice in
-                let isAvailable = choice.isAvailable(
-                    in: availableRuntimeProviders,
-                    enabledRuntimes: enabledSet
-                )
+                let isAvailable = availableRuntimeProviders.contains(choice.runtimeProvider)
                 let isSelected = browseScope == .single(choice)
 
                 Button {

@@ -871,6 +871,43 @@ final class DashboardAndSettingsTests: XCTestCase {
         XCTAssertEqual(mutatingCalls.values, [])
     }
 
+    func testDashboardRecheckShowsSanitizedProbeFailureBesideDifferentRemediation() async throws {
+        let probeError = "读取状态失败：/fixture/private/state.json"
+        let report = try Self.makeValidMacPairPreflightReport(serviceCode: "service_not_running")
+        let mutatingCalls = EventRecorder()
+        let store = makeRecheckHostStore(
+            agentStatus: { .enabled },
+            status: { throw AgentClientError.commandFailed(probeError) },
+            preflight: { _, _ in report },
+            mutatingCalls: mutatingCalls
+        )
+        let coordinator = DashboardPreflightCoordinator()
+
+        await coordinator.performRecheck(store: store)
+
+        XCTAssertEqual(store.lifecycle, .degraded(probeError))
+        XCTAssertEqual(store.lastError, probeError)
+        let remediation = try XCTUnwrap(DashboardPresentation.remediation(
+            lifecycle: store.lifecycle,
+            owner: store.owner,
+            agentRegistrationState: store.agentRegistrationState,
+            hasConfiguration: store.hasConfiguration(),
+            preflightReport: try XCTUnwrap(coordinator.report),
+            preflightDiagnostics: coordinator.diagnostics
+        ))
+        XCTAssertEqual(remediation.message, "后台服务尚未运行。请在电脑上启动服务。")
+        XCTAssertEqual(remediation.primaryAction, .repairAndStartService)
+        XCTAssertEqual(
+            DashboardPresentation.additionalErrorBanner(
+                lifecycle: store.lifecycle,
+                lastError: store.lastError,
+                remediation: remediation
+            ),
+            OnboardingCopyCatalog.safeFallbackCopy
+        )
+        XCTAssertEqual(mutatingCalls.values, [])
+    }
+
     func testSingleDashboardPreflightPerRecheckClickAndStalePreflightIgnored() async throws {
         let mutatingCalls = EventRecorder()
         let preflightCalls = CallCounter()

@@ -225,6 +225,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAcceptedPlanSendSuppressesSubmittedModeBeforeSettingsEcho \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testPartialAnswerAllowsMoreItemsUntilTurnCompleted \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAgentMessageWithoutPhaseKeepsLegacyMessageProjection \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testAppServerAutomaticRetryPreservesTurnAndPendingInteractionUntilTerminalError \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testDirectIdleHistorySessionSendsThroughResumePath \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testActiveTurnConflictKeepsSessionAndPendingInputAlive \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testBootstrapHonorsThreadListRetryAfterBeforeRetrying \
@@ -318,6 +319,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/WorkspaceGitStoreTests \
   -only-testing:MimiRemoteTests/WorkspaceGitSummaryTests \
   -only-testing:MimiRemoteTests/WorkspaceHostBoundaryTests \
+  -only-testing:MimiRemoteTests/WorktreeHandoffCancellationTests \
   -only-testing:MimiRemoteTests/SessionArchiveReconciliationTests \
   -only-testing:MimiRemoteTests/LocalCompletionSupersededTests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testManualWorkspaceRefreshRestartsFromFirstCursor \

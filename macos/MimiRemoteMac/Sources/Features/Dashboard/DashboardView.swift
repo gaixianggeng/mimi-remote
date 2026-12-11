@@ -104,13 +104,12 @@ enum DashboardPresentation {
         else {
             return nil
         }
-        if let detail = lifecycle.detail?.trimmingCharacters(in: .whitespacesAndNewlines),
-           detail == trimmed
-        {
-            return nil
-        }
         let message = DiagnosticLogSanitizer.serviceMessage(trimmed)
-        return remediation?.message == message ? nil : message
+        if let remediation {
+            return remediation.message == message ? nil : message
+        }
+        let headerDetail = lifecycle.detail?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return headerDetail == trimmed ? nil : message
     }
 
     /// 仪表板「重新检查」先被动同步宿主服务归属与状态，再按最新生命周期刷新被动预检；

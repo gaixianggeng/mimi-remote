@@ -2622,7 +2622,8 @@ extension SessionStore {
     func handleWorkspaceLoadFailure(
         workspace: AgentWorkspace,
         error: Error,
-        reportForeground: Bool = true
+        reportForeground: Bool = true,
+        canApplyAfterAvailabilityCheck: () -> Bool = { true }
     ) async {
         // 页面生命周期、凭据后台挂起和旧 host waiter 的取消都不是工作区故障；
         // 这里必须先静默收口，不能二次 resolve 后把 Swift.CancellationError 写入全局错误。
@@ -2650,7 +2651,9 @@ extension SessionStore {
             }
             return
         }
-        switch await evaluateWorkspaceAvailability(workspace) {
+        let availability = await evaluateWorkspaceAvailability(workspace)
+        guard canApplyAfterAvailabilityCheck() else { return }
+        switch availability {
         case .unavailable(let message):
             markWorkspaceUnavailable(workspace.id)
             // 明确的不可用态：清掉全局错误，bootstrap 的退避重试不再死磕一个已失效的目录。

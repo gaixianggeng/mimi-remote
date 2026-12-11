@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import Observation
 import XCTest
@@ -1404,6 +1405,163 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
     }
 
     @MainActor
+    func testIncompleteMergedPageWaitsForTailcatForegroundReadiness() async throws {
+        let project = AgentProject(id: "ws-foreground", name: "Foreground", path: "/workspace/foreground")
+        let heldThirdRuntime = expectation(description: "Third runtime in flight before backgrounding")
+        let gate = AsyncReleaseGate()
+        let requests = MergedRuntimeRequests()
+        let codexPage = mergedResumePage(project: project, sessionID: "kept-codex", runtimeProvider: "codex")
+        let stalePage = mergedResumePage(project: project, sessionID: "stale-agy")
+        let resumedPage = mergedResumePage(project: project, sessionID: "resumed-agy")
+        let client = AsyncMergedCoordinatorTestClient(projects: [project]) { workspace, runtime, _ in
+            let attempt = await requests.record(workspaceID: workspace.id, runtime: runtime)
+            switch runtime {
+            case "codex":
+                return .success(codexPage)
+            case "agy":
+                if attempt == 1 {
+                    heldThirdRuntime.fulfill()
+                    await gate.wait()
+                    return .success(stalePage)
+                }
+                return .success(resumedPage)
+            default:
+                return .success(SessionsPage(sessions: []))
+            }
+        }
+        let appStore = makeIsolatedAppStore()
+        try await commitMergedTestHost("foreground-host", appStore: appStore)
+        appStore.setTailcatExperimentModeEnabled(true)
+        appStore.setTailcatExperimentEndpoint("http://127.0.0.1:19876")
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex", "claude", "agy"]
+        store.networkReachabilityStatus = .unsatisfied
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = mergedResumeKey(project: project, hostScope: appStore.activeHostScope)
+        var lifecycleChanges: [Bool] = []
+        let lifecycle = store.$isAppInBackground.sink { lifecycleChanges.append($0) }
+        defer { lifecycle.cancel() }
+        func taskKey() -> WorkspaceMergedPresentationKey? {
+            WorkspaceMergedSessionRefreshScope(key: key, sessionStore: store, hasNoConfiguredHost: false).key
+        }
+
+        XCTAssertEqual(taskKey(), key)
+        let inFlight = Task { @MainActor in
+            await coordinator.refresh(project: project, key: key, sessionStore: store, resumingMissingFirstPages: true)
+        }
+        await fulfillment(of: [heldThirdRuntime], timeout: 2)
+        let beforeBackground = await requests.runtimes(for: project.id)
+        XCTAssertEqual(Set(beforeBackground), ["codex", "claude", "agy"])
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["kept-codex"])
+
+        store.suspendForBackground()
+        appStore.suspendCredentialsForBackground()
+        XCTAssertNil(taskKey())
+        coordinator.cancelActiveRefresh(for: key)
+        inFlight.cancel()
+        appStore.setTailcatExperimentEndpoint(nil)
+        try await appStore.restoreCredentialsForForeground()
+        XCTAssertFalse(appStore.isCredentialMemorySuspended)
+        XCTAssertTrue(store.isAppInBackground)
+        XCTAssertNil(taskKey())
+        XCTAssertTrue(coordinator.needsInitialPages(for: key))
+        await gate.release()
+        await inFlight.value
+        await coordinator.refresh(project: project, key: key, sessionStore: store, resumingMissingFirstPages: true)
+
+        await store.resumeFromForeground()
+        XCTAssertEqual(lifecycleChanges, [false, true, false])
+        XCTAssertNil(taskKey(), "A failed foreground probe can leave Tailcat without an endpoint")
+        await coordinator.refresh(project: project, key: key, sessionStore: store, resumingMissingFirstPages: true)
+        let beforeRouteRecovery = await requests.runtimes(for: project.id)
+        XCTAssertEqual(beforeRouteRecovery, beforeBackground)
+        XCTAssertTrue(coordinator.needsInitialPages(for: key))
+        XCTAssertEqual(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id), ["kept-codex"])
+
+        let unavailableRouteGeneration = appStore.connectionGeneration
+        appStore.setTailcatExperimentEndpoint("http://127.0.0.1:19877")
+        XCTAssertGreaterThan(appStore.connectionGeneration, unavailableRouteGeneration)
+        XCTAssertEqual(taskKey(), key)
+        await coordinator.refresh(project: project, key: key, sessionStore: store, resumingMissingFirstPages: true)
+        let finalRequests = await requests.runtimes(for: project.id)
+        XCTAssertEqual(finalRequests, beforeBackground + ["agy"])
+        XCTAssertFalse(coordinator.needsInitialPages(for: key))
+        XCTAssertNil(store.sessionsByID["stale-agy"])
+        XCTAssertEqual(Set(coordinator.projection(for: key, sessionStore: store).visibleSessions.map(\.id)),
+                       ["kept-codex", "resumed-agy"])
+    }
+
+    @MainActor
+    func testMergedAvailabilityReconcileWaitsForForegroundAndExcludesRetiredHost() async throws {
+        let project = AgentProject(id: "ws-reconcile", name: "Reconcile", path: "/workspace/reconcile")
+        let revivedRequest = expectation(description: "Reconcile revived Claude when ready")
+        let gate = AsyncReleaseGate()
+        let requests = MergedRuntimeRequests()
+        let oldHostPage = mergedResumePage(project: project, sessionID: "old-host-claude", runtimeProvider: "claude")
+        let client = AsyncMergedCoordinatorTestClient(projects: [project]) { workspace, runtime, _ in
+            let attempt = await requests.record(workspaceID: workspace.id, runtime: runtime)
+            guard runtime == "claude" else { return .success(SessionsPage(sessions: [])) }
+            if attempt == 1 { revivedRequest.fulfill() }
+            await gate.wait()
+            return .success(oldHostPage)
+        }
+        let appStore = makeIsolatedAppStore()
+        try await commitMergedTestHost("old-host", appStore: appStore)
+        let store = SessionStore(
+            appStore: appStore,
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+        store.projects = [project]
+        store.availableRuntimeProviders = ["codex"]
+        store.networkReachabilityStatus = .unsatisfied
+        let coordinator = WorkspaceMergedSessionCoordinator()
+        let key = mergedResumeKey(project: project, hostScope: appStore.activeHostScope)
+        await coordinator.refresh(project: project, key: key, sessionStore: store, resumingMissingFirstPages: true)
+
+        store.suspendForBackground()
+        store.availableRuntimeProviders.insert("claude")
+        let earlyReconcile = Task { @MainActor in
+            await coordinator.reconcileAvailableRuntimeProviders(project: project, key: key, sessionStore: store)
+        }
+        // A regression must return a failed assertion rather than hang on the simulated gateway.
+        let earlyReconcileReturned = expectation(description: "Background reconcile returns without waiting for transport")
+        let earlyCheck = Task { @MainActor in
+            await earlyReconcile.value
+            earlyReconcileReturned.fulfill()
+        }
+        await fulfillment(of: [earlyReconcileReturned], timeout: 1)
+        let beforeForeground = await requests.runtimes(for: project.id)
+        XCTAssertEqual(beforeForeground, ["codex"])
+        if beforeForeground != ["codex"] {
+            await gate.release()
+            await earlyCheck.value
+            return
+        }
+        await store.resumeFromForeground()
+        let reconcile = Task { @MainActor in
+            await coordinator.reconcileAvailableRuntimeProviders(project: project, key: key, sessionStore: store)
+        }
+        await fulfillment(of: [revivedRequest], timeout: 2)
+        try await commitMergedTestHost("next-host", appStore: appStore)
+        XCTAssertNotEqual(appStore.activeHostScope, key.hostScope)
+        await gate.release()
+        await reconcile.value
+        XCTAssertNil(store.sessionsByID["old-host-claude"])
+        store.availableRuntimeProviders.insert("agy")
+        await coordinator.reconcileAvailableRuntimeProviders(project: project, key: key, sessionStore: store)
+        let finalRequests = await requests.runtimes(for: project.id)
+        XCTAssertEqual(finalRequests, ["codex", "claude"])
+    }
+
+    @MainActor
     func testSwitchingWorkspacesDuringManualRefreshRestoresPreviousStreamImmediately() async {
         let project = AgentProject(id: "ws-manual", name: "Manual", path: "/workspace/manual")
         let refreshReachedAgy = expectation(description: "Manual refresh reached the third runtime")
@@ -1465,12 +1623,29 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         )
     }
 
-    private func mergedResumePage(project: AgentProject, sessionID: String) -> SessionsPage {
+    @MainActor
+    private func commitMergedTestHost(_ id: String, appStore: AppStore) async throws {
+        let committed = try await appStore.commitConnectionSettings(
+            PreparedConnectionSettings(
+                endpoint: "https://192.0.2.20:8787",
+                token: "test-token",
+                profileTarget: .newProfile(id: id, displayName: id),
+                installationID: id
+            )
+        )
+        XCTAssertTrue(committed)
+    }
+
+    private func mergedResumePage(
+        project: AgentProject,
+        sessionID: String,
+        runtimeProvider: String = "agy"
+    ) -> SessionsPage {
         let date = Date(timeIntervalSince1970: 1_700_000_000)
         let session = AgentSession(
             id: sessionID, projectID: project.id, project: project.name, dir: project.path,
             title: sessionID, status: SessionStatus.completed.rawValue,
-            source: "agy", runtimeProvider: "agy", resumeID: sessionID,
+            source: runtimeProvider, runtimeProvider: runtimeProvider, resumeID: sessionID,
             createdAt: date, updatedAt: date
         )
         return SessionsPage(

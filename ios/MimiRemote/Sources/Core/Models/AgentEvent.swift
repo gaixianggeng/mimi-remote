@@ -821,13 +821,18 @@ struct CodexAppServerEventProjector {
             let payload = errorPayload(from: params, fallback: "app-server warning")
             // 兼容尚未升级的 Claude bridge：allowed_warning 只表示接近额度阈值，
             // 账号快照会单独更新用量，不应再生成红色时间线故障卡。
-            guard !isNonBlockingClaudeRateLimitWarning(payload) else {
+            guard !payload.isNonBlockingClaudeRateLimitWarning else {
                 return nil
             }
             return .warning(payload, metadata)
         case "error":
+            let payload = errorPayload(from: params, fallback: "app-server error")
+            if params["willRetry"]?.boolValue == true {
+                // app-server 会在同一回合自动重试，保留流式缓冲和等待中的交互。
+                return .warning(payload, metadata)
+            }
             clearStreamedText(sessionID: metadata.sessionID, turnID: metadata.turnID)
-            return .error(errorPayload(from: params, fallback: "app-server error"), metadata)
+            return .error(payload, metadata)
         default:
             return nil
         }
@@ -1615,13 +1620,6 @@ struct CodexAppServerEventProjector {
                 ?? nestedString(in: params, key: "error", nestedKey: "code"),
             retryable: params["retryable"]?.boolValue ?? params["willRetry"]?.boolValue
         )
-    }
-
-    private func isNonBlockingClaudeRateLimitWarning(_ payload: AgentErrorPayload) -> Bool {
-        payload.message
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-            .hasPrefix("claude rate-limit status: allowed_warning")
     }
 
     private func appServerMessageID(turnID: TurnID?, itemID: AgentItemID?) -> MessageID? {

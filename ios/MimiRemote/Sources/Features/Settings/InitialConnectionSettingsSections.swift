@@ -1935,7 +1935,9 @@ struct InitialConnectionSettingsSections: View {
         forAddComputer: Bool,
         switchRequestID: UUID? = nil
     ) async -> Bool {
-        let didLoad = await sessionStore.refreshAfterConnectionCommit(maxWait: maxWait)
+        let outcome = await sessionStore.refreshAfterConnectionCommitOutcome(maxWait: maxWait)
+        guard outcome != .cancelled, !Task.isCancelled else { return false }
+        let didLoad = outcome == .loaded
         draft.applyCommittedConnectionRefresh(
             didLoad: didLoad,
             route: route,
