@@ -4,6 +4,36 @@ import XCTest
 
 @MainActor
 final class WorkspaceHostBoundaryTests: XCTestCase {
+    func testOpenWorkspaceSheetHidesRequestDetailsButKeepsAuthorizationHint() async {
+        let requestPath = "/tmp/request-failure"
+        let authorizationPath = "/tmp/outside-scope"
+        let client = MockSessionStoreClient(
+            projects: [],
+            sessions: [],
+            resolveResults: [
+                requestPath: .failure(AgentAPIError.server(status: 500, message: "Synthetic backend detail")),
+                authorizationPath: .failure(AgentAPIError.server(status: 403, message: "outside allowlist")),
+            ]
+        )
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+
+        let requestResult = await model.open(path: requestPath)
+        XCTAssertNil(requestResult)
+        XCTAssertEqual(model.localError, L10n.text("ui.error_host_error"))
+
+        let authorizationResult = await model.open(path: authorizationPath)
+        XCTAssertNil(authorizationResult)
+        XCTAssertEqual(
+            model.localError,
+            L10n.format("ui.value_is_not_yet_within_the_authorized_scope", authorizationPath)
+        )
+    }
+
     func testExplicitCancelRevokesWorkspaceOpenBeforeViewTaskIsCancelled() async {
         for lateError in [nil, URLError(.timedOut)] {
             let workspace = AgentWorkspace(project: makeProject(id: "cancelled-workspace"))
