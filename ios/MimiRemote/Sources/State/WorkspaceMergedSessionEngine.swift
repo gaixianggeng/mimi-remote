@@ -3,6 +3,8 @@ import Foundation
 /// K 路合并工作区视图的投影结果（供 `WorkspaceDetailView` 直接消费）。
 struct WorkspaceMergedProjection: Equatable {
     let visibleSessions: [AgentSession]
+    let displayableCount: Int
+    /// 用于分页填充，排除本轮因超时而仅保留展示的会话。
     let totalLoadedListableCount: Int
     let strictCommittedCount: Int
     let completeness: WorkspaceMergedCompleteness
@@ -59,6 +61,8 @@ struct WorkspaceMergedSessionEngine: Equatable {
         let runtime: WorkspaceSessionRuntimeChoice
         var status: StreamStatus = .idle
         var rawEntries: [RawEntry] = []
+        /// 同工作区手动刷新超时时，上次可见的数据只用于展示。
+        var retainedTimedOutEntries: [RawEntry] = []
         var nextCursor: String?
         var hasMore: Bool = true
         var integrity: RuntimeSessionListIntegrity = .trusted
@@ -75,6 +79,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
             lhs.runtime == rhs.runtime
                 && lhs.status == rhs.status
                 && lhs.rawEntries == rhs.rawEntries
+                && lhs.retainedTimedOutEntries == rhs.retainedTimedOutEntries
                 && lhs.nextCursor == rhs.nextCursor
                 && lhs.hasMore == rhs.hasMore
                 && lhs.integrity == rhs.integrity
@@ -88,6 +93,14 @@ struct WorkspaceMergedSessionEngine: Equatable {
 
         var isHealthyForStrictPrefix: Bool {
             integrity == .trusted && !everDegradedInChain && !orderViolated
+        }
+
+        var displayEntries: [RawEntry] {
+            retainedTimedOutEntries.isEmpty ? rawEntries : retainedTimedOutEntries
+        }
+
+        var hasRestorablePage: Bool {
+            hasLoadedAnyPage || !retainedTimedOutEntries.isEmpty
         }
 
         var canFetchMore: Bool {
@@ -132,12 +145,16 @@ struct WorkspaceMergedSessionEngine: Equatable {
         guard var stream = streams[runtime] else { return }
         stream.status = .unavailable(reason)
         stream.hasMore = false
+        stream.retainedTimedOutEntries.removeAll()
         streams[runtime] = stream
     }
 
-    mutating func markFailed(_ runtime: WorkspaceSessionRuntimeChoice, message: String) {
+    mutating func markFailed(
+        _ runtime: WorkspaceSessionRuntimeChoice, message: String, retainingPageFrom previous: StreamState? = nil
+    ) {
         guard var stream = streams[runtime] else { return }
         stream.status = .failed(message)
+        stream.retainedTimedOutEntries = previous?.displayEntries ?? []
         streams[runtime] = stream
     }
 
@@ -161,9 +178,10 @@ struct WorkspaceMergedSessionEngine: Equatable {
     /// - 若主机探测确认某未加载流不在可用集合内且当前非加载态，标为 `.hostDisabled` 避免误报不可用横幅。
     @discardableResult
     mutating func reconcileAvailableRuntimeProviders(
-        _ availableRuntimeProviders: Set<String>
+        _ availableRuntimeProviders: Set<String>,
+        confirmedUnavailableRuntimeProviders: Set<String> = []
     ) -> (didMutate: Bool, didReviveAnyStream: Bool) {
-        guard !availableRuntimeProviders.isEmpty else {
+        guard !availableRuntimeProviders.isEmpty || !confirmedUnavailableRuntimeProviders.isEmpty else {
             return (false, false)
         }
         var didMutate = false
@@ -176,11 +194,13 @@ struct WorkspaceMergedSessionEngine: Equatable {
                 didMutate = true
                 didReviveAnyStream = true
             } else if !isAvailable,
+                      !availableRuntimeProviders.isEmpty || confirmedUnavailableRuntimeProviders.contains(runtime.runtimeProvider),
                       !stream.hasLoadedAnyPage,
                       !stream.status.isHostDisabled,
                       stream.status != .loading {
                 stream.status = .hostDisabled
                 stream.hasMore = false
+                stream.retainedTimedOutEntries.removeAll()
                 streams[runtime] = stream
                 didMutate = true
             }
@@ -188,12 +208,14 @@ struct WorkspaceMergedSessionEngine: Equatable {
         return (didMutate, didReviveAnyStream)
     }
 
-    mutating func resetForRefresh(availableRuntimeProviders: Set<String>) {
+    mutating func resetForRefresh(
+        availableRuntimeProviders: Set<String>, confirmedUnavailableRuntimeProviders: Set<String> = []
+    ) {
         knownOwnershipByKey.removeAll()
         for runtime in enabledRuntimes {
             var state = StreamState(runtime: runtime)
-            if !availableRuntimeProviders.isEmpty,
-               !availableRuntimeProviders.contains(runtime.runtimeProvider) {
+            if confirmedUnavailableRuntimeProviders.contains(runtime.runtimeProvider)
+                || (!availableRuntimeProviders.isEmpty && !availableRuntimeProviders.contains(runtime.runtimeProvider)) {
                 state.status = .hostDisabled
                 state.hasMore = false
             }
@@ -213,6 +235,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
         if isRefresh {
             stream = StreamState(runtime: runtime)
         }
+        stream.retainedTimedOutEntries.removeAll()
         stream.rpcCount += 1
 
         // 1) 合并外部 Store 已知子会话归属。
@@ -442,6 +465,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
         if activeStreams.isEmpty {
             return WorkspaceMergedProjection(
                 visibleSessions: [],
+                displayableCount: 0,
                 totalLoadedListableCount: 0,
                 strictCommittedCount: 0,
                 completeness: .allUnavailable,
@@ -456,17 +480,21 @@ struct WorkspaceMergedSessionEngine: Equatable {
 
         let anyLoaded = activeStreams.contains(where: \.hasLoadedAnyPage)
         let allUnavailableOrFailed = activeStreams.allSatisfy { $0.status.isUnavailableOrFailed }
+        let hasRetainedRows = activeStreams.contains { !$0.retainedTimedOutEntries.isEmpty }
+        let activeRuntimeProviders = Set(activeStreams.map { $0.runtime.runtimeProvider })
 
         // 尚未收到任何远端页且非全不可用：返回 `.cachedPreview` 瞬时投影本地 Store 缓存。
-        if !anyLoaded && !allUnavailableOrFailed {
+        if !anyLoaded && !allUnavailableOrFailed && !hasRetainedRows {
             let preview = Self.deduplicatedAndSorted(
                 cachedFallbackSessions,
                 hostScope: hostScope,
+                runtimeProviders: activeRuntimeProviders,
                 knownOwnership: knownOwnership,
                 archivedKeys: archivedKeys
             )
             return WorkspaceMergedProjection(
                 visibleSessions: Array(preview.prefix(clampedTarget)),
+                displayableCount: preview.count,
                 totalLoadedListableCount: preview.count,
                 strictCommittedCount: 0,
                 completeness: .cachedPreview,
@@ -476,10 +504,11 @@ struct WorkspaceMergedSessionEngine: Equatable {
             )
         }
 
-        if allUnavailableOrFailed {
+        if allUnavailableOrFailed && !hasRetainedRows {
             let unavailable = activeStreams.map(\.runtime)
             return WorkspaceMergedProjection(
                 visibleSessions: [],
+                displayableCount: 0,
                 totalLoadedListableCount: 0,
                 strictCommittedCount: 0,
                 completeness: .allUnavailable,
@@ -521,12 +550,14 @@ struct WorkspaceMergedSessionEngine: Equatable {
             let runtimeTieRank: Int
             let streamOrdinal: Int
             let isStrict: Bool
+            let isRetained: Bool
         }
 
         var rankedByKey: [CanonicalSessionKey: RankedEntry] = [:]
 
         for stream in activeStreams {
-            for raw in stream.rawEntries {
+            let isRetained = !stream.retainedTimedOutEntries.isEmpty
+            for raw in stream.displayEntries {
                 // 过滤归档与已识别的子会话（复用 isSubagentThread 合并归属，P1-2a/2b）。
                 guard !archivedKeys.contains(raw.canonicalKey) else { continue }
                 let canonical = canonicalByKey[raw.canonicalKey]
@@ -538,7 +569,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
 
                 let liveSession = canonical ?? raw.session
                 let eligibleStrict: Bool
-                if stream.isHealthyForStrictPrefix, let ms = raw.sortEvidence.epochMsValue {
+                if !isRetained, stream.isHealthyForStrictPrefix, let ms = raw.sortEvidence.epochMsValue {
                     if !hasUnexhaustedHealthyStream {
                         eligibleStrict = true
                     } else if let wm = watermarkMs, wm != Int64.max {
@@ -556,7 +587,8 @@ struct WorkspaceMergedSessionEngine: Equatable {
                     sortEvidence: raw.sortEvidence,
                     runtimeTieRank: raw.canonicalKey.runtimeTieRank,
                     streamOrdinal: raw.streamOrdinal,
-                    isStrict: eligibleStrict
+                    isStrict: eligibleStrict,
+                    isRetained: isRetained
                 )
                 rankedByKey[raw.canonicalKey] = candidate
             }
@@ -565,7 +597,8 @@ struct WorkspaceMergedSessionEngine: Equatable {
         // 补入本设备新创建的会话（不因旧首屏未包含而消失）。
         for created in newlyCreatedSessions {
             let key = CanonicalSessionKey(session: created, hostScope: hostScope)
-            guard !archivedKeys.contains(key),
+            guard activeRuntimeProviders.contains(key.runtimeProvider),
+                  !archivedKeys.contains(key),
                   rankedByKey[key] == nil,
                   !SubagentOwnershipEvidence(session: created)
                       .merged(with: knownOwnershipByKey[key])
@@ -580,7 +613,8 @@ struct WorkspaceMergedSessionEngine: Equatable {
                 sortEvidence: evidence,
                 runtimeTieRank: key.runtimeTieRank,
                 streamOrdinal: -1,
-                isStrict: true
+                isStrict: true,
+                isRetained: false
             )
         }
 
@@ -597,9 +631,13 @@ struct WorkspaceMergedSessionEngine: Equatable {
             )
         }
 
+        var freshListableCount = 0
         var strictListableCount = 0
-        for entry in sortedAll where entry.isStrict {
-            strictListableCount += 1
+        for entry in sortedAll where !entry.isRetained {
+            freshListableCount += 1
+            if entry.isStrict {
+                strictListableCount += 1
+            }
         }
 
         let unavailableRuntimes = activeStreams
@@ -633,7 +671,9 @@ struct WorkspaceMergedSessionEngine: Equatable {
             || budgetExhausted
 
         let completeness: WorkspaceMergedCompleteness
-        if allExhaustedAndTrusted {
+        if allUnavailableOrFailed && sortedAll.isEmpty {
+            completeness = .allUnavailable
+        } else if allExhaustedAndTrusted {
             completeness = .completeExhausted
         } else if !hasPartialFactor && strictListableCount >= clampedTarget {
             completeness = .complete
@@ -648,11 +688,12 @@ struct WorkspaceMergedSessionEngine: Equatable {
 
         return WorkspaceMergedProjection(
             visibleSessions: visibleSessions,
-            totalLoadedListableCount: sortedAll.count,
+            displayableCount: sortedAll.count,
+            totalLoadedListableCount: freshListableCount,
             strictCommittedCount: strictListableCount,
             completeness: completeness,
             canLoadMore: canLoadMore,
-            hasInitialContent: anyLoaded || !visibleSessions.isEmpty,
+            hasInitialContent: anyLoaded || allUnavailableOrFailed || !visibleSessions.isEmpty,
             partialNotice: partialNotice
         )
     }
@@ -740,6 +781,7 @@ struct WorkspaceMergedSessionEngine: Equatable {
     private static func deduplicatedAndSorted(
         _ sessions: [AgentSession],
         hostScope: HostScope,
+        runtimeProviders: Set<String>,
         knownOwnership: [CanonicalSessionKey: SubagentOwnershipEvidence] = [:],
         archivedKeys: Set<CanonicalSessionKey>
     ) -> [AgentSession] {
@@ -755,7 +797,8 @@ struct WorkspaceMergedSessionEngine: Equatable {
         unique.reserveCapacity(sessions.count)
         for item in sessions {
             let key = CanonicalSessionKey(session: item, hostScope: hostScope)
-            guard !archivedKeys.contains(key),
+            guard runtimeProviders.contains(key.runtimeProvider),
+                  !archivedKeys.contains(key),
                   !SubagentOwnershipEvidence(session: item)
                       .merged(with: knownOwnership[key])
                       .isSubagent,

@@ -379,6 +379,251 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertNil(store.lastError)
     }
 
+    func testCancelledIPFallbackPreservesConfiguredDNSCredentialRejection() async throws {
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                throw URLError(.cancelled)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertFalse(connected)
+        XCTAssertTrue(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.lastError, ConnectionTerminationStatus.credentialsInvalid.message)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testCancelledIPFallbackPreservesConfiguredDNSInstallationMismatch() async throws {
+        let fixture = try makeConfiguredDNSPreflight(
+            versionProbe: { endpoint, _, _ in
+                VersionResponse(
+                    name: "agentd", version: "test",
+                    installationID: endpoint == Self.savedDirectEndpoint ? "test-installation" : "other-installation"
+                )
+            },
+            probe: { endpoint, _, _ in
+                if endpoint == Self.savedDirectEndpoint {
+                    throw CodexAppServerConnectionError.transport(URLError(.cancelled))
+                }
+            }
+        )
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        let mismatch = ConnectionProfileError.installationIdentityMismatch(profileName: "Saved phone host")
+        XCTAssertFalse(connected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.connectionStatus, .failed(mismatch.localizedDescription))
+        XCTAssertEqual(fixture.store.lastError, mismatch.localizedDescription)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testFirstConfiguredProbeCancellationKeepsPreviousStateWithoutIPFallback() async throws {
+        let fixture = try makeConfiguredDNSPreflight { _, _, _ in
+            throw CodexAppServerConnectionError.transport(URLError(.cancelled))
+        }
+        fixture.store.connectionStatus = .failed("previous error")
+        fixture.store.lastError = "previous error"
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertFalse(connected)
+        XCTAssertEqual(fixture.store.connectionStatus, .failed("previous error"))
+        XCTAssertEqual(fixture.store.lastError, "previous error")
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Array(Self.savedPreflightEndpoints.prefix(1)))
+    }
+
+    func testCancelledIPFallbackDiscardsEarlierRejectionAfterNewLiveConnection() async throws {
+        let fallback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                _ = await fallback.probe()
+                throw URLError(.cancelled)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await fallback.waitForProbe()
+        fixture.store.markLiveConnectionEstablished()
+        await fallback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertTrue(fixture.store.connectionStatus.isConnected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertNil(fixture.store.lastError)
+    }
+
+    func testCancelledIPFallbackDiscardsEarlierRejectionAfterHostReplacement() async throws {
+        let fallback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                _ = await fallback.probe()
+                throw URLError(.cancelled)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await fallback.waitForProbe()
+        let replacementEndpoint = "http://100.64.0.2:8787"
+        _ = try await fixture.store.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: replacementEndpoint, token: "replacement-token",
+            profileTarget: .newProfile(id: "replacement", displayName: "Replacement")
+        ))
+        await fallback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertEqual(fixture.store.activeConnectionProfileID, "replacement")
+        XCTAssertEqual(fixture.store.connectionEndpoint, replacementEndpoint)
+        XCTAssertTrue(fixture.store.connectionStatus.isConnected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertNil(fixture.store.lastError)
+    }
+
+    func testSuccessfulIPFallbackCanRecoverFromConfiguredDNSCredentialRejection() async throws {
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint != Self.savedDirectEndpoint {
+                throw AgentAPIError.credentialsInvalid(
+                    status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+                )
+            }
+        }
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertTrue(connected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.connectionEndpoint, Self.savedDirectEndpoint)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testPreflightTaskCancellationPreservesCurrentDNSCredentialRejection() async throws {
+        let dns = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { _, token, _ in
+            _ = await dns.probe()
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await dns.waitForProbe()
+        preflight.cancel()
+        await dns.finish(true)
+
+        _ = await preflight.value
+        XCTAssertTrue(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.lastError, ConnectionTerminationStatus.credentialsInvalid.message)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Array(Self.savedPreflightEndpoints.prefix(1)))
+    }
+
+    func testPreflightTaskCancellationKeepsDNSRejectionWhenIPFailsTransiently() async throws {
+        let fallback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                _ = await fallback.probe()
+                throw URLError(.timedOut)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await fallback.waitForProbe()
+        preflight.cancel()
+        await fallback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertTrue(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.lastError, ConnectionTerminationStatus.credentialsInvalid.message)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testPreflightTaskCancellationIgnoresUnrelatedLoopbackCredentialRejection() async throws {
+        let loopback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight(prefersLocalConnection: true) { _, token, _ in
+            _ = await loopback.probe()
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        fixture.store.connectionStatus = .connected("previous route")
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await loopback.waitForProbe()
+        preflight.cancel()
+        await loopback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertEqual(fixture.store.connectionStatus, .connected("previous route"))
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertNil(fixture.store.lastError)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, [Self.optionalLoopbackEndpoint])
+    }
+
+    func testWrappedCancellationFromOptionalLoopbackDoesNotBlockSavedDNS() async throws {
+        let fixture = try makeConfiguredDNSPreflight(prefersLocalConnection: true) { endpoint, _, _ in
+            if endpoint == Self.optionalLoopbackEndpoint {
+                throw CodexAppServerConnectionError.transport(URLError(.cancelled))
+            }
+        }
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertTrue(connected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.connectionEndpoint, Self.savedPreflightEndpoints[0])
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, [Self.optionalLoopbackEndpoint, Self.savedPreflightEndpoints[0]])
+    }
+
+    private static let optionalLoopbackEndpoint = "http://127.0.0.1:8787"
+    private static let savedDirectEndpoint = "http://100.64.0.1:8787"
+    private static let savedPreflightEndpoints = ["http://saved-host.fixture.ts.net:8787", savedDirectEndpoint]
+
+    private func makeConfiguredDNSPreflight(
+        prefersLocalConnection: Bool = false,
+        versionProbe: ConnectionRouteVersionProbe? = nil,
+        probe: @escaping ConnectionRouteProbe
+    ) throws -> (store: AppStore, recorder: ConnectionRouteProbeRecorder) {
+        let suite = "DNSPreflight.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let profile = ConnectionProfile(
+            id: "saved-host", displayName: "Saved phone host", endpoint: Self.savedDirectEndpoint,
+            tailscaleDNSName: "saved-host.fixture.ts.net", lastSuccessfulAt: nil, installationID: "test-installation"
+        )
+        XCTAssertEqual(profile.connectionCandidates, Self.savedPreflightEndpoints)
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("fixture-token", profileID: profile.id)
+        let recorder = ConnectionRouteProbeRecorder()
+        let store = AppStore(
+            defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: prefersLocalConnection,
+            localAgentProbe: { _, _ in },
+            routeProbe: { endpoint, token, timeout in
+                await recorder.record(endpoint)
+                try await probe(endpoint, token, timeout)
+            },
+            routeVersionProbe: versionProbe
+        )
+        XCTAssertEqual(store.authenticatedCredentialFingerprint, connectionCredentialFingerprint("fixture-token"))
+        return (store, recorder)
+    }
+
     func testCancelledAutomaticConnectionTestKeepsConnectedStatus() async throws {
         let store = makeIsolatedAppStore()
         store.endpoint = "http://100.64.0.1:8787"
