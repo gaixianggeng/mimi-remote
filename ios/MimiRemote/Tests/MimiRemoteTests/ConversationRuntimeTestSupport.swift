@@ -1188,6 +1188,11 @@ func conversationTimelineIsStabilizing(in rootView: UIView) -> Bool {
     return isViewEffectivelyVisible(marker, within: rootView)
 }
 
+enum ConversationSnapshotAttachments {
+    case comparedImage
+    case composerDrawPair(ThemeInterfaceStyle)
+}
+
 @MainActor
 func assertStabilizedConversationSnapshot<Content: View>(
     of view: Content,
@@ -1195,10 +1200,43 @@ func assertStabilizedConversationSnapshot<Content: View>(
     precision: Float = 0.98,
     contrast: UIAccessibilityContrast? = nil,
     named: String? = nil,
-    attachDiagnosticImage: Bool = false,
+    attachments: ConversationSnapshotAttachments? = nil,
     file: StaticString = #filePath,
     testName: String = #function,
     line: UInt = #line
+) async throws {
+    try await withStabilizedConversationSnapshot(
+        of: view, size: size, contrast: contrast, attachments: attachments
+    ) { image in
+        assertSnapshot(
+            of: image,
+            as: .image(precision: precision),
+            named: named,
+            file: file,
+            testName: testName,
+            line: line
+        )
+    }
+}
+
+@MainActor
+func captureStabilizedComposerControl<Content: View>(
+    of view: Content,
+    size: CGSize,
+    interfaceStyle: ThemeInterfaceStyle
+) async throws {
+    try await withStabilizedConversationSnapshot(
+        of: view, size: size, contrast: nil, attachments: .composerDrawPair(interfaceStyle)
+    ) { _ in }
+}
+
+@MainActor
+private func withStabilizedConversationSnapshot<Content: View>(
+    of view: Content,
+    size: CGSize,
+    contrast: UIAccessibilityContrast?,
+    attachments: ConversationSnapshotAttachments?,
+    useFirstDraw: (UIImage) -> Void
 ) async throws {
     let host = UIHostingController(rootView: view)
     host.safeAreaRegions = []
@@ -1231,26 +1269,130 @@ func assertStabilizedConversationSnapshot<Content: View>(
     // 先让原生文字完成显示周期，再截取已定位的窗口，避免重挂视图触发屏外裁剪。
     try await Task.sleep(nanoseconds: 100_000_000)
     host.view.layoutIfNeeded()
-    let image = UIGraphicsImageRenderer(size: size).image { _ in
-        host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+    let renderer = UIGraphicsImageRenderer(size: size)
+    func draw() -> (image: UIImage, completed: Bool) {
+        var completed = false
+        let image = renderer.image { _ in
+            completed = host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+        }
+        return (image, completed)
     }
-    if attachDiagnosticImage {
-        let pixels = try XCTUnwrap(image.pngData())
-        let attachment = XCTAttachment(data: pixels, uniformTypeIdentifier: "public.png")
-        attachment.name = "composer-render-\(Int(size.width))x\(Int(size.height))"
-        attachment.lifetime = .keepAlways
-        XCTContext.runActivity(named: "Capture the compared Composer frame") { activity in
-            activity.add(attachment)
+
+    let firstStarted = CACurrentMediaTime()
+    let first = draw()
+    switch attachments {
+    case .none:
+        break
+    case .comparedImage:
+        let image = try composerImageAttachment(first.image, name: "\(Int(size.width))x\(Int(size.height))")
+        XCTContext.runActivity(named: "Capture the compared Composer frame") { $0.add(image) }
+    case let .composerDrawPair(interfaceStyle):
+        let firstFrame = ComposerSnapshotFrame(
+            view: host.view, window: window, interfaceStyle: interfaceStyle,
+            drawCompleted: first.completed, elapsedSinceFirstDraw: 0
+        )
+        // Both draws use the same renderer and mounted hierarchy with no remount or artificial delay.
+        let secondStarted = CACurrentMediaTime()
+        let second = draw()
+        let secondFrame = ComposerSnapshotFrame(
+            view: host.view, window: window, interfaceStyle: interfaceStyle,
+            drawCompleted: second.completed, elapsedSinceFirstDraw: secondStarted - firstStarted
+        )
+        let name = "\(Int(size.width))x\(Int(size.height))-\(interfaceStyle.rawValue)"
+        let firstImage = try composerImageAttachment(first.image, name: "\(name)-first")
+        let secondImage = try composerImageAttachment(second.image, name: "\(name)-second")
+        let metadata = ComposerSnapshotDrawPair(
+            interfaceStyle: interfaceStyle.rawValue,
+            frames: [firstFrame, secondFrame]
+        )
+        let metadataAttachment = XCTAttachment(
+            data: try JSONEncoder().encode(metadata), uniformTypeIdentifier: "public.json"
+        )
+        metadataAttachment.name = "composer-frame-metadata-\(name)"
+        metadataAttachment.lifetime = .keepAlways
+        XCTContext.runActivity(named: "Capture two draws from one mounted Composer") { activity in
+            activity.add(firstImage)
+            activity.add(secondImage)
+            activity.add(metadataAttachment)
         }
     }
-    assertSnapshot(
-        of: image,
-        as: .image(precision: precision),
-        named: named,
-        file: file,
-        testName: testName,
-        line: line
-    )
+    useFirstDraw(first.image)
+}
+
+private func composerImageAttachment(_ image: UIImage, name: String) throws -> XCTAttachment {
+    let attachment = XCTAttachment(data: try XCTUnwrap(image.pngData()), uniformTypeIdentifier: "public.png")
+    attachment.name = "composer-render-\(name)"
+    attachment.lifetime = .keepAlways
+    return attachment
+}
+
+private struct ComposerSnapshotDrawPair: Encodable {
+    let interfaceStyle: String
+    let frames: [ComposerSnapshotFrame]
+}
+
+private struct ComposerSnapshotFrame: Encodable {
+    let elapsedSinceFirstDraw: TimeInterval
+    let drawCompleted: Bool
+    let mountedInCaptureWindow: Bool
+    let captureWindowIsKey: Bool
+    let windowFrame: CGRect
+    let hostBounds: CGRect
+    let composerEditorFrame: CGRect?
+    let displayScale: CGFloat
+    let horizontalSizeClass: Int
+    let verticalSizeClass: Int
+    let userInterfaceStyle: Int
+    let reduceTransparency: Bool
+    let accessibilityContrast: Int
+    let resolvedComposerSurface: String
+
+    @MainActor
+    init(
+        view: UIView,
+        window: UIWindow,
+        interfaceStyle: ThemeInterfaceStyle,
+        drawCompleted: Bool,
+        elapsedSinceFirstDraw: TimeInterval
+    ) {
+        self.elapsedSinceFirstDraw = elapsedSinceFirstDraw
+        self.drawCompleted = drawCompleted
+        mountedInCaptureWindow = view.window === window
+        captureWindowIsKey = window.isKeyWindow
+        windowFrame = window.frame
+        hostBounds = view.bounds
+        if let editor = Self.composerEditor(in: view), isViewEffectivelyVisible(editor, within: view) {
+            composerEditorFrame = editor.convert(editor.bounds, to: view)
+        } else {
+            composerEditorFrame = nil
+        }
+        let traits = view.traitCollection
+        displayScale = traits.displayScale
+        horizontalSizeClass = traits.horizontalSizeClass.rawValue
+        verticalSizeClass = traits.verticalSizeClass.rawValue
+        userInterfaceStyle = traits.userInterfaceStyle.rawValue
+        let reducesTransparency = UIAccessibility.isReduceTransparencyEnabled
+        reduceTransparency = reducesTransparency
+        accessibilityContrast = traits.accessibilityContrast.rawValue
+        // The crowded fixture uses Composer's floating card; the production resolver determines its material.
+        resolvedComposerSurface = String(describing: ComposerCardResolvedSurface.resolve(
+            usesFloatingGlass: true,
+            interfaceStyle: interfaceStyle,
+            reduceTransparency: reducesTransparency,
+            increasedContrast: traits.accessibilityContrast == .high
+        ))
+    }
+
+    @MainActor
+    private static func composerEditor(in view: UIView) -> UIView? {
+        if view is CommandSubmitTextView, view.accessibilityIdentifier == "composer.textInput" {
+            return view
+        }
+        for subview in view.subviews {
+            if let editor = composerEditor(in: subview) { return editor }
+        }
+        return nil
+    }
 }
 
 @MainActor

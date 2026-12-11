@@ -1063,7 +1063,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         try await assertStabilizedConversationSnapshot(
             of: view,
             size: CGSize(width: 1024, height: 768),
-            attachDiagnosticImage: true
+            attachments: .composerDrawPair(.glass)
         )
     }
 
@@ -1131,7 +1131,17 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         try await assertStabilizedConversationSnapshot(
             of: view,
             size: CGSize(width: 420, height: 768),
-            attachDiagnosticImage: true
+            attachments: .comparedImage
+        )
+    }
+
+    func testOpaqueComposerStatusTrayCrowdedDiagnostic() async throws {
+        let view = await makeComposerStatusTrayCrowdedView(width: 1024, height: 768, interfaceStyle: .classic)
+
+        try await captureStabilizedComposerControl(
+            of: view,
+            size: CGSize(width: 1024, height: 768),
+            interfaceStyle: .classic
         )
     }
 
@@ -1299,7 +1309,8 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         goalExpanded: Bool = false,
         usesCompactIPadDefault: Bool = false,
         goalStatus: ThreadGoalStatus = .active,
-        sessionStatus: String = "running"
+        sessionStatus: String = "running",
+        interfaceStyle: ThemeInterfaceStyle? = nil
     ) async -> some View {
         let project = AgentProject(id: "tray-project", name: "tray-project", path: "/Users/me/code/tray-project")
         let sessionID = "crowded"
@@ -1345,6 +1356,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             fallbackSessionID: sessionID
         )
         let themeStore = makeThemeStore()
+        if let interfaceStyle { themeStore.interfaceStyle = interfaceStyle }
         if usesCompactIPadDefault {
             themeStore.applyDeviceDefaultFontScale(
                 isPad: true,

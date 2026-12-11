@@ -131,7 +131,7 @@ jobs:
             abort "Missing exact iOS 26.2 comparison runtime" unless expected
           '
 
-      - name: Run the reported and adjacent Composer snapshots four times
+      - name: Run the reported Composer snapshot and controls four times
         if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1353-composer-snapshot-capture'
         run: >-
           bash ./scripts/ios-dev.sh test
@@ -143,8 +143,9 @@ jobs:
           -test-iterations 4
           -only-testing:MimiRemoteTests/ConversationSnapshotTests/testComposerStatusTrayCrowdedState
           -only-testing:MimiRemoteTests/ConversationSnapshotTests/testComposerStatusTrayCrowdedCompactWidth
+          -only-testing:MimiRemoteTests/ConversationSnapshotTests/testOpaqueComposerStatusTrayCrowdedDiagnostic
 
-      - name: Collect exact test results and all compared images
+      - name: Collect test results, same-mount images and frames
         if: always() && github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1353-composer-snapshot-capture'
         shell: bash
         run: |
@@ -162,12 +163,22 @@ jobs:
               > "$output/test-results.json"
           cat "$output/test-results.json"
           xcrun xcresulttool export attachments --path "$result" --output-path "$output"
-          jq '[.. | objects | select((.suggestedHumanReadableName? // "") | contains("composer-render-")) |
-            {suggestedHumanReadableName, exportedFileName, isAssociatedWithFailure}]' \
-            "$output/manifest.json" > "$output/image-index.json"
-          jq -e 'all(.[]; .exportedFileName | ascii_downcase | endswith(".png")) and
-            any(.[]; .suggestedHumanReadableName | contains("1024x768")) and
-            any(.[]; .suggestedHumanReadableName | contains("420x768"))' "$output/image-index.json"
+          jq '[.[] | .testIdentifier as $test | .attachments[] |
+            select(.suggestedHumanReadableName | startswith("composer-render-") or startswith("composer-frame-metadata-")) |
+            {testIdentifier: $test, repetitionNumber, suggestedHumanReadableName, exportedFileName, isAssociatedWithFailure}]' \
+            "$output/manifest.json" > "$output/capture-index.json"
+          jq -e '
+            def complete($name; $extension):
+              [.[] | select(.suggestedHumanReadableName | startswith($name + "_")) |
+                select(.exportedFileName | ascii_downcase | endswith($extension)) | .repetitionNumber] |
+              sort == [1, 2, 3, 4];
+            complete("composer-render-420x768"; ".png") and
+            complete("composer-render-1024x768-glass-first"; ".png") and
+            complete("composer-render-1024x768-glass-second"; ".png") and
+            complete("composer-render-1024x768-classic-first"; ".png") and
+            complete("composer-render-1024x768-classic-second"; ".png") and
+            complete("composer-frame-metadata-1024x768-glass"; ".json") and
+            complete("composer-frame-metadata-1024x768-classic"; ".json")' "$output/capture-index.json"
 
       - name: Upload Composer snapshot evidence
         if: always() && github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1353-composer-snapshot-capture'
@@ -176,9 +187,7 @@ jobs:
           name: composer-snapshot-capture-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/composer-snapshot-capture/*.png
-            ${{ runner.temp }}/composer-snapshot-capture/test-results.json
-            ${{ runner.temp }}/composer-snapshot-capture/image-index.json
-            ${{ runner.temp }}/composer-snapshot-capture/manifest.json
+            ${{ runner.temp }}/composer-snapshot-capture/*.json
           if-no-files-found: ignore
           retention-days: 14
 
