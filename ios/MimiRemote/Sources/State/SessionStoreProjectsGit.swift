@@ -233,7 +233,7 @@ extension SessionStore {
             lease = try captureWorkspaceHostLease()
         } catch {
             commandActionsByPath[targetPath] = []
-            commandActionErrorByPath[targetPath] = error.localizedDescription
+            commandActionErrorByPath[targetPath] = UserFacingError(error).message
             return
         }
         isRefreshingCommandActions = true
@@ -251,7 +251,7 @@ extension SessionStore {
         } catch {
             guard canApplyWorkspaceHostResult(lease) else { return }
             commandActionsByPath[targetPath] = []
-            commandActionErrorByPath[targetPath] = error.localizedDescription
+            commandActionErrorByPath[targetPath] = UserFacingError(error).message
         }
     }
 
@@ -320,7 +320,7 @@ extension SessionStore {
         do {
             lease = try captureWorkspaceHostLease()
         } catch {
-            commandActionErrorByPath[run.path] = error.localizedDescription
+            commandActionErrorByPath[run.path] = UserFacingError(error).message
             return
         }
         runningCommandActionPath = run.path
@@ -349,7 +349,7 @@ extension SessionStore {
             commandActionErrorByPath.removeValue(forKey: run.path)
         } catch {
             guard canApplyWorkspaceHostResult(lease) else { return }
-            commandActionErrorByPath[run.path] = error.localizedDescription
+            commandActionErrorByPath[run.path] = UserFacingError(error).message
         }
     }
 
