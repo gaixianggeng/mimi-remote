@@ -1467,7 +1467,7 @@ final class SessionStore: ObservableObject {
             queuedRunningTurnsBySessionID = [:]
             pendingPermissionTurnBoundariesBySessionID = [:]
             permissionTurnRetryRequirementsByClientMessageID = [:]
-            reportQueuedTurnStorageError(error)
+            reportQueuedTurnStorageError(error, fallback: L10n.text("ui.queue_restore_failed"))
         }
     }
 
@@ -1496,15 +1496,21 @@ final class SessionStore: ObservableObject {
             queuedRunningTurnsBySessionID = previous
             pendingPermissionTurnBoundariesBySessionID = previousPermissionBoundaries
             permissionTurnRetryRequirementsByClientMessageID = previousRetryRequirements
-            reportQueuedTurnStorageError(error)
+            let reason = (error as? CocoaError)?.code == .fileWriteOutOfSpace
+                ? L10n.text("ui.queue_free_space_before_retry")
+                : L10n.text("ui.please_try_again_later")
+            reportQueuedTurnStorageError(error, fallback: L10n.format("ui.failed_to_save_local_queue_value", reason))
             return false
         }
     }
 
-    func reportQueuedTurnStorageError(_ error: Error) {
-        let message = L10n.format("ui.failed_to_save_local_queue_value", error.localizedDescription)
+    func reportQueuedTurnStorageError(_ error: Error, fallback: String) {
+        // 队列自身的版本和容量提示可直接展示，文件系统错误可能含文件名，只放在详情里。
+        let message = (error as? QueuedTurnStoreError)?.localizedDescription ?? fallback
         queuedTurnStorageErrorMessage = message
-        setErrorMessage(message)
+        setErrorMessage(message, presentation: UserFacingError(
+            category: .unknown, message: message, technicalDetail: error.localizedDescription
+        ))
     }
 
     func queuedTurnLocation(
