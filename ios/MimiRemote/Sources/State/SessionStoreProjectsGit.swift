@@ -760,9 +760,15 @@ extension SessionStore {
             && Self.normalizedRuntimeProvider(session.runtimeProvider ?? session.source) == "codex"
     }
 
+    enum SessionRenameOutcome: Equatable {
+        case renamed
+        case cancelled
+        case failed(OperationFeedback)
+    }
+
     @discardableResult
     func renameSession(_ session: AgentSession, name: String) async -> Bool {
-        await renameSessionReportingFailure(session, name: name) == nil
+        await renameSessionOutcome(session, name: name) == .renamed
     }
 
     func isSessionActionHostCurrent(_ scope: HostScope) -> Bool {
@@ -774,46 +780,42 @@ extension SessionStore {
         return true
     }
 
-    /// 重命名会话；失败时返回已经写入状态通道的失败反馈，成功返回 nil。
-    ///
-    /// 重命名弹窗需要就地展示失败原因并保留输入，不能只依赖会被后续写入覆盖的全局提示（#508）。
-    func renameSessionReportingFailure(
+    /// 弹窗就地展示真实失败，明确取消时结束保存并保留输入。
+    func renameSessionOutcome(
         _ session: AgentSession,
         name: String,
         hostScope: HostScope? = nil
-    ) async -> OperationFeedback? {
+    ) async -> SessionRenameOutcome {
         let scope = hostScope ?? appStore.activeHostScope
-        guard isSessionActionHostCurrent(scope) else { return Self.staleHostOperationFeedback }
+        guard isSessionActionHostCurrent(scope) else { return .cancelled }
 
         let normalized = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard supportsCodexThreadManagement(session), !normalized.isEmpty else {
-            return reportOperationFailure(.described(L10n.text("ui.session_name_cannot_be_empty")))
+            return .failed(reportOperationFailure(.described(L10n.text("ui.session_name_cannot_be_empty"))))
         }
         guard normalized.utf8.count <= 256 else {
-            return reportOperationFailure(.described(L10n.text("ui.session_name_cannot_exceed_256_bytes")))
+            return .failed(reportOperationFailure(.described(L10n.text("ui.session_name_cannot_exceed_256_bytes"))))
         }
         do {
             let lease = try captureProjectsGitHostLease()
-            guard isSessionActionHostCurrent(scope) else { return Self.staleHostOperationFeedback }
+            guard isSessionActionHostCurrent(scope) else { return .cancelled }
             try await lease.client.setThreadName(threadID: session.id, name: normalized)
-            guard isSessionActionHostCurrent(scope) else { return Self.staleHostOperationFeedback }
+            guard isSessionActionHostCurrent(scope) else { return .cancelled }
             // 名称由 app-server 持久化；再读一次权威 thread，立即刷新侧栏，不维护第二份本地标题。
             let refreshed = try? await lease.client.session(id: session.id, afterSeq: nil)
-            guard isSessionActionHostCurrent(scope) else { return Self.staleHostOperationFeedback }
+            guard isSessionActionHostCurrent(scope) else { return .cancelled }
             if let refreshed {
                 upsert(refreshed.session)
             }
             setStatusMessage(L10n.format("ui.session_renamed_to_value", normalized))
-            return nil
+            return .renamed
         } catch {
-            guard isSessionActionHostCurrent(scope) else { return Self.staleHostOperationFeedback }
-            return reportOperationFailure(error) { L10n.format("ui.rename_failed_value", $0) }
+            // 写出后的结果未知仍需提示；只有明确取消或旧主机结果可以静默结束。
+            guard isSessionActionHostCurrent(scope),
+                  !CodexAppServerConnection.isExplicitCancellation(error)
+            else { return .cancelled }
+            return .failed(reportOperationFailure(error) { L10n.format("ui.rename_failed_value", $0) })
         }
-    }
-
-    /// 结果返回时电脑已经切换：不写入任何提示（不属于当前电脑），但调用方仍需知道没有成功。
-    private static var staleHostOperationFeedback: OperationFeedback {
-        OperationFeedback(kind: .failure, message: L10n.text("ui.error_unknown"))
     }
 
     @discardableResult

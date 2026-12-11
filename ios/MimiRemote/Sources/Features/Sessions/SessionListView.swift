@@ -1820,17 +1820,20 @@ struct SessionRenameSheet: View {
         guard !isSaving, !name.isEmpty, sessionStore.isSessionActionHostCurrent(hostScope) else { return }
         isSaving = true
         Task {
-            let failure = await sessionStore.renameSessionReportingFailure(session, name: name, hostScope: hostScope)
+            let outcome = await sessionStore.renameSessionOutcome(session, name: name, hostScope: hostScope)
             guard sessionStore.isSessionActionHostCurrent(hostScope) else { return }
             isSaving = false
-            guard let failure else {
+            switch outcome {
+            case .renamed:
                 dismiss()
-                return
+            case .cancelled:
+                break
+            case .failed(let failure):
+                // 弹窗挡住了顶部提示：原因改在输入框下方展示，并收起被遮住的那一条，避免关闭后重复弹出。
+                self.failure = failure
+                sessionStore.dismissOperationFeedback(id: failure.id)
+                AccessibilityNotification.Announcement(failure.message).post()
             }
-            // 弹窗挡住了顶部提示：原因改在输入框下方展示，并收起被遮住的那一条，避免关闭后重复弹出。
-            self.failure = failure
-            sessionStore.dismissOperationFeedback(id: failure.id)
-            AccessibilityNotification.Announcement(failure.message).post()
         }
     }
 }

@@ -519,25 +519,73 @@ final class OperationFeedbackStoreTests: XCTestCase {
         let store = makeStore(client: client)
         store.upsert(session)
 
-        let failure = await store.renameSessionReportingFailure(session, name: "新的名字")
+        let outcome = await store.renameSessionOutcome(session, name: "新的名字")
+        guard case .failed(let failure) = outcome else {
+            return XCTFail("明确的服务端失败应返回失败反馈")
+        }
 
         let expected = L10n.format("ui.rename_failed_value", L10n.text("ui.error_host_error"))
-        XCTAssertEqual(failure?.kind, .failure)
-        XCTAssertEqual(failure?.message, expected)
-        XCTAssertTrue(failure?.technicalDetail?.contains("500") == true, "原始 HTTP 状态只进详情")
+        XCTAssertEqual(failure.kind, .failure)
+        XCTAssertEqual(failure.message, expected)
+        XCTAssertTrue(failure.technicalDetail?.contains("500") == true, "原始 HTTP 状态只进详情")
         XCTAssertEqual(store.statusMessage, expected)
-        XCTAssertEqual(store.operationFeedback?.id, failure?.id, "失败必须有可见反馈，不能静默")
+        XCTAssertEqual(store.operationFeedback?.id, failure.id, "失败必须有可见反馈，不能静默")
         XCTAssertEqual(store.sessionsByID[session.id]?.title, "修复 Git 状态", "失败后标题保持原样")
         XCTAssertEqual(client.requestedThreadNames, [RequestedThreadName(threadID: session.id, name: "新的名字")])
 
         // 弹窗就地展示后收起浮层；再次保存（重试）成功时得到普通反馈。
-        store.dismissOperationFeedback(id: failure?.id)
+        store.dismissOperationFeedback(id: failure.id)
         XCTAssertNil(store.operationFeedback)
         client.setThreadNameError = nil
-        let retried = await store.renameSessionReportingFailure(session, name: "新的名字")
-        XCTAssertNil(retried)
+        let retried = await store.renameSessionOutcome(session, name: "新的名字")
+        XCTAssertEqual(retried, .renamed)
         XCTAssertEqual(store.statusMessage, L10n.format("ui.session_renamed_to_value", "新的名字"))
         XCTAssertEqual(store.operationFeedback?.kind, .info)
+    }
+
+    func testRenameCancellationKeepsTitleAndExistingFeedback() async {
+        let errors: [Error] = [
+            CancellationError(),
+            CodexAppServerConnectionError.transport(URLError(.cancelled))
+        ]
+        let session = makeCodexSession()
+
+        for error in errors {
+            let client = MockSessionStoreClient(projects: [], sessions: [session])
+            client.setThreadNameError = error
+            let store = makeStore(client: client)
+            store.upsert(session)
+            store.setStatusMessage("已有会话提示")
+            let priorFeedback = store.operationFeedback
+
+            let outcome = await store.renameSessionOutcome(session, name: "新的名字")
+
+            XCTAssertEqual(outcome, .cancelled)
+            XCTAssertEqual(store.operationFeedback, priorFeedback)
+            XCTAssertEqual(store.statusMessage, "已有会话提示")
+            XCTAssertEqual(store.sessionsByID[session.id]?.title, session.title)
+            XCTAssertEqual(client.requestedThreadNames, [RequestedThreadName(threadID: session.id, name: "新的名字")])
+        }
+    }
+
+    func testRenameStillReportsUnconfirmedResultAfterRequestWasSent() async {
+        let session = makeCodexSession()
+        let client = MockSessionStoreClient(projects: [], sessions: [session])
+        client.setThreadNameError = CodexAppServerConnectionError.outcomeUnknown(
+            method: "thread/name/set", id: .int(2), cause: URLError(.cancelled).localizedDescription
+        )
+        let store = makeStore(client: client)
+        store.upsert(session)
+
+        let outcome = await store.renameSessionOutcome(session, name: "新的名字")
+        guard case .failed(let failure) = outcome else {
+            return XCTFail("已发送且结果无法确认时应返回失败反馈")
+        }
+
+        XCTAssertEqual(failure.kind, .failure)
+        XCTAssertEqual(failure.message, L10n.format("ui.rename_failed_value", L10n.text("ui.error_outcome_unknown")))
+        XCTAssertEqual(store.operationFeedback?.id, failure.id)
+        XCTAssertEqual(store.sessionsByID[session.id]?.title, session.title)
     }
 
     func testRenameValidationFailureIsReportedInsteadOfSilentlyIgnored() async {
@@ -545,10 +593,13 @@ final class OperationFeedbackStoreTests: XCTestCase {
         let store = makeStore(client: MockSessionStoreClient(projects: [], sessions: [session]))
         let tooLong = String(repeating: "名", count: 100)
 
-        let failure = await store.renameSessionReportingFailure(session, name: tooLong)
+        let outcome = await store.renameSessionOutcome(session, name: tooLong)
+        guard case .failed(let failure) = outcome else {
+            return XCTFail("无效名称应返回失败反馈")
+        }
 
-        XCTAssertEqual(failure?.message, L10n.text("ui.session_name_cannot_exceed_256_bytes"))
-        XCTAssertNil(failure?.technicalDetail)
+        XCTAssertEqual(failure.message, L10n.text("ui.session_name_cannot_exceed_256_bytes"))
+        XCTAssertNil(failure.technicalDetail)
         XCTAssertEqual(store.operationFeedback?.kind, .failure)
     }
 
@@ -597,13 +648,13 @@ final class OperationFeedbackStoreTests: XCTestCase {
 
         let feedbackBeforeStaleSubmit = store.operationFeedback?.id
         for staleScope in [scopeA, previousScopeB] {
-            let renameFailure = await store.renameSessionReportingFailure(
+            let renameOutcome = await store.renameSessionOutcome(
                 sessionA, name: "旧弹窗的名称", hostScope: staleScope
             )
             let didStartReview = await store.startReview(
                 sessionA, target: .uncommittedChanges, hostScope: staleScope
             )
-            XCTAssertNotNil(renameFailure)
+            XCTAssertEqual(renameOutcome, .cancelled)
             XCTAssertFalse(didStartReview)
         }
         XCTAssertEqual(store.sessionsByID[sessionB.id]?.title, sessionB.title)
@@ -613,9 +664,9 @@ final class OperationFeedbackStoreTests: XCTestCase {
         XCTAssertTrue(clientB.requestedThreadNames.isEmpty)
         XCTAssertTrue(clientB.requestedSessionReviews.isEmpty)
 
-        let renameFailure = await store.renameSessionReportingFailure(sessionB, name: "新名称", hostScope: scopeB)
+        let renameOutcome = await store.renameSessionOutcome(sessionB, name: "新名称", hostScope: scopeB)
         let didStartReview = await store.startReview(sessionB, target: .uncommittedChanges, hostScope: scopeB)
-        XCTAssertNil(renameFailure)
+        XCTAssertEqual(renameOutcome, .renamed)
         XCTAssertTrue(didStartReview)
         XCTAssertEqual(clientB.requestedThreadNames, [RequestedThreadName(threadID: sessionB.id, name: "新名称")])
         XCTAssertEqual(clientB.requestedSessionReviews, [
