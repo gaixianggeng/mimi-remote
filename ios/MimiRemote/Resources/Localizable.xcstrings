@@ -27484,6 +27484,23 @@
         }
       }
     },
+    "ui.pairing_verification_cancelled": {
+      "comment": "Neutral scanner status when verification was interrupted, with continue scanning and paste actions below.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Verification cancelled"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "验证已取消"
+          }
+        }
+      }
+    },
     "ui.params_must_be_object": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
