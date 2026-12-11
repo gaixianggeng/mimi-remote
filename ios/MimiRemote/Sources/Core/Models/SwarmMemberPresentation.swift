@@ -77,8 +77,9 @@ enum SwarmMemberPresentation {
         if normalized.contains("approval") || normalized.contains("waiting_for_approval") {
             return true
         }
+        // 协议侧 statusMessage 用英文 token；展示文案由 UI 经 L10n 生成，勿在此硬编码中文。
         let message = (statusMessage ?? "").lowercased()
-        return message.contains("awaiting approval") || message.contains("waiting for approval") || message.contains("待审批")
+        return message.contains("awaiting approval") || message.contains("waiting for approval")
     }
 
     static func isCancelled(status: String?, statusMessage: String?) -> Bool {
