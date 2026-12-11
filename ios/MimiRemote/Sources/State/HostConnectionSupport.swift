@@ -1,6 +1,40 @@
 import Foundation
 import Network
 import os
+import Security
+
+struct ForegroundCredentialRestoreScope {
+    enum FailureDisposition: Equatable {
+        case cancelled
+        case deferred
+        case failed
+    }
+
+    let credentialLifecycleGeneration: UInt64
+    private let host: HostScope
+    private let profileID: String?
+
+    @MainActor init(_ store: AppStore, expectedLifecycleGeneration: UInt64? = nil) {
+        credentialLifecycleGeneration = expectedLifecycleGeneration ?? store.credentialLifecycleGeneration
+        host = store.activeHostScope
+        profileID = store.activeConnectionProfileID
+    }
+
+    @MainActor func isCurrent(_ store: AppStore) -> Bool {
+        credentialLifecycleGeneration == store.credentialLifecycleGeneration
+            && host == store.activeHostScope
+            && profileID == store.activeConnectionProfileID
+    }
+
+    @MainActor func failureDisposition(_ error: Error, for store: AppStore) -> FailureDisposition {
+        guard isCurrent(store), !isCancellationError(error) else { return .cancelled }
+        if case TokenStoreError.loadFailed(errSecUserCanceled) = error {
+            return Task.isCancelled ? .cancelled : .deferred
+        }
+        // 同一恢复周期内已经收到的真实读取失败仍需反馈，不用任务的取消标记推断错误类型。
+        return .failed
+    }
+}
 
 enum PairingLinkError: LocalizedError, Equatable {
     case unsupportedURL
