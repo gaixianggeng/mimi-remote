@@ -243,7 +243,12 @@ final class OpenWorkspaceSheetModel: ObservableObject {
         if case AgentAPIError.server(let status, _) = error, status == 403 {
             return L10n.text("ui.the_directory_is_not_within_authorization_scope_or")
         }
-        return error.localizedDescription
+        let failure = UserFacingError(error)
+        if failure.category == .offline {
+            // 目录浏览需要用户点重试，不能沿用自动重连的离线文案。
+            return L10n.text("ui.connection_diagnosis_no_network")
+        }
+        return failure.message
     }
 
     private func userFacingOpenWorkspaceError(_ message: String?, path: String) -> String {

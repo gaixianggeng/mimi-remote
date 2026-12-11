@@ -66,6 +66,38 @@ final class WorkspaceHostBoundaryTests: XCTestCase {
         }
     }
 
+    func testOpenWorkspaceSheetPresentsReadableDirectoryBrowseFailures() async {
+        let decodingError = DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Synthetic decoding detail"))
+        let cases: [(path: String, error: Error, messageKey: String)] = [
+            ("/offline", URLError(.notConnectedToInternet), "ui.connection_diagnosis_no_network"),
+            ("/timeout", URLError(.timedOut), "ui.error_timed_out"),
+            ("/server", AgentAPIError.server(status: 500, message: "Synthetic HTTP response"), "ui.error_host_error"),
+            ("/decoding", AgentAPIError.decoding(decodingError), "ui.error_invalid_response"),
+            ("/forbidden", AgentAPIError.server(status: 403, message: "path outside scope"),
+             "ui.the_directory_is_not_within_authorization_scope_or"),
+            ("/missing-endpoint", AgentAPIError.server(status: 404, message: "not found"),
+             "ui.the_current_agentd_version_does_not_support_directory"),
+            ("/unsupported-method", AgentAPIError.server(status: 405, message: "method not allowed"),
+             "ui.the_current_agentd_version_does_not_support_directory"),
+        ]
+        let results: [String: Result<DirectoryListResponse, Error>] = Dictionary(
+            uniqueKeysWithValues: cases.map { ($0.path, .failure($0.error)) }
+        )
+        let client = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: results)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+
+        for (path, _, messageKey) in cases {
+            await model.browse(to: path)
+            XCTAssertEqual(model.browseFailure?.target, path)
+            XCTAssertEqual(model.browseFailure?.message, L10n.text(messageKey), messageKey)
+        }
+    }
+
     func testOpenWorkspaceSheetRetriesTheChildDirectoryThatFailed() async {
         let parent = DirectoryListResponse(path: "/tmp/workspaces", parentPath: nil, entries: [], truncated: false)
         let child = DirectoryListResponse(path: "/tmp/workspaces/child", parentPath: parent.path, entries: [], truncated: false)
