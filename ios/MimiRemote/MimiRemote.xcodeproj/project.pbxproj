@@ -709,6 +709,9 @@
 		FE7925B02EBF16C77F481FEB /* WorkbenchTopScrollEdgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 03002CA7461CEF9230A28C2A /* WorkbenchTopScrollEdgeTests.swift */; };
 		FF1D6935B9D557E705085E5D /* testFailureToastWithRetryAndExpandedDetailsOnIPhone.1.png in Resources */ = {isa = PBXBuildFile; fileRef = 702EDBE699CF33D7487AEA8D /* testFailureToastWithRetryAndExpandedDetailsOnIPhone.1.png */; };
 		FF30D18FE63EA561E779924B /* testCrossSessionContinuationHidesInternalAddresses.1.png in Resources */ = {isa = PBXBuildFile; fileRef = CB64B805952E5CC416C28EAF /* testCrossSessionContinuationHidesInternalAddresses.1.png */; };
+		C09EECC58FA1778205CEAC34 /* CodexSubagentItemProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 507A3F871195855605B8DFDC /* CodexSubagentItemProjection.swift */; };
+		F9D1E6440AE41F3362B666B0 /* SubagentStatusPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EB5D21954E669B4DAA53C00 /* SubagentStatusPresentation.swift */; };
+		66CE77AB7809227ECBA22185 /* SessionStoreSubagentApprovals.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC54F81F19BD2184126E7585 /* SessionStoreSubagentApprovals.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -1449,6 +1452,9 @@
 		FEBDB094EFEA5301CE33FD1C /* testUnconfiguredConnectionSettingsOnCompactWidthAtAccessibilitySize.unconfigured-compact-accessibility.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = "testUnconfiguredConnectionSettingsOnCompactWidthAtAccessibilitySize.unconfigured-compact-accessibility.png"; sourceTree = "<group>"; };
 		FF05DA7F5D79908E657BE936 /* SessionStorePermissionUpdateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStorePermissionUpdateTests.swift; sourceTree = "<group>"; };
 		FFB374BAC8444A29B353D6C9 /* MimiTailcatBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MimiTailcatBridge.m; sourceTree = "<group>"; };
+		507A3F871195855605B8DFDC /* CodexSubagentItemProjection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexSubagentItemProjection.swift; sourceTree = "<group>"; };
+		7EB5D21954E669B4DAA53C00 /* SubagentStatusPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubagentStatusPresentation.swift; sourceTree = "<group>"; };
+		FC54F81F19BD2184126E7585 /* SessionStoreSubagentApprovals.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStoreSubagentApprovals.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1558,6 +1564,7 @@
 				619E5F5A8FBD9C34703F0D5E /* ClaudeSlashCommandModels.swift */,
 				57B0D278D851C95B679B76DA /* ClaudeTaskHistoryProjection.swift */,
 				6036EFDA68740D7E80018DB4 /* CodexAppServerEventSequenceClock.swift */,
+				507A3F871195855605B8DFDC /* CodexSubagentItemProjection.swift */,
 				D9DBC783F30E6F12D571C687 /* ContextWindowUsage.swift */,
 				7E03C979804067F1D734E523 /* ConversationActivityDetailText.swift */,
 				2632490C73037BE75ED3B108 /* ConversationApprovalOutcome.swift */,
@@ -1570,6 +1577,7 @@
 				F5F583A7DB0BBDF1DA179981 /* SessionActivityState.swift */,
 				B4C046A065EC50889673C918 /* SessionAPIModels.swift */,
 				E033E7A8267D3C3494835305 /* SessionContextModels.swift */,
+				7EB5D21954E669B4DAA53C00 /* SubagentStatusPresentation.swift */,
 				B9D0C508064D852BA4BCA11C /* TurnOutputTokenCounter.swift */,
 				723C81129C041A64AB9ADCAD /* WorkspaceMergedSessionTypes.swift */,
 			);
@@ -2578,6 +2586,7 @@
 				AC79A5141DD74F0E57892DCE /* SessionStorePromptSuggestions.swift */,
 				A163B83CEF95D77F964593C0 /* SessionStoreQueuedTurnActiveTurnProbe.swift */,
 				55BE8A2883C5B158FC8D84FF /* SessionStoreQueuedTurns.swift */,
+				FC54F81F19BD2184126E7585 /* SessionStoreSubagentApprovals.swift */,
 				3DA86790E2FD08AE5C651FEC /* SessionStoreSupport.swift */,
 				BEE355C9FC5E67F3618DD1DF /* SessionStoreThreadGoals.swift */,
 				1B48D17C1FD8D9D237A0086E /* SessionStoreTurnHintActions.swift */,
@@ -3283,6 +3292,7 @@
 				FAD77559CF6FDCD943849D7C /* CodexAppServerSessionClients.swift in Sources */,
 				F660CF6678E0A20AFBA5755C /* CodexAppServerSessionConnection.swift in Sources */,
 				040BC24F9850CCE469B64B10 /* CodexAppServerSessionIndexProjection.swift in Sources */,
+				C09EECC58FA1778205CEAC34 /* CodexSubagentItemProjection.swift in Sources */,
 				5344C41233BA0E47A0C29FDA /* CodexAppServerSessionRuntime.swift in Sources */,
 				4BD3D2DB2EEC2DE0447C75DC /* CodexAppServerSlashCommands.swift in Sources */,
 				A9672A5CCD14CB34B13ED66A /* CodexAppServerThreadOwnership.swift in Sources */,
@@ -3468,6 +3478,7 @@
 				A078216521840416A47EF514 /* SessionActivityState.swift in Sources */,
 				C362C70A203729502280C70C /* SessionAttentionPolicy.swift in Sources */,
 				038DE2248E14CF16EC1AAB30 /* SessionContextModels.swift in Sources */,
+				F9D1E6440AE41F3362B666B0 /* SubagentStatusPresentation.swift in Sources */,
 				6825B228E6299F7577E5BB5F /* SessionContextSidebarView.swift in Sources */,
 				A3D2577AA6E9A37E62C67FDC /* SessionContextStore.swift in Sources */,
 				DF8EAEA50E24B1E50642C1D5 /* SessionHierarchyGroup.swift in Sources */,
@@ -3512,6 +3523,7 @@
 				D88751DB6F0658A5CBA25580 /* SessionStorePromptSuggestions.swift in Sources */,
 				356CA326EE2ED3065C3B02A8 /* SessionStoreQueuedTurnActiveTurnProbe.swift in Sources */,
 				C6334EA467BF9CD90C6661E0 /* SessionStoreQueuedTurns.swift in Sources */,
+				66CE77AB7809227ECBA22185 /* SessionStoreSubagentApprovals.swift in Sources */,
 				5CD51AE13B5D23F8FBE444C5 /* SessionStoreSupport.swift in Sources */,
 				5712891F8EEA7E8CB509ECA5 /* SessionStoreThreadGoals.swift in Sources */,
 				9867F397AB31D5D581E17308 /* SessionStoreTurnHintActions.swift in Sources */,
