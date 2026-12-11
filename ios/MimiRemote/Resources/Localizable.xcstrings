@@ -14878,6 +14878,23 @@
         }
       }
     },
+    "ui.file_picker_failed_select_again_or_check_access": {
+      "comment": "Shown when the system file picker fails before a file can be selected.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t select the file. Try selecting it again, or check that you have access."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法选择文件。请重新选择，或检查你是否有访问权限。"
+          }
+        }
+      }
+    },
     "ui.file_preview_agy_styles_unavailable": {
       "comment": "Shown above an interactive agy HTML artifact when its stylesheet runtime could not load.",
       "localizations": {

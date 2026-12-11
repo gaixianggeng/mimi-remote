@@ -201,11 +201,9 @@ extension ComposerView {
     ) {
         switch result {
         case .failure(let error):
-            let nsError = error as NSError
-            guard nsError.code != NSUserCancelledError else {
-                return
+            if let message = Self.filePickerFailureMessage(error) {
+                attachmentErrorMessage = message
             }
-            attachmentErrorMessage = error.localizedDescription
         case .success(let urls):
             guard sessionStore.appStore.isCurrentCapabilityLease(request.capabilityLease) else {
                 attachmentErrorMessage = MobileFileUploadError.hostChanged.localizedDescription
@@ -228,6 +226,14 @@ extension ComposerView {
                 sessionStore?.storeCompletedFileUpload(attachment, for: scope)
             }
         }
+    }
+
+    static func filePickerFailureMessage(_ error: Error) -> String? {
+        guard (error as NSError).code != NSUserCancelledError else {
+            return nil
+        }
+        // 文件提供程序可能返回内部路径或技术细节；这里只给用户可执行的恢复建议。
+        return L10n.text("ui.file_picker_failed_select_again_or_check_access")
     }
 
     func hasFileAttachment(for scope: ComposerDraftScopeKey) -> Bool {
