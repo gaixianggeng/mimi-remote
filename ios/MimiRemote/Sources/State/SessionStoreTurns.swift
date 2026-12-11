@@ -1058,19 +1058,19 @@ extension SessionStore {
         guard !isAwaitingSessionCreation(targetSession) else { return false }
         if let session = targetSession,
            isProtocolReadOnlySession(session) {
-            threadGoalErrorMessage = L10n.text("ui.read_only")
+            threadGoalErrorsBySessionID[session.id] = L10n.text("ui.read_only")
             return false
         }
         let normalizedObjective = objective.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedObjective.isEmpty else {
-            threadGoalErrorMessage = L10n.text("ui.target_content_cannot_be_empty")
+            threadGoalErrorsBySessionID[targetSession?.id] = L10n.text("ui.target_content_cannot_be_empty")
             return false
         }
         if let tokenBudget, tokenBudget <= 0 {
-            threadGoalErrorMessage = L10n.text("ui.token_budget_must_be_greater_than_0")
+            threadGoalErrorsBySessionID[targetSession?.id] = L10n.text("ui.token_budget_must_be_greater_than_0")
             return false
         }
-        threadGoalErrorMessage = nil
+        threadGoalErrorsBySessionID[targetSession?.id] = nil
         if let notice = CodexQuotaNotice.make(rateLimit: targetSession?.rateLimit, errorMessage: errorMessage),
            notice.blocksSending {
             setErrorMessage(notice.message)

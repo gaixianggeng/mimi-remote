@@ -174,9 +174,9 @@ final class SessionStore: ObservableObject {
     /// 用户主动操作的失败任何时候都要照常展示。
     @Published var errorMessageOrigin: SessionErrorOrigin = .userAction
     @Published var isRefreshingSelectedSession = false
-    @Published var isUpdatingThreadGoal = false
-    var threadGoalOperationIDs: Set<UUID> = []
-    @Published var threadGoalErrorMessage: String?
+    @Published var threadGoalOperationSessions: [UUID: SessionID] = [:]
+    // nil 对应尚未选择会话的目标草稿。
+    @Published var threadGoalErrorsBySessionID: [SessionID?: String] = [:]
     @Published var appServerModelOptions: [CodexAppServerModelOption] = []
     @Published var appServerPermissionProfiles: [CodexAppServerPermissionProfileSummary] = []
     @Published var activePermissionProfileBySessionID: [SessionID: CodexAppServerActivePermissionProfile] = [:]

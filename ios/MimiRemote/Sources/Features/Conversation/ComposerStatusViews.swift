@@ -1363,6 +1363,8 @@ extension ComposerView {
 
     @ViewBuilder
     func composerStatusTray(inlineAccessory: AnyView?) -> some View {
+        let sessionID = sessionStore.selectedSessionID
+        let hostScope = sessionStore.appStore.activeHostScope
         let visibleGoal = selectedVisibleThreadGoal
         let usageNotice = selectedComposerUsageNotice
         let ownershipNotice = sessionStore.selectedOwnershipNotice
@@ -1406,7 +1408,9 @@ extension ComposerView {
                 },
                 onEditGoal: {
                     if let goal = visibleGoal {
-                        goalEditor = ThreadGoalEditorDraft(sessionID: goal.threadID, existing: goal)
+                        goalEditor = ThreadGoalEditorDraft(
+                            sessionID: sessionID ?? goal.threadID, hostScope: hostScope, existing: goal
+                        )
                     }
                 },
                 onTogglePauseGoal: {

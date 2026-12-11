@@ -352,12 +352,25 @@ extension SessionStore {
         }
     }
 
+    var isUpdatingThreadGoal: Bool {
+        guard let selectedSessionID else { return false }
+        return isUpdatingThreadGoal(for: selectedSessionID)
+    }
+
+    func isUpdatingThreadGoal(for sessionID: SessionID) -> Bool {
+        threadGoalOperationSessions.values.contains(sessionID)
+    }
+
+    var threadGoalErrorMessage: String? {
+        threadGoalErrorsBySessionID[selectedSessionID]
+    }
+
     func refreshSelectedThreadGoal() async {
         guard let sessionID = selectedSessionID else {
             return
         }
         let hostScope = appStore.activeHostScope
-        let operationID = beginThreadGoalOperation()
+        let operationID = beginThreadGoalOperation(for: sessionID)
         defer { finishThreadGoalOperation(operationID, in: hostScope) }
         do {
             let goal = try await clientFactory().threadGoal(threadID: sessionID)
@@ -369,7 +382,7 @@ extension SessionStore {
             }
         } catch {
             guard acceptsThreadGoalResult(operationID, in: hostScope) else { return }
-            threadGoalErrorMessage = UserFacingError(error).message
+            threadGoalErrorsBySessionID[sessionID] = UserFacingError(error).message
         }
     }
 
@@ -379,25 +392,28 @@ extension SessionStore {
         objective: String?,
         status: ThreadGoalStatus?,
         tokenBudget: Int64?,
+        owningSessionID: SessionID? = nil,
         expectedHostScope: HostScope? = nil
     ) async -> Bool {
         let hostScope = expectedHostScope ?? appStore.activeHostScope
         guard appStore.activeHostScope == hostScope else { return false }
-        if let session = sessionsByID[threadID],
-           isProtocolReadOnlySession(session) {
-            threadGoalErrorMessage = L10n.text("ui.read_only")
+        let sessionID = owningSessionID ?? threadID
+        let ownerIsReadOnly = sessionsByID[sessionID].map(isProtocolReadOnlySession) == true
+        let threadIsReadOnly = sessionID != threadID && sessionsByID[threadID].map(isProtocolReadOnlySession) == true
+        if ownerIsReadOnly || threadIsReadOnly {
+            threadGoalErrorsBySessionID[sessionID] = L10n.text("ui.read_only")
             return false
         }
         let normalizedObjective = objective?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let normalizedObjective, normalizedObjective.isEmpty {
-            threadGoalErrorMessage = L10n.text("ui.target_content_cannot_be_empty")
+            threadGoalErrorsBySessionID[sessionID] = L10n.text("ui.target_content_cannot_be_empty")
             return false
         }
         if let tokenBudget, tokenBudget <= 0 {
-            threadGoalErrorMessage = L10n.text("ui.token_budget_must_be_greater_than_0")
+            threadGoalErrorsBySessionID[sessionID] = L10n.text("ui.token_budget_must_be_greater_than_0")
             return false
         }
-        let operationID = beginThreadGoalOperation()
+        let operationID = beginThreadGoalOperation(for: sessionID)
         defer { finishThreadGoalOperation(operationID, in: hostScope) }
         do {
             let goal = try await clientFactory().setThreadGoal(
@@ -408,15 +424,15 @@ extension SessionStore {
             )
             guard acceptsThreadGoalResult(operationID, in: hostScope) else { return false }
             if let status, status != .complete {
-                clearLocalCompletedGoalMark(goal, sessionID: threadID)
+                clearLocalCompletedGoalMark(goal, sessionID: sessionID)
             }
-            applyThreadGoal(goal, fallbackSessionID: threadID, respectsLocalCompletion: false)
+            applyThreadGoal(goal, fallbackSessionID: sessionID, respectsLocalCompletion: false)
             setStatusMessage(L10n.text("ui.goal_updated"))
             return true
         } catch {
             guard acceptsThreadGoalResult(operationID, in: hostScope) else { return false }
-            threadGoalErrorMessage = UserFacingError(error).message
-            setErrorMessage(for: error)
+            threadGoalErrorsBySessionID[sessionID] = UserFacingError(error).message
+            setErrorMessage(for: error, sessionID: sessionID)
             return false
         }
     }
@@ -434,11 +450,11 @@ extension SessionStore {
         }
         if let session = sessionsByID[sessionID],
            isProtocolReadOnlySession(session) {
-            threadGoalErrorMessage = L10n.text("ui.read_only")
+            threadGoalErrorsBySessionID[sessionID] = L10n.text("ui.read_only")
             return
         }
         let hostScope = appStore.activeHostScope
-        let operationID = beginThreadGoalOperation()
+        let operationID = beginThreadGoalOperation(for: sessionID)
         defer { finishThreadGoalOperation(operationID, in: hostScope) }
         do {
             try await clientFactory().clearThreadGoal(threadID: sessionID)
@@ -447,32 +463,29 @@ extension SessionStore {
             setStatusMessage(L10n.text("ui.target_cleared"))
         } catch {
             guard acceptsThreadGoalResult(operationID, in: hostScope) else { return }
-            threadGoalErrorMessage = UserFacingError(error).message
-            setErrorMessage(for: error)
+            threadGoalErrorsBySessionID[sessionID] = UserFacingError(error).message
+            setErrorMessage(for: error, sessionID: sessionID)
         }
     }
 
     func resetThreadGoalOperations() {
-        threadGoalErrorMessage = nil
-        threadGoalOperationIDs.removeAll()
-        isUpdatingThreadGoal = false
+        threadGoalErrorsBySessionID.removeAll()
+        threadGoalOperationSessions.removeAll()
     }
 
-    private func beginThreadGoalOperation() -> UUID {
+    private func beginThreadGoalOperation(for sessionID: SessionID) -> UUID {
         let operationID = UUID()
-        threadGoalOperationIDs.insert(operationID)
-        isUpdatingThreadGoal = true
-        threadGoalErrorMessage = nil
+        threadGoalOperationSessions[operationID] = sessionID
+        threadGoalErrorsBySessionID[sessionID] = nil
         return operationID
     }
 
     private func acceptsThreadGoalResult(_ operationID: UUID, in hostScope: HostScope) -> Bool {
-        appStore.activeHostScope == hostScope && threadGoalOperationIDs.contains(operationID)
+        appStore.activeHostScope == hostScope && threadGoalOperationSessions[operationID] != nil
     }
 
     private func finishThreadGoalOperation(_ operationID: UUID, in hostScope: HostScope) {
         guard acceptsThreadGoalResult(operationID, in: hostScope) else { return }
-        threadGoalOperationIDs.remove(operationID)
-        isUpdatingThreadGoal = !threadGoalOperationIDs.isEmpty
+        threadGoalOperationSessions.removeValue(forKey: operationID)
     }
 }

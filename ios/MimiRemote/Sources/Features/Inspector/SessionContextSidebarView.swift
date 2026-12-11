@@ -70,7 +70,10 @@ struct SessionContextSidebarView: View {
                     if sessionStore.supportsThreadGoals(
                         runtimeProvider: sessionStore.selectedSession.map { $0.runtimeProvider ?? $0.source }
                     ) {
-                        goalSection(goal: sessionStore.selectedThreadGoal ?? context.goal)
+                        goalSection(
+                            goal: sessionStore.selectedThreadGoal ?? context.goal,
+                            sessionID: sessionStore.selectedSessionID
+                        )
                     }
                     subagentSection(context.subagents)
                     commandActionSection()
@@ -93,7 +96,7 @@ struct SessionContextSidebarView: View {
         .background(tokens.sidebarBackground)
         .accessibilityIdentifier("sessionInspector.content")
         .sheet(item: $goalEditor) { draft in
-            ThreadGoalEditorSheet(draft: draft)
+            ThreadGoalEditorSheet(draft: draft, appStore: sessionStore.appStore)
         }
         .confirmationDialog(L10n.text("ui.perform_this_action"), isPresented: Binding(
             get: { pendingCommandAction != nil },
@@ -125,7 +128,8 @@ struct SessionContextSidebarView: View {
     }
 
     @ViewBuilder
-    private func goalSection(goal: ThreadGoal?) -> some View {
+    private func goalSection(goal: ThreadGoal?, sessionID: SessionID?) -> some View {
+        let hostScope = sessionStore.appStore.activeHostScope
         Section(L10n.text("ui.target")) {
             if let goal {
                 ContextItemRow(
@@ -141,7 +145,9 @@ struct SessionContextSidebarView: View {
                     ContextValueRow(symbolName: "clock", title: L10n.text("ui.updated_label"), value: updatedAt.formatted(date: .omitted, time: .shortened))
                 }
                 Button {
-                    goalEditor = ThreadGoalEditorDraft(sessionID: goal.threadID, existing: goal)
+                    goalEditor = ThreadGoalEditorDraft(
+                        sessionID: sessionID ?? goal.threadID, hostScope: hostScope, existing: goal
+                    )
                 } label: {
                     Label(L10n.text("ui.edit_target"), systemImage: "pencil")
                 }
@@ -625,7 +631,12 @@ struct SessionContextSidebarView: View {
 struct ThreadGoalEditorDraft: Identifiable {
     let id = UUID()
     let sessionID: SessionID
+    let hostScope: HostScope
     let existing: ThreadGoal?
+
+    var threadID: SessionID {
+        existing?.threadID ?? sessionID
+    }
 
     var title: String {
         L10n.text("ui.edit_target")
@@ -642,18 +653,32 @@ struct ThreadGoalEditorDraft: Identifiable {
     var status: ThreadGoalStatus {
         existing?.status ?? .active
     }
+
+    @MainActor
+    func save(to store: SessionStore, objective: String, tokenBudget: Int64?) async -> Bool {
+        await store.setThreadGoal(
+            threadID: threadID,
+            objective: objective,
+            status: status,
+            tokenBudget: tokenBudget,
+            owningSessionID: sessionID,
+            expectedHostScope: hostScope
+        )
+    }
 }
 
 struct ThreadGoalEditorSheet: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var appStore: AppStore
     @State private var objective: String
     @State private var tokenBudgetText: String
     let draft: ThreadGoalEditorDraft
 
-    init(draft: ThreadGoalEditorDraft) {
+    init(draft: ThreadGoalEditorDraft, appStore: AppStore) {
         self.draft = draft
+        self.appStore = appStore
         _objective = State(initialValue: draft.objective)
         _tokenBudgetText = State(initialValue: draft.tokenBudgetText)
     }
@@ -687,9 +712,15 @@ struct ThreadGoalEditorSheet: View {
                     Button(L10n.text("ui.save")) {
                         save()
                     }
-                    .disabled(validationMessage != nil || sessionStore.isUpdatingThreadGoal)
+                    .disabled(
+                        validationMessage != nil || appStore.activeHostScope != draft.hostScope
+                            || sessionStore.isUpdatingThreadGoal(for: draft.sessionID)
+                    )
                 }
             }
+        }
+        .onChange(of: appStore.activeHostScope, initial: true) { _, scope in
+            if scope != draft.hostScope { dismiss() }
         }
     }
 
@@ -716,10 +747,9 @@ struct ThreadGoalEditorSheet: View {
 
     private func save() {
         Task {
-            let ok = await sessionStore.setThreadGoal(
-                threadID: draft.sessionID,
+            let ok = await draft.save(
+                to: sessionStore,
                 objective: objective,
-                status: draft.status,
                 tokenBudget: parsedTokenBudget
             )
             if ok {

@@ -265,7 +265,7 @@ struct ComposerView: View {
                 .environmentObject(themeStore)
         }
         .sheet(item: $goalEditor) { draft in
-            ThreadGoalEditorSheet(draft: draft)
+            ThreadGoalEditorSheet(draft: draft, appStore: sessionStore.appStore)
                 .environmentObject(sessionStore)
                 .environmentObject(themeStore)
         }
