@@ -1626,7 +1626,7 @@ extension ComposerView {
     }
 
     func userFacingVoiceTranscriptionError(_ error: Error, recording: VoiceRecordingResult? = nil) -> String {
-        let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        var message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else {
             return L10n.text("ui.voice_transcription_failed_please_try_again_later")
         }
@@ -1644,6 +1644,18 @@ extension ComposerView {
         }
         if Self.isTimeoutVoiceErrorMessage(message) {
             return L10n.text("ui.the_speech_transcription_request_timed_out_please_try")
+        }
+        if let urlError = error as? URLError {
+            let failure = UserFacingError(urlError)
+            switch failure.category {
+            case .offline:
+                // 转写需要用户主动重试，沿用提示恢复网络后再试的文案。
+                message = L10n.text("ui.connection_diagnosis_no_network")
+            case .hostUnreachable, .connectionLost:
+                message = failure.message
+            default:
+                break
+            }
         }
         return L10n.format("ui.speech_transcription_failed", message)
     }
