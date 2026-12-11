@@ -104,6 +104,90 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(phase, .ready)
     }
 
+    func testManualConnectionSubmissionKeepsDraftOnCancellationAndShowsRealFailure() async throws {
+        var probeGate = RouteProbeGate()
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in try await probeGate.wait() })
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "https://saved.example", token: "saved-fixture-code"
+        ))
+        appStore.markLiveConnectionEstablished()
+        let savedProfile = try XCTUnwrap(appStore.activeConnectionProfile)
+        let savedStatus = appStore.connectionStatus
+        let draft = ConnectionSettingsDraft()
+        draft.reloadIfConnectionChanged(profileID: savedProfile.id, endpoint: appStore.endpoint, token: appStore.token)
+        draft.isAddingConnectionProfile = true
+        draft.isShowingAdvancedManualConnection = true
+        draft.endpoint = "https://candidate.example"
+        draft.token = "candidate-fixture-code"
+
+        let suiteName = "ManualConnectionTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tailcat = TailcatExperimentController(
+            appStore: appStore, defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations())
+        )
+        let entitlements = ManagedConnectionEntitlementStore(
+            storeKit: StoreKitFake(), entitlementAPI: EntitlementAPIFake(result: .failure(CancellationError()))
+        )
+        let page = NavigationStack {
+            VStack {
+                InitialConnectionSettingsSections(
+                    qrScannerPresentation: ConnectionQRCodeScannerPresentation(), draft: draft,
+                    transientPreferences: SettingsTransientPreferences(), mode: .addComputer,
+                    onRequestProfileRename: { _ in }, probesRouteAutomatically: false
+                )
+            }
+        }
+        .environmentObject(appStore)
+        .environmentObject(store)
+        .environmentObject(ThemeStore(defaults: defaults))
+        .environmentObject(tailcat)
+        .environmentObject(entitlements)
+        .environment(\.accessibilityEnabled, true)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 960, height: 1100)
+        window.rootViewController = UIHostingController(rootView: page)
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+        }
+
+        let outcomes: [(error: Error, showsFailure: Bool)] = [
+            (CodexAppServerConnectionError.transport(URLError(.cancelled)), false),
+            (AgentAPIError.server(status: 500, message: "Server failure fixture"), true)
+        ]
+        for outcome in outcomes {
+            let gate = RouteProbeGate()
+            probeGate = gate
+            defer { gate.fail(CancellationError()) }
+            let label = L10n.text("ui.add_and_connect")
+            try await waitUntil {
+                window.layoutIfNeeded()
+                return self.accessibleButton(label, in: window) != nil
+            }
+            XCTAssertTrue(draft.isShowingAdvancedManualConnection)
+            let button = try XCTUnwrap(accessibleButton(label, in: window))
+            XCTAssertTrue(button.accessibilityActivate())
+            try await waitUntil { gate.isWaiting }
+            XCTAssertTrue(draft.isSavingConnection)
+
+            gate.fail(outcome.error)
+            try await waitUntil { !draft.isSavingConnection }
+
+            XCTAssertEqual(draft.addComputerError != nil, outcome.showsFailure)
+            XCTAssertEqual(appStore.activeConnectionProfile, savedProfile)
+            XCTAssertEqual(appStore.connectionStatus, savedStatus)
+            XCTAssertTrue(draft.isShowingAdvancedManualConnection)
+            XCTAssertEqual(draft.endpoint, "https://candidate.example")
+            XCTAssertEqual(draft.token, "candidate-fixture-code")
+        }
+    }
+
     func testSettingsScannerVerificationCancellationKeepsScannerAndSavedProfile() async throws {
         let gate = RouteProbeGate()
         defer { gate.fail(CancellationError()) }
@@ -732,6 +816,33 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(store.lastPairingOnboardingError?.code, "no_enabled_assistant")
         XCTAssertEqual(store.lastPairingOnboardingError?.action, .openURL(.guide))
         XCTAssertEqual(store.pairingLinkAttempt, .failed(L10n.text("ui.pairing_onboarding_no_enabled_assistant")))
+    }
+
+    private func accessibleButton(_ label: String, in root: UIView) -> NSObject? {
+        var visited = Set<ObjectIdentifier>()
+
+        func find(_ object: NSObject) -> NSObject? {
+            guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+            if object.accessibilityLabel == label, object.accessibilityTraits.contains(.button) {
+                return object
+            }
+            for case let child as NSObject in object.accessibilityElements ?? [] {
+                if let match = find(child) { return match }
+            }
+            let count = object.accessibilityElementCount()
+            if count != NSNotFound && count > 0 {
+                for index in 0..<count {
+                    if let child = object.accessibilityElement(at: index) as? NSObject,
+                       let match = find(child) { return match }
+                }
+            }
+            for subview in (object as? UIView)?.subviews ?? [] {
+                if let match = find(subview) { return match }
+            }
+            return nil
+        }
+
+        return find(root)
     }
 
     private func makeStores(
