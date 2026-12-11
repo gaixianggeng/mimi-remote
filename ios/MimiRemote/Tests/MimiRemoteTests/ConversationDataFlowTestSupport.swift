@@ -490,6 +490,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
     let sessionArchiveHandler: ((String, Bool) async throws -> Void)?
     let sessionForkResults: [String: Result<AgentSession, Error>]
     let threadGoalSetResults: [String: Result<ThreadGoal, Error>]
+    var threadGoalSetHandler: ((String) async throws -> ThreadGoal)?
     var threadGoalHandler: ((String) async throws -> ThreadGoal?)?
     var clearThreadGoalHandler: ((String) async throws -> Void)?
     let sessionResponses: [String: SessionResponse]
@@ -1295,6 +1296,7 @@ final class MockSessionStoreClient: SessionStoreAPIClient {
             status: status,
             tokenBudget: tokenBudget
         ))
+        if let threadGoalSetHandler { return try await threadGoalSetHandler(threadID) }
         switch threadGoalSetResults[threadID] {
         case .success(let goal):
             return goal
