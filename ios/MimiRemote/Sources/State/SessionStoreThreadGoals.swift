@@ -103,6 +103,14 @@ extension SessionStore {
         return availableRuntimeProviders.filter { runtimeCapabilityProbeHistory.hasAvailability(for: $0, since: 1) }
     }
 
+    var confirmedUnavailableRuntimeProviders: Set<String> {
+        guard runtimeCapabilityProbeHistory.hostScope == appStore.activeHostScope,
+              canCheckRuntimeAvailability else { return [] }
+        return Set(RuntimeFeatureSupport.runtimeProviders.filter {
+            !availableRuntimeProviders.contains($0) && runtimeCapabilityProbeHistory.hasAvailability(for: $0, since: 1)
+        })
+    }
+
     func runtimeAvailability(since observation: RuntimeAvailabilityCheck.Observation) -> [String: Bool] {
         let probe = observation.probe
         guard isCurrentRuntimeCapabilityProbe(probe) else { return [:] }
