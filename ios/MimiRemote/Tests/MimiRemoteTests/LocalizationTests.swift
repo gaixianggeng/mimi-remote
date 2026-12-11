@@ -2,6 +2,19 @@ import XCTest
 @testable import MimiRemote
 
 final class LocalizationTests: XCTestCase {
+    func testFilePickerFailureCopyExplainsRecoveryInBothLanguages() {
+        let key = "ui.file_picker_failed_select_again_or_check_access"
+
+        XCTAssertEqual(
+            L10n.text(key, language: .english),
+            "Couldn’t select the file. Try selecting it again, or check that you have access."
+        )
+        XCTAssertEqual(
+            L10n.text(key, language: .simplifiedChinese),
+            "无法选择文件。请重新选择，或检查你是否有访问权限。"
+        )
+    }
+
     func testRuntimeCatalogUsesStoredEnglishLanguage() {
         // 日常核心回归固定 zh-Hans；显式写入 App 语言可在同一 XCTest 进程
         // 验证英文资源确实被打包且运行时可选择，不必为每个 PR 再启动一次 Simulator。

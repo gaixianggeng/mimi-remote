@@ -2,6 +2,26 @@ import XCTest
 @testable import MimiRemote
 
 final class FileAttachmentModelsTests: XCTestCase {
+    func testFilePickerFailureUsesActionableCopyWithoutProviderDetails() {
+        let error = NSError(
+            domain: "SyntheticFileProvider",
+            code: 17,
+            userInfo: [NSLocalizedDescriptionKey: "provider-internal-detail"]
+        )
+
+        XCTAssertEqual(
+            ComposerView.filePickerFailureMessage(error),
+            L10n.text("ui.file_picker_failed_select_again_or_check_access")
+        )
+        XCTAssertFalse(ComposerView.filePickerFailureMessage(error)?.contains("provider-internal-detail") ?? true)
+    }
+
+    func testFilePickerCancellationDoesNotShowFailure() {
+        let cancellation = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+
+        XCTAssertNil(ComposerView.filePickerFailureMessage(cancellation))
+    }
+
     func testFileImporterKeepsRequestUntilResultCallbackAfterDismissal() {
         let request = FileImporterRequest(
             targetScope: .session("session-1"),
