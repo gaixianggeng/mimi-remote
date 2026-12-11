@@ -92,6 +92,7 @@ jobs:
           key: ios-spm-derived-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode_key }}-${{ hashFiles('ios/MimiRemote/MimiRemote.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
 
       - name: Run full MimiRemoteTests
+        if: github.ref_name != 'codex/gh-1353-composer-render-warmup-verification'
         # 全部测试类（含全部快照类）按类核对执行数；失败用例重试一次，重试后通过的记为抖动（warning），
         # 两次都失败才判失败。不匹配的快照就地重录并作为 artifact 上传，只要有重录就判失败。
         # 重录图需逐张核对后再提交，见 docs/critical-user-journey-regressions.md。
@@ -101,7 +102,7 @@ jobs:
           --record-failed-snapshots
 
       - name: Upload results
-        if: always()
+        if: always() && github.ref_name != 'codex/gh-1353-composer-render-warmup-verification'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ios-full-tests-${{ github.run_id }}-${{ github.run_attempt }}
@@ -110,6 +111,67 @@ jobs:
             ${{ runner.temp }}/ios-full-suite/tests.json
             ${{ runner.temp }}/ios-full-suite/rerecorded-snapshots.txt
             ${{ runner.temp }}/ios-full-suite/rerecorded-snapshots/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Verify Composer comparison toolchain
+        if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1353-composer-render-warmup-verification'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$(xcodebuild -version)" != $'Xcode 26.6\nBuild version 17F113' ]]; then
+            printf '%s\n' 'Runner Xcode differs from the Composer comparison runs.'
+            exit 1
+          fi
+          xcrun simctl list runtimes -j | ruby -rjson -e '
+            expected = JSON.parse(STDIN.read).fetch("runtimes").any? do |runtime|
+              runtime["identifier"] == "com.apple.CoreSimulator.SimRuntime.iOS-26-2" &&
+                runtime["buildversion"] == "23C54" && runtime["isAvailable"]
+            end
+            abort "Missing exact iOS 26.2 comparison runtime" unless expected
+          '
+
+      - name: Run both actual Composer snapshot tests four times
+        if: github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1353-composer-render-warmup-verification'
+        run: >-
+          bash ./scripts/ios-dev.sh test
+          -quiet
+          -resultBundlePath "$RUNNER_TEMP/composer-warmup.xcresult"
+          -collect-test-diagnostics never
+          -testLanguage zh-Hans
+          -testRegion CN
+          -test-iterations 4
+          -only-testing:MimiRemoteTests/ConversationSnapshotTests/testComposerStatusTrayCrowdedState
+          -only-testing:MimiRemoteTests/ConversationSnapshotTests/testComposerStatusTrayCrowdedCompactWidth
+
+      - name: Record and verify all eight Composer snapshot assertions
+        if: always() && github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1353-composer-render-warmup-verification'
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/composer-warmup-results.json"
+          xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/composer-warmup.xcresult" |
+            jq '[.. | objects | select(.nodeType? == "Test Case") |
+              {name, result, duration,
+                repetitions: [.children[]? | select(.nodeType == "Repetition") |
+                  {name, result, duration}],
+                pixelMismatches: [.. | objects | select(.nodeType? == "Failure Message") |
+                  .name | capture("Actual image precision (?<actual>[0-9.]+) is less than required (?<required>[0-9.]+)")]}]' \
+              > "$report"
+          cat "$report"
+          jq -e '
+            (map(.name) | sort) == ["testComposerStatusTrayCrowdedCompactWidth()", "testComposerStatusTrayCrowdedState()"] and
+            all(.[]; .result == "Passed" and
+              ([.repetitions[].name] | sort) == ["Repetition 1", "Repetition 2", "Repetition 3", "Repetition 4"] and
+              all(.repetitions[]; .result == "Passed")
+            )' "$report"
+
+      - name: Upload Composer warm-up assertion results
+        if: always() && github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1353-composer-render-warmup-verification'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: composer-warmup-results-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/composer-warmup-results.json
           if-no-files-found: ignore
           retention-days: 14
 
