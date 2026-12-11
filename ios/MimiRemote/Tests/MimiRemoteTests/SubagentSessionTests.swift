@@ -475,77 +475,6 @@ extension ConversationDataFlowTests {
             "thr_child"
         )
     }
-}
-
-extension CodexAppServerProtocolTests {
-    func testSubAgentActivityProjectsLifecycleIntoParentContext() {
-        var projector = CodexAppServerEventProjector()
-        let notification = CodexAppServerNotification(method: "item/completed", params: .object([
-            "threadId": .string("parent-thread"),
-            "turnId": .string("turn-1"),
-            "item": .object([
-                "id": .string("activity-1"),
-                "type": .string("subAgentActivity"),
-                "kind": .string("interrupted"),
-                "agentThreadId": .string("child-activity"),
-                "agentPath": .string("reviewer"),
-                "agentNickname": .string("Curie"),
-            ]),
-        ]))
-
-        guard case .sessionContext(let context, _) = projector.project(notification) else {
-            return XCTFail("expected session context from subAgentActivity")
-        }
-        XCTAssertEqual(context.subagents.map(\.id), ["child-activity"])
-        XCTAssertEqual(context.subagents.first?.nickname, "Curie")
-        XCTAssertEqual(context.subagents.first?.status, "interrupted")
-        XCTAssertEqual(
-            SubagentProductStatus.resolve(status: context.subagents.first?.status),
-            .cancelled
-        )
-    }
-
-    func testApprovalSummaryKeepsSubagentAttributionSeparateFromMainSession() {
-        let main = ApprovalSummary(
-            id: "a-main",
-            title: "ls",
-            kind: "command",
-            count: nil,
-            owningSessionID: "parent"
-        )
-        let child = ApprovalSummary(
-            id: "a-child",
-            title: "rm -rf /tmp/x",
-            kind: "command",
-            count: nil,
-            owningSessionID: "child",
-            parentSessionID: "parent",
-            sourceSubagentNickname: "Noether",
-            sourceSubagentRole: "review"
-        )
-
-        XCTAssertFalse(main.isFromSubagent)
-        XCTAssertNil(main.sourceSubagentDisplayName)
-        XCTAssertTrue(child.isFromSubagent)
-        XCTAssertEqual(child.sourceSubagentDisplayName, "Noether")
-
-        XCTAssertEqual(
-            SubagentProductStatus.resolve(status: "pendingInit"),
-            .running
-        )
-        XCTAssertEqual(
-            SubagentProductStatus.resolve(status: "errored"),
-            .failed
-        )
-        XCTAssertEqual(
-            SubagentProductStatus.resolve(status: "running", hasPendingApproval: true),
-            .awaitingApproval
-        )
-        XCTAssertEqual(
-            SubagentProductStatus.resolve(status: "shutdown"),
-            .completed
-        )
-    }
 
     func testContextStoreKeepsSubagentApprovalCopyOnParentCatalog() {
         let store = SessionContextStore()
@@ -640,5 +569,76 @@ extension CodexAppServerProtocolTests {
             fallbackSessionID: "parent"
         )
         XCTAssertNil(store.context(for: "parent")?.subagents.first?.pendingApproval)
+    }
+}
+
+extension CodexAppServerProtocolTests {
+    func testSubAgentActivityProjectsLifecycleIntoParentContext() {
+        var projector = CodexAppServerEventProjector()
+        let notification = CodexAppServerNotification(method: "item/completed", params: .object([
+            "threadId": .string("parent-thread"),
+            "turnId": .string("turn-1"),
+            "item": .object([
+                "id": .string("activity-1"),
+                "type": .string("subAgentActivity"),
+                "kind": .string("interrupted"),
+                "agentThreadId": .string("child-activity"),
+                "agentPath": .string("reviewer"),
+                "agentNickname": .string("Curie"),
+            ]),
+        ]))
+
+        guard case .sessionContext(let context, _) = projector.project(notification) else {
+            return XCTFail("expected session context from subAgentActivity")
+        }
+        XCTAssertEqual(context.subagents.map(\.id), ["child-activity"])
+        XCTAssertEqual(context.subagents.first?.nickname, "Curie")
+        XCTAssertEqual(context.subagents.first?.status, "interrupted")
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: context.subagents.first?.status),
+            .cancelled
+        )
+    }
+
+    func testApprovalSummaryKeepsSubagentAttributionSeparateFromMainSession() {
+        let main = ApprovalSummary(
+            id: "a-main",
+            title: "ls",
+            kind: "command",
+            count: nil,
+            owningSessionID: "parent"
+        )
+        let child = ApprovalSummary(
+            id: "a-child",
+            title: "rm -rf /tmp/x",
+            kind: "command",
+            count: nil,
+            owningSessionID: "child",
+            parentSessionID: "parent",
+            sourceSubagentNickname: "Noether",
+            sourceSubagentRole: "review"
+        )
+
+        XCTAssertFalse(main.isFromSubagent)
+        XCTAssertNil(main.sourceSubagentDisplayName)
+        XCTAssertTrue(child.isFromSubagent)
+        XCTAssertEqual(child.sourceSubagentDisplayName, "Noether")
+
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "pendingInit"),
+            .running
+        )
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "errored"),
+            .failed
+        )
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "running", hasPendingApproval: true),
+            .awaitingApproval
+        )
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "shutdown"),
+            .completed
+        )
     }
 }
