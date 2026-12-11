@@ -25,45 +25,24 @@ struct OnboardingChecklistStepView: View {
                 )
             }
 
-            if let configCheck = store.check(for: .configStore), configCheck.state != .ok {
+            if let configCheck = visibleCheck(store.check(for: .configStore)), configCheck.state != .ok {
                 InfoCard("配置文件") {
                     OnboardingCheckRowView(store: store, check: configCheck)
                 }
             }
 
-            InfoCard("AI 编程助手") {
-                if let summary = store.check(for: .assistantAny) {
-                    OnboardingCheckRowView(store: store, check: summary)
-                    Divider().opacity(0.4)
-                }
-                if store.assistantChecks.isEmpty {
-                    loadingPlaceholder("正在检查已安装的 AI 编程助手…")
-                } else {
-                    ForEach(store.assistantChecks) { check in
-                        OnboardingCheckRowView(store: store, check: check)
-                        if check.id != store.assistantChecks.last?.id {
-                            Divider().opacity(0.35)
-                        }
-                    }
-                }
-            }
-
-            InfoCard("手机连接方式") {
-                if let summary = store.check(for: .networkAny) {
-                    OnboardingCheckRowView(store: store, check: summary)
-                    Divider().opacity(0.4)
-                }
-                if store.networkChecks.isEmpty {
-                    loadingPlaceholder("正在检查可用的网络连接方式…")
-                } else {
-                    ForEach(store.networkChecks) { check in
-                        OnboardingCheckRowView(store: store, check: check)
-                        if check.id != store.networkChecks.last?.id {
-                            Divider().opacity(0.35)
-                        }
-                    }
-                }
-            }
+            checkCard(
+                "AI 编程助手",
+                summary: .assistantAny,
+                checks: store.assistantChecks,
+                pendingLabel: "正在检查已安装的 AI 编程助手…"
+            )
+            checkCard(
+                "手机连接方式",
+                summary: .networkAny,
+                checks: store.networkChecks,
+                pendingLabel: "正在检查可用的网络连接方式…"
+            )
 
             if let recovery = store.recoveryDiagnostic {
                 OnboardingRecoveryCard(diagnostic: recovery)
@@ -111,9 +90,12 @@ struct OnboardingChecklistStepView: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
-    private var summaryCaption: String {
+    var summaryCaption: String {
         if store.isCheckingPreflight {
             return "每项检查完成后会立即更新，不会修改本机配置或启动后台服务。"
+        }
+        if store.preflightError != nil {
+            return "本次环境检查未完成。请按提示处理后重新检查。"
         }
         if let configCheck = store.check(for: .configStore), configCheck.blocking {
             return "请先处理配置文件问题，再继续选择代码目录。"
@@ -122,6 +104,44 @@ struct OnboardingChecklistStepView: View {
             return "当前还没有就绪的助手。您仍可先保存代码目录并启动后台服务，稍后再安装或登录任一助手。"
         }
         return "只要有任意一个助手就绪即可配对手机；未使用的助手可以直接跳过。"
+    }
+
+    var displaysPendingChecks: Bool { store.isCheckingPreflight }
+
+    func visibleCheck(_ check: OnboardingCheck?) -> OnboardingCheck? {
+        guard let check, displaysPendingChecks || check.state != .checking else { return nil }
+        return check
+    }
+
+    @ViewBuilder
+    private func checkCard(
+        _ title: String,
+        summary summaryID: OnboardingCheckID,
+        checks: [OnboardingCheck],
+        pendingLabel: String
+    ) -> some View {
+        let summary = visibleCheck(store.check(for: summaryID))
+        let rows = checks.compactMap { visibleCheck($0) }
+        let showsPlaceholder = rows.isEmpty && displaysPendingChecks
+        if summary != nil || !rows.isEmpty || showsPlaceholder {
+            InfoCard(title) {
+                if let summary {
+                    OnboardingCheckRowView(store: store, check: summary)
+                    if !rows.isEmpty || showsPlaceholder {
+                        Divider().opacity(0.4)
+                    }
+                }
+                if showsPlaceholder {
+                    loadingPlaceholder(pendingLabel)
+                }
+                ForEach(rows) { check in
+                    OnboardingCheckRowView(store: store, check: check)
+                    if check.id != rows.last?.id {
+                        Divider().opacity(0.35)
+                    }
+                }
+            }
+        }
     }
 
     private func loadingPlaceholder(_ text: String) -> some View {
