@@ -9,6 +9,7 @@ cd "$ROOT_DIR"
 bash ./scripts/check-packaging.sh
 bash ./scripts/check-app-store-metadata.sh
 bash ./scripts/check-nightly-release.sh --check
+bash ./scripts/test-check-agent-rules.sh
 
 # 官网静态条款/隐私页断言：用 HTMLParser 校验，避免受属性顺序影响，并拦截 // 协议相对外链。
 python3 - <<'PY'

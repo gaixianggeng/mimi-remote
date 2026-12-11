@@ -5,7 +5,7 @@ set -euo pipefail
 # 1. 仅通过环境变量 PR_BODY 与 PR_TITLE 读取输入，全程按不可信纯数据处理，
 #    不依赖当前工作目录中的任何仓库文件，可在任意 cwd 下执行。
 # 2. 正文 Refs # 校验（决定退出码）：
-#    依据现行规范（AGENTS.md 与 docs/operations/agent-guides/issues.md），
+#    本检查即该规范的唯一来源（Agent 文档不再重复），
 #    PR 正文必须包含 Refs #<编号>（不区分大小写，匹配 \bRefs\s+#[0-9]+\b）。
 #    若正文缺失，检查退出非零；若正文缺失但标题中出现 Refs #，明确区分并提示补入正文，
 #    不对标题附加规范之外的硬禁。

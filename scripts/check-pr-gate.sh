@@ -17,6 +17,8 @@ done
 for script_path in \
   scripts/ci-pr-scope.sh \
   scripts/check-docs-static.sh \
+  scripts/check-agent-rules.sh \
+  scripts/test-check-agent-rules.sh \
   scripts/check-critical-regressions.sh \
   scripts/check-ios-test-selectors.sh \
   scripts/test-ios-test-inventory.sh \
@@ -76,6 +78,7 @@ assert_scope darwin_only true false false false false internal/appserver/front_d
 assert_scope go_testdata_only true false false false false internal/appserver/testdata/protocol_samples.jsonl
 snapshot_readme=internal/httpapi/testdata/codex-protocol/README.md
 assert_scope codex_snapshot_docs false false false false true "$snapshot_readme"
+assert_scope agent_rules_docs false false false false true AGENTS.md scripts/check-agent-rules.sh scripts/test-check-agent-rules.sh
 assert_scope codex_snapshot_docs_with_go true false false false true \
   "$snapshot_readme" internal/doctor/file_access_test.go
 assert_scope windows_go_only true false false false false internal/config/path_case_windows.go
@@ -784,7 +787,7 @@ docs_path = ".github/workflows/docs-ci.yml"
 docs_workflow = load_workflow(docs_path)
 docs_triggers = triggers(docs_workflow, docs_path)
 docs_push_paths = Array(docs_triggers.dig("push", "paths"))
-%w[README.md README.zh-CN.md CONTRIBUTING.md docs/** scripts/check-docs-static.sh].each do |required_path|
+%w[README.md README.zh-CN.md CONTRIBUTING.md AGENTS.md docs/** scripts/check-docs-static.sh scripts/check-agent-rules.sh scripts/test-check-agent-rules.sh].each do |required_path|
   unless docs_push_paths.include?(required_path)
     abort("PR Gate 自检失败：Docs CI main push paths 缺少 #{required_path}。")
   end
@@ -795,7 +798,7 @@ unless docs_job["runs-on"] == "ubuntu-latest" && docs_job["timeout-minutes"] == 
   abort("PR Gate 自检失败：Docs CI 必须使用轻量 Ubuntu 静态入口。")
 end
 docs_script = File.read("scripts/check-docs-static.sh")
-%w[check-packaging.sh check-app-store-metadata.sh check-nightly-release.sh].each do |required_check|
+%w[check-packaging.sh check-app-store-metadata.sh check-nightly-release.sh test-check-agent-rules.sh].each do |required_check|
   unless docs_script.include?(required_check)
     abort("PR Gate 自检失败：文档静态入口缺少 #{required_check}。")
   end
