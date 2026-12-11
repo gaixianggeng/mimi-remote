@@ -1803,9 +1803,10 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             }
             guard let last = self.findAccessibilityElement(identifier: lastElementID, in: window),
                   last.accessibilityFrame.height > 0 else { return false }
-            let barFrame = UIAccessibility.convertToScreenCoordinates(tabBar.bounds, in: tabBar)
+            let barFrame = tabBar.convert(tabBar.bounds, to: window)
             guard barFrame.minY > 700 else { return false }
-            bottomGap = barFrame.minY - last.accessibilityFrame.maxY
+            let lastFrame = window.convert(last.accessibilityFrame, from: window.screen.coordinateSpace)
+            bottomGap = barFrame.minY - lastFrame.maxY
             return true
         }
         return try XCTUnwrap(bottomGap, "Expected the phone tab bar and last workspace element: \(lastElementID)")
