@@ -1787,26 +1787,33 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         let testWindow = makePhoneTestWindow(rootView: root)
         defer { testWindow.tearDown() }
         let window = testWindow.window
+        var diagnostics = WorkspaceBottomGapDiagnostics(isSessionPage: openedWorkspaces)
+        defer { add(diagnostics.attachment()) }
         var bottomGap: CGFloat?
         _ = await waitUntil(timeout: .seconds(4)) {
             testWindow.enforcePhoneBoundsAndLayout()
             let views = self.allDescendantViews(in: window).filter { !$0.isHidden && $0.alpha > 0.01 }
-            guard let tabBar = views.compactMap({ $0 as? UITabBar }).first,
-                  let scroll = views.compactMap({ $0 as? UIScrollView })
-                    .filter({ $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height })
-                    .max(by: { $0.contentSize.height < $1.contentSize.height }) else { return false }
+            let tabBar = views.compactMap { $0 as? UITabBar }.first
+            let scrollViews = views.compactMap { $0 as? UIScrollView }
+            diagnostics.recordLayout(window: window, host: testWindow.host, tabBar: tabBar, scrolls: scrollViews, store: sessionStore)
+            guard let tabBar else { return diagnostics.blocked(.noTabBar) }
+            guard let scroll = scrollViews.filter({ $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height })
+                .max(by: { $0.contentSize.height < $1.contentSize.height }) else { return diagnostics.blocked(.noVerticalScroll) }
             let bottom = max(-scroll.adjustedContentInset.top,
                              scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+            diagnostics.recordSelectedScroll(scroll, targetBottom: bottom)
             if abs(scroll.contentOffset.y - bottom) > 0.5 {
                 scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: bottom), animated: false)
-                return false
+                return diagnostics.blocked(.scrollNotAtBottom)
             }
-            guard let last = self.findAccessibilityElement(identifier: lastElementID, in: window),
-                  last.accessibilityFrame.height > 0 else { return false }
+            let last = self.findAccessibilityElement(identifier: lastElementID, in: window)
+            diagnostics.recordLastElement(last)
+            guard let last else { return diagnostics.blocked(.noLastElement) }
+            guard last.accessibilityFrame.height > 0 else { return diagnostics.blocked(.zeroLastElementHeight) }
             let barFrame = UIAccessibility.convertToScreenCoordinates(tabBar.bounds, in: tabBar)
-            guard barFrame.minY > 700 else { return false }
+            guard barFrame.minY > 700 else { return diagnostics.blocked(.tabBarOutsideExpectedScreenArea) }
             bottomGap = barFrame.minY - last.accessibilityFrame.maxY
-            return true
+            return diagnostics.measured(bottomGap)
         }
         return try XCTUnwrap(bottomGap, "Expected the phone tab bar and last workspace element: \(lastElementID)")
     }
