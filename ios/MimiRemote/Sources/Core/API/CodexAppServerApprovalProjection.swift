@@ -121,12 +121,17 @@ extension CodexAppServerSessionRuntime {
             return withUpdatedSession(sessionID) { session in
                 if !preservingStatus { session.status = SessionStatus.waitingForApproval.rawValue }
                 session.activeTurnID = metadata.turnID ?? session.activeTurnID
+                let parentID = session.parentThreadID
                 session.pendingApproval = ApprovalSummary(
                     id: request.id, title: request.title, body: request.body, kind: request.kind,
                     risk: request.risk, count: nil, availableDecisions: request.availableDecisions,
                     persistentPermissionRules: request.persistentPermissionRules,
                     alwaysAllowLabel: request.alwaysAllowLabel,
-                    alwaysAllowScopeUncertain: request.alwaysAllowScopeUncertain
+                    alwaysAllowScopeUncertain: request.alwaysAllowScopeUncertain,
+                    owningSessionID: sessionID,
+                    parentSessionID: parentID,
+                    sourceSubagentNickname: session.agentNickname,
+                    sourceSubagentRole: session.agentRole
                 )
             }
         case .userInputRequest(let request, let metadata):
@@ -151,8 +156,66 @@ extension CodexAppServerSessionRuntime {
         let preservesStatus = interactionPreservesBaseStatus(request)
         let canonical = applyPendingInteractionToSession(event, preservingStatus: preservesStatus)
         emit(event)
+        // 无页面订阅时也要推会话快照，否则子 Agent 审批只进缓冲区，父会话侧栏/Composer 看不到。
         // EventReducer 会把 request 解释成 turn 内等待态；独立 MCP 需用 canonical 快照恢复原状态。
-        if preservesStatus, let canonical { emit(.session(canonical)) }
+        if let canonical {
+            emit(.session(canonical))
+            emitParentSubagentApprovalContext(for: canonical, requestEvent: event)
+        }
+        _ = preservesStatus
+    }
+
+    /// 子 Agent 审批挂到父会话目录，与主会话 `pendingApproval` 分离。
+    func emitParentSubagentApprovalContext(for session: AgentSession, requestEvent: AgentEvent) {
+        guard case .approvalRequest(let request, _) = requestEvent else { return }
+        let parentID = session.parentThreadID?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parentID, !parentID.isEmpty else { return }
+        let approval = ApprovalSummary(
+            id: request.id,
+            title: request.title,
+            body: request.body,
+            kind: request.kind,
+            risk: request.risk,
+            count: nil,
+            availableDecisions: request.availableDecisions,
+            persistentPermissionRules: request.persistentPermissionRules,
+            alwaysAllowLabel: request.alwaysAllowLabel,
+            alwaysAllowScopeUncertain: request.alwaysAllowScopeUncertain,
+            owningSessionID: session.id,
+            parentSessionID: parentID,
+            sourceSubagentNickname: session.agentNickname,
+            sourceSubagentRole: session.agentRole
+        )
+        let relation = SessionContextSubagent(
+            id: session.id,
+            parentThreadID: parentID,
+            sessionID: session.appServerSessionID,
+            nickname: session.agentNickname,
+            role: session.agentRole,
+            status: SessionStatus.waitingForApproval.rawValue,
+            statusMessage: request.title,
+            canAcceptDirectInput: session.canAcceptDirectInput,
+            pendingApproval: approval
+        )
+        emit(.sessionContext(
+            SessionContextSnapshot(
+                sessionID: parentID,
+                threadID: parentID,
+                subagents: [relation],
+                updatedAt: Date()
+            ),
+            AgentEventMetadata(
+                seq: nil,
+                sessionID: parentID,
+                turnID: nil,
+                itemID: nil,
+                messageID: nil,
+                clientMessageID: nil,
+                revision: nil,
+                createdAt: Date()
+            )
+        ))
     }
 
     @discardableResult
@@ -172,6 +235,7 @@ extension CodexAppServerSessionRuntime {
         let shouldPreserveStatus = preservingStatus
             || (isTerminal && currentID != nil && context?.activeTurnID == nil)
         guard !isTerminal || shouldPreserveStatus else { return false }
+        let parentID = context?.session.parentThreadID
         let updated = withUpdatedSession(sessionID) { session in
             session.pendingApproval = nil
             if !shouldPreserveStatus {
@@ -190,7 +254,35 @@ extension CodexAppServerSessionRuntime {
             revision: nil,
             createdAt: Date()
         )))
-        if shouldPreserveStatus, let updated { emit(.session(updated)) }
+        if let updated { emit(.session(updated)) }
+        if let parentID, !parentID.isEmpty {
+            emit(.sessionContext(
+                SessionContextSnapshot(
+                    sessionID: parentID,
+                    threadID: parentID,
+                    subagents: [
+                        SessionContextSubagent(
+                            id: sessionID,
+                            parentThreadID: parentID,
+                            status: SessionStatus.running.rawValue,
+                            pendingApproval: nil
+                        )
+                    ],
+                    updatedAt: Date()
+                ),
+                AgentEventMetadata(
+                    seq: nil,
+                    sessionID: parentID,
+                    turnID: nil,
+                    itemID: nil,
+                    messageID: nil,
+                    clientMessageID: nil,
+                    revision: nil,
+                    createdAt: Date()
+                )
+            ))
+        }
+        _ = shouldPreserveStatus
         return true
     }
 

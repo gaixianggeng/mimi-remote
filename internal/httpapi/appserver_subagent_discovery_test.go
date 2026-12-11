@@ -439,6 +439,13 @@ func TestReceiverThreadIDsOnlyComeFromCollabAgentToolCalls(t *testing.T) {
 						}
 					},
 					{
+						"id": "activity-child",
+						"type": "subAgentActivity",
+						"kind": "started",
+						"agentThreadId": "child-from-activity",
+						"agentPath": "worker"
+					},
+					{
 						"id": "ordinary-item",
 						"type": "commandExecution",
 						"receiverThreadIds": ["must-not-be-authorized"]
@@ -453,12 +460,12 @@ func TestReceiverThreadIDsOnlyComeFromCollabAgentToolCalls(t *testing.T) {
 		"/authorized/repository",
 		"project-demo",
 	)
-	if len(related) != 2 || related[0].id != "child-a" || related[1].id != "child-b" {
-		t.Fatalf("receiverThreadIds 应支持多 receiver 并去重，got=%+v", related)
+	if len(related) != 3 || related[0].id != "child-a" || related[1].id != "child-b" || related[2].id != "child-from-activity" {
+		t.Fatalf("receiverThreadIds 与 subAgentActivity.agentThreadId 应一并登记并去重，got=%+v", related)
 	}
 	for _, thread := range related {
 		if thread.id == "tool-item-is-not-a-thread" || thread.id == "must-not-be-authorized" ||
-			thread.id == "padded-child" || thread.id == " padded-child " {
+			thread.id == "padded-child" || thread.id == " padded-child " || thread.id == "activity-child" {
 			t.Fatalf("tool item id 或非 collab item receiver 不得成为 Thread ID：%+v", related)
 		}
 		if !thread.directInputKnown || thread.canAcceptDirectInput || !thread.readOnly {

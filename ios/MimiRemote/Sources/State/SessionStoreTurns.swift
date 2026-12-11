@@ -1396,57 +1396,6 @@ extension SessionStore {
         setStatusMessage(L10n.text("ui.stopping_current_reply"))
     }
 
-    func decideApproval(_ approval: ApprovalSummary, accept: Bool) {
-        decideApproval(approval, decision: accept ? "accept" : "decline")
-    }
-
-    func decideApproval(_ approval: ApprovalSummary, decision: String) {
-        guard let session = selectedSession, session.isRunning else {
-            setErrorMessage(L10n.text("ui.approval_failed_websocket_not_connected"))
-            return
-        }
-        guard canControlSession(session) else {
-            setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_d0b49af6"))
-            return
-        }
-        guard let socket = readyWebSocket(for: session) else {
-            AppDiagnostics.record(stage: .approval, result: .failed, reason: .notConnected)
-            setErrorMessage(L10n.text("ui.approval_failed_websocket_not_connected"))
-            return
-        }
-        guard !isApprovalDecisionPending(approval, sessionID: session.id) else {
-            setStatusMessage(L10n.text("ui.approval_decision_is_being_sent"))
-            return
-        }
-        let normalizedDecision = decision.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isAccepting = normalizedDecision.lowercased().hasPrefix("accept")
-        markApprovalDecisionPending(approval.id, sessionID: session.id)
-        guard socket.sendApprovalDecision(approvalID: approval.id, decision: normalizedDecision, message: nil) else {
-            AppDiagnostics.record(stage: .approval, result: .failed, reason: .transport)
-            clearPendingApprovalDecision(sessionID: session.id, approvalID: approval.id)
-            setErrorMessage(L10n.text("ui.approval_sending_failed_websocket_not_connected"))
-            return
-        }
-        AppDiagnostics.record(
-            stage: .approval,
-            result: .started,
-            correlation: diagnosticCorrelation(sessionID: session.id)
-        )
-        if isAccepting { noteAppReviewApprovalAccepted(session: session) }
-        if normalizedDecision.caseInsensitiveCompare("acceptWithPermissionUpdate") == .orderedSame {
-            setStatusMessage(L10n.text("ui.sent_decision_to_approve_and_remember_rules_awaiting"))
-        } else {
-            setStatusMessage(isAccepting ? L10n.text("ui.the_approval_decision_has_been_sent_waiting_for") : L10n.text("ui.the_rejection_decision_has_been_sent_and_is"))
-        }
-    }
-
-    func isApprovalDecisionPending(_ approval: ApprovalSummary) -> Bool {
-        guard let sessionID = selectedSession?.id else {
-            return false
-        }
-        return isApprovalDecisionPending(approval, sessionID: sessionID)
-    }
-
     @discardableResult
     func respondToUserInput(_ request: AgentUserInputRequest, answers: [String: [String]]) -> Bool {
         guard let session = selectedSession, session.isRunning else {

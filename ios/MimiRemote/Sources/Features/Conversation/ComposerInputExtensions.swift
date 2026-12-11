@@ -982,8 +982,7 @@ extension ComposerView {
     @ViewBuilder
     var pendingApprovalAction: some View {
         if !sessionStore.isSelectedSessionObserving,
-           let session = sessionStore.selectedSession,
-           let approval = session.pendingApproval {
+           let session = sessionStore.selectedSession {
             let approvalMaximumHeight = phoneConversationAvailableHeight.map { availableHeight in
                 PhoneApprovalCardLayout.maximumCardHeight(
                     availableDetailHeight: availableHeight,
@@ -993,15 +992,37 @@ extension ComposerView {
                     keyboardVisible: phoneKeyboardVisible == true
                 )
             }
-            PendingApprovalActionCard(
-                approval: approval,
-                runtimePresentation: SessionRuntimePresentation(session: session),
-                isSendingDecision: sessionStore.isApprovalDecisionPending(approval),
-                onDecision: { decision in
-                    sessionStore.decideApproval(approval, decision: decision)
+            let related = sessionStore.pendingRelatedSubagentApprovals(for: session.id)
+            let mainApproval = session.pendingApproval.flatMap { approval -> ApprovalSummary? in
+                let owner = approval.owningSessionID ?? session.id
+                return owner == session.id ? approval : nil
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                if let approval = mainApproval {
+                    PendingApprovalActionCard(
+                        approval: approval,
+                        runtimePresentation: SessionRuntimePresentation(session: session),
+                        isSendingDecision: sessionStore.isApprovalDecisionPending(approval),
+                        onDecision: { decision in
+                            sessionStore.decideApproval(approval, decision: decision)
+                        }
+                    )
+                    .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
+                    .accessibilityIdentifier("approval.mainSessionCard")
                 }
-            )
-            .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
+                ForEach(related, id: \.approval.id) { item in
+                    PendingApprovalActionCard(
+                        approval: item.approval,
+                        runtimePresentation: SessionRuntimePresentation(session: session),
+                        isSendingDecision: sessionStore.isApprovalDecisionPending(item.approval),
+                        onDecision: { decision in
+                            sessionStore.decideApproval(item.approval, decision: decision)
+                        }
+                    )
+                    .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
+                    .accessibilityIdentifier("approval.subagentCard.\(item.subagent.id)")
+                }
+            }
         }
     }
 

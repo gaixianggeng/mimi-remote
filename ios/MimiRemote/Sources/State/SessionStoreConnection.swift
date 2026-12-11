@@ -1498,8 +1498,33 @@ extension SessionStore {
             if approval == nil {
                 clearPendingApprovalDecisions(sessionID: id)
             }
+            var attributedApproval = approval
             updateSession(id) { item in
-                item.pendingApproval = approval
+                if let approval {
+                    attributedApproval = approval.attributed(
+                        owningSessionID: approval.owningSessionID ?? id,
+                        parentSessionID: approval.parentSessionID ?? item.parentThreadID,
+                        nickname: approval.sourceSubagentNickname ?? item.agentNickname,
+                        role: approval.sourceSubagentRole ?? item.agentRole
+                    )
+                    item.pendingApproval = attributedApproval
+                } else {
+                    item.pendingApproval = nil
+                }
+            }
+            let session = sessionsByID[id]
+            let parentID = attributedApproval?.parentSessionID
+                ?? session?.parentThreadID
+                ?? contextStore.context(for: id)?.parentThreadID
+            if let parentID, !parentID.isEmpty, parentID != id {
+                contextStore.setSubagentPendingApproval(
+                    parentSessionID: parentID,
+                    childSessionID: id,
+                    approval: attributedApproval,
+                    nickname: attributedApproval?.sourceSubagentNickname ?? session?.agentNickname,
+                    role: attributedApproval?.sourceSubagentRole ?? session?.agentRole,
+                    statusMessage: attributedApproval?.title
+                )
             }
         }
         for (id, userInput) in output.pendingUserInputUpdates {

@@ -1477,66 +1477,63 @@ struct RelatedSessionConversationView: View {
     }
 
     private func relatedFooter(tokens: ThemeTokens) -> some View {
-        Label(
-            isReadOnly
-                ? L10n.text("ui.sub_agent_managed_read_only")
-                : L10n.text("ui.sub_agent_managed_by_parent"),
-            systemImage: isReadOnly ? "lock.fill" : "person.2.fill"
-        )
-        .font(themeStore.uiFont(.caption, weight: .medium))
-        .foregroundStyle(tokens.secondaryText)
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .padding(.horizontal, 12)
+        VStack(spacing: 0) {
+            if let approval = childSession?.pendingApproval ?? relation.pendingApproval {
+                let attributed = approval.attributed(
+                    owningSessionID: approval.owningSessionID ?? relation.id,
+                    parentSessionID: approval.parentSessionID ?? parentSessionID,
+                    nickname: approval.sourceSubagentNickname ?? relation.nickname ?? title,
+                    role: approval.sourceSubagentRole ?? relation.role
+                )
+                PendingApprovalActionCard(
+                    approval: attributed,
+                    runtimePresentation: childSession.map(SessionRuntimePresentation.init(session:))
+                        ?? SessionRuntimePresentation(runtimeProvider: "codex", source: "codex"),
+                    isSendingDecision: sessionStore.isApprovalDecisionPending(attributed),
+                    onDecision: { decision in
+                        sessionStore.decideApproval(attributed, decision: decision)
+                    }
+                )
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+                .accessibilityIdentifier("approval.relatedSubagentCard.\(relation.id)")
+            }
+
+            Label(
+                isReadOnly
+                    ? L10n.text("ui.sub_agent_managed_read_only")
+                    : L10n.text("ui.sub_agent_managed_by_parent"),
+                systemImage: isReadOnly ? "lock.fill" : "person.2.fill"
+            )
+            .font(themeStore.uiFont(.caption, weight: .medium))
+            .foregroundStyle(tokens.secondaryText)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .padding(.horizontal, 12)
+        }
         .background(WorkbenchMaterial.surface)
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(tokens.border.opacity(0.72))
                 .frame(height: 0.5)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
-    private var normalizedStatus: String {
-        (childSession?.status ?? relation.status ?? "").lowercased()
+    private var productStatus: SubagentProductStatus {
+        SubagentStatusPresentation.productStatus(for: relation, session: childSession)
     }
 
     private var statusText: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return L10n.text("ui.running")
-        case "completed", "complete", "success", "succeeded":
-            return L10n.text("ui.complete")
-        case "systemerror", "failed":
-            return L10n.text("ui.abnormal")
-        default:
-            return L10n.text("ui.history")
-        }
+        productStatus.localizedText
     }
 
     private var statusSymbolName: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return "circle.fill"
-        case "completed", "complete", "success", "succeeded":
-            return "checkmark.circle.fill"
-        case "systemerror", "failed":
-            return "exclamationmark.triangle.fill"
-        default:
-            return "circle"
-        }
+        productStatus.symbolName
     }
 
     private func statusColor(tokens: ThemeTokens) -> Color {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return tokens.tint(for: .active)
-        case "completed", "complete", "success", "succeeded":
-            return .green
-        case "systemerror", "failed":
-            return .red
-        default:
-            return tokens.tertiaryText
-        }
+        productStatus.color(tokens: tokens)
     }
 }
 

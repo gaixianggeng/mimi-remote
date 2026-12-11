@@ -1417,7 +1417,41 @@ extension CodexAppServerSessionRuntime {
         let turns = thread["turns"]?.arrayValue?.compactMap(\.objectValue) ?? []
         for turn in turns.reversed() {
             let items = turn["items"]?.arrayValue?.compactMap(\.objectValue) ?? []
-            for item in items.reversed() where item["type"]?.stringValue == "collabAgentToolCall" {
+            for item in items.reversed() {
+                let itemType = item["type"]?.stringValue
+                if itemType == "subAgentActivity" {
+                    guard let childThreadID = nonEmpty(item["agentThreadId"]?.stringValue),
+                          seenThreadIDs.insert(childThreadID).inserted else {
+                        continue
+                    }
+                    let kind = item["kind"]?.stringValue?.lowercased()
+                    let mappedStatus: String
+                    switch kind {
+                    case "completed":
+                        mappedStatus = "completed"
+                    case "interrupted":
+                        mappedStatus = "interrupted"
+                    case "interacted", "started":
+                        mappedStatus = "running"
+                    default:
+                        mappedStatus = kind ?? status
+                    }
+                    subagents.append(
+                        SessionContextSubagent(
+                            id: childThreadID,
+                            parentThreadID: threadID,
+                            nickname: nonEmpty(item["agentNickname"]?.stringValue, item["nickname"]?.stringValue),
+                            role: nonEmpty(item["agentRole"]?.stringValue, item["role"]?.stringValue, item["agentPath"]?.stringValue),
+                            status: mappedStatus,
+                            statusMessage: nonEmpty(item["agentPath"]?.stringValue, item["message"]?.stringValue)
+                        )
+                    )
+                    if subagents.count >= 32 {
+                        return subagents
+                    }
+                    continue
+                }
+                guard itemType == "collabAgentToolCall" else { continue }
                 let receiverThreadIDs: [String] = item["receiverThreadIds"]?.arrayValue?
                     .compactMap(\.stringValue)
                     .compactMap { rawID in

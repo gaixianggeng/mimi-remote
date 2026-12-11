@@ -432,24 +432,41 @@ struct SessionContextSidebarView: View {
         Section(L10n.text("ui.sub_agent")) {
             if subagents.isEmpty {
                 ContextEmptyRow(title: L10n.text("ui.no_sub_agents_yet"))
-            } else {
-                ForEach(subagents) { subagent in
-                    Button {
-                        openSubagentSession(subagent)
-                    } label: {
-                        SubagentContextRow(
-                            subagent: subagent,
-                            statusText: subagent.status.map(statusText)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .contentShape(Rectangle())
-                    .frame(minHeight: 44)
-                    .accessibilityLabel(subagentAccessibilityLabel(subagent))
-                    .accessibilityHint(L10n.text("ui.open"))
-                    .accessibilityIdentifier("context.subagent.\(subagent.id)")
+            } else if subagents.count >= SubagentStatusPresentation.collapseThreshold {
+                DisclosureGroup {
+                    subagentRows(subagents)
+                } label: {
+                    Text(L10n.format("ui.sub_agent_group_count", subagents.count))
+                        .font(themeStore.uiFont(.caption, weight: .medium))
+                        .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+                        .accessibilityIdentifier("context.subagent.group")
                 }
+            } else {
+                subagentRows(subagents)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func subagentRows(_ subagents: [SessionContextSubagent]) -> some View {
+        ForEach(subagents) { subagent in
+            Button {
+                openSubagentSession(subagent)
+            } label: {
+                SubagentContextRow(
+                    subagent: subagent,
+                    statusText: SubagentStatusPresentation.statusText(
+                        for: subagent,
+                        session: sessionStore.sessionsByID[subagent.id]
+                    )
+                )
+            }
+            .buttonStyle(.plain)
+            .contentShape(Rectangle())
+            .frame(minHeight: 44)
+            .accessibilityLabel(subagentAccessibilityLabel(subagent))
+            .accessibilityHint(L10n.text("ui.open"))
+            .accessibilityIdentifier("context.subagent.\(subagent.id)")
         }
     }
 
@@ -457,8 +474,12 @@ struct SessionContextSidebarView: View {
         [
             subagent.displayName,
             subagent.role,
-            subagent.status.map(statusText),
+            SubagentStatusPresentation.statusText(
+                for: subagent,
+                session: sessionStore.sessionsByID[subagent.id]
+            ),
             subagent.statusMessage,
+            subagent.pendingApproval != nil ? L10n.text("ui.pending_approval") : nil,
             subagent.canAcceptDirectInput == true ? nil : L10n.text("ui.read_only"),
         ]
         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -998,34 +1019,8 @@ private struct SubagentContextRow: View {
         subagent.canAcceptDirectInput != true
     }
 
-    private var normalizedStatus: String {
-        subagent.status?.lowercased() ?? ""
-    }
-
-    private var statusSymbolName: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return "circle.fill"
-        case "completed", "complete", "success", "succeeded":
-            return "checkmark.circle.fill"
-        case "systemerror", "failed":
-            return "exclamationmark.triangle.fill"
-        default:
-            return "circle"
-        }
-    }
-
-    private func statusColor(tokens: ThemeTokens) -> Color {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return tokens.tint(for: .active)
-        case "completed", "complete", "success", "succeeded":
-            return .green
-        case "systemerror", "failed":
-            return .red
-        default:
-            return tokens.tertiaryText
-        }
+    private var productStatus: SubagentProductStatus {
+        SubagentStatusPresentation.productStatus(for: subagent)
     }
 
     var body: some View {
@@ -1056,8 +1051,8 @@ private struct SubagentContextRow: View {
                 }
 
                 HStack(spacing: 5) {
-                    Image(systemName: statusSymbolName)
-                        .foregroundStyle(statusColor(tokens: tokens))
+                    Image(systemName: productStatus.symbolName)
+                        .foregroundStyle(productStatus.color(tokens: tokens))
                     if let statusText, !statusText.isEmpty {
                         Text(statusText)
                     }

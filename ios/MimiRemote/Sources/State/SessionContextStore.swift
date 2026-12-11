@@ -127,6 +127,72 @@ final class SessionContextStore: ObservableObject {
         contextsBySessionID[scopedSessionID] = context
     }
 
+    /// 把子 Agent 审批副本挂到父会话目录，或在解决后显式清除。
+    func setSubagentPendingApproval(
+        parentSessionID: SessionID,
+        childSessionID: SessionID,
+        approval: ApprovalSummary?,
+        nickname: String? = nil,
+        role: String? = nil,
+        statusMessage: String? = nil
+    ) {
+        let trimmedChild = childSessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedParent = parentSessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedChild.isEmpty, !trimmedParent.isEmpty else { return }
+
+        let attributed = approval?.attributed(
+            owningSessionID: trimmedChild,
+            parentSessionID: trimmedParent,
+            nickname: nickname,
+            role: role
+        )
+        var relation = SessionContextSubagent(
+            id: trimmedChild,
+            parentThreadID: trimmedParent,
+            nickname: nickname,
+            role: role,
+            status: attributed == nil ? nil : SessionStatus.waitingForApproval.rawValue,
+            statusMessage: statusMessage ?? attributed?.title,
+            pendingApproval: attributed
+        )
+        if attributed == nil {
+            // 显式清除：用占位更新覆盖已有副本。
+            relation.pendingApproval = nil
+            relation.status = "running"
+        }
+        let update = SessionContextSnapshot(
+            sessionID: trimmedParent,
+            threadID: trimmedParent,
+            subagents: [relation],
+            updatedAt: Date()
+        )
+        upsert(update, fallbackSessionID: trimmedParent)
+
+        // mergeSubagents 不会用 nil 清掉旧副本；清除时直接改父上下文。
+        if attributed == nil {
+            let scopedParent = scopedSessionID(for: trimmedParent)
+            guard var context = contextsBySessionID[scopedParent] else { return }
+            var changed = false
+            context.subagents = context.subagents.map { item in
+                guard item.id == trimmedChild else { return item }
+                var next = item
+                if next.pendingApproval != nil {
+                    next.pendingApproval = nil
+                    changed = true
+                }
+                if next.status == SessionStatus.waitingForApproval.rawValue {
+                    next.status = "running"
+                    changed = true
+                }
+                return next
+            }
+            if changed {
+                context.updatedAt = Date()
+                contextsBySessionID[scopedParent] = context
+            }
+        }
+    }
+
     private func attachSubagentsToParents(from context: SessionContextSnapshot) {
         for subagent in context.subagents {
             guard let parentThreadID = subagent.parentThreadID, !parentThreadID.isEmpty else {
@@ -261,6 +327,10 @@ final class SessionContextStore: ObservableObject {
                 current.role = nonEmpty(current.role, subagent.role)
                 current.status = nonEmpty(current.status, subagent.status)
                 current.statusMessage = nonEmpty(current.statusMessage, subagent.statusMessage)
+                // 审批副本只在更新方显式携带时覆盖；普通 collab 状态刷新不能误清父目录卡片。
+                if subagent.pendingApproval != nil {
+                    current.pendingApproval = subagent.pendingApproval
+                }
                 switch (current.canAcceptDirectInput, subagent.canAcceptDirectInput) {
                 case (.some(false), _), (_, .some(false)):
                     current.canAcceptDirectInput = false

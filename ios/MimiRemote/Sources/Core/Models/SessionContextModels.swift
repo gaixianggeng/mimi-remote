@@ -233,6 +233,8 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
     var status: String?
     var statusMessage: String?
     var canAcceptDirectInput: Bool?
+    /// 挂在父会话目录上的子 Agent 审批副本；与主会话 `pendingApproval` 分离，避免混淆。
+    var pendingApproval: ApprovalSummary?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -243,6 +245,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         case status
         case statusMessage = "status_message"
         case canAcceptDirectInput = "can_accept_direct_input"
+        case pendingApproval = "pending_approval"
     }
 
     private enum AlternateCodingKeys: String, CodingKey {
@@ -250,6 +253,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         case sessionID = "sessionId"
         case statusMessage
         case canAcceptDirectInput
+        case pendingApproval
     }
 
     var displayName: String {
@@ -267,7 +271,8 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         role: String? = nil,
         status: String? = nil,
         statusMessage: String? = nil,
-        canAcceptDirectInput: Bool? = nil
+        canAcceptDirectInput: Bool? = nil,
+        pendingApproval: ApprovalSummary? = nil
     ) {
         self.id = id
         self.parentThreadID = parentThreadID
@@ -277,6 +282,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         self.status = status
         self.statusMessage = statusMessage
         self.canAcceptDirectInput = canAcceptDirectInput
+        self.pendingApproval = pendingApproval
     }
 
     init(from decoder: Decoder) throws {
@@ -295,5 +301,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
             ?? alternate.decodeIfPresent(String.self, forKey: .statusMessage)
         self.canAcceptDirectInput = try container.decodeIfPresent(Bool.self, forKey: .canAcceptDirectInput)
             ?? alternate.decodeIfPresent(Bool.self, forKey: .canAcceptDirectInput)
+        self.pendingApproval = try container.decodeIfPresent(ApprovalSummary.self, forKey: .pendingApproval)
+            ?? alternate.decodeIfPresent(ApprovalSummary.self, forKey: .pendingApproval)
     }
 }

@@ -1738,6 +1738,13 @@ func receiverThreadIDsFromAny(value any) []string {
 					}
 				}
 			}
+			// Codex 还会用 subAgentActivity.agentThreadId 报告子会话生命周期；
+			// 仅订阅父 thread 时也要提前登记只读相关会话，否则子审批会被入站门禁丢掉。
+			if itemType == "subAgentActivity" {
+				if id, _ := gatewayStringParam(typed, "agentThreadId"); id != "" && id == strings.TrimSpace(id) {
+					ids = append(ids, id)
+				}
+			}
 			for _, child := range typed {
 				walk(child, depth+1)
 			}

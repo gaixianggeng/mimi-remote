@@ -476,3 +476,108 @@ extension ConversationDataFlowTests {
         )
     }
 }
+
+extension CodexAppServerProtocolTests {
+    func testSubAgentActivityProjectsLifecycleIntoParentContext() {
+        var projector = CodexAppServerEventProjector()
+        let notification = CodexAppServerNotification(method: "item/completed", params: .object([
+            "threadId": .string("parent-thread"),
+            "turnId": .string("turn-1"),
+            "item": .object([
+                "id": .string("activity-1"),
+                "type": .string("subAgentActivity"),
+                "kind": .string("interrupted"),
+                "agentThreadId": .string("child-activity"),
+                "agentPath": .string("reviewer"),
+                "agentNickname": .string("Curie"),
+            ]),
+        ]))
+
+        guard case .sessionContext(let context, _) = projector.project(notification) else {
+            return XCTFail("expected session context from subAgentActivity")
+        }
+        XCTAssertEqual(context.subagents.map(\.id), ["child-activity"])
+        XCTAssertEqual(context.subagents.first?.nickname, "Curie")
+        XCTAssertEqual(context.subagents.first?.status, "interrupted")
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: context.subagents.first?.status),
+            .cancelled
+        )
+    }
+
+    func testApprovalSummaryKeepsSubagentAttributionSeparateFromMainSession() {
+        let main = ApprovalSummary(
+            id: "a-main",
+            title: "ls",
+            kind: "command",
+            count: nil,
+            owningSessionID: "parent"
+        )
+        let child = ApprovalSummary(
+            id: "a-child",
+            title: "rm -rf /tmp/x",
+            kind: "command",
+            count: nil,
+            owningSessionID: "child",
+            parentSessionID: "parent",
+            sourceSubagentNickname: "Noether",
+            sourceSubagentRole: "review"
+        )
+
+        XCTAssertFalse(main.isFromSubagent)
+        XCTAssertNil(main.sourceSubagentDisplayName)
+        XCTAssertTrue(child.isFromSubagent)
+        XCTAssertEqual(child.sourceSubagentDisplayName, "Noether")
+
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "pendingInit"),
+            .running
+        )
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "errored"),
+            .failed
+        )
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "running", hasPendingApproval: true),
+            .awaitingApproval
+        )
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "shutdown"),
+            .completed
+        )
+    }
+
+    func testContextStoreKeepsSubagentApprovalCopyOnParentCatalog() {
+        let store = SessionContextStore()
+        store.activate(profileID: "profile")
+        store.setSubagentPendingApproval(
+            parentSessionID: "parent",
+            childSessionID: "child",
+            approval: ApprovalSummary(
+                id: "req-1",
+                title: "git push",
+                kind: "command",
+                count: nil
+            ),
+            nickname: "Faraday",
+            role: "worker"
+        )
+
+        let pending = store.context(for: "parent")?.subagents.first
+        XCTAssertEqual(pending?.id, "child")
+        XCTAssertEqual(pending?.nickname, "Faraday")
+        XCTAssertEqual(pending?.status, SessionStatus.waitingForApproval.rawValue)
+        XCTAssertEqual(pending?.pendingApproval?.id, "req-1")
+        XCTAssertEqual(pending?.pendingApproval?.owningSessionID, "child")
+        XCTAssertEqual(pending?.pendingApproval?.parentSessionID, "parent")
+        XCTAssertEqual(pending?.pendingApproval?.sourceSubagentNickname, "Faraday")
+
+        store.setSubagentPendingApproval(
+            parentSessionID: "parent",
+            childSessionID: "child",
+            approval: nil
+        )
+        XCTAssertNil(store.context(for: "parent")?.subagents.first?.pendingApproval)
+        XCTAssertEqual(store.context(for: "parent")?.subagents.first?.status, "running")
+    }
+}
