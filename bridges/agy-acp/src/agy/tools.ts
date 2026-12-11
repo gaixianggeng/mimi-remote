@@ -238,22 +238,17 @@ export function acpToolToThreadItem(
   const normalized = normalizeAgySwarmToolState(state);
   if (isAgySubagentLaunchTool(normalized)) {
     const childIds = swarmAddChildSessionIds(normalized);
-    const provisionalIds =
-      childIds.length > 0
-        ? childIds
-        : stillRunning
-          ? [`swarm-pending:${normalized.toolCallId}`]
-          : [];
-    if (provisionalIds.length > 0) {
+    const terminal = normalized.status === "completed" || normalized.status === "failed";
+    // 尚无真实 conversation_id 时不写入可导航 receiver，避免留下 swarm-pending 幽灵成员。
+    if (childIds.length > 0) {
       const labels: Record<string, string> = {};
-      provisionalIds.forEach((childId, index) => {
+      childIds.forEach((childId, index) => {
         labels[childId] = swarmWorkerLabel(normalized, childId, index);
       });
-      const terminal = normalized.status === "completed" || normalized.status === "failed";
       return buildSwarmCollabItem({
         itemId: normalized.toolCallId,
         senderThreadId: senderThreadId ?? "",
-        childIds: provisionalIds,
+        childIds,
         labels,
         status: !stillRunning && !terminal
           ? "interrupted"
@@ -270,7 +265,7 @@ export function acpToolToThreadItem(
           "model",
         ) ?? null,
         activityByChild: Object.fromEntries(
-          provisionalIds.map((childId, index) => [
+          childIds.map((childId, index) => [
             childId,
             {
               status: collabStatusForTool(normalized, stillRunning && !terminal),

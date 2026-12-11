@@ -1422,7 +1422,9 @@ extension CodexAppServerSessionRuntime {
                     .compactMap(\.stringValue)
                     .compactMap { rawID in
                         let trimmed = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
-                        return !trimmed.isEmpty && trimmed == rawID ? rawID : nil
+                        guard !trimmed.isEmpty, trimmed == rawID else { return nil }
+                        guard !SwarmMemberPresentation.isProvisionalReceiverID(trimmed) else { return nil }
+                        return rawID
                     }
                     ?? []
                 let legacyThreadID = nonEmpty(
@@ -1444,15 +1446,21 @@ extension CodexAppServerSessionRuntime {
                         agentState?["status"]?.stringValue,
                         agentStates[childThreadID]?.stringValue
                     )
+                    let statusMessage = nonEmpty(agentState?["message"]?.stringValue)
                     subagents.append(
                         SessionContextSubagent(
                         id: childThreadID,
                         parentThreadID: threadID,
                         sessionID: nonEmpty(agentState?["sessionId"]?.stringValue),
-                        nickname: nonEmpty(item["agentNickname"]?.stringValue, item["nickname"]?.stringValue, item["tool"]?.stringValue),
+                        nickname: SwarmMemberPresentation.preferredNickname(
+                            agentNickname: item["agentNickname"]?.stringValue,
+                            nickname: item["nickname"]?.stringValue,
+                            tool: item["tool"]?.stringValue,
+                            statusMessage: statusMessage
+                        ),
                         role: nonEmpty(item["agentRole"]?.stringValue, item["role"]?.stringValue),
                         status: nonEmpty(stateStatus, item["status"]?.stringValue, turn["status"]?.stringValue, status),
-                        statusMessage: nonEmpty(agentState?["message"]?.stringValue),
+                        statusMessage: statusMessage,
                         canAcceptDirectInput: agentState?["canAcceptDirectInput"]?.boolValue
                         )
                     )

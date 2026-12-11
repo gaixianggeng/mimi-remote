@@ -4,6 +4,55 @@ import Foundation
 enum SwarmMemberPresentation {
     static let attributionPrefix = "[Swarm "
     static let collapseThreshold = 3
+    /// collab 工具名本身不是成员昵称，投影时必须跳过。
+    private static let collabToolNames: Set<String> = [
+        "spawnagent", "spawn_agent", "sendinput", "send_input",
+        "wait", "closeagent", "close_agent", "collabagenttoolcall",
+    ]
+
+    static func isProvisionalReceiverID(_ id: String) -> Bool {
+        id.hasPrefix("swarm-pending:")
+    }
+
+    static func isCollabToolName(_ value: String?) -> Bool {
+        guard let value else { return false }
+        let normalized = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return collabToolNames.contains(normalized)
+    }
+
+    /// 优先显式昵称，其次 statusMessage 中的 `@handle`，永不回退到 spawnAgent 等工具名。
+    static func preferredNickname(
+        agentNickname: String? = nil,
+        nickname: String? = nil,
+        tool: String? = nil,
+        statusMessage: String? = nil
+    ) -> String? {
+        for candidate in [agentNickname, nickname] {
+            if let value = usableNickname(candidate), !isCollabToolName(value) {
+                return value
+            }
+        }
+        if let handle = handle(in: statusMessage) { return handle }
+        if let toolName = usableNickname(tool), !isCollabToolName(toolName) {
+            return toolName
+        }
+        return nil
+    }
+
+    private static func usableNickname(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func handle(in message: String?) -> String? {
+        guard let message else { return nil }
+        return message
+            .split(whereSeparator: { $0 == " " || $0 == ":" || $0 == "·" })
+            .map(String.init)
+            .first(where: { $0.hasPrefix("@") && $0.count > 1 })
+    }
 
     /// 从审批标题/正文/命令中提取 `[Swarm @name]` 归属。
     static func memberLabel(from texts: String?...) -> String? {
@@ -58,17 +107,14 @@ enum SwarmMemberPresentation {
 
     /// 优先昵称，其次从 statusMessage 提取 `@handle`，最后回退到 id。
     static func displayName(for subagent: SessionContextSubagent) -> String {
-        if let nickname = subagent.nickname?.trimmingCharacters(in: .whitespacesAndNewlines), !nickname.isEmpty {
+        if let nickname = preferredNickname(
+            nickname: subagent.nickname,
+            statusMessage: subagent.statusMessage
+        ) {
             return nickname
         }
-        if let message = subagent.statusMessage {
-            if let handle = message.split(whereSeparator: { $0 == " " || $0 == ":" || $0 == "·" })
-                .map(String.init)
-                .first(where: { $0.hasPrefix("@") && $0.count > 1 }) {
-                return handle
-            }
-        }
         let id = subagent.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if isProvisionalReceiverID(id) { return "Subagent" }
         return id.isEmpty ? "Subagent" : id
     }
 

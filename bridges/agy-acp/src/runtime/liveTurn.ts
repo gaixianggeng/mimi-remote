@@ -53,6 +53,8 @@ export class LiveTurn {
   private readonly toolItemIds = new Map<string, string>();
   private readonly rawIdByItemId = new Map<string, string>();
   private readonly toolStates = new Map<string, AcpToolState>();
+  /** worker 前缀工具单独存放，绝不能进入父会话 snapshot/时间线。 */
+  private readonly childToolStates = new Map<string, AcpToolState>();
   private readonly toolInvocationIndex = new Map<string, number>();
   private readonly overlappedToolItemIds = new Set<string>();
   private nextToolInvocationIndex = 0;
@@ -66,6 +68,7 @@ export class LiveTurn {
   private readonly openChildToolIds = new Set<string>();
   private readonly awaitingApprovalChildIds = new Set<string>();
   private swarmRosterItemId: string | null = null;
+  private swarmRosterFingerprint: string | null = null;
   private swarmWaitOpen = false;
   private swarmActive = false;
 
@@ -120,7 +123,7 @@ export class LiveTurn {
   }
 
   private publishSwarmRoster(): void {
-    const childIds = [...this.knownChildSessionIds];
+    const childIds = [...this.knownChildSessionIds].filter((id) => !id.startsWith("swarm-pending:"));
     if (childIds.length === 0) return;
     const labels = Object.fromEntries(
       childIds.map((id) => [id, this.memberLabels.get(id) ?? `@${id.slice(0, 8)}`]),
@@ -135,6 +138,14 @@ export class LiveTurn {
       const status = activityByChild[id]?.status;
       return status === "running" || status === "pendingInit" || this.awaitingApprovalChildIds.has(id);
     });
+    const fingerprint = JSON.stringify({
+      childIds,
+      labels,
+      activityByChild,
+      status: anyRunning ? "inProgress" : "completed",
+    });
+    if (fingerprint === this.swarmRosterFingerprint) return;
+    this.swarmRosterFingerprint = fingerprint;
     const itemId = this.swarmRosterItemId ?? `${this.id}:swarm-roster`;
     const isNew = this.swarmRosterItemId === null;
     this.swarmRosterItemId = itemId;
@@ -146,8 +157,19 @@ export class LiveTurn {
       status: anyRunning ? "inProgress" : "completed",
       activityByChild,
     });
-    if (isNew) this.emitStarted(item);
-    else this.emitCompleted(item);
+    if (isNew) {
+      this.emitStarted(item);
+      this.completedItems.push(item);
+      return;
+    }
+    this.upsertCompleted(item);
+  }
+
+  private upsertCompleted(item: ThreadItem): void {
+    const existingIndex = this.completedItems.findIndex((entry) => entry.id === item.id);
+    if (existingIndex >= 0) this.completedItems[existingIndex] = item;
+    else this.completedItems.push(item);
+    this.emit("item/completed", this.scoped({ item }));
   }
 
   private rememberChildrenFromItem(item: ThreadItem, state: AcpToolState): void {
@@ -290,6 +312,7 @@ export class LiveTurn {
           questions: null,
         });
       }
+      // 只投影父会话工具；childToolStates 已 demux，不得出现在 coordinator 快照。
       for (const state of this.toolStates.values()) {
         liveItems.push(acpToolToThreadItem(state, this.cwd, !done, this.threadId));
       }
@@ -377,7 +400,7 @@ export class LiveTurn {
           }
           const childRawId = `${childCall.childSessionId}:${childCall.bareToolCallId}`;
           const itemId = this.itemIdForToolCall(childRawId);
-          const merged = mergeToolState(this.toolStates.get(childRawId), {
+          const merged = mergeToolState(this.childToolStates.get(childRawId), {
             toolCallId: itemId,
             title: typeof update.title === "string" ? update.title : undefined,
             kind: typeof update.kind === "string" ? update.kind : undefined,
@@ -388,8 +411,8 @@ export class LiveTurn {
             rawOutput: update.rawOutput,
           });
           const terminal = merged.status === "completed" || merged.status === "failed";
-          if (terminal) this.toolStates.delete(childRawId);
-          else this.toolStates.set(childRawId, merged);
+          if (terminal) this.childToolStates.delete(childRawId);
+          else this.childToolStates.set(childRawId, merged);
           this.updateChildActivityFromTool(childCall.childSessionId, merged, terminal);
           return;
         }
@@ -491,18 +514,18 @@ export class LiveTurn {
     this.finished = true;
     this.completedAt = nowSeconds();
     this.closeOpenText();
-    for (const [rawId, state] of this.toolStates.entries()) {
+    for (const state of this.toolStates.values()) {
+      this.emitCompleted(acpToolToThreadItem(state, this.cwd, false, this.threadId));
+    }
+    this.toolStates.clear();
+    for (const [rawId, state] of this.childToolStates.entries()) {
       const childCall = parseAgyChildToolCallId(rawId, this.knownChildSessionIds, {
         rootSessionId: this.threadId,
         swarmActive: this.swarmActive,
       });
-      if (childCall) {
-        this.updateChildActivityFromTool(childCall.childSessionId, state, true);
-        continue;
-      }
-      this.emitCompleted(acpToolToThreadItem(state, this.cwd, false, this.threadId));
+      if (childCall) this.updateChildActivityFromTool(childCall.childSessionId, state, true);
     }
-    this.toolStates.clear();
+    this.childToolStates.clear();
     this.swarmWaitOpen = false;
     this.openChildToolIds.clear();
 

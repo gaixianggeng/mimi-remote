@@ -35,6 +35,23 @@ final class SwarmMemberPresentationTests: XCTestCase {
             statusMessage: "@reviewer awaiting approval"
         )
         XCTAssertEqual(SwarmMemberPresentation.displayName(for: fromMessage), "@reviewer")
+
+        let spawnAgentFallback = SessionContextSubagent(
+            id: "child-3",
+            nickname: "spawnAgent",
+            status: "running",
+            statusMessage: "@explorer running"
+        )
+        XCTAssertEqual(SwarmMemberPresentation.displayName(for: spawnAgentFallback), "@explorer")
+        XCTAssertEqual(
+            SwarmMemberPresentation.preferredNickname(
+                tool: "spawnAgent",
+                statusMessage: "@coder reading"
+            ),
+            "@coder"
+        )
+        XCTAssertTrue(SwarmMemberPresentation.isProvisionalReceiverID("swarm-pending:item-1"))
+        XCTAssertFalse(SwarmMemberPresentation.isProvisionalReceiverID("child-1"))
     }
 
     func testStatusHelpersCoverRequiredStates() {

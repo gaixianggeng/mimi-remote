@@ -48,6 +48,64 @@ test("projects swarm add as collabAgentToolCall with receiver ids", () => {
   expect(item.status).toBe("completed");
 });
 
+test("in-progress swarm add without conversation_id stays dynamicToolCall", () => {
+  const state = tool({
+    toolCallId: "item-swarm-pending",
+    title: "Running swarm",
+    kind: "other",
+    status: "in_progress",
+    rawInput: { action: "add", name: "coder" },
+  });
+  const item = acpToolToThreadItem(state, "/workspace", true, "root-session");
+  expect(item.type).toBe("dynamicToolCall");
+  if (item.type === "collabAgentToolCall") {
+    expect(item.receiverThreadIds.every((id) => !id.startsWith("swarm-pending:"))).toBe(true);
+  }
+});
+
+test("child tool states stay out of parent snapshots and roster upserts in place", () => {
+  const emitted: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const turn = new LiveTurn("root:turn:2", "root-session", "/workspace", (method, params) => {
+    emitted.push({ method, params });
+  });
+  turn.registerKnownChildren([
+    {
+      conversationId: "worker-1",
+      name: "explorer",
+      status: "running",
+      statusMessage: "@explorer running",
+    },
+  ]);
+
+  turn.onUpdate({
+    sessionUpdate: "tool_call",
+    toolCallId: "worker-1:tc-a",
+    title: "List files",
+    kind: "execute",
+    status: "in_progress",
+    rawInput: { CommandLine: "ls" },
+  });
+  turn.onUpdate({
+    sessionUpdate: "tool_call_update",
+    toolCallId: "worker-1:tc-a",
+    title: "List files",
+    kind: "execute",
+    status: "in_progress",
+    content: [{ type: "content", content: { type: "text", text: "a.txt" } }],
+  });
+
+  const snapshot = turn.snapshot(true);
+  expect(snapshot.items.some((item) => item.type === "commandExecution")).toBe(false);
+  const rosterItems = snapshot.items.filter((item) => item.type === "collabAgentToolCall");
+  expect(rosterItems).toHaveLength(1);
+  const completedRoster = emitted.filter(
+    (entry) =>
+      entry.method === "item/completed" &&
+      (entry.params.item as { id?: string; type?: string })?.type === "collabAgentToolCall",
+  );
+  expect(completedRoster.length).toBeLessThanOrEqual(2);
+});
+
 test("demuxes child-prefixed tool calls onto swarm roster instead of parent timeline", () => {
   const emitted: Array<{ method: string; params: Record<string, unknown> }> = [];
   const turn = new LiveTurn("root:turn:1", "root-session", "/workspace", (method, params) => {
