@@ -143,7 +143,6 @@ jobs:
           -collect-test-diagnostics never
           -testLanguage zh-Hans
           -testRegion CN
-          -test-iterations 1
           -only-testing:MimiRemoteTests/WorkspaceVisualSnapshotTests/testAccessibilityWorkspaceRowsGrowAndKeepDistinctPreview
 
       - name: Export and verify the workspace accessibility snapshot result
