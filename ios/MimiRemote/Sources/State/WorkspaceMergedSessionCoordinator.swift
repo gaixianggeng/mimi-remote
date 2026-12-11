@@ -69,7 +69,7 @@ final class WorkspaceMergedSessionCoordinator {
             isLoading = false
             engine.normalizeLoadingStreams()
             // 刷新可能只提交了部分通道。同步恢复还没拿到新页的旧流，不等迟到的任务收尾。
-            for (runtime, previous) in previousRefreshStreams where previous.hasLoadedAnyPage {
+            for (runtime, previous) in previousRefreshStreams where previous.hasRestorablePage {
                 if engine.streams[runtime]?.status == .idle {
                     engine.restoreStream(runtime, from: previous)
                 }
@@ -206,7 +206,10 @@ final class WorkspaceMergedSessionCoordinator {
         )
 
         let computed: WorkspaceMergedProjection
-        if let slot {
+        if cacheKey.activeHostScope != key.hostScope {
+            computed = WorkspaceMergedSessionEngine(hostScope: key.hostScope, enabledRuntimes: key.enabledRuntimes)
+                .projection(targetVisibleCount: SessionStore.initialSessionPageLimit)
+        } else if let slot {
             computed = slot.engine.projection(
                 targetVisibleCount: slot.visibleLimit,
                 cachedFallbackSessions: cachedFallback,
@@ -316,7 +319,10 @@ final class WorkspaceMergedSessionCoordinator {
             return
         }
         if resetsStreams && !Task.isCancelled {
-            currentSlot.engine.resetForRefresh(availableRuntimeProviders: sessionStore.availableRuntimeProviders)
+            currentSlot.engine.resetForRefresh(
+                availableRuntimeProviders: sessionStore.availableRuntimeProviders,
+                confirmedUnavailableRuntimeProviders: sessionStore.confirmedUnavailableRuntimeProviders
+            )
             currentSlot.visibleLimit = SessionStore.initialSessionPageLimit
             storeSlot(currentSlot, for: key)
         }
@@ -388,7 +394,8 @@ final class WorkspaceMergedSessionCoordinator {
         pruneStaleEnabledRuntimeSlots(keeping: key)
         guard var slot = slots[key] else { return }
         let outcome = slot.engine.reconcileAvailableRuntimeProviders(
-            sessionStore.availableRuntimeProviders
+            sessionStore.availableRuntimeProviders,
+            confirmedUnavailableRuntimeProviders: sessionStore.confirmedUnavailableRuntimeProviders
         )
         guard outcome.didMutate else { return }
         guard outcome.didReviveAnyStream else {
@@ -477,7 +484,7 @@ final class WorkspaceMergedSessionCoordinator {
         updated.visibleLimit = WorkspaceSessionPresentation.committedVisibleLimit(
             current: previousLimit,
             target: targetLimit,
-            loadedCount: proj.totalLoadedListableCount
+            loadedCount: proj.displayableCount
         )
         storeSlot(updated, for: key)
     }
@@ -891,7 +898,7 @@ final class WorkspaceMergedSessionCoordinator {
                                 cause: cause
                             )
                         }
-                        if let previous = updatedSlot.previousRefreshStreams[runtime], previous.hasLoadedAnyPage {
+                        if let previous = updatedSlot.previousRefreshStreams[runtime], previous.hasRestorablePage {
                             updatedSlot.engine.restoreStream(runtime, from: previous)
                         } else if let existing = updatedSlot.engine.streams[runtime], existing.hasLoadedAnyPage {
                             var preserved = existing
@@ -905,7 +912,7 @@ final class WorkspaceMergedSessionCoordinator {
                         blockedRuntimesInPump.insert(runtime)
                         // 短时间连续下拉触发网关 -32080 限流时，若该通道已有已加载列表则保留旧数据，
                         // 不把正常限流渲染成“运行时不可用/返回了部分结果”的误报横幅，并在本次 pump 停止继续请求。
-                        if let previous = updatedSlot.previousRefreshStreams[runtime], previous.hasLoadedAnyPage {
+                        if let previous = updatedSlot.previousRefreshStreams[runtime], previous.hasRestorablePage {
                             updatedSlot.engine.restoreStream(runtime, from: previous)
                         } else if let existing = updatedSlot.engine.streams[runtime], existing.hasLoadedAnyPage {
                             var preserved = existing
@@ -921,8 +928,13 @@ final class WorkspaceMergedSessionCoordinator {
                         updatedSlot.errorMessage = UserFacingError(error).message
                     } else {
                         summary.failedCount += 1
-                        updatedSlot.engine.markFailed(runtime, message: UserFacingError(error).message)
-                        updatedSlot.errorMessage = UserFacingError(error).message
+                        let message = UserFacingError(error).message
+                        let retainPreview = restartFromFirst && isFirstPage && isRuntimeListTimeout(error)
+                            && !sessionStore.confirmedUnavailableRuntimeProviders.contains(runtime.runtimeProvider)
+                        let previous = retainPreview
+                            ? updatedSlot.previousRefreshStreams[runtime] : nil
+                        updatedSlot.engine.markFailed(runtime, message: message, retainingPageFrom: previous)
+                        updatedSlot.errorMessage = message
                     }
                 }
             }
@@ -936,6 +948,20 @@ final class WorkspaceMergedSessionCoordinator {
             return true
         }
         return error is HarnessNativeUnavailableError
+    }
+
+    private func isRuntimeListTimeout(_ error: Error) -> Bool {
+        if (error as? HarnessTransportError) == .timedOut { return true }
+        switch error as? CodexAppServerConnectionError {
+        case .timeout?:
+            return true
+        case .outcomeUnknown(let method, _, let cause)?:
+            return method == "thread/list" && cause == L10n.text("ui.request_timed_out_after_sending")
+        case .transport(let underlying)?:
+            return (underlying as? URLError)?.code == .timedOut
+        default:
+            return (error as? URLError)?.code == .timedOut
+        }
     }
 
     private func canonicalSessionMap(
@@ -970,7 +996,7 @@ final class WorkspaceMergedSessionCoordinator {
         }
         if let engine {
             for stream in engine.streams.values {
-                for raw in stream.rawEntries {
+                for raw in stream.displayEntries {
                     guard archivedIDs.contains(raw.canonicalKey.sessionID) else { continue }
                     let liveSession = canonicalByKey[raw.canonicalKey] ?? raw.session
                     guard liveSession.id != selectedID, !liveSession.isRunning else { continue }
