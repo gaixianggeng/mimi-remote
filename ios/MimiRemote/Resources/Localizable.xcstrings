@@ -8676,6 +8676,40 @@
         }
       }
     },
+    "ui.connection_benchmark_export_preparation_failed": {
+      "comment": "Alert message shown when the connection benchmark report could not be generated.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The report couldn’t be created. Try exporting it again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法生成报告，请重新导出。"
+          }
+        }
+      }
+    },
+    "ui.connection_benchmark_export_save_failed": {
+      "comment": "Alert message shown when the generated connection benchmark report could not be saved.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The report couldn’t be saved. Try exporting it to a different folder."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法保存报告，请在重新导出时选择其他文件夹。"
+          }
+        }
+      }
+    },
     "ui.connection_benchmark_latency_value": {
       "comment": "Median and P95 benchmark latency values. First argument is median, second is P95.",
       "localizations": {
