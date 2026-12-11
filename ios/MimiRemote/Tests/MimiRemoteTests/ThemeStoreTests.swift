@@ -185,11 +185,10 @@ final class ThemeStoreTests: XCTestCase {
         XCTAssertEqual(store.tokens(for: .light).resolvedScheme, .dark)
     }
 
-    func testDefaultCodexPresetUsesNotionNeutralPalettes() {
+    func testDefaultCodexLightPresetUsesNotionNeutralPalette() {
         let store = ThemeStore(defaults: defaults)
 
         let lightTokens = store.tokens(for: .light)
-        let darkTokens = store.tokens(for: .dark)
         let lightBackground = rgba(lightTokens.background)
         let lightSurface = rgba(lightTokens.surface)
         let lightElevatedSurface = rgba(lightTokens.elevatedSurface)
@@ -213,28 +212,6 @@ final class ThemeStoreTests: XCTestCase {
         let lightSecondaryText = rgba(lightTokens.secondaryText)
         let codexSwatchForeground = rgba(ThemePreset.codex.swatchForeground)
         let codexSwatchBackground = rgba(ThemePreset.codex.swatchBackground)
-        let darkBackground = rgba(darkTokens.background)
-        let darkSurface = rgba(darkTokens.surface)
-        let darkElevatedSurface = rgba(darkTokens.elevatedSurface)
-        let darkAccent = rgba(darkTokens.accent)
-        let darkSuccess = rgba(darkTokens.success)
-        let darkUserBubble = rgba(darkTokens.userBubble)
-        let darkSidebarBackground = rgba(darkTokens.sidebarBackground)
-        let darkSidebarSurfaceBackground = rgba(darkTokens.sidebarSurfaceBackground)
-        let darkSidebarHoverFill = rgba(darkTokens.sidebarHoverFill)
-        let darkInputBackground = rgba(darkTokens.inputBackground)
-        let darkConversationCanvasBackground = rgba(darkTokens.conversationCanvasBackground)
-        let darkComposerControlSurface = rgba(darkTokens.composerControlSurface)
-        let darkComposerInactiveActionSurface = rgba(darkTokens.composerInactiveActionSurface)
-        let darkPlanCardBackground = rgba(darkTokens.planCardBackground)
-        let darkPlanCardBorder = rgba(darkTokens.planCardBorder)
-        let darkBorder = rgba(darkTokens.border)
-        let darkSelectionFill = rgba(darkTokens.selectionFill)
-        let darkContentPanelBackground = rgba(darkTokens.contentPanelBackground)
-        let darkWorkspaceCardSelectionFill = rgba(darkTokens.workspaceCardSelectionFill)
-        let darkPrimaryText = rgba(darkTokens.primaryText)
-        let darkSecondaryText = rgba(darkTokens.secondaryText)
-        let darkTertiaryText = rgba(darkTokens.tertiaryText)
 
         XCTAssertEqual(ThemePreset.codex.title, L10n.text("ui.default"))
         XCTAssertEqual(ThemePreset.codex.subtitle, L10n.text("ui.notion_style_neutral_grays_without_accent_color"))
@@ -279,69 +256,53 @@ final class ThemeStoreTests: XCTestCase {
         assertRGB(rgba(lightTokens.primaryAction), red: 74, green: 20, blue: 74)
         assertRGB(lightAccent, red: 74, green: 20, blue: 74)
         assertRGB(rgba(lightTokens.primaryActionForeground), red: 255, green: 255, blue: 255)
-        // 列表标题：深色照 Notion 侧栏用浅灰，浅色与正文同色。
-        assertRGB(rgba(darkTokens.listTitleText), red: 190, green: 189, blue: 187)
         assertRGB(rgba(lightTokens.listTitleText), red: 46, green: 44, blue: 42)
-        // 浅色用原主色，深色用灰紫；用量图表和未读点保持同一档语义色。
+        // 用量图表和未读点保持同一档语义色。
         assertRGB(rgba(lightTokens.tokenActivityAccent), red: 74, green: 20, blue: 74)
-        assertRGB(rgba(darkTokens.tokenActivityAccent), red: 119, green: 113, blue: 127)
         assertRGB(rgba(lightTokens.sessionUnreadAccent), red: 74, green: 20, blue: 74)
-        assertRGB(rgba(darkTokens.sessionUnreadAccent), red: 119, green: 113, blue: 127)
         assertRGB(rgba(lightTokens.tokenActivityAxisText), red: 106, green: 105, blue: 102)
-        // 默认深色照 Notion AI 圆钮：主操作与强调色同为无色相浅灰，配黑色前景。
-        let darkPrimaryAction = rgba(darkTokens.primaryAction)
-        assertRGB(darkPrimaryAction, red: 211, green: 211, blue: 211)
-        assertRGB(darkAccent, red: 211, green: 211, blue: 211)
-        assertRGB(rgba(darkTokens.primaryActionForeground), red: 0, green: 0, blue: 0)
         XCTAssertGreaterThan(lightUserBubble.alpha, 0.99)
         XCTAssertEqual(codexSwatchForeground.red, lightAccent.red, accuracy: 0.001)
         XCTAssertEqual(codexSwatchForeground.green, lightAccent.green, accuracy: 0.001)
         XCTAssertEqual(codexSwatchForeground.blue, lightAccent.blue, accuracy: 0.001)
 
-        // 取自 Notion iOS 深色截图：页面、未选中胶囊、选中胶囊和两级文字直接对齐；
-        // 卡片、输入/浮层和控件保留明确层级。
-        assertRGB(darkBackground, red: 31, green: 31, blue: 31)
-        assertRGB(darkSurface, red: 43, green: 43, blue: 41)
-        assertRGB(darkElevatedSurface, red: 50, green: 50, blue: 50)
-        assertRGB(darkSidebarBackground, red: 31, green: 31, blue: 31)
-        assertRGB(darkSidebarSurfaceBackground, red: 35, green: 35, blue: 35)
-        assertRGB(darkSidebarHoverFill, red: 43, green: 43, blue: 41)
-        assertRGB(darkInputBackground, red: 50, green: 50, blue: 50)
-        assertRGB(darkConversationCanvasBackground, red: 31, green: 31, blue: 31)
-        assertRGB(darkComposerControlSurface, red: 61, green: 61, blue: 61)
-        assertRGB(darkComposerInactiveActionSurface, red: 61, green: 61, blue: 61)
-        assertRGB(darkPlanCardBackground, red: 43, green: 43, blue: 41)
-        assertRGB(darkPlanCardBorder, red: 55, green: 55, blue: 53)
-        assertRGB(darkBorder, red: 55, green: 55, blue: 53)
-        assertRGB(darkSelectionFill, red: 55, green: 55, blue: 53)
-        assertRGB(darkContentPanelBackground, red: 43, green: 43, blue: 41)
-        assertRGB(darkWorkspaceCardSelectionFill, red: 55, green: 55, blue: 53)
-        assertRGB(darkPrimaryText, red: 239, green: 239, blue: 237)
-        assertRGB(darkSecondaryText, red: 171, green: 170, blue: 166)
-        assertRGB(darkTertiaryText, red: 161, green: 160, blue: 157)
-        XCTAssertLessThan(abs(darkBackground.red - darkBackground.blue), 0.02)
-        XCTAssertLessThan(abs(darkSurface.red - darkSurface.blue), 0.04)
-        XCTAssertLessThan(abs(darkElevatedSurface.red - darkElevatedSurface.blue), 0.04)
-        XCTAssertGreaterThan(darkSuccess.green, darkSuccess.red)
-        XCTAssertGreaterThan(darkSuccess.green, darkSuccess.blue)
-
-        XCTAssertEqual(darkUserBubble.red, darkElevatedSurface.red, accuracy: 0.001)
-        XCTAssertEqual(darkUserBubble.green, darkElevatedSurface.green, accuracy: 0.001)
-        XCTAssertEqual(darkUserBubble.blue, darkElevatedSurface.blue, accuracy: 0.001)
-        XCTAssertGreaterThan(darkUserBubble.alpha, 0.99)
-
         // 浅色下侧栏仍与普通工作区卡共用同一内容表面，避免出现第三种灰白。
         XCTAssertEqual(lightSidebarSurfaceBackground.red, lightSurface.red, accuracy: 0.001)
         XCTAssertEqual(lightSidebarSurfaceBackground.green, lightSurface.green, accuracy: 0.001)
         XCTAssertEqual(lightSidebarSurfaceBackground.blue, lightSurface.blue, accuracy: 0.001)
+    }
 
-        // 深色下侧栏刻意脱离内容表面：它是结构分区而不是内容卡片，
-        // 跟内容区差一整级亮度会让整屏出现两块明显不同的深色。
-        // 这里只比背景高一点点，层级交给留白和字重表达，因此断言的是
-        // “贴近背景、明显低于内容表面”，而不是与内容表面相等。
-        XCTAssertLessThan(darkSidebarSurfaceBackground.red, darkContentPanelBackground.red - 0.02)
-        XCTAssertGreaterThan(darkSidebarSurfaceBackground.red, darkBackground.red)
-        XCTAssertLessThan(darkSidebarSurfaceBackground.red - darkBackground.red, 0.05)
+    func testDefaultCodexDarkPresetUsesClearGrayPalette() throws {
+        let tokens = ThemeStore(defaults: defaults).tokens(for: .dark)
+
+        assertRGB(rgba(tokens.background), red: 18, green: 20, blue: 22)
+        assertRGB(rgba(tokens.surface), red: 27, green: 31, blue: 35)
+        assertRGB(rgba(tokens.userBubble), red: 35, green: 40, blue: 46)
+        assertRGB(rgba(tokens.elevatedSurface), red: 38, green: 43, blue: 49)
+        assertRGB(rgba(tokens.codeBlock), red: 13, green: 15, blue: 17)
+        assertRGB(rgba(tokens.primaryText), red: 242, green: 243, blue: 245)
+        assertRGB(rgba(tokens.secondaryText), red: 174, green: 180, blue: 188)
+        assertRGB(rgba(tokens.tertiaryText), red: 147, green: 153, blue: 162)
+        assertRGB(rgba(tokens.accent), red: 230, green: 232, blue: 235)
+        assertRGB(rgba(tokens.border), red: 44, green: 49, blue: 56)
+        assertRGB(rgba(tokens.sidebarSurfaceBackground), red: 22, green: 25, blue: 28)
+        assertRGB(rgba(tokens.settingsRowSeparator), red: 38, green: 42, blue: 47)
+        assertRGB(rgba(tokens.listTitleText), red: 201, green: 205, blue: 211)
+        assertRGB(rgba(tokens.tokenActivityAccent), red: 140, green: 135, blue: 150)
+        assertRGB(rgba(tokens.composerControlSurface), red: 42, green: 47, blue: 53)
+        XCTAssertEqual(tokens.assistantBubble, tokens.surface)
+        XCTAssertEqual(tokens.systemBubble, tokens.surface)
+        XCTAssertEqual(tokens.codeText, tokens.primaryText)
+        XCTAssertEqual(tokens.selectionFill, tokens.border)
+        XCTAssertEqual(tokens.groupRule, tokens.border)
+
+        let glassColors = try XCTUnwrap(tokens.glassChromeColors)
+        let tint = rgba(glassColors.tint)
+        XCTAssertEqual(colorDistance(tint, rgba(tokens.surface)), 0, accuracy: 0.0001)
+        XCTAssertEqual(tint.alpha, 0.72, accuracy: 0.0001)
+        let border = rgba(glassColors.border)
+        XCTAssertEqual(colorDistance(border, rgba(.white)), 0, accuracy: 0.0001)
+        XCTAssertEqual(border.alpha, 0.06, accuracy: 0.0001)
     }
 
     func testXcodePresetKeepsEditorInspiredContrastAndAccents() {
@@ -578,27 +539,49 @@ final class ThemeStoreTests: XCTestCase {
     func testCodexDarkDerivedSurfacesAndTextAreNeutralAndOpaque() {
         let store = ThemeStore(defaults: defaults)
         let tokens = store.tokens(for: .dark)
-        // 深色下除成功/警告外不再有任何色相：表面、文字、强调、选中、录音与波形
-        // 都是灰阶，最多带 Notion 原有的极轻暖灰（红 ≥ 绿 ≥ 蓝，差值不超过 5）。
+        // 大面积表面、文字与主操作共用低饱和冷灰。
         let neutralColors = [
             tokens.background, tokens.surface, tokens.elevatedSurface,
+            tokens.assistantBubble, tokens.systemBubble, tokens.userBubble,
             tokens.sidebarBackground, tokens.sidebarSurfaceBackground, tokens.sidebarHoverFill,
             tokens.inputBackground, tokens.composerControlSurface, tokens.composerInactiveActionSurface,
             tokens.planCardBackground, tokens.planCardBorder, tokens.contentPanelBackground,
-            tokens.border, tokens.codeBlock,
+            tokens.border, tokens.codeBlock, tokens.settingsRowSeparator, tokens.settingsIconTint,
             tokens.primaryText, tokens.secondaryText, tokens.tertiaryText, tokens.codeText,
-            tokens.accent, tokens.accentSoft, tokens.primaryAction, tokens.selectionFill,
+            tokens.listTitleText, tokens.accent, tokens.accentSoft, tokens.primaryAction, tokens.selectionFill,
             tokens.goalActive, tokens.voiceRecording,
             tokens.sessionPinActionTint, tokens.sessionUnpinActionTint
         ] + tokens.voiceWaveformGradient
         for color in neutralColors {
             let value = rgba(color)
-            XCTAssertGreaterThanOrEqual(value.red, value.green - 0.0001)
-            XCTAssertGreaterThanOrEqual(value.green, value.blue - 0.0001)
-            XCTAssertLessThanOrEqual(value.red - value.blue, 5.0 / 255.0 + 0.0001)
+            XCTAssertGreaterThanOrEqual(value.blue, value.green - 0.0001)
+            XCTAssertGreaterThanOrEqual(value.green, value.red - 0.0001)
+            XCTAssertLessThanOrEqual(value.blue - value.red, 15.0 / 255.0 + 0.0001)
             XCTAssertEqual(value.alpha, 1, accuracy: 0.0001)
         }
-        assertRGB(rgba(tokens.accentSoft), red: 55, green: 55, blue: 53)
+
+        XCTAssertEqual(tokens.sidebarBackground, tokens.background)
+        XCTAssertEqual(tokens.sidebarHoverFill, tokens.surface)
+        XCTAssertEqual(tokens.conversationCanvasBackground, tokens.background)
+        XCTAssertEqual(tokens.contentPanelBackground, tokens.surface)
+        XCTAssertEqual(tokens.settingsGroupBackground, tokens.surface)
+        XCTAssertEqual(tokens.inputBackground, tokens.elevatedSurface)
+        XCTAssertEqual(tokens.planCardBackground, tokens.surface)
+        XCTAssertEqual(tokens.planCardBorder, tokens.border)
+        XCTAssertEqual(tokens.accentSoft, tokens.selectionFill)
+        XCTAssertEqual(tokens.workspaceCardSelectionFill, tokens.selectionFill)
+        XCTAssertEqual(tokens.composerInactiveActionSurface, tokens.composerControlSurface)
+        XCTAssertEqual(tokens.composerInactiveActionForeground, tokens.primaryText.opacity(0.62))
+        XCTAssertEqual(tokens.sessionUnreadAccent, tokens.tokenActivityAccent)
+        XCTAssertEqual(tokens.tokenActivityAxisText, tokens.tertiaryText)
+        XCTAssertEqual(tokens.primaryAction, tokens.accent)
+        XCTAssertEqual(tokens.primaryActionForeground, .black)
+        XCTAssertEqual(tokens.goalActive, tokens.accent)
+        XCTAssertEqual(tokens.voiceRecording, tokens.accent)
+        XCTAssertEqual(tokens.voiceWaveformGradient, [tokens.primaryText, tokens.accent, tokens.secondaryText])
+        assertRGB(rgba(tokens.settingsIconTint), red: 210, green: 214, blue: 220)
+        assertRGB(rgba(tokens.sessionPinActionTint), red: 87, green: 90, blue: 94)
+        assertRGB(rgba(tokens.sessionUnpinActionTint), red: 57, green: 60, blue: 64)
         // 成功/警告是状态语义，不随主题去色。
         assertRGB(rgba(tokens.success), red: 101, green: 197, blue: 142)
         assertRGB(rgba(tokens.warning), red: 240, green: 181, blue: 98)
@@ -615,6 +598,7 @@ final class ThemeStoreTests: XCTestCase {
                 let expectedActive = rgba(tokens.accentText)
                 XCTAssertLessThan(colorDistance(active, expectedActive), 0.0001)
                 XCTAssertEqual(active.alpha, expectedActive.alpha, accuracy: 0.0001)
+                XCTAssertEqual(tokens.glassChromeColors != nil, preset == .codex && scheme == .dark)
             }
         }
         store.preset = .codex
@@ -627,14 +611,21 @@ final class ThemeStoreTests: XCTestCase {
     func testCodexDarkForegroundsRemainReadableOnEveryStaticSurface() {
         let store = ThemeStore(defaults: defaults)
         let tokens = store.tokens(for: .dark)
-        let surfaces = [
-            tokens.background, tokens.contentPanelBackground,
-            tokens.elevatedSurface, tokens.inputBackground, tokens.userBubble,
-            tokens.selectionFill, tokens.workspaceCardSelectionFill
+        let surfaces: [(String, Color)] = [
+            ("background", tokens.background),
+            ("contentPanelBackground", tokens.contentPanelBackground),
+            ("sidebarSurfaceBackground", tokens.sidebarSurfaceBackground),
+            ("settingsGroupBackground", tokens.settingsGroupBackground),
+            ("elevatedSurface", tokens.elevatedSurface),
+            ("inputBackground", tokens.inputBackground),
+            ("composerControlSurface", tokens.composerControlSurface),
+            ("userBubble", tokens.userBubble),
+            ("selectionFill", tokens.selectionFill),
+            ("workspaceCardSelectionFill", tokens.workspaceCardSelectionFill)
         ]
-        for surface in surfaces {
+        for (name, surface) in surfaces {
             for text in [tokens.primaryText, tokens.secondaryText, tokens.tertiaryText] {
-                XCTAssertGreaterThanOrEqual(contrastRatio(flatten(text, over: surface), surface), 4.5)
+                XCTAssertGreaterThanOrEqual(contrastRatio(flatten(text, over: surface), surface), 4.5, name)
             }
             XCTAssertGreaterThanOrEqual(contrastRatio(tokens.tint(for: .active), surface), 4.5)
             XCTAssertGreaterThanOrEqual(contrastRatio(tokens.success, surface), 4.5)
@@ -643,9 +634,12 @@ final class ThemeStoreTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(contrastRatio(tokens.primaryAction, tokens.elevatedSurface), 3.0)
         XCTAssertGreaterThanOrEqual(contrastRatio(tokens.primaryActionForeground, tokens.primaryAction), 4.5)
         XCTAssertGreaterThanOrEqual(contrastRatio(tokens.codeText, tokens.codeBlock), 4.5)
+        XCTAssertGreaterThanOrEqual(contrastRatio(tokens.settingsIconTint, tokens.settingsGroupBackground), 4.5)
+        XCTAssertGreaterThanOrEqual(contrastRatio(.white, tokens.sessionPinActionTint), 4.5)
+        XCTAssertGreaterThanOrEqual(contrastRatio(.white, tokens.sessionUnpinActionTint), 4.5)
     }
 
-    func testCodexDarkKnownOpacityLayersKeepUsedForegroundsReadable() {
+    func testCodexDarkKnownOpacityLayersKeepUsedForegroundsReadable() throws {
         let store = ThemeStore(defaults: defaults)
         let tokens = store.tokens(for: .dark)
         let canvas = tokens.conversationCanvasBackground
@@ -661,6 +655,11 @@ final class ThemeStoreTests: XCTestCase {
         let sentTimestamp = tokens.userMessageTimestampForeground(isSending: false)
         XCTAssertGreaterThanOrEqual(contrastRatio(sentTimestamp, tokens.userBubble), 4.5)
         XCTAssertGreaterThanOrEqual(contrastRatio(sentTimestamp, canvas), 4.5)
+        // 验证玻璃色在典型背景上的合成值，系统材质的实际像素由截图核对。
+        let glass = try XCTUnwrap(tokens.glassChromeColors)
+        for base in [canvas, tokens.surface, tokens.elevatedSurface, tokens.selectionFill] {
+            XCTAssertGreaterThanOrEqual(contrastRatio(tokens.tertiaryText, flatten(glass.tint, over: base)), 4.5)
+        }
         // WorkbenchChromeMaterial 的 Reduce Transparency 有可确定的合成底色。
         // 未选中的胶囊/按钮用次级文字；完整选中时文字过渡到主文字（工作区胶囊）
         // 或强调前景色（「我的」按钮），次级文字不会落在完整选中底上。
@@ -672,7 +671,11 @@ final class ThemeStoreTests: XCTestCase {
         }
         let inactiveFill = tokens.composerInactiveActionSurface
         let inactiveGlyph = flatten(tokens.composerInactiveActionForeground, over: inactiveFill)
-        XCTAssertGreaterThanOrEqual(contrastRatio(inactiveGlyph, inactiveFill), 3.0)
+        XCTAssertGreaterThanOrEqual(contrastRatio(inactiveGlyph, inactiveFill), 4.5)
+        XCTAssertLessThan(
+            contrastRatio(inactiveGlyph, inactiveFill),
+            contrastRatio(tokens.primaryActionForeground, tokens.primaryAction)
+        )
     }
 
     func testVisibleNeutralSessionStatusMeetsContrastOnDefaultAndSelectedRows() {
