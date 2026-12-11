@@ -53,15 +53,77 @@ final class WorkspaceHostBoundaryTests: XCTestCase {
             await model.startInitialBrowseIfNeeded()
             XCTAssertEqual(cancelledClient.requestedDirectoryPaths, [""])
             XCTAssertNil(model.browsePath)
-            XCTAssertNil(model.browseError)
+            XCTAssertNil(model.browseFailure)
 
             client = readyClient
+            await model.retryBrowse()
+            XCTAssertTrue(readyClient.requestedDirectoryPaths.isEmpty)
             await model.startInitialBrowseIfNeeded()
             await model.startInitialBrowseIfNeeded()
             XCTAssertEqual(readyClient.requestedDirectoryPaths, [""])
             XCTAssertEqual(model.browsePath, response.path)
             XCTAssertEqual(model.path, "/tmp/draft")
         }
+    }
+
+    func testOpenWorkspaceSheetRetriesTheChildDirectoryThatFailed() async {
+        let parent = DirectoryListResponse(path: "/tmp/workspaces", parentPath: nil, entries: [], truncated: false)
+        let child = DirectoryListResponse(path: "/tmp/workspaces/child", parentPath: parent.path, entries: [], truncated: false)
+        let timedOut = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: [
+            "": .success(parent),
+            child.path: .failure(URLError(.timedOut)),
+        ])
+        let ready = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: [
+            parent.path: .success(parent),
+            child.path: .success(child),
+        ])
+        var client = timedOut
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+        model.updateManualPath("/tmp/draft")
+
+        await model.startInitialBrowseIfNeeded()
+        await model.browse(to: child.path)
+        XCTAssertEqual(timedOut.requestedDirectoryPaths, ["", child.path])
+        XCTAssertEqual(model.browsePath, parent.path)
+        XCTAssertNotNil(model.browseFailure)
+
+        client = ready
+        await model.retryBrowse()
+        await model.retryBrowse()
+        XCTAssertEqual(ready.requestedDirectoryPaths, [child.path])
+        XCTAssertEqual(model.browsePath, child.path)
+        XCTAssertEqual(model.path, "/tmp/draft")
+        XCTAssertNil(model.browseFailure)
+    }
+
+    func testOpenWorkspaceSheetRetriesFailedInitialBrowseAtDefaultRoot() async {
+        let response = DirectoryListResponse(path: "/tmp/workspaces", parentPath: nil, entries: [], truncated: false)
+        let timedOut = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: [
+            "": .failure(URLError(.timedOut)),
+        ])
+        let ready = MockSessionStoreClient(projects: [], sessions: [], directoryListResults: ["": .success(response)])
+        var client = timedOut
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }
+        )
+        let model = OpenWorkspaceSheetModel()
+        model.attach(sessionStore: store)
+
+        await model.startInitialBrowseIfNeeded()
+        XCTAssertNil(model.browsePath)
+        XCTAssertNotNil(model.browseFailure)
+
+        client = ready
+        await model.retryBrowse()
+        XCTAssertEqual(ready.requestedDirectoryPaths, [""])
+        XCTAssertEqual(model.browsePath, response.path)
+        XCTAssertNil(model.browseFailure)
     }
 
     private let root = AgentProject(id: "root", name: "Root", path: "/tmp/root")
