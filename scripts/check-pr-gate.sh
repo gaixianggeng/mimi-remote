@@ -765,9 +765,15 @@ if macos_test_script.match?(/^\s*-quiet\s*$/)
   abort("PR Gate 自检失败：Mac App 编译测试入口不得隐藏 Xcode 阶段日志。")
 end
 embed_script = File.read("macos/MimiRemoteMac/Scripts/embed-agentd.sh")
-%w[MACOS_EMBED_CACHE_DIR --target-dir --locked --release].each do |fragment|
+%w[MACOS_EMBED_CACHE_DIR development-cache-lock.sh build-embedded-claude-bridge.py].each do |fragment|
   unless embed_script.include?(fragment)
     abort("PR Gate 自检失败：Mac App 内嵌构建脚本缺少 #{fragment}。")
+  end
+end
+embed_bridge_builder = File.read("macos/MimiRemoteMac/Scripts/build-embedded-claude-bridge.py")
+%w[--target-dir --locked --release].each do |fragment|
+  unless embed_bridge_builder.include?(fragment)
+    abort("PR Gate 自检失败：Mac App 的内嵌 Claude bridge 构建缺少 #{fragment}。")
   end
 end
 unless macos_workflow.to_s.include?("MACOS_EMBED_CACHE_DIR")
