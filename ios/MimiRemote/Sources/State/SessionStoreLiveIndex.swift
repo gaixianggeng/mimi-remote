@@ -67,6 +67,17 @@ extension SessionStore {
         if didChange {
             if clearedApproval {
                 clearPendingApprovalDecisions(sessionID: incoming.id)
+                if let parentID = incoming.parentThreadID?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !parentID.isEmpty {
+                    contextStore.setSubagentPendingApproval(
+                        parentSessionID: parentID,
+                        childSessionID: incoming.id,
+                        approval: nil,
+                        nickname: incoming.agentNickname,
+                        role: incoming.agentRole
+                    )
+                }
             }
             if clearedUserInput {
                 clearPendingUserInputResponses(sessionID: incoming.id)

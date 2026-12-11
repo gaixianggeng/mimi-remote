@@ -158,6 +158,7 @@ final class SessionContextStore: ObservableObject {
         if attributed == nil {
             // 显式清除：用占位更新覆盖已有副本。
             relation.pendingApproval = nil
+            relation.clearsPendingApproval = true
             relation.status = "running"
         }
         let update = SessionContextSnapshot(
@@ -327,8 +328,11 @@ final class SessionContextStore: ObservableObject {
                 current.role = nonEmpty(current.role, subagent.role)
                 current.status = nonEmpty(current.status, subagent.status)
                 current.statusMessage = nonEmpty(current.statusMessage, subagent.statusMessage)
-                // 审批副本只在更新方显式携带时覆盖；普通 collab 状态刷新不能误清父目录卡片。
-                if subagent.pendingApproval != nil {
+                // update 先于 base：优先保留先见到的非空审批；只有显式 clears 才清掉父目录副本。
+                if current.clearsPendingApproval || subagent.clearsPendingApproval {
+                    current.pendingApproval = nil
+                    current.clearsPendingApproval = true
+                } else if current.pendingApproval == nil {
                     current.pendingApproval = subagent.pendingApproval
                 }
                 switch (current.canAcceptDirectInput, subagent.canAcceptDirectInput) {

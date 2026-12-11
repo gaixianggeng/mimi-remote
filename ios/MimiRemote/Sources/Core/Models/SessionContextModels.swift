@@ -235,6 +235,8 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
     var canAcceptDirectInput: Bool?
     /// 挂在父会话目录上的子 Agent 审批副本；与主会话 `pendingApproval` 分离，避免混淆。
     var pendingApproval: ApprovalSummary?
+    /// 合并时显式清除父目录审批副本；不落盘，仅用于解决后的上下文更新。
+    var clearsPendingApproval: Bool
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -272,7 +274,8 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         status: String? = nil,
         statusMessage: String? = nil,
         canAcceptDirectInput: Bool? = nil,
-        pendingApproval: ApprovalSummary? = nil
+        pendingApproval: ApprovalSummary? = nil,
+        clearsPendingApproval: Bool = false
     ) {
         self.id = id
         self.parentThreadID = parentThreadID
@@ -283,6 +286,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         self.statusMessage = statusMessage
         self.canAcceptDirectInput = canAcceptDirectInput
         self.pendingApproval = pendingApproval
+        self.clearsPendingApproval = clearsPendingApproval
     }
 
     init(from decoder: Decoder) throws {
@@ -303,5 +307,19 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
             ?? alternate.decodeIfPresent(Bool.self, forKey: .canAcceptDirectInput)
         self.pendingApproval = try container.decodeIfPresent(ApprovalSummary.self, forKey: .pendingApproval)
             ?? alternate.decodeIfPresent(ApprovalSummary.self, forKey: .pendingApproval)
+        self.clearsPendingApproval = false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(id, forKey: .id)
+        try container.encodeIfPresent(parentThreadID, forKey: .parentThreadID)
+        try container.encodeIfPresent(sessionID, forKey: .sessionID)
+        try container.encodeIfPresent(nickname, forKey: .nickname)
+        try container.encodeIfPresent(role, forKey: .role)
+        try container.encodeIfPresent(status, forKey: .status)
+        try container.encodeIfPresent(statusMessage, forKey: .statusMessage)
+        try container.encodeIfPresent(canAcceptDirectInput, forKey: .canAcceptDirectInput)
+        try container.encodeIfPresent(pendingApproval, forKey: .pendingApproval)
     }
 }

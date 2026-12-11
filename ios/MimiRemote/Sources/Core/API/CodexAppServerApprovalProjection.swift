@@ -265,7 +265,8 @@ extension CodexAppServerSessionRuntime {
                             id: sessionID,
                             parentThreadID: parentID,
                             status: SessionStatus.running.rawValue,
-                            pendingApproval: nil
+                            pendingApproval: nil,
+                            clearsPendingApproval: true
                         )
                     ],
                     updatedAt: Date()

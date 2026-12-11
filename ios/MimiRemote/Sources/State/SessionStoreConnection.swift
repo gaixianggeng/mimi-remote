@@ -374,7 +374,9 @@ extension SessionStore {
                 ) == true else {
                     return
                 }
-                self?.clearPendingApprovalDecision(sessionID: session.id, approvalID: approvalID)
+                // 子 Agent 审批可能挂在 owning child id 下，经父会话 socket 发送；
+                // 失败时按 approvalID 清掉所有相关 pending，避免永久卡在“发送中”。
+                self?.clearPendingApprovalDecision(approvalID: approvalID)
                 AppDiagnostics.record(
                     stage: .approval,
                     result: .failed,
@@ -3351,6 +3353,13 @@ extension SessionStore {
             pendingApprovalDecisionIDsBySessionID.removeValue(forKey: sessionID)
         } else {
             pendingApprovalDecisionIDsBySessionID[sessionID] = ids
+        }
+    }
+
+    func clearPendingApprovalDecision(approvalID: String) {
+        let sessionIDs = Array(pendingApprovalDecisionIDsBySessionID.keys)
+        for sessionID in sessionIDs {
+            clearPendingApprovalDecision(sessionID: sessionID, approvalID: approvalID)
         }
     }
 

@@ -580,4 +580,65 @@ extension CodexAppServerProtocolTests {
         XCTAssertNil(store.context(for: "parent")?.subagents.first?.pendingApproval)
         XCTAssertEqual(store.context(for: "parent")?.subagents.first?.status, "running")
     }
+
+    func testContextStorePrefersIncomingSubagentApprovalOverCachedCopy() {
+        let store = SessionContextStore()
+        store.activate(profileID: "profile")
+        store.setSubagentPendingApproval(
+            parentSessionID: "parent",
+            childSessionID: "child",
+            approval: ApprovalSummary(
+                id: "req-old",
+                title: "old",
+                kind: "command",
+                count: nil
+            ),
+            nickname: "Faraday"
+        )
+        store.upsert(
+            SessionContextSnapshot(
+                sessionID: "parent",
+                threadID: "parent",
+                subagents: [
+                    SessionContextSubagent(
+                        id: "child",
+                        parentThreadID: "parent",
+                        nickname: "Faraday",
+                        status: SessionStatus.waitingForApproval.rawValue,
+                        pendingApproval: ApprovalSummary(
+                            id: "req-new",
+                            title: "new",
+                            kind: "command",
+                            count: nil,
+                            owningSessionID: "child",
+                            parentSessionID: "parent",
+                            sourceSubagentNickname: "Faraday"
+                        )
+                    )
+                ],
+                updatedAt: Date()
+            ),
+            fallbackSessionID: "parent"
+        )
+
+        XCTAssertEqual(store.context(for: "parent")?.subagents.first?.pendingApproval?.id, "req-new")
+
+        store.upsert(
+            SessionContextSnapshot(
+                sessionID: "parent",
+                threadID: "parent",
+                subagents: [
+                    SessionContextSubagent(
+                        id: "child",
+                        parentThreadID: "parent",
+                        status: "running",
+                        clearsPendingApproval: true
+                    )
+                ],
+                updatedAt: Date()
+            ),
+            fallbackSessionID: "parent"
+        )
+        XCTAssertNil(store.context(for: "parent")?.subagents.first?.pendingApproval)
+    }
 }
