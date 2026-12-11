@@ -1,3 +1,5 @@
+import SwiftUI
+import UIKit
 import XCTest
 @testable import MimiRemote
 
@@ -65,6 +67,137 @@ final class ExternalPairingLinkTests: XCTestCase {
         XCTAssertEqual(store.pairingLinkAttempt, .idle)
         XCTAssertNil(store.lastPairingLinkRoute)
         XCTAssertTrue(appStore.connectionProfiles.isEmpty)
+    }
+
+    func testQRCodeScannerCancellationPausesCameraUntilUserContinues() {
+        var phase = QRCodeScannerSubmissionPhase.ready
+
+        XCTAssertTrue(phase.begin(from: .camera))
+        XCTAssertEqual(phase, .verifying)
+        phase.resumeScanning()
+        XCTAssertEqual(phase, .verifying, "Retrying while a verification is pending must not retire it")
+        XCTAssertFalse(phase.begin(from: .camera))
+        XCTAssertFalse(phase.begin(from: .pastedLink))
+
+        phase.finish(with: .cancelled)
+        XCTAssertEqual(phase, .awaitingResumption)
+        XCTAssertFalse(phase.begin(from: .camera), "A code still in the viewfinder cannot retry itself")
+        XCTAssertEqual(phase, .awaitingResumption)
+
+        phase.resumeScanning()
+        XCTAssertTrue(phase.begin(from: .camera))
+        phase.finish(with: .accepted("Connected"))
+        XCTAssertEqual(phase, .ready)
+    }
+
+    func testQRCodeScannerCanExplicitlyPasteAgainAfterVerificationCancellation() {
+        var phase = QRCodeScannerSubmissionPhase.ready
+
+        XCTAssertTrue(phase.begin(from: .pastedLink))
+        phase.finish(with: .cancelled)
+        XCTAssertEqual(phase, .awaitingResumption)
+        XCTAssertFalse(phase.begin(from: .camera))
+
+        XCTAssertTrue(phase.begin(from: .pastedLink), "The user can choose to paste again without opening the camera")
+        XCTAssertEqual(phase, .verifying)
+        phase.finish(with: .rejected("Expired"))
+        XCTAssertEqual(phase, .ready)
+    }
+
+    func testSettingsScannerVerificationCancellationKeepsScannerAndSavedProfile() async throws {
+        let gate = RouteProbeGate()
+        defer { gate.fail(CancellationError()) }
+        var shouldHoldProbe = true
+        let (store, appStore) = makeStores(routeProbe: { _, _, _ in
+            if shouldHoldProbe { try await gate.wait() }
+        })
+        _ = try await appStore.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: "http://100.64.0.30:8787", token: "saved-fixture-token"
+        ))
+        appStore.markLiveConnectionEstablished()
+        let savedProfile = try XCTUnwrap(appStore.activeConnectionProfile)
+        let savedStatus = appStore.connectionStatus
+        let priorError = "Existing computer feedback"
+        appStore.lastError = priorError
+        let draft = ConnectionSettingsDraft()
+        let scanner = ConnectionQRCodeScannerPresentation(cameraAuthorizationStatus: { .authorized })
+        let suiteName = "ExternalPairingLinkTests.Scanner.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let tailcat = TailcatExperimentController(
+            appStore: appStore, defaults: defaults, tokenStore: TokenStore(keychain: TestKeychainOperations())
+        )
+        let entitlements = ManagedConnectionEntitlementStore(
+            storeKit: StoreKitFake(), entitlementAPI: EntitlementAPIFake(result: .failure(CancellationError()))
+        )
+        let page = NavigationStack {
+            Form {
+                InitialConnectionSettingsSections(
+                    qrScannerPresentation: scanner, draft: draft,
+                    transientPreferences: SettingsTransientPreferences(), mode: .deviceHome,
+                    onRequestProfileRename: { _ in }, probesRouteAutomatically: false
+                )
+            }
+        }
+        .environmentObject(appStore)
+        .environmentObject(store)
+        .environmentObject(ThemeStore(defaults: defaults))
+        .environmentObject(tailcat)
+        .environmentObject(entitlements)
+
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 744, height: 900)
+        window.rootViewController = UIHostingController(rootView: page)
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+        }
+
+        // The normal repair request installs the same Settings submission callback as the scan button.
+        draft.pendingRepairRequest = true
+        try await waitUntil { scanner.intent != nil }
+        let intent = try XCTUnwrap(scanner.intent)
+        XCTAssertEqual(intent, .repairCurrentProfile(expectedProfileID: savedProfile.id))
+        XCTAssertTrue(scanner.isCoverPresented)
+
+        // The two scanner inputs pass their string through this installed Settings callback.
+        let verification = Task {
+            let result = await scanner.submit(Self.tokenLink.absoluteString, intent: intent)
+            return (result, Task.isCancelled)
+        }
+        try await waitUntil { gate.isWaiting }
+        XCTAssertTrue(draft.isSavingConnection)
+        gate.fail(CancellationError())
+        let (cancelled, taskWasCancelled) = await verification.value
+        XCTAssertFalse(taskWasCancelled)
+        XCTAssertEqual(cancelled, .cancelled)
+        XCTAssertFalse(draft.isSavingConnection)
+        XCTAssertTrue(scanner.isCoverPresented)
+        XCTAssertEqual(scanner.intent, intent)
+        XCTAssertNil(draft.localError)
+        XCTAssertEqual(appStore.connectionProfiles.map(\.id), [savedProfile.id])
+        XCTAssertEqual(appStore.activeConnectionProfile?.id, savedProfile.id)
+        XCTAssertEqual(appStore.connectionStatus, savedStatus)
+        XCTAssertEqual(appStore.lastError, priorError)
+        XCTAssertEqual(store.pairingLinkAttempt, .idle)
+
+        let rejection = await scanner.submit(Self.expiredTicketLink.absoluteString, intent: intent)
+        guard case .rejected(let rejectionMessage) = rejection else {
+            return XCTFail("An expired link must still be rejected")
+        }
+        XCTAssertEqual(draft.localError, rejectionMessage)
+        XCTAssertEqual(appStore.activeConnectionProfile?.id, savedProfile.id)
+
+        shouldHoldProbe = false
+        let success = await scanner.submit(Self.tokenLink.absoluteString, intent: intent)
+        guard case .accepted = success else { return XCTFail("The explicitly submitted retry must be accepted") }
+        try await waitUntil { !draft.isSavingConnection }
+        XCTAssertEqual(appStore.connectionProfiles.map(\.id), [savedProfile.id])
+        XCTAssertEqual(appStore.activeConnectionProfile?.id, savedProfile.id)
     }
 
     func testTransportCancellationDoesNotProducePairingFailure() async throws {

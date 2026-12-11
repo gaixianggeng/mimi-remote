@@ -1854,7 +1854,7 @@ struct InitialConnectionSettingsSections: View {
         } catch is CancellationError {
             isSavingConnection = false
             setConnectionAttemptError(nil, route: nil, forAddComputer: errorBelongsToAddComputer)
-            return .rejected(L10n.text("ui.the_code_scan_has_been_cancelled_please_scan"))
+            return .cancelled
         } catch let pairingError as PairingOnboardingAPIError {
             isSavingConnection = false
             let message = connectionAttemptMessage(

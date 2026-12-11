@@ -70,9 +70,35 @@ enum QRCodeScannerSubmissionResult: Equatable {
     case accepted(String)
     /// 扫到的是邀请码并已开通：不论从哪个入口扫，标题都说「开通成功」而不是「连接成功」（#989）。
     case activated(String)
+    case cancelled
     case rejected(String)
     case requiresManagedConnection(String)
     case onboardingFailure(MappedPairingError)
+}
+
+enum QRCodeScannerSubmissionPhase: Equatable {
+    enum Source: Equatable {
+        case camera
+        case pastedLink
+    }
+
+    case ready
+    case verifying
+    case awaitingResumption
+
+    mutating func begin(from source: Source) -> Bool {
+        guard self == .ready || (self == .awaitingResumption && source == .pastedLink) else { return false }
+        self = .verifying
+        return true
+    }
+
+    mutating func finish(with result: QRCodeScannerSubmissionResult) {
+        self = result == .cancelled ? .awaitingResumption : .ready
+    }
+
+    mutating func resumeScanning() {
+        if self == .awaitingResumption { self = .ready }
+    }
 }
 
 /// 同一个取景器的两种用途：连电脑，或扫另一台设备出示的邀请码（#989）。
@@ -111,7 +137,7 @@ struct QRCodeScannerSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var scannerFailure: QRCodeScannerFailure?
     @State private var isCameraReady = false
-    @State private var isSubmittingCode = false
+    @State private var submissionPhase = QRCodeScannerSubmissionPhase.ready
     @State private var completionMessage: String?
     @State private var completionTitle: String?
     @State private var submissionTask: Task<Void, Never>?
@@ -133,7 +159,9 @@ struct QRCodeScannerSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                if let scannerFailure {
+                if submissionPhase == .awaitingResumption {
+                    scannerCancellationContent
+                } else if let scannerFailure {
                     scannerFailureContent(scannerFailure)
                         .transition(.opacity)
                 } else if isUsingPastedLink {
@@ -162,13 +190,14 @@ struct QRCodeScannerSheet: View {
     }
 
     private var isScanningEnabled: Bool {
-        isCameraReady && !isSubmittingCode && completionMessage == nil && scannerFailure == nil
+        isCameraReady && submissionPhase == .ready && completionMessage == nil && scannerFailure == nil
     }
 
     private var scannerContent: some View {
         ZStack {
             QRCodeScannerView(isScanningEnabled: isScanningEnabled) { value in
-                submit(value)
+                guard isScanningEnabled else { return }
+                submit(value, from: .camera)
             } onError: { failure in
                 scannerFailure = failure
             } onReady: {
@@ -194,7 +223,7 @@ struct QRCodeScannerSheet: View {
                 )
                 .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 .accessibilityIdentifier("qrScanner.connectionSuccess")
-            } else if isSubmittingCode {
+            } else if submissionPhase == .verifying {
                 scannerStatusCard(
                     title: L10n.text("ui.qr_code_recognized"),
                     message: purpose.submittingMessage,
@@ -316,7 +345,29 @@ struct QRCodeScannerSheet: View {
     }
 
     private func scannerFailureContent(_ failure: QRCodeScannerFailure) -> some View {
-        // 失败页始终铺纯黑底，按钮与文字都按深色取色；浅色主题的深色主操作压在黑底上读不清。
+        scannerRecoveryContent(
+            title: L10n.text("ui.unable_to_scan_code"),
+            message: failure.message,
+            actions: visibleRecoveryActions(failure)
+        )
+        .accessibilityIdentifier("qrScanner.failure")
+    }
+
+    private var scannerCancellationContent: some View {
+        scannerRecoveryContent(
+            title: L10n.text("ui.pairing_verification_cancelled"),
+            message: nil,
+            actions: [.retryScanning, .pasteLink].filter(purpose.allows)
+        )
+        .accessibilityIdentifier("qrScanner.cancelled")
+    }
+
+    private func scannerRecoveryContent(
+        title: String,
+        message: String?,
+        actions: [QRCodeScannerRecoveryAction]
+    ) -> some View {
+        // 恢复页始终铺纯黑底，按钮与文字都按深色取色；浅色主题的深色主操作压在黑底上读不清。
         let tokens = themeStore.alwaysDarkTokens
 
         return ZStack {
@@ -329,17 +380,19 @@ struct QRCodeScannerSheet: View {
                     .accessibilityHidden(true)
 
                 VStack(spacing: 8) {
-                    Text(L10n.text("ui.unable_to_scan_code"))
+                    Text(title)
                         .font(.title2.weight(.semibold))
-                    Text(failure.message)
-                        .font(.body)
-                        .foregroundStyle(.white.opacity(0.76))
-                        .multilineTextAlignment(.center)
+                    if let message {
+                        Text(message)
+                            .font(.body)
+                            .foregroundStyle(.white.opacity(0.76))
+                            .multilineTextAlignment(.center)
+                    }
                 }
 
                 VStack(spacing: 10) {
                     // 第一个恢复动作是主按钮，其余是次按钮，顺序即推荐顺序。
-                    ForEach(Array(visibleRecoveryActions(failure).enumerated()), id: \.offset) { index, action in
+                    ForEach(Array(actions.enumerated()), id: \.offset) { index, action in
                         recoveryButton(action, isPrimary: index == 0)
                     }
                 }
@@ -354,7 +407,6 @@ struct QRCodeScannerSheet: View {
         // 系统按钮样式也按深色绘制，与 tokens 保持一致。
         .environment(\.colorScheme, .dark)
         .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("qrScanner.failure")
     }
 
     @ViewBuilder
@@ -367,6 +419,7 @@ struct QRCodeScannerSheet: View {
                 isCameraReady = false
                 isUsingPastedLink = false
                 scannerFailure = nil
+                submissionPhase.resumeScanning()
             case .pasteLink:
                 pastePairingLink()
             case .manualConnection:
@@ -423,16 +476,16 @@ struct QRCodeScannerSheet: View {
     /// 粘贴的链接与扫到的二维码走同一条提交流程：同样的「已识别 / 正在验证」反馈，
     /// 验证通过后同样关闭扫码页。
     private func pastePairingLink() {
+        guard submissionPhase != .verifying, completionMessage == nil else { return }
         guard let value = UIPasteboard.general.string?
             .trimmingCharacters(in: .whitespacesAndNewlines),
             !value.isEmpty else {
+            submissionPhase = .ready
             scannerFailure = .rejectedCode(L10n.text("ui.clipboard_does_not_contain_connection_info"))
             return
         }
-        scannerFailure = nil
         showsScanHelp = false
-        isUsingPastedLink = true
-        submit(value)
+        submit(value, from: .pastedLink)
     }
 
     private func chooseManualConnection() {
@@ -459,13 +512,13 @@ struct QRCodeScannerSheet: View {
         onDismiss()
     }
 
-    private func submit(_ value: String) {
-        guard !isSubmittingCode else {
+    private func submit(_ value: String, from source: QRCodeScannerSubmissionPhase.Source) {
+        guard completionMessage == nil, submissionPhase.begin(from: source) else {
             return
         }
 
         // 先停扫并在当前页面给出明确反馈；只有验证通过后才关闭，避免“相机刚弹出就退回”的错觉。
-        isSubmittingCode = true
+        isUsingPastedLink = source == .pastedLink
         scannerFailure = nil
         submissionTask?.cancel()
         submissionTask = Task { @MainActor in
@@ -474,10 +527,10 @@ struct QRCodeScannerSheet: View {
                 return
             }
 
+            submissionPhase.finish(with: result)
             switch result {
             case .accepted(let message), .activated(let message):
                 // 二维码可能在相机首帧就被识别；先展示明确完成态，避免直接关闭被误认为相机没有打开。
-                isSubmittingCode = false
                 if case .activated = result {
                     completionTitle = L10n.text("ui.managed_transfer_success_title")
                 }
@@ -492,14 +545,13 @@ struct QRCodeScannerSheet: View {
                     return
                 }
                 dismissScanner(cancelSubmission: false)
+            case .cancelled:
+                break
             case .rejected(let message):
-                isSubmittingCode = false
                 scannerFailure = .rejectedCode(message)
             case .requiresManagedConnection(let message):
-                isSubmittingCode = false
                 scannerFailure = .managedConnectionRequired(message)
             case .onboardingFailure(let mapped):
-                isSubmittingCode = false
                 if mapped.action == .openManagedConnection {
                     scannerFailure = .managedConnectionRequired(mapped.userFacingMessage)
                 } else {
