@@ -58,7 +58,7 @@ final class OpenWorkspaceSheetModel: ObservableObject {
     @Published var browseEntries: [DirectoryEntry] = []
     @Published var browseTruncated = false
     @Published var isBrowsing = false
-    @Published var browseError: String?
+    @Published private(set) var browseFailure: (target: String, message: String)?
     @Published var previewURL: URL?
     @Published var previewError: String?
     @Published var previewingPath: String?
@@ -113,9 +113,15 @@ final class OpenWorkspaceSheetModel: ObservableObject {
 
     func startInitialBrowseIfNeeded() async {
         // 取消不会留下路径或错误；同一个模型再次呈现时仍要尝试加载。
-        guard !Task.isCancelled, browsePath == nil, browseError == nil else { return }
+        guard !Task.isCancelled, browsePath == nil, browseFailure == nil else { return }
         // 默认进入服务端浏览根（第一个 scan root），失败时仍可手动输入路径。
         await browse(to: "")
+    }
+
+    func retryBrowse() async {
+        guard let browseFailure else { return }
+        // 列表保留上一次成功加载的目录，重试要沿用失败请求的目标。
+        await browse(to: browseFailure.target)
     }
 
     @discardableResult
@@ -129,7 +135,7 @@ final class OpenWorkspaceSheetModel: ObservableObject {
         browseRequestID += 1
         let requestID = browseRequestID
         isBrowsing = true
-        browseError = nil
+        browseFailure = nil
         do {
             let response = try await sessionStore.listDirectories(path: target)
             guard requestID == browseRequestID else {
@@ -156,7 +162,7 @@ final class OpenWorkspaceSheetModel: ObservableObject {
             guard !isCancellationError(error) else {
                 return
             }
-            browseError = userFacingBrowseError(error)
+            browseFailure = (target, userFacingBrowseError(error))
         }
     }
 
@@ -464,9 +470,9 @@ private struct OpenWorkspaceSheetContent: View, Equatable {
                     LoadingOrbit(size: .regular)
                     statusCaption(L10n.text("ui.loading_catalog"))
                 }
-            } else if let browseError = model.browseError {
-                browseNotice(browseError) {
-                    Task { await model.browse(to: model.browsePath ?? "") }
+            } else if let browseFailure = model.browseFailure {
+                browseNotice(browseFailure.message) {
+                    Task { await model.retryBrowse() }
                 }
             } else if model.browsePath == nil {
                 browseStatusBlock {
