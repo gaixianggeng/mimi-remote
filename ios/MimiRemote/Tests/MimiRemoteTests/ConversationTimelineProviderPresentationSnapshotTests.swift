@@ -6,6 +6,7 @@ import XCTest
 @MainActor
 final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     func testThreeLayerConversationAcrossLayouts() async throws {
+        pinSnapshotTimeZoneToShanghai()
         for (name, width, detailed, scheme) in [
             ("phone-default", 390.0, false, ColorScheme.light),
             ("phone-detailed-dark", 390.0, true, ColorScheme.dark),
@@ -21,6 +22,7 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
     /// #779 / #537：运行中的过程步骤紧凑排列，思考行直接显示内容，成功与进行中不再写成文字；
     /// 实时状态行固定在本轮所有步骤之后，分组头只保留静态标题。
     func testRunningProcessStepsStayCompactAboveLiveStatus() async throws {
+        pinSnapshotTimeZoneToShanghai()
         for (name, scheme) in [("phone-dark", ColorScheme.dark), ("phone-light", ColorScheme.light)] {
             try await assertStabilizedConversationSnapshot(
                 of: runningClaudeConversation(width: 390, scheme: scheme),
