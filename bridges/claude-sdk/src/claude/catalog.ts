@@ -1,7 +1,7 @@
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { DesktopSpawnIndex } from "./desktopSpawns.ts";
-import type { ClaudeTaskProgress, ClaudeProgressSnapshot } from "./taskProgress.ts";
-import { messagesToTurns, withRuntimeProgress } from "./history.ts";
+import type { ClaudeTaskProgress } from "./taskProgress.ts";
+import { projectHistory, withRuntimeProgress, type HistoryProjection } from "./history.ts";
 import type { Overlay } from "./overlay.ts";
 import type { ClaudeSessions, SessionInfo } from "./sdk.ts";
 import type { ActivityClock, TranscriptIndex, WorkingDirectories } from "./transcripts.ts";
@@ -95,9 +95,9 @@ const HISTORY_CACHE_SIZE = 8;
 
 /** 历史按 transcript 大小缓存：文件没变就不重新解析，分页请求不会反复读大文件。 */
 export class HistoryStore {
-  private readonly cache = new Map<string, { size: number; running: boolean; holderActive: boolean; turns: Turn[] }>();
+  private readonly cache = new Map<string, { size: number; running: boolean; holderActive: boolean; history: HistoryProjection }>();
   /** 同一会话、同一文件大小与状态的在途读取；并发的冷请求共用一次读取和投影（#913）。 */
-  private readonly inflight = new Map<string, Promise<Turn[]>>();
+  private readonly inflight = new Map<string, Promise<HistoryProjection>>();
   private readonly projections = new WeakMap<Turn[], {
     runtime: WeakRef<ClaudeTaskProgress>; revision: number; turns: Turn[];
   }>();
@@ -111,7 +111,7 @@ export class HistoryStore {
    * `holderActive`：别处持有方正在执行或等确认，只让这些工具调用保持进行中，不改回合状态。
    */
   async turns(sessionId: string, running = false, holderActive = false): Promise<Turn[]> {
-    const turns = await this.cachedTurns(sessionId, running, holderActive);
+    const { turns } = await this.cachedHistory(sessionId, running, holderActive);
     const runtime = this.deps.progress?.(sessionId);
     if (!runtime?.revision) return turns;
     const cached = this.projections.get(turns);
@@ -122,22 +122,17 @@ export class HistoryStore {
   }
 
   async previousTasks(sessionId: string) {
-    const turns = await this.cachedTurns(sessionId, false, false);
-    for (let i = turns.length - 1; i >= 0; i--) {
-      const turn = turns[i] as Turn & { claudeProgress?: ClaudeProgressSnapshot };
-      if (turn.claudeProgress?.checklist?.source === "tasks") return turn.claudeProgress.checklist;
-    }
-    return undefined;
+    return (await this.cachedHistory(sessionId, false, false)).tasks;
   }
 
-  private async cachedTurns(sessionId: string, running: boolean, holderActive: boolean): Promise<Turn[]> {
+  private async cachedHistory(sessionId: string, running: boolean, holderActive: boolean): Promise<HistoryProjection> {
     await Promise.all([this.deps.transcripts.refresh(), this.deps.overlay.load()]);
     const size = this.deps.transcripts.get(sessionId)?.size ?? -1;
     const cached = this.cache.get(sessionId);
     if (cached && cached.size === size && cached.running === running && cached.holderActive === holderActive && size >= 0) {
       this.cache.delete(sessionId);
       this.cache.set(sessionId, cached);
-      return cached.turns;
+      return cached.history;
     }
     const key = JSON.stringify([sessionId, size, running, holderActive]);
     const pending = this.inflight.get(key);
@@ -152,9 +147,9 @@ export class HistoryStore {
     }
   }
 
-  private async load(sessionId: string, size: number, running: boolean, holderActive: boolean): Promise<Turn[]> {
+  private async load(sessionId: string, size: number, running: boolean, holderActive: boolean): Promise<HistoryProjection> {
     const messages = await this.deps.sessions.messages(sessionId);
-    const turns = messagesToTurns(messages, {
+    const history = projectHistory(messages, {
       sessionId,
       running,
       holderActive,
@@ -162,14 +157,14 @@ export class HistoryStore {
     });
     // 文件变长后发起的读取可能先完成；迟到的旧版本结果只返回给自己的调用方，不覆盖缓存。
     const current = this.cache.get(sessionId);
-    if (current && current.size > size) return turns;
+    if (current && current.size > size) return history;
     this.cache.delete(sessionId);
-    this.cache.set(sessionId, { size, running, holderActive, turns });
+    this.cache.set(sessionId, { size, running, holderActive, history });
     while (this.cache.size > HISTORY_CACHE_SIZE) {
       const oldest = this.cache.keys().next().value;
       if (oldest === undefined) break;
       this.cache.delete(oldest);
     }
-    return turns;
+    return history;
   }
 }

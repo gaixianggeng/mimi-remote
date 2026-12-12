@@ -104,6 +104,51 @@ describe("Claude progress", () => {
     expect(list.apply("TodoWrite", {}, { newTodos: [] })?.plan).toEqual([]);
   });
 
+  test("native deletion removes the task and its links before another TaskList, live and on replay", () => {
+    const progress = new ClaudeTaskProgress();
+    const records: HistoryMessage[] = [messages[0]!];
+    function run(id: string, name: string, input: object, result: object) {
+      const request = { content: [{ type: "tool_use", name, id, input }] };
+      const response = { content: [reply(id)] };
+      progress.assistant("turn", request);
+      progress.user(response, result);
+      records.push({ type: "assistant", uuid: id, message: request },
+        { type: "user", uuid: id + "-result", message: response, tool_use_result: result });
+    }
+    const tasks = [{ id: "1", subject: "review", status: "completed", blockedBy: [] },
+      { id: "2", subject: "ship", status: "pending", blockedBy: ["1"] }];
+    run("list", "TaskList", {}, { tasks });
+    const input = { taskId: "1", status: "deleted" };
+    const result = { taskId: "1", success: true, updatedFields: ["deleted"],
+      statusChange: { from: "completed", to: "deleted" } };
+    run("remove", "TaskUpdate", input, result);
+    const expected = { isCompleteList: true, source: "tasks" as const,
+      plan: [{ taskId: "2", step: "ship", status: "pending", dependencies: [] }] };
+    expect(progress.snapshot("turn")?.checklist).toEqual(expected);
+    const replay = () => summarizeTurn(messagesToTurns(records, { sessionId: "s", running: false })[0]!);
+    expect(replay()).toMatchObject({ claudeProgress: { checklist: expected } });
+    run("last", "TaskUpdate", { ...input, taskId: "2" }, { ...result, taskId: "2",
+      statusChange: { from: "pending", to: "deleted" } });
+    expect(progress.snapshot("turn")?.checklist?.plan).toEqual([]);
+    expect(replay()).toMatchObject({ claudeProgress: { checklist: { plan: [], isCompleteList: true } } });
+  });
+
+  test("partial lists drop only confirmed deleted dependencies, even without the removed row", () => {
+    const list = new ClaudeChecklist();
+    const task = { id: "3", subject: "ship", status: "pending", blockedBy: ["1", "2"] };
+    list.apply("TaskGet", { taskId: "3" }, { task });
+    const input = { taskId: "1", status: "deleted" };
+    const result = { success: true, taskId: "1", updatedFields: ["deleted"] };
+    expect(list.apply("TaskUpdate", { taskId: "1", status: "completed" }, result)).toBeUndefined();
+    for (const invalid of [{ taskId: "2" }, { success: false }, { statusChange: { to: "completed" } }]) {
+      expect(list.apply("TaskUpdate", input, { ...result, ...invalid })).toBeUndefined();
+    }
+    expect(list.apply("TaskUpdate", input, result)).toMatchObject({
+      isCompleteList: false, plan: [{ taskId: "3", dependencies: ["2"] }],
+    });
+    expect(list.apply("TaskUpdate", input, result)).toBeUndefined();
+  });
+
   test("only identical visible tool results on the selected session are eligible", async () => {
     const row = { type: "user", sessionId: "s", uuid: "reply", message: messages[2]?.message, toolUseResult: launch };
     const key = { sessionId: "s", projectKey: "work" };
@@ -166,6 +211,35 @@ describe("Claude progress", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+test("a later TodoWrite cannot bring deleted tasks back on resume", async () => {
+  const records: HistoryMessage[] = [messages[0]!];
+  const add = (id: string, name: string, input: object, result: object) => {
+    records.push({ type: "assistant", uuid: id, message: { content: [{ type: "tool_use", id, name, input }] } },
+      { type: "user", uuid: id + "-result", message: { content: [reply(id)] }, tool_use_result: result });
+  };
+  add("list", "TaskList", {}, { tasks: [{ id: "1", subject: "build", status: "pending", blockedBy: [] }] });
+  records.push({ type: "user", uuid: "next", message: { content: "switch lists" } });
+  add("remove", "TaskUpdate", { taskId: "1", status: "deleted" },
+    { taskId: "1", success: true, updatedFields: ["deleted"], statusChange: { from: "pending", to: "deleted" } });
+  add("todo", "TodoWrite", {}, { newTodos: [{ content: "review", status: "pending" }] });
+  let reads = 0;
+  const store = new HistoryStore({
+    sessions: { messages: async () => { reads++; return records; } } as never,
+    transcripts: { refresh: async () => {}, get: () => ({ size: 100 }) } as never,
+    overlay: { load: async () => {}, isTaskProposal: () => false } as never,
+  });
+  const [turns, tasks] = await Promise.all([store.turns("s"), store.previousTasks("s")]);
+  expect(turns[0]).toMatchObject({ claudeProgress: { checklist: { plan: [{ step: "build" }] } } });
+  expect(turns[1]).toMatchObject({ claudeProgress: { checklist: { source: "todos", plan: [{ step: "review" }] } } });
+  expect(tasks).toEqual({ source: "tasks", plan: [], isCompleteList: true });
+  const next = new ClaudeTaskProgress();
+  next.restoreTasks(await store.previousTasks("s"));
+  next.tool("resume", { id: "create", name: "TaskCreate" });
+  next.result(reply("create"), { task: { id: "2", subject: "ship" } });
+  expect(next.snapshot("resume")?.checklist?.plan.map(row => row.taskId)).toEqual(["2"]);
+  expect(reads).toBe(1);
 });
 
 test("cold task update restores known tasks and handles deletion and tool errors", async () => {

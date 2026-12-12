@@ -88,14 +88,21 @@ export class ClaudeChecklist {
         const id = identifier(input.taskId);
         if (!id || result.taskId !== id || result.success !== true || !Array.isArray(result.updatedFields)) return;
         const changed = new Set(result.updatedFields);
-        const previous = this.tasks.get(id);
-        if (changed.has("status") && input.status === "deleted") {
-          if (!this.tasks.delete(id)) return;
+        const appliedStatus = object(result.statusChange)?.to ?? input.status;
+        // Claude Code reports "deleted" as a field of its own. Older replies used "status".
+        if (changed.has("deleted") || (changed.has("status") && input.status === "deleted")) {
+          if (input.status !== "deleted" || appliedStatus !== "deleted") return;
+          let removed = this.tasks.delete(id);
+          // A partial list can include dependants without the deleted task itself.
           for (const [key, row] of this.tasks) {
-            if (row.dependencies?.includes(id)) this.tasks.set(key, { ...row, dependencies: row.dependencies.filter(d => d !== id) });
+            if (!row.dependencies?.includes(id)) continue;
+            this.tasks.set(key, { ...row, dependencies: row.dependencies.filter(d => d !== id) });
+            removed = true;
           }
+          if (!removed) return;
           break;
         }
+        const previous = this.tasks.get(id);
         if (!previous) {
           this.complete = false;
           return;
@@ -103,7 +110,7 @@ export class ClaudeChecklist {
         const row = { ...previous };
         if (changed.has("subject")) row.step = preview(input.subject) ?? row.step;
         if (changed.has("owner")) row.owner = preview(input.owner);
-        if (changed.has("status")) row.status = status(object(result.statusChange)?.to ?? input.status) ?? "unknown";
+        if (changed.has("status")) row.status = status(appliedStatus) ?? "unknown";
         if (changed.has("blockedBy") || changed.has("addBlockedBy")) {
           row.dependencies = [...new Set([...(row.dependencies ?? []), ...identifiers(input.addBlockedBy)])].filter(d => d !== id);
         }

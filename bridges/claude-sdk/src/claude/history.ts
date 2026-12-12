@@ -6,6 +6,7 @@ import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import { ClaudeTaskProgress, type ClaudeProgressSnapshot } from "./taskProgress.ts";
+import type { Plan } from "./checklist.ts";
 import { ItemIdAllocator, notificationTurnId } from "./itemIds.ts";
 import { completeToolItem, isHiddenTool, isTurnHintItem, toolUseItem, unfinishedToolItem, type ToolOutput } from "./tools.ts";
 
@@ -151,7 +152,21 @@ export interface TranslateOptions {
 }
 
 export function messagesToTurns(messages: readonly HistoryMessage[], options: TranslateOptions): Turn[] {
-  const progress = new ClaudeTaskProgress();
+  return projectHistory(messages, options).turns;
+}
+
+export interface HistoryProjection {
+  turns: Turn[];
+  tasks?: Plan;
+}
+
+export function projectHistory(messages: readonly HistoryMessage[], options: TranslateOptions): HistoryProjection {
+  // The visible list can switch to TodoWrite in the same turn. Keep the last
+  // native task list (including an empty one) for resume, without a second scan.
+  let tasks: Plan | undefined;
+  const progress = new ClaudeTaskProgress((_, delta) => {
+    if (delta.checklist?.source === "tasks") tasks = delta.checklist;
+  });
   const turns: TurnDraft[] = [];
   const ids = new ItemIdAllocator();
   const toolIndex = new Map<string, { turn: TurnDraft; index: number }>();
@@ -248,7 +263,7 @@ export function messagesToTurns(messages: readonly HistoryMessage[], options: Tr
   }
 
   const lastTurn = turns[turns.length - 1];
-  return turns.map((draft) => {
+  const projected = turns.map((draft) => {
     const running = options.running && draft === lastTurn;
     const toolsPending = (options.running || options.holderActive === true) && draft === lastTurn;
     const items = draft.items.map((item) => {
@@ -273,6 +288,7 @@ export function messagesToTurns(messages: readonly HistoryMessage[], options: Tr
       durationMs: status === "inProgress" ? null : durationMs,
     } satisfies Turn;
   });
+  return { turns: projected, tasks };
 }
 
 /**
