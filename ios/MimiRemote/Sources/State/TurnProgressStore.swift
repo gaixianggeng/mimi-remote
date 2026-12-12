@@ -1,0 +1,368 @@
+import Foundation
+import Observation
+
+struct TurnPlanSnapshot: Hashable {
+    struct Step: Hashable {
+        let title: String
+        let status: String
+        var taskID: String?
+        var memberID: String?
+        var dependencies: [String] = []
+
+        var marker: String {
+            switch status {
+            case "completed": return "✓"
+            case "inProgress": return "→"
+            default: return "·"
+            }
+        }
+    }
+
+    let steps: [Step]
+    var explanation: String?
+    var isCompleteList = true
+
+    static func parse(_ raw: CodexAppServerJSONValue?, explanation: String?) -> Self? {
+        guard let values = raw?.arrayValue else { return nil }
+        var steps: [Step] = []
+        for value in values {
+            guard let record = value.objectValue,
+                  let title = record["step"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty else { return nil }
+            steps.append(Step(
+                title: title,
+                status: record["status"]?.stringValue ?? "unknown",
+                taskID: CodexSubagentItemProjection.validID(record["taskId"]?.stringValue),
+                memberID: CodexSubagentItemProjection.validID(record["memberThreadId"]?.stringValue),
+                dependencies: record["dependencies"]?.arrayValue?.compactMap {
+                    CodexSubagentItemProjection.validID($0.stringValue)
+                } ?? []
+            ))
+        }
+        return Self(steps: steps, explanation: explanation)
+    }
+
+    var plainText: String {
+        ([explanation].compactMap { $0 } + steps.map { "\($0.marker) \($0.title)" }).joined(separator: "\n")
+    }
+}
+
+extension AgentMessage {
+    func canCoalescePlan(with next: AgentMessage) -> Bool {
+        guard turnPlan != nil || next.turnPlan != nil else { return true }
+        guard turnPlan != nil, next.turnPlan != nil else { return false }
+        return revision <= next.revision
+    }
+}
+
+struct TurnProgressUpdate: Hashable {
+    let turnID: TurnID
+    var plan: TurnPlanSnapshot?
+    var members: [SessionContextSubagent] = []
+    var revision: ModelRevision?
+    var sequence: EventSequence?
+    var timestamp: Date?
+    var isHistory = false
+    // Buffered native events keep the shared projector clock but cannot
+    // make a previously finished turn active when revisiting a session.
+    var detached = false
+    var ended = false
+}
+
+extension SessionContextSnapshot {
+    func withProgress(_ metadata: AgentEventMetadata, originalTurn: TurnID? = nil) -> Self {
+        guard !subagents.isEmpty, progressChanges.isEmpty, let turn = metadata.turnID ?? originalTurn else { return self }
+        var next = self
+        next.progressChanges = [TurnProgressUpdate(
+            turnID: turn, members: subagents, revision: metadata.revision,
+            sequence: metadata.seq, timestamp: metadata.createdAt ?? updatedAt, detached: metadata.turnID == nil
+        )]
+        return next
+    }
+}
+
+/// Only the set of visible turn IDs participates in the timeline cache key.
+struct TurnProgressLayout: Equatable {
+    var turns: Set<TurnID> = []
+    var latestLiveTurn: TurnID?
+}
+
+struct TurnProgressContent: Equatable {
+    struct Member: Identifiable, Equatable {
+        var relation: SessionContextSubagent
+        var status: SubagentProductStatus
+        var approvals: Int
+        var updatedAt: Date?
+        var inputCount = 0
+        var id: String { relation.id }
+    }
+
+    var plan: TurnPlanSnapshot?
+    var members: [Member] = []
+
+    private(set) var nameByID: [String: String] = [:]
+    private(set) var counts: [SubagentProductStatus: Int] = [:]
+    private(set) var attention: [Member] = []
+    private(set) var completedSteps = 0
+
+    mutating func indexPresentation() {
+        let names = members.map { $0.relation.displayName }
+        let grouped = Dictionary(grouping: names, by: { $0 })
+        var labels: [String: String] = [:]
+        var totals: [SubagentProductStatus: Int] = [:]
+        var waiting: [Member] = []
+        for (index, member) in members.enumerated() {
+            let name = names[index]
+            labels[member.id] = grouped[name]?.count == 1 ? name : "\(name) #\(index + 1)"
+            if member.status == .awaitingApproval {
+                totals[.awaitingApproval, default: 0] += max(member.approvals, 1)
+                if member.inputCount > 0 { totals[.awaitingInput, default: 0] += member.inputCount }
+            } else {
+                totals[member.status, default: 0] += max(member.inputCount, 1)
+            }
+            if [.awaitingApproval, .awaitingInput, .failed].contains(member.status) { waiting.append(member) }
+        }
+        counts = totals
+        nameByID = labels
+        attention = waiting
+        completedSteps = plan?.steps.filter { $0.status == "completed" }.count ?? 0
+    }
+
+    var isEmpty: Bool { plan == nil && members.isEmpty }
+    var defaultExpanded: Bool { members.count < SubagentStatusPresentation.collapseThreshold }
+}
+
+/// One publisher per turn. The timeline does not subscribe to step text or
+/// member changes. Tickets and private question data stay in the live runtime.
+@MainActor
+final class TurnProgressSlot: ObservableObject {
+    @Published private(set) var content = TurnProgressContent()
+    var expansionOverride: Bool?
+    private var memberIndex: [SessionID: Int] = [:]
+    private var lastPlanRevision: ModelRevision?
+    private var lastPlanSequence: EventSequence?
+    private var hasLivePlan = false
+    private var latestMemberSequence: [SessionID: EventSequence] = [:]
+
+    private func publish(_ value: TurnProgressContent) {
+        guard value.members != content.members || value.plan != content.plan else { return }
+        var indexed = value
+        indexed.indexPresentation()
+        content = indexed
+    }
+
+    func retireConnection() {
+        // Projector sequence numbers survive a transport replacement.
+        var next = content
+        for index in next.members.indices {
+            var row = next.members[index]
+            row.relation.isHistory = true
+            row.relation.historyPosition = nil
+            row.approvals = 0
+            row.inputCount = 0
+            row.status = SubagentStatusPresentation.productStatus(for: row.relation)
+            next.members[index] = row
+        }
+        publish(next)
+    }
+
+    func apply(
+        _ update: TurnProgressUpdate, parent: SessionID,
+        interaction: (String) -> SessionContextSubagent?
+    ) {
+        var next = content
+        if let plan = update.plan, acceptsPlan(update) {
+            if !update.isHistory && !hasLivePlan {
+                hasLivePlan = true
+                lastPlanRevision = nil
+                lastPlanSequence = nil
+            }
+            lastPlanSequence = update.sequence ?? lastPlanSequence
+            lastPlanRevision = update.revision ?? lastPlanRevision
+            next.plan = plan.steps.isEmpty ? nil : plan
+        }
+        for var row in update.members {
+            guard CodexSubagentItemProjection.validID(row.id) != nil,
+                  row.id != parent, row.parentThreadID == parent else { continue }
+            let position = memberIndex[row.id]
+            let previous = position.map { next.members[$0] }
+            if !update.isHistory, let sequence = update.sequence {
+                if let latest = latestMemberSequence[row.id], latest > sequence { continue }
+                latestMemberSequence[row.id] = sequence
+            }
+            row.isHistory = update.isHistory
+            if let previous { row.supplement(from: previous.relation) }
+            row.startsExecution = false
+            row.pendingApproval = nil
+            row.liveApprovals = nil
+            row.liveInputCount = nil
+            let value = member(row, current: interaction(row.id), timestamp: previous?.updatedAt)
+            guard value != previous else { continue }
+            var replacement = value
+            if !update.isHistory || replacement.updatedAt == nil {
+                replacement.updatedAt = update.timestamp ?? previous?.updatedAt
+            }
+            if let position { next.members[position] = replacement }
+            else {
+                memberIndex[row.id] = next.members.count
+                next.members.append(replacement)
+            }
+        }
+        publish(next)
+    }
+
+    private func acceptsPlan(_ update: TurnProgressUpdate) -> Bool {
+        // History and live events use independent version spaces.
+        if update.isHistory && hasLivePlan { return false }
+        if !update.isHistory && !hasLivePlan { return true }
+        if let lastPlanRevision, let revision = update.revision, revision <= lastPlanRevision { return false }
+        if let lastPlanSequence, let sequence = update.sequence, sequence <= lastPlanSequence { return false }
+        return true
+    }
+
+    func refreshInteraction(for id: String, current: SessionContextSubagent?) {
+        guard let index = memberIndex[id] else { return }
+        let previous = content.members[index]
+        let value = member(previous.relation, current: current, timestamp: previous.updatedAt)
+        if value != previous {
+            var next = content
+            next.members[index] = value
+            publish(next)
+        }
+    }
+
+    private func member(
+        _ relation: SessionContextSubagent, current: SessionContextSubagent?, timestamp: Date?
+    ) -> TurnProgressContent.Member {
+        var display = relation
+        // An old turn can still contain a positive roster count. Once a
+        // newer turn owns this member, that count is no longer actionable.
+        display.liveApprovals = current == nil ? [] : current?.liveApprovals
+        display.liveInputCount = current?.liveInputCount
+        display.pendingApproval = current?.pendingApproval
+        return .init(
+            relation: relation, status: SubagentStatusPresentation.productStatus(for: display),
+            approvals: display.pendingRequestCount, updatedAt: timestamp,
+            inputCount: max(0, display.liveInputCount ?? 0)
+        )
+    }
+}
+
+@MainActor
+@Observable
+final class TurnProgressStore {
+    private var layouts: [ScopedSessionID: TurnProgressLayout] = [:]
+    @ObservationIgnored private var slots: [ScopedSessionID: [TurnID: TurnProgressSlot]] = [:]
+    @ObservationIgnored private var owners: [ScopedSessionID: [SessionID: Owner]] = [:]
+    @ObservationIgnored private var latestSequence: [ScopedSessionID: EventSequence] = [:]
+
+    private struct Owner {
+        let turn: TurnID
+        let history: Bool
+        let position: MemberHistoryPosition?
+        let sequence: EventSequence?
+
+        func accepts(_ other: Owner) -> Bool {
+            if other.history {
+                guard history, let incoming = other.position else { return false }
+                return position.map { incoming > $0 } ?? true
+            }
+            if !history, let sequence, let incoming = other.sequence { return incoming > sequence }
+            return true
+        }
+    }
+
+    func layout(for scope: ScopedSessionID) -> TurnProgressLayout {
+        layouts[scope] ?? TurnProgressLayout()
+    }
+
+    func slot(for scope: ScopedSessionID, turn: TurnID) -> TurnProgressSlot? {
+        slots[scope]?[turn]
+    }
+
+    func remove(scope: ScopedSessionID) {
+        latestSequence[scope] = nil
+        slots[scope] = nil
+        owners[scope] = nil
+        if layouts[scope] != nil { layouts[scope] = nil }
+    }
+
+    func remove(profileID: String) {
+        latestSequence = latestSequence.filter { $0.key.profileID != profileID }
+        slots = slots.filter { $0.key.profileID != profileID }
+        owners = owners.filter { $0.key.profileID != profileID }
+        layouts = layouts.filter { $0.key.profileID != profileID }
+    }
+
+    func resetHistory(for scope: ScopedSessionID, retiringConnection: Bool) {
+        if retiringConnection {
+            owners[scope] = nil
+            if layouts[scope]?.latestLiveTurn != nil { layouts[scope]?.latestLiveTurn = nil }
+            for slot in slots[scope]?.values ?? [:].values { slot.retireConnection() }
+        } else if let known = owners[scope] {
+            for (id, owner) in known where owner.history {
+                slots[scope]?[owner.turn]?.refreshInteraction(for: id, current: nil)
+            }
+            owners[scope] = known.filter { !$0.value.history }
+        }
+    }
+
+    func receive(
+        _ changes: [TurnProgressUpdate], for scope: ScopedSessionID,
+        interactions: [SessionContextSubagent], lookup: (SessionID) -> SessionContextSubagent?
+    ) {
+        for change in changes {
+            guard let turn = CodexSubagentItemProjection.validID(change.turnID) else { continue }
+            if !change.isHistory, let sequence = change.sequence {
+                latestSequence[scope] = max(latestSequence[scope] ?? .min, sequence)
+            }
+            if change.ended {
+                if layouts[scope]?.latestLiveTurn == turn { layouts[scope]?.latestLiveTurn = nil }
+                continue
+            }
+            let slot = slots[scope]?[turn] ?? TurnProgressSlot()
+            let wasEmpty = slot.content.isEmpty
+            for member in change.members where member.parentThreadID == scope.sessionID && member.id != scope.sessionID {
+                let candidate = Owner(turn: turn, history: change.isHistory, position: member.historyPosition, sequence: change.sequence)
+                let previous = owners[scope]?[member.id]
+                guard previous?.accepts(candidate) != false else { continue }
+                if let previous, previous.turn != turn {
+                    slots[scope]?[previous.turn]?.refreshInteraction(for: member.id, current: nil)
+                }
+                owners[scope, default: [:]][member.id] = candidate
+            }
+            slot.apply(change, parent: scope.sessionID) { id in
+                self.owners[scope]?[id]?.turn == turn ? lookup(id) : nil
+            }
+            if slots[scope]?[turn] == nil { slots[scope, default: [:]][turn] = slot }
+            if wasEmpty != slot.content.isEmpty {
+                if slot.content.isEmpty {
+                    layouts[scope]?.turns.remove(turn)
+                    if layouts[scope]?.latestLiveTurn == turn { layouts[scope]?.latestLiveTurn = nil }
+                } else {
+                    var layout = layouts[scope] ?? .init()
+                    layout.turns.insert(turn)
+                    if !change.isHistory, !change.detached, change.sequence.map({ $0 >= (latestSequence[scope] ?? .min) }) ?? true {
+                        layout.latestLiveTurn = turn
+                    }
+                    layouts[scope] = layout
+                }
+            }
+        }
+        guard let memberTurns = owners[scope] else { return }
+        for row in interactions {
+            guard row.parentThreadID == scope.sessionID, let turn = memberTurns[row.id]?.turn,
+                  let slot = slots[scope]?[turn], let current = lookup(row.id),
+                  current.parentThreadID == scope.sessionID else { continue }
+            // A confirmed child thread can update its own status without
+            // carrying a parent turn. Never create a new turn from that event.
+            if changes.isEmpty, !row.isHistory, row.status != nil, row.swarm == nil,
+               current.swarm == nil, !row.startsExecution {
+                slot.apply(.init(turnID: turn, members: [row]), parent: scope.sessionID) { _ in current }
+            } else if row.liveApprovals != nil || row.liveInputCount != nil
+                        || row.pendingApproval != nil || row.clearsPendingApproval {
+                slot.refreshInteraction(for: row.id, current: current)
+            }
+        }
+    }
+}

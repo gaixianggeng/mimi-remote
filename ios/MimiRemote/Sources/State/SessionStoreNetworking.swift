@@ -709,6 +709,7 @@ final class TerminalStreamStore {
             return previousMessage.role == .system
                 && nextMessage.role == .system
                 && previousMessage.kind == nextMessage.kind
+                && previousMessage.canCoalescePlan(with: nextMessage)
                 && (nextMessage.kind == .plan || nextMessage.kind == .reasoningSummary)
                 && sameItem(previousMetadata, nextMetadata)
         default:

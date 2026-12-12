@@ -107,6 +107,7 @@ struct ConversationTimelineView: View {
                 input: ConversationTimelinePresentationInput(
                     scope: scope,
                     revision: source.revision,
+                    progress: sessionStore.contextStore.turnProgress.layout(for: scope),
                     isInteracting: scrollController.isInteracting,
                     provider: timelineProvider,
                     showsDetailedTranscript: showsDetailedTranscript,
@@ -408,6 +409,16 @@ struct ConversationTimelineView: View {
         skills: [SkillCapability]
     ) -> some View {
         switch item {
+        case .progress(let turnID):
+            if let scope = presentedSnapshot.scope,
+               let slot = sessionStore.contextStore.turnProgress.slot(for: scope, turn: turnID) {
+                ConversationTurnProgressCard(
+                    slot: slot,
+                    canNavigate: sessionStore.appStore.activeHostScope.profileID == scope.profileID
+                        && sessionStore.selectedSessionID == scope.sessionID
+                )
+                .id(TurnProgressCardIdentity(scope: scope, turn: turnID))
+            }
         case .message(let message) where message.activityPayload?.asyncQuestion != nil:
             ConversationAsyncQuestionCard(message: message, layout: layout, sessionID: displayedSessionID)
         case .message(let message) where message.activityPayload?.needsDesktopWorktreeNotice == true:
@@ -780,6 +791,7 @@ struct ConversationTimelineView: View {
         )
         let snapshot = timelineItemCache.snapshot(
             from: source,
+            progress: sessionStore.contextStore.turnProgress.layout(for: source.scope),
             provider: provider,
             showsDetailedTranscript: showsDetailedTranscript,
             expandedProcessMessageIDs: presentedSnapshot.scope == source.scope ? expandedProcessMessageIDs : [],
@@ -890,6 +902,7 @@ private struct ConversationTimelineListIdentity: Hashable {
 struct ConversationTimelinePresentationInput: Equatable {
     let scope: ScopedSessionID
     let revision: UInt64
+    var progress: TurnProgressLayout = .init()
     let isInteracting: Bool
     let provider: ConversationTimelineProvider
     let showsDetailedTranscript: Bool

@@ -165,9 +165,11 @@ final class ConversationTimelineItemCache {
     private var cachedTimestampContext: ConversationTimestampFormatContext?
     private var deliveredVersions = ConversationTimelineSourceVersions()
     private var presentationRevision = 0
+    private var cachedProgress = TurnProgressLayout()
 
     func snapshot(
         from source: ConversationTimelineSourceSnapshot,
+        progress: TurnProgressLayout = .init(),
         provider: ConversationTimelineProvider = .codex,
         showsDetailedTranscript: Bool = false,
         expandedProcessMessageIDs: Set<UUID> = [],
@@ -186,6 +188,7 @@ final class ConversationTimelineItemCache {
             return cachedSnapshot
         }
 
+        let progressChanged = cachedProgress != progress
         let activeTurnChanged = cachedActiveTurn != activeTurn
         let sourceChanged = source.versions != deliveredVersions
         let providerChanged = cachedProvider.map { $0 != provider } ?? false
@@ -198,18 +201,18 @@ final class ConversationTimelineItemCache {
             locale: locale
         )
         let timestampContextChanged = cachedTimestampContext != nextTimestampContext
-        if !scopeChanged, !providerChanged, !detailModeChanged, !expansionChanged, !activeTurnChanged,
+        if !progressChanged, !scopeChanged, !providerChanged, !detailModeChanged, !expansionChanged, !activeTurnChanged,
            !timestampContextChanged, let snapshot = snapshotForStreamingTail(from: source) {
             return snapshot
         }
 
         let nextKeys = source.messages.map { ConversationTimelineCacheKey(message: $0) }
-        guard scopeChanged || sourceChanged || providerChanged || detailModeChanged || expansionChanged || activeTurnChanged || timestampContextChanged || nextKeys != keys else {
+        guard progressChanged || scopeChanged || sourceChanged || providerChanged || detailModeChanged || expansionChanged || activeTurnChanged || timestampContextChanged || nextKeys != keys else {
             return cachedSnapshot
         }
 
         let previousKeys = keys
-        let rowsChanged = scopeChanged || providerChanged || detailModeChanged || expansionChanged || activeTurnChanged || nextKeys != previousKeys
+        let rowsChanged = progressChanged || scopeChanged || providerChanged || detailModeChanged || expansionChanged || activeTurnChanged || nextKeys != previousKeys
         let reasons: ConversationTimelineChangeReasons
         if scopeChanged {
             reasons = source.versions.changes(since: .init())
@@ -237,7 +240,7 @@ final class ConversationTimelineItemCache {
                 scopeChanged: scopeChanged,
                 providerChanged: providerChanged,
                 detailModeChanged: detailModeChanged,
-                expansionChanged: expansionChanged,
+                expansionChanged: expansionChanged || progressChanged,
                 activeTurnChanged: activeTurnChanged
             )
             : ConversationTimelineProjection(
@@ -245,7 +248,9 @@ final class ConversationTimelineItemCache {
                 mode: .reused,
                 projectedMessageCount: 0
             )
-        let nextRows = projection.rows
+        let nextRows = rowsChanged && !progress.turns.isEmpty
+            ? progress.insertingRows(in: projection.rows, activeTurn: activeTurn?.id)
+            : projection.rows
         let nextRowIDs = rowsChanged ? nextRows.map(\.id) : cachedSnapshot.rowIDs
         // 时间分隔文案随稳定快照预计算并缓存，避免 SwiftUI body 每次重算全量扫描时间线行。
         let nextTimestampSeparators = (rowsChanged || timestampContextChanged)
@@ -257,6 +262,7 @@ final class ConversationTimelineItemCache {
             )
             : cachedSnapshot.timestampSeparators
         var presentationReasons = providerChanged ? reasons.union(.historyReplacement) : reasons
+        if progressChanged { presentationReasons.formUnion([.live, .historyEnrichment]) }
         if detailModeChanged || expansionChanged {
             presentationReasons.formUnion([.historyReplacement, .presentation])
         }
@@ -282,6 +288,7 @@ final class ConversationTimelineItemCache {
         cachedExpandedProcessMessageIDs = expandedProcessMessageIDs
         cachedCollapsedProcessMessageIDs = collapsedProcessMessageIDs
         cachedActiveTurn = activeTurn
+        cachedProgress = progress
         cachedTimestampContext = nextTimestampContext
         deliveredVersions = source.versions
         presentationRevision = scopeChanged ? 1 : presentationRevision + 1
@@ -529,5 +536,38 @@ private struct ConversationTimelineCacheKey: Equatable {
         // 但 reducer 修正序位时它是消息投影的一部分，补齐可避免缓存保留过期快照。
         self.timelineOrdinal = message.timelineOrdinal
         self.isTimestampFallback = message.isTimestampFallback
+    }
+}
+
+extension TurnProgressLayout {
+    /// A tail rebuild can contain progress rows in its retained prefix.
+    /// Reinsert by turn instead of duplicating cards on a steer or page load.
+    func insertingRows(
+        in rows: [ConversationTimelineItem], activeTurn: TurnID?
+    ) -> [ConversationTimelineItem] {
+        guard !turns.isEmpty else { return rows }
+        var result: [ConversationTimelineItem] = []
+        result.reserveCapacity(rows.count + turns.count)
+        var inserted: Set<TurnID> = []
+        for row in rows {
+            if case .progress = row { continue }
+            guard let turn = row.turnID, turns.contains(turn), inserted.insert(turn).inserted else {
+                result.append(row)
+                continue
+            }
+            if case .message(let message) = row, message.role == .user, message.kind == .message,
+               message.userDelivery != .guided, message.userDelivery != .injected {
+                result.append(row)
+                result.append(.progress(turn))
+            } else {
+                result.append(.progress(turn))
+                result.append(row)
+            }
+        }
+        if let turn = activeTurn ?? latestLiveTurn,
+           turns.contains(turn), !inserted.contains(turn) {
+            result.append(.progress(turn))
+        }
+        return result
     }
 }

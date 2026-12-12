@@ -740,7 +740,8 @@ final class SessionStore: ObservableObject {
         // 初始化阶段完成绑定，避免首批 bootstrap 数据落入空字符串兼容命名空间。
         conversationStore.activate(profileID: initialProfileID)
         logStore.activate(profileID: initialProfileID)
-        self.contextStore.activate(profileID: initialProfileID)
+        self.contextStore.activate(profileID: initialProfileID, installationID: appStore.activeHostScope.installationID)
+        conversationStore.turnProgress = self.contextStore.turnProgress
         self.eventReducer = EventReducer()
         if let recentWorkspaceStore {
             self.recentWorkspaceStore = recentWorkspaceStore

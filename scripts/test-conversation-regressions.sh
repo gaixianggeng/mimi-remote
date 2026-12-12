@@ -408,6 +408,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementStoreTests \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementAPIClientTests \
   -only-testing:MimiRemoteTests/ManagedConnectionStoreKitClientTests \
+  -only-testing:MimiRemoteTests/TurnProgressTests \
   -only-testing:MimiRemoteTests/SwarmMemberPresentationTests \
   -only-testing:MimiRemoteTests/LocalizationTests || test_status=$?
 

@@ -1083,6 +1083,8 @@ struct MessagePage: Codable, Hashable {
 }
 
 struct AgentMessage: Identifiable, Codable, Hashable {
+    // Ephemeral protocol snapshot. Plain .plan text remains a normal message.
+    var turnPlan: TurnPlanSnapshot?
     let id: MessageID
     let sessionID: SessionID
     let clientMessageID: ClientMessageID?
