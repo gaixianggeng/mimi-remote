@@ -358,10 +358,10 @@ extension TailcatExperimentRoutingTests {
         XCTAssertEqual(requests.filter { $0.url?.lastPathComponent == "rollback" }.count, 2)
     }
 
-    func testRelayActivationTimeoutUsesNetworkRecoveryMessage() {
+    func testRelayActivationTimeoutUsesTimedOutRecoveryMessage() {
         XCTAssertEqual(
             SessionStore.mimiRelayActivationFailureReason(URLError(.timedOut)),
-            L10n.text("ui.managed_devices_pairing_network_error")
+            L10n.text("ui.error_timed_out")
         )
     }
 

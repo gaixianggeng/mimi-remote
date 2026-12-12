@@ -271,8 +271,11 @@ extension SessionStore {
     }
 
     static func mimiRelayActivationFailureReason(_ error: Error) -> String {
-        if error is URLError {
-            return L10n.text("ui.managed_devices_pairing_network_error")
+        if let urlError = error as? URLError {
+            guard urlError.code != .cancelled else {
+                return L10n.text("ui.managed_devices_pairing_network_error")
+            }
+            return UserFacingError(urlError).message
         }
         if error is AgentAPIError {
             return UserFacingError(error).message
