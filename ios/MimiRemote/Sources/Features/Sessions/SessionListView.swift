@@ -131,7 +131,7 @@ enum SessionListPresentationState: Equatable {
             return .connecting
         }
         if case .failed(let message) = connectionStatus {
-            return .runtimeUnavailable(message)
+            return .runtimeUnavailable(UserFacingError(rawMessage: message).message)
         }
         if isNetworkUnavailable {
             return .networkUnavailable

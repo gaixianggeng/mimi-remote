@@ -1005,10 +1005,18 @@ final class VoiceInputController: NSObject, ObservableObject {
                 guard startRequestID == requestID else {
                     return
                 }
-                errorMessage = error.localizedDescription
+                errorMessage = Self.userFacingCodexRecordingStartupError(error)
                 finish(fileURL: nil)
             }
         }
+    }
+
+    nonisolated static func userFacingCodexRecordingStartupError(_ error: Error) -> String {
+        // 系统音频错误常含设备和实现细节；启动失败只给出稳定结论与明确恢复动作。
+        [
+            L10n.text("ui.recording_startup_failed"),
+            L10n.text("ui.please_try_again_later")
+        ].joined(separator: "\n")
     }
 
     @available(iOS 26.0, *)

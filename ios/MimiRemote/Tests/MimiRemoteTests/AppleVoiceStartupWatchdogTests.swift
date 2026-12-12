@@ -42,6 +42,22 @@ final class AppleVoiceStartupWatchdogTests: XCTestCase {
         XCTAssertFalse(error.errorDescription?.isEmpty ?? true)
     }
 
+    func testCodexRecordingStartupFailureHidesSystemAudioErrorAndSuggestsRetry() {
+        let systemError = NSError(
+            domain: "com.apple.coreaudio.avfaudio",
+            code: -10851,
+            userInfo: [NSLocalizedDescriptionKey: "required condition is false"]
+        )
+
+        XCTAssertEqual(
+            VoiceInputController.userFacingCodexRecordingStartupError(systemError),
+            [
+                L10n.text("ui.recording_startup_failed"),
+                L10n.text("ui.please_try_again_later")
+            ].joined(separator: "\n")
+        )
+    }
+
     func testRecoveryGateDefersFailureUntilCaptureInitialization() {
         var gate = VoiceAudioCaptureRecoveryGate()
 

@@ -159,6 +159,10 @@ final class SessionListPresentationTests: XCTestCase {
         XCTAssertEqual(state(loading: true), .loading)
         XCTAssertEqual(state(connection: .testing), .loading)
         XCTAssertEqual(state(connection: .failed("unavailable")), .runtimeUnavailable("unavailable"))
+        XCTAssertEqual(
+            state(connection: .failed("HTTP 500: JSON-RPC internal failure")),
+            .runtimeUnavailable(L10n.text("ui.error_host_error"))
+        )
         XCTAssertEqual(state(error: "load failed"), .loadFailed("load failed"))
         XCTAssertEqual(state(offline: true), .networkUnavailable)
         XCTAssertEqual(state(visible: true), .content)
