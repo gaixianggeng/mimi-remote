@@ -125,23 +125,75 @@ func (b *codexGatewayBroker) observeQueuedResponse(messageType int, payload []by
 	return rejected
 }
 
+// 一条终态可能从多个连接到达。先拍下所有相关连接，再逐个查看同一线程的
+// 后续工作。通知不修改队列，真正的归账仍由 observeQueuedTurn 负责。
+func (r *Router) hasFollowingTurn(frame *appServerGatewayFrame, threadID, turnID string) bool {
+	r.codexBrokerMu.Lock()
+	brokers := make([]*codexGatewayBroker, 0, len(r.codexBrokers))
+	for _, b := range r.codexBrokers {
+		brokers = append(brokers, b)
+	}
+	r.codexBrokerMu.Unlock()
+	var queued []string
+	for _, b := range brokers {
+		b.mu.Lock()
+		if !b.closed {
+			for key := range b.activeTurns {
+				if key.threadID == threadID && key.turnID != "" && key.turnID != turnID {
+					b.mu.Unlock()
+					return true
+				}
+			}
+			for key, message := range b.queuedTurns {
+				if key.threadID == threadID && message.mayBeQueued {
+					queued = append(queued, key.clientID)
+				}
+			}
+		}
+		b.mu.Unlock()
+	}
+	if len(queued) == 0 {
+		return false
+	}
+	// 最后一轮可能直到完成帧才首次出现对应的 clientId。
+	var params queuedTurnParams
+	if json.Unmarshal(frame.Params, &params) != nil {
+		return true
+	}
+	consumed := make(map[string]bool)
+	for _, item := range append(params.Turn.Items, params.Item) {
+		if item.Type == "userMessage" {
+			consumed[item.ClientID] = true
+		}
+	}
+	for _, id := range queued {
+		if !consumed[id] {
+			return true
+		}
+	}
+	return false
+}
+
+type queuedUserItem struct {
+	Type     string `json:"type"`
+	ClientID string `json:"clientId"`
+}
+
+type queuedTurnParams struct {
+	ThreadID string         `json:"threadId"`
+	TurnID   string         `json:"turnId"`
+	Item     queuedUserItem `json:"item"`
+	Turn     struct {
+		ID    string           `json:"id"`
+		Items []queuedUserItem `json:"items"`
+	} `json:"turn"`
+}
+
 func (b *codexGatewayBroker) observeQueuedTurn(frame *appServerGatewayFrame) {
 	if frame.ID != nil {
 		return
 	}
-	type userItem struct {
-		Type     string `json:"type"`
-		ClientID string `json:"clientId"`
-	}
-	var params struct {
-		ThreadID string   `json:"threadId"`
-		TurnID   string   `json:"turnId"`
-		Item     userItem `json:"item"`
-		Turn     struct {
-			ID    string     `json:"id"`
-			Items []userItem `json:"items"`
-		} `json:"turn"`
-	}
+	var params queuedTurnParams
 	method := strings.TrimSpace(frame.Method)
 	switch method {
 	case "thread/closed", "item/started", "item/completed", "turn/started", "turn/completed":
@@ -164,7 +216,7 @@ func (b *codexGatewayBroker) observeQueuedTurn(frame *appServerGatewayFrame) {
 		}
 		return
 	}
-	start := func(item userItem) {
+	start := func(item queuedUserItem) {
 		if item.Type != "userMessage" || item.ClientID == "" {
 			return
 		}

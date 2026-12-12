@@ -43,7 +43,7 @@ func TestTurnMessagePayloadHasOnlyDetailsAndNoContent(t *testing.T) {
 				t.Fatal(err)
 			}
 			aps := decodeAPS(t, message)
-			if aps["category"] != ApprovalDetailsCategory || aps["sound"] != "default" {
+			if aps["category"] != ApprovalDetailsCategory || (aps["sound"] == "default") != (event == failedPushEvent) {
 				t.Fatalf("invalid alert: %v", aps)
 			}
 			// mutable-content 只授权设备上的通知扩展改写文案；标题来自本机 App Group
@@ -54,7 +54,11 @@ func TestTurnMessagePayloadHasOnlyDetailsAndNoContent(t *testing.T) {
 			if aps["thread-id"] != "0123456789ABCDEF" {
 				t.Fatalf("thread-id must stay the hashed session tag: %v", aps)
 			}
-			if got, want := sortedKeys(aps), []string{"alert", "category", "mutable-content", "sound", "thread-id"}; !reflect.DeepEqual(got, want) {
+			want := []string{"alert", "category", "mutable-content", "thread-id"}
+			if event == failedPushEvent {
+				want = []string{"alert", "category", "mutable-content", "sound", "thread-id"}
+			}
+			if got := sortedKeys(aps); !reflect.DeepEqual(got, want) {
 				t.Fatalf("unexpected aps keys: got=%v want=%v", got, want)
 			}
 			alert := aps["alert"].(map[string]any)

@@ -145,7 +145,7 @@ extension ConversationDataFlowTests {
             XCTAssertEqual(store.sessionsByID[threadID]?.pendingUserInput, pending.pendingUserInput)
             XCTAssertNotNil(store.runtimeActivityBySessionID[threadID])
             XCTAssertNil(store.errorMessage)
-            XCTAssertEqual(scheduler.runtimeNotifications.map(\.kind), [.approval])
+            XCTAssertTrue(scheduler.runtimeNotifications.isEmpty)
             XCTAssertTrue(conversation.messages(for: threadID).contains {
                 $0.kind == .warning && $0.content == "Temporary model overload"
             })

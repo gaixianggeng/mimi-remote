@@ -130,3 +130,31 @@ func TestBrokerQueueOverflowReleasesUnforwardedRPCID(t *testing.T) {
 			frame.Method == "thread/queue/add" && frame.ID != nil && string(*frame.ID) == "10"
 	}, time.Second)
 }
+
+func TestBrokerOnlyNotifiesLastQueuedTurnInSameThread(t *testing.T) {
+	b := &codexGatewayBroker{}
+	router := &Router{codexBrokers: map[string]*codexGatewayBroker{"a": b, "b": {}}}
+	trackQueueForTest(t, b, 1, "last")
+	b.observeQueuedResponse(websocket.TextMessage, []byte(`{"id":1,"result":{}}`))
+	var frame appServerGatewayFrame
+	if err := json.Unmarshal([]byte(`{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"first"}}}`), &frame); err != nil {
+		t.Fatal(err)
+	}
+	trackQueueForTest(t, b, 2, "unconfirmed")
+	if !router.hasFollowingTurn(&frame, "thread-1", "first") || router.hasFollowingTurn(&frame, "thread-2", "other") {
+		t.Fatal("queue must suppress only the same thread")
+	}
+	if err := json.Unmarshal([]byte(`{"method":"turn/completed","params":{"threadId":"thread-1","turn":{"id":"second","items":[{"type":"userMessage","clientId":"last"}]}}}`), &frame); err != nil {
+		t.Fatal(err)
+	}
+	if router.hasFollowingTurn(&frame, "thread-1", "second") {
+		t.Fatal("the last turn itself is no longer queued")
+	}
+	if len(b.queuedTurns) != 2 {
+		t.Fatal("notification filtering mutated the broker queue")
+	}
+	router.codexBrokers["b"].activateTurnLocked("thread-1", "next")
+	if !router.hasFollowingTurn(&frame, "thread-1", "second") {
+		t.Fatal("another connection is already running the next turn")
+	}
+}

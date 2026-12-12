@@ -1115,30 +1115,30 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sent you a new reply"
+            "value": "Turn complete"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "发来一条新回复"
+            "value": "本轮已完成"
           }
         }
       }
     },
     "push.message.body.completed.titled": {
-      "comment": "Rendered on-device by the notification service extension from the local title cache; the push service never sees session titles. Used when the notification title already names the session.",
+      "comment": "On-device outcome title. Conversation names stay in the preview body.",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sent you a new reply"
+            "value": "Turn complete"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "发来一条新回复"
+            "value": "本轮已完成"
           }
         }
       }
@@ -1148,30 +1148,30 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Couldn't finish the task"
+            "value": "Turn failed"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "任务没能完成"
+            "value": "本轮执行失败"
           }
         }
       }
     },
     "push.message.body.failed.titled": {
-      "comment": "Rendered on-device by the notification service extension from the local title cache; the push service never sees session titles. Used when the notification title already names the session.",
+      "comment": "On-device outcome title. Conversation names stay in the preview body.",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Couldn't finish the task"
+            "value": "Turn failed"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "任务没能完成"
+            "value": "本轮执行失败"
           }
         }
       }
@@ -1181,30 +1181,30 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The task stopped"
+            "value": "Turn stopped"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "任务已停止"
+            "value": "本轮已停止"
           }
         }
       }
     },
     "push.message.body.interrupted.titled": {
-      "comment": "Rendered on-device by the notification service extension from the local title cache; the push service never sees session titles. Used when the notification title already names the session.",
+      "comment": "On-device outcome title. Conversation names stay in the preview body.",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The task stopped"
+            "value": "Turn stopped"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "任务已停止"
+            "value": "本轮已停止"
           }
         }
       }
@@ -19591,6 +19591,23 @@
         }
       }
     },
+    "ui.live_status_computer_running_auto_sync": {
+      "comment": "Conversation live status while the session is actively running on the computer and auto-syncing in observing mode.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Running on computer · Auto-syncing"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电脑端处理中 · 自动同步"
+          }
+        }
+      }
+    },
     "ui.live_status_disconnected": {
       "comment": "Conversation live status when the connection is lost and running state cannot be confirmed.",
       "localizations": {
@@ -19740,23 +19757,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "正在运行命令…"
-          }
-        }
-      }
-    },
-    "ui.live_status_computer_running_auto_sync": {
-      "comment": "Conversation live status while the session is actively running on the computer and auto-syncing in observing mode.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Running on computer · Auto-syncing"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "电脑端处理中 · 自动同步"
           }
         }
       }
@@ -29589,13 +29589,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Once enabled, the notification service (%@) sends reminders to this device through Apple. Your allow or deny decision goes directly to your computer, without passing through the notification service."
+            "value": "The notification service (%@) sends results to this device through Apple. It does not receive conversation content."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "开启后，提醒服务（%@）会通过 Apple 向这台设备发送通知。你选择的允许或拒绝会直接发回自己的电脑，不经过提醒服务。"
+            "value": "通知服务（%@）通过 Apple 将会话结束通知发送到这台设备，不接收对话正文。"
           }
         }
       }
@@ -29685,6 +29685,22 @@
         }
       }
     },
+    "ui.push_denied_feedback": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notifications are off. You can still view results in the app."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "系统通知未开启，仍可在 App 内查看结果。"
+          }
+        }
+      }
+    },
     "ui.push_disable_incomplete": {
       "localizations": {
         "en": {
@@ -29707,13 +29723,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "For new replies and task failures, tap the notification to open the task. For commands and file changes, verify your identity to allow or deny them. Handle other requests in the app."
+            "value": "Tap a result to open the conversation."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "新回复和任务失败：点按通知查看任务。命令执行和文件修改：验证身份后可允许或拒绝。其他请求请打开 App 处理。"
+            "value": "点按结束通知可查看对应会话。"
           }
         }
       }
@@ -29741,13 +29757,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The reminder’s expiry time. Expired approvals cannot be approved; reply notifications only open the task."
+            "value": "When the notification link expires."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "提醒的有效期。审批过期后不能再批准；回复通知仅用于打开任务。"
+            "value": "通知链接的有效期。"
           }
         }
       }
@@ -29758,13 +29774,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The message type, such as approval needed, a new reply, or a failed task."
+            "value": "The outcome of the turn, such as completion, failure, or interruption."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "消息类型，例如需要确认、有新回复或任务失败。"
+            "value": "本轮结果类型，包括完成、失败或中断。"
           }
         }
       }
@@ -29843,13 +29859,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Anonymous identifiers for the device, computer, task, and approval: used to distinguish reminders, without computer names or task titles."
+            "value": "Anonymous identifiers for this device, computer, conversation and notification."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "设备、电脑、任务和审批的匿名编号：用来区分提醒，不包含电脑名或任务标题。"
+            "value": "设备、电脑、会话和通知的匿名编号，不含电脑名或会话标题。"
           }
         }
       }
@@ -29884,6 +29900,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "不会发送给提醒服务的内容"
+          }
+        }
+      }
+    },
+    "ui.push_enable_system": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enable Notifications"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "开启通知"
+          }
+        }
+      }
+    },
+    "ui.push_enabled_feedback": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn notifications are on."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已开启会话结束通知。"
           }
         }
       }
@@ -29927,13 +29975,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Get notified about approvals, requests for your input, completed AI replies, and task failures, even when the app is in the background or your device is locked."
+            "value": "One notification when a turn completes, fails, or stops. Only failures play a sound. Questions and approvals stay in the conversation. Scheduled reminders are separate."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "审批、需要你补充信息、AI 回复完成或任务失败时发送提醒。App 在后台或设备锁屏时也能收到。"
+            "value": "每轮完成、失败或停止时只提醒一次，仅失败时有提示音。审批和提问留在会话里，手动设置的定时提醒不受影响。"
           }
         }
       }
@@ -29983,7 +30031,39 @@
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "接收通知的电脑"
+            "value": "通知来源"
+          }
+        }
+      }
+    },
+    "ui.push_offer_body": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mimi sends one notification when the turn ends. Check this conversation for questions and approvals."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这一轮结束时只提醒一次。审批和提问请回到会话查看。"
+          }
+        }
+      }
+    },
+    "ui.push_offer_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Get notified when this turn ends"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "离开后也能收到结果"
           }
         }
       }
@@ -30000,6 +30080,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "前往系统设置"
+          }
+        }
+      }
+    },
+    "ui.push_permission_required": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Waiting for permission"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "等待系统授权"
           }
         }
       }
@@ -30111,13 +30207,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Notifications from the previous computer will stop, and this computer will start receiving them."
+            "value": "Only the selected computer will send turn notifications."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "旧电脑上的消息提醒会失效，这台电脑将开始接收提醒。"
+            "value": "切换后，只接收来自这台电脑的会话结束通知。"
           }
         }
       }
@@ -30161,13 +30257,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Receive message notifications"
+            "value": "Notify Me When a Turn Ends"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "接收消息通知"
+            "value": "会话结束时通知我"
           }
         }
       }
@@ -30239,19 +30335,35 @@
         }
       }
     },
+    "ui.push_retry_open": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry Opening"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重试打开"
+          }
+        }
+      }
+    },
     "ui.push_route_connection_not_restored": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The connection to your computer isn't restored yet. Try the notification again in a moment."
+            "value": "Couldn’t reconnect to the computer. Try opening the conversation again."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "与电脑的连接尚未恢复，请稍后再点开通知。"
+            "value": "暂时连不上电脑，请稍后重试打开会话。"
           }
         }
       }
@@ -30286,6 +30398,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "只包含阶段、结果、原因和脱敏标识，不含会话内容。"
+          }
+        }
+      }
+    },
+    "ui.push_setup_incomplete": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Not set up yet. Try again in Settings → Notifications."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通知尚未开启，请在“设置 → 消息通知”中重试。"
           }
         }
       }
@@ -30488,6 +30616,22 @@
         }
       }
     },
+    "ui.push_turn_off": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn Off Task Notifications"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭任务通知"
+          }
+        }
+      }
+    },
     "ui.push_turn_off_previous_binding": {
       "comment": "Secondary action that turns off notifications bound to an unreachable previous computer by revoking its ticket, without binding this computer.",
       "localizations": {
@@ -30501,6 +30645,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "仅关闭旧电脑的消息提醒"
+          }
+        }
+      }
+    },
+    "ui.push_update_host": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Update Mimi on your computer to receive results only."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请更新电脑上的 Mimi，以便只接收会话结束通知。"
           }
         }
       }
@@ -48514,23 +48674,6 @@
         }
       }
     },
-    "ui.voice_transcription_failed_please_try_again_later": {
-      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Voice transcription failed, please try again later."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "语音转写失败，请稍后重试"
-          }
-        }
-      }
-    },
     "ui.voice_transcription_codex_login_missing": {
       "comment": "Shown when voice transcription cannot find the Codex sign-in on the paired computer. The computer may provide either a terminal command or another sign-in route.",
       "localizations": {
@@ -48561,6 +48704,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "请在电脑上使用 ChatGPT 账号重新登录 Codex 后重试。"
+          }
+        }
+      }
+    },
+    "ui.voice_transcription_failed_please_try_again_later": {
+      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voice transcription failed, please try again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "语音转写失败，请稍后重试"
           }
         }
       }

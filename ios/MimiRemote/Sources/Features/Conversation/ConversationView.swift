@@ -1,7 +1,18 @@
 import SwiftUI
 import UIKit
 
+struct TaskNotificationOffer {
+    let enable: @MainActor () -> Void
+}
+
+extension EnvironmentValues {
+    @Entry var taskNotificationOffer: TaskNotificationOffer? = nil
+}
+
 struct ConversationView: View {
+    @Environment(\.taskNotificationOffer) private var taskNotificationOffer
+    @State private var notificationOfferSession: SessionID?
+    @AppStorage("messageNotifications.offerShown.v1") private var notificationOfferShown = false
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -62,9 +73,7 @@ struct ConversationView: View {
                 safeAreaInsets: proxy.safeAreaInsets
             )
             let composerWidth = min(layout.composerAvailableWidth, layout.composerMaxWidth)
-            let hasTopStatusStrip = model.errorPresentation != nil
-                || model.historySavingsNotice != nil
-                || model.quotaNotice != nil
+            let hasTopStatusStrip = hasStatusNotice(model) || notificationOfferSession != nil
             // 将详情容器扣除顶部状态条后的实测可用高度传给输入区，由输入区再扣除自身实测高度计算审批卡限高。
             let phoneAvailableDetailHeight: CGFloat? = phoneKeyboardVisible == nil
                 ? nil
@@ -166,6 +175,18 @@ struct ConversationView: View {
                 .inAppNoticeComposerAnchor(isActive: phoneKeyboardVisible != nil && isPhoneDetailActive)
             }
             .background(tokens.conversationCanvasBackground.ignoresSafeArea())
+            .task(id: eligibleNotificationOffer(model)) {
+                notificationOfferSession = nil
+                guard let id = eligibleNotificationOffer(model), !notificationOfferShown else { return }
+                // 跳过瞬间完成的任务，避免首发草稿替换和短暂切换会话时闪现。
+                do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                guard !Task.isCancelled, !notificationOfferShown else { return }
+                notificationOfferShown = true
+                notificationOfferSession = id
+                guard !UIAccessibility.isVoiceOverRunning else { return }
+                do { try await Task.sleep(for: .seconds(12)) } catch { return }
+                dismissNotificationOffer()
+            }
             .task(id: isPhoneDetailActive ? sessionStore.selectedSession?.id : nil) {
                 guard isPhoneDetailActive else { return }
                 await sessionStore.warmSelectedClaudeAuthentication()
@@ -226,11 +247,23 @@ struct ConversationView: View {
         return false
     }
 
+    private func dismissNotificationOffer() {
+        notificationOfferSession = nil
+    }
+
+    private func hasStatusNotice(_ model: ConversationScreenModel) -> Bool {
+        model.errorPresentation != nil || model.historySavingsNotice != nil || model.quotaNotice != nil
+    }
+
+    private func eligibleNotificationOffer(_ model: ConversationScreenModel) -> SessionID? {
+        guard isPhoneDetailActive, taskNotificationOffer != nil, !hasStatusNotice(model),
+              let session = sessionStore.selectedSession, session.activityState.isRunning else { return nil }
+        return session.id
+    }
+
     @ViewBuilder
     private func topStatusStrip(model: ConversationScreenModel, layout: ConversationLayout) -> some View {
-        if model.errorPresentation != nil
-            || model.historySavingsNotice != nil
-            || model.quotaNotice != nil {
+        if hasStatusNotice(model) || notificationOfferSession != nil {
             statusStripContainer(model: model)
                 // 卡片里有「加载完整内容」「重新连接」等按钮，一次性提示落在它下方（#738）。
                 .inAppNoticeProtectedRegion()
@@ -242,6 +275,24 @@ struct ConversationView: View {
 
     private func statusStripContainer(model: ConversationScreenModel) -> some View {
         VStack(spacing: 8) {
+            if let id = notificationOfferSession, id == eligibleNotificationOffer(model),
+               let taskNotificationOffer {
+                InlineNoticeCard(
+                    tone: .neutral, systemImage: "bell",
+                    title: L10n.text("ui.push_offer_title"),
+                    subtitle: L10n.text("ui.push_offer_body"),
+                    onClose: dismissNotificationOffer,
+                    closeAccessibilityIdentifier: "conversation.notificationOffer.close"
+                ) {
+                    Button(L10n.text("ui.push_enable_system")) {
+                        dismissNotificationOffer()
+                        taskNotificationOffer.enable()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+                .accessibilityIdentifier("conversation.notificationOffer")
+            }
             if let notice = model.historySavingsNotice {
                 historySavingsBanner(notice)
             }
