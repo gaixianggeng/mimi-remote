@@ -123,6 +123,12 @@ func (r *Router) harnessNativeRPCHandler(w http.ResponseWriter, req *http.Reques
 	}
 
 	ctx := req.Context()
+	if parsed.Member != nil {
+		// One budget includes authentication, credential renewal and both proofs.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, memberReadTimeout)
+		defer cancel()
+	}
 	upstream, err := r.harnessNativeUpstreamFor(ctx)
 	if err != nil {
 		writeHarnessNativeFailure(w, err)

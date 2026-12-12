@@ -11,10 +11,10 @@ extension SessionStore {
             self.appStore.activeRuntimeBundle?.harness?.revokeHostInteractions(for: members)
             self.refreshHarnessAttention()
         }
-        contextStore.onHarnessMembers = { [weak self] parent, members in
+        contextStore.onHarnessMembers = { [weak self] roster in
             guard let self else { return }
             self.appStore.memberIndex.replaceHarness(
-                parent: parent, rows: members,
+                roster,
                 requests: self.appStore.activeRuntimeBundle?.harness?.hostPendingInteractions() ?? []
             )
         }

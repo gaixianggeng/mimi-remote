@@ -655,6 +655,8 @@ extension TurnProgressTests {
                                        bundle: ObjectIdentifier(store))
         let other = HarnessMemberOwner(host: .init(profileID: "one", installationID: "one", generation: 2),
                                        bundle: ObjectIdentifier(store))
+        var publications: [[SessionID: [SessionContextSubagent]]] = []
+        store.onHarnessMembers = { publications.append($0) }
         let child = Fact.Child(id: "member", created: 100, label: "Reviewer", local: true, mode: "one-shot")
         let address = HarnessMemberAddress(parent: "parent", child: "member", mode: "one-shot", created: 100)
         send([.init(seq: 1, turn: "t", payload: .catalog(child))], to: store)
@@ -662,7 +664,12 @@ extension TurnProgressTests {
         store.replaceHarnessDirectory(try harnessRows(), workspace: "w", owner: owner)
         XCTAssertTrue(store.permitsMemberRead(address, owner: owner))
         XCTAssertFalse(store.permitsMemberRead(address, owner: other))
-        store.replaceHarnessDirectory(try harnessRows(), workspace: "w", owner: other)
+        let rows = try harnessRows()
+        for _ in 0..<100 { store.replaceHarnessDirectory(rows, workspace: "w", owner: owner) }
+        XCTAssertEqual(publications.count, 1)
+        store.replaceHarnessDirectory(rows, workspace: "w", owner: other)
+        XCTAssertEqual(publications.count, 2)
+        XCTAssertEqual(publications.last?["parent"]?.map(\.id), ["member"])
         XCTAssertFalse(store.permitsMemberRead(address, owner: owner))
         XCTAssertTrue(store.permitsMemberRead(address, owner: other))
         let new = Fact.Child(id: "member", created: 101, label: "Reviewer", local: true, mode: "one-shot")
@@ -670,6 +677,48 @@ extension TurnProgressTests {
         XCTAssertFalse(store.permitsMemberRead(address, owner: other))
         store.clearHarnessAccess()
         XCTAssertNil(store.context(for: scope.sessionID)?.subagents.first?.harnessAddress)
+    }
+
+    func testDeepSeekMultiParentDirectoryRefreshPublishesOneBatchPerBundle() throws {
+        let store = store()
+        let first = HarnessMemberOwner(host: .init(profileID: "one", installationID: "one", generation: 1),
+                                       bundle: ObjectIdentifier(store))
+        let second = HarnessMemberOwner(host: first.host, bundle: ObjectIdentifier(self))
+        var sessions: [HarnessJSONValue] = []
+        for i in 0..<33 {
+            let parent = "p-\(i)"
+            let member = "m-\(i)"
+            sessions.append(.object(["sessionId": .string(parent), "cwd": .string("/workspace")]))
+            sessions.append(.object(["sessionId": .string(member), "parentSessionId": .string(parent),
+                                     "running": .bool(true), "cwd": .string("/workspace")]))
+            var state = SessionContextSnapshot(sessionID: parent)
+            state.harnessFacts = [.init(seq: 1, turn: "t", payload: .catalog(.init(
+                id: member, created: 100, label: "Reviewer", local: true
+            )))]
+            store.upsert(state, fallbackSessionID: nil)
+        }
+        let rows = try HarnessSessionDirectoryDecoding.sessionsPage(
+            from: .object(["items": .array(sessions)]), runtimeProvider: "deepseek", workspace: nil
+        ).sessions
+        let index = MemberAttentionIndex()
+        var batches: [Int] = []
+        store.onHarnessMembers = { updates in
+            batches.append(updates.count)
+            index.replaceHarness(updates)
+        }
+        var revocations: [Int] = []
+        store.onHarnessRevocation = { _, removed in revocations.append(removed.count) }
+        store.replaceHarnessDirectory(rows, workspace: "w", owner: first)
+        XCTAssertEqual(index.groups.values.count, 33)
+        for _ in 0..<100 { store.replaceHarnessDirectory(rows, workspace: "w", owner: first) }
+        XCTAssertEqual(batches, [33])
+        index.clear()
+        store.replaceHarnessDirectory(rows, workspace: "w", owner: second)
+        XCTAssertEqual(index.groups.values.count, 33)
+        store.replaceHarnessDirectory([], workspace: "w", owner: second)
+        XCTAssertTrue(index.groups.values.isEmpty)
+        XCTAssertEqual(batches, [33, 33, 33])
+        XCTAssertEqual(revocations, [33])
     }
 
     func testDeepSeekDirectoryIntersectionRevocationAndReusedWorker() throws {
@@ -995,13 +1044,13 @@ extension TurnProgressTests {
         XCTAssertNil(index.slot(for: session))
         var row = SessionContextSubagent(id: "member", parentThreadID: "parent", status: "running")
         row.harnessMember = true
-        index.replaceHarness(parent: "parent", rows: [row])
+        index.replaceHarness(["parent": [row]])
         index.refreshHarness([question, question])
         let slot = try XCTUnwrap(index.slot(for: session))
         XCTAssertEqual(slot.value.queue.questions, 1)
-        index.replaceHarness(parent: "parent", rows: [row], requests: [question])
+        index.replaceHarness(["parent": [row]], requests: [question])
         XCTAssertTrue(slot === index.slot(for: session))
-        index.replaceHarness(parent: "parent", rows: [])
+        index.replaceHarness(["parent": []])
         index.refreshHarness([question])
         XCTAssertNil(index.slot(for: session))
         XCTAssertNil(slot.value.group)
@@ -1036,8 +1085,8 @@ extension TurnProgressTests {
         let session = attentionSession("deepseek")
         let rows = try harnessRows(running: true)
         var revoked: Set<String> = []
-        store.onHarnessMembers = { parent, members in
-            index.replaceHarness(parent: parent, rows: members, requests: interactions.pendingInteractions)
+        store.onHarnessMembers = { roster in
+            index.replaceHarness(roster, requests: interactions.pendingInteractions)
         }
         store.onHarnessRevocation = { _, members in
             revoked.formUnion(members)

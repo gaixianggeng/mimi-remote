@@ -159,19 +159,22 @@ final class MemberAttentionIndex {
     // Only members present in *both* the native catalog and the authorized
     // directory reach this entry point. A removal revokes the mapping too.
     func replaceHarness(
-        parent: SessionID, rows: [SessionContextSubagent],
+        _ roster: [SessionID: [SessionContextSubagent]],
         requests: [HarnessInteractionStore.PendingInteraction] = []
     ) {
-        let key = MemberIndexKey(runtime: "deepseek", parent: parent)
-        harnessParents = harnessParents.filter { $0.value != parent }
-        var running: Set<String> = []
-        for row in rows where row.harnessMember && row.parentThreadID == parent && row.id != parent {
-            harnessParents[row.id] = parent
-            if SubagentProductStatus.resolve(status: row.status) == .running { running.insert(row.id) }
+        guard !roster.isEmpty else { return }
+        harnessParents = harnessParents.filter { roster[$0.value] == nil }
+        for (parent, rows) in roster {
+            let key = MemberIndexKey(runtime: "deepseek", parent: parent)
+            var running: Set<String> = []
+            for row in rows where row.harnessMember && row.parentThreadID == parent && row.id != parent {
+                harnessParents[row.id] = parent
+                if SubagentProductStatus.resolve(status: row.status) == .running { running.insert(row.id) }
+            }
+            active[key] = running.isEmpty ? nil : running
         }
-        active[key] = running.isEmpty ? nil : running
         refreshHarness(requests)
-        publish(key)
+        for parent in roster.keys { publish(MemberIndexKey(runtime: "deepseek", parent: parent)) }
     }
 
     func refreshHarness(_ requests: [HarnessInteractionStore.PendingInteraction]) {

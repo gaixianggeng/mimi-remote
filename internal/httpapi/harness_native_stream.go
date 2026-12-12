@@ -79,10 +79,11 @@ type harnessNativeWSStream struct {
 	endpoint string
 	upstream *harnessclient.Stream
 	// sessionID 仅对 session/follow 有意义，用于首帧归属对照。
-	sessionID    string
-	member       *memberProof
-	memberCursor int64
-	cancelMember context.CancelFunc
+	sessionID      string
+	member         *memberProof
+	memberCursor   int64
+	memberDeadline time.Time
+	cancelMember   context.CancelFunc
 
 	// sessionSlot 表示这条订阅占用了一个全局会话名额（只有 session/follow 会占）。
 	// slotReleased 是归还幂等位；两者都由 harnessNativeStreamConn.mu 保护。
@@ -383,35 +384,55 @@ func (c *harnessNativeStreamConn) handleOpen(ctx context.Context, frame harnessN
 		}
 	}()
 
-	args, sessionID, err := c.router.harnessNativeAuthorizeStreamOpen(ctx, endpoint, frame.Payload)
+	args, sessionID, err := harnessNativeStreamOpenArgs(endpoint, frame.Payload)
 	if err != nil {
 		c.writeStreamError(streamID, harnessNativeRemoteErrorFrom(err))
 		return
 	}
 
-	client, err := c.router.harnessNativeClientFor(ctx)
+	openCtx := ctx
+	open, isMember := args.(memberOpen)
+	var deadline time.Time
+	if isMember {
+		deadline = time.Now().Add(memberReadTimeout)
+		var cancel context.CancelFunc
+		openCtx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	client, err := c.router.harnessNativeClientFor(openCtx)
 	if err != nil {
 		c.writeStreamError(streamID, harnessNativeRemoteErrorFrom(err))
 		return
 	}
 	var member *memberProof
-	if open, ok := args.(memberOpen); ok {
-		member = &open.proof
+	if isMember {
+		proof, authErr := c.router.authorizeMember(openCtx, client, open.address, open.created, nil, 0)
+		if authErr != nil {
+			c.writeStreamError(streamID, harnessNativeRemoteErrorFrom(authErr))
+			return
+		}
+		member = &proof
 		args = open.args
+	} else if endpoint == harnessclient.MethodSessionFollow {
+		if err := c.router.harnessNativeAuthorizeSession(openCtx, client, sessionID, nil); err != nil {
+			c.writeStreamError(streamID, harnessNativeRemoteErrorFrom(err))
+			return
+		}
 	}
-	upstream, err := client.OpenStream(ctx, endpoint, args)
+	upstream, err := client.OpenStream(openCtx, endpoint, args)
 	if err != nil {
 		c.writeStreamError(streamID, harnessNativeWSError("gateway/service-unavailable", "无法建立 Harness 订阅，请在电脑运行 agentd doctor"))
 		return
 	}
 
 	stream := &harnessNativeWSStream{
-		streamID:    streamID,
-		endpoint:    endpoint,
-		upstream:    upstream,
-		sessionID:   sessionID,
-		sessionSlot: sessionSlot,
-		member:      member,
+		streamID:       streamID,
+		endpoint:       endpoint,
+		upstream:       upstream,
+		sessionID:      sessionID,
+		sessionSlot:    sessionSlot,
+		member:         member,
+		memberDeadline: deadline,
 	}
 	if member != nil {
 		ctx, stream.cancelMember = context.WithCancel(ctx)
@@ -446,6 +467,9 @@ func (c *harnessNativeStreamConn) relay(ctx context.Context, client *harnessclie
 	awaitingSnapshot := stream.endpoint == harnessclient.MethodSessionFollow
 	var refresh <-chan time.Time
 	if stream.member != nil {
+		if !c.openMemberSnapshot(ctx, client, stream) {
+			return
+		}
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		refresh = ticker.C
@@ -467,10 +491,9 @@ func (c *harnessNativeStreamConn) relay(ctx context.Context, client *harnessclie
 				return
 			}
 			if stream.member != nil {
-				if !c.forwardMemberBatch(ctx, client, stream, frame, awaitingSnapshot) {
+				if !c.forwardMemberBatch(ctx, client, stream, frame, false) {
 					return
 				}
-				awaitingSnapshot = false
 				continue
 			}
 			if !c.forwardFrame(ctx, client, stream, frame, awaitingSnapshot) {
@@ -1045,20 +1068,9 @@ func harnessNativeRemoteErrorFrom(err error) *harnessclient.RemoteError {
 	return harnessNativeWSError("gateway/service-unavailable", "无法连接 Harness 服务，请在电脑运行 agentd doctor")
 }
 
-// harnessNativeAuthorizeStreamOpen 校验一次订阅声明，并给出要透传给上游的 args。
-//
-// 返回的 args 是**逐字**透传的形参对象（follow 用 request，$events 用空对象），
-// 中继不在这里改写它——改写就会偏离冻结的 wire 形状。
-func (r *Router) harnessNativeAuthorizeStreamOpen(
-	ctx context.Context,
-	endpoint string,
-	payload json.RawMessage,
-) (any, string, error) {
-	client, err := r.harnessNativeClientFor(ctx)
-	if err != nil {
-		return nil, "", err
-	}
-
+// Parse before authentication so handleOpen can bound the entire member
+// handshake and use the same authenticated client for proof and subscription.
+func harnessNativeStreamOpenArgs(endpoint string, payload json.RawMessage) (any, string, error) {
 	switch endpoint {
 	case harnessclient.EndpointEvents, harnessNativeEndpointSessionControl:
 		// 零参数订阅：上游按描述符逐字校验，多一个键就 arguments-invalid。
@@ -1093,12 +1105,8 @@ func (r *Router) harnessNativeAuthorizeStreamOpen(
 			if request.AssistantStream != nil || request.MaxMessages == nil || !request.Address.member(request.MemberCreatedAt, *request.MaxMessages) {
 				return nil, "", harnessNativeReject(http.StatusBadRequest, "子会话只允许按需只读订阅")
 			}
-			proof, err := r.authorizeMember(ctx, client, request.Address, *request.MemberCreatedAt, nil, 0)
-			if err != nil {
-				return nil, "", err
-			}
 			forward := map[string]any{"request": map[string]any{"address": request.Address, "maxMessages": *request.MaxMessages}}
-			return memberOpen{proof: proof, args: forward}, request.Address.Child, nil
+			return memberOpen{address: request.Address, created: *request.MemberCreatedAt, args: forward}, request.Address.Child, nil
 		}
 		if !request.Address.ordinary() || request.MemberCreatedAt != nil {
 			return nil, "", memberDenied()
@@ -1110,9 +1118,6 @@ func (r *Router) harnessNativeAuthorizeStreamOpen(
 		if kind := strings.TrimSpace(request.Address.Kind); kind != "session" {
 
 			return nil, "", harnessNativeReject(http.StatusBadRequest, "不支持此订阅目标")
-		}
-		if err := r.harnessNativeAuthorizeSession(ctx, client, sessionID, nil); err != nil {
-			return nil, "", err
 		}
 		forward := map[string]any{
 			"address": map[string]any{"kind": "session", "sessionId": sessionID},

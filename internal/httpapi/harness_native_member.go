@@ -250,8 +250,6 @@ func (p memberProof) window(raw json.RawMessage, opening bool, through, before i
 }
 
 func (r *Router) memberPage(ctx context.Context, up harnessNativeRPCUpstream, parsed harnessNativeParsedArgs, scope *gatewayScope) (json.RawMessage, error) {
-	ctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	defer cancel()
 	req := parsed.Member.Request
 	proof, err := r.authorizeMember(ctx, up, req.Address, *req.MemberCreatedAt, scope, *req.ThroughSeq)
 	if err != nil || req.BeforeSeq <= proof.Floor+1 || req.BeforeSeq > *req.ThroughSeq {
@@ -266,15 +264,36 @@ func (r *Router) memberPage(ctx context.Context, up harnessNativeRPCUpstream, pa
 		return nil, memberDenied()
 	}
 	fresh, err := r.authorizeMember(ctx, up, req.Address, *req.MemberCreatedAt, scope, *req.ThroughSeq)
-	if err != nil || fresh != proof {
+	if err != nil || fresh != proof || ctx.Err() != nil {
 		return nil, memberDenied()
 	}
 	return page, nil
 }
 
+const memberReadTimeout = 12 * time.Second
+
 type memberOpen struct {
-	proof memberProof
-	args  any
+	address harnessNativeReadAddress
+	created int64
+	args    any
+}
+
+// Heartbeats prove transport health, not that a snapshot will ever arrive.
+// This context covers only opening. Live events keep the lease's lifetime.
+func (c *harnessNativeStreamConn) openMemberSnapshot(ctx context.Context, up harnessNativeRPCUpstream, stream *harnessNativeWSStream) bool {
+	opening, cancel := context.WithDeadline(ctx, stream.memberDeadline)
+	defer cancel()
+	select {
+	case frame, ok := <-stream.upstream.Frames():
+		if ok && opening.Err() == nil {
+			return c.forwardMemberBatch(opening, up, stream, frame, true)
+		}
+	case <-opening.Done():
+	}
+	if ctx.Err() == nil {
+		c.writeBoundStreamError(stream, harnessNativeWSError("gateway/service-unavailable", "未收到子会话快照，请重新连接"))
+	}
+	return false
 }
 
 func memberStreamFailure() *harnessclient.RemoteError {
@@ -286,28 +305,46 @@ func memberStreamFailure() *harnessclient.RemoteError {
 func (c *harnessNativeStreamConn) memberStillVisible(ctx context.Context, up harnessNativeRPCUpstream, stream *harnessNativeWSStream) bool {
 	p := stream.member
 	fresh, err := c.router.authorizeMember(ctx, up, p.Address, p.Created, nil, stream.memberCursor)
-	if err != nil || fresh != *p {
+	if err != nil || fresh != *p || ctx.Err() != nil {
 		c.writeBoundStreamError(stream, memberStreamFailure())
 		return false
 	}
 	return true
 }
 
-// Drain only frames already buffered. One authorization covers at most 32
-// consecutive durable events, never a future event or another subscription.
-func (c *harnessNativeStreamConn) forwardMemberBatch(ctx context.Context, up harnessNativeRPCUpstream, stream *harnessNativeWSStream, first harnessclient.StreamValue, opening bool) bool {
-	frames := stream.upstream.Frames()
-	n := min(1+len(frames), 32)
-	if opening {
-		n = 1
-	}
-	values := make([]json.RawMessage, 0, n)
-	for i := 0; i < n; i++ {
-		frame := first
-		if i > 0 {
-			frame = <-frames
+// Group short bursts on a single lease. Revalidate after collecting, never
+// reuse proof for a later frame. An isolated update waits at most 8 ms.
+func collectMemberFrames(ctx context.Context, first harnessclient.StreamValue, frames <-chan harnessclient.StreamValue) []harnessclient.StreamValue {
+	batch := []harnessclient.StreamValue{first}
+	window := time.NewTimer(8 * time.Millisecond)
+	defer window.Stop()
+	for len(batch) < 32 {
+		select {
+		case frame, ok := <-frames:
+			if !ok {
+				return batch
+			}
+			batch = append(batch, frame)
+		case <-window.C:
+			return batch
+		case <-ctx.Done():
+			return nil
 		}
-		raw := stream.projectMemberFrame(frame, opening && i == 0)
+	}
+	return batch
+}
+
+func (c *harnessNativeStreamConn) forwardMemberBatch(ctx context.Context, up harnessNativeRPCUpstream, stream *harnessNativeWSStream, first harnessclient.StreamValue, opening bool) bool {
+	batch := []harnessclient.StreamValue{first}
+	if !opening {
+		batch = collectMemberFrames(ctx, first, stream.upstream.Frames())
+		if len(batch) == 0 {
+			return false
+		}
+	}
+	values := make([]json.RawMessage, 0, len(batch))
+	for _, frame := range batch {
+		raw := stream.projectMemberFrame(frame, opening)
 		if raw == nil {
 			c.writeBoundStreamError(stream, memberStreamFailure())
 			return false

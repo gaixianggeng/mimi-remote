@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/gaixianggeng/mimi-remote/internal/harnessclient"
 	"github.com/gorilla/websocket"
@@ -300,4 +302,95 @@ func TestHarnessNativeMemberFollow(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHarnessNativeMemberPageDeadlineIncludesAuthentication(t *testing.T) {
+	r, _, _ := harnessNativeFixture(t, &harnessNativeSpy{})
+	var handshake context.Context
+	r.harnessNativeUpstream = func(ctx context.Context) (harnessNativeRPCUpstream, error) {
+		handshake = ctx
+		return nil, memberDenied()
+	}
+	start := time.Now()
+	rec := callHarnessNativeRPC(t, r, memberRPCJSON, nil)
+	if rec.Code != http.StatusForbidden || handshake == nil {
+		t.Fatal("member handshake was not attempted")
+	}
+	deadline, ok := handshake.Deadline()
+	if !ok || deadline.Before(start.Add(memberReadTimeout)) || deadline.After(time.Now().Add(memberReadTimeout)) || handshake.Err() == nil {
+		t.Fatal("member handshake is not covered by the page deadline")
+	}
+	handshake = nil
+	callHarnessNativeRPC(t, r, `{"rpcId":"r","method":"session/list","args":{}}`, nil)
+	if handshake == nil {
+		t.Fatal("missing ordinary handshake")
+	}
+	if _, ok := handshake.Deadline(); ok {
+		t.Fatal("ordinary session inherited member timeout")
+	}
+}
+
+func TestHarnessNativeMemberSilentSnapshotUsesRemainingBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// An open carrier with no business frames must not extend the deadline.
+		// The detached connection also exercises suppression of late errors.
+		c := &harnessNativeStreamConn{}
+		lease := &harnessNativeWSStream{
+			memberDeadline: time.Now().Add(memberReadTimeout),
+			upstream:       &harnessclient.Stream{},
+		}
+		time.Sleep(9 * time.Second)
+		if c.openMemberSnapshot(t.Context(), nil, lease) {
+			t.Fatal("silent member snapshot accepted")
+		}
+		if !time.Now().Equal(lease.memberDeadline) || t.Context().Err() != nil {
+			t.Fatal("waiting for the snapshot reset the budget or cancelled the parent")
+		}
+	})
+}
+
+func TestHarnessNativeMemberBurstsBoundedAndOrdered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		frames := make(chan harnessclient.StreamValue, 100)
+		event := func(index int) harnessclient.StreamValue {
+			return harnessclient.StreamValue{Raw: json.RawMessage(fmt.Sprint(index))}
+		}
+		start := time.Now()
+		go func() {
+			for i := 1; i <= 4; i++ {
+				time.Sleep(time.Millisecond)
+				frames <- event(i)
+			}
+		}()
+		batch := collectMemberFrames(t.Context(), event(0), frames)
+		if len(batch) != 5 || time.Since(start) != 8*time.Millisecond {
+			t.Fatalf("burst size %d, wait %s", len(batch), time.Since(start))
+		}
+		for i := 0; i < 100; i++ {
+			frames <- event(i)
+		}
+		close(frames)
+		received, batches := 0, 0
+		for first := range frames {
+			group := collectMemberFrames(t.Context(), first, frames)
+			if len(group) > 32 {
+				t.Fatal("member authorization batch overflow")
+			}
+			batches++
+			for _, value := range group {
+				if string(value.Raw) != fmt.Sprint(received) {
+					t.Fatal("member order changed")
+				}
+				received++
+			}
+		}
+		if received != 100 || batches != 4 {
+			t.Fatalf("got %d frames in %d batches", received, batches)
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if collectMemberFrames(ctx, event(100), nil) != nil {
+			t.Fatal("retired lease retained events")
+		}
+	})
 }
