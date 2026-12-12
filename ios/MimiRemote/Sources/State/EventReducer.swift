@@ -137,7 +137,9 @@ actor EventReducer {
                 var delta = SessionContextSnapshot(sessionID: metadata.sessionID ?? fallbackSessionID)
                 delta.progressChanges = [.init(
                     turnID: turn, plan: plan, revision: metadata.revision,
-                    sequence: metadata.seq, detached: metadata.turnID == nil
+                    sequence: metadata.seq,
+                    timestamp: metadata.createdAt ?? (message.isTimestampFallback ? nil : message.createdAt),
+                    detached: metadata.turnID == nil
                 )]
                 output.contextUpdates.append((delta, fallbackSessionID))
             } else {
