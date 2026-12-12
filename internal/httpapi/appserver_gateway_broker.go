@@ -707,6 +707,10 @@ func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte
 
 	if decision.policyErr != nil {
 		policyErr := decision.policyErr
+		if policyErr.resetConnection {
+			b.close("ambiguous_server_request")
+			return true
+		}
 		targetGen := decision.targetSinkGen
 		if targetGen == 0 {
 			targetGen = policyErr.targetSinkGen
@@ -888,7 +892,7 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 		b.retireActiveTurnsLocked(threadID, turnID)
 		pruned := b.prunePendingLocked()
 		// 单一回合结束后，新回合的审批仍可能在等待。
-		if b.threadHasActiveTurnLocked(threadID) {
+		if b.threadHasActiveTurnLocked(threadID) || b.hasPendingForThreadLocked(threadID) {
 			for _, requestID := range pruned {
 				b.router.resolveApprovalNotifications("codex", b.key, requestID)
 			}
@@ -1122,30 +1126,18 @@ func (r *Router) runCodexGatewayBrokerClient(
 	monitor.finish(reason)
 }
 
-// resolvedServerRequestIDs 取出 serverRequest/resolved 指向的请求 id。
-// 上游在不同版本里用过几种字段名，这里全部接受但只保留能解析出的那些。
+// Explicit RPC identity wins over the display alias used by legacy notifications.
 func resolvedServerRequestIDs(params json.RawMessage) []string {
+	if keys := gatewayResolutionRequestKeys(params); len(keys) > 0 {
+		return keys
+	}
 	var body struct {
-		RequestID  json.RawMessage `json:"requestId"`
-		RequestID2 json.RawMessage `json:"request_id"`
-		ID         json.RawMessage `json:"id"`
 		ApprovalID json.RawMessage `json:"approvalId"`
 	}
-	if json.Unmarshal(params, &body) != nil {
-		return nil
-	}
-	seen := map[string]struct{}{}
-	ids := []string{}
-	for _, raw := range []json.RawMessage{body.RequestID, body.RequestID2, body.ID, body.ApprovalID} {
-		key := gatewayRequestIDKey(rawMessagePointer(raw))
-		if key == "" {
-			continue
+	if json.Unmarshal(params, &body) == nil {
+		if key := gatewayRequestIDKey(rawMessagePointer(body.ApprovalID)); key != "" {
+			return []string{key}
 		}
-		if _, duplicate := seen[key]; duplicate {
-			continue
-		}
-		seen[key] = struct{}{}
-		ids = append(ids, key)
 	}
-	return ids
+	return nil
 }
