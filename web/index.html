@@ -1,676 +1,381 @@
 <!doctype html>
 <html lang="en" data-theme="light">
 <head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Mimi Remote — Native Mobile Agent GUI for Codex &amp; Claude Code</title>
-  <meta name="description" content="Stop fighting terminals on tiny screens. Keep using native Codex and Claude Code on your Mac, Windows or Linux computer, and control them with a native touch GUI on iPhone and iPad. Open source." />
-  <meta name="color-scheme" content="light dark" />
-  <meta name="apple-itunes-app" content="app-id=6778076511" />
-
-  <!-- One page, two languages: the markup is English, ?lang=zh renders Chinese.
-       Both URLs list the same alternates; the self-referencing canonical is added
-       by the script below so the Chinese URL is never folded into the English one. -->
-  <link rel="alternate" hreflang="en" href="https://remote.code89757.com/" />
-  <link rel="alternate" hreflang="zh-Hans" href="https://remote.code89757.com/?lang=zh" />
-  <link rel="alternate" hreflang="x-default" href="https://remote.code89757.com/" />
-
-  <meta property="og:type" content="website" />
-  <meta property="og:site_name" content="Mimi Remote" />
-  <meta property="og:url" content="https://remote.code89757.com/" />
-  <meta property="og:title" content="Mimi Remote — Stop fighting terminals. Meet native Agent GUI." />
-  <meta property="og:description" content="No CLI typing on tiny screens, no reinventing the wheel. Keep native Codex &amp; Claude Code on your computer; control them with a native GUI on iPhone and iPad." />
-  <meta property="og:locale" content="en_US" />
-  <meta property="og:locale:alternate" content="zh_CN" />
-  <meta property="og:image" content="https://remote.code89757.com/assets/og.png?v=20261119-1" />
-  <meta property="og:image:type" content="image/png" />
-  <meta property="og:image:width" content="1200" />
-  <meta property="og:image:height" content="630" />
-  <meta property="og:image:alt" content="Mimi Remote on iPad Pro 13-inch, iPad mini and iPhone 17 Pro, with the headline “Stop fighting terminals. Meet native Agent GUI.”" />
-  <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:title" content="Mimi Remote — Stop fighting terminals. Meet native Agent GUI." />
-  <meta name="twitter:description" content="No CLI typing on tiny screens, no reinventing the wheel. Keep native Codex &amp; Claude Code on your computer; control them with a native GUI on iPhone and iPad." />
-  <meta name="twitter:image" content="https://remote.code89757.com/assets/og.png?v=20261119-1" />
-  <meta name="twitter:image:alt" content="Mimi Remote on iPad Pro 13-inch, iPad mini and iPhone 17 Pro, with the headline “Stop fighting terminals. Meet native Agent GUI.”" />
-
-  <link rel="icon" type="image/png" sizes="64x64" href="./assets/favicon.png" />
-  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png" />
-
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title data-zh="Mimi Remote — 用 iPhone 和 iPad 遥控电脑上的 Codex 和 Claude Code">Mimi Remote — Codex and Claude Code on iPhone and iPad</title>
+  <meta name="description" content="Follow Codex and Claude Code sessions from iPhone and iPad. Reply, approve requests and review Codex changes while your computer runs the work." data-description-zh="用 iPhone 和 iPad 继续电脑上的 Codex 和 Claude Code 会话。回消息、处理审批、审查 Codex 改动。支持 Mac、Windows 与 Linux，免费开源。">
+  <meta name="color-scheme" content="light dark">
+  <meta name="apple-itunes-app" content="app-id=6778076511">
+  <link rel="canonical" href="https://remote.code89757.com/">
+  <link rel="alternate" hreflang="en" href="https://remote.code89757.com/">
+  <link rel="alternate" hreflang="zh-Hans" href="https://remote.code89757.com/?lang=zh">
+  <link rel="alternate" hreflang="x-default" href="https://remote.code89757.com/">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Mimi Remote">
+  <meta property="og:url" content="https://remote.code89757.com/">
+  <meta property="og:title" content="Mimi Remote — Codex and Claude Code on iPhone and iPad">
+  <meta property="og:description" content="Follow Codex and Claude Code sessions from iPhone and iPad. Reply, approve requests and review Codex changes while your computer runs the work.">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta property="og:image" content="https://remote.code89757.com/assets/og.png?v=20261212">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Mimi Remote · Codex and Claude Code on iPhone and iPad">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Mimi Remote — Codex and Claude Code on iPhone and iPad">
+  <meta name="twitter:description" content="Follow Codex and Claude Code sessions from iPhone and iPad. Reply, approve requests and review Codex changes while your computer runs the work.">
+  <meta name="twitter:image" content="https://remote.code89757.com/assets/og.png?v=20261212">
+  <meta name="twitter:image:alt" content="Mimi Remote · Codex and Claude Code on iPhone and iPad">
+  <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">
+  <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
   <script type="application/ld+json">
-  {
-    "@context": "https://schema.org",
-    "@graph": [
-      {
-        "@type": "WebSite",
-        "@id": "https://remote.code89757.com/#website",
-        "url": "https://remote.code89757.com/",
-        "name": "Mimi Remote",
-        "inLanguage": ["en", "zh-Hans"]
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebSite",
+      "@id": "https://remote.code89757.com/#website",
+      "url": "https://remote.code89757.com/",
+      "name": "Mimi Remote",
+      "inLanguage": [
+        "en",
+        "zh-Hans"
+      ]
+    },
+    {
+      "@type": "MobileApplication",
+      "@id": "https://remote.code89757.com/#app",
+      "name": "Mimi Remote",
+      "url": "https://remote.code89757.com/",
+      "description": "Follow Codex and Claude Code sessions from iPhone and iPad. Reply, approve requests and review Codex changes while your computer runs the work.",
+      "applicationCategory": "DeveloperApplication",
+      "operatingSystem": "iOS 18.0 or later, iPadOS 18.0 or later",
+      "image": "https://remote.code89757.com/assets/app-icon.png",
+      "screenshot": [
+        "https://remote.code89757.com/assets/demo/chat-en-light.webp",
+        "https://remote.code89757.com/assets/demo/ipad-en-dark.webp",
+        "https://remote.code89757.com/assets/demo/changes-en-light.webp"
+      ],
+      "downloadUrl": "https://apps.apple.com/app/id6778076511",
+      "offers": {
+        "@type": "Offer",
+        "price": "0",
+        "priceCurrency": "USD",
+        "url": "https://apps.apple.com/app/id6778076511"
       },
-      {
-        "@type": "MobileApplication",
-        "@id": "https://remote.code89757.com/#app",
-        "name": "Mimi Remote",
-        "url": "https://remote.code89757.com/",
-        "description": "Remote control for Codex and Claude Code on iPhone and iPad. Your Mac, Windows or Linux computer keeps running the agent; you watch the progress, reply and approve from anywhere.",
-        "applicationCategory": "DeveloperApplication",
-        "operatingSystem": "iOS 18.0 or later, iPadOS 18.0 or later",
-        "image": "https://remote.code89757.com/assets/app-icon.png",
-        "screenshot": [
-          "https://remote.code89757.com/assets/shots/ipad-landscape-approval-en-light.webp",
-          "https://remote.code89757.com/assets/shots/ipad-mini-workspaces-en-light.webp",
-          "https://remote.code89757.com/assets/shots/iphone-sessions-en-light.webp"
-        ],
-        "downloadUrl": "https://apps.apple.com/app/id6778076511",
-        "offers": {
-          "@type": "Offer",
-          "price": "0",
-          "priceCurrency": "USD",
-          "url": "https://apps.apple.com/app/id6778076511"
-        },
-        "isAccessibleForFree": true,
-        "license": "https://github.com/gaixianggeng/mimi-remote/blob/main/LICENSE",
-        "sameAs": [
-          "https://apps.apple.com/us/app/mimi-remote/id6778076511",
-          "https://github.com/gaixianggeng/mimi-remote"
-        ],
-        "isPartOf": { "@id": "https://remote.code89757.com/#website" }
+      "isAccessibleForFree": true,
+      "license": "https://github.com/gaixianggeng/mimi-remote/blob/main/LICENSE",
+      "sameAs": [
+        "https://apps.apple.com/us/app/mimi-remote/id6778076511",
+        "https://github.com/gaixianggeng/mimi-remote"
+      ],
+      "isPartOf": {
+        "@id": "https://remote.code89757.com/#website"
       }
-    ]
-  }
+    }
+  ]
+}
   </script>
-
-  <!-- Screenshots get their src from site.js (language + appearance); without JavaScript show the <noscript> copies. -->
-  <noscript><style>img[data-shot]:not([src]) { display: none; }</style></noscript>
-
-  <!-- Settle appearance and language before first paint so nothing flashes. -->
-  <script>
-    (function () {
-      var d = document.documentElement, h = document.head, t, l, q, i, list, link;
-      try { t = localStorage.getItem("mimi-theme"); l = localStorage.getItem("mimi-lang"); } catch (e) {}
-      /* ?lang=zh / ?lang=en makes a link open in one language without remembering it */
-      list = /[?&]lang=(en|zh)\b/.exec(location.search);
-      if (list) l = q = list[1];
-
-      /* Self-referencing canonical: ?lang=zh is the Chinese page; / and ?lang=en are English. */
-      link = document.createElement("link");
-      link.rel = "canonical";
-      link.href = "https://remote.code89757.com/" + (q === "zh" ? "?lang=zh" : "");
-      h.appendChild(link);
-
-      if (t !== "light" && t !== "dark") {
-        t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-      }
-      if (l !== "en" && l !== "zh") {
-        l = "en";
-        list = navigator.languages || [navigator.language || "en"];
-        for (i = 0; i < list.length; i++) {
-          if (/^zh\b/i.test(list[i])) { l = "zh"; break; }
-          if (/^en\b/i.test(list[i])) break;
-        }
-      }
-      d.setAttribute("data-theme", t);
-      d.setAttribute("data-lang", l);
-      d.lang = l === "zh" ? "zh-Hans" : "en";
-      if (!(window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches)) d.classList.add("has-reveal");
-
-      /* Screenshots carry no src in the markup, so a Chinese or dark visit never downloads
-         English light copies first. Start the hero trio now at default priority, so they
-         don't compete with the stylesheet; site.js sets every src. */
-      list = ["ipad-landscape-approval", "ipad-mini-workspaces", "iphone-sessions"];
-      for (i = 0; i < list.length; i++) {
-        link = document.createElement("link");
-        link.rel = "preload";
-        link.as = "image";
-        link.href = "./assets/shots/" + list[i] + "-" + l + "-" + t + ".webp";
-        h.appendChild(link);
-      }
-    })();
-  </script>
-  <link rel="stylesheet" href="./styles.css?v=20261209-1" />
+  <script src="/appearance.js?v=20261212" data-hero="chat"></script>
+  <link rel="stylesheet" href="/styles.css?v=20261212">
+  <link rel="stylesheet" href="/workbench.css?v=20261212">
+  <script src="/site.js?v=20261212" defer></script>
 </head>
-<body>
-  <a class="skip" href="#main" data-i18n="skip">Skip to content</a>
-
-  <header class="header" id="top" data-header>
+<body id="top">
+  <a href="#main" class="skip" data-zh="跳到正文">Skip to content</a>
+  <header class="header">
     <div class="wrap header__inner">
-      <a class="brand" href="#top" aria-label="Mimi Remote">
-        <img src="./assets/app-icon-256.webp" width="28" height="28" alt="" />
+      <a class="brand" href="#top">
+        <img src="/assets/app-icon-256.webp" width="32" height="32" alt="">
         <span>Mimi Remote</span>
       </a>
-
-      <nav class="header__nav" aria-label="Primary">
-        <a href="#remote" data-i18n="nav.remote">Remote control</a>
-        <a href="#devices" data-i18n="nav.devices">Computers</a>
-        <a href="#connect" data-i18n="nav.connect">Connection</a>
-        <a href="#compare" data-i18n="nav.compare">Compare</a>
-        <a href="#faq" data-i18n="nav.faq">FAQ</a>
+      <nav class="header__nav" id="navigation" aria-label="Main" data-label-zh="主导航">
+        <a href="#remote" data-zh="操作演示">See it in action</a>
+        <a href="#devices" data-zh="工作台">Workspace</a>
+        <a href="#connect" data-zh="连接与费用">Connections &amp; pricing</a>
+        <a href="/start/" data-preserve-lang data-zh="安装指南">Setup</a>
+        <a href="/updates/" data-preserve-lang data-zh="更新日志">What’s new</a>
       </nav>
-
       <div class="header__actions">
         <button type="button" class="icon-btn" data-theme-toggle aria-label="Switch to dark appearance">
           <svg class="i-moon" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" d="M16.4 12.6A6.9 6.9 0 0 1 7.4 3.6a6.9 6.9 0 1 0 9 9Z"/></svg>
           <svg class="i-sun" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="3.4" fill="none" stroke="currentColor" stroke-width="1.5"/><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" d="M10 2.5v1.8M10 15.7v1.8M17.5 10h-1.8M4.3 10H2.5M15.3 4.7l-1.3 1.3M6 14l-1.3 1.3M15.3 15.3 14 14M6 6 4.7 4.7"/></svg>
         </button>
         <button type="button" class="text-btn" data-lang-toggle aria-label="切换到中文">中文</button>
-        <a class="icon-btn icon-btn--hide-sm" href="https://github.com/gaixianggeng/mimi-remote" target="_blank" rel="noopener noreferrer" aria-label="Mimi Remote on GitHub">
-          <svg viewBox="0 0 16 16" width="17" height="17" aria-hidden="true"><path fill="currentColor" fill-rule="evenodd" d="M8 0a8 8 0 0 0-2.53 15.59c.4.07.55-.17.55-.38v-1.34c-2.23.48-2.7-1.07-2.7-1.07-.36-.93-.89-1.18-.89-1.18-.73-.5.05-.49.05-.49.8.06 1.23.83 1.23.83.71 1.23 1.87.87 2.33.67.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.96 0-.87.31-1.59.83-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.22 2.2.82a7.6 7.6 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.52.56.83 1.28.83 2.15 0 3.08-1.87 3.76-3.66 3.96.29.25.54.73.54 1.48v2.2c0 .21.15.46.55.38A8 8 0 0 0 8 0Z"/></svg>
-        </a>
-        <a class="btn btn--primary btn--sm" href="#download" data-i18n="nav.get">Get the app</a>
+        <a class="download-link" href="#download" data-zh="下载">Download</a>
+        <button type="button" class="icon-btn menu" aria-controls="navigation" aria-expanded="false" aria-label="Menu" data-label-zh="菜单">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16M4 16h16"/></svg>
+        </button>
       </div>
     </div>
   </header>
 
   <main id="main">
-
-    <!-- ── Hero ─────────────────────────────────────────────────── -->
-    <section class="hero">
-      <div class="wrap">
-        <p class="hero__eyebrow reveal" data-i18n="hero.eyebrow">Native GUI for iPhone &amp; iPad</p>
-        <h1 class="hero__title reveal" data-i18n="hero.title">Stop fighting terminals.<br />Meet native Agent&nbsp;GUI.</h1>
-        <p class="hero__lede reveal" data-i18n="hero.lede">No CLI typing on tiny screens, no reinventing the wheel — keep using native Codex and Claude Code on your Mac, Windows or Linux computer, and add a native touch GUI entry point on iPhone and iPad.</p>
-        <div class="cta reveal">
-          <a class="btn btn--primary btn--lg" href="https://apps.apple.com/app/id6778076511" target="_blank" rel="noopener noreferrer">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16.37 1.43c0 1.14-.49 2.27-1.18 3.08-.74.9-1.99 1.57-2.99 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.57-2.27 1.21-2.98.8-.94 2.14-1.64 3.25-1.68.03.13.05.28.05.43Zm4.56 15.71c-.03.07-.46 1.58-1.52 3.12-.94 1.34-1.94 2.71-3.43 2.71-1.52 0-1.9-.88-3.63-.88-1.7 0-2.3.91-3.67.91-1.38 0-2.33-1.26-3.43-2.8-1.29-1.82-2.32-4.63-2.32-7.28 0-4.28 2.8-6.55 5.55-6.55 1.45 0 2.68.95 3.6.95.87 0 2.22-1.01 3.9-1.01.61 0 2.89.06 4.37 2.19-.13.09-2.38 1.37-2.38 4.19 0 3.26 2.85 4.42 2.96 4.45Z"/></svg>
-            <span data-i18n="cta.appstore">Download on the App Store</span>
-          </a>
-          <a class="btn btn--tonal btn--lg" href="https://testflight.apple.com/join/jhGPbSk6" target="_blank" rel="noopener noreferrer">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="1.7"><ellipse cx="12" cy="7.1" rx="2.45" ry="4.9"/><ellipse cx="12" cy="7.1" rx="2.45" ry="4.9" transform="rotate(120 12 12)"/><ellipse cx="12" cy="7.1" rx="2.45" ry="4.9" transform="rotate(240 12 12)"/></g><circle cx="12" cy="12" r="1.45" fill="currentColor"/></svg>
-            <span data-i18n="cta.testflight">Join the TestFlight beta</span>
-          </a>
-        </div>
-        <p class="hero__meta reveal" data-i18n="hero.meta"><span>Free and open source</span> · <span>No sign-up</span> · <span>Mac, Windows &amp; Linux computers</span></p>
-      </div>
-
-      <div class="wrap">
-        <div class="stage reveal reveal--late">
-          <div class="device device--ipad-landscape stage__ipad">
-            <img data-shot="ipad-landscape-approval" width="1760" height="1320" fetchpriority="high"
-                 data-i18n-alt="alt.heroIpad" alt="Mimi Remote on iPad Pro 13-inch in landscape: the session sidebar beside a conversation waiting for approval." />
-            <noscript><img src="./assets/shots/ipad-landscape-approval-en-light.webp" width="1760" height="1320"
-                 alt="Mimi Remote on iPad Pro 13-inch in landscape: the session sidebar beside a conversation waiting for approval." /></noscript>
-          </div>
-          <div class="device device--ipad-mini stage__mini">
-            <img data-shot="ipad-mini-workspaces" width="1008" height="1544"
-                 data-i18n-alt="alt.heroMini" alt="Mimi Remote on iPad mini: project workspaces and active sessions." />
-            <noscript><img src="./assets/shots/ipad-mini-workspaces-en-light.webp" width="1008" height="1544"
-                 alt="Mimi Remote on iPad mini: project workspaces and active sessions." /></noscript>
-          </div>
-          <div class="device device--phone stage__phone">
-            <img data-shot="iphone-sessions" width="720" height="1565"
-                 data-i18n-alt="alt.heroPhone" alt="The session list on iPhone, with running work at the top." />
-            <noscript><img src="./assets/shots/iphone-sessions-en-light.webp" width="720" height="1565"
-                 alt="The session list on iPhone, with running work at the top." /></noscript>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ── Overview ─────────────────────────────────────────────── -->
-    <section class="overview" aria-labelledby="overview-title">
-      <div class="wrap">
-        <h2 class="overview__title reveal" id="overview-title" data-i18n="overview.title">Everything you'd walk back<br />to your desk for.</h2>
-        <ul class="overview__grid" role="list">
-          <li class="ov reveal"><a href="#remote">
-            <svg class="ov__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h14.5M15 4.5 18.5 8 15 11.5M20 16H5.5M9 12.5 5.5 16 9 19.5"/></svg>
-            <h3 data-i18n="ov.1.t">Pick up any session</h3>
-            <p data-i18n="ov.1.n">Open a session you started on your computer and keep going, without re-explaining the project.</p>
-          </a></li>
-          <li class="ov reveal"><a href="#control">
-            <svg class="ov__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 5.5h15a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-8l-4.5 3.5v-3.5H4.5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Z"/><path d="m8.8 11 2.2 2.2 4.2-4.4"/></svg>
-            <h3 data-i18n="ov.2.t">Reply and approve</h3>
-            <p data-i18n="ov.2.n">Answer questions, allow or reject commands, queue the next step or stop a turn.</p>
-          </a></li>
-          <li class="ov reveal"><a href="#notify">
-            <svg class="ov__icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 16.5V11a6 6 0 1 1 12 0v5.5l1.6 2H4.4Z"/><path d="M10 21a2.2 2.2 0 0 0 4 0"/></svg>
-            <h3 data-i18n="ov.3.t">Know when it needs you</h3>
-            <p data-i18n="ov.3.n">Approval requests, finished replies and failures reach your lock screen.</p>
-          </a></li>
-          <li class="ov reveal"><a href="#progress">
-            <svg class="ov__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="17" height="17" rx="2.5"/><path d="M7.5 8.5h4M7.5 12h9M7.5 15.5h6.5"/></svg>
-            <h3 data-i18n="ov.4.t">Watch progress, check changes</h3>
-            <p data-i18n="ov.4.n">Follow replies and tool steps live. With Codex, review the diff and use Git.</p>
-          </a></li>
-          <li class="ov reveal"><a href="#devices">
-            <svg class="ov__icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="4.5" width="17" height="11" rx="1.8"/><path d="M1.8 19.5h20.4"/></svg>
-            <h3 data-i18n="ov.5.t">Several computers and agents</h3>
-            <p data-i18n="ov.5.n">Pair Mac, Windows and Linux computers, and use Codex and Claude Code in one app.</p>
-          </a></li>
-          <li class="ov reveal"><a href="#connect">
-            <svg class="ov__icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="5.5" cy="12" r="2.3"/><circle cx="18.5" cy="12" r="2.3"/><path d="M8 12h8M8.2 10.6c2.2-4 5.4-4 7.6 0"/></svg>
-            <h3 data-i18n="ov.6.t">Same Wi-Fi or Tailscale</h3>
-            <p data-i18n="ov.6.n">Mac, Windows and Linux can also use Tailcat: optional, off by default, first handshake through a third-party relay.</p>
-          </a></li>
-        </ul>
-      </div>
-    </section>
-
-    <!-- ── Remote control: pick up a session ────────────────────── -->
-    <section class="section" id="remote">
-      <div class="wrap">
-        <header class="section__head section__head--center reveal">
-          <p class="eyebrow" data-i18n="handoff.eyebrow">No reinventing the wheel</p>
-          <h2 class="h2" data-i18n="handoff.title">Keep native apps on your computer.<br />Add one clean mobile&nbsp;entry.</h2>
-          <p class="body" data-i18n="handoff.body">On your computer, keep using the native Codex Desktop, Codex CLI or Claude Code you already love. Mimi connects to the same local runtime and adds a native mobile GUI entry point — history, context and running turns stay intact without copy-paste.</p>
-        </header>
-
-        <div class="panel handoff reveal">
-          <div class="term" aria-hidden="true">
-            <div class="term__bar"><span></span><span></span><span></span><em>~/code/mimi-remote — codex</em></div>
-            <div class="term__body">
-              <p class="term__cmd"><span class="term__ps">$</span><span>codex resume</span></p>
-              <p class="term__user"><span class="term__mark">›</span><span data-i18n="term.user">Help me check this README change and confirm that the installation steps and security boundaries are consistent with the code.</span></p>
-              <p class="term__agent"><span class="term__mark term__mark--agent">•</span><span data-i18n="term.agent">I'll review the source build and pairing flow, then document the primary and optional runtime boundaries.</span></p>
-              <p class="term__dim"><span class="term__mark">›</span><span class="term__caret"></span></p>
-            </div>
-          </div>
-
-          <div class="handoff__link" aria-hidden="true">
-            <svg viewBox="0 0 48 16"><path d="M2 8h42M38 3l6 5-6 5"/></svg>
-            <span data-i18n="handoff.link">Same thread</span>
-          </div>
-
-          <div class="device device--phone handoff__phone">
-            <img data-shot="iphone-conversation" width="720" height="1565" loading="lazy"
-                 data-i18n-alt="alt.handoff" alt="The same conversation, continued on iPhone." />
-            <noscript><img src="./assets/shots/iphone-conversation-en-light.webp" width="720" height="1565" loading="lazy"
-                 alt="The same conversation, continued on iPhone." /></noscript>
-          </div>
-        </div>
-
-        <div class="handoff__foot reveal">
-          <ul class="chips" role="list">
-            <li class="chip" data-i18n="handoff.chip1">Full history</li>
-            <li class="chip" data-i18n="handoff.chip2">Live progress</li>
-            <li class="chip" data-i18n="handoff.chip3">Claude Code, too</li>
-          </ul>
-          <p class="fine" data-i18n="handoff.fine">Sharing sessions with Codex Desktop and the CLI works on Mac and Linux computers.</p>
-        </div>
-      </div>
-    </section>
-
-    <!-- ── Remote control: reply and approve ────────────────────── -->
-    <section class="section" id="control">
-      <div class="wrap feature">
-        <div class="feature__copy reveal">
-          <p class="eyebrow" data-i18n="control.eyebrow">Reply and approve</p>
-          <h2 class="h2" data-i18n="control.title">Answer it. Approve it.<br />Stop it if you need to.</h2>
-          <p class="body" data-i18n="control.body">When the agent asks a question, answer it from the composer. When it wants to run a command or change files, allow it once, for the session or always for that tool — or reject it. Queue the next instruction while a turn is still running, or interrupt it.</p>
-          <ul class="minis" role="list">
-            <li class="mini"><h3 data-i18n="mini.1.t">Approve in place</h3><p data-i18n="mini.1.n">Allow once, for the session, or always — without leaving the thread.</p></li>
-            <li class="mini"><h3 data-i18n="mini.2.t">Queue the next step</h3><p data-i18n="mini.2.n">Line up follow-ups while the current turn is still running.</p></li>
-            <li class="mini"><h3 data-i18n="mini.3.t">Switch models anytime</h3><p data-i18n="mini.3.n">Pick the model, reasoning level and speed for each turn.</p></li>
-            <li class="mini"><h3 data-i18n="mini.4.t">Voice, images and files</h3><p data-i18n="mini.4.n">Dictate, attach screenshots and preview files with Quick Look.</p></li>
-          </ul>
-          <p class="fine feature__fine" data-i18n="control.fine">New sessions start in Full File Access, so the agent runs commands and edits files without asking each time. To confirm actions one by one, set Default permissions to Ask for Approval in the app's settings.</p>
-        </div>
-        <div class="feature__visual reveal reveal--late">
-          <div class="panel float">
-            <div class="device device--phone float__device">
-              <img data-shot="iphone-approval" width="720" height="1565" loading="lazy"
-                   data-i18n-alt="alt.control" alt="An approval card inside a conversation, with Reject, Allow Once, Allow for This Session and Always Allow This Tool." />
-              <noscript><img src="./assets/shots/iphone-approval-en-light.webp" width="720" height="1565" loading="lazy"
-                   alt="An approval card inside a conversation, with Reject, Allow Once, Allow for This Session and Always Allow This Tool." /></noscript>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ── Remote control: notifications ────────────────────────── -->
-    <section class="section" id="notify">
-      <div class="wrap feature feature--flip">
-        <div class="feature__copy reveal">
-          <p class="eyebrow" data-i18n="notify.eyebrow">Notifications</p>
-          <h2 class="h2" data-i18n="notify.title">When it needs you,<br />you'll know.</h2>
-          <p class="body" data-i18n="notify.body">When an agent wants to run a command, change files or needs your input, a notification arrives with the session's title. Finished replies, failures and interruptions come through too — and approvals can be answered right from the notification.</p>
-          <p class="privacy">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10.5" width="14" height="10" rx="2.2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></svg>
-            <span data-i18n="notify.privacy">On by default, and you can turn them off in the app. Only a fixed-format status leaves your computer — never your code, prompts or conversations. Session titles are filled in on your phone.</span>
+    <section class="hero" aria-labelledby="headline">
+      <div class="wrap hero-grid">
+        <div class="intro">
+          <p class="eyebrow" data-zh="iPhone 和 iPad 的开源开发工作台">Open-source workspace for iPhone &amp; iPad</p>
+          <h1 id="headline"><span data-zh="电脑继续跑，">Away from your desk.</span> <em data-zh="手机接着聊。">Still in the loop.</em></h1>
+          <p class="lede">
+            <span data-zh="Codex 和 Claude&nbsp;Code 在电脑上运行。">Keep Codex and Claude&nbsp;Code running on your computer.</span>
+            <span data-zh="用 iPhone 回消息、处理审批，">Reply and approve requests on iPhone.</span>
+            <span data-zh="用 iPad 审查 Codex 改动。">Review Codex changes on iPad.</span>
           </p>
+          <div class="actions">
+            <a class="pill desktop" href="#download"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3.5" width="20" height="14" rx="2.25"/><path d="M12 18v3m-4 0h8"/></svg><span data-zh="下载电脑端">Get desktop app</span></a>
+            <a class="pill ios" href="https://apps.apple.com/app/id6778076511"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16.37 1.43c0 1.14-.49 2.27-1.18 3.08-.74.9-1.99 1.57-2.99 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.57-2.27 1.21-2.98.8-.94 2.14-1.64 3.25-1.68.03.13.05.28.05.43Zm4.56 15.71c-.03.07-.46 1.58-1.52 3.12-.94 1.34-1.94 2.71-3.43 2.71-1.52 0-1.9-.88-3.63-.88-1.7 0-2.3.91-3.67.91-1.38 0-2.33-1.26-3.43-2.8-1.29-1.82-2.32-4.63-2.32-7.28 0-4.28 2.8-6.55 5.55-6.55 1.45 0 2.68.95 3.6.95.87 0 2.22-1.01 3.9-1.01.61 0 2.89.06 4.37 2.19-.13.09-2.38 1.37-2.38 4.19 0 3.26 2.85 4.42 2.96 4.45Z"/></svg>App Store</a>
+          </div>
+          <p class="meta" data-zh="Mac、Windows、Linux　·　双端免费，无需 Mimi 账号">Mac, Windows &amp; Linux · Free apps. No Mimi account.</p>
         </div>
-        <div class="feature__visual reveal reveal--late">
-          <div class="lock" role="img" data-i18n-label="label.lock"
-               aria-label="A lock screen with Mimi Remote notifications: an approval request with Allow Once and Deny, a finished reply, and a task that could not finish.">
-            <div class="lock__clock" aria-hidden="true">
-              <span class="lock__date" data-i18n="lock.date">Saturday, September 12</span>
-              <span class="lock__time">9:41</span>
+        <div class="stage">
+          <div class="orbit" aria-hidden="true"></div>
+          <div class="phone" id="preview">
+            <img data-shot="chat" width="780" height="1688" fetchpriority="high" alt="Following up on a draft autosave change on iPhone" data-alt-zh="在 iPhone 上继续讨论笔记的草稿自动保存功能">
+            <noscript><img src="/assets/demo/chat-en-light.webp" width="780" height="1688" alt="Mimi Remote on iPhone"></noscript>
+          </div>
+          <div class="switch js-only" role="group" aria-label="iPhone preview" data-label-zh="iPhone 界面预览">
+            <button type="button" aria-pressed="true" data-preview="chat" data-zh="回消息">Conversation</button>
+            <button type="button" aria-pressed="false" data-preview="changes" data-zh="看改动">Changes</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="remote" aria-labelledby="tour-title">
+      <div class="wrap tour">
+        <div>
+          <p class="eyebrow" data-zh="操作演示　/　Codex">Walkthrough　/　Codex</p>
+          <h2 id="tour-title" data-zh="给笔记加上自动保存。">Add autosave to Notes.</h2>
+          <p class="body" data-zh="离开编辑器，没写完的草稿就丢了。在手机上跟着 Codex 找到原因，改好后再跑测试。">Leave the editor and your draft disappears. Follow along on your phone as Codex finds the cause and tests a fix.</p>
+          <div class="steps" id="control" role="group" aria-label="Walkthrough steps" data-label-zh="操作演示步骤">
+            <button type="button" data-step="progress" aria-pressed="true">
+              <span class="number">01</span><span data-zh="查看进度">Progress</span>
+              <small data-zh="打开会话，看 Codex 读到了哪段代码。">See which file Codex is reading and what it found.</small>
+            </button>
+            <button type="button" data-step="ask" aria-pressed="false">
+              <span class="number">02</span><span data-zh="选择方案">Choose</span>
+              <small data-zh="选择「停笔一秒后」，再补一句「退出时立即保存」。">Choose to save after a pause. Ask to save on exit, too.</small>
+            </button>
+            <button type="button" data-step="approve" aria-pressed="false">
+              <span class="number">03</span><span data-zh="审批命令">Approval</span>
+              <small data-zh="开启「请求审批」，看过测试命令再决定是否批准。">In Ask for Approval mode, check the test command before you allow or deny it.</small>
+            </button>
+            <button type="button" data-step="review" aria-pressed="false">
+              <span class="number">04</span><span data-zh="检查改动">Diff</span>
+              <small data-zh="对照代码和测试结果，确认退出时会保存草稿。">Check the diff and test results to confirm the draft is saved on exit.</small>
+            </button>
+          </div>
+        </div>
+        <figure id="progress" class="closeup">
+          <div class="frame-head"><span>Notes</span><span data-zh="草稿自动保存">Draft autosave</span></div>
+          <div class="detail-shot">
+            <img data-shot="progress" width="780" height="860" loading="lazy" alt="Codex checks the editor" data-alt-zh="Codex 检查编辑器的草稿逻辑">
+            <noscript><img src="/assets/demo/progress-en-light.webp" alt="Codex checks the editor"></noscript>
+          </div>
+          <figcaption>
+            <span data-zh="开发版预览 · 示例数据">Preview build · Sample data</span>
+            <button type="button" class="next js-only" data-zh="下一步">Next</button>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="wrap split devices" id="devices">
+      <div>
+        <p class="eyebrow" data-zh="项目与助手">Projects &amp; assistants</p>
+        <h2 id="overview-title"><span data-zh="几台电脑，">Multiple computers.</span><br><span data-zh="一个工作台。">One workspace.</span></h2>
+        <p class="body" data-zh="在工作室的 Mac 和家里的 Windows 或 Linux 电脑之间切换。每台电脑独立配对，选定一台，就能按项目找到它的会话。">Switch between your Mac at work and a Windows or Linux computer at home. Pair each separately, then browse the current computer’s sessions by project.</p>
+        <dl class="agents">
+          <div><dt>Codex</dt><dd data-zh="会话、审批、任务队列、Diff、Git 与 Worktree。">Chat, approvals, queued instructions, diffs, Git and worktrees.</dd></div>
+          <div><dt>Claude Code</dt><dd data-zh="会话与审批。实验性支持，可用操作少于 Codex。">Chat and approvals. Experimental, with fewer controls than Codex.</dd></div>
+          <div><dt>DeepSeek Harness</dt><dd data-zh="可选接入，支持文本会话和实时进度。">Optional text chat and live progress.</dd></div>
+        </dl>
+        <a href="/start/#assistants" class="arrow" data-preserve-lang data-zh="查看助手与平台要求">Assistant and platform requirements</a>
+      </div>
+      <figure class="movie">
+        <div class="phone recording">
+          <button class="play js-only" type="button" aria-label="Play workspace demo" data-label-zh="播放工作区演示">
+            <svg viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path d="M7 4Q7 2 9 3L22 11Q23.5 12 22 13L9 21Q7 22 7 20Z" fill="currentColor"/></svg>
+          </button>
+          <video playsinline muted preload="none" controls poster="/assets/demo/glass.webp" src="/assets/demo/glass.mp4" width="736" height="1602" aria-label="Silent demo in Chinese showing sessions and workspaces in the glass style" data-label-zh="无声演示，在玻璃风格下切换会话列表和工作区"></video>
+        </div>
+        <figcaption data-zh="iPhone 实录 · 玻璃风格 · 8 秒">Glass style · 8s iPhone demo in Chinese</figcaption>
+      </figure>
+    </section>
+
+    <section class="tablet-band">
+      <div class="wrap center">
+        <p class="eyebrow" data-zh="在 iPad 上">On iPad</p>
+        <h2 data-zh="给代码审查，多一点空间。">More room for code review.</h2>
+        <p class="body" data-zh="在侧栏跟进其他会话，展开 Codex 改动，写下审查意见，放进会话草稿后再发送。接上键盘，用 ⌘O 跳转会话，⌘N 新建会话。">Keep sessions in view as you review Codex changes. Add your comments to a draft, then send when ready. Use ⌘O to switch sessions and ⌘N to start one.</p>
+        <figure>
+          <div class="tablet">
+            <img data-shot="ipad" width="2200" height="1650" loading="lazy" alt="An iPad sidebar alongside a Codex conversation and changes to Editor.swift" data-alt-zh="iPad 侧栏与 Codex 对话并排，展开 Editor.swift 文件改动">
+            <noscript><img src="/assets/demo/ipad-en-light.webp" alt="Mimi Remote on iPad"></noscript>
+          </div>
+          <figcaption><span data-zh="开发版预览 · 示例数据">Preview build · Sample data</span>
+            <button class="js-only arrow" type="button" data-zoom data-zh="放大查看">Enlarge</button>
+          </figcaption>
+        </figure>
+        <dialog aria-label="iPad preview" data-label-zh="iPad 界面预览">
+          <div class="zoom-bar">
+            <span data-zh="iPad · 代码审查">iPad · Code review</span>
+            <small data-zh="左右滑动查看">Swipe to explore</small>
+            <button type="button" class="close" aria-label="Close" data-label-zh="关闭" autofocus>×</button>
+          </div>
+          <div class="pan" tabindex="0" role="region" aria-label="Expanded screenshot" data-label-zh="放大截图"></div>
+        </dialog>
+      </div>
+    </section>
+
+    <section class="wrap split notify" id="notify">
+      <div>
+        <p class="eyebrow" data-zh="通知与实时活动">Notifications &amp; Live Activities</p>
+        <h2 data-zh="需要你时，再看手机。">Look up when you’re needed.</h2>
+        <p class="body" data-zh="用 Codex 时，锁屏会提醒你处理审批，也会显示任务完成或失败。开启实时活动，还能在支持的 iPhone 上用灵动岛跟进任务。">With Codex, get Lock Screen alerts for approvals, completed replies and failures. Turn on Live Activities to follow work in the Dynamic Island on supported iPhones.</p>
+        <p class="fine" data-zh="通知默认开启，需系统授权。实时活动默认关闭。推送服务不接收代码、提示词或对话内容。">Notifications are on by default and need system permission. Live Activities are opt-in. The push service receives no code, prompts or conversations.</p>
+      </div>
+      <div class="lock">
+        <div class="time" aria-hidden="true">9:41</div>
+        <div class="notice">
+          <img src="/assets/app-icon-256.webp" alt="" width="42" height="42" loading="lazy">
+          <div><strong data-zh="草稿自动保存">Draft autosave</strong>
+          <p data-zh="Codex 等待审批 · 运行命令">Codex needs approval · Run a command</p></div>
+          <small data-zh="现在">now</small>
+        </div>
+        <span data-zh="通知示意">Notification example</span>
+      </div>
+    </section>
+
+    <section class="band" id="connect">
+      <div class="wrap">
+        <p class="eyebrow" data-zh="连接与费用">Connections &amp; pricing</p>
+        <h2 id="trust-title" data-zh="在家或在外，连回自己的电脑。">Your computer, wherever you are.</h2>
+        <p class="body" data-zh="App 和电脑端免费开源。电脑需保持唤醒和联网，模型用量沿用电脑上的账号。">Both apps are free and open source. Keep your computer awake and online. Model usage stays on your existing account.</p>
+        <div class="routes">
+          <div>
+            <h3 data-zh="同一局域网">Same network</h3>
+            <b data-zh="免费">Free</b>
+            <p data-zh="在电脑端开启局域网访问，让手机和电脑接入同一个可信网络，再扫码配对。">Enable LAN access on the computer. Connect both devices to the same trusted network and scan to pair.</p>
+          </div>
+          <div>
+            <h3 data-zh="跨网自行配置">Bring your own network</h3>
+            <b data-zh="免费">Free</b>
+            <p data-zh="使用已有的 Tailscale 网络，或在电脑上开启内置连接（Tailcat）。选内置连接时，手机无需另装 Tailscale。">Use an existing Tailscale network or enable the built-in connection (Tailcat) on the computer. With Tailcat your phone needs no Tailscale app.</p>
+          </div>
+          <div>
+            <h3 data-zh="Mimi 中转">Mimi Relay</h3>
+            <b data-zh="¥18/月 或 ¥128/年">¥18/month or ¥128/year</b>
+            <p data-zh="仅中国大陆 App Store 可选订阅。由 Mimi 维护中继，符合资格可免费试用 7 天。价格与资格以 Apple 为准。">Optional subscription in the mainland China App Store only. Mimi operates the relay. Eligible users get a 7-day trial. Apple confirms price and eligibility.</p>
+          </div>
+        </div>
+        <div class="row-links">
+          <a class="arrow" href="/start/#network" data-preserve-lang data-zh="选择连接方式">Choose a connection</a>
+          <a class="arrow" href="/terms" data-preserve-lang data-zh="订阅条款">Subscription terms</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="wrap split faq" id="faq">
+      <div>
+        <p class="eyebrow" data-zh="常见问题">FAQ</p>
+        <h2 id="faq-title" data-zh="安装之前">Before you install</h2>
+        <div id="open-source" class="row-links">
+          <a class="arrow" href="https://github.com/gaixianggeng/mimi-remote" data-zh="在 GitHub 查看源码">Source on GitHub</a>
+        </div>
+      </div>
+      <div class="questions">
+        <details><summary data-zh="能直接接上电脑里的所有会话吗？">Can I pick up every desktop session?</summary>
+          <p data-zh="可接续已连接助手提供的会话。Mac 和 Linux 上，Codex Desktop 需接入同一个共享 App Server。普通「This Mac」会话不会自动共享。">You can resume sessions exposed by the connected assistant. On Mac and Linux, Codex Desktop must connect to the same shared App Server. Standard “This Mac” sessions aren’t shared automatically.</p>
+          <a class="arrow" href="https://github.com/gaixianggeng/mimi-remote/blob/main/docs/shared-ssh-app-server.md" data-zh="配置共享会话">Configure shared sessions</a>
+        </details>
+        <details><summary data-zh="每条命令都会请求我的批准吗？">Will I be asked before every command?</summary>
+          <p data-zh="Codex 新会话默认「完全文件访问」，不会逐条询问。要先确认受限操作，在「我的 → 默认权限」切换到「请求审批」。可用选项取决于助手。">New Codex sessions default to Full File Access. To confirm restricted actions, choose Ask for Approval in Me → Default permissions. Available controls vary by assistant.</p>
+        </details>
+        <details><summary data-zh="代码和会话保存在哪里？">Where do my code and sessions live?</summary>
+          <p data-zh="项目与会话由你的电脑和所选助手管理。Mimi 不托管会话，无需 Mimi 账号。Tailcat 和 Mimi 中转使用端到端加密，建立连接时中继会处理必要的网络元数据。">Your computer and chosen assistant manage your projects and sessions. Mimi doesn’t host sessions or require a Mimi account. Tailcat and Mimi Relay use end-to-end encryption. Relays process network metadata to establish connections.</p>
+          <a class="arrow" href="/privacy" data-preserve-lang data-zh="隐私政策">Privacy policy</a>
+        </details>
+        <details id="compare"><summary id="compare-title" data-zh="和远程桌面、SSH 有什么区别？">How does it compare to remote desktop or SSH?</summary>
+          <p data-zh="Mimi 以原生触控界面呈现编程助手的对话、工具步骤、审批和改动。需要操作整台电脑或运行任意命令行时，请使用远程桌面或 SSH。">Mimi gives you native controls for assistant conversations, tool steps, approvals and changes. For full computer control or an arbitrary command line, use remote desktop or SSH.</p>
+        </details>
+        <details><summary data-zh="可以语音输入、发送图片吗？">Can I dictate or send a screenshot?</summary>
+          <p data-zh="可以。使用支持附件的助手时，粘贴截图后可以裁剪和标注，再用语音或文字说明想改的地方。">Yes. With an assistant that supports attachments, paste a screenshot, crop or mark it up, then dictate or type what you’d like changed.</p>
+        </details>
+      </div>
+    </section>
+
+    <section class="band downloads" id="download">
+      <div class="wrap">
+        <p class="eyebrow" data-zh="下载与配对">Download &amp; pair</p>
+        <h2 data-zh="两端装好，扫码连接。">Two apps. One scan.</h2>
+        <div class="install">
+          <div>
+            <h3 data-zh="电脑端">Computer</h3>
+            <div class="switch js-only" role="group" aria-label="Operating system" data-label-zh="操作系统">
+              <button type="button" data-platform="mac" aria-pressed="true">Mac</button>
+              <button type="button" data-platform="windows" aria-pressed="false">Windows</button>
+              <button type="button" data-platform="linux" aria-pressed="false">Linux</button>
             </div>
-            <div class="lock__stack" aria-hidden="true">
-              <div class="note">
-                <img class="note__icon" src="./assets/app-icon-256.webp" width="38" height="38" alt="" loading="lazy" />
-                <p class="note__title" data-i18n="lock.n1.t">Open-source release</p>
-                <span class="note__time" data-i18n="lock.now">now</span>
-                <p class="note__body" data-i18n="lock.n1.b">Codex needs approval on Demo Mac Studio · Run a command</p>
-                <div class="note__actions"><span data-i18n="lock.allow">Allow Once</span><span data-i18n="lock.deny">Deny</span></div>
+            <div aria-live="polite">
+              <div data-package="mac">
+                <p>macOS 15+ · v1.1.19</p>
+                <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/Mimi-Remote-Mac.dmg" data-zh="下载 Mac 版 · DMG">Download for Mac · DMG</a>
+                <div class="row-links">
+                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/Mimi-Remote-Mac.dmg.sha256" data-zh="SHA-256 校验值">SHA-256</a>
+                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/latest" data-zh="最新正式版">Latest release</a>
+                </div>
               </div>
-              <div class="note">
-                <img class="note__icon" src="./assets/app-icon-256.webp" width="38" height="38" alt="" loading="lazy" />
-                <p class="note__title" data-i18n="lock.n2.t">Connection recovery</p>
-                <span class="note__time" data-i18n="lock.n2.time">2m ago</span>
-                <p class="note__body" data-i18n="lock.n2.b">Replied. Tap to view.</p>
+              <div data-package="windows">
+                <p data-zh="Windows 10/11 x64 · v1.1.19 · 未签名，安装前请校验">Windows 10/11 x64 · v1.1.19 · Unsigned, verify first</p>
+                <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/Mimi-Remote-Setup-1.1.19-unsigned.exe" data-zh="下载 Windows 版 · EXE">Windows setup · EXE</a>
+                <div class="row-links">
+                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/Mimi-Remote-Setup-1.1.19-unsigned.exe.sha256" data-zh="SHA-256 校验值">SHA-256</a>
+                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/Mimi-Remote-Setup-1.1.19-unsigned.exe.metadata.json" data-zh="安装包信息">Package details</a>
+                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/latest" data-zh="最新正式版">Latest release</a>
+                </div>
               </div>
-              <div class="note note--back">
-                <img class="note__icon" src="./assets/app-icon-256.webp" width="38" height="38" alt="" loading="lazy" />
-                <p class="note__title" data-i18n="lock.n3.t">Improve sample project documentation</p>
-                <span class="note__time" data-i18n="lock.n3.time">18m ago</span>
-                <p class="note__body" data-i18n="lock.n3.b">The task could not finish. Tap to see why.</p>
+              <div data-package="linux">
+                <p data-zh="Linux · 需 systemd 用户会话 · v1.1.19">Linux · systemd user session · v1.1.19</p>
+                <div class="actions">
+                  <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/mimi-remote_1.1.19_linux_amd64.tar.gz">Linux x64</a>
+                  <a class="pill primary" href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/mimi-remote_1.1.19_linux_arm64.tar.gz">Linux ARM64</a>
+                </div>
+                <div class="row-links">
+                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/download/v1.1.19/checksums.txt" data-zh="SHA-256 校验值">SHA-256</a>
+                  <a href="https://github.com/gaixianggeng/mimi-remote/releases/latest" data-zh="最新正式版">Latest release</a>
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ── Progress and changes ─────────────────────────────────── -->
-    <section class="section" id="progress">
-      <div class="wrap">
-        <header class="section__head section__head--center reveal">
-          <p class="eyebrow" data-i18n="progress.eyebrow">Progress and changes</p>
-          <h2 class="h2" data-i18n="progress.title">See what it's doing.<br />Check what it changed.</h2>
-          <p class="body" data-i18n="progress.body">Replies, reasoning, commands and tool calls arrive live as one readable timeline. Workspaces sort each project's sessions into running, just finished and recent. With Codex, review the diff, manage worktrees, commit and open a draft PR.</p>
-        </header>
-
-        <div class="panel showcase reveal">
-          <div class="device device--ipad-landscape showcase__ipad">
-            <img data-shot="ipad-landscape-workspaces" width="1760" height="1320" loading="lazy"
-                 data-i18n-alt="alt.progressIpad" alt="The workspace view on iPad Pro 13-inch in landscape, with running and recent sessions for one project." />
-            <noscript><img src="./assets/shots/ipad-landscape-workspaces-en-light.webp" width="1760" height="1320" loading="lazy"
-                 alt="The workspace view on iPad Pro 13-inch in landscape, with running and recent sessions for one project." /></noscript>
-          </div>
-          <div class="device device--ipad-mini showcase__mini">
-            <img data-shot="ipad-mini-workspaces" width="1008" height="1544" loading="lazy"
-                 data-i18n-alt="alt.progressMini" alt="The workspace tab on iPad mini." />
-            <noscript><img src="./assets/shots/ipad-mini-workspaces-en-light.webp" width="1008" height="1544" loading="lazy"
-                 alt="The workspace tab on iPad mini." /></noscript>
-          </div>
-          <div class="device device--phone showcase__phone">
-            <img data-shot="iphone-sessions" width="720" height="1565" loading="lazy"
-                 data-i18n-alt="alt.progressDark" alt="The session list on iPhone." />
-            <noscript><img src="./assets/shots/iphone-sessions-en-light.webp" width="720" height="1565" loading="lazy"
-                 alt="The session list on iPhone." /></noscript>
-          </div>
-        </div>
-
-        <p class="showcase__legend reveal">
-          <span data-i18n="progress.legend">Compact on iPhone · Portable on iPad mini · Landscape workspace on iPad Pro</span>
-          <button type="button" class="link-btn" data-theme-toggle data-i18n="progress.try">Switch this page's appearance</button>
-        </p>
-      </div>
-    </section>
-
-    <!-- ── Computers and agents ─────────────────────────────────── -->
-    <section class="section" id="devices">
-      <div class="wrap feature">
-        <div class="feature__copy reveal">
-          <p class="eyebrow" data-i18n="devices.eyebrow">Computers and agents</p>
-          <h2 class="h2" data-i18n="devices.title">One phone.<br />Every computer.<br />Every agent.</h2>
-          <p class="body" data-i18n="devices.body">The Mac Studio at home, the MacBook you travel with, the Windows workstation at the office — each is its own saved connection, with its own token in the Keychain, and its sessions stay on that computer. Switching takes one tap.</p>
-          <p class="list__label" data-i18n="devices.hosts">Computers</p>
-          <ul class="list" role="list">
-            <li>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="5" width="17" height="11" rx="1.8"/><path d="M1.8 19.5h20.4"/></svg>
-              <strong>macOS</strong>
-              <span data-i18n="devices.mac">A menu bar app for status, quota and one-click pairing.</span>
-            </li>
-            <li>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="1.8"/><path d="M9 20.5h6M12 16.5v4"/></svg>
-              <strong>Windows</strong>
-              <span data-i18n="devices.win">A tray app and a per-user service for Windows 10 and 11.</span>
-            </li>
-            <li>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9.5 3 2.5-3 2.5M12.5 15H17"/></svg>
-              <strong>Linux</strong>
-              <span data-i18n="devices.linux">A desktop tray and a systemd user service.</span>
-            </li>
-          </ul>
-          <p class="list__label" data-i18n="devices.agents">Agents</p>
-          <ul class="list list--plain" role="list">
-            <li>
-              <strong>Codex</strong>
-              <span data-i18n="agent.codex">The main runtime: sessions, live progress, approvals, task controls and project tools.</span>
-            </li>
-            <li>
-              <strong>Claude Code <span class="tag" data-i18n="tag.experimental">Experimental</span></strong>
-              <span data-i18n="agent.claude">Sessions and approvals, with fewer controls than Codex.</span>
-            </li>
-            <li>
-              <strong>DeepSeek Harness</strong>
-              <span data-i18n="agent.deepseek">Optional. Text sessions and live progress.</span>
-            </li>
-            <li>
-              <strong>Antigravity (agy) <span class="tag" data-i18n="tag.experimental">Experimental</span></strong>
-              <span data-i18n="agent.agy">Optional. Sessions and live progress with Antigravity (agy).</span>
-            </li>
-          </ul>
-        </div>
-        <div class="feature__visual reveal reveal--late">
-          <div class="panel rise">
-            <div class="device device--phone rise__device">
-              <img data-shot="iphone-mac-connection" width="720" height="1565" loading="lazy"
-                   data-i18n-alt="alt.devices" alt="Computer Connection on iPhone, listing the current computer and another saved one." />
-              <noscript><img src="./assets/shots/iphone-mac-connection-en-light.webp" width="720" height="1565" loading="lazy"
-                   alt="Computer Connection on iPhone, listing the current computer and another saved one." /></noscript>
-            </div>
+          <div>
+            <h3>iPhone &amp; iPad</h3>
+            <p data-zh="在电脑上选好项目目录、助手和连接方式，然后用 App 扫描配对二维码。">Choose a project folder, assistant and connection on the computer. Scan the pairing code in the app.</p>
+            <p>iOS / iPadOS 18+</p>
+            <a class="pill primary" href="https://apps.apple.com/app/id6778076511"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16.37 1.43c0 1.14-.49 2.27-1.18 3.08-.74.9-1.99 1.57-2.99 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.57-2.27 1.21-2.98.8-.94 2.14-1.64 3.25-1.68.03.13.05.28.05.43Zm4.56 15.71c-.03.07-.46 1.58-1.52 3.12-.94 1.34-1.94 2.71-3.43 2.71-1.52 0-1.9-.88-3.63-.88-1.7 0-2.3.91-3.67.91-1.38 0-2.33-1.26-3.43-2.8-1.29-1.82-2.32-4.63-2.32-7.28 0-4.28 2.8-6.55 5.55-6.55 1.45 0 2.68.95 3.6.95.87 0 2.22-1.01 3.9-1.01.61 0 2.89.06 4.37 2.19-.13.09-2.38 1.37-2.38 4.19 0 3.26 2.85 4.42 2.96 4.45Z"/></svg>App Store</a>
+            <div class="row-links"><a href="/start/" data-preserve-lang data-zh="查看完整安装指南">Full setup guide</a></div>
           </div>
         </div>
       </div>
     </section>
-
-    <!-- ── Connection ───────────────────────────────────────────── -->
-    <section class="section" id="connect">
-      <div class="wrap feature feature--flip">
-        <div class="feature__copy reveal">
-          <p class="eyebrow" data-i18n="connect.eyebrow">Connection</p>
-          <h2 class="h2" data-i18n="connect.title">Same Wi-Fi at home.<br />Tailscale or Mimi Relay on the go.</h2>
-          <p class="body" data-i18n="connect.body">Mimi talks only to the computer you paired, over a trusted local network or your own Tailscale network. There's no Mimi cloud account, session hosting or application-level relay; the optional Tailcat route's transport relay is explained below. Pairing is a QR code on the computer, scanned once with your phone. Keep the computer service on a private network; don't expose it to the public Internet.</p>
-          <ul class="routes" role="list">
-            <li class="route">
-              <h3 data-i18n="route.lan.t">Same Wi-Fi</h3>
-              <p data-i18n="route.lan">On a trusted local network, connect directly with nothing else to set up.</p>
-            </li>
-            <li class="route">
-              <h3>Tailscale</h3>
-              <p data-i18n="route.ts">Already on a tailnet? Mimi uses it as is.</p>
-            </li>
-            <li class="route">
-              <h3>Tailcat</h3>
-              <p data-i18n="route.tc">Mac, Windows and Linux, off by default. Lets your phone reach the computer without the Tailscale app, using default or self-hosted relays.</p>
-            </li>
-            <li class="route">
-              <h3 data-i18n="route.mimiRelay.t">Mimi Relay <span class="tag" data-i18n="tag.optional">Optional</span></h3>
-              <p data-i18n="route.mimiRelay">Optional subscription in the mainland China App Store (7-day free trial) for end-to-end encrypted cross-network connections — no extra networking app required.</p>
-            </li>
-          </ul>
-          <p class="privacy">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5.5M12 7.6v.1"/></svg>
-            <span data-i18n="connect.tailcat">Every Tailcat connection first contacts a DERP relay for discovery and the initial handshake, then moves end-to-end encrypted traffic to a direct path when available; otherwise the relay keeps forwarding it. The relay processes connection metadata even when traffic later goes direct. The default relay is operated by Tailscale, not by Mimi Remote, and you can configure your own on the computer.</span>
-          </p>
-        </div>
-        <div class="feature__visual reveal reveal--late">
-          <div class="panel diagram">
-            <svg viewBox="24 84 486 290" role="img" data-i18n-label="label.diagram"
-                 aria-label="Your phone connects to your computer directly when it can. Over Tailscale or Tailcat, end-to-end encrypted traffic goes through a relay when no direct path is available.">
-              <g class="rd-node">
-                <rect x="40" y="100" width="86" height="172" rx="20" />
-                <rect class="rd-screen" x="48" y="108" width="70" height="156" rx="13" />
-                <rect class="rd-island" x="70" y="115" width="26" height="7" rx="3.5" />
-              </g>
-              <g class="rd-node">
-                <rect x="370" y="130" width="120" height="84" rx="10" />
-                <rect class="rd-screen" x="378" y="138" width="104" height="68" rx="5" />
-                <path d="M414 214l-5 22h52l-5-22M396 240h78" />
-              </g>
-
-              <path class="rd-path rd-path--direct" d="M136 172H360" />
-              <path class="rd-flow" d="M136 172H360" />
-              <text class="rd-label rd-label--strong" x="248" y="156" text-anchor="middle" data-i18n="route.direct">Direct</text>
-
-              <path class="rd-path rd-path--relay" d="M136 222c56 0 64 92 112 92s56-92 112-92" />
-              <g class="rd-relay">
-                <circle cx="248" cy="314" r="17" />
-                <path d="M242.5 313v-3.2a5.5 5.5 0 0 1 11 0v3.2M240.5 313h15v9h-15z" />
-              </g>
-              <text class="rd-caption" x="248" y="354" text-anchor="middle" data-i18n="route.relay">Encrypted relay when needed</text>
-
-              <text class="rd-caption" x="83" y="298" text-anchor="middle">iPhone · iPad</text>
-              <text class="rd-caption" x="430" y="266" text-anchor="middle" data-i18n="route.computer">Your computer</text>
-            </svg>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- ── Compared with remote desktop and SSH ─────────────────── -->
-    <section class="section" id="compare">
-      <div class="wrap">
-        <header class="section__head section__head--center reveal">
-          <p class="eyebrow" data-i18n="compare.eyebrow">Compared with remote desktop and SSH / TUI</p>
-          <h2 class="h2" id="compare-title" data-i18n="compare.title">Built for mobile touch.<br />Not a terminal in a tiny box.</h2>
-          <p class="body" data-i18n="compare.body">No typing commands or pinching terminal text on a phone. Mimi Remote turns agent threads into native touch cards, one-tap approvals and readable diffs — while leaving full-desktop or arbitrary shell tasks to remote desktop and SSH.</p>
-        </header>
-
-        <div class="cmp reveal">
-          <table class="cmp__table" aria-labelledby="compare-title">
-            <thead>
-              <tr>
-                <td></td>
-                <th scope="col" data-i18n="cmp.rd">Remote desktop</th>
-                <th scope="col">SSH + tmux</th>
-                <th scope="col" class="cmp__mimi">Mimi Remote</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr>
-                <th scope="row" data-i18n="cmp.1.t">What you see on the phone</th>
-                <td><span class="cmp__k" data-i18n="cmp.rd">Remote desktop</span><span data-i18n="cmp.1.rd">Your whole desktop, zoomed in to read</span></td>
-                <td><span class="cmp__k">SSH + tmux</span><span data-i18n="cmp.1.ssh">Terminal text</span></td>
-                <td class="cmp__mimi"><span class="cmp__k">Mimi Remote</span><span data-i18n="cmp.1.mimi">Conversation, tool steps, approvals and changes laid out for the phone</span></td>
-              </tr>
-              <tr>
-                <th scope="row" data-i18n="cmp.2.t">How you reply and approve</th>
-                <td><span class="cmp__k" data-i18n="cmp.rd">Remote desktop</span><span data-i18n="cmp.2.rd">Click and type on a tiny screen</span></td>
-                <td><span class="cmp__k">SSH + tmux</span><span data-i18n="cmp.2.ssh">Type and press keys in a terminal</span></td>
-                <td class="cmp__mimi"><span class="cmp__k">Mimi Remote</span><span data-i18n="cmp.2.mimi">A composer and buttons</span></td>
-              </tr>
-              <tr>
-                <th scope="row" data-i18n="cmp.3.t">When the agent needs you</th>
-                <td><span class="cmp__k" data-i18n="cmp.rd">Remote desktop</span><span data-i18n="cmp.3.rd">No alert</span></td>
-                <td><span class="cmp__k">SSH + tmux</span><span data-i18n="cmp.3.ssh">Needs extra setup</span></td>
-                <td class="cmp__mimi"><span class="cmp__k">Mimi Remote</span><span data-i18n="cmp.3.mimi">A lock-screen notification</span></td>
-              </tr>
-              <tr>
-                <th scope="row" data-i18n="cmp.4.t">First connection</th>
-                <td><span class="cmp__k" data-i18n="cmp.rd">Remote desktop</span><span data-i18n="cmp.4.rd">Install remote-control software and sign in</span></td>
-                <td><span class="cmp__k">SSH + tmux</span><span data-i18n="cmp.4.ssh">Enable SSH, set up keys, install tmux</span></td>
-                <td class="cmp__mimi"><span class="cmp__k">Mimi Remote</span><span data-i18n="cmp.4.mimi">Install Mimi Remote on the computer, scan a QR code</span></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- ── Open source ──────────────────────────────────────────── -->
-    <section class="section trust" id="open-source" aria-labelledby="trust-title">
-      <div class="wrap">
-        <header class="section__head reveal">
-          <p class="eyebrow" data-i18n="trust.eyebrow">Open source</p>
-          <h2 class="h2" id="trust-title" data-i18n="trust.title">Free and open source.<br />Nothing to sign up for.</h2>
-        </header>
-        <ul class="trust__grid" role="list">
-          <li class="reveal">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8.5 7-5 5 5 5M15.5 7l5 5-5 5M13.5 4.5l-3 15"/></svg>
-            <h3 data-i18n="trust.1.t">Public source code</h3>
-            <p data-i18n="trust.1.n">The iPhone and iPad app, the computer service and the Claude bridge, all on GitHub.</p>
-          </li>
-          <li class="reveal">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5 19.5 6v5.5c0 4.6-3.2 8-7.5 9-4.3-1-7.5-4.4-7.5-9V6Z"/><path d="m9 12 2.2 2.2L15.5 10"/></svg>
-            <h3 data-i18n="trust.2.t">Your data stays home</h3>
-            <p data-i18n="trust.2.n">Project files, session history and runtime credentials stay on your own computer.</p>
-          </li>
-          <li class="reveal">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="14.5" r="4.5"/><path d="m11.2 11.3 8.3-8.3M16.5 6l2.5 2.5M14 8.5l2 2"/></svg>
-            <h3 data-i18n="trust.3.t">Your own agent accounts</h3>
-            <p data-i18n="trust.3.n">Use the Codex or Claude Code sign-in already on your computer. Mimi never handles those credentials.</p>
-          </li>
-        </ul>
-        <p class="trust__more reveal">
-          <a class="btn btn--ghost" href="https://github.com/gaixianggeng/mimi-remote" target="_blank" rel="noopener noreferrer" data-i18n="trust.github">View the source on GitHub</a>
-        </p>
-      </div>
-    </section>
-
-    <!-- ── FAQ ──────────────────────────────────────────────────── -->
-    <section class="section" id="faq" aria-labelledby="faq-title">
-      <div class="wrap faq">
-        <header class="faq__head reveal">
-          <p class="eyebrow" data-i18n="faq.eyebrow">FAQ</p>
-          <h2 class="h2" id="faq-title" data-i18n="faq.title">Before you<br />install.</h2>
-        </header>
-        <div class="faq__list reveal">
-          <details class="qa">
-            <summary data-i18n="faq.1.q">Do I sign in to OpenAI or Anthropic on my phone?</summary>
-            <p data-i18n="faq.1.a">No. The app only connects to the computer you paired. The agent uses the Codex or Claude Code sign-in already on that computer, and Mimi Remote never handles those credentials.</p>
-          </details>
-          <details class="qa">
-            <summary data-i18n="faq.2.q">Does my computer need to stay on?</summary>
-            <p data-i18n="faq.2.a">Yes. The agent runs on the computer, so it has to stay awake and online while you connect.</p>
-          </details>
-          <details class="qa">
-            <summary data-i18n="faq.3.q">Where are my sessions stored?</summary>
-            <p data-i18n="faq.3.a">On your computer, by Codex, Claude Code, DeepSeek Harness or Antigravity (agy). Mimi Remote has no cloud account and does not host sessions.</p>
-          </details>
-          <details class="qa">
-            <summary data-i18n="faq.4.q">How do I connect when I'm not on the same network?</summary>
-            <p data-i18n="faq.4.a">Use Tailscale or self-hosted Tailcat for free, or subscribe to optional Mimi Relay (available in the mainland China App Store with a 7-day free trial) for end-to-end encrypted cross-network connections without installing another networking tool. See <a href="#connect">Connection</a>.</p>
-          </details>
-          <details class="qa">
-            <summary data-i18n="faq.5.q">Does it cost anything?</summary>
-            <p data-i18n="faq.5.a">The iPhone and iPad app and the computer software are free and open source. Local-network, Tailscale and self-hosted Tailcat connections remain free. In the mainland China App Store, an optional Mimi Relay subscription (¥18/month or ¥128/year, with a 7-day free trial) is available for managed encrypted relay across networks. Model usage counts against the Codex or Claude Code account on your computer.</p>
-          </details>
-          <details class="qa">
-            <summary data-i18n="faq.6.q">How is this different from the official mobile remote features from OpenAI and Anthropic?</summary>
-            <p data-i18n="faq.6.a">Each official feature serves its own agent. Mimi Remote connects to Codex, Claude Code, DeepSeek Harness and Antigravity (agy) in one app, works with Mac, Windows and Linux computers and switches between several of them, gives you a multi-column workspace on iPad, and is fully open source. The official features change quickly, so pick whatever fits the tools and accounts you use.</p>
-          </details>
-        </div>
-      </div>
-    </section>
-
-    <!-- ── Download ─────────────────────────────────────────────── -->
-    <section class="final" id="download">
-      <div class="wrap">
-        <img class="final__icon reveal" src="./assets/app-icon-256.webp" width="104" height="104" alt="" loading="lazy" />
-        <h2 class="h2 reveal" data-i18n="final.title">Your computer does the&nbsp;work.<br />Your phone stays in&nbsp;charge.</h2>
-        <p class="final__sub reveal" data-i18n="final.sub">Requires iOS or iPadOS 18 or later, plus a Mac, Windows or Linux computer with Codex CLI.</p>
-        <div class="cta reveal">
-          <a class="btn btn--primary btn--lg" href="https://apps.apple.com/app/id6778076511" target="_blank" rel="noopener noreferrer">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M16.37 1.43c0 1.14-.49 2.27-1.18 3.08-.74.9-1.99 1.57-2.99 1.57-.12 0-.23-.02-.3-.03-.01-.06-.04-.22-.04-.39 0-1.15.57-2.27 1.21-2.98.8-.94 2.14-1.64 3.25-1.68.03.13.05.28.05.43Zm4.56 15.71c-.03.07-.46 1.58-1.52 3.12-.94 1.34-1.94 2.71-3.43 2.71-1.52 0-1.9-.88-3.63-.88-1.7 0-2.3.91-3.67.91-1.38 0-2.33-1.26-3.43-2.8-1.29-1.82-2.32-4.63-2.32-7.28 0-4.28 2.8-6.55 5.55-6.55 1.45 0 2.68.95 3.6.95.87 0 2.22-1.01 3.9-1.01.61 0 2.89.06 4.37 2.19-.13.09-2.38 1.37-2.38 4.19 0 3.26 2.85 4.42 2.96 4.45Z"/></svg>
-            <span data-i18n="cta.appstore">Download on the App Store</span>
-          </a>
-          <a class="btn btn--tonal btn--lg" href="https://testflight.apple.com/join/jhGPbSk6" target="_blank" rel="noopener noreferrer" data-i18n="cta.testflight">Join the TestFlight beta</a>
-          <a class="btn btn--ghost btn--lg" href="https://github.com/gaixianggeng/mimi-remote/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="cta.host">Get the computer app</a>
-        </div>
-      </div>
-    </section>
-
   </main>
 
   <footer class="footer">
     <div class="wrap footer__inner">
-      <span class="footer__brand"><img src="./assets/app-icon-256.webp" width="22" height="22" alt="" loading="lazy" />Mimi Remote</span>
-      <nav class="footer__links" aria-label="Footer">
-        <a href="https://github.com/gaixianggeng/mimi-remote" target="_blank" rel="noopener noreferrer">GitHub</a>
-        <a href="https://github.com/gaixianggeng/mimi-remote#readme" data-href-zh="https://github.com/gaixianggeng/mimi-remote/blob/main/README.zh-CN.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.docs">Docs</a>
-        <a href="/privacy" data-preserve-lang data-i18n="footer.privacy">Privacy</a>
-        <a href="/terms" data-preserve-lang data-i18n="footer.terms">Terms</a>
-        <a href="https://github.com/gaixianggeng/mimi-remote/blob/main/docs/support.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.support">Support</a>
+      <a class="footer__brand" href="#top"><img src="/assets/app-icon-256.webp" width="22" height="22" alt="" loading="lazy">Mimi Remote</a>
+      <nav class="footer__links" aria-label="Footer" data-label-zh="页脚">
+        <a href="https://github.com/gaixianggeng/mimi-remote">GitHub</a>
+        <a href="/start/" data-preserve-lang data-zh="安装指南">Setup</a>
+        <a href="/updates/" data-preserve-lang data-zh="更新日志">What’s new</a>
+        <a href="https://testflight.apple.com/join/jhGPbSk6">TestFlight</a>
+        <a href="/privacy" data-preserve-lang data-zh="隐私">Privacy</a>
+        <a href="/terms" data-preserve-lang data-zh="条款">Terms</a>
+        <a href="https://github.com/gaixianggeng/mimi-remote/blob/main/docs/support.md" data-zh="支持">Support</a>
       </nav>
-      <p class="footer__fine" data-i18n="footer.fine">Mimi Remote is an independent open-source project and is not affiliated with OpenAI, Anthropic, DeepSeek, Google or Tailscale.</p>
+      <p class="footer__fine" data-zh="Mimi Remote 是独立开源项目，与 OpenAI、Anthropic、DeepSeek、Google 和 Tailscale 均无隶属或背书关系。">Mimi Remote is an independent open-source project, unaffiliated with OpenAI, Anthropic, DeepSeek, Google or Tailscale.</p>
       <p class="footer__fine"><a href="https://beian.miit.gov.cn/" target="_blank" rel="noopener noreferrer">苏ICP备2026066024号-2A</a></p>
     </div>
   </footer>
-
-  <script src="./site.js?v=20261209-2"></script>
 </body>
 </html>
