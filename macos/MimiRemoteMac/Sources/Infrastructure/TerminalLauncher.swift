@@ -87,14 +87,16 @@ enum TerminalLauncher {
         }
         let directory = FileManager.default.temporaryDirectory.appending(path: "mimi-handoff", directoryHint: .isDirectory)
         let url = directory.appending(path: "continue-\(UUID().uuidString.prefix(8)).command")
-        var scriptPrepared = false
         do {
             try FileManager.default.createDirectory(
                 at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
             )
             try Data(script(for: command).utf8).write(to: url, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
-            scriptPrepared = true
+        } catch {
+            throw TerminalLaunchError.scriptPreparationFailed
+        }
+        do {
             switch app {
             case .herdr:
                 try await openInHerdr(appURL: appURL, scriptPath: url.path, cwd: command.cwd, title: title)
@@ -103,13 +105,7 @@ enum TerminalLauncher {
             }
         } catch {
             try? FileManager.default.removeItem(at: url)
-            if error is TerminalLaunchError {
-                throw error
-            }
-            if scriptPrepared {
-                throw userFacingError(error, appTitle: app.title)
-            }
-            throw TerminalLaunchError.scriptPreparationFailed
+            throw userFacingError(error, appTitle: app.title)
         }
     }
 
