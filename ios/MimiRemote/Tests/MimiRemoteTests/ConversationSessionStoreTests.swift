@@ -5516,6 +5516,63 @@ extension ConversationDataFlowTests {
         XCTAssertNil(store.selectedCommandActionErrorMessage)
     }
 
+    func testSessionStoreUsesUserFacingErrorsForCommandActionRequests() async {
+        let project = makeProject(id: "proj_1")
+        let session = makeSession(id: "codex_action_failure", projectID: project.id, title: "动作失败", status: "history", source: "codex", resumeID: "action-failure")
+        let action = AgentCommandAction(
+            id: "go-test",
+            name: "Go Test",
+            command: "go",
+            args: ["test", "./..."],
+            workingDir: session.dir,
+            timeoutSeconds: 20
+        )
+        let previousResult = CommandActionRunResponse(
+            id: action.id,
+            name: action.name,
+            path: session.dir,
+            workingDir: session.dir,
+            command: action.command,
+            args: action.args,
+            success: false,
+            exitCode: 1,
+            output: "synthetic stderr",
+            truncated: false,
+            timedOut: false,
+            durationMS: 42
+        )
+        let listError = AgentAPIError.server(status: 503, message: "upstream unavailable")
+        let runError = AgentAPIError.server(status: 500, message: "request failed")
+        let client = MockSessionStoreClient(
+            projects: [project],
+            sessions: [session],
+            commandActionResults: [session.dir: .failure(listError)],
+            commandActionRunResults: ["\(session.dir)#\(action.id)": .failure(runError)]
+        )
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(),
+            conversationStore: ConversationStore(),
+            logStore: LogStore(),
+            clientFactory: { client }
+        )
+
+        store.selectedProjectID = project.id
+        await store.refreshAll(autoAttach: false)
+        await store.selectSession(session)
+        store.commandActionResultByPath[session.dir] = previousResult
+        store.commandActionHistoryByPath[session.dir] = [previousResult]
+
+        await store.refreshSelectedCommandActions()
+        XCTAssertEqual(store.selectedCommandActionErrorMessage, UserFacingError(listError).message)
+        XCTAssertNotEqual(store.selectedCommandActionErrorMessage, listError.localizedDescription)
+
+        await store.runSelectedCommandAction(action)
+        XCTAssertEqual(store.selectedCommandActionErrorMessage, UserFacingError(runError).message)
+        XCTAssertNotEqual(store.selectedCommandActionErrorMessage, runError.localizedDescription)
+        XCTAssertEqual(store.selectedCommandActionResult, previousResult)
+        XCTAssertEqual(store.selectedCommandActionHistory, [previousResult])
+    }
+
     func testSessionStoreQueuesCommandActionsFIFO() async {
         let project = makeProject(id: "proj_1")
         let session = makeSession(id: "codex_action_queue", projectID: project.id, title: "动作队列", status: "history", source: "codex", resumeID: "action-queue")

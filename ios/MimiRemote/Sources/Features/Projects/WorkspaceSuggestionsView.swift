@@ -144,7 +144,7 @@ struct WorkspaceSuggestionsView: View {
             let outcome = await onOpen(project)
             openingProjectID = nil
             if case .failed(let message) = outcome {
-                errorMessage = message
+                errorMessage = OpenWorkspaceSheetModel.userFacingOpenFailure(message)
             }
         }
     }

@@ -4,6 +4,40 @@ import XCTest
 
 @MainActor
 extension ConversationDataFlowTests {
+    func testQueueRestoreFailureDoesNotReportSaveOrExposeStorageDetails() {
+        let disk = QueueCancellationTestStore()
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: disk
+        )
+        disk.readError = CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: "queue-fixture.json"])
+        store.reloadQueuedTurns()
+        XCTAssertEqual(store.queuedTurnStorageErrorMessage, L10n.text("ui.queue_restore_failed"))
+        XCTAssertEqual(store.errorPresentation?.message, store.queuedTurnStorageErrorMessage)
+        XCTAssertEqual(store.errorPresentation?.technicalDetail, "queue-fixture.json")
+
+        let versionError = QueuedTurnStoreError.unsupportedVersion(42)
+        disk.readError = versionError
+        store.reloadQueuedTurns()
+        XCTAssertEqual(store.queuedTurnStorageErrorMessage, versionError.localizedDescription)
+
+        disk.readError = nil
+        store.reloadQueuedTurns()
+        XCTAssertNil(store.queuedTurnStorageErrorMessage)
+    }
+
+    func testClearingProfileReportsRemainingQueueWhenRemovalFails() async throws {
+        let disk = QueueCancellationTestStore()
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            queuedTurnStore: disk
+        )
+        disk.rejectRemoval = true
+        try await store.clearCurrentConnectionProfile()
+        XCTAssertEqual(store.queuedTurnStorageErrorMessage, L10n.text("ui.queue_cleanup_failed"))
+        XCTAssertEqual(store.errorPresentation?.message, store.queuedTurnStorageErrorMessage)
+    }
+
     func testQueueCancellationStorageFailurePreservesTimelineAndDispatchState() throws {
         let disk = QueueCancellationTestStore()
         let appStore = makeIsolatedAppStore()
@@ -40,7 +74,10 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(store.queuedGuidanceDispatchClientMessageIDs.contains(clientID))
         XCTAssertEqual(store.queuedTurnStartedIDBySessionID[sessionID], "started-turn")
         XCTAssertEqual(store.queuedTurnBlockedCompletionIDBySessionID[sessionID], "blocked-turn")
-        XCTAssertNotNil(store.queuedTurnStorageErrorMessage)
+        XCTAssertEqual(
+            store.queuedTurnStorageErrorMessage,
+            L10n.format("ui.failed_to_save_local_queue_value", L10n.text("ui.queue_free_space_before_retry"))
+        )
 
         disk.rejectWrites = false
         XCTAssertTrue(store.cancelQueuedRunningTurns(sessionID: sessionID, markMessagesFailed: true))
@@ -811,10 +848,13 @@ private struct StaleControlRuntimeFixture {
 
 private final class QueueCancellationTestStore: QueuedTurnPersisting {
     private var snapshots: [String: QueuedTurnProfileSnapshot] = [:]
+    var readError: Error?
     var rejectWrites = false
+    var rejectRemoval = false
 
     func load(profileID: String) throws -> QueuedTurnProfileSnapshot {
-        snapshots[profileID] ?? QueuedTurnProfileSnapshot(profileID: profileID, queuesBySessionID: [:])
+        if let readError { throw readError }
+        return snapshots[profileID] ?? QueuedTurnProfileSnapshot(profileID: profileID, queuesBySessionID: [:])
     }
 
     func save(_ snapshot: QueuedTurnProfileSnapshot) throws {
@@ -823,6 +863,7 @@ private final class QueueCancellationTestStore: QueuedTurnPersisting {
     }
 
     func remove(profileID: String) throws {
+        if rejectRemoval { throw CocoaError(.fileWriteNoPermission) }
         snapshots.removeValue(forKey: profileID)
     }
 }
