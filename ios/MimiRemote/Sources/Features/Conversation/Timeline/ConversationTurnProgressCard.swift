@@ -142,7 +142,8 @@ struct ConversationTurnProgressCard: View {
                 Text(showsAllSteps ? L10n.text("ui.turn_progress_fewer_steps")
                      : L10n.format("ui.turn_progress_all_steps", plan.steps.count))
                     .font(themeStore.uiFont(.caption, weight: .medium))
-                    .frame(minHeight: 44)
+                    .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
@@ -191,8 +192,8 @@ struct ConversationTurnProgressCard: View {
                         .foregroundStyle(tokens.tertiaryText)
                 }
             }
-            .contentShape(Rectangle())
             .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!canNavigate)
