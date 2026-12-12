@@ -28,6 +28,9 @@ func (p *appServerGatewayPolicy) notifyMessage(frame *appServerGatewayFrame) {
 	if route.runtime == "" {
 		return
 	}
+	if runtime == appServerRuntimeCodexID {
+		message.Intermediate = p.router.hasFollowingTurn(frame, message.ThreadID, strings.TrimPrefix(message.MessageID, "turn:"))
+	}
 	message.ProjectID = route.projectID
 	message.ScopeID = route.scopeID
 	message.CWD = route.cwd

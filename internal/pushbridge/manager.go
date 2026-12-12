@@ -86,7 +86,13 @@ func NewManager(options Options) *Manager {
 	engine := newLiveActivityEngine(options.ActivityTicketStore, manager.hostTag)
 	engine.send = client.NotifyLiveActivity
 	engine.dispatch = func(delivery func(context.Context)) { manager.Dispatch(delivery, PushDispatchTimeout) }
-	engine.deviceActive = manager.deviceActive
+	engine.deviceActive = func(id string) bool {
+		if !manager.Enabled() {
+			return false
+		}
+		device, ok := manager.devices.Get(id)
+		return ok && !device.TerminalOnly
+	}
 	engine.enabled = manager.Enabled
 	engine.lifecycle = &manager.deviceLifecycle
 	manager.liveActivities = engine
@@ -123,7 +129,13 @@ var retireDeviceAfterRemove func()
 func (m *Manager) RegisterDevice(device Device) (Device, error) {
 	m.deviceLifecycle.Lock()
 	defer m.deviceLifecycle.Unlock()
-	return m.devices.Register(device)
+	registered, err := m.devices.Register(device)
+	if err == nil && registered.TerminalOnly {
+		// 从旧版升级时，已经登记的活动票据和未决审批也要停止。
+		m.actions.RevokeDevice(device.ID)
+		m.liveActivities.RemoveDevice(device.ID)
+	}
+	return registered, err
 }
 
 // RetireDevice 注销设备并撤销它的句柄和活动票据。三步在同一临界区内完成。
@@ -202,7 +214,12 @@ func (m *Manager) PreparePending(request ApprovalRequest) (Action, PreparedDeliv
 		// 未登记的审批方法不推送：宁可少一条提醒，也不把未知语义推上锁屏。
 		return Action{}, nil, false
 	}
-	devices := m.devices.Active()
+	var devices []Device
+	for _, device := range m.devices.Active() {
+		if !device.TerminalOnly {
+			devices = append(devices, device)
+		}
+	}
 	if len(devices) == 0 {
 		return Action{}, nil, false
 	}
@@ -436,6 +453,11 @@ func (m *Manager) fanout(ctx context.Context, action Action, event string, devic
 		deliveries.Add(1)
 		go func() {
 			defer deliveries.Done()
+			// 准备和实际发送之间，旧客户端可能已换成只接收结果的版本。
+			current, ok := m.devices.Get(device.ID)
+			if !ok || (current.TerminalOnly && (!device.TerminalOnly || !isTerminalEvent(event))) {
+				return
+			}
 			deviceCtx, cancel := context.WithTimeout(ctx, providerTimeout)
 			defer cancel()
 			notification := Notification{

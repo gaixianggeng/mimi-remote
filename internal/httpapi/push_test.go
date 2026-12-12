@@ -425,8 +425,7 @@ func TestPushStatusReportsActionableKinds(t *testing.T) {
 func TestPushDeviceHolderWaitingCapabilityEchoAndLegacyRefresh(t *testing.T) {
 	provider := newFakePushProvider(t)
 	server, _ := pushTestFixture(t, "ws://unused", provider.server.URL)
-	supported := true
-	if response := registerPushDeviceWithCapability(t, server, "device-a", &supported); response["supports_holder_waiting"] != true {
+	if response := registerPushDeviceWithFields(t, server, "device-a", map[string]any{"supports_holder_waiting": true, "terminal_only": true}); response["supports_holder_waiting"] != true || response["terminal_only"] != true {
 		t.Fatalf("POST 必须回显新能力：%v", response)
 	}
 	req, _ := http.NewRequest(http.MethodGet, server.URL+"/api/push/status", nil)
@@ -448,11 +447,11 @@ func TestPushDeviceHolderWaitingCapabilityEchoAndLegacyRefresh(t *testing.T) {
 		t.Fatalf("GET status 设备数量异常：%v", devices)
 	}
 	device, _ := devices[0].(map[string]any)
-	if device["supports_holder_waiting"] != true {
+	if status["supports_terminal_only"] != true || device["terminal_only"] != true || device["supports_holder_waiting"] != true {
 		t.Fatalf("GET status 必须回显新能力：%v", device)
 	}
 	// 旧请求没有这个字段，刷新同一设备时必须回到 false，不能沿用旧值。
-	if response := registerPushDeviceWithCapability(t, server, "device-a", nil); response["supports_holder_waiting"] != false {
+	if response := registerPushDeviceWithCapability(t, server, "device-a", nil); response["supports_holder_waiting"] != false || response["terminal_only"] != false {
 		t.Fatalf("旧请求刷新必须回显 false：%v", response)
 	}
 }
