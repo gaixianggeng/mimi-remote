@@ -89,15 +89,13 @@ final class UserFacingErrorTests: XCTestCase {
         )
         XCTAssertEqual(
             composer.userFacingVoiceTranscriptionError(disabled),
-            L10n.format("ui.speech_transcription_failed", disabledMessage)
+            L10n.format("ui.speech_transcription_failed", L10n.text("ui.voice_transcription_codex_disabled"))
         )
         XCTAssertTrue(composer.userFacingVoiceTranscriptionError(login).contains(loginMessage))
         let missingLoginMessage = composer.userFacingVoiceTranscriptionError(missingLogin)
-        let expectedMissingLoginReason = UserFacingError.presentableComputerReason(missingLoginGuidance)
-            ?? UserFacingError(missingLogin).message
         XCTAssertEqual(
             missingLoginMessage,
-            L10n.format("ui.speech_transcription_failed", expectedMissingLoginReason)
+            L10n.format("ui.speech_transcription_failed", L10n.text("ui.voice_transcription_codex_login_missing"))
         )
         XCTAssertFalse(missingLoginMessage.contains("/private/example"))
         XCTAssertFalse(ComposerView.isRetryableVoiceTranscriptionError(login))

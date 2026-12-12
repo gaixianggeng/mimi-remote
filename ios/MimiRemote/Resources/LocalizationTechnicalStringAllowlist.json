@@ -74,6 +74,14 @@
       "reason": "Matches an upstream protocol/error payload and is not displayed as product UI."
     },
     {
+      "value": "Codex 在 Mimi 中已关闭，语音转写不可用",
+      "reason": "Matches an agentd voice-transcription error and is remapped to localized product UI."
+    },
+    {
+      "value": "未找到 Codex 登录态，",
+      "reason": "Matches an agentd voice-transcription error prefix and is remapped to localized product UI."
+    },
+    {
       "value": "登录态已失效",
       "reason": "Matches an upstream protocol/error payload and is not displayed as product UI."
     },

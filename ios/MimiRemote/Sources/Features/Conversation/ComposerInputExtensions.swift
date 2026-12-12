@@ -1669,12 +1669,10 @@ extension ComposerView {
     nonisolated static func readableVoiceTranscriptionServerMessage(_ rawMessage: String) -> String? {
         let message = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
         if message == "Codex 在 Mimi 中已关闭，语音转写不可用" {
-            return message
+            return L10n.text("ui.voice_transcription_codex_disabled")
         }
-        if message.hasPrefix("未找到 Codex 登录态，"),
-           let detailSeparator = message.lastIndex(of: "：") {
-            let guidance = String(message[..<detailSeparator])
-            return UserFacingError.presentableComputerReason(guidance)
+        if message.hasPrefix("未找到 Codex 登录态，") {
+            return L10n.text("ui.voice_transcription_codex_login_missing")
         }
         return nil
     }
