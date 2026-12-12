@@ -108,10 +108,10 @@ export function createApp(options: AppOptions): App {
   const overlay = new Overlay(path.join(stateDir, "overlay.json"), legacyIndex);
   const desktopSpawns = new DesktopSpawnIndex();
   const catalog = new Catalog({ sessions, transcripts, activity, directories, overlay, desktopSpawns });
-  const history = new HistoryStore({ sessions, transcripts, overlay });
   const claudeExecutable = options.claudeExecutable ?? defaultClaudeExecutable;
   const claudeCode = new ClaudeCodeVersionGate(claudeExecutable, options.probeClaudeCode);
-  const manager = new ThreadManager({
+  const manager: ThreadManager = new ThreadManager({
+    previousTasks: id => history.previousTasks(id),
     claudeExecutable,
     promptSuggestionsSupported: () => claudeCode.supportsPromptSuggestions,
     log: options.log,
@@ -151,6 +151,7 @@ export function createApp(options: AppOptions): App {
       return ms === undefined ? undefined : Math.floor(ms / 1000);
     },
   });
+  const history: HistoryStore = new HistoryStore({ sessions, transcripts, overlay, progress: id => manager.get(id)?.progress });
   const holders = () => manager.holders();
   const activeTurnId = (threadId: string) => manager.get(threadId)?.activeTurnId;
   const threads = createThreadHandlers(catalog, history, {

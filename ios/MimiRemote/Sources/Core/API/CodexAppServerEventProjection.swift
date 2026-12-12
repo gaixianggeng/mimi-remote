@@ -1434,9 +1434,18 @@ extension CodexAppServerSessionRuntime {
         let turns = thread["turns"]?.arrayValue ?? []
         var indices: [SessionID: Int] = [:]
         for (index, turn) in turns.enumerated() {
-            guard let raw = turn.objectValue, let items = raw["items"]?.arrayValue, !items.isEmpty else { continue }
+            guard let raw = turn.objectValue else { continue }
+            let items = raw["items"]?.arrayValue ?? []
+            let progress = runtimeProvider == "claude" ? raw["claudeProgress"]?.objectValue : nil
+            guard !items.isEmpty || progress != nil else { continue }
             var rows = historyMembers(items.lazy.compactMap(\.objectValue), parent: id)
-            guard !rows.isEmpty else { continue }
+            if let progress {
+                let snapshots = ClaudeProgressProjection.members(progress, parent: id, history: true)
+                let seen = Set(snapshots.map(\.id))
+                rows = snapshots + rows.filter { !seen.contains($0.id) }
+            }
+            let plan = progress.flatMap(ClaudeProgressProjection.plan)
+            guard !rows.isEmpty || plan != nil else { continue }
             for position in rows.indices {
                 rows[position].historyPosition = MemberHistoryPosition(page: 0, turn: index, offset: 0)
                 var member = rows[position]
@@ -1449,7 +1458,7 @@ extension CodexAppServerSessionRuntime {
                 }
             }
             if let turnID = raw["id"]?.stringValue {
-                changes.append(TurnProgressUpdate(turnID: turnID, members: rows, isHistory: true))
+                changes.append(TurnProgressUpdate(turnID: turnID, plan: plan, members: rows, isHistory: true))
             }
         }
         return result
@@ -1533,6 +1542,7 @@ extension CodexAppServerSessionRuntime {
                 status: status
             )
         case "collabAgentToolCall":
+            guard !ClaudeProgressProjection.hasMember(in: item) else { return nil }
             let title = nonEmpty(item["agentNickname"]?.stringValue, item["nickname"]?.stringValue, item["tool"]?.stringValue, L10n.text("ui.sub_agent")) ?? L10n.text("ui.sub_agent")
             let subtitle = nonEmpty(item["agentRole"]?.stringValue, item["role"]?.stringValue)
             return SessionContextTask(id: id, kind: "subagent", title: title, subtitle: subtitle, status: status)

@@ -57,6 +57,10 @@ enum CodexSubagentItemProjection {
         let succeeded = item["status"]?.stringValue == "completed"
         return receivers.map { id in
             let state = states[id]?.objectValue ?? [:]
+            if let raw = state["claudeMember"]?.objectValue,
+               let member = ClaudeProgressProjection.member(raw, parent: parent), member.id == id {
+                return member
+            }
             let status = text(state, "status") ?? states[id]?.stringValue
             let swarm = SwarmMemberSnapshot(state)
             let name = text(state, "agentNickname", "nickname") ?? (individual ? text(item, "agentNickname", "nickname") : nil)

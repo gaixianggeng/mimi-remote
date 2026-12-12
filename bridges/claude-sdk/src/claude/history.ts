@@ -5,6 +5,7 @@ import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadIte
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
+import { ClaudeTaskProgress, type ClaudeProgressSnapshot } from "./taskProgress.ts";
 import { ItemIdAllocator, notificationTurnId } from "./itemIds.ts";
 import { completeToolItem, isHiddenTool, isTurnHintItem, toolUseItem, unfinishedToolItem, type ToolOutput } from "./tools.ts";
 
@@ -18,6 +19,8 @@ export interface HistoryMessage {
   isQueuedCommand?: boolean;
   /** 用户记录的来源；后台任务完成通知带 `{ kind: "task-notification", runId }`。 */
   origin?: unknown;
+  tool_use_result?: unknown;
+  session_id?: string;
 }
 
 type Block = Record<string, unknown> & { type?: unknown };
@@ -148,6 +151,7 @@ export interface TranslateOptions {
 }
 
 export function messagesToTurns(messages: readonly HistoryMessage[], options: TranslateOptions): Turn[] {
+  const progress = new ClaudeTaskProgress();
   const turns: TurnDraft[] = [];
   const ids = new ItemIdAllocator();
   const toolIndex = new Map<string, { turn: TurnDraft; index: number }>();
@@ -184,6 +188,7 @@ export function messagesToTurns(messages: readonly HistoryMessage[], options: Tr
         const target = toolIndex.get(String(result.tool_use_id ?? ""));
         if (!target) continue;
         const item = target.turn.items[target.index]!;
+        progress.result(result, toolResults.length === 1 ? message.tool_use_result : undefined);
         target.turn.items[target.index] = completeToolItem(item, toolOutput(result), options.isMimiTaskProposal);
         target.turn.completedAt = seconds(message.timestamp) ?? target.turn.completedAt;
       }
@@ -195,6 +200,8 @@ export function messagesToTurns(messages: readonly HistoryMessage[], options: Tr
         continue;
       }
       if (prompt.kind === "notification") {
+        const text = typeof rest === "string" ? rest : rest.length === 1 ? rest[0]?.text : undefined;
+        progress.savedNotification(message.origin, text);
         // 回合进行中送达的通知被 CLI 并进当前回合（SDK 标为排队消息），实时侧也不另开回合。
         if (message.isQueuedCommand && current) continue;
         // 回合之间送达的通知让 Claude 自己接着回复，实时侧为它开一个没有用户消息的回合，ID 规则见
@@ -232,6 +239,7 @@ export function messagesToTurns(messages: readonly HistoryMessage[], options: Tr
         const thinking = typeof block.thinking === "string" ? block.thinking : "";
         turn.items.push({ type: "reasoning", id: ids.reasoning(apiMessageId), summary: [], content: thinking ? [thinking] : [] });
       } else if (block.type === "tool_use" && typeof block.id === "string" && !isHiddenTool(String(block.name ?? ""))) {
+        progress.tool(turn.id, block);
         turn.items.push(toolUseItem(block.id, String(block.name ?? ""), block.input, options.sessionId));
         toolIndex.set(block.id, { turn, index: turn.items.length - 1 });
       }
@@ -246,12 +254,14 @@ export function messagesToTurns(messages: readonly HistoryMessage[], options: Tr
     const items = draft.items.map((item) => {
       const pending = toolIndex.get(item.id);
       const unfinished = pending && "status" in item && item.status === "inProgress";
-      return unfinished ? unfinishedToolItem(item, toolsPending) : item;
+      return progress.decorate(unfinished ? unfinishedToolItem(item, toolsPending) : item);
     });
     const status: TurnStatus = running && draft.status === "completed" ? "inProgress" : draft.status;
     const durationMs =
       draft.startedAt !== null && draft.completedAt !== null ? (draft.completedAt - draft.startedAt) * 1000 : null;
+    const claudeProgress = progress.snapshot(draft.id);
     return {
+      ...(claudeProgress ? { claudeProgress } : {}),
       id: draft.id,
       rootTurnId: null,
       items,
@@ -275,4 +285,28 @@ export function summarizeTurn(turn: Turn): Turn {
     itemsView: "summary",
     items: turn.items.filter((item) => item.type === "userMessage" || item.type === "agentMessage" || isTurnHintItem(item)),
   };
+}
+
+// Overlay only live facts whose native invocation is still on the selected
+// branch. No additional read, no mutation of the shared history cache.
+export function withRuntimeProgress(turns: Turn[], runtime?: ClaudeTaskProgress): Turn[] {
+  if (!runtime?.revision) return turns;
+  return turns.map(turn => {
+    const live = runtime.snapshot(turn.id);
+    if (!live) return turn;
+    const recorded = (turn as Turn & { claudeProgress?: ClaudeProgressSnapshot }).claudeProgress;
+    const current = new Map(live.members?.map(row => [row.id, row]));
+    const members = recorded?.members?.map(row => {
+      const latest = current.get(row.id);
+      if (!latest) return row;
+      if (row.runId && (!latest.runId || latest.runId < row.runId)) return row;
+      return latest;
+    });
+    const checklist = recorded?.checklist ?? (runtime.hasVisibleChecklist(turn.id, turn.items) ? live.checklist : undefined);
+    if (!members?.length && !checklist) return turn;
+    return {
+      ...turn, claudeProgress: { members, checklist },
+      items: turn.items.map(item => runtime.decorate(item)),
+    };
+  });
 }

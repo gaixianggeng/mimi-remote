@@ -715,6 +715,7 @@
 		FF1D6935B9D557E705085E5D /* testFailureToastWithRetryAndExpandedDetailsOnIPhone.1.png in Resources */ = {isa = PBXBuildFile; fileRef = 702EDBE699CF33D7487AEA8D /* testFailureToastWithRetryAndExpandedDetailsOnIPhone.1.png */; };
 		FF30D18FE63EA561E779924B /* testCrossSessionContinuationHidesInternalAddresses.1.png in Resources */ = {isa = PBXBuildFile; fileRef = CB64B805952E5CC416C28EAF /* testCrossSessionContinuationHidesInternalAddresses.1.png */; };
 		C09EECC58FA1778205CEAC34 /* CodexSubagentItemProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 507A3F871195855605B8DFDC /* CodexSubagentItemProjection.swift */; };
+		65B4FD0611DC492EA8FB1533 /* ClaudeProgressProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FC249E1538D48848BA9772A /* ClaudeProgressProjection.swift */; };
 		F9D1E6440AE41F3362B666B0 /* SubagentStatusPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7EB5D21954E669B4DAA53C00 /* SubagentStatusPresentation.swift */; };
 		66CE77AB7809227ECBA22185 /* SessionStoreSubagentApprovals.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC54F81F19BD2184126E7585 /* SessionStoreSubagentApprovals.swift */; };
 /* End PBXBuildFile section */
@@ -1463,6 +1464,7 @@
 		FF05DA7F5D79908E657BE936 /* SessionStorePermissionUpdateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStorePermissionUpdateTests.swift; sourceTree = "<group>"; };
 		FFB374BAC8444A29B353D6C9 /* MimiTailcatBridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = MimiTailcatBridge.m; sourceTree = "<group>"; };
 		507A3F871195855605B8DFDC /* CodexSubagentItemProjection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CodexSubagentItemProjection.swift; sourceTree = "<group>"; };
+		3FC249E1538D48848BA9772A /* ClaudeProgressProjection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClaudeProgressProjection.swift; sourceTree = "<group>"; };
 		7EB5D21954E669B4DAA53C00 /* SubagentStatusPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubagentStatusPresentation.swift; sourceTree = "<group>"; };
 		FC54F81F19BD2184126E7585 /* SessionStoreSubagentApprovals.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionStoreSubagentApprovals.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -1575,6 +1577,7 @@
 				57B0D278D851C95B679B76DA /* ClaudeTaskHistoryProjection.swift */,
 				6036EFDA68740D7E80018DB4 /* CodexAppServerEventSequenceClock.swift */,
 				507A3F871195855605B8DFDC /* CodexSubagentItemProjection.swift */,
+				3FC249E1538D48848BA9772A /* ClaudeProgressProjection.swift */,
 				D9DBC783F30E6F12D571C687 /* ContextWindowUsage.swift */,
 				7E03C979804067F1D734E523 /* ConversationActivityDetailText.swift */,
 				2632490C73037BE75ED3B108 /* ConversationApprovalOutcome.swift */,
@@ -3310,6 +3313,7 @@
 				F660CF6678E0A20AFBA5755C /* CodexAppServerSessionConnection.swift in Sources */,
 				040BC24F9850CCE469B64B10 /* CodexAppServerSessionIndexProjection.swift in Sources */,
 				C09EECC58FA1778205CEAC34 /* CodexSubagentItemProjection.swift in Sources */,
+				65B4FD0611DC492EA8FB1533 /* ClaudeProgressProjection.swift in Sources */,
 				5344C41233BA0E47A0C29FDA /* CodexAppServerSessionRuntime.swift in Sources */,
 				4BD3D2DB2EEC2DE0447C75DC /* CodexAppServerSlashCommands.swift in Sources */,
 				A9672A5CCD14CB34B13ED66A /* CodexAppServerThreadOwnership.swift in Sources */,

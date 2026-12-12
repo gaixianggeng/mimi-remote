@@ -112,6 +112,7 @@ extension SessionStore {
     func usesLocalMemberDetails(_ relation: SessionContextSubagent, parent: SessionID) -> Bool {
         guard let session = selectedSession, session.id == parent else { return true }
         let provider = SessionRuntimePresentation(session: session).kind
+        if provider == .claude { return true }
         let child = sessionsByID[relation.id]
         if let child, SessionRuntimePresentation(session: child).kind != provider { return true }
         if relation.swarm != nil || provider == .antigravity {

@@ -13,7 +13,7 @@ extension CodexAppServerSessionRuntime {
         var seenApprovalRequestIDs: Set<CodexAppServerRequestID> = []
         let approvalEvents = pendingApprovalRequestsByID.values.compactMap { request -> AgentEvent? in
             guard approvalSessionID(for: request) == sessionID,
-                  swarmApprovalSource(request) == nil,
+                  memberApprovalSource(request) == nil,
                   seenApprovalRequestIDs.insert(request.id).inserted else {
                 return nil
             }
@@ -30,16 +30,22 @@ extension CodexAppServerSessionRuntime {
         return approvalEvents + userInputEvents
     }
 
-    // agy multiplexes member approvals on the coordinator's connection.
+    // agy and Claude multiplex member approvals on the coordinator's connection.
     // A human-readable prefix cannot establish a member identity.
-    func swarmApprovalSource(_ request: CodexAppServerServerRequest) -> SessionID? {
-        guard runtimeProvider == "agy", let params = request.params?.objectValue,
-              params["sourceKind"]?.stringValue == "swarm_member",
+    func memberApprovalSource(_ request: CodexAppServerServerRequest) -> SessionID? {
+        guard let params = request.params?.objectValue,
               let owner = CodexSubagentItemProjection.validID(params["threadId"]?.stringValue),
-              owner == approvalSessionID(for: request),
-              let member = CodexSubagentItemProjection.validID(params["swarmMemberId"]?.stringValue),
-              member != owner else { return nil }
-        return member
+              owner == approvalSessionID(for: request) else { return nil }
+        let member: String?
+        switch (runtimeProvider, params["sourceKind"]?.stringValue) {
+        case ("agy", "swarm_member"):
+            member = CodexSubagentItemProjection.validID(params["swarmMemberId"]?.stringValue)
+        case ("claude", "claude_agent"):
+            member = ClaudeProgressProjection.memberID(params["claudeMemberId"]?.stringValue)
+        default:
+            return nil
+        }
+        return member == owner ? nil : member
     }
 
     private func interactionItemID(_ request: CodexAppServerServerRequest) -> String {
@@ -212,7 +218,7 @@ extension CodexAppServerSessionRuntime {
     }
 
     func emitPendingInteraction(_ event: AgentEvent, request: CodexAppServerServerRequest) {
-        if case .approvalRequest(let value, _) = event, swarmApprovalSource(request) != nil {
+        if case .approvalRequest(let value, _) = event, memberApprovalSource(request) != nil {
             // Never overwrite a concurrent coordinator approval or replay a
             // member as an actionable main-session approval.
             if let key = pendingRequestKey(for: request), pendingApprovalRequestsByID[key] == request {
@@ -272,7 +278,7 @@ extension CodexAppServerSessionRuntime {
 
     private func registerSubagentApproval(_ value: AgentApprovalRequest, key: CodexPendingRequestKey) {
         guard let request = pendingApprovalRequestsByID[key], activeApprovalTickets[key] == nil else { return }
-        let source = swarmApprovalSource(request)
+        let source = memberApprovalSource(request)
         let parent: SessionID
         let nickname: String?
         let role: String?
@@ -280,7 +286,8 @@ extension CodexAppServerSessionRuntime {
             parent = key.sessionID
             let params = request.params?.objectValue
             nickname = CodexSubagentItemProjection.preview(
-                params?["swarmMember"]?.stringValue ?? params?["agentNickname"]?.stringValue
+                runtimeProvider == "claude" ? params?["claudeMemberNickname"]?.stringValue
+                    : (params?["swarmMember"]?.stringValue ?? params?["agentNickname"]?.stringValue)
             )
             role = nil
         } else {
@@ -313,7 +320,7 @@ extension CodexAppServerSessionRuntime {
         }.sorted { $0.order < $1.order }
         member.liveInputCount = pendingUserInputRequestsByID.keys.filter { $0.sessionID == child }.count
         member.pendingApproval = member.liveApprovals?.first?.approval
-        if runtimeProvider == "agy" {
+        if runtimeProvider == "agy" || runtimeProvider == "claude" {
             member.nickname = member.pendingApproval?.sourceSubagentNickname
             member.canAcceptDirectInput = false
         }
@@ -365,7 +372,7 @@ extension CodexAppServerSessionRuntime {
             throw CodexAppServerSessionRuntimeError.approvalNotFound(ticket.approval.id)
         }
         if let source = ticket.sourceMemberID {
-            guard key.sessionID == parent, swarmApprovalSource(request) == source else {
+            guard key.sessionID == parent, memberApprovalSource(request) == source else {
                 throw CodexAppServerSessionRuntimeError.approvalNotFound(ticket.approval.id)
             }
         } else {
@@ -522,7 +529,7 @@ extension CodexAppServerSessionRuntime {
 
     func remainingPendingApprovalRequest(sessionID: SessionID, turnID: TurnID?) -> CodexAppServerServerRequest? {
         Set(pendingApprovalRequestsByID.values).first {
-            swarmApprovalSource($0) == nil && approvalSessionID(for: $0) == sessionID && pendingRequest($0, matchesTurnID: turnID)
+            memberApprovalSource($0) == nil && approvalSessionID(for: $0) == sessionID && pendingRequest($0, matchesTurnID: turnID)
         }
     }
 
@@ -540,7 +547,7 @@ extension CodexAppServerSessionRuntime {
 
     func pendingApproval(sessionID: SessionID, approvalID id: String) -> CodexAppServerServerRequest? {
         let matches = pendingApprovalRequestsByID.compactMap { key, request in
-            key.sessionID == sessionID && swarmApprovalSource(request) == nil && approvalID(for: request) == id ? request : nil
+            key.sessionID == sessionID && memberApprovalSource(request) == nil && approvalID(for: request) == id ? request : nil
         }
         return matches.count == 1 ? matches.first : nil
     }

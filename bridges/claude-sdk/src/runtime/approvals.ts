@@ -14,6 +14,7 @@ export interface ToolPermissionRequest {
   toolName: string;
   input: Record<string, unknown>;
   toolUseID: string;
+  member?: { id: string; nickname?: string };
   suggestions?: PermissionUpdate[];
   decisionReason?: string;
   blockedPath?: string;
@@ -113,6 +114,11 @@ export function serverRequestFor(request: ToolPermissionRequest, context: Approv
     turnId: context.turnId,
     itemId: request.toolUseID,
     startedAtMs: Date.now(),
+    ...(request.member ? {
+      sourceKind: "claude_agent",
+      claudeMemberId: request.member.id,
+      claudeMemberNickname: request.member.nickname,
+    } : {}),
     reason: request.decisionReason ?? null,
     inputSummary: summary(request.input),
     toolName: request.toolName,

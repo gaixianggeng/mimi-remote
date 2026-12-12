@@ -675,6 +675,8 @@ struct CodexAppServerEventProjector {
         let metadata = makeMetadata(from: params)
 
         switch notification.method {
+        case "thread/claudeProgress/updated":
+            return ClaudeProgressProjection.event(params, metadata: metadata)
         case "_mimi/turn/promptSuggestion":
             guard let suggestion = AgentPromptSuggestion(params: params),
                   metadata.sessionID != nil, metadata.turnID != nil else { return nil }
@@ -1472,6 +1474,7 @@ struct CodexAppServerEventProjector {
                 status: status
             )
         case "collabAgentToolCall":
+            guard !ClaudeProgressProjection.hasMember(in: item) else { return nil }
             let title = firstString(in: item, keys: ["tool", "agentNickname", "nickname"]) ?? L10n.text("ui.sub_agent")
             return SessionContextTask(id: id, kind: "subagent", title: title, subtitle: firstString(in: item, keys: ["agentRole", "role"]), status: status)
         default:

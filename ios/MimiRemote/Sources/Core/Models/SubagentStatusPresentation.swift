@@ -3,7 +3,7 @@ import SwiftUI
 /// A completed tool, an idle thread and a successful execution are distinct.
 enum SubagentProductStatus: String, Equatable {
     case unknown, dispatched, preparing, running, awaitingInput, awaitingApproval
-    case completed, failed, cancelled, closed, unavailable, parked, stopped, unconfirmed
+    case completed, failed, cancelled, closed, unavailable, parked, paused, stopped, unconfirmed
 
     var isTerminal: Bool {
         switch self {
@@ -41,6 +41,7 @@ enum SubagentProductStatus: String, Equatable {
         case "errored", "failed", "failure", "systemerror": return .failed
         case "interrupted", "cancelled", "canceled", "aborted": return .cancelled
         case "stopped": return .stopped
+        case "paused": return .paused
         case "parked": return .parked
         case "shutdown", "closed": return .closed
         case "notfound", "unavailable": return .unavailable
@@ -50,6 +51,7 @@ enum SubagentProductStatus: String, Equatable {
 
     var localizedText: String {
         switch self {
+        case .paused: return L10n.text("ui.turn_progress_paused")
         case .parked: return L10n.text("ui.sub_agent_parked")
         case .stopped: return L10n.text("ui.sub_agent_stopped")
         case .unconfirmed: return L10n.text("ui.to_be_confirmed")
@@ -69,7 +71,7 @@ enum SubagentProductStatus: String, Equatable {
 
     var symbolName: String {
         switch self {
-        case .parked: return "pause.circle"
+        case .parked, .paused: return "pause.circle"
         case .stopped: return "stop.circle.fill"
         case .unconfirmed, .unknown: return "questionmark.circle"
         case .dispatched: return "paperplane"
@@ -91,7 +93,7 @@ enum SubagentProductStatus: String, Equatable {
         case .awaitingApproval, .awaitingInput: return tokens.tint(for: .warning)
         case .completed: return .green
         case .failed: return .red
-        case .parked, .stopped, .unconfirmed, .cancelled, .closed, .unavailable, .unknown: return tokens.tertiaryText
+        case .parked, .paused, .stopped, .unconfirmed, .cancelled, .closed, .unavailable, .unknown: return tokens.tertiaryText
         }
     }
 }

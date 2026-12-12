@@ -1,6 +1,7 @@
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { DesktopSpawnIndex } from "./desktopSpawns.ts";
-import { messagesToTurns } from "./history.ts";
+import type { ClaudeTaskProgress, ClaudeProgressSnapshot } from "./taskProgress.ts";
+import { messagesToTurns, withRuntimeProgress } from "./history.ts";
 import type { Overlay } from "./overlay.ts";
 import type { ClaudeSessions, SessionInfo } from "./sdk.ts";
 import type { ActivityClock, TranscriptIndex, WorkingDirectories } from "./transcripts.ts";
@@ -97,14 +98,39 @@ export class HistoryStore {
   private readonly cache = new Map<string, { size: number; running: boolean; holderActive: boolean; turns: Turn[] }>();
   /** 同一会话、同一文件大小与状态的在途读取；并发的冷请求共用一次读取和投影（#913）。 */
   private readonly inflight = new Map<string, Promise<Turn[]>>();
+  private readonly projections = new WeakMap<Turn[], {
+    runtime: WeakRef<ClaudeTaskProgress>; revision: number; turns: Turn[];
+  }>();
 
-  constructor(private readonly deps: Pick<CatalogDeps, "sessions" | "transcripts" | "overlay">) {}
+  constructor(private readonly deps: Pick<CatalogDeps, "sessions" | "transcripts" | "overlay"> & {
+    progress?: (session: string) => ClaudeTaskProgress | undefined;
+  }) {}
 
   /**
    * `running`：会话仍有 turn 在运行，最后一轮没有结果的工具调用显示为进行中。
    * `holderActive`：别处持有方正在执行或等确认，只让这些工具调用保持进行中，不改回合状态。
    */
   async turns(sessionId: string, running = false, holderActive = false): Promise<Turn[]> {
+    const turns = await this.cachedTurns(sessionId, running, holderActive);
+    const runtime = this.deps.progress?.(sessionId);
+    if (!runtime?.revision) return turns;
+    const cached = this.projections.get(turns);
+    if (cached && cached.runtime.deref() === runtime && cached.revision === runtime.revision) return cached.turns;
+    const projected = withRuntimeProgress(turns, runtime);
+    this.projections.set(turns, { runtime: new WeakRef(runtime), revision: runtime.revision, turns: projected });
+    return projected;
+  }
+
+  async previousTasks(sessionId: string) {
+    const turns = await this.cachedTurns(sessionId, false, false);
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const turn = turns[i] as Turn & { claudeProgress?: ClaudeProgressSnapshot };
+      if (turn.claudeProgress?.checklist?.source === "tasks") return turn.claudeProgress.checklist;
+    }
+    return undefined;
+  }
+
+  private async cachedTurns(sessionId: string, running: boolean, holderActive: boolean): Promise<Turn[]> {
     await Promise.all([this.deps.transcripts.refresh(), this.deps.overlay.load()]);
     const size = this.deps.transcripts.get(sessionId)?.size ?? -1;
     const cached = this.cache.get(sessionId);
