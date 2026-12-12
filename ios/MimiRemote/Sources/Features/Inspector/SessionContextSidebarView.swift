@@ -436,7 +436,7 @@ struct SessionContextSidebarView: View {
                 DisclosureGroup {
                     subagentRows(subagents)
                 } label: {
-                    Text(L10n.format("ui.sub_agent_group_count", subagents.count))
+                    Text(SubagentStatusPresentation.summary(subagents, sessions: sessionStore.sessionsByID))
                         .font(themeStore.uiFont(.caption, weight: .medium))
                         .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
                         .accessibilityIdentifier("context.subagent.group")
@@ -450,36 +450,31 @@ struct SessionContextSidebarView: View {
     @ViewBuilder
     private func subagentRows(_ subagents: [SessionContextSubagent]) -> some View {
         ForEach(subagents) { subagent in
+            let status = SubagentStatusPresentation.productStatus(for: subagent, session: sessionStore.sessionsByID[subagent.id])
             Button {
                 openSubagentSession(subagent)
             } label: {
                 SubagentContextRow(
                     subagent: subagent,
-                    statusText: SubagentStatusPresentation.statusText(
-                        for: subagent,
-                        session: sessionStore.sessionsByID[subagent.id]
-                    )
+                    productStatus: status
                 )
             }
             .buttonStyle(.plain)
             .contentShape(Rectangle())
             .frame(minHeight: 44)
-            .accessibilityLabel(subagentAccessibilityLabel(subagent))
+            .accessibilityLabel(subagentAccessibilityLabel(subagent, status))
             .accessibilityHint(L10n.text("ui.open"))
             .accessibilityIdentifier("context.subagent.\(subagent.id)")
         }
     }
 
-    private func subagentAccessibilityLabel(_ subagent: SessionContextSubagent) -> String {
+    private func subagentAccessibilityLabel(_ subagent: SessionContextSubagent, _ status: SubagentProductStatus) -> String {
         [
             subagent.displayName,
             subagent.role,
-            SubagentStatusPresentation.statusText(
-                for: subagent,
-                session: sessionStore.sessionsByID[subagent.id]
-            ),
+            status.localizedText,
+            subagent.assignment,
             subagent.statusMessage,
-            subagent.pendingApproval != nil ? L10n.text("ui.pending_approval") : nil,
             subagent.canAcceptDirectInput == true ? nil : L10n.text("ui.read_only"),
         ]
         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1013,14 +1008,10 @@ private struct SubagentContextRow: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let subagent: SessionContextSubagent
-    let statusText: String?
+    let productStatus: SubagentProductStatus
 
     private var isReadOnly: Bool {
         subagent.canAcceptDirectInput != true
-    }
-
-    private var productStatus: SubagentProductStatus {
-        SubagentStatusPresentation.productStatus(for: subagent)
     }
 
     var body: some View {
@@ -1043,7 +1034,13 @@ private struct SubagentContextRow: View {
                     .foregroundStyle(tokens.primaryText)
                     .lineLimit(2)
 
-                if let role = subagent.role, !role.isEmpty {
+                if let assignment = subagent.assignment, !assignment.isEmpty {
+                    Text(assignment)
+                        .font(themeStore.uiFont(.caption2))
+                        .foregroundStyle(tokens.secondaryText)
+                        .lineLimit(2)
+                }
+                if let role = subagent.role, !role.isEmpty, role != subagent.displayName {
                     Text(role)
                         .font(themeStore.uiFont(.caption2))
                         .foregroundStyle(tokens.secondaryText)
@@ -1053,9 +1050,7 @@ private struct SubagentContextRow: View {
                 HStack(spacing: 5) {
                     Image(systemName: productStatus.symbolName)
                         .foregroundStyle(productStatus.color(tokens: tokens))
-                    if let statusText, !statusText.isEmpty {
-                        Text(statusText)
-                    }
+                    Text(productStatus.localizedText)
                     if isReadOnly {
                         Label(L10n.text("ui.read_only"), systemImage: "lock.fill")
                     }

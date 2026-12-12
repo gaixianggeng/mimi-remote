@@ -612,6 +612,7 @@ extension SessionStore {
             && webSocket == nil
             && webSocketStatus == .disconnected
             && pendingApprovalDecisionIDsBySessionID.isEmpty
+            && pendingSubagentDecisions.isEmpty
             && pendingUserInputResponseIDsBySessionID.isEmpty
             && pendingUserInputRequestsBySessionID.isEmpty
         // 返回列表即使是状态上的 no-op，也必须提交失效事件，使所有迟到的恢复/创建任务失去 lease。

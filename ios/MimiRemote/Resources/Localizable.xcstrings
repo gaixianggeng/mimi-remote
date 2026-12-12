@@ -39575,6 +39575,23 @@
         }
       }
     },
+    "ui.sub_agent_dispatched": {
+      "comment": "Subagent work was dispatched but has no execution status yet.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dispatched"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已派发"
+          }
+        }
+      }
+    },
     "ui.sub_agent_group_count": {
       "comment": "Collapsible inspector label for many Codex sub-agents. Arg0 is the count.",
       "localizations": {

@@ -1,120 +1,124 @@
 import SwiftUI
 
-/// Codex `CollabAgentStatus` / 会话等待态到产品五态的统一映射。
-/// 侧栏、相关子 Agent 页和审批卡共用，避免各处只识别 running/completed。
+/// A completed tool, an idle thread and a successful execution are distinct.
 enum SubagentProductStatus: String, Equatable {
-    case running
-    case awaitingApproval
-    case completed
-    case failed
-    case cancelled
+    case unknown, dispatched, preparing, running, awaitingInput, awaitingApproval
+    case completed, failed, cancelled, closed, unavailable
+
+    var isTerminal: Bool {
+        switch self {
+        case .completed, .failed, .cancelled, .closed: return true
+        default: return false
+        }
+    }
 
     static func resolve(
         status: String?,
         sessionStatus: String? = nil,
         hasPendingApproval: Bool = false
     ) -> SubagentProductStatus {
-        if hasPendingApproval
-            || matches(sessionStatus, "waiting_for_approval", "waitingforapproval")
-            || matches(status, "waiting_for_approval", "waitingforapproval", "waitingonapproval") {
-            return .awaitingApproval
+        if hasPendingApproval { return .awaitingApproval }
+        let member = parse(status)
+        let session = parse(sessionStatus)
+        if member == .awaitingApproval || session == .awaitingApproval { return .awaitingApproval }
+        if member.isTerminal { return member }
+        if session.isTerminal || session == .awaitingInput { return session }
+        if member == .unknown || member == .dispatched || member == .preparing {
+            return session == .unknown ? member : session
         }
-        let normalized = normalizedToken(status) ?? normalizedToken(sessionStatus) ?? ""
-        switch normalized {
-        case "pendinginit", "running", "active", "inprogress", "in_progress", "started", "interacted":
-            return .running
-        case "completed", "complete", "success", "succeeded", "shutdown":
-            return .completed
-        case "errored", "failed", "failure", "systemerror", "system_error", "notfound":
-            return .failed
-        case "interrupted", "cancelled", "canceled", "aborted", "stopped":
-            return .cancelled
-        default:
-            if matches(sessionStatus, "running", "active", "in_progress", "inprogress") {
-                return .running
-            }
-            if matches(sessionStatus, "completed", "complete", "success") {
-                return .completed
-            }
-            if matches(sessionStatus, "failed", "systemerror") {
-                return .failed
-            }
-            if matches(sessionStatus, "interrupted", "cancelled", "canceled") {
-                return .cancelled
-            }
-            return .running
+        return member
+    }
+
+    private static func parse(_ value: String?) -> SubagentProductStatus {
+        guard let value else { return .unknown }
+        switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "_", with: "") {
+        case "dispatched": return .dispatched
+        case "pendinginit", "initializing": return .preparing
+        case "running", "active", "inprogress", "started": return .running
+        case "waitingforapproval", "waitingonapproval", "pendingapproval": return .awaitingApproval
+        case "waitingforinput", "waitingonuserinput", "waitingforuserinput", "waitingoninput": return .awaitingInput
+        case "completed", "complete", "success", "succeeded": return .completed
+        case "errored", "failed", "failure", "systemerror": return .failed
+        case "interrupted", "cancelled", "canceled", "aborted", "stopped": return .cancelled
+        case "shutdown", "closed": return .closed
+        case "notfound", "unavailable": return .unavailable
+        default: return .unknown
         }
     }
 
     var localizedText: String {
         switch self {
-        case .running:
-            return L10n.text("ui.running")
-        case .awaitingApproval:
-            return L10n.text("ui.pending_approval")
-        case .completed:
-            return L10n.text("ui.complete")
-        case .failed:
-            return L10n.text("ui.abnormal")
-        case .cancelled:
-            return L10n.text("ui.canceled")
+        case .unknown: return L10n.text("ui.unknown")
+        case .dispatched: return L10n.text("ui.sub_agent_dispatched")
+        case .preparing: return L10n.text("ui.preparing")
+        case .running: return L10n.text("ui.running")
+        case .awaitingInput: return L10n.text("ui.waiting_for_input")
+        case .awaitingApproval: return L10n.text("ui.pending_approval")
+        case .completed: return L10n.text("ui.complete")
+        case .failed: return L10n.text("ui.abnormal")
+        case .cancelled: return L10n.text("ui.canceled")
+        case .closed: return L10n.text("ui.closed")
+        case .unavailable: return L10n.text("ui.not_available")
         }
     }
 
     var symbolName: String {
         switch self {
-        case .running:
-            return "circle.fill"
-        case .awaitingApproval:
-            return "exclamationmark.shield.fill"
-        case .completed:
-            return "checkmark.circle.fill"
-        case .failed:
-            return "exclamationmark.triangle.fill"
-        case .cancelled:
-            return "xmark.circle.fill"
+        case .unknown: return "questionmark.circle"
+        case .dispatched: return "paperplane"
+        case .preparing: return "hourglass"
+        case .running: return "circle.fill"
+        case .awaitingInput: return "text.bubble"
+        case .awaitingApproval: return "exclamationmark.shield.fill"
+        case .completed: return "checkmark.circle.fill"
+        case .failed: return "exclamationmark.triangle.fill"
+        case .cancelled: return "xmark.circle.fill"
+        case .closed: return "stop.circle"
+        case .unavailable: return "minus.circle"
         }
     }
 
     func color(tokens: ThemeTokens) -> Color {
         switch self {
-        case .running:
-            return tokens.tint(for: .active)
-        case .awaitingApproval:
-            return tokens.tint(for: .warning)
-        case .completed:
-            return .green
-        case .failed:
-            return .red
-        case .cancelled:
-            return tokens.tertiaryText
+        case .preparing, .dispatched, .running: return tokens.tint(for: .active)
+        case .awaitingApproval, .awaitingInput: return tokens.tint(for: .warning)
+        case .completed: return .green
+        case .failed: return .red
+        case .cancelled, .closed, .unavailable, .unknown: return tokens.tertiaryText
         }
-    }
-
-    private static func normalizedToken(_ raw: String?) -> String? {
-        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        guard !trimmed.isEmpty else { return nil }
-        return trimmed.lowercased()
-    }
-
-    private static func matches(_ raw: String?, _ candidates: String...) -> Bool {
-        guard let token = normalizedToken(raw) else { return false }
-        return candidates.contains(token)
     }
 }
 
 enum SubagentStatusPresentation {
     static let collapseThreshold = 3
 
+    static func summary(_ members: [SessionContextSubagent], sessions: [SessionID: AgentSession]) -> String {
+        var counts: [SubagentProductStatus: Int] = [:]
+        for member in members {
+            let status = productStatus(for: member, session: sessions[member.id])
+            counts[status, default: 0] += status == .awaitingApproval ? max(1, member.liveApprovals?.count ?? 0) : 1
+        }
+        let visible: [SubagentProductStatus] = [.awaitingApproval, .awaitingInput, .failed, .running]
+        let details = visible.compactMap { state in counts[state].map { "\(state.localizedText) \($0)" } }
+        return ([L10n.format("ui.sub_agent_group_count", members.count)] + details).joined(separator: " · ")
+    }
+
     static func productStatus(
         for subagent: SessionContextSubagent,
         session: AgentSession? = nil
     ) -> SubagentProductStatus {
-        SubagentProductStatus.resolve(
-            status: subagent.status,
-            sessionStatus: session?.status,
-            hasPendingApproval: subagent.pendingApproval != nil || session?.pendingApproval != nil
-        )
+        if subagent.pendingApproval != nil || (subagent.liveApprovals == nil && session?.pendingApproval != nil) {
+            return .awaitingApproval
+        }
+        if (subagent.liveInputCount ?? 0) > 0 { return .awaitingInput }
+        var sessionStatus = session?.status
+        if subagent.liveApprovals != nil && sessionStatus == SessionStatus.waitingForApproval.rawValue {
+            sessionStatus = nil
+        }
+        if subagent.liveInputCount == 0 && sessionStatus == SessionStatus.waitingForInput.rawValue {
+            sessionStatus = nil
+        }
+        return SubagentProductStatus.resolve(status: subagent.status, sessionStatus: sessionStatus)
     }
 
     static func statusText(

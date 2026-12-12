@@ -836,10 +836,8 @@ struct ApprovalSummary: Codable, Hashable {
         if let sourceSubagentNickname, !sourceSubagentNickname.isEmpty {
             return sourceSubagentNickname
         }
-        if let owningSessionID, !owningSessionID.isEmpty, isFromSubagent {
-            return owningSessionID
-        }
-        return nil
+        if let sourceSubagentRole, !sourceSubagentRole.isEmpty { return sourceSubagentRole }
+        return isFromSubagent ? L10n.text("ui.sub_agent") : nil
     }
 
     func attributed(

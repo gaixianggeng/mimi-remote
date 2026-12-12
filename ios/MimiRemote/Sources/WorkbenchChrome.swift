@@ -1334,16 +1334,38 @@ struct SessionInspectorPresentation: ViewModifier {
 /// iPad 将它放入附着检查器列；iPhone 由外层 NavigationStack 原生 push。
 struct RelatedSessionConversationView: View {
     @EnvironmentObject private var sessionStore: SessionStore
-    @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-
     let relation: SessionContextSubagent
     let parentSessionID: SessionID
     let showsCloseButton: Bool
     var shouldHideTabBar = false
     let onClose: () -> Void
 
+    var body: some View {
+        RelatedSessionContent(
+            contextStore: sessionStore.contextStore, initial: relation, parentSessionID: parentSessionID,
+            showsCloseButton: showsCloseButton, shouldHideTabBar: shouldHideTabBar, onClose: onClose
+        )
+        .id(relation.id)
+    }
+}
+
+private struct RelatedSessionContent: View {
+    @EnvironmentObject private var sessionStore: SessionStore
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ObservedObject var contextStore: SessionContextStore
+    let initial: SessionContextSubagent
+    let parentSessionID: SessionID
+    let showsCloseButton: Bool
+    let shouldHideTabBar: Bool
+    let onClose: () -> Void
+
+    private var relation: SessionContextSubagent {
+        contextStore.context(for: parentSessionID)?.subagents.first(where: { $0.id == initial.id }) ?? initial
+    }
+
+    @State private var attempt = 0
     @State private var isLoading = true
     @State private var didFailToLoad = false
     @State private var measuredContentWidth: CGFloat?
@@ -1385,16 +1407,18 @@ struct RelatedSessionConversationView: View {
                     .overlay(tokens.border.opacity(0.72))
 
                 ZStack {
-                    ConversationTimelineView(layout: layout, sessionID: relation.id)
-
                     if isLoading {
                         LoadingStateView(message: L10n.text("ui.loading"))
-                    } else if didFailToLoad && childSession == nil {
-                        ContentUnavailableView(
-                            L10n.text("ui.sub_agent"),
-                            systemImage: "exclamationmark.triangle",
-                            description: Text(L10n.text("ui.sub_agent_unavailable"))
-                        )
+                    } else if didFailToLoad || sessionStore.selectedSessionID != parentSessionID {
+                        ContentUnavailableView {
+                            Label(L10n.text("ui.sub_agent"), systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(L10n.text("ui.sub_agent_unavailable"))
+                        } actions: {
+                            Button(L10n.text("ui.retry")) { attempt += 1 }
+                        }
+                    } else {
+                        ConversationTimelineView(layout: layout, sessionID: relation.id)
                     }
                 }
             }
@@ -1413,7 +1437,7 @@ struct RelatedSessionConversationView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
         .accessibilityIdentifier("subagent.conversation.\(relation.id)")
-        .task(id: relation.id) {
+        .task(id: attempt) {
             isLoading = true
             didFailToLoad = false
             let loaded = await sessionStore.prepareRelatedSession(
@@ -1445,7 +1469,7 @@ struct RelatedSessionConversationView: View {
                     if let role = relation.role, !role.isEmpty {
                         Text(role)
                     }
-                    Text(childSession?.displayStatusText ?? statusText)
+                    Text(statusText)
                     if isReadOnly {
                         Label(L10n.text("ui.read_only"), systemImage: "lock.fill")
                     }
@@ -1478,26 +1502,9 @@ struct RelatedSessionConversationView: View {
 
     private func relatedFooter(tokens: ThemeTokens) -> some View {
         VStack(spacing: 0) {
-            if let approval = childSession?.pendingApproval ?? relation.pendingApproval {
-                let attributed = approval.attributed(
-                    owningSessionID: approval.owningSessionID ?? relation.id,
-                    parentSessionID: approval.parentSessionID ?? parentSessionID,
-                    nickname: approval.sourceSubagentNickname ?? relation.nickname ?? title,
-                    role: approval.sourceSubagentRole ?? relation.role
-                )
-                PendingApprovalActionCard(
-                    approval: attributed,
-                    runtimePresentation: childSession.map(SessionRuntimePresentation.init(session:))
-                        ?? SessionRuntimePresentation(runtimeProvider: "codex", source: "codex"),
-                    isSendingDecision: sessionStore.isApprovalDecisionPending(attributed),
-                    onDecision: { decision in
-                        sessionStore.decideApproval(attributed, decision: decision)
-                    }
-                )
-                .padding(.horizontal, 12)
-                .padding(.top, 10)
-                .padding(.bottom, 8)
-                .accessibilityIdentifier("approval.relatedSubagentCard.\(relation.id)")
+            if !isLoading && !didFailToLoad {
+                SubagentApprovalCards(parent: parentSessionID, child: relation.id, contextStore: contextStore)
+                    .padding(.horizontal, 12)
             }
 
             Label(

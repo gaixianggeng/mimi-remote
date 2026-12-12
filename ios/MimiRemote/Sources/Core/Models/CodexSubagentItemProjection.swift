@@ -1,81 +1,87 @@
 import Foundation
 
-/// Codex collab / subAgentActivity item → 父会话目录条目。
+/// Both history and live events use the status of each member, never the
+/// status of the tool invocation or its enclosing turn.
 enum CodexSubagentItemProjection {
-    static func contextSubagents(
-        from item: [String: CodexAppServerJSONValue],
-        parentThreadID: SessionID?
-    ) -> [SessionContextSubagent] {
-        guard let parentThreadID, !parentThreadID.isEmpty else {
-            return []
-        }
-        let type = stringValue(in: item, keys: ["type"])
-        if type == "subAgentActivity" {
-            guard let childThreadID = stringValue(in: item, keys: ["agentThreadId"]),
-                  childThreadID == childThreadID.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !childThreadID.isEmpty
-            else {
-                return []
-            }
-            let kind = stringValue(in: item, keys: ["kind"])?.lowercased()
-            let status: String
+    typealias Object = [String: CodexAppServerJSONValue]
+
+    static func validID(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty, raw == raw.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        return raw
+    }
+
+    static func spawnSource(_ thread: Object) -> Object {
+        let source = thread["source"]?.objectValue
+        let child = (source?["subAgent"] ?? source?["subagent"])?.objectValue
+        return (child?["thread_spawn"] ?? child?["threadSpawn"])?.objectValue ?? [:]
+    }
+
+    static func contextSubagents(from item: Object, parentThreadID: SessionID?) -> [SessionContextSubagent] {
+        guard let parent = validID(parentThreadID) else { return [] }
+        switch item["type"]?.stringValue {
+        case "subAgentActivity":
+            guard let id = validID(item["agentThreadId"]?.stringValue), id != parent else { return [] }
+            let kind = item["kind"]?.stringValue
+            let status: String?
             switch kind {
-            case "completed":
-                status = "completed"
-            case "interrupted":
-                status = "interrupted"
-            case "interacted", "started":
-                status = "running"
-            default:
-                status = kind ?? "running"
+            case "started": status = "running"
+            case "completed", "interrupted": status = kind
+            default: status = nil
             }
-            return [
-                SessionContextSubagent(
-                    id: childThreadID,
-                    parentThreadID: parentThreadID,
-                    nickname: stringValue(in: item, keys: ["agentNickname", "nickname"]),
-                    role: stringValue(in: item, keys: ["agentRole", "role", "agentPath"]),
-                    status: status,
-                    statusMessage: stringValue(in: item, keys: ["agentPath", "message"])
-                )
-            ]
+            return [SessionContextSubagent(
+                id: id, parentThreadID: parent,
+                nickname: text(item, "agentNickname", "nickname"),
+                role: text(item, "agentRole", "role"),
+                status: status, statusMessage: preview(text(item, "message")),
+                agentPath: text(item, "agentPath"), startsExecution: kind == "started"
+            )]
+        case "collabAgentToolCall":
+            guard (item["senderThreadId"]?.stringValue ?? parent) == parent else { return [] }
+        default: return []
         }
-        guard type == "collabAgentToolCall" else {
-            return []
+
+        var seen: Set<String> = [parent]
+        var receivers: [String] = []
+        let raw = item["receiverThreadIds"]?.arrayValue ?? []
+        for receiver in raw {
+            if let id = validID(receiver.stringValue), seen.insert(id).inserted { receivers.append(id) }
         }
-        let receiverThreadIDs = item["receiverThreadIds"]?.arrayValue?
-            .compactMap(\.stringValue)
-            .filter { rawID in
-                !rawID.isEmpty
-                    && rawID == rawID.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            ?? []
-        let agentStates = item["agentsStates"]?.objectValue ?? [:]
-        return Array(Set(receiverThreadIDs)).sorted().map { childThreadID in
-            let state = agentStates[childThreadID]?.objectValue
+        if raw.isEmpty, let id = validID(text(item, "childThreadId", "agentThreadId", "subagentThreadId")), id != parent {
+            receivers.append(id)
+        }
+        let states = item["agentsStates"]?.objectValue ?? [:]
+        let individual = receivers.count == 1 && raw.count <= 1
+        let tool = item["tool"]?.stringValue
+        let spawn = tool == "spawnAgent" || tool == "spawn_agent"
+        let dispatch = spawn || tool == "followupTask"
+        let succeeded = item["status"]?.stringValue == "completed"
+        return receivers.map { id in
+            let state = states[id]?.objectValue ?? [:]
+            let status = text(state, "status") ?? states[id]?.stringValue
             return SessionContextSubagent(
-                id: childThreadID,
-                parentThreadID: parentThreadID,
-                sessionID: stringValue(in: state ?? [:], keys: ["sessionId"]),
-                nickname: stringValue(in: item, keys: ["agentNickname", "nickname", "tool"]),
-                role: stringValue(in: item, keys: ["agentRole", "role"]),
-                status: stringValue(in: state ?? [:], keys: ["status"])
-                    ?? agentStates[childThreadID]?.stringValue
-                    ?? stringValue(in: item, keys: ["status"]),
-                statusMessage: stringValue(in: state ?? [:], keys: ["message"]),
-                canAcceptDirectInput: state?["canAcceptDirectInput"]?.boolValue
+                id: id, parentThreadID: parent,
+                sessionID: validID(state["sessionId"]?.stringValue),
+                nickname: text(state, "agentNickname", "nickname") ?? (individual ? text(item, "agentNickname", "nickname") : nil),
+                role: text(state, "agentRole", "role") ?? (individual ? text(item, "agentRole", "role") : nil),
+                status: status ?? (spawn && succeeded ? "dispatched" : nil),
+                statusMessage: preview(text(state, "message")),
+                canAcceptDirectInput: state["canAcceptDirectInput"]?.boolValue,
+                agentPath: text(state, "agentPath"),
+                assignment: preview(text(state, "prompt", "task") ?? (individual && dispatch ? text(item, "prompt") : nil)),
+                startsExecution: (tool == "resumeAgent" || tool == "followupTask") && succeeded && status == "running"
             )
         }
     }
 
-    private static func stringValue(
-        in params: [String: CodexAppServerJSONValue],
-        keys: [String]
-    ) -> String? {
+    static func preview(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let head = raw.prefix(161)
+        return head.count > 160 ? String(head.prefix(160)) + "…" : String(head)
+    }
+
+    private static func text(_ object: Object, _ keys: String...) -> String? {
         for key in keys {
-            if let value = params[key]?.stringValue {
-                return value
-            }
+            if let value = object[key]?.stringValue, !value.isEmpty { return value }
         }
         return nil
     }

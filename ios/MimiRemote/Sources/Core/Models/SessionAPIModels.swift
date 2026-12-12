@@ -339,6 +339,7 @@ struct HistoryTurnItemsContinuation: Equatable {
 }
 
 struct HistoryTurnItemsPage: Equatable {
+    var subagents: [SessionContextSubagent] = []
     let messages: [CodexHistoryMessage]
     let itemIDs: Set<AgentItemID>
     let continuation: HistoryTurnItemsContinuation?

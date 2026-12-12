@@ -224,7 +224,24 @@ struct SessionContextSource: Identifiable, Codable, Hashable {
     }
 }
 
+/// This capability is valid for one pending request on one live connection.
+/// It must never be reconstructed from a cached approval summary.
+struct SubagentApproval: Identifiable, Hashable {
+    let id: UUID
+    let approval: ApprovalSummary
+    let order: UInt64
+    var submitted = false
+}
+
 struct SessionContextSubagent: Identifiable, Codable, Hashable {
+    // nil means a sparse update; [] is an authoritative empty queue. Never encoded.
+    var liveApprovals: [SubagentApproval]?
+    // Publish only the presence of a child question, never its answers or fields.
+    var liveInputCount: Int?
+    var agentPath: String?
+    var assignment: String?
+    var startsExecution = false
+    var isHistory = false
     var id: String
     var parentThreadID: String?
     var sessionID: String?
@@ -237,6 +254,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
     var pendingApproval: ApprovalSummary?
     /// 合并时显式清除父目录审批副本；不落盘，仅用于解决后的上下文更新。
     var clearsPendingApproval: Bool
+    var resolvedApprovalID: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -244,6 +262,8 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         case sessionID = "session_id"
         case nickname
         case role
+        case agentPath = "agent_path"
+        case assignment
         case status
         case statusMessage = "status_message"
         case canAcceptDirectInput = "can_accept_direct_input"
@@ -262,7 +282,9 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         if let nickname, !nickname.isEmpty {
             return nickname
         }
-        return id.isEmpty ? "Subagent" : id
+        if let agentPath, !agentPath.isEmpty { return agentPath }
+        if let role, !role.isEmpty { return role }
+        return L10n.text("ui.sub_agent")
     }
 
     init(
@@ -275,8 +297,15 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         statusMessage: String? = nil,
         canAcceptDirectInput: Bool? = nil,
         pendingApproval: ApprovalSummary? = nil,
-        clearsPendingApproval: Bool = false
+        clearsPendingApproval: Bool = false,
+        resolvedApprovalID: String? = nil,
+        agentPath: String? = nil,
+        assignment: String? = nil,
+        startsExecution: Bool = false
     ) {
+        self.agentPath = agentPath
+        self.assignment = assignment
+        self.startsExecution = startsExecution
         self.id = id
         self.parentThreadID = parentThreadID
         self.sessionID = sessionID
@@ -287,6 +316,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         self.canAcceptDirectInput = canAcceptDirectInput
         self.pendingApproval = pendingApproval
         self.clearsPendingApproval = clearsPendingApproval
+        self.resolvedApprovalID = resolvedApprovalID
     }
 
     init(from decoder: Decoder) throws {
@@ -299,6 +329,8 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         self.sessionID = try container.decodeIfPresent(String.self, forKey: .sessionID)
             ?? alternate.decodeIfPresent(String.self, forKey: .sessionID)
         self.nickname = nickname
+        self.agentPath = try container.decodeIfPresent(String.self, forKey: .agentPath)
+        self.assignment = try container.decodeIfPresent(String.self, forKey: .assignment)
         self.role = try container.decodeIfPresent(String.self, forKey: .role)
         self.status = try container.decodeIfPresent(String.self, forKey: .status)
         self.statusMessage = try container.decodeIfPresent(String.self, forKey: .statusMessage)
@@ -317,9 +349,40 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         try container.encodeIfPresent(sessionID, forKey: .sessionID)
         try container.encodeIfPresent(nickname, forKey: .nickname)
         try container.encodeIfPresent(role, forKey: .role)
+        try container.encodeIfPresent(agentPath, forKey: .agentPath)
+        try container.encodeIfPresent(assignment, forKey: .assignment)
         try container.encodeIfPresent(status, forKey: .status)
         try container.encodeIfPresent(statusMessage, forKey: .statusMessage)
         try container.encodeIfPresent(canAcceptDirectInput, forKey: .canAcceptDirectInput)
         try container.encodeIfPresent(pendingApproval, forKey: .pendingApproval)
+    }
+}
+
+extension SessionContextSubagent {
+    /// Preserve identity independently of status. Prior history may fill in
+    /// missing metadata but must never reopen a completed execution.
+    mutating func supplement(from previous: SessionContextSubagent) {
+        parentThreadID = previous.parentThreadID ?? parentThreadID
+        sessionID = sessionID ?? previous.sessionID
+        nickname = nickname ?? previous.nickname
+        role = role ?? previous.role
+        agentPath = agentPath ?? previous.agentPath
+        assignment = assignment ?? previous.assignment
+        if previous.canAcceptDirectInput == false || canAcceptDirectInput == nil {
+            canAcceptDirectInput = previous.canAcceptDirectInput
+        }
+        let prior = SubagentProductStatus.resolve(status: previous.status)
+        let candidate = SubagentProductStatus.resolve(status: status)
+        let historicalBackfill = isHistory && !previous.isHistory && prior != .unknown
+        if historicalBackfill || (prior.isTerminal && (!startsExecution || isHistory))
+            || (candidate == .dispatched && prior != .unknown) {
+            status = previous.status
+            statusMessage = previous.statusMessage ?? statusMessage
+            isHistory = previous.isHistory
+        } else if status == nil || candidate == .unknown && prior != .unknown {
+            status = previous.status
+            isHistory = previous.isHistory
+        }
+        if !startsExecution { statusMessage = statusMessage ?? previous.statusMessage }
     }
 }

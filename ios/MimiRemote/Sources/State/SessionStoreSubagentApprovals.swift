@@ -1,33 +1,15 @@
 import Foundation
 
 extension SessionStore {
-    /// 主会话与子 Agent 审批共用决策入口。
-    /// 子 Agent 通常只读，不能用 `canControlSession(child)`；改为经可控父会话/当前连接回传。
     func decideApproval(_ approval: ApprovalSummary, decision: String) {
-        let owningSessionID = approval.owningSessionID
-            ?? selectedSession?.id
-        guard let owningSessionID else {
-            setErrorMessage(L10n.text("ui.approval_failed_websocket_not_connected"))
-            return
-        }
-        let owningSession = sessionsByID[owningSessionID]
-        let controlSession = approvalControlSession(for: owningSessionID, owning: owningSession)
-        guard let controlSession else {
+        guard let owningSession = selectedSession,
+              (approval.owningSessionID ?? owningSession.id) == owningSession.id,
+              canControlSession(owningSession) else {
             setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_d0b49af6"))
             return
         }
-        guard controlSession.isRunning || owningSession?.status == SessionStatus.waitingForApproval.rawValue
-            || selectedSession?.isRunning == true else {
-            setErrorMessage(L10n.text("ui.approval_failed_websocket_not_connected"))
-            return
-        }
-        let relatedSocket: (any SessionWebSocketClient)? = relatedSessionSocketID == owningSessionID
-            ? relatedSessionSocket
-            : nil
-        guard let socket = readyWebSocket(for: controlSession)
-            ?? selectedSession.flatMap({ readyWebSocket(for: $0) })
-            ?? relatedSocket else {
-            AppDiagnostics.record(stage: .approval, result: .failed, reason: .notConnected)
+        let owningSessionID = owningSession.id
+        guard owningSession.isRunning, let socket = readyWebSocket(for: owningSession) else {
             setErrorMessage(L10n.text("ui.approval_failed_websocket_not_connected"))
             return
         }
@@ -49,7 +31,7 @@ extension SessionStore {
             result: .started,
             correlation: diagnosticCorrelation(sessionID: owningSessionID)
         )
-        if isAccepting, let owningSession {
+        if isAccepting {
             noteAppReviewApprovalAccepted(session: owningSession)
         }
         if normalizedDecision.caseInsensitiveCompare("acceptWithPermissionUpdate") == .orderedSame {
@@ -73,50 +55,178 @@ extension SessionStore {
         return isApprovalDecisionPending(approval, sessionID: sessionID)
     }
 
-    /// 当前选中父会话目录里、尚未解决的子 Agent 审批（与主会话 pendingApproval 分离）。
-    func pendingRelatedSubagentApprovals(for sessionID: SessionID?) -> [(subagent: SessionContextSubagent, approval: ApprovalSummary)] {
-        guard let sessionID,
-              let context = contextStore.context(for: sessionID) else {
-            return []
+    func canSubmitSubagentApproval(parent: SessionID) -> Bool {
+        guard let session = selectedSession, session.id == parent else { return false }
+        return !isSelectedSessionObserving && canControlSession(session) && !isNetworkUnavailable && !appStore.requiresRePairing
+            && connectionTermination == nil && webSocketStatus == .connected
+            && isCurrentWebSocketConnection(
+                sessionID: parent, generation: webSocketConnectionGeneration, hostScope: appStore.activeHostScope
+            ) && webSocket is any SubagentApprovalSocket
+    }
+
+    func isSubagentApprovalPending(_ ticket: SubagentApproval) -> Bool {
+        guard let owner = ticket.approval.owningSessionID else { return false }
+        return ticket.submitted || pendingSubagentDecisions[ticket.id] == owner
+    }
+
+    func decideSubagentApproval(_ ticket: SubagentApproval, decision: String) {
+        guard let parent = ticket.approval.parentSessionID, let child = ticket.approval.owningSessionID,
+              child != parent, canSubmitSubagentApproval(parent: parent),
+              let socket = webSocket as? any SubagentApprovalSocket,
+              let member = contextStore.context(for: parent)?.subagents.first(where: { $0.id == child }),
+              member.parentThreadID == parent, member.liveApprovals?.contains(ticket) == true,
+              !isSubagentApprovalPending(ticket) else { return }
+        let generation = webSocketConnectionGeneration
+        let scope = appStore.activeHostScope
+        pendingSubagentDecisions[ticket.id] = child
+        let sent = socket.sendSubagentApproval(parent: parent, ticket: ticket, decision: decision) { [weak self] message in
+            guard let self, self.isCurrentWebSocketConnection(
+                sessionID: parent, generation: generation, hostScope: scope
+            ), self.isSubagentApprovalPending(ticket) else { return }
+            self.pendingSubagentDecisions.removeValue(forKey: ticket.id)
+            self.setErrorMessage(L10n.format("ui.approval_sending_failed_value", message))
         }
-        return context.subagents.compactMap { relation in
-            let live = sessionsByID[relation.id]?.pendingApproval
-            let approval = relation.pendingApproval ?? live
-            guard let approval else { return nil }
-            let attributed = approval.attributed(
-                owningSessionID: approval.owningSessionID ?? relation.id,
-                parentSessionID: approval.parentSessionID ?? sessionID,
-                nickname: approval.sourceSubagentNickname ?? relation.nickname,
-                role: approval.sourceSubagentRole ?? relation.role
-            )
-            var labeled = relation
-            labeled.pendingApproval = attributed
-            return (labeled, attributed)
+        if !sent {
+            pendingSubagentDecisions.removeValue(forKey: ticket.id)
+            setErrorMessage(L10n.text("ui.approval_sending_failed_websocket_not_connected"))
         }
     }
 
-    private func approvalControlSession(
-        for owningSessionID: SessionID,
-        owning: AgentSession?
-    ) -> AgentSession? {
-        if let owning, canControlSession(owning) {
-            return owning
+    func reconcileSubagentDecisions(_ updates: [SessionContextSubagent]) {
+        guard !pendingSubagentDecisions.isEmpty else { return }
+        for member in updates {
+            guard let tickets = member.liveApprovals else { continue }
+            let active = Set(tickets.map(\.id))
+            for (id, child) in pendingSubagentDecisions where member.id == child && !active.contains(id) {
+                pendingSubagentDecisions.removeValue(forKey: id)
+            }
         }
-        if let selected = selectedSession, canControlSession(selected) {
-            return selected
+    }
+}
+
+// Secondary sessions share the parent selection but use a separate read-only subscription.
+extension SessionStore {
+    func prepareRelatedSession(
+        _ relation: SessionContextSubagent,
+        parentSessionID: SessionID
+    ) async -> AgentSession? {
+        let hostScope = appStore.activeHostScope
+        guard let parent = selectedSession, parent.id == parentSessionID,
+              !Task.isCancelled, CodexSubagentItemProjection.validID(relation.id) != nil,
+              relation.id != parent.id, relation.id != parent.resumeID,
+              relation.parentThreadID == nil || relation.parentThreadID == parent.id || relation.parentThreadID == parent.resumeID
+        else { return nil }
+        stopRelatedSessionObservation()
+        relatedSessionSocketID = relation.id
+        let generation = relatedSessionSocketGeneration
+        func isCurrent() -> Bool {
+            !Task.isCancelled && appStore.activeHostScope == hostScope && selectedSessionID == parentSessionID
+                && relatedSessionSocketID == relation.id && relatedSessionSocketGeneration == generation
         }
-        let parentID = owning?.parentThreadID
-            ?? owning?.context?.parentThreadID
-            ?? contextStore.context(for: owningSessionID)?.parentThreadID
-        if let parentID,
-           let parent = sessionsByID[parentID],
-           canControlSession(parent) {
-            return parent
+
+        // gateway 重启后连接级 receiver 授权会丢失。先刷新父历史，现代
+        // thread/turns/list 与旧版 thread/read 都会重新登记 receiverThreadIds。
+        _ = await loadHistory(for: parent, quiet: true, force: true)
+        guard isCurrent() else { return nil }
+
+        do {
+            let response = try await clientFactory().session(
+                id: relation.id,
+                afterSeq: replayWatermark(for: relation.id)
+            )
+            guard isCurrent() else { return nil }
+            var child = response.session
+            guard child.id == relation.id,
+                  child.parentThreadID == nil || child.parentThreadID == parent.id || child.parentThreadID == parent.resumeID,
+                  child.runtimeProvider == nil || parent.runtimeProvider == nil || child.runtimeProvider == parent.runtimeProvider
+            else { return nil }
+            if projectsByID[child.projectID] == nil,
+               sidebarProjectsByID[child.projectID] == nil {
+                child = session(child, in: workspaceForSession(parent))
+            }
+            child.parentThreadID = child.parentThreadID ?? relation.parentThreadID ?? parentSessionID
+            child.appServerSessionID = child.appServerSessionID ?? relation.sessionID
+            child.agentNickname = child.agentNickname ?? relation.nickname
+            child.agentRole = child.agentRole ?? relation.role
+            // 父事件与 child read 任一来源明确只读时都取更严格值；两边都明确
+            // 可写才允许普通会话控制链路重新开放写入，未知则 fail-closed。
+            child.canAcceptDirectInput = child.canAcceptDirectInput == true
+                && relation.canAcceptDirectInput == true
+            upsert(child)
+            guard await loadHistory(for: child, quiet: true, force: true), isCurrent() else { return nil }
+            let current = sessionsByID[child.id] ?? child
+            observeRelatedSession(current)
+            return current
+        } catch {
+            guard isCurrent() else { return nil }
+            setErrorMessage(for: error)
+            return nil
         }
-        // 只读子 Agent：只要宿主连接仍在，就允许回传审批，不开放 turn/start。
-        if let owning, owning.isSubagentThread || owning.isSubagent == true {
-            return selectedSession ?? owning
+    }
+
+    func observeRelatedSession(_ session: AgentSession) {
+        guard !session.isLocalDraft,
+              !isAppInBackground,
+              !isNetworkUnavailable,
+              connectionTermination == nil,
+              !appStore.requiresRePairing
+        else {
+            return
         }
-        return nil
+        if relatedSessionSocketID == session.id, relatedSessionSocket != nil {
+            return
+        }
+        stopRelatedSessionObservation()
+        relatedSessionSocketGeneration &+= 1
+        let generation = relatedSessionSocketGeneration
+        let lease = HostSessionLease(hostScope: appStore.activeHostScope, sessionID: session.id)
+        let socket = sessionWebSocketFactory?(session) ?? webSocketFactory()
+        socket.onStatus = { [weak self] status in
+            guard case .terminated(let reason) = status else { return }
+            Task { @MainActor in
+                guard let self,
+                      self.relatedSessionSocketGeneration == generation,
+                      self.relatedSessionSocketID == session.id else { return }
+                self.stopRelatedSessionObservation(sessionID: session.id)
+                if reason == .credentialsInvalid {
+                    self.terminateConnection(reason)
+                }
+            }
+        }
+        socket.onEvent = { [weak self] event in
+            Task { @MainActor in
+                guard let self,
+                      self.relatedSessionSocketGeneration == generation,
+                      self.relatedSessionSocketID == session.id else { return }
+                await self.applyRuntimeEvent(event, lease: lease)
+            }
+        }
+        // 次级阅读区绝不发送 turn/control；失败回调只需保持 no-op。
+        socket.onSendAccepted = { _ in }
+        socket.onSendFailure = { _, _ in }
+        socket.onTurnSendOutcome = { _, _ in }
+        socket.onGuidanceFallbackToTurnStart = { _ in }
+        socket.onApprovalDecisionFailure = { _, _ in }
+        socket.onUserInputResponseFailure = { _, _, _ in }
+        socket.onControlFailure = { _ in }
+        relatedSessionSocket = socket
+        relatedSessionSocketID = session.id
+        socket.connect(
+            sessionID: session.id,
+            replayBufferedEvents: false,
+            afterSequence: historySnapshotSeqBySessionID[session.id],
+            historyReplayBoundary: historyReplayBoundaryBySessionID[session.id]
+        )
+    }
+
+    func stopRelatedSessionObservation(sessionID: SessionID? = nil) {
+        if let sessionID, relatedSessionSocketID != sessionID {
+            return
+        }
+        relatedSessionSocketGeneration &+= 1
+        relatedSessionSocketID = nil
+        let socket = relatedSessionSocket
+        relatedSessionSocket = nil
+        socket?.disconnect()
     }
 }

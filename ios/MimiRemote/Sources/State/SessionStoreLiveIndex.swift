@@ -75,7 +75,8 @@ extension SessionStore {
                         childSessionID: incoming.id,
                         approval: nil,
                         nickname: incoming.agentNickname,
-                        role: incoming.agentRole
+                        role: incoming.agentRole,
+                        resolvedApprovalID: previousSession.pendingApproval?.id
                     )
                 }
             }
