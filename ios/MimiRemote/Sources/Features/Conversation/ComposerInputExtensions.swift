@@ -1020,22 +1020,22 @@ extension ComposerView {
                 let owner = approval.owningSessionID ?? session.id
                 return owner == session.id ? approval : nil
             }
-            VStack(alignment: .leading, spacing: 8) {
-                if !sessionStore.isSelectedSessionObserving, let approval = mainApproval {
-                    PendingApprovalActionCard(
-                        approval: approval,
-                        runtimePresentation: SessionRuntimePresentation(session: session),
-                        isSendingDecision: sessionStore.isApprovalDecisionPending(approval),
-                        onDecision: { decision in
-                            sessionStore.decideApproval(approval, decision: decision)
-                        }
-                    )
-                    .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
-                    .accessibilityIdentifier("approval.mainSessionCard")
-                }
-                SubagentApprovalCards(parent: session.id, contextStore: sessionStore.contextStore)
-                    .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
+            // Keep the observer mounted, but do not add an empty stack to the
+            // composer: even a zero-height row reserves inter-item spacing.
+            if !sessionStore.isSelectedSessionObserving, let approval = mainApproval {
+                PendingApprovalActionCard(
+                    approval: approval,
+                    runtimePresentation: SessionRuntimePresentation(session: session),
+                    isSendingDecision: sessionStore.isApprovalDecisionPending(approval),
+                    onDecision: { decision in
+                        sessionStore.decideApproval(approval, decision: decision)
+                    }
+                )
+                .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
+                .accessibilityIdentifier("approval.mainSessionCard")
             }
+            SubagentApprovalCards(parent: session.id, contextStore: sessionStore.contextStore)
+                .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
         }
     }
 
