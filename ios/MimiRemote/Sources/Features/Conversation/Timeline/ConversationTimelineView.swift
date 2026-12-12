@@ -415,7 +415,9 @@ struct ConversationTimelineView: View {
                 ConversationTurnProgressCard(
                     slot: slot,
                     canNavigate: sessionStore.appStore.activeHostScope.profileID == scope.profileID
-                        && sessionStore.selectedSessionID == scope.sessionID
+                        && (sessionStore.selectedSessionID == scope.sessionID
+                            || (sessionStore.relatedSessionSocketID == scope.sessionID && sessionStore.relatedSessionSocket != nil)),
+                    turnID: turnID
                 )
                 .id(TurnProgressCardIdentity(scope: scope, turn: turnID))
             }

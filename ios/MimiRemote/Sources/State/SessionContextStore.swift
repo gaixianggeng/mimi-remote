@@ -14,6 +14,29 @@ final class SessionContextStore: ObservableObject {
     private let maxTasks = 8
     private var memberIndices: [ScopedSessionID: [String: Int]] = [:]
 
+    init() {
+        turnProgress.didRemoveScope = { [weak self] key in
+            guard let self else { return }
+            self.harnessLedgers[key] = nil
+            self.historyOrdinals[key] = nil
+            guard var context = self.contextsBySessionID[key] else { return }
+            // Match the transcript LRU. Live rows may still own a request.
+            context.subagents.removeAll { row in
+                let status = SubagentStatusPresentation.productStatus(for: row)
+                if status == .awaitingApproval || status == .awaitingInput { return false }
+                return row.harnessMember || status.isTerminal || (row.isHistory && status == .unknown)
+            }
+            context.harnessTeam = nil
+            self.memberIndices[key] = Dictionary(uniqueKeysWithValues: context.subagents.enumerated().map { ($1.id, $0) })
+            if self.contextsBySessionID[key] != context { self.contextsBySessionID[key] = context }
+        }
+    }
+
+    func ownsDisplayedTurn(_ member: SessionContextSubagent, parent: SessionID) -> Bool {
+        guard let turn = member.displayedTurn, !member.harnessMember else { return true }
+        return turnProgress.owns(member.id, turn: turn, in: scopedSessionID(for: parent))
+    }
+
     func activate(profileID: String, installationID: String? = nil) {
         if let installationID, !installationID.isEmpty {
             if let previous = installations[profileID], previous != installationID { remove(profileID: profileID) }
@@ -73,6 +96,23 @@ final class SessionContextStore: ObservableObject {
             return
         }
         next.progressChanges = []
+        // A late message still belongs on its own card, but must not replace
+        // the directory or move a live request back to a previous turn.
+        for change in context.progressChanges where !change.isHistory && !change.members.isEmpty {
+            let stale = Set(change.members.compactMap { row in
+                turnProgress.mayUpdateDirectory(row.id, change: change, in: scopedSessionID) ? nil : row.id
+            })
+            if !stale.isEmpty {
+                next.subagents = next.subagents.compactMap { incoming in
+                    guard stale.contains(incoming.id) else { return incoming }
+                    guard let id = incoming.executionID, let index = memberIndices[scopedSessionID]?[incoming.id],
+                          var current = contextsBySessionID[scopedSessionID]?.subagents[index],
+                          current.priorExecutions.contains(where: { $0.id == id }) else { return nil }
+                    current.includeEarlier(incoming)
+                    return current
+                }
+            }
+        }
         let merged = mergeContext(next, key: scopedSessionID)
         if !context.progressChanges.isEmpty || !next.subagents.isEmpty {
             let accepted = context.progressChanges.map { change in
@@ -370,7 +410,8 @@ final class SessionContextStore: ObservableObject {
                 changed = true
             }
             if retiringConnection, !context.subagents[index].isHistory,
-               context.subagents[index].swarm != nil || context.subagents[index].claude != nil {
+               context.subagents[index].swarm != nil || context.subagents[index].claude != nil
+                || context.subagents[index].executionItemID != nil {
                 context.subagents[index].isHistory = true
                 changed = true
             }

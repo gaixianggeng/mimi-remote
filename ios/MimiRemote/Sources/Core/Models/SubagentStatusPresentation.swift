@@ -109,7 +109,7 @@ enum SubagentStatusPresentation {
         }
         let visible: [SubagentProductStatus] = [.awaitingApproval, .awaitingInput, .failed, .running]
         let details = visible.compactMap { state in counts[state].map { "\(state.localizedText) \($0)" } }
-        return ([L10n.format("ui.sub_agent_group_count", members.count)] + details).joined(separator: " · ")
+        return ([L10n.format("ui.turn_progress_loaded_members", members.count)] + details).joined(separator: " · ")
     }
 
     static func productStatus(

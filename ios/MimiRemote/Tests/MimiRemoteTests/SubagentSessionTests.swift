@@ -1175,3 +1175,68 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(states, [.awaitingInput, .running])
     }
 }
+
+extension ConversationDataFlowTests {
+    func testNestedMemberRequiresDirectParentAndOnlyObservesOneLeaf() async throws {
+        let project = makeProject(id: "nested-project")
+        func member(_ id: String, parent: String?) -> AgentSession {
+            var session = makeSession(id: id, projectID: project.id, title: id, status: "running",
+                                      source: "codex", runtimeProvider: "codex")
+            session.parentThreadID = parent
+            return session
+        }
+        let root = member("root", parent: nil)
+        let child = member("worker", parent: root.id)
+        let leaf = member("leaf", parent: child.id)
+        let mismatched = member("other", parent: root.id)
+        let app = makeIsolatedAppStore()
+        app.token = "test-token"
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [root],
+            sessionHandler: { id, _ in
+                let source = [root, child, leaf, mismatched].first { $0.id == id } ?? root
+                return SessionResponse(session: source)
+            },
+            messagesResult: []
+        )
+        let store = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                                 clientFactory: { client }, webSocketFactory: { MockWebSocketClient() })
+        await store.refreshAll(autoAttach: false)
+        await store.selectSession(root)
+        store.upsert(child)
+        let direct = SessionContextSubagent(id: child.id, parentThreadID: root.id)
+        let nested = SessionContextSubagent(id: leaf.id, parentThreadID: child.id)
+        let wrong = SessionContextSubagent(id: mismatched.id, parentThreadID: child.id)
+        store.contextStore.upsert(.init(sessionID: root.id, subagents: [direct]), fallbackSessionID: nil)
+        XCTAssertNil(store.relatedParent(nested, parent: child.id, ancestors: [root.id]))
+        store.contextStore.upsert(.init(sessionID: child.id, subagents: [nested, wrong]), fallbackSessionID: nil)
+        XCTAssertNil(store.relatedParent(.init(id: root.id, parentThreadID: child.id),
+                                         parent: child.id, ancestors: [root.id]))
+        XCTAssertNil(store.relatedParent(direct, parent: child.id, ancestors: [root.id]))
+        XCTAssertNil(store.relatedParent(nested, parent: child.id, ancestors: [root.id, child.id]))
+        XCTAssertEqual(store.sessionsByID[child.id]?.parentThreadID, root.id)
+        XCTAssertEqual(store.contextStore.context(for: root.id)?.subagents.first?.id, child.id)
+        XCTAssertEqual(store.contextStore.context(for: child.id)?.subagents.first?.id, leaf.id)
+        XCTAssertEqual(store.selectedSession?.dir, store.sessionsByID[child.id]?.dir)
+        XCTAssertEqual(store.relatedParent(nested, parent: child.id, ancestors: [root.id])?.id, child.id)
+        let denied = await store.prepareRelatedSession(wrong, parentSessionID: child.id, ancestors: [root.id])
+        XCTAssertNil(denied)
+        XCTAssertNil(store.relatedSessionSocketID)
+        XCTAssertNil(store.sessionsByID[mismatched.id])
+        store.observeRelatedSession(child)
+        let opened = await store.prepareRelatedSession(nested, parentSessionID: child.id, ancestors: [root.id])
+        XCTAssertEqual(opened?.id, leaf.id)
+        XCTAssertFalse(opened?.allowsDirectInput == true)
+        XCTAssertEqual(store.selectedSessionID, root.id)
+        store.stopRelatedSessionObservation(sessionID: child.id)
+        XCTAssertEqual(store.relatedSessionSocketID, leaf.id)
+        XCTAssertNotNil(store.relatedSessionSocket)
+        XCTAssertFalse(store.canSubmitSubagentApproval(parent: child.id))
+        var moved = leaf
+        moved.parentThreadID = root.id
+        store.upsert(moved)
+        XCTAssertNil(store.relatedParent(nested, parent: child.id, ancestors: [root.id]))
+        store.stopRelatedSessionObservation(sessionID: leaf.id)
+        XCTAssertNil(store.relatedSessionSocket)
+    }
+}

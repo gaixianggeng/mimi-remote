@@ -14,11 +14,14 @@ struct ConversationTurnProgressCard: View {
     @Environment(\.openSubagentSession) private var openMember
     @ObservedObject private var slot: TurnProgressSlot
     let canNavigate: Bool
+    let turnID: TurnID?
+    @State private var memberLimit = MemberWindow.batch
     @State private var presented: TurnProgressContent
     @State private var expanded: Bool?
     @State private var showsAllSteps = false
 
-    init(slot: TurnProgressSlot, canNavigate: Bool) {
+    init(slot: TurnProgressSlot, canNavigate: Bool, turnID: TurnID? = nil) {
+        self.turnID = turnID
         self.slot = slot
         self.canNavigate = canNavigate
         _presented = State(initialValue: slot.content)
@@ -64,12 +67,18 @@ struct ConversationTurnProgressCard: View {
                 steps(plan)
             }
             if isExpanded, let team = presented.team { steps(team, team: true) }
-            let visible = isExpanded ? presented.members : presented.attention
+            let visible = isExpanded
+                ? MemberWindow.visible(presented.members, limit: memberLimit, status: \.status)
+                : presented.attention
             if !visible.isEmpty {
                 Divider()
                 if isExpanded { heading("ui.turn_progress_members") }
                 ForEach(visible) { member in
                     memberButton(member)
+                    if isExpanded { PreviousExecutions(relation: member.relation) }
+                }
+                if isExpanded && visible.count < presented.members.count {
+                    MoreMembersButton(limit: $memberLimit, remaining: presented.members.count - visible.count)
                 }
             }
         }
@@ -156,7 +165,9 @@ struct ConversationTurnProgressCard: View {
         let name = presented.name(for: member)
         return Button {
             guard canNavigate else { return }
-            openMember(relation)
+            var selected = relation
+            selected.displayedTurn = turnID
+            openMember(selected)
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
                 Image(systemName: member.status.symbolName)
@@ -215,7 +226,7 @@ extension TurnProgressContent {
     var summary: String {
         var labels: [String] = []
         if !members.isEmpty {
-            var details = [L10n.format("ui.turn_progress_member_count", members.count)]
+            var details = [L10n.format("ui.turn_progress_loaded_members", members.count)]
             let order: [SubagentProductStatus] = [
                 .awaitingApproval, .awaitingInput, .failed, .running, .dispatched,
                 .preparing, .unconfirmed, .parked, .paused, .stopped, .cancelled, .unavailable,
@@ -292,6 +303,78 @@ extension TurnPlanSnapshot.Step {
         case "failed": return "exclamationmark.triangle"
         case "cancelled", "canceled": return "xmark.circle"
         default: return "questionmark.circle"
+        }
+    }
+}
+
+enum MemberWindow {
+    static let batch = 32
+
+    static func visible<Row>(
+        _ rows: [Row], limit: Int, status: (Row) -> SubagentProductStatus
+    ) -> [Row] {
+        guard rows.count > batch else { return rows }
+        var urgent: [Row] = []
+        var active: [Row] = []
+        var other: [Row] = []
+        for row in rows {
+            switch status(row) {
+            case .awaitingApproval, .awaitingInput, .failed: urgent.append(row)
+            case .running, .preparing, .dispatched:
+                if active.count < limit { active.append(row) }
+            default: if other.count < limit { other.append(row) }
+            }
+        }
+        return urgent + active + other.prefix(max(0, limit - active.count))
+    }
+}
+
+struct MoreMembersButton: View {
+    @Environment(\.conversationMediaLayoutWillChange) private var willChangeLayout
+    @Binding var limit: Int
+    let remaining: Int
+
+    var body: some View {
+        Button {
+            willChangeLayout()
+            limit += MemberWindow.batch
+        } label: {
+            Text(L10n.format("ui.turn_progress_more_members", min(remaining, MemberWindow.batch)))
+                .font(.callout)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityIdentifier("subagent.more")
+    }
+}
+
+struct PreviousExecutions: View {
+    @Environment(\.conversationMediaLayoutWillChange) private var willChangeLayout
+    @State private var expanded = false
+    let relation: SessionContextSubagent
+
+    var body: some View {
+        if !relation.priorExecutions.isEmpty {
+            DisclosureGroup(isExpanded: $expanded) {
+                ForEach(relation.priorExecutions.reversed()) { run in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(run.status.localizedText, systemImage: run.status.symbolName)
+                        if let task = run.assignment { Text(task) }
+                        if let detail = run.detail, detail != run.assignment { Text(detail) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                    .accessibilityElement(children: .combine)
+                }
+            } label: {
+                Text(L10n.format("ui.turn_progress_previous_runs", relation.priorExecutions.count))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .onChange(of: expanded) { _, _ in willChangeLayout() }
         }
     }
 }

@@ -309,20 +309,33 @@ final class TurnProgressStore {
     @ObservationIgnored private var owners: [ScopedSessionID: [SessionID: Owner]] = [:]
     @ObservationIgnored private var latestSequence: [ScopedSessionID: EventSequence] = [:]
 
+    @ObservationIgnored var didRemoveScope: ((ScopedSessionID) -> Void)?
+
     private struct Owner {
         let turn: TurnID
         let history: Bool
         let position: MemberHistoryPosition?
         let sequence: EventSequence?
+        var earlierTurns: Set<TurnID> = []
 
         func accepts(_ other: Owner) -> Bool {
             if other.history {
                 guard history, let incoming = other.position else { return false }
                 return position.map { incoming > $0 } ?? true
             }
+            if turn != other.turn && earlierTurns.contains(other.turn) { return false }
             if !history, let sequence, let incoming = other.sequence { return incoming > sequence }
             return true
         }
+    }
+
+    func owns(_ id: SessionID, turn: TurnID, in scope: ScopedSessionID) -> Bool {
+        owners[scope]?[id]?.turn == turn
+    }
+
+    func mayUpdateDirectory(_ id: SessionID, change: TurnProgressUpdate, in scope: ScopedSessionID) -> Bool {
+        guard !change.isHistory, let owner = owners[scope]?[id] else { return true }
+        return owner.accepts(Owner(turn: change.turnID, history: false, position: nil, sequence: change.sequence))
     }
 
     func layout(for scope: ScopedSessionID) -> TurnProgressLayout {
@@ -338,6 +351,7 @@ final class TurnProgressStore {
         slots[scope] = nil
         owners[scope] = nil
         if layouts[scope] != nil { layouts[scope] = nil }
+        didRemoveScope?(scope)
     }
 
     func remove(profileID: String) {
@@ -377,10 +391,19 @@ final class TurnProgressStore {
             let wasEmpty = slot.content.isEmpty
             // Native Harness interactions are scoped to the root channel. No child RPC owners.
             for member in change.members where !change.harnessReplacement && member.parentThreadID == scope.sessionID && member.id != scope.sessionID {
-                let candidate = Owner(turn: turn, history: change.isHistory, position: member.historyPosition, sequence: change.sequence)
+                var candidate = Owner(turn: turn, history: change.isHistory, position: member.historyPosition, sequence: change.sequence)
                 let previous = owners[scope]?[member.id]
-                guard previous?.accepts(candidate) != false else { continue }
+                if let previous {
+                    guard previous.accepts(candidate) else {
+                        if previous.turn != turn && (!candidate.history || candidate.position != nil) {
+                            owners[scope]?[member.id]?.earlierTurns.insert(turn)
+                        }
+                        continue
+                    }
+                    candidate.earlierTurns = previous.earlierTurns
+                }
                 if let previous, previous.turn != turn {
+                    candidate.earlierTurns.insert(previous.turn)
                     slots[scope]?[previous.turn]?.refreshInteraction(for: member.id, current: nil)
                 }
                 owners[scope, default: [:]][member.id] = candidate

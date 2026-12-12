@@ -81,7 +81,11 @@ enum CodexSubagentItemProjection {
                 startsExecution: (tool == "resumeAgent" || tool == "followupTask") && succeeded && status == "running"
             )
             member.swarm = swarm
-            if swarm != nil { member.canAcceptDirectInput = false }
+            if swarm != nil {
+                member.canAcceptDirectInput = false
+            } else if succeeded && (spawn || member.startsExecution) {
+                member.executionItemID = validID(item["id"]?.stringValue)
+            }
             return member
         }
     }

@@ -226,9 +226,13 @@ extension TurnProgressTests {
         }
         try page("after-reconnect", earlier: false)
         try page("earlier", earlier: true)
+        var late = row
+        late.status = "failed"
+        apply(.init(turnID: "earlier", members: [late], sequence: 12), to: store)
         sendQuestion()
         XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "after-reconnect")?.content.members.first?.status, .awaitingInput)
-        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "earlier")?.content.members.first?.status, .running)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "earlier")?.content.members.first?.status, .failed)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.status, "running")
         try page("refreshed", earlier: false)
         XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "refreshed")?.content.members.first?.status, .awaitingInput)
         XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "after-reconnect")?.content.members.first?.status, .running)
@@ -270,6 +274,7 @@ extension TurnProgressTests {
                 .init(title: "核对并行状态", status: "inProgress"),
                 .init(title: "检查断线重连", status: "inProgress")
             ]), []),
+            ("history", nil, ["running", "completed"]),
             ("plan", plan, []), ("parallel", nil, ["running", "running"]),
             ("approval", plan, ["running", "completed", "running", "waiting_for_approval"]),
             ("failure", nil, ["failed", "cancelled"]), ("complete", nil, ["completed"]),
@@ -286,6 +291,11 @@ extension TurnProgressTests {
                     statusMessage: status == "failed" ? "用例未通过" : nil,
                     assignment: i == 0 ? "核对会话恢复" : "检查记录"
                 )
+            }
+            if label == "history" {
+                members[0].priorExecutions = [
+                    .init(id: .codex("earlier"), status: .failed, assignment: "检查记录", detail: "用例未通过")
+                ]
             }
             if label == "claude" {
                 members[0].nickname = "文档"
@@ -503,6 +513,7 @@ extension TurnProgressTests {
         }
         XCTAssertEqual(slot.content.members.first?.status, .paused)
         XCTAssertEqual(slot.content.members.first?.relation.claude?.background, true)
+        XCTAssertEqual(slot.content.members.first?.relation.priorExecutions.map(\.status), [.completed])
         XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.claude?.runID, "02")
         XCTAssertNil(store.context(for: "codex_" + scope.sessionID))
         store.clearLiveApprovals(parent: scope.sessionID)
@@ -746,5 +757,115 @@ extension TurnProgressTests {
         let store = store()
         store.upsert(context, fallbackSessionID: nil)
         XCTAssertNil(store.context(for: scope.sessionID))
+    }
+}
+
+extension TurnProgressTests {
+    func testLargeDirectoryKeepsLastRequestAndActiveRowsAheadOfCompletedBatches() {
+        let states = Array(repeating: SubagentProductStatus.completed, count: 96)
+            + [.running, .failed, .awaitingInput, .awaitingApproval]
+        let rows = Array(states.indices)
+        let first = MemberWindow.visible(rows, limit: 32) { states[$0] }
+        XCTAssertEqual(Array(first.prefix(4)), [97, 98, 99, 96])
+        XCTAssertEqual(first.count, 35)
+        XCTAssertEqual(MemberWindow.visible(rows, limit: 64) { states[$0] }.count, 67)
+        XCTAssertEqual(Set(MemberWindow.visible(rows, limit: 128) { states[$0] }), Set(rows))
+        XCTAssertEqual(MemberWindow.visible(Array(0..<1_000), limit: 32) { _ in .running }.count, 32)
+    }
+
+    func testLateHigherSequenceFinishesOldCardOnly() throws {
+        let store = store()
+        var row = SessionContextSubagent(id: "child", parentThreadID: scope.sessionID, status: "running")
+        row.executionItemID = "first"
+        apply(.init(turnID: "first", members: [row], sequence: 1), to: store)
+        var second = row
+        second.executionItemID = "second"
+        apply(.init(turnID: "second", members: [second], sequence: 2), to: store)
+        row.status = "failed"
+        apply(.init(turnID: "first", members: [row], sequence: 3), to: store)
+        var input = SessionContextSubagent(id: row.id, parentThreadID: scope.sessionID)
+        input.liveInputCount = 1
+        store.upsert(.init(sessionID: scope.sessionID, subagents: [input]), fallbackSessionID: nil)
+        row.displayedTurn = "first"
+        XCTAssertFalse(store.ownsDisplayedTurn(row, parent: scope.sessionID))
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.status, "running")
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.priorExecutions.first?.status, .failed)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "first")?.content.members.first?.status, .failed)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "second")?.content.members.first?.status, .awaitingInput)
+    }
+
+    func testRetryAfterFailureRetainsEvidenceAcrossReversePagesAndDuplicateEvents() throws {
+        func projected(_ tool: String, _ item: String, _ status: String) throws -> SessionContextSubagent {
+            let rows = CodexSubagentItemProjection.contextSubagents(from: [
+                "type": .string("collabAgentToolCall"), "id": .string(item),
+                "tool": .string(tool), "status": .string("completed"), "receiverThreadIds": .array([.string("worker")]),
+                "agentsStates": .object(["worker": .object(["status": .string(status)])])
+            ], parentThreadID: scope.sessionID)
+            return try XCTUnwrap(rows.first)
+        }
+        let failed = try projected("spawnAgent", "a", "failed")
+        var retry = try projected("resumeAgent", "b", "running")
+        retry.supplement(from: failed)
+        XCTAssertEqual(retry.status, "running")
+        XCTAssertEqual(retry.priorExecutions.map(\.status), [.failed])
+        var settled = try projected("wait", "w", "completed")
+        settled.supplement(from: retry)
+        var duplicate = try projected("resumeAgent", "b", "running")
+        duplicate.supplement(from: settled)
+        XCTAssertEqual(duplicate.status, "completed")
+        var replay = failed
+        replay.supplement(from: retry)
+        XCTAssertEqual(replay.executionID, .codex("b"))
+        XCTAssertEqual(replay.priorExecutions, retry.priorExecutions)
+        var latest = try projected("followupTask", "c", "running")
+        latest.historyPosition = .init(page: 0, turn: 0, offset: 0)
+        latest.isHistory = true
+        retry.isHistory = true
+        retry.historyPosition = .init(page: -1, turn: 5, offset: 0)
+        retry.supplement(from: latest)
+        XCTAssertEqual(retry.executionID, .codex("c"))
+        XCTAssertEqual(retry.priorExecutions.map(\.id), [.codex("a"), .codex("b")])
+        XCTAssertNil(try projected("wait", "wait-tool", "completed").executionID)
+        let decoded = try JSONDecoder().decode(SessionContextSubagent.self, from: JSONEncoder().encode(retry))
+        XCTAssertTrue(decoded.priorExecutions.isEmpty)
+    }
+
+    func testReconnectRestoresLatestCodexRunInBothDirectoryAndTurn() throws {
+        for secondID in ["a", "b"] {
+            let store = store()
+            var row = SessionContextSubagent(id: "worker", parentThreadID: scope.sessionID, status: "running")
+            row.executionItemID = "a"
+            row.liveInputCount = 1
+            apply(.init(turnID: "t", members: [row], sequence: 1), to: store)
+            store.clearLiveApprovals(parent: scope.sessionID)
+            row.executionItemID = secondID
+            row.status = "completed"
+            row.liveInputCount = nil
+            row.isHistory = true
+            row.historyPosition = .init(page: 0, turn: 0, offset: 0)
+            apply(.init(turnID: "t", members: [row], isHistory: true), to: store)
+            let current = try XCTUnwrap(store.context(for: scope.sessionID)?.subagents.first)
+            XCTAssertEqual(current.executionItemID, secondID)
+            XCTAssertEqual(current.status, "completed")
+            let card = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t")?.content.members.first)
+            XCTAssertEqual(card.relation.executionID, current.executionID)
+            XCTAssertEqual(card.status, .completed)
+            XCTAssertEqual(card.inputCount, 0)
+        }
+    }
+
+    func testEvictionDropsLedgerAndReplaysTheSameHarnessSequence() throws {
+        let store = store()
+        let facts: [Fact] = [.init(seq: 1, turn: "t", payload: .catalog(.init(
+            id: "member", created: 100, label: "Reviewer", local: true
+        )))]
+        store.replaceHarnessDirectory(try harnessRows(), workspace: "w")
+        for _ in 0..<3 {
+            send(facts, to: store)
+            XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "t")?.content.members.map(\.id), ["member"])
+            store.turnProgress.remove(scope: scope)
+            XCTAssertTrue(store.context(for: scope.sessionID)?.subagents.isEmpty == true)
+            XCTAssertTrue(store.turnProgress.layout(for: scope).turns.isEmpty)
+        }
     }
 }
