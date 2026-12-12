@@ -249,6 +249,32 @@ final class SessionsStoreTests: XCTestCase {
         XCTAssertEqual(store.actionError, "这一轮结束后才能在终端继续。")
     }
 
+    func testContinueInTerminalHidesInvalidCommandResponseDetailsAndAllowsRetry() async {
+        let store = SessionsStore(source: FakeSource(results: [:]))
+        let session = DesktopSession(
+            threadID: "c1", runtime: .codex, title: "c1", projectName: "p", cwd: "/repo",
+            updatedAt: nil, activity: .idle, holder: nil
+        )
+        var commandAttempts = 0
+
+        await store.continueInTerminal(session, command: { _, _, _ in
+            commandAttempts += 1
+            throw AgentClientError.invalidResponse("keyNotFound argv at response.payload")
+        }, launch: { _ in XCTFail("异常回执不应启动终端") })
+
+        XCTAssertEqual(store.actionError, "电脑返回的继续会话信息无法识别。请重新启动 Mimi Remote Mac 后再试。")
+        XCTAssertFalse(store.actionError?.contains("keyNotFound") == true)
+        XCTAssertNil(store.workingSessionID)
+
+        await store.continueInTerminal(session, command: { _, id, cwd in
+            commandAttempts += 1
+            return TerminalHandoffCommand(cwd: cwd, argv: ["codex", "resume", id])
+        }, launch: { _ in throw TerminalLaunchError.commandRejected("Herdr") })
+        XCTAssertEqual(commandAttempts, 2, "失败后应能再次生成交接命令")
+        XCTAssertEqual(store.actionError, "Herdr 没有接受继续会话的命令。请重试。")
+        XCTAssertNil(store.workingSessionID)
+    }
+
     func testMissingServiceOrRuntimesExplainsWhy() async {
         let store = SessionsStore(source: FakeSource(results: [:]))
         await store.reload(endpoint: nil, runtimes: [.codex])
@@ -372,6 +398,31 @@ final class DesktopSessionActionsTests: XCTestCase {
         )
         XCTAssertTrue(LocalGatewayError.requestRejected(code: -32080, reason: nil, message: "app-server method 不允许").errorDescription?.contains("重新启动") == true)
         XCTAssertEqual(LocalGatewayError.requestRejected(code: 1, reason: "other", message: "原文").errorDescription, "原文")
+    }
+
+    func testTerminalLaunchFailureCopyDoesNotExposeSystemOrTerminalOutput() {
+        XCTAssertEqual(
+            TerminalLauncher.userFacingError(
+                NSError(domain: NSCocoaErrorDomain, code: 4, userInfo: [NSLocalizedDescriptionKey: "private path"]),
+                appTitle: "终端"
+            ).localizedDescription,
+            "没能在终端里打开。请确认终端可以正常启动后重试。"
+        )
+        XCTAssertEqual(
+            TerminalLauncher.userFacingError(TerminalLaunchError.commandRejected("Herdr"), appTitle: "Herdr")
+                .localizedDescription,
+            "Herdr 没有接受继续会话的命令。请重试。"
+        )
+        XCTAssertEqual(
+            TerminalLauncher.userFacingError(TerminalLaunchError.appNotReady("Herdr"), appTitle: "Herdr")
+                .localizedDescription,
+            "Herdr 的窗口没有就绪。请打开 Herdr 后重试。"
+        )
+        XCTAssertEqual(
+            TerminalLaunchError.scriptPreparationFailed.localizedDescription,
+            "没能准备继续会话的终端命令。请重试。"
+        )
+        XCTAssertFalse(TerminalLaunchError.appUnavailable("终端").localizedDescription.contains("private path"))
     }
 }
 
