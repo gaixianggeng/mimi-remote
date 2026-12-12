@@ -93,19 +93,31 @@ final class CodexAppServerHistoryFeedbackTests: XCTestCase {
         XCTAssertEqual(store.resumingTurnSessionID, sessionID)
         XCTAssertTrue(store.canControlSession(session))
         let resume = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: previous)
+        // 非空 turns 会让模拟传输自动回答下一次首屏请求。这里只恢复监听，
+        // 等 B 到达后再手动返回唯一的首屏 AB。
         transportResponse(transport, id: resume.id, result: #"""
-        {"thread":{"id":"\#(sessionID)","cwd":"/tmp/history-feedback","source":"appServer","status":{"type":"active"},
-                   "turns":[{"id":"\#(turnID)","status":"inProgress","items":[]}]}}
+        {"thread":{"id":"\#(sessionID)","cwd":"/tmp/history-feedback","source":"appServer","status":{"type":"active"},"turns":[]}}
         """#)
         let read = try await waitForFakeAppServerRequest(transport, method: "thread/turns/list", after: previous)
         await emitDelta(turnID, text: "B", into: runtime)
+        XCTAssertEqual(fixture.conversationStore.messages(for: sessionID).map(\.content), ["A"])
+        XCTAssertEqual(store.historyReplayBoundaryBySessionID[sessionID], page.replayBoundary)
         transportResponse(transport, id: read.id, result: #"""
         {"data":[{"id":"\#(turnID)","status":"inProgress","itemsView":"full","items":[
             {"id":"message-\#(turnID)","type":"agentMessage","text":"AB"}]}],"nextCursor":null}
         """#)
-        _ = try await waitForConversationMessages(in: fixture.conversationStore, sessionID: sessionID) {
-            $0.last?.content == "AB"
+        let recovered = try await waitForConversationMessages(in: fixture.conversationStore, sessionID: sessionID) {
+            store.webSocketStatus == .connected && store.openingTimeline == nil && $0.last?.content == "AB"
         }
+        XCTAssertEqual(recovered.map(\.content), ["AB"])
+        XCTAssertEqual(store.historyLoadedQualityBySessionID[sessionID], .full)
+        let boundary = try XCTUnwrap(store.historyReplayBoundaryBySessionID[sessionID])
+        XCTAssertNotEqual(boundary, page.replayBoundary)
+        let requests = try await transport.sentMessages().dropFirst(previous).map(decodeAppServerRequest)
+        let recoveryMethods = requests.map(\.method).filter {
+            ["thread/resume", "thread/turns/list", "thread/items/list"].contains($0)
+        }
+        XCTAssertEqual(recoveryMethods, ["thread/resume", "thread/turns/list"])
         await emitDelta(turnID, text: "C", into: runtime)
         _ = try await waitForConversationMessages(in: fixture.conversationStore, sessionID: sessionID) {
             $0.filter { $0.role == .assistant }.map(\.content) == ["ABC"]
