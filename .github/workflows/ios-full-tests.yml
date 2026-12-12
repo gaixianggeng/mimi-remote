@@ -131,15 +131,18 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          root=ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__
           output="$RUNNER_TEMP/clear-gray-snapshots"
           mkdir -p "$output"
-          args=()
-          for baseline_dir in "$root"/*; do
-            [[ -d "$baseline_dir" ]] || continue
-            args+=("-only-testing:MimiRemoteTests/${baseline_dir##*/}")
-          done
-          args+=("-only-testing:MimiRemoteTests/ThemeStoreTests")
+          args=(
+            -only-testing:MimiRemoteTests/ConversationSnapshotTests/testEmptyConversationShowsCurrentDirectoryAcrossAppearances
+            -only-testing:MimiRemoteTests/ConversationTimelineProviderPresentationSnapshotTests/testRunningProcessStepsStayCompactAboveLiveStatus
+            -only-testing:MimiRemoteTests/ConversationTimelineProviderPresentationSnapshotTests/testThreeLayerConversationAcrossLayouts
+            -only-testing:MimiRemoteTests/SessionHierarchySnapshotTests
+            -only-testing:MimiRemoteTests/SessionStatusIndicatorSnapshotTests
+            -only-testing:MimiRemoteTests/WriterConflictCardSnapshotTests/testLongEnglishFailureRemainsInline
+            -only-testing:MimiRemoteTests/WriterConflictCardSnapshotTests/testRunningConflictCardCompactDark
+            -only-testing:MimiRemoteTests/WriterConflictCardSnapshotTests/testRunningConflictCardIPhone320Dark
+          )
 
           bash ./scripts/ios-dev.sh test \
             -resultBundlePath "$output/snapshots.xcresult" \
@@ -165,7 +168,7 @@ jobs:
           test -d "$output/snapshots.xcresult"
           xcrun xcresulttool get test-results summary --path "$output/snapshots.xcresult" > "$output/summary.json"
           xcrun xcresulttool get test-results tests --path "$output/snapshots.xcresult" > "$output/tests.json"
-          git rev-parse HEAD^ > "$output/source-sha.txt"
+          git rev-parse --verify HEAD > "$output/recording-sha.txt"
 
       - name: Upload results
         if: always() && (github.event_name == 'workflow_dispatch' && github.ref_name == 'codex/gh-1304-clear-gray-snapshot-recording')
@@ -177,7 +180,7 @@ jobs:
             ${{ runner.temp }}/clear-gray-snapshots/rerecorded-snapshots.txt
             ${{ runner.temp }}/clear-gray-snapshots/summary.json
             ${{ runner.temp }}/clear-gray-snapshots/tests.json
-            ${{ runner.temp }}/clear-gray-snapshots/source-sha.txt
+            ${{ runner.temp }}/clear-gray-snapshots/recording-sha.txt
           if-no-files-found: error
           retention-days: 14
 
