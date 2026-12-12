@@ -6,6 +6,8 @@ final class SessionContextStore: ObservableObject {
     @Published private var contextsBySessionID: [ScopedSessionID: SessionContextSnapshot] = [:]
 
     let turnProgress = TurnProgressStore()
+    var onHarnessRevocation: ((String, Set<SessionID>) -> Void)?
+    var onHarnessMembers: ((SessionID, [SessionContextSubagent]) -> Void)?
     private var harnessLedgers: [ScopedSessionID: HarnessProgressLedger] = [:]
     private var harnessDirectory: [ScopedSessionID: (workspace: String, running: [String: Bool])] = [:]
     private var historyOrdinals: [ScopedSessionID: Int] = [:]
@@ -17,7 +19,9 @@ final class SessionContextStore: ObservableObject {
     init() {
         turnProgress.didRemoveScope = { [weak self] key in
             guard let self else { return }
-            self.harnessLedgers[key] = nil
+            if self.harnessLedgers.removeValue(forKey: key) != nil, key.profileID == self.activeProfileID {
+                self.onHarnessMembers?(key.sessionID, [])
+            }
             self.historyOrdinals[key] = nil
             guard var context = self.contextsBySessionID[key] else { return }
             // Match the transcript LRU. Live rows may still own a request.
@@ -157,7 +161,15 @@ final class SessionContextStore: ObservableObject {
         }
         for key in Set(old).union(children.keys) {
             let next = children[key] ?? [:]
-            guard harnessDirectory[key]?.running != next else { continue }
+            if harnessDirectory[key]?.running == next {
+                // A new bundle can receive the same authoritative roster.
+                if let ledger = harnessLedgers[key] { onHarnessMembers?(key.sessionID, ledger.rows) }
+                continue
+            }
+            if let prior = harnessDirectory[key] {
+                let removed = Set(prior.running.keys).subtracting(next.keys)
+                if !removed.isEmpty { onHarnessRevocation?(key.profileID, removed) }
+            }
             harnessDirectory[key] = next.isEmpty ? nil : (workspace, next)
             if harnessLedgers[key] != nil { applyHarness([], key: key) }
         }
@@ -169,8 +181,10 @@ final class SessionContextStore: ObservableObject {
             if let ids, !ids.contains(key.sessionID) {
                 let next = directory.running.filter { !ids.contains($0.key) }
                 if directory.running.count == next.count { continue }
+                onHarnessRevocation?(key.profileID, Set(directory.running.keys).subtracting(next.keys))
                 harnessDirectory[key] = next.isEmpty ? nil : (directory.workspace, next)
             } else {
+                onHarnessRevocation?(key.profileID, Set(directory.running.keys))
                 harnessDirectory[key] = nil
             }
             if harnessLedgers[key] != nil { applyHarness([], key: key) }
@@ -185,6 +199,7 @@ final class SessionContextStore: ObservableObject {
         turnProgress.receive(changes, for: key, interactions: []) { _ in nil }
         var context = contextsBySessionID[key] ?? SessionContextSnapshot(sessionID: key.sessionID)
         guard context.subagents != ledger.rows || context.harnessTeam != ledger.team else { return }
+        if context.subagents != ledger.rows { onHarnessMembers?(key.sessionID, ledger.rows) }
         context.subagents = ledger.rows
         context.harnessTeam = ledger.team
         memberIndices[key] = Dictionary(uniqueKeysWithValues: ledger.rows.enumerated().map { ($1.id, $0) })

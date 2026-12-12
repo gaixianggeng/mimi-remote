@@ -869,3 +869,281 @@ extension TurnProgressTests {
         }
     }
 }
+
+extension TurnProgressTests {
+    private func attentionSession(_ provider: String = "codex") -> AgentSession {
+        makeSession(id: "parent", projectID: "sample", title: "检查会话恢复",
+                    status: "completed", source: provider, runtimeProvider: provider)
+    }
+
+    func testMemberAttentionKeepsParentIdleAndInvalidatesOnlyCategoryChanges() throws {
+        let root = attentionSession()
+        let index = MemberAttentionIndex()
+        let sessions = [root]
+        let now = Date(timeIntervalSince1970: 1_785_105_600)
+        let cache = WorkspaceDetailGroupingCache()
+        func group() -> WorkspaceSessionGroup? {
+            cache.snapshot(recentSessions: sessions, pinnedSessionIDs: [], unreadHistorySessionIDs: [],
+                           attentionNow: now, boundaryNow: now, calendar: .current, timeZone: .current,
+                           members: index.groups).sections.first?.key
+        }
+        XCTAssertEqual(group(), .recent)
+        index.receive(.activity(.init(root), ["first": .init(status: .running)]))
+        XCTAssertEqual(group(), .running)
+        XCTAssertFalse(root.isRunning)
+        XCTAssertFalse(SessionLibraryStatusFilter.history.includes(root, members: index.groups))
+        index.receive(.queues("codex", ["parent": .init(approvals: 1)]))
+        let slot = try XCTUnwrap(index.slot(for: root))
+        XCTAssertEqual(group(), .needsAttention)
+        XCTAssertTrue(SessionLibraryStatusFilter.needsAttention.includes(root, members: index.groups))
+        XCTAssertEqual(SessionListPresentation.sidebarSections([root], members: index.groups).first?.kind, .needYou)
+        XCTAssertNil(index.slot(for: attentionSession("claude")))
+        let misses = cache.missCount
+        var samples: [UInt64] = []
+        for n in 1...1_000 {
+            let start = DispatchTime.now().uptimeNanoseconds
+            index.receive(.queues("codex", ["parent": .init(approvals: n % 3 + 1, questions: 1)]))
+            samples.append(DispatchTime.now().uptimeNanoseconds - start)
+            XCTAssertEqual(group(), .needsAttention)
+        }
+        XCTAssertEqual(cache.missCount, misses)
+        XCTAssertEqual(slot.value.queue.approvals, 2)
+        XCTAssertEqual(slot.value.queue.questions, 1)
+        XCTAssertEqual(slot.value.running, 1)
+        let attachment = XCTAttachment(string: samples.map(String.init).joined(separator: "\n"))
+        attachment.name = "attention-ns"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        index.receive(.queues("codex", [:]))
+        XCTAssertEqual(group(), .running)
+        index.receive(.reset("codex"))
+        XCTAssertEqual(group(), .recent)
+        XCTAssertNil(slot.value.group)
+        XCTAssertNil(index.slot(for: root))
+    }
+
+    func testMemberQueueWithoutPageDeduplicatesRequestsAndReconcilesDesktopResolution() async throws {
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        let (events, sink) = AsyncStream<MemberIndexUpdate>.makeStream()
+        await runtime.setMemberIndexObserver { sink.yield($0) }
+        await runtime.recordSubagentOwner(child: "worker", parent: "parent")
+        await runtime.recordSubagentOwner(child: "leaf", parent: "worker")
+        func request(_ id: Int64, worker: String, form: Bool = false) -> CodexAppServerServerRequest {
+            .init(id: .int(id), method: form ? "item/tool/requestUserInput" : "item/commandExecution/requestApproval",
+                  params: .object(["threadId": .string(worker), "itemId": .string("item-\(id)"),
+                                   "command": .string("sample"), "questions": .array([])]))
+        }
+        await runtime.handle(request(1, worker: "worker"))
+        await runtime.handle(request(1, worker: "worker"))
+        await runtime.handle(request(2, worker: "leaf"))
+        await runtime.handle(request(3, worker: "worker", form: true))
+        let live = await runtime.activeApprovalTickets
+        let expected = try XCTUnwrap(live.values.first { $0.memberID == "worker" }?.id)
+        for (id, worker) in [(Int64(1), "worker"), (2, "leaf"), (3, "worker")] {
+            await runtime.handle(CodexAppServerNotification(
+                method: "serverRequest/resolved",
+                params: .object(["threadId": .string(worker), "requestId": .int(id)])
+            ))
+        }
+        sink.finish()
+        let index = MemberAttentionIndex()
+        var states: [MemberQueueSummary] = []
+        for await update in events {
+            index.receive(update)
+            let queue = index.slot(for: attentionSession())?.value.queue ?? .init()
+            if states.last != queue { states.append(queue) }
+        }
+        XCTAssertEqual(states.map(\.approvals), [0, 1, 2, 2, 1, 0, 0])
+        XCTAssertEqual(states.map(\.questions), [0, 0, 0, 1, 1, 1, 0])
+        XCTAssertEqual(states.first { $0.approvals == 2 }?.firstTicket, expected)
+        XCTAssertEqual(states.first { $0.approvals == 2 }?.indirect, 1)
+        XCTAssertNil(states.last?.firstTicket)
+        XCTAssertTrue(index.groups.values.isEmpty)
+    }
+
+    func testNativeMemberQueueRequiresCurrentCatalogAndRevokesOnRemoval() throws {
+        let session = attentionSession("deepseek")
+        let index = MemberAttentionIndex()
+        let question = HarnessInteractionStore.PendingInteraction(
+            eventID: "e", sessionID: "member", event: HarnessWireWaterfallEvent.userQuestions,
+            request: .init(toolName: nil, callId: nil, reason: nil, questions: []), state: .pending, generation: 1
+        )
+        index.refreshHarness([question])
+        XCTAssertNil(index.slot(for: session))
+        var row = SessionContextSubagent(id: "member", parentThreadID: "parent", status: "running")
+        row.harnessMember = true
+        index.replaceHarness(parent: "parent", rows: [row])
+        index.refreshHarness([question, question])
+        let slot = try XCTUnwrap(index.slot(for: session))
+        XCTAssertEqual(slot.value.queue.questions, 1)
+        index.replaceHarness(parent: "parent", rows: [row], requests: [question])
+        XCTAssertTrue(slot === index.slot(for: session))
+        index.replaceHarness(parent: "parent", rows: [])
+        index.refreshHarness([question])
+        XCTAssertNil(index.slot(for: session))
+        XCTAssertNil(slot.value.group)
+    }
+
+    func testMemberIndexReadsActualActivityAndIgnoresPriorRunWithoutAnOpenPage() async {
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        let (events, sink) = AsyncStream<MemberIndexUpdate>.makeStream()
+        await runtime.setMemberIndexObserver { sink.yield($0) }
+        for (turn, kind) in [("one", "started"), ("two", "started"), ("one", "completed"), ("two", "completed")] {
+            await runtime.handle(CodexAppServerNotification(method: "item/completed", params: .object([
+                "threadId": .string("parent"), "turnId": .string(turn),
+                "item": .object(["id": .string(turn + kind), "type": .string("subAgentActivity"),
+                                 "agentThreadId": .string("worker"), "kind": .string(kind)])
+            ])))
+        }
+        sink.finish()
+        let index = MemberAttentionIndex()
+        var values: [Int] = []
+        for await event in events {
+            guard case .activity = event else { continue }
+            index.receive(event)
+            values.append(index.slot(for: attentionSession())?.value.running ?? 0)
+        }
+        XCTAssertEqual(values, [1, 1, 1, 0])
+    }
+
+    func testHarnessAttentionRestoresOnlyOnAuthoritativeRefreshAndRevokesOldRequests() throws {
+        let store = store()
+        let index = MemberAttentionIndex()
+        let interactions = HarnessInteractionStore()
+        let session = attentionSession("deepseek")
+        let rows = try harnessRows(running: true)
+        var revoked: Set<String> = []
+        store.onHarnessMembers = { parent, members in
+            index.replaceHarness(parent: parent, rows: members, requests: interactions.pendingInteractions)
+        }
+        store.onHarnessRevocation = { _, members in
+            revoked.formUnion(members)
+            for id in members { interactions.forgetSession(id) }
+        }
+        store.replaceHarnessDirectory(rows, workspace: "w")
+        send([.init(seq: 1, turn: "t", payload: .catalog(.init(
+            id: "member", created: 100, label: "Reviewer", local: true
+        )))], to: store)
+        _ = interactions.deliver(eventID: "event", sessionID: "member", event: HarnessWireWaterfallEvent.approvalRequest,
+                                 request: .init(toolName: "write", callId: "call", reason: nil, questions: nil), generation: 1)
+        index.refreshHarness(interactions.pendingInteractions)
+        XCTAssertEqual(index.slot(for: session)?.value.queue.approvals, 1)
+        index.clear()
+        index.refreshHarness(interactions.pendingInteractions)
+        XCTAssertNil(index.slot(for: session))
+        store.replaceHarnessDirectory(rows, workspace: "w")
+        XCTAssertEqual(index.slot(for: session)?.value.queue.approvals, 1)
+        store.replaceHarnessDirectory([], workspace: "w")
+        XCTAssertTrue(revoked.contains("member"))
+        XCTAssertTrue(interactions.pendingInteractions.isEmpty)
+        XCTAssertNil(index.slot(for: session))
+    }
+
+    func testClaudeMemberQuestionRemainsOnCoordinatorAndIsCountedOnce() async {
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test", runtimeProvider: "claude")
+        let (events, sink) = AsyncStream<MemberIndexUpdate>.makeStream()
+        await runtime.setMemberIndexObserver { sink.yield($0) }
+        let request = CodexAppServerServerRequest(
+            id: .int(7), method: "item/tool/requestUserInput",
+            params: .object(["threadId": .string("parent"), "itemId": .string("ask"), "questions": .array([]),
+                             "sourceKind": .string("claude_agent"), "claudeMemberId": .string("subagent-review")])
+        )
+        await runtime.handle(request)
+        await runtime.handle(request)
+        let stream = await runtime.attachEvents(sessionID: "parent")
+        await runtime.handle(CodexAppServerNotification(method: "serverRequest/resolved", params: .object([
+            "threadId": .string("parent"), "requestId": .int(7)
+        ])))
+        await runtime.finishAttachedEventStreams(sessionID: "parent")
+        sink.finish()
+        var counts: [Int] = []
+        for await event in stream {
+            if case .sessionContext(let context, _) = event {
+                counts += context.subagents.filter { $0.id == "subagent-review" }.compactMap(\.liveInputCount)
+            }
+        }
+        XCTAssertEqual(counts, [1, 0])
+        var summaries: [Int] = []
+        for await event in events {
+            if case .queues("claude", let queues) = event {
+                summaries.append(queues["parent"]?.questions ?? 0)
+                XCTAssertNil(queues["subagent-review"])
+            }
+        }
+        XCTAssertEqual(summaries, [0, 1, 0])
+    }
+
+    func testUnopenedChildCloseAndRootCompletionHaveDifferentEffects() async {
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        let (events, sink) = AsyncStream<MemberIndexUpdate>.makeStream()
+        await runtime.setMemberIndexObserver { sink.yield($0) }
+        await runtime.handle(CodexAppServerNotification(method: "item/completed", params: .object([
+            "threadId": .string("parent"), "turnId": .string("t"), "item": .object([
+                "id": .string("i"), "type": .string("subAgentActivity"),
+                "agentThreadId": .string("worker"), "kind": .string("started")
+            ])
+        ])))
+        for id in ["parent", "worker"] {
+            await runtime.handle(CodexAppServerNotification(
+                method: "thread/closed", params: .object(["threadId": .string(id)])
+            ))
+        }
+        sink.finish()
+        var values: [Int] = []
+        let index = MemberAttentionIndex()
+        for await event in events {
+            guard case .activity = event else { continue }
+            index.receive(event)
+            values.append(index.slot(for: attentionSession())?.value.running ?? 0)
+        }
+        XCTAssertEqual(values, [1, 0])
+    }
+
+    func testReturningToMemberQueueWaitsForTheRealTicketAndRejectsForeignRuntime() {
+        let indexed = UUID()
+        let other = UUID()
+        let queue = MemberQueueSummary(approvals: 2, firstTicket: indexed)
+        XCTAssertNil(queue.visibleTicket(in: [other], selected: nil))
+        XCTAssertEqual(queue.visibleTicket(in: [other, indexed], selected: nil), indexed)
+        XCTAssertEqual(queue.visibleTicket(in: [other, indexed], selected: other), other)
+        let app = makeIsolatedAppStore()
+        let store = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore())
+        let session = attentionSession()
+        store.upsert(session)
+        var different = attentionSession("claude")
+        different.status = "running"
+        store.applyLiveSessionIndexUpdate(different)
+        XCTAssertEqual(store.sessionsByID[session.id]?.status, "completed")
+    }
+
+    func testAttentionRowLightAndDarkSamples() throws {
+        let suite = "member-index-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let session = attentionSession()
+        let index = MemberAttentionIndex()
+        index.receive(.activity(.init(session), ["member": .init(status: .running)]))
+        index.receive(.queues("codex", ["parent": .init(approvals: 2, questions: 1)]))
+        for appearance in [ColorScheme.light, .dark] {
+            let row = SessionIndexRow(
+                session: session, foregroundActivity: nil, isSelected: false, isPinned: false, isArchived: false,
+                reminder: nil, isObserving: false, density: .compact, leadingSlot: .runtimeIcon,
+                currentDate: { Date(timeIntervalSince1970: 60) }, memberSlot: index.slot(for: session)
+            )
+            .padding(12)
+            .frame(width: 390)
+            .background(theme.tokens(for: appearance).conversationCanvasBackground)
+            .environmentObject(theme)
+            .environment(\.colorScheme, appearance)
+            let renderer = ImageRenderer(content: row)
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertGreaterThan(image.size.height, 60)
+            let sample = XCTAttachment(image: image)
+            sample.name = "progress-attention-\(appearance == .dark ? "dark" : "light")"
+            sample.lifetime = .keepAlways
+            add(sample)
+        }
+    }
+}

@@ -52,6 +52,7 @@ extension CodexAppServerSessionRuntime {
         guard let sessionID else {
             return
         }
+        publishMemberActivity(event, sessionID: sessionID)
         if let mailboxes = eventMailboxesBySessionID[sessionID], !mailboxes.isEmpty {
             var hasDeferredStateReplay = false
             for (token, mailbox) in mailboxes {

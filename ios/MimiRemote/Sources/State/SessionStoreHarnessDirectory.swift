@@ -128,7 +128,10 @@ extension SessionStore {
                     await currentOwner()?.applyRuntimeEvent(event, lease: lease) { currentOwner() != nil }
                 }
             },
-            changed: { currentOwner()?.objectWillChange.send() },
+            changed: {
+                currentOwner()?.refreshHarnessAttention()
+                currentOwner()?.objectWillChange.send()
+            },
             rejected: { sessionID, eventID, outcome, message in
                 currentOwner()?.handleNativeInteractionRejected(
                     sessionID: sessionID,
@@ -147,10 +150,15 @@ extension SessionStore {
         client.startHostEvents()
     }
 
+    func refreshHarnessAttention() {
+        appStore.memberIndex.refreshHarness(appStore.activeRuntimeBundle?.harness?.hostPendingInteractions() ?? [])
+    }
+
     /// 宿主退役或通道变为不可用时停止观察。页面切换保留宿主级订阅。
     func stopNativeHarnessHostEvents(onlyIfUnavailable: Bool = false) {
         guard !onlyIfUnavailable || !isNativeHarnessDirectoryEnabled else { return }
         contextStore.clearHarnessAccess()
+        appStore.memberIndex.receive(.reset("deepseek"))
         if !onlyIfUnavailable {
             cancelNativeHarnessRecovery()
             nativeHarnessAvailabilityObservation = nil

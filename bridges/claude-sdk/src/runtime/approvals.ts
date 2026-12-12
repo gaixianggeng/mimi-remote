@@ -68,6 +68,15 @@ interface Question {
   options?: Array<{ label?: unknown; description?: unknown }>;
 }
 
+function memberSource(request: ToolPermissionRequest) {
+  if (!request.member) return {};
+  return {
+    sourceKind: "claude_agent",
+    claudeMemberId: request.member.id,
+    claudeMemberNickname: request.member.nickname,
+  };
+}
+
 function userInputRequest(request: ToolPermissionRequest, context: ApprovalContext): ServerRequestSpec {
   const questions = (Array.isArray(request.input.questions) ? request.input.questions : []) as Question[];
   return {
@@ -76,6 +85,7 @@ function userInputRequest(request: ToolPermissionRequest, context: ApprovalConte
       threadId: context.threadId,
       turnId: context.turnId,
       itemId: request.toolUseID,
+      ...memberSource(request),
       questions: questions.map((question, index) => ({
         id: `question-${index}`,
         header: String(question.header ?? ""),
@@ -114,11 +124,7 @@ export function serverRequestFor(request: ToolPermissionRequest, context: Approv
     turnId: context.turnId,
     itemId: request.toolUseID,
     startedAtMs: Date.now(),
-    ...(request.member ? {
-      sourceKind: "claude_agent",
-      claudeMemberId: request.member.id,
-      claudeMemberNickname: request.member.nickname,
-    } : {}),
+    ...memberSource(request),
     reason: request.decisionReason ?? null,
     inputSummary: summary(request.input),
     toolName: request.toolName,

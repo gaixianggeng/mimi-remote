@@ -1886,7 +1886,10 @@ struct SubagentApprovalCards: View {
     var body: some View {
         if let session = sessionStore.selectedSession, session.id == parent {
             let options = entries
-            if let current = options.first(where: { $0.id == selectedTicketID }) ?? options.first {
+            let queue = sessionStore.appStore.memberIndex.slot(for: session)?.value.queue
+            let source = child == nil ? queue ?? MemberQueueSummary() : MemberQueueSummary()
+            let visible = source.visibleTicket(in: options.map(\.id), selected: selectedTicketID)
+            if let current = options.first(where: { $0.id == visible }) {
                 VStack(alignment: .leading, spacing: 4) {
                     if options.count > 1 {
                         Menu {
@@ -1924,6 +1927,9 @@ struct SubagentApprovalCards: View {
                         ? "approval.subagentCard." + current.member.id
                         : "approval.relatedSubagentCard." + current.member.id)
                 }
+            }
+            if child == nil, let queue, queue.hasRequests {
+                MemberRequestLocation(parent: parent, queue: queue, contextStore: contextStore)
             }
         }
     }

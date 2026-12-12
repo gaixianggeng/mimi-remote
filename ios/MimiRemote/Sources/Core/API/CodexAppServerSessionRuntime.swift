@@ -266,6 +266,7 @@ actor CodexAppServerSessionRuntime {
     // 列表级实时更新（#683）：没有邮箱的会话收到权威快照（状态、持有方、标题）时交给它，
     // 而不是只缓冲到被选中。由 AppServerRuntimeBundle 在建连时挂上，指向 SessionStore。
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
+    var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
     var subagentParentByID: [SessionID: SessionID] = [:]
     var approvalTicketOrder: UInt64 = 0
     var activeApprovalTickets: [CodexPendingRequestKey: SubagentApproval] = [:]
@@ -482,10 +483,6 @@ actor CodexAppServerSessionRuntime {
                 await self.shutdownForHostSwitch()
             }
         }
-    }
-
-    func setSessionIndexObserver(_ observer: (@Sendable (AgentSession) -> Void)?) {
-        sessionIndexObserver = observer
     }
 
     /// 主机切换结束或候选验证失败时显式释放连接和 pump。

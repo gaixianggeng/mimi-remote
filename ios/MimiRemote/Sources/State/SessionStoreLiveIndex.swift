@@ -6,6 +6,18 @@ import Foundation
 // 不碰标题、摘要和分页成员。
 extension SessionStore {
     func installSessionIndexObserver() {
+        contextStore.onHarnessRevocation = { [weak self] profile, members in
+            guard let self, self.appStore.activeHostScope.profileID == profile else { return }
+            self.appStore.activeRuntimeBundle?.harness?.revokeHostInteractions(for: members)
+            self.refreshHarnessAttention()
+        }
+        contextStore.onHarnessMembers = { [weak self] parent, members in
+            guard let self else { return }
+            self.appStore.memberIndex.replaceHarness(
+                parent: parent, rows: members,
+                requests: self.appStore.activeRuntimeBundle?.harness?.hostPendingInteractions() ?? []
+            )
+        }
         appStore.sessionIndexObserver = { [weak self] session in
             self?.applyLiveSessionIndexUpdate(session)
         }
@@ -16,6 +28,10 @@ extension SessionStore {
     func applyLiveSessionIndexUpdate(_ incoming: AgentSession) {
         guard let existing = sessionsByID[incoming.id], connectedSessionID != incoming.id else {
             return
+        }
+        if incoming.runtimeProvider != nil, existing.runtimeProvider != nil {
+            guard let provider = SessionRuntimePresentation.listPresentation(for: incoming)?.kind,
+                  SessionRuntimePresentation.listPresentation(for: existing)?.kind == provider else { return }
         }
         let previousSession = existing
         let wasRunning = existing.isRunning
@@ -110,6 +126,18 @@ extension SessionStore {
                 updated: updated,
                 syncState: incoming.externalSyncState
             )
+        }
+    }
+}
+
+extension AppStore {
+    func installMemberIndexObserver(on bundle: AppServerRuntimeBundle) {
+        bundle.setMemberIndexObserver { [weak self, weak bundle] update in
+            // Preserve delivery order from each runtime across reset/reconnect.
+            DispatchQueue.main.async { [weak self, weak bundle] in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.memberIndex.receive(update)
+            }
         }
     }
 }
