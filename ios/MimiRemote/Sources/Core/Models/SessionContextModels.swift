@@ -319,6 +319,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
     // Derived from the Claude bridge. Never a session address.
     var claude: ClaudeMemberExecution?
     var harnessMember = false
+    var harnessAddress: HarnessMemberAddress?
     var startsExecution = false
     var isHistory = false
     var id: String

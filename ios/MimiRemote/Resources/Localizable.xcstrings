@@ -40264,6 +40264,118 @@
         }
       }
     },
+    "ui.turn_progress_turn_started": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn started"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本轮开始"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_turn_ended": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn ended"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本轮结束"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_tool_started": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tool called"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已调用工具"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_tool_returned": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tool returned"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "工具已返回"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_member_reply": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Member reply"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "成员回复"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_earlier_activity": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load earlier activity"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载更早的活动"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_summary_only": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Only the summary is available. Check the connection, host version and access to this member."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前仅显示摘要。请检查连接、电脑端版本和该成员的访问权限。"
+          }
+        }
+      }
+    },
     "ui.sub_agent_group_count": {
       "comment": "Collapsible inspector label for many Codex sub-agents. Arg0 is the count.",
       "localizations": {

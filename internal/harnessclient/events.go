@@ -147,6 +147,10 @@ func (s *Stream) readLoop() {
 			// 比整条订阅失效更安全。上层直接消费 Frames 并决定需要哪些帧。
 			continue
 		}
+		// A physical upstream connection carries just this subscription.
+		if frame.StreamID != "" && frame.StreamID != s.streamID {
+			return
+		}
 		value, deliver := decodeMuxFrame(frame)
 		if !deliver {
 			continue

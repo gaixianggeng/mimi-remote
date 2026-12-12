@@ -605,7 +605,10 @@ extension SessionStore {
         let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
         let key = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: normalizedRuntime)
         if replacing && normalizedRuntime == Self.nativeHarnessRuntimeProvider {
-            contextStore.replaceHarnessDirectory(items, workspace: workspace.id)
+            let owner = appStore.activeRuntimeBundle.map {
+                HarnessMemberOwner(host: appStore.activeHostScope, bundle: ObjectIdentifier($0))
+            }
+            contextStore.replaceHarnessDirectory(items, workspace: workspace.id, owner: owner)
         }
         // agentd 已按 canonical scope 校验本次 cwd 查询；返回项仍可能保留 symlink 形式的上游 cwd。
         // 因此归属只认“由该查询返回的 ID”，不能再次用 item.dir 的原始拼写做路径比较。

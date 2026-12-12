@@ -9,7 +9,9 @@ final class SessionContextStore: ObservableObject {
     var onHarnessRevocation: ((String, Set<SessionID>) -> Void)?
     var onHarnessMembers: ((SessionID, [SessionContextSubagent]) -> Void)?
     private var harnessLedgers: [ScopedSessionID: HarnessProgressLedger] = [:]
-    private var harnessDirectory: [ScopedSessionID: (workspace: String, running: [String: Bool])] = [:]
+    private var harnessDirectory: [
+        ScopedSessionID: (workspace: String, running: [String: Bool], owner: HarnessMemberOwner?)
+    ] = [:]
     private var historyOrdinals: [ScopedSessionID: Int] = [:]
     private var installations: [String: String] = [:]
     private var providers: [ScopedSessionID: String] = [:]
@@ -142,7 +144,16 @@ final class SessionContextStore: ObservableObject {
 
     // Harness list returns one complete workspace. Do not union optimistic
     // creations or stale rows retained for other session-list operations.
-    func replaceHarnessDirectory(_ sessions: [AgentSession], workspace: String) {
+    func permitsMemberRead(_ address: HarnessMemberAddress, owner: HarnessMemberOwner) -> Bool {
+        let key = scopedSessionID(for: address.parent)
+        guard let entry = harnessDirectory[key], entry.owner == owner,
+              entry.running[address.child] != nil, let ledger = harnessLedgers[key] else { return false }
+        return ledger.matches(address)
+    }
+
+    func replaceHarnessDirectory(
+        _ sessions: [AgentSession], workspace: String, owner: HarnessMemberOwner? = nil
+    ) {
         var roots = Set<String>()
         var seen = Set<String>()
         var ambiguous = Set<String>()
@@ -161,16 +172,18 @@ final class SessionContextStore: ObservableObject {
         }
         for key in Set(old).union(children.keys) {
             let next = children[key] ?? [:]
-            if harnessDirectory[key]?.running == next {
+            if let entry = harnessDirectory[key], entry.workspace == workspace,
+               entry.owner == owner, entry.running == next {
                 // A new bundle can receive the same authoritative roster.
                 if let ledger = harnessLedgers[key] { onHarnessMembers?(key.sessionID, ledger.rows) }
                 continue
             }
             if let prior = harnessDirectory[key] {
+                if prior.owner != owner || prior.workspace != workspace { objectWillChange.send() }
                 let removed = Set(prior.running.keys).subtracting(next.keys)
                 if !removed.isEmpty { onHarnessRevocation?(key.profileID, removed) }
             }
-            harnessDirectory[key] = next.isEmpty ? nil : (workspace, next)
+            harnessDirectory[key] = next.isEmpty ? nil : (workspace, next, owner)
             if harnessLedgers[key] != nil { applyHarness([], key: key) }
         }
     }
@@ -182,7 +195,7 @@ final class SessionContextStore: ObservableObject {
                 let next = directory.running.filter { !ids.contains($0.key) }
                 if directory.running.count == next.count { continue }
                 onHarnessRevocation?(key.profileID, Set(directory.running.keys).subtracting(next.keys))
-                harnessDirectory[key] = next.isEmpty ? nil : (directory.workspace, next)
+                harnessDirectory[key] = next.isEmpty ? nil : (directory.workspace, next, directory.owner)
             } else {
                 onHarnessRevocation?(key.profileID, Set(directory.running.keys))
                 harnessDirectory[key] = nil

@@ -70,6 +70,8 @@ struct HarnessCreatedSession: Equatable {
 }
 
 protocol HarnessSessionClient: AnyObject {
+    @MainActor func makeMemberReader() -> HarnessMemberReader?
+
     /// 该 runtime 的事件客户端。事件包装器面向既有 `SessionWebSocketClient` 协议，
     /// 因此不再要求所有实现都是 `CodexAppServerSessionWebSocketClient`。
     func makeEventClient(sessionID: SessionID) -> any SessionWebSocketClient
@@ -193,6 +195,8 @@ protocol HarnessSessionClient: AnyObject {
 }
 
 extension HarnessSessionClient {
+    @MainActor func makeMemberReader() -> HarnessMemberReader? { nil }
+
     // Test clients without a host interaction store have nothing to retire.
     @MainActor
     func revokeHostInteractions(for members: Set<SessionID>) {}
@@ -259,6 +263,11 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
     let token: String
     /// RPC、follow、宿主事件和应答共用这一份 runtime；不另建第二套连接管理器。
     private let runtime: HarnessSessionRuntime
+
+    @MainActor func makeMemberReader() -> HarnessMemberReader? {
+        HarnessMemberReader(runtime: runtime)
+    }
+
     /// 提交编排缓存。每建一个事件客户端都新建控制器会让"上一次提交尚未确认"
     /// 这条判断失效——状态机必须跨事件客户端存活。
     private var cachedSubmissionController: HarnessSubmissionController?

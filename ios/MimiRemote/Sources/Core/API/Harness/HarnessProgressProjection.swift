@@ -17,6 +17,7 @@ struct HarnessProgressFact: Hashable {
         let created: Int
         let label: String?
         let local: Bool
+        var mode: String? = nil
     }
 
     enum Payload: Hashable {
@@ -76,7 +77,7 @@ struct HarnessProgressFact: Hashable {
         let label = CodexSubagentItemProjection.preview(raw["label"]?.stringValue)
         let known = snapshot || version == 0 || version == 1 || (version == 3 && mode == "continuable" && name != nil)
         let local = known && (mode == "one-shot" || (mode == "continuable" && label != nil))
-        return Child(id: key, created: created, label: local ? name ?? label : nil, local: local)
+        return Child(id: key, created: created, label: local ? name ?? label : nil, local: local, mode: local ? mode : nil)
     }
 
     static func event(_ event: HarnessDurableEvent, parent: String, turn: TurnID?) -> Self? {

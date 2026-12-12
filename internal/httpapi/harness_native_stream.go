@@ -79,7 +79,10 @@ type harnessNativeWSStream struct {
 	endpoint string
 	upstream *harnessclient.Stream
 	// sessionID 仅对 session/follow 有意义，用于首帧归属对照。
-	sessionID string
+	sessionID    string
+	member       *memberProof
+	memberCursor int64
+	cancelMember context.CancelFunc
 
 	// sessionSlot 表示这条订阅占用了一个全局会话名额（只有 session/follow 会占）。
 	// slotReleased 是归还幂等位；两者都由 harnessNativeStreamConn.mu 保护。
@@ -91,6 +94,9 @@ type harnessNativeWSStream struct {
 
 func (stream *harnessNativeWSStream) close() {
 	stream.closeOnce.Do(func() {
+		if stream.cancelMember != nil {
+			stream.cancelMember()
+		}
 		if stream.upstream != nil {
 			stream.upstream.Close()
 		}
@@ -388,6 +394,11 @@ func (c *harnessNativeStreamConn) handleOpen(ctx context.Context, frame harnessN
 		c.writeStreamError(streamID, harnessNativeRemoteErrorFrom(err))
 		return
 	}
+	var member *memberProof
+	if open, ok := args.(memberOpen); ok {
+		member = &open.proof
+		args = open.args
+	}
 	upstream, err := client.OpenStream(ctx, endpoint, args)
 	if err != nil {
 		c.writeStreamError(streamID, harnessNativeWSError("gateway/service-unavailable", "无法建立 Harness 订阅，请在电脑运行 agentd doctor"))
@@ -400,6 +411,10 @@ func (c *harnessNativeStreamConn) handleOpen(ctx context.Context, frame harnessN
 		upstream:    upstream,
 		sessionID:   sessionID,
 		sessionSlot: sessionSlot,
+		member:      member,
+	}
+	if member != nil {
+		ctx, stream.cancelMember = context.WithCancel(ctx)
 	}
 	c.mu.Lock()
 	if c.closed {
@@ -429,17 +444,34 @@ func (c *harnessNativeStreamConn) relay(ctx context.Context, client *harnessclie
 	defer c.finishStream(stream)
 
 	awaitingSnapshot := stream.endpoint == harnessclient.MethodSessionFollow
+	var refresh <-chan time.Time
+	if stream.member != nil {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		refresh = ticker.C
+	}
 	for {
 		select {
+		case <-refresh:
+			if !c.memberStillVisible(ctx, client, stream) {
+				return
+			}
 		case frame, ok := <-stream.upstream.Frames():
 			if !ok {
 				// 当前流的物理断开需要重连。已退订的旧流不能关闭替代连接。
 				c.writeCarrierForStream(stream, harnessNativeStreamErrorPayload(stream.streamID,
-					harnessNativeWSError("gateway/service-unavailable", "Harness 订阅已断开，请重新连接")), true)
+					harnessNativeWSError("gateway/service-unavailable", "Harness 订阅已断开，请重新连接")), stream.member == nil)
 				return
 			}
 			if !c.isCurrentStream(stream) {
 				return
+			}
+			if stream.member != nil {
+				if !c.forwardMemberBatch(ctx, client, stream, frame, awaitingSnapshot) {
+					return
+				}
+				awaitingSnapshot = false
+				continue
 			}
 			if !c.forwardFrame(ctx, client, stream, frame, awaitingSnapshot) {
 				return
@@ -466,6 +498,7 @@ func (c *harnessNativeStreamConn) forwardFrame(
 	// 载体层错误必须如实上报。契约 §8 缺陷 2 的后果正是这里：丢掉它，一次上游
 	// 报错会伪装成一次静默超时，用户与诊断都看不出区别。
 	if remoteErr, isFailure := frame.CarrierFailure(); isFailure {
+
 		c.writeBoundStreamError(stream, remoteErr)
 		return false
 	}
@@ -572,7 +605,7 @@ func (c *harnessNativeStreamConn) deliverWaterfall(
 		return
 	}
 	// 归属只是候选，仍需用可信会话摘要证明它落在授权范围内。
-	if err := c.router.harnessNativeAuthorizeSession(ctx, client, sessionID, nil); err != nil {
+	if err := c.router.authorizeHarnessTarget(ctx, client, sessionID, nil, true); err != nil {
 		return
 	}
 	if request.Event != harnessclient.WaterfallApprovalRequest &&
@@ -627,15 +660,16 @@ func (c *harnessNativeStreamConn) forwardFollowFrame(
 	}
 	var snapshot struct {
 		Header struct {
-			ID  string `json:"id"`
-			CWD string `json:"cwd"`
+			ID     string `json:"id"`
+			CWD    string `json:"cwd"`
+			Origin string `json:"origin"`
 		} `json:"header"`
 	}
 	if err := json.Unmarshal(frame.Raw, &snapshot); err != nil {
 		c.writeBoundStreamError(stream, harnessNativeWSError("gateway/result-invalid", "snapshot 头部无法解析"))
 		return false
 	}
-	if got := strings.TrimSpace(snapshot.Header.ID); got == "" || got != stream.sessionID {
+	if got := strings.TrimSpace(snapshot.Header.ID); got == "" || got != stream.sessionID || snapshot.Header.Origin == "subagent" {
 		c.writeBoundStreamError(stream, harnessNativeWSError("gateway/result-invalid", "snapshot 归属与订阅目标不一致"))
 		return false
 	}
@@ -665,7 +699,7 @@ func (c *harnessNativeStreamConn) forwardControlFrame(
 			allowed = make(map[string]bool, len(sessions))
 			for _, session := range sessions {
 				_, ok := c.router.gatewayScopeForPath(session.CWD)
-				ok = ok && strings.TrimSpace(session.CWD) != ""
+				ok = ok && strings.TrimSpace(session.CWD) != "" && !harnessNativeIsSubagent(session)
 				// 同 ID 的任一摘要不属于授权范围，就不能靠另一条重复项放行。
 				if previous, exists := allowed[session.SessionID]; exists {
 					ok = ok && previous
@@ -758,7 +792,7 @@ func (c *harnessNativeStreamConn) handleRespond(ctx context.Context, frame harne
 		}
 		return
 	}
-	authErr := c.router.harnessNativeAuthorizeSession(ctx, client, pending.SessionID, nil)
+	authErr := c.router.authorizeHarnessTarget(ctx, client, pending.SessionID, nil, true)
 	// 目录请求等待期间，事件流仍可能收到 cancel 或结束。
 	// 最后一次认领检查划定本地提交边界，之后的取消与上游回执按各自结果收尾。
 	if !c.canSubmitResponse(ctx, pending, clientID, events) {
@@ -1045,25 +1079,37 @@ func (r *Router) harnessNativeAuthorizeStreamOpen(
 		// 而"全都被拒"看起来像安全策略生效，实际是形状写错。
 		var envelope struct {
 			Request struct {
-				Address struct {
-					Kind      string `json:"kind"`
-					SessionID string `json:"sessionId"`
-				} `json:"address"`
-				AssistantStream *bool `json:"assistantStream,omitempty"`
-				MaxMessages     *int  `json:"maxMessages,omitempty"`
+				Address         harnessNativeReadAddress `json:"address"`
+				MemberCreatedAt *int64                   `json:"memberCreatedAt,omitempty"`
+				AssistantStream *bool                    `json:"assistantStream,omitempty"`
+				MaxMessages     *int                     `json:"maxMessages,omitempty"`
 			} `json:"request"`
 		}
 		if err := harnessNativeDecodeStrict(harnessNativeStreamArgsRaw(payload), &envelope); err != nil {
 			return nil, "", harnessNativeReject(http.StatusBadRequest, "follow 参数不是合法对象")
 		}
 		request := envelope.Request
+		if request.Address.Kind == "subagent" {
+			if request.AssistantStream != nil || request.MaxMessages == nil || !request.Address.member(request.MemberCreatedAt, *request.MaxMessages) {
+				return nil, "", harnessNativeReject(http.StatusBadRequest, "子会话只允许按需只读订阅")
+			}
+			proof, err := r.authorizeMember(ctx, client, request.Address, *request.MemberCreatedAt, nil, 0)
+			if err != nil {
+				return nil, "", err
+			}
+			forward := map[string]any{"request": map[string]any{"address": request.Address, "maxMessages": *request.MaxMessages}}
+			return memberOpen{proof: proof, args: forward}, request.Address.Child, nil
+		}
+		if !request.Address.ordinary() || request.MemberCreatedAt != nil {
+			return nil, "", memberDenied()
+		}
 		sessionID := strings.TrimSpace(request.Address.SessionID)
 		if sessionID == "" {
 			return nil, "", harnessNativeReject(http.StatusBadRequest, "follow 缺少 address.sessionId")
 		}
 		if kind := strings.TrimSpace(request.Address.Kind); kind != "session" {
-			// 首版只开放 session 形态；subagent 的可见性不自动继承父会话。
-			return nil, "", harnessNativeReject(http.StatusBadRequest, "首版只支持 kind=session 的订阅目标")
+
+			return nil, "", harnessNativeReject(http.StatusBadRequest, "不支持此订阅目标")
 		}
 		if err := r.harnessNativeAuthorizeSession(ctx, client, sessionID, nil); err != nil {
 			return nil, "", err

@@ -649,6 +649,29 @@ extension TurnProgressTests {
                   owner: "member", dependencies: blocked)
     }
 
+    func testDeepSeekReaderRequiresCurrentCatalogAndHost() throws {
+        let store = store()
+        let owner = HarnessMemberOwner(host: .init(profileID: "one", installationID: "one", generation: 1),
+                                       bundle: ObjectIdentifier(store))
+        let other = HarnessMemberOwner(host: .init(profileID: "one", installationID: "one", generation: 2),
+                                       bundle: ObjectIdentifier(store))
+        let child = Fact.Child(id: "member", created: 100, label: "Reviewer", local: true, mode: "one-shot")
+        let address = HarnessMemberAddress(parent: "parent", child: "member", mode: "one-shot", created: 100)
+        send([.init(seq: 1, turn: "t", payload: .catalog(child))], to: store)
+        XCTAssertFalse(store.permitsMemberRead(address, owner: owner))
+        store.replaceHarnessDirectory(try harnessRows(), workspace: "w", owner: owner)
+        XCTAssertTrue(store.permitsMemberRead(address, owner: owner))
+        XCTAssertFalse(store.permitsMemberRead(address, owner: other))
+        store.replaceHarnessDirectory(try harnessRows(), workspace: "w", owner: other)
+        XCTAssertFalse(store.permitsMemberRead(address, owner: owner))
+        XCTAssertTrue(store.permitsMemberRead(address, owner: other))
+        let new = Fact.Child(id: "member", created: 101, label: "Reviewer", local: true, mode: "one-shot")
+        send([.init(seq: 2, turn: "t", payload: .catalog(new))], to: store)
+        XCTAssertFalse(store.permitsMemberRead(address, owner: other))
+        store.clearHarnessAccess()
+        XCTAssertNil(store.context(for: scope.sessionID)?.subagents.first?.harnessAddress)
+    }
+
     func testDeepSeekDirectoryIntersectionRevocationAndReusedWorker() throws {
         let store = store()
         let first = Fact.Child(id: "member", created: 100, label: "Reviewer", local: true)

@@ -34,6 +34,11 @@ final class HarnessProgressLedger {
     private(set) var team: TurnPlanSnapshot?
     private var rendered = false
 
+    func matches(_ address: HarnessMemberAddress) -> Bool {
+        guard let row = catalog[address.child]?.child, row.local else { return false }
+        return row.created == address.created && row.mode == address.mode
+    }
+
     func updateDirectory(_ new: [String: Bool]) {
         guard new != authorized else { return }
         for (id, running) in new where running && authorized[id] != true {
@@ -137,6 +142,9 @@ final class HarnessProgressLedger {
             var row = SessionContextSubagent(id: id, parentThreadID: parent, nickname: member.child.label,
                                             status: status, canAcceptDirectInput: false)
             row.harnessMember = true
+            if let mode = member.child.mode {
+                row.harnessAddress = HarnessMemberAddress(parent: parent, child: id, mode: mode, created: member.child.created)
+            }
             row.isHistory = true
             rows.append(row)
             labels[id] = row.displayName
