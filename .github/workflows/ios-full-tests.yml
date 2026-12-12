@@ -5,15 +5,8 @@ on:
     # 每天北京时间 03:40 运行（UTC 19:40），与 02:30 的 Nightly Internal TestFlight 错开。
     - cron: "40 19 * * *"
   workflow_dispatch:
-  pull_request:
-    # 快照基线只认本工作流的环境；改动全量任务本身、测试归属/隔离清单或快照基线的 PR
-    # 都在同一环境完整验证一次。普通 PR 仍只跑 PR Gate 的 iOS 子集。
-    paths:
-      - ".github/workflows/ios-full-tests.yml"
-      - "scripts/test-ios-full-suite.sh"
-      - "scripts/ios-test-inventory.py"
-      - "config/ios-tests/**"
-      - "ios/MimiRemote/Tests/MimiRemoteTests/__Snapshots__/**"
+  # PR 由 PR Gate 按路径调用并等待，避免同一提交启动两次全量。
+  workflow_call:
 
 permissions:
   contents: read
@@ -31,67 +24,24 @@ jobs:
     timeout-minutes: 75
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           clean: true
 
       - name: Setup Go for Tailcat
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: experiments/tailcat/go.mod
           cache-dependency-path: experiments/tailcat/go.sum
 
-      - name: Show toolchain and resolve fixed CI simulator
-        id: toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          xcode_version="$(xcodebuild -version)"
-          printf '%s\n' "$xcode_version"
-          xcrun simctl list runtimes
-
-          iphoneos_sdk="$(xcrun --sdk iphoneos --show-sdk-build-version)"
-          simulator_sdk="$(xcrun --sdk iphonesimulator --show-sdk-build-version)"
-          go_version="$(cd experiments/tailcat && go version && go env GOVERSION GOHOSTOS GOHOSTARCH)"
-          tailcat_key="$(printf '%s\n%s\n%s\n' "$go_version" "$iphoneos_sdk" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
-          xcode_key="$(printf '%s\n%s\n' "$xcode_version" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
-          echo "tailcat_key=$tailcat_key" >> "$GITHUB_OUTPUT"
-          echo "xcode_key=$xcode_key" >> "$GITHUB_OUTPUT"
-
-          # 必须与 ios-ci.yml 的 PR 回归保持同一 runtime（check-critical-regressions.sh 校验）。
-          simulator_id="$(xcrun simctl list devices available -j | ruby -rjson -e '
-            devices = JSON.parse(STDIN.read).fetch("devices").fetch("com.apple.CoreSimulator.SimRuntime.iOS-26-2", [])
-            device = devices.find { |item| item["isAvailable"] && item["name"] == "iPad Pro 13-inch (M5)" }
-            abort "Missing iPad Pro 13-inch (M5) on iOS 26.2" unless device
-            puts device.fetch("udid")
-          ')"
-          destination="$(IOS_TEST_DESTINATION="platform=iOS Simulator,id=$simulator_id" bash ./scripts/ios-dev.sh test-destination)"
-          echo "Resolved exact test target: $destination"
-          {
-            echo "IOS_TEST_DESTINATION=$destination"
-            echo "IOS_DERIVED_DATA_PATH=$RUNNER_TEMP/ios-derived-data"
-            echo "TAILCAT_MOBILE_TOOL_DIR=$RUNNER_TEMP/tailcat-mobile-tools"
-          } >> "$GITHUB_ENV"
-          xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
-
-      - name: Cache Tailcat XCFramework and tools
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ios/MimiRemote/Generated
-            ${{ runner.temp }}/tailcat-mobile-tools
-          key: tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-${{ hashFiles('experiments/tailcat/go.mod', 'experiments/tailcat/go.sum', 'experiments/tailcat/**/*.go', 'experiments/tailcat/**/*.c', 'experiments/tailcat/**/*.h', 'experiments/tailcat/**/*.m', 'scripts/build-tailcat-mobile.sh') }}
-          restore-keys: |
-            tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-
-
-      - name: Cache Xcode SPM and DerivedData
+      - name: Prepare fixed iOS simulator
         id: ios-derived-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}/ios-derived-data
-          key: ios-spm-derived-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode_key }}-${{ hashFiles('ios/MimiRemote/MimiRemote.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+        uses: ./.github/actions/setup-ios-simulator
 
       - name: Run full MimiRemoteTests
+        # 留出上传诊断的时间。硬超时之前也能保留执行阶段与退出状态。
+        id: suite
+        timeout-minutes: 65
         # 全部测试类（含全部快照类）按类核对执行数；失败用例重试一次，重试后通过的记为抖动（warning），
         # 两次都失败才判失败。不匹配的快照就地重录并作为 artifact 上传，只要有重录就判失败。
         # 重录图需逐张核对后再提交，见 docs/critical-user-journey-regressions.md。
@@ -100,9 +50,36 @@ jobs:
           --result-dir "$RUNNER_TEMP/ios-full-suite"
           --record-failed-snapshots
 
+      # Full 已核对按类统计、隔离和重录情况。PR 另按方法核对核心的首轮结果。
+      - name: Require first-pass PR core results
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/ios-full-suite"
+          python3 scripts/ios-test-inventory.py verify-pr core "$dir/tests.json" --from-full | tee -a "$dir/summary.md"
+
+      - name: Record incomplete test run
+        timeout-minutes: 2
+        if: always() && steps.suite.outcome != 'success'
+        shell: bash
+        env:
+          OUTCOME: ${{ steps.suite.outcome }}
+        run: |
+          dir="$RUNNER_TEMP/ios-full-suite"
+          mkdir -p "$dir"
+          echo "Full MimiRemoteTests step: $OUTCOME" >> "$dir/summary.md"
+          if [[ ! -s "$dir/tests.json" ]]; then
+            if [[ -s "$dir/full.xcresult/Info.plist" ]] && \
+               xcrun xcresulttool get test-results tests --path "$dir/full.xcresult" > "$dir/recovered.json"; then
+              mv "$dir/recovered.json" "$dir/tests.json"
+            else
+              echo "No complete xcresult available. Test completion is unconfirmed." >> "$dir/summary.md"
+            fi
+          fi
+
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ios-full-tests-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -112,13 +89,3 @@ jobs:
             ${{ runner.temp }}/ios-full-suite/rerecorded-snapshots/
           if-no-files-found: ignore
           retention-days: 14
-
-      - name: Prune DerivedData before cache save
-        if: steps.ios-derived-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          rm -rf \
-            "$IOS_DERIVED_DATA_PATH/Logs" \
-            "$IOS_DERIVED_DATA_PATH/Index.noindex" \
-            "$IOS_DERIVED_DATA_PATH/MimiBuildEvidence" \
-            "$IOS_DERIVED_DATA_PATH"/*.xcresult

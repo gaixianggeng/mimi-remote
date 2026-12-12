@@ -565,6 +565,9 @@ def validate_test_results_tree(test_nodes: list[object]) -> str | None:
             elif not is_valid_utf8_text(result):
                 return f"结果树节点 {path}.result 包含无法编码为 UTF-8 的字符"
 
+        if node_type == "Test Case" and node.get("result") not in EXECUTED_CASE_RESULTS | {"Skipped"}:
+            return f"结果树节点 {path}.result 缺失或不是已知的执行结果"
+
         if "children" in node and node["children"] is not None:
             children = node["children"]
             if not isinstance(children, list):
@@ -821,6 +824,93 @@ def emit_collection_and_snapshot_annotations(
         print(f"::warning title=抖动用例（重试后通过）::{escape_github_annotation(case)}")
 
 
+# 仅允许需要显式配置真实宿主的用例在固定 M5 跳过。
+PR_ENVIRONMENT_SKIPS = frozenset({
+    "CodexAppServerProtocolTests/testLiveWindowsHostHealthFromPhysicalDevice",
+    "CodexAppServerProtocolTests/testLivePersistedWindowsConnectionFromPhysicalDevice",
+    "CodexAppServerProtocolTests/testLivePersistedWindowsCreateResumeAndSendFromPhysicalDevice",
+    "HarnessEventClientTests/testLiveH12RealHarnessQuestionFlow",
+})
+
+
+def command_verify_pr(args: argparse.Namespace) -> int:
+    """按方法核验 PR 集合。只输出清单中的方法名，不复制断言或设备信息。"""
+    root = Path(args.root).resolve()
+    other_methods: set[str] = set()
+    if args.suite == "ui":
+        if args.from_full:
+            print("UI 用例不得从 MimiRemoteTests 全量结果核验。")
+            return 1
+        expected = set()
+        for name, count in (("ConversationImageRecoveryUITests", 5), ("WriterConflictSharedGuideUITests", 2)):
+            source = root / TEST_DIR.parent / "MimiRemoteUITests" / f"{name}.swift"
+            methods = set(re.findall(r"^\s*func (test\w+)\(\)", source.read_text(encoding="utf-8"), re.M))
+            if len(methods) != count:
+                print(f"{name} 的预期用例数为 {count}，请检查 UI 清单。")
+                return 1
+            expected.update(f"{name}/{method}" for method in methods)
+    else:
+        plan = build_plan(root)
+        if plan.errors:
+            print("核心测试清单无效，请执行 check-ios-test-selectors.sh。")
+            return 1
+        runnable = plan.inventory.runnable_classes()
+        expected = {f"{name}/{method}" for name in plan.pr_whole for method in runnable[name]}
+        expected.update(f"{name}/{method}" for name, methods in plan.pr_methods.items() for method in methods)
+        excluded = {entry.selector for entry in plan.quarantine}
+        expected.difference_update(excluded)
+        if args.from_full:
+            all_methods = {f"{name}/{method}" for name, methods in runnable.items() for method in methods}
+            other_methods = all_methods - expected - excluded
+
+    try:
+        payload = json.loads(Path(args.tests_json).read_text(encoding="utf-8"))
+    except (ValueError, OSError, RecursionError):
+        print("无法读取 PR 测试结果。")
+        return 1
+    nodes = payload.get("testNodes") if isinstance(payload, dict) else None
+    if not isinstance(nodes, list) or validate_test_results_tree(nodes) or not expected:
+        print("测试结果或预期清单无效。")
+        return 1
+
+    seen = set()
+    skipped = set()
+    failed = set()
+    unexpected = 0
+    stack = list(nodes)
+    while stack:
+        node = stack.pop()
+        if node["nodeType"] != "Test Case":
+            stack.extend(node.get("children") or [])
+            continue
+        case = "/".join(parse_test_case_identifier(node["nodeIdentifier"]))
+        if case in other_methods:
+            # 非核心方法的结果、重试和快照由原 verify-results 检查。
+            # 每个只允许出现一次，不能用重复执行替代其他方法。
+            other_methods.remove(case)
+            continue
+        if case not in expected or case in seen:
+            unexpected += 1
+            continue
+        seen.add(case)
+        result = node.get("result")
+        if result == "Skipped" and args.suite == "core" and case in PR_ENVIRONMENT_SKIPS:
+            skipped.add(case)
+        elif result != "Passed":
+            failed.add(case)
+        if any(child["nodeType"] == "Repetition" for child in node.get("children") or []):
+            failed.add(case)
+    missing = expected - seen
+    print(f"{args.suite}: 应执行 {len(expected)}，已记录 {len(seen)}，跳过 {len(skipped)}，"
+          f"缺少 {len(missing)}，重复或非预期 {unexpected}，失败 {len(failed)}")
+    for label, cases in (("缺少", missing), ("失败", failed), ("跳过", skipped)):
+        for case in sorted(cases)[:25]:
+            print(f"{label} {case}")
+    if other_methods:
+        print(f"全量结果缺少 {len(other_methods)} 个非核心方法。")
+    return int(bool(missing or unexpected or failed or skipped == expected or other_methods))
+
+
 def command_verify_results(args: argparse.Namespace) -> int:
     plan = build_plan(Path(args.root).resolve())
     if plan.errors:
@@ -1064,6 +1154,10 @@ def main() -> int:
     list_parser = subcommands.add_parser("list", help="输出每个测试类的用例数与归属")
     list_parser.add_argument("--json", action="store_true")
     subcommands.add_parser("skip-args", help="把隔离清单转换成 xcodebuild -skip-testing 参数")
+    pr_parser = subcommands.add_parser("verify-pr", help="核对 PR 核心或 UI 测试是否完整执行")
+    pr_parser.add_argument("suite", choices=("core", "ui"))
+    pr_parser.add_argument("tests_json")
+    pr_parser.add_argument("--from-full", action="store_true", help="在已通过全量校验的结果中核对核心首轮执行")
     verify_parser = subcommands.add_parser("verify-results", help="按类核对 xcresult 实际执行数")
     verify_parser.add_argument("tests_json", help="xcresulttool get test-results tests 的 JSON 输出")
     verify_parser.add_argument("--markdown", help="把按类统计表写入该文件")
@@ -1088,6 +1182,7 @@ def main() -> int:
         "check": command_check,
         "list": command_list,
         "skip-args": command_skip_args,
+        "verify-pr": command_verify_pr,
         "verify-results": command_verify_results,
     }
     return handlers[args.command](args)

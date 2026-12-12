@@ -319,6 +319,12 @@ assert_not_contains "$contract_output" "go test ./... -count=1"
 contract_full_output="$(assert_full_plan contract_full contracts/mimi-protocol/contract.json)"
 assert_contains "$contract_full_output" "go test ./... -count=1"
 
+ios_ci_output="$(assert_plan ios_ci_control .github/workflows/ios-ci.yml)"
+assert_contains "$ios_ci_output" "check-nightly-release.sh --self-test"
+assert_not_contains "$ios_ci_output" "ios-dev.sh build"
+assert_contains "$(assert_plan mac_only macos/MimiRemoteMac/Sources/App/MimiRemoteMacApp.swift)" "check-source-size.sh"
+assert_contains "$(assert_plan web_only web/privacy/index.html)" "check-docs-static.sh"
+assert_contains "$(assert_plan full_only config/ios-tests/quarantine.tsv)" "ios_full=true"
 release_output="$(assert_plan release_control .github/workflows/release.yml)"
 assert_contains "$release_output" "判定：CI/脚本/发布控制面"
 assert_contains "$release_output" "bash ./scripts/check-pr-gate.sh"
@@ -345,6 +351,10 @@ printf '%s\0' assets/example.bin > "$unknown_paths_file"
 if bash ./scripts/verify-change.sh --paths-file "$unknown_paths_file" >/dev/null 2>&1; then
   fail "未映射路径在执行模式下必须 fail-closed。"
 fi
+
+for script in scripts/pr-ci.py scripts/test-pr-ci.py; do
+  assert_contains "$(assert_plan pr_ci "$script")" "bash ./scripts/check-pr-gate.sh"
+done
 
 gate_output="$(assert_plan gate_dedup scripts/check-pr-gate.sh scripts/verify-change.sh)"
 assert_contains "$gate_output" "bash ./scripts/check-pr-gate.sh"

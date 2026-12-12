@@ -86,7 +86,7 @@ grep -Fq -- '-only-testing:MimiRemoteTests/LocalizationTests' "$runner" \
   || fail "日常核心回归未合并双语资源测试。"
 grep -Fq 'if [[ "$ios_only" == false ]]' "$runner" \
   || fail "关键链路 runner 没有保留默认 Go+iOS 行为。"
-grep -Fq 'test-conversation-regressions.sh --ios-only' .github/workflows/ios-ci.yml \
+grep -Fq 'test-conversation-regressions.sh --ios-only --core-only' .github/workflows/ios-ci.yml \
   || fail "iOS CI 没有显式使用 --ios-only。"
 grep -Fq 'test-conversation-regressions.sh --ios-only' scripts/verify-change.sh \
   || fail "本地 full iOS 验证没有显式使用 --ios-only。"
@@ -97,15 +97,16 @@ grep -Fq 'go-version-file: experiments/tailcat/go.mod' <<<"$tailcat_job" \
   || fail "Tailcat 集成测试 job 没有使用 Tailcat go.mod 固定 Go 版本。"
 grep -Fxq '        run: go test ./... -count=1' <<<"$tailcat_job" \
   || fail "Tailcat 集成测试 job 没有完整运行 Tailcat module 测试。"
+preflight_job="$(sed -n '/^  ios-preflight:/,/^  conversation-regressions:/p' .github/workflows/ios-ci.yml)"
 conversation_job="$(sed -n '/^  conversation-regressions:/,/^  app-store-release:/p' .github/workflows/ios-ci.yml)"
 release_job="$(sed -n '/^  app-store-release:/,$p' .github/workflows/ios-ci.yml)"
 [[ "$(grep -Fc 'actions/setup-go@' <<<"$conversation_job")" == "1" ]] \
   || fail "iOS 回归 job 必须且只能初始化一次 Tailcat Go 工具链。"
 grep -Fq 'go-version-file: experiments/tailcat/go.mod' <<<"$conversation_job" \
   || fail "iOS 回归 job 没有使用 Tailcat go.mod 固定 Go 版本。"
-grep -Fq "cd experiments/tailcat && go test ./... -run '^$' -count=1" <<<"$conversation_job" \
+grep -Fq "cd experiments/tailcat && go test ./... -run '^$' -count=1" <<<"$preflight_job" \
   || fail "iOS 回归 job 没有编译 Tailcat Go module 测试。"
-grep -Fq 'bash ./scripts/test-tailcat-mobile-build.sh' <<<"$conversation_job" \
+grep -Fq 'bash ./scripts/test-tailcat-mobile-build.sh' <<<"$preflight_job" \
   || fail "iOS 回归 job 没有验证 Tailcat XCFramework 缓存链路。"
 grep -Fq 'Build Tailcat iOS framework' ios/MimiRemote/project.yml \
   || fail "MimiRemote project.yml 没有接入 Tailcat iOS 构建阶段。"
@@ -226,10 +227,23 @@ grep -Fq 'bash ./scripts/test-ios-full-suite.sh' "$full_workflow" \
 grep -Fq 'runs-on: macos-26' "$full_workflow" \
   || fail "每晚全量 XCTest 必须与 PR 回归使用同一 macOS runner 镜像。"
 # 快照基线以每晚任务的 Simulator 为准；它与 PR 回归的 runtime 一旦分叉，两边会互相判红。
-ci_runtime="$(grep -o 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]*' .github/workflows/ios-ci.yml | sort -u)"
-full_runtime="$(grep -o 'com\.apple\.CoreSimulator\.SimRuntime\.iOS-[0-9-]*' "$full_workflow" | sort -u)"
-[[ -n "$ci_runtime" && "$ci_runtime" == "$full_runtime" ]] \
-  || fail "每晚全量 XCTest 与 PR 回归必须使用同一个 Simulator runtime（当前 ${ci_runtime:-无} vs ${full_runtime:-无}）。"
+setup=".github/actions/setup-ios-simulator/action.yml"
+[[ "$(grep -Fc 'uses: ./.github/actions/setup-ios-simulator' .github/workflows/ios-ci.yml)" == 2 ]] \
+  && grep -Fq 'uses: ./.github/actions/setup-ios-simulator' "$full_workflow" \
+  && grep -Fq 'com.apple.CoreSimulator.SimRuntime.iOS-26-2' "$setup" \
+  && grep -Fq 'iPad Pro 13-inch (M5)' "$setup" \
+  || fail "PR 与全量必须共用固定 M5 Simulator。"
+for selector in ConversationImageRecoveryUITests WriterConflictSharedGuideUITests; do
+  grep -Fq -- "-only-testing:MimiRemoteUITests/$selector" .github/workflows/ios-ci.yml \
+    || fail "缺少 UI 回归 $selector。"
+done
+for suite in core ui; do
+  grep -Fq "ios-test-inventory.py verify-pr $suite" .github/workflows/ios-ci.yml \
+    || fail "缺少 PR $suite 执行数核对。"
+done
+if grep -Fq "hashFiles('experiments/tailcat" "$setup" .github/workflows/ios-ci.yml; then
+  fail "Tailcat 缓存键不得递归扫描工作区。"
+fi
 
 grep -Fq 'bash ./scripts/check-critical-regressions.sh' scripts/check-pr-gate.sh \
   || fail "PR Gate 自检没有调用关键链路映射检查。"

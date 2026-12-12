@@ -20,13 +20,15 @@ jobs:
       go: ${{ steps.scope.outputs.go }}
       darwin_go: ${{ steps.scope.outputs.darwin_go }}
       ios: ${{ steps.scope.outputs.ios }}
+      ios_full: ${{ steps.scope.outputs.ios_full }}
+      tailcat: ${{ steps.scope.outputs.tailcat }}
       rust: ${{ steps.scope.outputs.rust }}
       macos: ${{ steps.scope.outputs.macos }}
       windows: ${{ steps.scope.outputs.windows }}
       docs: ${{ steps.scope.outputs.docs }}
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -50,6 +52,10 @@ jobs:
               --github-output "$GITHUB_OUTPUT" \
               --summary "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Check source size before platform builds
+        if: steps.scope.outputs.go == 'true' || steps.scope.outputs.ios == 'true' || steps.scope.outputs.macos == 'true' || steps.scope.outputs.windows == 'true'
+        run: bash ./scripts/check-source-size.sh
 
   codex-protocol:
     name: Codex protocol
@@ -76,10 +82,10 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: Test affected macOS backend packages
@@ -100,6 +106,23 @@ jobs:
     needs: scope
     if: needs.scope.outputs.ios == 'true'
     uses: ./.github/workflows/ios-ci.yml
+    with:
+      core_in_full: ${{ github.event_name == 'pull_request' && needs.scope.outputs.ios_full == 'true' }}
+      tailcat_desktop: ${{ needs.scope.outputs.tailcat == 'true' }}
+
+  ios-full:
+    name: iOS Full Tests
+    needs: scope
+    if: needs.scope.outputs.ios_full == 'true'
+    uses: ./.github/workflows/ios-full-tests.yml
+
+  tailcat:
+    name: Tailcat desktop
+    needs: scope
+    if: needs.scope.outputs.tailcat == 'true'
+    uses: ./.github/workflows/tailcat-desktop.yml
+    with:
+      macos_in_ios: ${{ needs.scope.outputs.ios == 'true' }}
 
   rust:
     name: Rust bridge
@@ -135,6 +158,8 @@ jobs:
       - go
       - darwin-go
       - ios
+      - ios-full
+      - tailcat
       - rust
       - macos
       - windows
@@ -154,6 +179,10 @@ jobs:
           DARWIN_GO_RESULT: ${{ needs.darwin-go.result }}
           IOS_REQUIRED: ${{ needs.scope.outputs.ios }}
           IOS_RESULT: ${{ needs.ios.result }}
+          IOS_FULL_REQUIRED: ${{ needs.scope.outputs.ios_full }}
+          IOS_FULL_RESULT: ${{ needs.ios-full.result }}
+          TAILCAT_REQUIRED: ${{ needs.scope.outputs.tailcat }}
+          TAILCAT_RESULT: ${{ needs.tailcat.result }}
           RUST_REQUIRED: ${{ needs.scope.outputs.rust }}
           RUST_RESULT: ${{ needs.rust.result }}
           MACOS_REQUIRED: ${{ needs.scope.outputs.macos }}
@@ -180,7 +209,10 @@ jobs:
             local label="$1"
             local required="$2"
             local result="$3"
-            if [[ "$required" == "true" && "$result" != "success" ]]; then
+            if [[ "$required" != "true" && "$required" != "false" ]]; then
+              echo "::error title=${label}::missing or invalid scope flag"
+              failures=1
+            elif [[ "$required" == "true" && "$result" != "success" ]]; then
               echo "::error title=${label}::required by changed paths, got ${result}"
               failures=1
             elif [[ "$required" != "true" && "$result" != "skipped" ]]; then
@@ -195,6 +227,12 @@ jobs:
           require_scoped_success "Go and release" "$GO_REQUIRED" "$GO_RESULT"
           require_scoped_success "Darwin Go" "$DARWIN_GO_REQUIRED" "$DARWIN_GO_RESULT"
           require_scoped_success "iOS" "$IOS_REQUIRED" "$IOS_RESULT"
+          if [[ "$IOS_FULL_REQUIRED" == true && "$IOS_REQUIRED" != true ]]; then
+            echo "::error::Full iOS tests require the iOS preflight and UI checks"
+            failures=1
+          fi
+          require_scoped_success "iOS Full Tests" "$IOS_FULL_REQUIRED" "$IOS_FULL_RESULT"
+          require_scoped_success "Tailcat desktop" "$TAILCAT_REQUIRED" "$TAILCAT_RESULT"
           require_scoped_success "Rust bridge" "$RUST_REQUIRED" "$RUST_RESULT"
           require_scoped_success "Mac App" "$MACOS_REQUIRED" "$MACOS_RESULT"
           require_scoped_success "Windows App" "$WINDOWS_REQUIRED" "$WINDOWS_RESULT"
@@ -211,6 +249,8 @@ jobs:
             echo "| Go and release | \`$GO_REQUIRED\` | \`$GO_RESULT\` |"
             echo "| Darwin Go | \`$DARWIN_GO_REQUIRED\` | \`$DARWIN_GO_RESULT\` |"
             echo "| iOS | \`$IOS_REQUIRED\` | \`$IOS_RESULT\` |"
+            echo "| Tailcat desktop | \`$TAILCAT_REQUIRED\` | \`$TAILCAT_RESULT\` |"
+            echo "| iOS Full Tests | \`$IOS_FULL_REQUIRED\` | \`$IOS_FULL_RESULT\` |"
             echo "| Rust bridge | \`$RUST_REQUIRED\` | \`$RUST_RESULT\` |"
             echo "| Mac App | \`$MACOS_REQUIRED\` | \`$MACOS_RESULT\` |"
             echo "| Windows App | \`$WINDOWS_REQUIRED\` | \`$WINDOWS_RESULT\` |"

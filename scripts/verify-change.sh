@@ -139,6 +139,8 @@ for path in "${changed_paths[@]:-}"; do
 done
 
 scope_output="$(bash ./scripts/ci-pr-scope.sh --paths-file "$resolved_paths_file")"
+ios_full_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "ios_full" { print $2 }')"
+tailcat_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "tailcat" { print $2 }')"
 go_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "go" { print $2 }')"
 ios_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "ios" { print $2 }')"
 rust_scope="$(printf '%s\n' "$scope_output" | awk -F= '$1 == "rust" { print $2 }')"
@@ -419,12 +421,12 @@ for path in "${changed_paths[@]:-}"; do
       ;;
   esac
   case "$path" in
-    .github/workflows/release.yml|.github/workflows/nightly.yml|scripts/check-nightly-release.sh|scripts/generate-nightly-what-to-test.rb|scripts/check-release-source.sh|scripts/verify-release.sh|scripts/ios_testflight_*|config/release/*|docs/nightly-release.md)
+    .github/workflows/release.yml|.github/workflows/nightly.yml|.github/workflows/ios-ci.yml|scripts/check-nightly-release.sh|scripts/generate-nightly-what-to-test.rb|scripts/check-release-source.sh|scripts/verify-release.sh|scripts/ios_testflight_*|config/release/*|docs/nightly-release.md)
       has_release_control=true
       ;;
   esac
   case "$path" in
-    .github/workflows/*|.github/actions/*|scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh|scripts/test-darwin-go.py)
+    .github/workflows/*|.github/actions/*|scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh|scripts/test-darwin-go.py|scripts/ci-ios-cache-keys.sh|scripts/pr-ci.py|scripts/test-pr-ci.py)
       has_gate_control=true
       ;;
   esac
@@ -676,9 +678,9 @@ fi
 if [[ "$has_harness_native_contract" == true ]]; then
   add_check "原生 Harness 契约夹具完整性" "bash ./scripts/check-harness-native-contract.sh" "go ios"
 fi
-if [[ "$direct_go" == true || "$direct_ios" == true || "$direct_windows" == true || "$has_source_size_control" == true ]]; then
+if [[ "$direct_go" == true || "$direct_ios" == true || "$direct_windows" == true || "$direct_macos" == true || "$has_source_size_control" == true ]]; then
   # 先用秒级门禁拦住超大源文件，避免等到 Xcode/Go 构建后才失败。
-  add_check "Go/iOS/Windows 源码体积快速门禁" "bash ./scripts/check-source-size.sh" "go ios windows"
+  add_check "Go/iOS/Mac/Windows 源码体积快速门禁" "bash ./scripts/check-source-size.sh" "go ios macos windows"
 fi
 if [[ "$direct_rust" == true ]]; then
   add_check "Rust 格式检查" "cargo fmt --all -- --check" "rust"
@@ -772,7 +774,7 @@ print_plan() {
     echo "- 来源计数：committed=${committed_count}, staged=${staged_count}, unstaged=${unstaged_count}, untracked=${untracked_count}"
   fi
   echo "- 去重后路径：${#changed_paths[@]}"
-  echo "- PR Gate scope：go=${go_scope}, ios=${ios_scope}, rust=${rust_scope}, macos=${macos_scope}, docs=${docs_scope}, windows=${windows_scope}, darwin_go=${darwin_go_scope}"
+  echo "- PR Gate scope：go=${go_scope}, ios=${ios_scope}, rust=${rust_scope}, macos=${macos_scope}, docs=${docs_scope}, windows=${windows_scope}, darwin_go=${darwin_go_scope}, ios_full=${ios_full_scope}, tailcat=${tailcat_scope}"
   echo
 
   echo "验证阶段："

@@ -2,5 +2,6 @@
 *.go text eol=lf
 *.cs text eol=lf
 *.xaml text eol=lf
+scripts/check-source-size.sh text eol=lf
 go.mod text eol=lf
 go.sum text eol=lf

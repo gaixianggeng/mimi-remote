@@ -1,0 +1,54 @@
+name: Tailcat desktop
+
+on:
+  workflow_call:
+    inputs:
+      macos_in_ios:
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "experiments/tailcat/**"
+      - "scripts/test-linux-tailcat-package.sh"
+      - "scripts/testdata/linux-tailcat/**"
+      - ".goreleaser.yml"
+      - ".github/workflows/tailcat-desktop.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tailcat-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        # iOS 前置检查复用同一套原生 Go 工具链。独立运行仍覆盖三平台。
+        os: ${{ fromJSON(inputs.macos_in_ios && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","macos-26","windows-latest"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: experiments/tailcat/go.mod
+          cache-dependency-path: experiments/tailcat/go.sum
+      - name: Test native file permissions
+        working-directory: experiments/tailcat
+        run: go test -count=1 ./internal/privatefile
+      - name: Build native sidecar
+        working-directory: experiments/tailcat
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath ./cmd/mimi-tailcat-experiment
+      - name: Smoke test local pairing
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          GOFLAGS=-json bash ./scripts/test-linux-tailcat-package.sh experiments/tailcat/mimi-tailcat-experiment | tee "$RUNNER_TEMP/pairing.jsonl"
+          jq -es '[.[] | select(.Test == "TestPackagedTailcatStartsAndPairs" and .Action == "pass")] | length == 1' "$RUNNER_TEMP/pairing.jsonl"

@@ -143,6 +143,8 @@ bash ./scripts/test-conversation-regressions.sh
 
 - 始终执行 Codex 协议快照、公开仓库安全和 PR Gate 配置自检；
 - README、CONTRIBUTING 与 `docs/**` 只执行轻量文档静态门禁，检查安装、App Store 和 Nightly/Release 说明；
+- 官网页面、隐私条款和站点地图也进入文档检查。Go、iOS、Mac 或 Windows 变更在平台构建前统一做一次源码行数检查。
+- Tailcat 模块及 Linux 配对夹具变更验证桌面端原生权限、三平台辅助程序构建和 Linux 本地配对。模块变更还要通过 iOS 回归。
 - Go、Windows/Linux 打包或 Release 相关路径调用现有 Go CI；
 - Mac App 源码与 Xcode 工程路径调用独立 Mac App CI，使用无签名 build 运行现有 Scheme 单测；
 - iOS 源码、App Store/TestFlight 脚本或配置路径调用现有 iOS CI；
@@ -171,6 +173,37 @@ base/head 可读取且路径分类符合预期：
 ```bash
 bash ./scripts/ci-pr-scope.sh --base origin/main --head HEAD
 ```
+
+### iOS 并行验证与缓存
+
+iOS 的 macOS 前置检查、UI 与核心回归并行。若同时检查 Tailcat 桌面端，前置任务复用其 Go 工具链执行 Mac 权限测试和辅助程序编译。独立桌面检查仍覆盖三个平台。需要 iOS 全量的 PR 直接在全量结果上逐方法核验核心首轮表现，保留 UI、快照和全量检查。
+
+只有 main push 的核心回归成功后才写入 Tailcat 框架和 Xcode 构建缓存。模拟器准备阶段会报告精确命中、回退或未命中。命中旧版框架缓存后，仍需通过构建脚本的内容指纹和框架校验。未命中时照常从源码构建。
+
+### 合并前避免重复等待
+
+功能分支先做定向验证，收尾时按风险选择一次 quick 或 full。将 `PR_NUMBER` 设为目标 PR 编号，再核对本地与远端提交。
+
+```bash
+expected_head=$(git rev-parse HEAD)
+python3 scripts/pr-ci.py watch "$PR_NUMBER" --head "$expected_head"
+gh pr view "$PR_NUMBER" --repo gaixianggeng/mimi-remote --json headRefOid,mergeable,mergeStateStatus,isDraft
+gh pr checks "$PR_NUMBER" --repo gaixianggeng/mimi-remote --required
+```
+
+监听只读，连接异常时退避重试，最长间隔 30 秒。已取得运行 ID 后，可加 `--run-id "$RUN_ID"` 恢复同一条运行。输出区分首次触发到汇总的耗时与汇总到本次读回的间隔。若 HEAD 变化、超时、运行不匹配或缺少成功汇总则停止。不要用旧结果判断新提交。
+
+推送或合并响应丢失时，使用**写入前**记录的分支名和 SHA，只执行对应的确认命令。
+
+```bash
+python3 scripts/pr-ci.py confirm-push "$BRANCH" --head "$expected_head"
+python3 scripts/pr-ci.py confirm-merge "$PR_NUMBER" --head "$expected_head"
+```
+
+这些命令只核实远端状态。未确认时先检查最新分支、授权与保护规则，避免重复提交或重复合并请求。
+HEAD 一致、必需检查成功、GitHub 允许合并时，直接按正常审批流程合并并用 `--match-head-commit` 锁定受检提交。
+仅因 main 前进，不主动同步、推空提交或重新派发 PR Gate。若发生冲突、保护规则要求更新或上游改动影响了本次验收，再更新并检查新的 HEAD。
+修改 PR 说明只重查元数据。main push 的 iOS 回归单独等待五分钟，连续更新会取消旧任务。PR、手动验证与签名发布没有这个等待窗口。
 
 收尾时必须确认最新受检提交的必需检查实际成功。现有 CI 会运行 Go 全仓 `test` 与 `vet`、
 三个 Rust crate、iOS 核心回归、Codex 协议和公开仓库安全检查；按路径不适用的 job 应为
