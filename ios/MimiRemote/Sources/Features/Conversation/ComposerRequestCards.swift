@@ -723,7 +723,7 @@ struct PendingApprovalActionCard: View {
         } label: {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Label("\(L10n.text("ui.waiting_for_approval")) · \(kindLabel)", systemImage: "exclamationmark.shield")
+                    Label("\(approvalHeaderTitle) · \(kindLabel)", systemImage: "exclamationmark.shield")
                         .font(themeStore.uiFont(.subheadline, weight: .semibold))
                         .foregroundStyle(tokens.primaryText)
                         .lineLimit(2)
@@ -826,13 +826,27 @@ struct PendingApprovalActionCard: View {
         }
     }
 
+    private var approvalHeaderTitle: String {
+        if let name = approval.sourceSubagentDisplayName {
+            return L10n.format("ui.sub_agent_approval_from", name)
+        }
+        if runtimePresentation.kind == .antigravity,
+           let name = SwarmMemberPresentation.memberLabel(from: approval.title, approval.body) {
+            return L10n.format("ui.sub_agent_approval_from", name)
+        }
+        return L10n.text("ui.waiting_for_approval")
+    }
+
     private func approvalHeader(tokens: ThemeTokens) -> some View {
         HStack(alignment: .center, spacing: 8) {
-            Label(L10n.text("ui.waiting_for_approval"), systemImage: "exclamationmark.shield")
+            Label(approvalHeaderTitle, systemImage: "exclamationmark.shield")
                 .font(themeStore.uiFont(.caption, weight: .semibold))
                 .foregroundStyle(tokens.secondaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
+                .accessibilityIdentifier(
+                    approval.isFromSubagent ? "approval.subagentHeader" : "approval.sessionHeader"
+                )
 
             if approval.kind != "command" {
                 Text(kindLabel)

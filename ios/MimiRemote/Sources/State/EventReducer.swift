@@ -183,7 +183,8 @@ actor EventReducer {
                     availableDecisions: request.availableDecisions,
                     persistentPermissionRules: request.persistentPermissionRules,
                     alwaysAllowLabel: request.alwaysAllowLabel,
-                    alwaysAllowScopeUncertain: request.alwaysAllowScopeUncertain
+                    alwaysAllowScopeUncertain: request.alwaysAllowScopeUncertain,
+                    owningSessionID: id
                 )
             ))
             output.contextUpdates.append((

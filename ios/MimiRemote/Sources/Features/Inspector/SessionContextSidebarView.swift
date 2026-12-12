@@ -428,37 +428,61 @@ struct SessionContextSidebarView: View {
         }
     }
 
+    private var memberSessions: [SessionID: AgentSession] {
+        guard let session = sessionStore.selectedSession,
+              SessionRuntimePresentation(session: session).kind != .antigravity else { return [:] }
+        return sessionStore.sessionsByID
+    }
+
     private func subagentSection(_ subagents: [SessionContextSubagent]) -> some View {
         Section(L10n.text("ui.sub_agent")) {
             if subagents.isEmpty {
                 ContextEmptyRow(title: L10n.text("ui.no_sub_agents_yet"))
-            } else {
-                ForEach(subagents) { subagent in
-                    Button {
-                        openSubagentSession(subagent)
-                    } label: {
-                        SubagentContextRow(
-                            subagent: subagent,
-                            statusText: subagent.status.map(statusText)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .contentShape(Rectangle())
-                    .frame(minHeight: 44)
-                    .accessibilityLabel(subagentAccessibilityLabel(subagent))
-                    .accessibilityHint(L10n.text("ui.open"))
-                    .accessibilityIdentifier("context.subagent.\(subagent.id)")
+            } else if subagents.count >= SubagentStatusPresentation.collapseThreshold {
+                DisclosureGroup {
+                    subagentRows(subagents)
+                } label: {
+                    Text(SubagentStatusPresentation.summary(subagents, sessions: memberSessions))
+                        .font(themeStore.uiFont(.caption, weight: .medium))
+                        .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+                        .accessibilityIdentifier("context.subagent.group")
                 }
+            } else {
+                subagentRows(subagents)
             }
         }
     }
 
-    private func subagentAccessibilityLabel(_ subagent: SessionContextSubagent) -> String {
+    @ViewBuilder
+    private func subagentRows(_ subagents: [SessionContextSubagent]) -> some View {
+        ForEach(subagents) { subagent in
+            let status = SubagentStatusPresentation.productStatus(for: subagent, session: memberSessions[subagent.id])
+            Button {
+                openSubagentSession(subagent)
+            } label: {
+                SubagentContextRow(
+                    subagent: subagent,
+                    productStatus: status
+                )
+            }
+            .buttonStyle(.plain)
+            .contentShape(Rectangle())
+            .frame(minHeight: 44)
+            .accessibilityLabel(subagentAccessibilityLabel(subagent, status))
+            .accessibilityHint(L10n.text("ui.open"))
+            .accessibilityIdentifier("context.subagent.\(subagent.id)")
+        }
+    }
+
+    private func subagentAccessibilityLabel(_ subagent: SessionContextSubagent, _ status: SubagentProductStatus) -> String {
         [
             subagent.displayName,
             subagent.role,
-            subagent.status.map(statusText),
+            status.localizedText,
+            subagent.assignment,
             subagent.statusMessage,
+            subagent.swarm?.result,
+            subagent.swarm?.selected == true ? L10n.text("ui.sub_agent_selected_result") : nil,
             subagent.canAcceptDirectInput == true ? nil : L10n.text("ui.read_only"),
         ]
         .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -992,40 +1016,10 @@ private struct SubagentContextRow: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let subagent: SessionContextSubagent
-    let statusText: String?
+    let productStatus: SubagentProductStatus
 
     private var isReadOnly: Bool {
         subagent.canAcceptDirectInput != true
-    }
-
-    private var normalizedStatus: String {
-        subagent.status?.lowercased() ?? ""
-    }
-
-    private var statusSymbolName: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return "circle.fill"
-        case "completed", "complete", "success", "succeeded":
-            return "checkmark.circle.fill"
-        case "systemerror", "failed":
-            return "exclamationmark.triangle.fill"
-        default:
-            return "circle"
-        }
-    }
-
-    private func statusColor(tokens: ThemeTokens) -> Color {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return tokens.tint(for: .active)
-        case "completed", "complete", "success", "succeeded":
-            return .green
-        case "systemerror", "failed":
-            return .red
-        default:
-            return tokens.tertiaryText
-        }
     }
 
     var body: some View {
@@ -1048,7 +1042,13 @@ private struct SubagentContextRow: View {
                     .foregroundStyle(tokens.primaryText)
                     .lineLimit(2)
 
-                if let role = subagent.role, !role.isEmpty {
+                if let assignment = subagent.assignment, !assignment.isEmpty {
+                    Text(assignment)
+                        .font(themeStore.uiFont(.caption2))
+                        .foregroundStyle(tokens.secondaryText)
+                        .lineLimit(2)
+                }
+                if let role = subagent.role, !role.isEmpty, role != subagent.displayName {
                     Text(role)
                         .font(themeStore.uiFont(.caption2))
                         .foregroundStyle(tokens.secondaryText)
@@ -1056,11 +1056,9 @@ private struct SubagentContextRow: View {
                 }
 
                 HStack(spacing: 5) {
-                    Image(systemName: statusSymbolName)
-                        .foregroundStyle(statusColor(tokens: tokens))
-                    if let statusText, !statusText.isEmpty {
-                        Text(statusText)
-                    }
+                    Image(systemName: productStatus.symbolName)
+                        .foregroundStyle(productStatus.color(tokens: tokens))
+                    Text(productStatus.localizedText)
                     if isReadOnly {
                         Label(L10n.text("ui.read_only"), systemImage: "lock.fill")
                     }
@@ -1069,7 +1067,17 @@ private struct SubagentContextRow: View {
                 .foregroundStyle(tokens.secondaryText)
                 .lineLimit(2)
 
-                if let message = subagent.statusMessage, !message.isEmpty {
+                if let result = subagent.swarm?.result, !result.isEmpty {
+                    if subagent.swarm?.selected == true {
+                        Label(L10n.text("ui.sub_agent_selected_result"), systemImage: "checkmark.seal")
+                            .font(themeStore.uiFont(.caption2, weight: .medium))
+                    }
+                    Text(result)
+                        .font(themeStore.uiFont(.caption2))
+                        .foregroundStyle(tokens.secondaryText)
+                        .lineLimit(4)
+                }
+                if let message = subagent.statusMessage, !message.isEmpty, message != subagent.swarm?.result {
                     Text(message)
                         .font(themeStore.uiFont(.caption2))
                         .foregroundStyle(tokens.tertiaryText)
@@ -1190,5 +1198,45 @@ private struct ContextEmptyRow: View {
         Label(title, systemImage: "minus.circle")
             .font(themeStore.uiFont(.caption))
             .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+    }
+}
+
+/// Uses the same relation as the inspector, including updates while the
+/// page is open. Does not resolve a roster ID through the session API.
+struct SwarmMemberDetails: View {
+    let member: SessionContextSubagent
+
+    var body: some View {
+        List {
+            if let task = member.assignment {
+                Section(L10n.text("ui.sub_agent_assignment")) { Text(task) }
+            }
+            if let activity = member.statusMessage {
+                Section(L10n.text("ui.sub_agent_activity")) {
+                    Text(activity)
+                    if let raw = member.swarm?.activityStatus {
+                        let status = SubagentProductStatus.resolve(status: raw)
+                        if status != .unknown {
+                            Label(status.localizedText, systemImage: status.symbolName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            if let result = member.swarm?.result {
+                Section(L10n.text("ui.sub_agent_result")) {
+                    Text(result)
+                    if member.swarm?.selected == true {
+                        Label(L10n.text("ui.sub_agent_selected_result"), systemImage: "checkmark.seal")
+                    }
+                }
+            }
+            if member.assignment == nil && member.statusMessage == nil && member.swarm?.result == nil {
+                Label(L10n.text("ui.sub_agent_no_activity"), systemImage: "clock")
+            }
+        }
+        .textSelection(.enabled)
+        .accessibilityIdentifier("subagent.memberDetails")
     }
 }

@@ -938,7 +938,14 @@ protocol HistoryRecoverySocket: SessionWebSocketClient {
     func prepareForRecovery(sessionID: SessionID) async throws
 }
 
-final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket {
+protocol SubagentApprovalSocket: SessionWebSocketClient {
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool
+}
+
+final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket, SubagentApprovalSocket {
     private var preparedClient: (sessionID: SessionID, client: CodexAppServerSessionWebSocketClient)?
 
     func prepareForRecovery(sessionID: SessionID) async throws {
@@ -1132,7 +1139,7 @@ final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket {
     }
 }
 
-final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket {
+final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket, SubagentApprovalSocket {
     private var preparedAttachment: CodexAppServerDeferredEventAttachment?
 
     func prepareForRecovery(sessionID: SessionID) async throws {
@@ -1682,6 +1689,33 @@ extension CodexAppServerSessionRuntime {
                 metadata(threadID: sessionID, turnID: expectedTurnID)
                     .withTurnLifecycle(.interrupted)
             ))
+        }
+        return true
+    }
+}
+
+extension MultiRuntimeSessionWebSocketClient {
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        guard let socket = activeClient as? any SubagentApprovalSocket else { return false }
+        return socket.sendSubagentApproval(parent: parent, ticket: ticket, decision: decision, onFailure: onFailure)
+    }
+}
+
+extension CodexAppServerSessionWebSocketClient {
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        guard sessionID == parent, ticket.approval.parentSessionID == parent else { return false }
+        Task { [runtime] in
+            do {
+                try await runtime.respondToSubagentApproval(parent: parent, ticket: ticket, decision: decision)
+            } catch {
+                await onFailure(error.localizedDescription)
+            }
         }
         return true
     }

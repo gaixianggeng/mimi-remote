@@ -424,6 +424,67 @@ func TestAppServerGatewayGlobalDiscoveryFiltersByRepositoryAndUsesOpaquePaging(t
 	}
 }
 
+func TestReceiverThreadIDsMatchPagedAndLiveSubagentEvents(t *testing.T) {
+	raw := json.RawMessage(`{"id":"parent","turns":[{"items":[
+		{"type":"subAgentActivity","kind":"started","agentThreadId":"child"},
+		{"type":"subAgentActivity","kind":"completed","agentThreadId":" padded "},
+		{"type":"dynamicToolCall","arguments":{"type":"subAgentActivity","agentThreadId":"unrelated"}},
+		{"type":"collabAgentToolCall","senderThreadId":"parent","receiverThreadIds":["second","second","parent","swarm-pending:worker"]},
+        {"type":"collabAgentToolCall","senderThreadId":"other","receiverThreadIds":["other-child"]},
+        {"type":"collabAgentToolCall","senderThreadId":null,"receiverThreadIds":["null-sender"]},
+        {"type":"collabAgentToolCall","senderThreadId":" parent ","receiverThreadIds":["padded-sender"]},
+        {"type":"subAgentActivity","agentThreadId":"swarm-pending:activity"}
+	]}]}`)
+	var page appServerGatewayThreadWire
+	if err := json.Unmarshal(raw, &page); err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	turnsPage := json.RawMessage(fmt.Sprintf(`{"data":%s,"nextCursor":"more"}`, payload["turns"]))
+	for path, ids := range map[string][]string{
+		"thread/list":       receiverThreadIDsFromWireTurns(page.Turns, page.ID),
+		"thread/read":       receiverThreadIDsFromJSON(raw, "parent"),
+		"thread/turns/list": receiverThreadIDsFromJSON(turnsPage, "parent"),
+	} {
+		t.Run(path, func(t *testing.T) {
+			related := relatedThreadsForParent(ids, "parent", "codex", "/project", "project")
+			if len(related) != 2 || related[0].id != "child" || related[1].id != "second" {
+				t.Fatalf("只接受条目本身的合法子关系，得到 %v", ids)
+			}
+			for _, child := range related {
+				if !child.readOnlySubagent || !child.readOnly || child.canAcceptDirectInput {
+					t.Fatalf("关系只能授予只读能力：%+v", child)
+				}
+			}
+		})
+	}
+}
+
+func TestRelatedThreadRegistrationIgnoresUntrustedContentAndSelfReferences(t *testing.T) {
+	policy, _ := newCodexInboundPolicyForTest(t)
+	for _, frame := range []string{
+		`{"method":"item/completed","params":{"threadId":"allowed","item":{"type":"dynamicToolCall","arguments":{"type":"subAgentActivity","agentThreadId":"nested"}}}}`,
+		`{"method":"item/started","params":{"threadId":"allowed","item":{"type":"subAgentActivity","agentThreadId":" padded "}}}`,
+		`{"method":"item/completed","params":{"threadId":"allowed","item":{"type":"collabAgentToolCall","receiverThreadIds":["allowed","swarm-pending:member"]}}}`,
+		`{"method":"item/started","params":{"threadId":"allowed","item":{"type":"collabAgentToolCall","senderThreadId":"another","receiverThreadIds":["untrusted"]}}}`,
+	} {
+		if _, forward, err := policy.observeUpstreamFrame(websocket.TextMessage, []byte(frame)); !forward || err != nil {
+			t.Fatalf("授权父会话仍应收到事件：forward=%v err=%v", forward, err)
+		}
+	}
+	for _, id := range []string{"padded", "nested", "swarm-pending:member", "untrusted"} {
+		if _, ok := policy.allowedThread(id); ok {
+			t.Fatalf("非成员不得注册 %q", id)
+		}
+	}
+	if parent, ok := policy.allowedThread("allowed"); !ok || parent.readOnlySubagent {
+		t.Fatal("自身引用不得改变父会话权限")
+	}
+}
+
 func TestReceiverThreadIDsOnlyComeFromCollabAgentToolCalls(t *testing.T) {
 	raw := json.RawMessage(`{
 		"thread": {
@@ -439,6 +500,13 @@ func TestReceiverThreadIDsOnlyComeFromCollabAgentToolCalls(t *testing.T) {
 						}
 					},
 					{
+						"id": "activity-child",
+						"type": "subAgentActivity",
+						"kind": "started",
+						"agentThreadId": "child-from-activity",
+						"agentPath": "worker"
+					},
+					{
 						"id": "ordinary-item",
 						"type": "commandExecution",
 						"receiverThreadIds": ["must-not-be-authorized"]
@@ -448,17 +516,18 @@ func TestReceiverThreadIDsOnlyComeFromCollabAgentToolCalls(t *testing.T) {
 		}
 	}`)
 	related := relatedThreadsForParent(
-		receiverThreadIDsFromJSON(raw),
+		receiverThreadIDsFromJSON(raw, "parent"),
+		"parent",
 		"codex",
 		"/authorized/repository",
 		"project-demo",
 	)
-	if len(related) != 2 || related[0].id != "child-a" || related[1].id != "child-b" {
-		t.Fatalf("receiverThreadIds 应支持多 receiver 并去重，got=%+v", related)
+	if len(related) != 3 || related[0].id != "child-a" || related[1].id != "child-b" || related[2].id != "child-from-activity" {
+		t.Fatalf("receiverThreadIds 与 subAgentActivity.agentThreadId 应一并登记并去重，got=%+v", related)
 	}
 	for _, thread := range related {
 		if thread.id == "tool-item-is-not-a-thread" || thread.id == "must-not-be-authorized" ||
-			thread.id == "padded-child" || thread.id == " padded-child " {
+			thread.id == "padded-child" || thread.id == " padded-child " || thread.id == "activity-child" {
 			t.Fatalf("tool item id 或非 collab item receiver 不得成为 Thread ID：%+v", related)
 		}
 		if !thread.directInputKnown || thread.canAcceptDirectInput || !thread.readOnly {
@@ -528,5 +597,145 @@ func TestReadOnlyThreadResponseRejectsReceiverOutsideParentScope(t *testing.T) {
 	if policyErr.data["reason"] != "thread_read_scope_mismatch" ||
 		!strings.Contains(policyErr.message, "不在授权作用域") {
 		t.Fatalf("跨作用域错误必须可诊断且不泄露正文：%+v", policyErr)
+	}
+}
+
+func TestGatewaySubagentItemsPageOnlyTrustsRequestedTurnItemSlot(t *testing.T) {
+	policy, _ := newCodexInboundPolicyForTest(t)
+	request := []byte(`{"id":42,"method":"thread/items/list","params":{"threadId":"allowed","turnId":"t","limit":10}}`)
+	if _, err := policy.validateClientFrame(websocket.TextMessage, request); err != nil {
+		t.Fatal(err)
+	}
+	response := []byte(`{"id":42,"result":{"data":[
+		{"turnId":"t","item":{"id":"a","type":"subAgentActivity","agentThreadId":"worker"}},
+		{"turnId":"t","item":{"id":"c","type":"collabAgentToolCall","senderThreadId":"allowed","receiverThreadIds":["real","swarm-pending:id"]}},
+        {"turnId":"t","item":{"id":"d","type":"collabAgentToolCall","senderThreadId":"other","receiverThreadIds":["foreign"]}},
+        {"turnId":"t","item":{"id":"b","type":"commandExecution","arguments":{"type":"subAgentActivity","agentThreadId":"nested"}}}
+	],"nextCursor":null}}`)
+	if _, forward, err := policy.observeUpstreamFrame(websocket.TextMessage, response); err != nil || !forward {
+		t.Fatalf("items page rejected: %v", err)
+	}
+	if worker, ok := policy.allowedThread("worker"); !ok || !worker.readOnlySubagent || worker.canAcceptDirectInput {
+		t.Fatalf("missing read-only member: %+v", worker)
+	}
+	if worker, ok := policy.allowedThread("real"); !ok || !worker.readOnlySubagent || worker.canAcceptDirectInput {
+		t.Fatalf("expected read-only receiver: %+v", worker)
+	}
+	for _, id := range []string{"nested", "foreign", "swarm-pending:id"} {
+		if _, ok := policy.allowedThread(id); ok {
+			t.Fatalf("untrusted receiver %q was registered", id)
+		}
+	}
+	if ids := receiverThreadIDsFromItemEntries(json.RawMessage(`{"data":[{"turnId":"other","item":{"id":"a","type":"subAgentActivity","agentThreadId":"bad"}}]}`), "t", "allowed"); len(ids) != 0 {
+		t.Fatal("unexpected turn granted a member")
+	}
+}
+
+func TestGatewaySubagentResolutionDoesNotConsumeOtherOwnersOrAliases(t *testing.T) {
+	policy, _ := newCodexInboundPolicyForTest(t)
+	number, text := json.RawMessage("5"), json.RawMessage(`"5"`)
+	remember := func(id *json.RawMessage, owner string) error {
+		return policy.rememberPendingServerRequest(id, "item/commandExecution/requestApproval",
+			json.RawMessage(fmt.Sprintf(`{"threadId":%q,"itemId":"5"}`, owner)))
+	}
+	if err := remember(&number, "allowed"); err != nil {
+		t.Fatal(err)
+	}
+	if err := remember(&text, "worker"); err != nil {
+		t.Fatal(err)
+	}
+	resolve := func(raw string) {
+		policy.clearPendingServerRequestsForNotification(&appServerGatewayFrame{Method: "serverRequest/resolved", Params: json.RawMessage(raw)})
+	}
+	resolve(`{"threadId":"worker","requestId":5,"itemId":"5"}`)
+	if pending, ok := policy.pendingServerRequest(&number); !ok || pending.threadID != "allowed" {
+		t.Fatal("other owner cleared the parent")
+	}
+	resolve(`{"threadId":"allowed","requestId":5,"itemId":"5","approvalId":"5"}`)
+	if _, ok := policy.pendingServerRequest(&number); ok {
+		t.Fatal("RPC still pending")
+	}
+	if _, ok := policy.pendingServerRequest(&text); !ok {
+		t.Fatal("item alias cleared another RPC")
+	}
+	resolve(`{"threadId":"worker","itemId":"5"}`)
+	if _, ok := policy.pendingServerRequest(&text); ok {
+		t.Fatal("unique legacy alias should resolve")
+	}
+}
+
+func TestGatewaySubagentSubmittedRequestAllowsOneUnscopedAckOnly(t *testing.T) {
+	policy, _ := newCodexInboundPolicyForTest(t)
+	request := []byte(`{"id":42,"method":"item/commandExecution/requestApproval","params":{"threadId":"allowed","itemId":"same","command":"ls"}}`)
+	if _, forward, err := policy.observeUpstreamFrame(websocket.TextMessage, request); err != nil || !forward {
+		t.Fatal(err)
+	}
+	reply := []byte(`{"id":42,"result":{"decision":"decline"}}`)
+	if _, err := policy.validateClientFrame(websocket.TextMessage, reply); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := policy.validateClientFrame(websocket.TextMessage, reply); err == nil {
+		t.Fatal("decision sent twice")
+	}
+	for _, tc := range []struct {
+		raw   string
+		allow bool
+	}{
+		{`{"requestId":42,"threadId":"outside"}`, false},
+		{`{"requestId":"42"}`, false},
+		{`{"requestId":42}`, true},
+		{`{"requestId":42}`, false},
+	} {
+		event := []byte(`{"method":"serverRequest/resolved","params":` + tc.raw + `}`)
+		if _, forward, err := policy.observeUpstreamFrame(websocket.TextMessage, event); err != nil || forward != tc.allow {
+			t.Fatalf("ack %s forward=%v err=%v", tc.raw, forward, err)
+		}
+	}
+}
+
+func TestGatewaySubagentIndependentQuestionSurvivesTurnEnd(t *testing.T) {
+	policy, _ := newCodexInboundPolicyForTest(t)
+	id := json.RawMessage("17")
+	err := policy.rememberPendingServerRequest(&id, "mcpServer/elicitation/request", json.RawMessage(`{"threadId":"allowed","mode":"url"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	frame := &appServerGatewayFrame{Method: "turn/completed", Params: json.RawMessage(`{"threadId":"allowed","turnId":"other"}`)}
+	policy.clearPendingServerRequestsForNotification(frame)
+	if _, ok := policy.pendingServerRequest(&id); !ok {
+		t.Fatal("unrelated turn cleared independent request")
+	}
+	frame.Method = "thread/closed"
+	policy.clearPendingServerRequestsForNotification(frame)
+	if _, ok := policy.pendingServerRequest(&id); ok {
+		t.Fatal("closed session kept request")
+	}
+}
+
+func TestGatewaySubagentConflictingRPCNeverAnswersOrReplaysChangedCommand(t *testing.T) {
+	up := newBrokerUpstream(t)
+	server, router := brokerTestServer(t, up.url, true)
+	client := brokerDial(t, server, brokerTestSession)
+	upstream := up.accept(t)
+	up.emit(t, upstream, brokerTurnStartedFrame)
+	readFrameWithMethod(t, client, "turn/started", 3*time.Second)
+	up.emit(t, upstream, brokerApprovalFrame)
+	readFrameWithMethod(t, client, "execCommandApproval", 3*time.Second)
+	broker := waitForBroker(t, router, brokerTestSession, true)
+	up.emit(t, upstream, brokerApprovalFrame)
+	up.emit(t, upstream, strings.Replace(brokerApprovalFrame, `"ls"`, `"pwd"`, 1))
+	select {
+	case <-up.closed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("conflicting decision target must invalidate stream")
+	}
+	if broker.pendingCount() != 0 {
+		t.Fatal("conflict survived reconnect")
+	}
+	for len(up.frames) > 0 {
+		raw := <-up.frames
+		if bytes.Contains(raw, []byte("approval-1")) {
+			t.Fatalf("gateway replied to ambiguous id: %s", raw)
+		}
 	}
 }

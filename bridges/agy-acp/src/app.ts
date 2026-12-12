@@ -166,6 +166,8 @@ export function createApp(options: AppOptions): App {
   const sharedAcpFor = (appDataDirName?: string) =>
     otherSuspension !== cliSuspension && originFor(appDataDirName) === "other" ? otherSharedAcp : cliSharedAcp;
   const manager = new ThreadManager({
+    swarmRoster: (sessionId, appDataDirName) => backend.swarmRoster?.(sessionId, originFor(appDataDirName))
+      ?? Promise.resolve({ availability: "missing", members: [] }),
     acquireClient: (appDataDirName, replaySessionId) => sharedAcpFor(appDataDirName).acquire({ trackTurn: true, replaySessionId }),
     releaseClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).release(client),
     retireClient: (client, appDataDirName) => sharedAcpFor(appDataDirName).retire(client),

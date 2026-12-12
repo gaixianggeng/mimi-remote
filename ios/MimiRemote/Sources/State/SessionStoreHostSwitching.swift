@@ -840,7 +840,7 @@ extension SessionStore {
             }
             firstPageSessions.append(selectedSession)
         }
-        let blockingTaskCount = pendingApprovalDecisionIDsBySessionID.values.reduce(0) { $0 + $1.count }
+        let blockingTaskCount = pendingApprovalDecisionIDsBySessionID.values.reduce(pendingSubagentDecisions.count) { $0 + $1.count }
             + pendingUserInputResponseIDsBySessionID.values.reduce(0) { $0 + $1.count }
         return HostWarmSnapshot(
             profileID: profileID,

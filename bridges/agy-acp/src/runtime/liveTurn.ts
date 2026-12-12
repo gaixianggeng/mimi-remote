@@ -3,6 +3,8 @@ import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import type { AcpPromptResult, AcpSessionUpdate } from "../acp/types.ts";
+import { identifyAgySwarmTool, isAgySubagentLaunchTool, type AgySwarmMember } from "../agy/swarm.ts";
+import { SwarmTracker, type TrackingEnd } from "../agy/swarmTracker.ts";
 import {
   acpToolToThreadItem,
   formatPlanMarkdown,
@@ -43,19 +45,88 @@ export class LiveTurn {
   private readonly toolItemIds = new Map<string, string>();
   private readonly rawIdByItemId = new Map<string, string>();
   private readonly toolStates = new Map<string, AcpToolState>();
+  // launch 完成前到达的前缀工具先等身份确认。没有确认时只保留普通工具行为。
+  private readonly pendingPrefixedTools = new Map<string, AcpToolState>();
+  private readonly pendingLaunches = new Set<string>();
+  private readonly completedSwarmCalls = new Set<string>();
+  private awaitingRoster = false;
   private readonly toolInvocationIndex = new Map<string, number>();
   private readonly overlappedToolItemIds = new Set<string>();
   private nextToolInvocationIndex = 0;
   private readonly completedItems: ThreadItem[] = [];
   private contextWindow: number | null = null;
   private contextUsed: number | null = null;
+  private readonly swarm: SwarmTracker;
+  private rosterIndex?: number;
 
   constructor(
     readonly id: string,
     private readonly threadId: string,
     private readonly cwd: string,
     private readonly emit: Emit,
-  ) {}
+  ) {
+    this.swarm = new SwarmTracker(threadId, id);
+  }
+
+  knownSwarmChildIds(): ReadonlySet<string> {
+    return this.swarm.ids;
+  }
+
+  memberLabel(childSessionId: string): string | undefined {
+    return this.swarm.label(childSessionId);
+  }
+
+  noteMemberApproval(childSessionId: string, key: string, pending: boolean): void {
+    if (this.finished) return;
+    this.swarm.noteApproval(childSessionId, key, pending);
+    this.publishSwarmRoster();
+  }
+
+  registerKnownChildren(members: readonly AgySwarmMember[]): void {
+    if (this.finished) return;
+    if (members.some((row) => !this.swarm.ids.has(row.conversationId))) this.awaitingRoster = false;
+    this.swarm.applyRoster(members);
+    this.flushPrefixedTools();
+    this.publishSwarmRoster();
+  }
+
+  hasBackgroundWork(): boolean {
+    return this.awaitingRoster || this.swarm.hasWork();
+  }
+
+  needsRosterConfirmation(members: readonly AgySwarmMember[]): boolean {
+    return this.awaitingRoster || this.swarm.needsRosterConfirmation(members);
+  }
+
+  endTracking(reason: TrackingEnd, confirmed?: ReadonlySet<string>): void {
+    this.awaitingRoster = false;
+    this.swarm.end(reason, confirmed);
+    this.publishSwarmRoster();
+  }
+
+  private flushPrefixedTools(final = false): void {
+    for (const [id, state] of this.pendingPrefixedTools) {
+      if (this.swarm.observeChild(id, state)) {
+        this.pendingPrefixedTools.delete(id);
+      } else if (final) {
+        this.emitCompleted(acpToolToThreadItem(state, this.cwd, false, this.threadId));
+        this.pendingPrefixedTools.delete(id);
+      }
+    }
+  }
+
+  private publishSwarmRoster(): void {
+    const item = this.swarm.snapshot(true);
+    if (!item) return;
+    if (this.rosterIndex === undefined) {
+      this.rosterIndex = this.completedItems.length;
+      this.completedItems.push(item);
+      this.emitStarted(item);
+    } else {
+      this.completedItems[this.rosterIndex] = item;
+      this.emit("item/completed", this.scoped({ item }));
+    }
+  }
 
   private nextUserItemId(): string {
     this.userSeq += 1;
@@ -170,8 +241,13 @@ export class LiveTurn {
           questions: null,
         });
       }
+      // 已分流的成员工具不会写入父会话工具表。
       for (const state of this.toolStates.values()) {
-        liveItems.push(acpToolToThreadItem(state, this.cwd, !done));
+        liveItems.push(acpToolToThreadItem(state, this.cwd, !done, this.threadId));
+      }
+      // 逆序历史投影先读到最新花名册，不被更晚落盘的派发回执覆盖。
+      if (this.rosterIndex !== undefined && this.rosterIndex !== liveItems.length - 1) {
+        liveItems.push(...liveItems.splice(this.rosterIndex, 1));
       }
     }
     return {
@@ -200,6 +276,7 @@ export class LiveTurn {
   }
 
   onUpdate(update: AcpSessionUpdate): void {
+    if (this.finished || this.explicitlyInterrupted) return;
     switch (update.sessionUpdate) {
       case "agent_thought_chunk": {
         const delta = update.content?.type === "text" ? (update.content.text ?? "") : "";
@@ -240,11 +317,11 @@ export class LiveTurn {
       case "tool_call":
       case "tool_call_update": {
         const rawToolCallId = typeof update.toolCallId === "string" ? update.toolCallId : "";
-        if (!rawToolCallId) return;
-        this.closeOpenText();
+        if (!rawToolCallId || this.completedSwarmCalls.has(rawToolCallId)) return;
+
         const itemId = this.itemIdForToolCall(rawToolCallId);
         const isFirst = !this.toolStates.has(rawToolCallId);
-        const merged = mergeToolState(this.toolStates.get(rawToolCallId), {
+        const merged = mergeToolState(this.toolStates.get(rawToolCallId) ?? this.pendingPrefixedTools.get(rawToolCallId), {
           toolCallId: itemId,
           title: typeof update.title === "string" ? update.title : undefined,
           kind: typeof update.kind === "string" ? update.kind : undefined,
@@ -254,8 +331,21 @@ export class LiveTurn {
           rawInput: update.rawInput && typeof update.rawInput === "object" ? (update.rawInput as Record<string, unknown>) : undefined,
           rawOutput: update.rawOutput,
         });
+        if (this.swarm.observeChild(rawToolCallId, merged)) {
+          this.publishSwarmRoster();
+          return;
+        }
+        if (this.pendingPrefixedTools.has(rawToolCallId)
+          || ((this.pendingLaunches.size || this.awaitingRoster) && rawToolCallId.includes(":")
+            && !this.pendingLaunches.has(rawToolCallId) && !this.toolStates.has(rawToolCallId))) {
+          this.pendingPrefixedTools.set(rawToolCallId, merged);
+          return;
+        }
+        this.closeOpenText();
         const terminal = merged.status === "completed" || merged.status === "failed";
-        const item = acpToolToThreadItem(merged, this.cwd, !terminal);
+        if (!terminal && isAgySubagentLaunchTool(merged)) this.pendingLaunches.add(rawToolCallId);
+        if (terminal) this.pendingLaunches.delete(rawToolCallId);
+        const item = acpToolToThreadItem(merged, this.cwd, !terminal, this.threadId);
         if (isFirst) {
           if (!this.toolInvocationIndex.has(itemId)) {
             this.toolInvocationIndex.set(itemId, this.nextToolInvocationIndex++);
@@ -267,14 +357,24 @@ export class LiveTurn {
             }
           }
           this.toolStates.set(rawToolCallId, merged);
-          this.emitStarted(acpToolToThreadItem({ ...merged, status: "in_progress" }, this.cwd, true));
+          const started = acpToolToThreadItem({ ...merged, status: "in_progress" }, this.cwd, true, this.threadId);
+          this.emitStarted(started);
         } else {
           this.toolStates.set(rawToolCallId, merged);
         }
         if (terminal) {
           this.toolStates.delete(rawToolCallId);
+          const identity = identifyAgySwarmTool(merged);
+          if (identity && !identity.mcp) this.completedSwarmCalls.add(rawToolCallId);
+          if (merged.status === "completed" && identity?.tool === "swarm" && isAgySubagentLaunchTool(merged)
+            && merged.rawOutput == null) {
+            this.awaitingRoster = true;
+          }
           this.emitCompleted(item);
         }
+        this.swarm.observeParent(merged);
+        this.flushPrefixedTools();
+        this.publishSwarmRoster();
         return;
       }
 
@@ -327,17 +427,18 @@ export class LiveTurn {
     this.completedAt = nowSeconds();
     this.closeOpenText();
     for (const state of this.toolStates.values()) {
-      this.emitCompleted(acpToolToThreadItem(state, this.cwd, false));
+      this.emitCompleted(acpToolToThreadItem(state, this.cwd, false, this.threadId));
     }
     this.toolStates.clear();
+    this.flushPrefixedTools(true);
 
     const stopReason = result?.stopReason;
-    if (this.explicitlyInterrupted) {
+    if (this.explicitlyInterrupted || (!errorMessage && stopReason === "cancelled")) {
       this.status = "interrupted";
+      this.endTracking("interrupt");
     } else if (errorMessage) {
       this.status = "failed";
-    } else if (stopReason === "cancelled") {
-      this.status = "interrupted";
+      if (this.hasBackgroundWork()) this.endTracking("failure");
     } else {
       this.status = "completed";
     }

@@ -63,7 +63,17 @@ actor ReconnectDelayRecorder {
     }
 }
 
-final class MockWebSocketClient: SessionWebSocketClient {
+final class MockWebSocketClient: SessionWebSocketClient, SubagentApprovalSocket {
+    private(set) var childDecisions: [(SessionID, UUID, String, @MainActor (String) -> Void)] = []
+
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        childDecisions.append((parent, ticket.id, decision, onFailure))
+        return true
+    }
+
     var turnDeliveryMode: TurnDeliveryMode = .direct
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?

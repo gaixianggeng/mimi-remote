@@ -1,0 +1,162 @@
+import { expect, test } from "bun:test";
+import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
+import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
+import { LiveTurn } from "../src/runtime/liveTurn.ts";
+import { updatesToTurns } from "../src/agy/history.ts";
+
+// 合成 ACP 序列。只模拟协议形状，未从真实会话、账号或命令环境采集。
+const launch = {
+  sessionUpdate: "tool_call",
+  toolCallId: "add",
+  kind: "other",
+  title: "Running swarm",
+  status: "completed",
+  rawInput: { action: "add", name: "checker", task: "Check layout" },
+  rawOutput: { conversation_id: "worker" },
+} as const;
+const tool = {
+  sessionUpdate: "tool_call",
+  toolCallId: "worker:step-1",
+  title: "Check snapshots",
+  kind: "execute",
+  status: "in_progress",
+} as const;
+const finish = {
+  sessionUpdate: "tool_call_update",
+  toolCallId: tool.toolCallId,
+  status: "failed",
+} as const;
+
+function state(turn: Turn, child = "worker") {
+  const item = turn.items.find((item): item is Extract<ThreadItem, { type: "collabAgentToolCall" }> =>
+    item.type === "collabAgentToolCall" && item.id.endsWith(":swarm-roster"));
+  expect(item).toBeDefined();
+  return item!.agentsStates[child] as Record<string, unknown>;
+}
+
+test("launch receipt and individual tool outcomes never finish the worker", () => {
+  const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
+  turn.onUpdate(launch);
+  expect(state(turn.snapshot(true))).toMatchObject({
+    status: "pendingInit", memberStatus: "dispatched", nickname: "@checker", task: "Check layout",
+  });
+  turn.onUpdate(tool);
+  turn.onUpdate({ ...tool, toolCallId: "worker:step-2", title: "Build" });
+  turn.onUpdate(finish);
+  expect(state(turn.snapshot(true))).toMatchObject({ memberStatus: "running", activity: "Build" });
+  turn.onUpdate({ ...finish, toolCallId: "worker:step-2", status: "completed" });
+  expect(state(turn.snapshot(true))).toMatchObject({ memberStatus: "running", activityStatus: "completed" });
+  expect(turn.hasBackgroundWork()).toBe(true);
+});
+
+test("cold ACP replay does not reintroduce child commands to the parent", () => {
+  const [turn] = updatesToTurns("root", "/workspace", [launch, tool, finish]);
+  expect(turn!.items.some((item) => item.type === "commandExecution")).toBe(false);
+  expect(state(turn!)).toMatchObject({ activity: "Check snapshots", activityStatus: "failed", memberStatus: "unknown" });
+});
+
+test("a missing, invalid or self receiver is not a navigable member or an approval owner", () => {
+  const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
+  turn.onUpdate({
+    ...launch,
+    rawInput: { action: "add", tasks: [{ conversation_id: "requested", task: "Not confirmed" }] },
+    rawOutput: { conversation_ids: ["root", " ", "swarm-pending:false", "../invalid"] },
+  });
+  turn.onUpdate({ ...tool, toolCallId: "other:call", status: "completed" });
+  expect(turn.knownSwarmChildIds().size).toBe(0);
+  expect(turn.snapshot(true).items.map((item) => item.type)).toEqual(["dynamicToolCall", "commandExecution"]);
+});
+
+test("events preceding the add receipt stay off the parent and bind only on real identity", () => {
+  const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
+  turn.onUpdate({ ...launch, rawOutput: undefined, status: "in_progress" });
+  turn.onUpdate(tool);
+  expect(turn.knownSwarmChildIds().size).toBe(0);
+  expect(turn.snapshot(true).items.map((item) => item.type)).toEqual(["dynamicToolCall"]);
+  turn.onUpdate({ ...launch, sessionUpdate: "tool_call_update" });
+  expect(state(turn.snapshot(true))).toMatchObject({ memberStatus: "running", activity: "Check snapshots" });
+  expect(turn.snapshot(true).items.some((item) => item.type === "commandExecution")).toBe(false);
+});
+
+test("assignments use explicit IDs rather than array order and board claims need a known sender", () => {
+  const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
+  turn.onUpdate({
+    ...launch,
+    rawInput: {
+      action: "add", name: "any",
+      tasks: [
+        { conversation_id: "other", name: "review", task: "Inspect code" },
+        { conversation_id: "worker", name: "review", task: "Verify snapshots", role: "tester" },
+        { name: "nobody", task: "Not assigned" },
+      ],
+    },
+    rawOutput: { conversation_ids: ["worker", "other", "third", "worker"] },
+  });
+  expect(state(turn.snapshot(true))).toMatchObject({ nickname: "@review", task: "Verify snapshots", role: "tester" });
+  expect(state(turn.snapshot(true), "other").task).toBe("Inspect code");
+  expect(state(turn.snapshot(true), "third").task).toBeUndefined();
+  turn.onUpdate({
+    ...launch, toolCallId: "board", title: "Running read_board", kind: "read", rawInput: {},
+    rawOutput: {
+      selected_message_id: "answer",
+      messages: [
+        { id: "ignored", sender_conversation_id: "unknown", result: "No identity" },
+        { id: "answer", sender_conversation_id: "worker", result: "Layout reviewed" },
+        { id: "update", sender_conversation_id: "other", result: "No diff" },
+        { id: "note", text: "@review was selected" },
+      ],
+    },
+  });
+  expect(state(turn.snapshot(true))).toMatchObject({
+    result: "Layout reviewed", selected: true, resultSourceItemId: "root:turn:1:tool:board", memberStatus: "dispatched",
+  });
+  expect(state(turn.snapshot(true), "other").selected).toBeUndefined();
+  expect(turn.knownSwarmChildIds().size).toBe(3);
+});
+
+test("1000 repeated rosters do not grow a 100-member snapshot or remove the last member's requests", () => {
+  let emitted = 0;
+  const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => { emitted++; });
+  const rows = Array.from({ length: 100 }, (_, i) => ({
+    conversationId: "worker-" + i, name: "review", memberStatus: "running" as const,
+  }));
+  turn.registerKnownChildren(rows);
+  turn.noteMemberApproval("worker-99", "one", true);
+  turn.noteMemberApproval("worker-99", "two", true);
+  for (let i = 0; i < 1000; i++) turn.registerKnownChildren(rows);
+  expect(emitted).toBe(3);
+  turn.noteMemberApproval("worker-99", "one", false);
+  turn.noteMemberApproval("worker-99", "one", false);
+  const snapshot = turn.snapshot(true);
+  expect(emitted).toBe(4);
+  expect(snapshot.items).toHaveLength(1);
+  expect(state(snapshot, "worker-99").pendingApprovalCount).toBe(1);
+});
+
+test("member failure is sticky until a distinct dispatch, partial snapshots and late tools cannot reopen it", () => {
+  const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
+  turn.onUpdate(launch);
+  turn.onUpdate(tool);
+  turn.registerKnownChildren([{ conversationId: "worker", name: "checker", role: "tester", memberStatus: "failed" }]);
+  turn.registerKnownChildren([{ conversationId: "worker", name: "checker", memberStatus: "running" }]);
+  turn.onUpdate(finish);
+  turn.onUpdate(launch);
+  expect(state(turn.snapshot(true))).toMatchObject({ memberStatus: "failed", role: "tester" });
+  expect(turn.hasBackgroundWork()).toBe(false);
+  turn.onUpdate({ ...launch, toolCallId: "retry" });
+  expect(state(turn.snapshot(true))).toMatchObject({ memberStatus: "dispatched", dispatchItemId: "root:turn:1:tool:retry" });
+});
+
+test("a delayed roster can identify a worker without an ID in the dispatch response", () => {
+  const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
+  turn.onUpdate({ ...launch, rawOutput: undefined });
+  expect(turn.hasBackgroundWork()).toBe(true);
+  expect(turn.knownSwarmChildIds().size).toBe(0);
+  turn.onUpdate(tool);
+  turn.registerKnownChildren([{ conversationId: "worker", name: "from-roster", memberStatus: "running" }]);
+  expect(state(turn.snapshot(true))).toMatchObject({ nickname: "@from-roster", activity: "Check snapshots" });
+  turn.onUpdate(finish);
+  turn.registerKnownChildren([{ conversationId: "worker", name: "from-roster", memberStatus: "stopped" }]);
+  expect(turn.hasBackgroundWork()).toBe(false);
+  expect(state(turn.snapshot(true)).memberStatus).toBe("stopped");
+});

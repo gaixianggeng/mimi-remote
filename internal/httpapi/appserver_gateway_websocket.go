@@ -224,6 +224,9 @@ func copyWebSocketFrames(ctx context.Context, from *websocket.Conn, to *websocke
 				decision.releasePins(0)
 			}
 			policyErr := decision.policyErr
+			if policyErr.resetConnection {
+				return "ambiguous_server_request"
+			}
 			monitor.recordPolicyError("upstream_to_client", policy.runtimeID, payload, policyErr, policyDuration)
 			if policyErr.historyResponseBlocked {
 				monitor.recordHistoryResponseBlocked(len(payload), payload)

@@ -100,6 +100,7 @@ echo "==> iOS conversation regressions"
 # - ManagedConnectionEntitlementStoreTests、ManagedConnectionEntitlementAPIClientTests、
 #   ManagedConnectionStoreKitClientTests：订阅状态机、服务端授权契约和 StoreKit 适配。
 # - LocalizationTests：日常单次 XCTest 内覆盖双语资源和 App 内显式语言切换。
+# - SwarmMemberPresentationTests：agy /swarm 成员昵称、审批归属与五态判定（#1420）。
 # - RuntimeRouteRetentionTests：回前台重建 bundle 后会话仍走所属 Runtime，重新授权不为别的 Runtime 翻列表（#784）。
 # - LocalCompletionSupersededTests：本地完成标记只挡落后快照，电脑端开始的新一轮能恢复进行中并让发送排队（#805）。
 # - ForegroundRecoveryHistoryOrderingTests：回前台时当前会话的恢复历史与列表刷新并行，列表慢或失败不拖住它，
@@ -300,6 +301,21 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testFailedRunningMessageRetryReusesClientMessageID \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testRunningSendFailureNoRolloutFoundMarksLocalEchoFailedAndRetainsRetryPayload \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testApprovalDecisionSendsThroughCurrentWebSocket \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testParentApprovalCardsRespectControlFailuresAndIndependentRequests \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSwarmApprovalsKeepOriginalCoordinatorAndIndependentQueues \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSwarmMemberCannotFallThroughToAnUnrelatedRuntime \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testChildTicketRespondsOnceToOriginalRPCAndExpiresWithConnection \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testRelatedReadCannotSwapAnotherChildOrReopenAfterDismissal \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testReconnectedParentRequiresFreshOwnershipAndReissuesOneTicket \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testParentSeesPendingQuestionWithoutCopyingPrivateFormOrOverridingExecution \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSecondChildApprovalSurvivesPreviousResolutionAndSparseRefresh \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testBatchCatalogKeepsOrderAndTerminalStatusOnApprovalClear \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testContextStoreKeepsSubagentApprovalCopyOnParentCatalog \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testContextStorePrefersIncomingSubagentApprovalOverCachedCopy \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testDuplicateMemberUpdatesDoNotPublishAndOldHistoryCannotReopenTerminal \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testChildOwnedHistoryTurnsFiltersOnlyProvablyInheritedSubagentPrefix \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testWorkbenchNavigationPushesSubagentWhileKeepingParentSelected \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testClaudeToolRequestUserInputRegistersLookupKeysForSubmit \
   -only-testing:MimiRemoteTests/LockScreenApprovalTests \
   -only-testing:MimiRemoteTests/MessageNotificationTests \
   -only-testing:MimiRemoteTests/LockScreenApprovalRoutingTests \
@@ -392,6 +408,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementStoreTests \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementAPIClientTests \
   -only-testing:MimiRemoteTests/ManagedConnectionStoreKitClientTests \
+  -only-testing:MimiRemoteTests/SwarmMemberPresentationTests \
   -only-testing:MimiRemoteTests/LocalizationTests || test_status=$?
 
 if [[ "$test_status" -ne 0 && -d "$test_result_bundle" ]]; then
