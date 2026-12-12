@@ -279,7 +279,41 @@ extension TailcatExperimentRoutingTests {
         await sessions.mimiRelay.task?.value
 
         XCTAssertEqual(fixture.controller.relayServiceChoice(profileID: profileID), .tailcatDefault)
-        XCTAssertNotNil(sessions.mimiRelayNotice, "用户要能看到这次为什么没启用")
+        XCTAssertEqual(
+            sessions.mimiRelayNotice,
+            L10n.format("ui.relay_activation_failed", L10n.text("ui.pairing_onboarding_no_enabled_assistant"))
+        )
+    }
+
+    func testInvalidRelayActivationReceiptUsesRecoveryMessage() async throws {
+        URLProtocol.registerClass(ManagedUpgradeURLProtocol.self)
+        defer { URLProtocol.unregisterClass(ManagedUpgradeURLProtocol.self) }
+        // 依次模拟缺少必需字段和回执不属于本次启用。两者都不能把内部错误拼进提示。
+        for receipt in [#"{"state":"completed"}"#, #"{"id":"other","state":"pending"}"#] {
+            ManagedUpgradeURLProtocol.configure { request in
+                if request.request.url?.lastPathComponent == "rollback" {
+                    request.respond(body: #"{"state":"rolled_back"}"#)
+                } else {
+                    request.respond(body: receipt)
+                }
+            }
+            let fixture = try makeControllerFixture(startResults: [])
+            defer { fixture.defaults.removePersistentDomain(forName: fixture.suiteName) }
+            try await seedUpgradeProfile(fixture.store, endpoint: "http://localhost:9")
+            let sessions = SessionStore(
+                appStore: fixture.store, conversationStore: ConversationStore(), logStore: LogStore(),
+                tailcatExperimentController: fixture.controller
+            )
+
+            sessions.activateMimiRelay()
+            await sessions.mimiRelay.task?.value
+
+            XCTAssertEqual(
+                sessions.mimiRelayNotice,
+                L10n.format("ui.relay_activation_failed", L10n.text("ui.error_invalid_response"))
+            )
+            XCTAssertEqual(ManagedUpgradeURLProtocol.requests.last?.url?.lastPathComponent, "rollback")
+        }
     }
 
     func testTransportFailureRollbackUsesNewRequestForRetry() async throws {
