@@ -1531,6 +1531,7 @@ extension SessionStore {
         let reconnectSessionID = sessionID
             ?? connectedSessionID
             ?? (webSocketReconnectTask == nil ? nil : selectedSessionID)
+            ?? resumingTurnSessionID
             ?? appLifecycleSuspendedSessionID
         if let reconnectSessionID, sessionsByID[reconnectSessionID] != nil {
             networkSuspendedSessionID = reconnectSessionID

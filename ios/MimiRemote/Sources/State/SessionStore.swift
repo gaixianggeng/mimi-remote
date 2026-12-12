@@ -420,10 +420,18 @@ final class SessionStore: ObservableObject {
     let notificationNavigation = NotificationNavigationOwnership()
     var sessionCreationLoadingLease: SessionSelectionLease?
     var selectionGeneration: UInt64 = 0 {
-        didSet { clearSessionCreationLoading() }
+        didSet {
+            clearSessionCreationLoading()
+            preparedRecoverySocket = nil
+        }
     }
     @Published var asyncQuestionSubmissions: Set<AsyncQuestionSubmissionKey> = []
-    var webSocketConnectionGeneration = 0
+    var webSocketConnectionGeneration = 0 {
+        didSet {
+            preparedRecoverySocket = nil
+            if openingTimeline != nil { openingTimeline = nil }
+        }
+    }
     /// 单调递增的重连租约。attempt 会在 reset 后从 1 重新开始，不能单独作为异步任务身份。
     var webSocketReconnectGeneration: UInt64 = 0
     var webSocketReconnectTask: Task<Void, Never>?
@@ -431,7 +439,10 @@ final class SessionStore: ObservableObject {
     var lastAppliedNetworkPathSequence: UInt64 = 0
     var networkPathGeneration = 0
     /// 前台/网络恢复各自推进一次代次；同一代次对当前会话只做一次强制历史对账。
-    var recoveryHistoryGeneration: UInt64 = 0
+    var recoveryHistoryGeneration: UInt64 = 0 {
+        didSet { preparedRecoverySocket = nil }
+    }
+    var preparedRecoverySocket: (sessionID: SessionID, socket: any HistoryRecoverySocket)?
     var reconciledRecoveryGenerationBySessionID: [SessionID: UInt64] = [:]
     var recoveryHistorySucceededBySessionID: [SessionID: Bool] = [:]
     var networkSuspendedSessionID: SessionID?
@@ -477,6 +488,8 @@ final class SessionStore: ObservableObject {
     var historySnapshotSeqBySessionID: [SessionID: EventSequence] = [:]
     var historyReplayBoundaryBySessionID: [SessionID: HistoryReplayBoundary] = [:]
     var runtimeEventFlushTasks: [HostSessionLease: Task<Void, Never>] = [:]
+    var resumingTurnSelection: SessionSelectionLease?
+    @Published var openingTimeline: ConversationTimelineFrame?
     // flush 跨 await 时 MainActor 可以重入；单独记录真正持有消费权的 lease，避免后续批次并发落地。
     var runtimeEventDrainingLeases: Set<HostSessionLease> = []
     var foregroundActivityClearTasks: [SessionID: Task<Void, Never>] = [:]

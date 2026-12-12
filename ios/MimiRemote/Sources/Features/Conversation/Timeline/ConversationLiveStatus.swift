@@ -111,6 +111,9 @@ struct ConversationLiveStatus: Equatable {
             if message.role == .user {
                 break
             }
+            if message.turnLifecycle?.isTerminal == true { continue }
+            if let activeTurnID = session.activeTurnID, let turnID = message.turnID,
+               turnID != activeTurnID { continue }
             if message.role == .assistant, message.kind == .message, message.sendStatus == .sending {
                 return .replying
             }
