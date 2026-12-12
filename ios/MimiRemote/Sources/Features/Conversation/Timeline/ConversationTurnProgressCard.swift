@@ -68,7 +68,7 @@ struct ConversationTurnProgressCard: View {
             }
             if isExpanded, let team = presented.team { steps(team, team: true) }
             let visible = isExpanded
-                ? MemberWindow.visible(presented.members, limit: memberLimit, status: \.status)
+                ? MemberWindow.visible(presented.members, limit: memberLimit, status: \.displayStatus)
                 : presented.attention
             if !visible.isEmpty {
                 Divider()
@@ -98,7 +98,9 @@ struct ConversationTurnProgressCard: View {
 
     private func synchronize() {
         let revocable = presented.team != nil || presented.members.first?.relation.harnessMember == true
-        guard (revocable || (detailActive && !scrolling)), slot.content != presented else { return }
+        let syncChanged = slot.content.planNeedsSync != presented.planNeedsSync
+            || slot.content.counts[.awaitingSync] != presented.counts[.awaitingSync]
+        guard (revocable || syncChanged || (detailActive && !scrolling)), slot.content != presented else { return }
         willChangeLayout()
         presented = slot.content
     }
@@ -132,7 +134,9 @@ struct ConversationTurnProgressCard: View {
                         .font(themeStore.uiFont(.callout))
                         .foregroundStyle(tokens.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text([step.statusText, step.rawStatus, step.priorityText, owner].compactMap { $0 }.joined(separator: " · "))
+                    let status = !team && presented.planNeedsSync && step.status == "inProgress"
+                        ? L10n.format("ui.turn_progress_previous_status", step.statusText) : step.statusText
+                    Text([status, step.rawStatus, step.priorityText, owner].compactMap { $0 }.joined(separator: " · "))
                         .font(themeStore.uiFont(.caption))
                         .foregroundStyle(tokens.secondaryText)
                     if !step.dependencies.isEmpty {
@@ -163,6 +167,7 @@ struct ConversationTurnProgressCard: View {
     private func memberButton(_ member: TurnProgressContent.Member) -> some View {
         let relation = member.relation
         let name = presented.name(for: member)
+        let status = member.displayStatus
         return Button {
             guard canNavigate else { return }
             var selected = relation
@@ -170,10 +175,10 @@ struct ConversationTurnProgressCard: View {
             openMember(selected)
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Image(systemName: member.status.symbolName)
-                    .font(themeStore.uiFont(member.status == .running ? .caption2 : .callout))
+                Image(systemName: status.symbolName)
+                    .font(themeStore.uiFont(status == .running ? .caption2 : .callout))
                     .frame(width: 20)
-                    .foregroundStyle(member.status.color(tokens: tokens))
+                    .foregroundStyle(status.color(tokens: tokens))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(name)
@@ -192,7 +197,7 @@ struct ConversationTurnProgressCard: View {
                         if let activity = relation.statusMessage, activity != relation.assignment { detail(activity) }
                         if let result = relation.swarm?.result, result != relation.statusMessage { detail(result) }
                         if let time = member.updatedAt {
-                            Text(time, style: .time)
+                            Text(TurnProgressContent.lastUpdate(time))
                                 .font(themeStore.uiFont(.caption2))
                                 .foregroundStyle(tokens.tertiaryText)
                         }
@@ -223,13 +228,17 @@ struct ConversationTurnProgressCard: View {
 }
 
 extension TurnProgressContent {
+    static func lastUpdate(_ date: Date) -> String {
+        L10n.format("ui.turn_progress_last_update", date.formatted(date: .abbreviated, time: .shortened))
+    }
+
     var summary: String {
         var labels: [String] = []
         if !members.isEmpty {
             var details = [L10n.format("ui.turn_progress_loaded_members", members.count)]
             let order: [SubagentProductStatus] = [
                 .awaitingApproval, .awaitingInput, .failed, .running, .dispatched,
-                .preparing, .unconfirmed, .parked, .paused, .stopped, .cancelled, .unavailable,
+                .preparing, .awaitingSync, .unconfirmed, .parked, .paused, .stopped, .cancelled, .unavailable,
                 .unknown, .closed, .completed
             ]
             for status in order {
@@ -238,9 +247,12 @@ extension TurnProgressContent {
             labels.append(details.joined(separator: " · "))
         }
         if let plan {
-            labels.append(plan.isCompleteList
+            var details = [plan.isCompleteList
                 ? L10n.format("ui.turn_progress_completed_count", completedSteps, plan.steps.count)
-                : L10n.format("ui.turn_progress_known_steps", plan.steps.count))
+                : L10n.format("ui.turn_progress_known_steps", plan.steps.count)]
+            if planNeedsSync { details.append(L10n.text("ui.turn_progress_sync")) }
+            labels.append(details.joined(separator: " · "))
+            if planNeedsSync, let planUpdatedAt { labels.append(Self.lastUpdate(planUpdatedAt)) }
         }
         if let team {
             labels.append(L10n.format("ui.turn_progress_team_count", team.steps.count))
@@ -260,7 +272,12 @@ extension TurnProgressContent {
 extension TurnProgressContent.Member {
     var statusLabel: String {
         var labels: [String] = []
-        if status == .awaitingApproval {
+        if displayStatus == .awaitingSync {
+            labels.append(displayStatus.localizedText)
+            if status != .unknown {
+                labels.append(L10n.format("ui.turn_progress_previous_status", status.localizedText))
+            }
+        } else if status == .awaitingApproval {
             labels.append(approvals > 1 ? "\(status.localizedText) \(approvals)" : status.localizedText)
         }
         if inputCount > 0 {

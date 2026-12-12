@@ -122,9 +122,15 @@ struct TurnProgressContent: Equatable {
         var updatedAt: Date?
         var inputCount = 0
         var id: String { relation.id }
+
+        var displayStatus: SubagentProductStatus {
+            SubagentStatusPresentation.presentation(status, for: relation, approvals: approvals > 0, input: inputCount > 0)
+        }
     }
 
     var plan: TurnPlanSnapshot?
+    var planUpdatedAt: Date?
+    var planNeedsSync = false
     var members: [Member] = []
     var team: TurnPlanSnapshot?
 
@@ -143,13 +149,14 @@ struct TurnProgressContent: Equatable {
         for (index, member) in members.enumerated() {
             let name = names[index]
             labels[member.id] = grouped[name]?.count == 1 ? name : "\(name) #\(index + 1)"
-            if member.status == .awaitingApproval {
+            let status = member.displayStatus
+            if status == .awaitingApproval {
                 totals[.awaitingApproval, default: 0] += max(member.approvals, 1)
                 if member.inputCount > 0 { totals[.awaitingInput, default: 0] += member.inputCount }
             } else {
-                totals[member.status, default: 0] += max(member.inputCount, 1)
+                totals[status, default: 0] += max(member.inputCount, 1)
             }
-            if [.awaitingApproval, .awaitingInput, .failed].contains(member.status) { waiting.append(member) }
+            if [.awaitingApproval, .awaitingInput, .failed].contains(status) { waiting.append(member) }
         }
         counts = totals
         nameByID = labels
@@ -185,7 +192,8 @@ final class TurnProgressSlot: ObservableObject {
     private var latestMemberSequence: [SessionID: EventSequence] = [:]
 
     private func publish(_ value: TurnProgressContent) {
-        guard value.members != content.members || value.plan != content.plan || value.team != content.team else { return }
+        guard value.members != content.members || value.plan != content.plan || value.team != content.team
+                || value.planNeedsSync != content.planNeedsSync || value.planUpdatedAt != content.planUpdatedAt else { return }
         var indexed = value
         indexed.indexPresentation()
         content = indexed
@@ -196,6 +204,7 @@ final class TurnProgressSlot: ObservableObject {
         if restoresChecklist { receivedPlan = false }
         // Projector sequence numbers survive a transport replacement.
         var next = content
+        next.planNeedsSync = next.plan?.steps.contains { $0.status != "completed" } == true
         for index in next.members.indices {
             var row = next.members[index]
             row.relation.isHistory = true
@@ -230,7 +239,12 @@ final class TurnProgressSlot: ObservableObject {
             }
             lastPlanSequence = update.sequence ?? lastPlanSequence
             lastPlanRevision = update.revision ?? lastPlanRevision
-            next.plan = plan.steps.isEmpty ? nil : plan
+            let replacement = plan.steps.isEmpty ? nil : plan
+            if next.plan != replacement || next.planNeedsSync {
+                next.planUpdatedAt = replacement == nil ? nil : update.timestamp
+            }
+            next.plan = replacement
+            next.planNeedsSync = false
         }
         for var row in update.members {
             guard CodexSubagentItemProjection.validID(row.id) != nil,
@@ -250,8 +264,21 @@ final class TurnProgressSlot: ObservableObject {
             let value = member(row, current: interaction(row.id), timestamp: previous?.updatedAt)
             guard value != previous else { continue }
             var replacement = value
-            if !update.isHistory || replacement.updatedAt == nil {
+            if previous?.relation.executionID != row.executionID || previous?.relation.status != row.status
+                || previous?.relation.isHistory != row.isHistory {
+                replacement.updatedAt = update.timestamp
+            } else if !row.isHistory || previous?.updatedAt == nil {
                 replacement.updatedAt = update.timestamp ?? previous?.updatedAt
+            }
+            if let position, let previous, update.members.count == 1, update.plan == nil,
+               previous.displayStatus == replacement.displayStatus,
+               previous.approvals == replacement.approvals, previous.inputCount == replacement.inputCount,
+               previous.relation.displayName == replacement.relation.displayName,
+               ![.awaitingApproval, .awaitingInput, .failed].contains(replacement.displayStatus) {
+                // A single activity edit leaves every summary index and pinned row intact.
+                next.members[position] = replacement
+                content = next
+                return
             }
             if let position { next.members[position] = replacement }
             else {

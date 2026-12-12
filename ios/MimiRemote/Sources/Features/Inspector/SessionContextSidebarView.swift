@@ -507,12 +507,12 @@ struct SessionContextSidebarView: View {
     private func subagentRows(_ subagents: [SessionContextSubagent]) -> some View {
         let sessions = memberSessions
         let visible = MemberWindow.visible(subagents, limit: memberLimit) {
-            SubagentStatusPresentation.productStatus(for: $0, session: sessions[$0.id])
+            SubagentStatusPresentation.displayStatus(for: $0, session: sessions[$0.id])
         }
         let groups = Dictionary(grouping: subagents.indices, by: { subagents[$0].displayName })
         let numbers = Dictionary(uniqueKeysWithValues: subagents.enumerated().map { ($1.id, $0 + 1) })
         ForEach(visible) { subagent in
-            let status = SubagentStatusPresentation.productStatus(for: subagent, session: sessions[subagent.id])
+            let status = SubagentStatusPresentation.displayStatus(for: subagent, session: sessions[subagent.id])
             let label = groups[subagent.displayName]?.count == 1
                 ? subagent.displayName : "\(subagent.displayName) #\(numbers[subagent.id] ?? 1)"
             Button {

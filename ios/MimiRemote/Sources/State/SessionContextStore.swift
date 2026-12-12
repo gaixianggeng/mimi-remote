@@ -424,9 +424,8 @@ final class SessionContextStore: ObservableObject {
                 context.subagents[index].historyPosition = nil
                 changed = true
             }
-            if retiringConnection, !context.subagents[index].isHistory,
-               context.subagents[index].swarm != nil || context.subagents[index].claude != nil
-                || context.subagents[index].executionItemID != nil {
+            // Activity-only rows can have a confirmed child ID without a dispatch item.
+            if retiringConnection, !context.subagents[index].isHistory, !context.subagents[index].harnessMember {
                 context.subagents[index].isHistory = true
                 changed = true
             }
