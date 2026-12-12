@@ -6,6 +6,8 @@ final class SessionContextStore: ObservableObject {
     @Published private var contextsBySessionID: [ScopedSessionID: SessionContextSnapshot] = [:]
 
     let turnProgress = TurnProgressStore()
+    private var harnessLedgers: [ScopedSessionID: HarnessProgressLedger] = [:]
+    private var harnessDirectory: [ScopedSessionID: (workspace: String, running: [String: Bool])] = [:]
     private var historyOrdinals: [ScopedSessionID: Int] = [:]
     private var installations: [String: String] = [:]
     private var providers: [ScopedSessionID: String] = [:]
@@ -20,11 +22,14 @@ final class SessionContextStore: ObservableObject {
         guard activeProfileID != profileID else {
             return
         }
+        clearHarnessAccess()
         activeProfileID = profileID
     }
 
     func remove(profileID: String) {
         turnProgress.remove(profileID: profileID)
+        harnessLedgers = harnessLedgers.filter { $0.key.profileID != profileID }
+        harnessDirectory = harnessDirectory.filter { $0.key.profileID != profileID }
         installations[profileID] = nil
         historyOrdinals = historyOrdinals.filter { $0.key.profileID != profileID }
         providers = providers.filter { $0.key.profileID != profileID }
@@ -53,11 +58,19 @@ final class SessionContextStore: ObservableObject {
         if let provider = context.environment?.runtimeProvider, !provider.isEmpty {
             if let previous = providers[scopedSessionID], previous != provider {
                 turnProgress.remove(scope: scopedSessionID)
+                harnessLedgers[scopedSessionID] = nil
+                if provider != "deepseek" { harnessDirectory[scopedSessionID] = nil }
                 memberIndices[scopedSessionID] = nil
                 historyOrdinals[scopedSessionID] = nil
                 contextsBySessionID[scopedSessionID] = nil
             }
             providers[scopedSessionID] = provider
+        }
+        if !context.harnessFacts.isEmpty {
+            guard providers[scopedSessionID] == nil || providers[scopedSessionID] == "deepseek" else { return }
+            providers[scopedSessionID] = "deepseek"
+            applyHarness(context.harnessFacts, key: scopedSessionID)
+            return
         }
         next.progressChanges = []
         let merged = mergeContext(next, key: scopedSessionID)
@@ -81,6 +94,61 @@ final class SessionContextStore: ObservableObject {
         }
         contextsBySessionID[scopedSessionID] = merged
         attachSubagentsToParents(changes: next.subagents, merged: merged)
+    }
+
+    // Harness list returns one complete workspace. Do not union optimistic
+    // creations or stale rows retained for other session-list operations.
+    func replaceHarnessDirectory(_ sessions: [AgentSession], workspace: String) {
+        var roots = Set<String>()
+        var seen = Set<String>()
+        var ambiguous = Set<String>()
+        for row in sessions where row.runtimeProvider == "deepseek" {
+            if !seen.insert(row.id).inserted { ambiguous.insert(row.id) }
+            if !row.isSubagentThread && !row.dir.isEmpty { roots.insert(row.id) }
+        }
+        var children: [ScopedSessionID: [String: Bool]] = [:]
+        for row in sessions where row.runtimeProvider == "deepseek" && !row.dir.isEmpty {
+            guard let root = row.parentThreadID, roots.contains(root), root != row.id,
+                  !ambiguous.contains(row.id), !ambiguous.contains(root) else { continue }
+            children[scopedSessionID(for: root), default: [:]][row.id] = row.status == "running"
+        }
+        let old = harnessDirectory.compactMap { key, value in
+            key.profileID == activeProfileID && value.workspace == workspace ? key : nil
+        }
+        for key in Set(old).union(children.keys) {
+            let next = children[key] ?? [:]
+            guard harnessDirectory[key]?.running != next else { continue }
+            harnessDirectory[key] = next.isEmpty ? nil : (workspace, next)
+            if harnessLedgers[key] != nil { applyHarness([], key: key) }
+        }
+    }
+
+    func clearHarnessAccess(workspace: String? = nil, revoking ids: Set<SessionID>? = nil) {
+        for key in Array(harnessDirectory.keys) where key.profileID == activeProfileID {
+            guard let directory = harnessDirectory[key], workspace == nil || directory.workspace == workspace else { continue }
+            if let ids, !ids.contains(key.sessionID) {
+                let next = directory.running.filter { !ids.contains($0.key) }
+                if directory.running.count == next.count { continue }
+                harnessDirectory[key] = next.isEmpty ? nil : (directory.workspace, next)
+            } else {
+                harnessDirectory[key] = nil
+            }
+            if harnessLedgers[key] != nil { applyHarness([], key: key) }
+        }
+    }
+
+    private func applyHarness(_ facts: [HarnessProgressFact], key: ScopedSessionID) {
+        let ledger = harnessLedgers[key] ?? HarnessProgressLedger()
+        harnessLedgers[key] = ledger
+        ledger.updateDirectory(harnessDirectory[key]?.running ?? [:])
+        let changes = ledger.ingest(facts, parent: key.sessionID)
+        turnProgress.receive(changes, for: key, interactions: []) { _ in nil }
+        var context = contextsBySessionID[key] ?? SessionContextSnapshot(sessionID: key.sessionID)
+        guard context.subagents != ledger.rows || context.harnessTeam != ledger.team else { return }
+        context.subagents = ledger.rows
+        context.harnessTeam = ledger.team
+        memberIndices[key] = Dictionary(uniqueKeysWithValues: ledger.rows.enumerated().map { ($1.id, $0) })
+        contextsBySessionID[key] = context
     }
 
     func upsert(from session: AgentSession) {

@@ -1428,7 +1428,7 @@ extension SessionStore {
         }
         for (context, fallbackSessionID) in output.contextUpdates {
             reconcileSubagentDecisions(context.subagents)
-            contextStore.upsert(context, fallbackSessionID: fallbackSessionID)
+            applyLiveContext(context, fallbackSessionID: fallbackSessionID)
         }
         for (id, goal) in output.goalUpdates {
             if let goal {

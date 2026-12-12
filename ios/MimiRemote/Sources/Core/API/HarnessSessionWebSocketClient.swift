@@ -76,6 +76,8 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
 
     /// 本会话的原生 journal。`connect` 建立基线后非空。
     private(set) var journal: HarnessSessionJournal?
+    private var progressScan = HarnessProgressScan()
+    var reportProgress: ((SessionID, UInt64, [HarnessProgressFact]) -> Void)?
     /// assistant-stream 的结算 seq 与直播消息身份之间的唯一替换关系。
     private var settledAssistantMessageIDBySeq: [Int: MessageID] = [:]
     /// durable assistant 可能先于 end 到达；在 outcome.seq 明确前不能先造 h-seq 气泡。
@@ -244,17 +246,35 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         restoreCurrentTurn(from: fresh, coveredThrough: appliedDurableSequence)
         // 所有记录仍要对账：断线期间的 user 回显负责解锁，assistant/tool 负责身份与终态。
         // UI 只补已应用前沿之后的缺口；同一观察重连时保留前沿，不因 fresh journal 全量重播。
-        for event in fresh.orderedRecords {
+        progressScan = HarnessProgressScan()
+        var coveredFacts: [HarnessProgressFact] = []
+        func restore(_ facts: [HarnessProgressFact]) {
+            guard let onEvent, !facts.isEmpty else { return }
+            var context = SessionContextSnapshot(sessionID: sessionID)
+            context.harnessFacts = facts
+            onEvent(.sessionContext(context, .init(seq: nil, sessionID: sessionID, turnID: nil,
+                itemID: nil, messageID: nil, clientMessageID: nil, revision: nil, createdAt: nil)))
+        }
+        for raw in fresh.orderedRecords {
+            let event = progressScan.accept(raw)
             // 投影会同步调用 Store；它可能在回调中切页，剩余旧 snapshot 不能继续发布。
             guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
             let reconciliation = reconcile(event)
             publishAttemptRetirements(reconciliation.interruptedAttempts)
             if let seq = event.seq {
                 if appliedDurableSequence.map({ seq <= $0 }) == true {
+                    if let fact = HarnessProgressFact.event(
+                        event, parent: sessionID, turn: HarnessPresentationProjector.turnIdentity(from: event)
+                    ) { coveredFacts.append(fact) }
                     pendingAssistantDurableBySeq.removeValue(forKey: seq)
                     continue
                 }
                 if pendingAppliedEventCountsBySeq[seq] != nil { continue }
+            }
+            if !coveredFacts.isEmpty {
+                restore(coveredFacts)
+                coveredFacts.removeAll()
+                guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
             }
             if shouldDeferAssistantDurable(event, activeAttempt: fresh.activeAttempt), let seq = event.seq {
                 pendingAssistantDurableBySeq[seq] = event
@@ -263,6 +283,19 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
             if let seq = event.seq { pendingAssistantDurableBySeq.removeValue(forKey: seq) }
             publish(durableEvent: event, assistantMessageID: reconciliation.assistantMessageID)
         }
+        guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
+        progressScan.restoreActive(fresh.activeAttempt?.turn)
+        let baseline = HarnessProgressFact.baseline(snapshot, turn: progressScan.latest)
+        reportProgress?(sessionID, snapshotContextID, baseline)
+        // A legacy, never-started session includes an empty catalog by default.
+        // Deliver authoritative clears to an existing observation, not an empty first page.
+        let hasScope = progressScan.latest != nil || snapshot.hasMore == true || appliedDurableSequence != nil
+        let publishBaseline = baseline.filter { fact in
+            if case .catalogSnapshot(let rows) = fact.payload, rows.isEmpty { return hasScope }
+            return true
+        }
+        // Restoring projections must never acknowledge a journal entry on behalf of the Store.
+        restore(coveredFacts + publishBaseline)
         guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
         if let attempt = fresh.activeAttempt,
            let event = HarnessPresentationProjector.liveTextEvent(
@@ -531,6 +564,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         let isNew = current.apply(durableEvent: event)
         journal = current
         guard isNew else { return false }
+        let event = progressScan.accept(event)
         let reconciliation = reconcile(event)
         publishAttemptRetirements(reconciliation.interruptedAttempts)
         if let seq = event.seq, let appliedDurableSequence, seq <= appliedDurableSequence {
@@ -1036,7 +1070,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
     func acknowledgeAppliedEvent(_ event: AgentEvent) {
         let metadata: AgentEventMetadata
         switch event {
-        case .turnStarted(let value), .turnCompleted(let value),
+        case .turnStarted(let value), .turnCompleted(let value), .sessionContext(_, let value),
              .messageCompleted(_, let value), .processItemCompleted(_, _, let value):
             metadata = value
         default:

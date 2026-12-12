@@ -241,6 +241,40 @@ func TestHarnessNativeListWithCWDScopesResults(t *testing.T) {
 	}
 }
 
+func TestHarnessNativeListDropsConflictsBeforeFilteringByWorkspace(t *testing.T) {
+	spy := &harnessNativeSpy{}
+	router, authorized, unauthorized := harnessNativeFixture(t, spy)
+	appendRow := func(id, cwd, parent string) {
+		row := harnessNativeSession(id, cwd, 10, false)
+		row.ParentSessionID = parent
+		spy.sessions = append(spy.sessions, row)
+	}
+	appendRow("root", authorized, "")
+	appendRow("outside", authorized, "root")
+	appendRow("outside", unauthorized, "root")
+	appendRow("unknown", "", "root")
+	appendRow("unknown", authorized, "root")
+	appendRow("ambiguous", authorized, "root")
+	appendRow("ambiguous", authorized, "other")
+	appendRow("self", authorized, "self")
+	appendRow(" child ", authorized, "root")
+	appendRow("valid", authorized, "root")
+	recorder := callHarnessNativeRPC(t, router, `{"rpcId":"list","method":"session/list"}`, nil)
+	envelope := decodeHarnessNativeEnvelope(t, recorder)
+	var value harnessNativeListValue
+	if err := json.Unmarshal(envelope.Result.Value, &value); err != nil {
+		t.Fatal(err)
+	}
+	if len(value.Items) != 2 {
+		t.Fatalf("expected exactly parent and authorized child, got %d", len(value.Items))
+	}
+	for _, item := range value.Items {
+		if item.SessionID != "root" && item.SessionID != "valid" {
+			t.Fatal("conflicting entry survived directory filtering")
+		}
+	}
+}
+
 func TestHarnessNativeListPreservesSubagentIdentity(t *testing.T) {
 	spy := &harnessNativeSpy{}
 	router, authorized, _ := harnessNativeFixture(t, spy)

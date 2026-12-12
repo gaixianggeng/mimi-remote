@@ -88,6 +88,8 @@ struct TurnProgressUpdate: Hashable {
     var timestamp: Date?
     var isHistory = false
     var isSupplementalPlan = false
+    var harnessReplacement = false
+    var team: TurnPlanSnapshot?
     // Buffered native events keep the shared projector clock but cannot
     // make a previously finished turn active when revisiting a session.
     var detached = false
@@ -124,6 +126,7 @@ struct TurnProgressContent: Equatable {
 
     var plan: TurnPlanSnapshot?
     var members: [Member] = []
+    var team: TurnPlanSnapshot?
 
     private(set) var nameByID: [String: String] = [:]
     private(set) var counts: [SubagentProductStatus: Int] = [:]
@@ -157,10 +160,13 @@ struct TurnProgressContent: Equatable {
             if step.status == "completed" { completedSteps += 1 }
             if let id = step.taskID { titles[id] = titles[id] == nil ? step.title : "#\(id)" }
         }
+        for step in team?.steps ?? [] {
+            if let id = step.taskID { titles[id] = step.title }
+        }
         taskTitles = titles
     }
 
-    var isEmpty: Bool { plan == nil && members.isEmpty }
+    var isEmpty: Bool { plan == nil && team == nil && members.isEmpty }
     var defaultExpanded: Bool { members.count < SubagentStatusPresentation.collapseThreshold }
 }
 
@@ -179,7 +185,7 @@ final class TurnProgressSlot: ObservableObject {
     private var latestMemberSequence: [SessionID: EventSequence] = [:]
 
     private func publish(_ value: TurnProgressContent) {
-        guard value.members != content.members || value.plan != content.plan else { return }
+        guard value.members != content.members || value.plan != content.plan || value.team != content.team else { return }
         var indexed = value
         indexed.indexPresentation()
         content = indexed
@@ -207,6 +213,13 @@ final class TurnProgressSlot: ObservableObject {
         interaction: (String) -> SessionContextSubagent?
     ) {
         var next = content
+        if update.harnessReplacement {
+            next.team = update.team
+            next.members = update.members.map { member($0, current: nil, timestamp: nil) }
+            memberIndex = Dictionary(uniqueKeysWithValues: next.members.enumerated().map { ($1.id, $0) })
+            publish(next)
+            return
+        }
         if let plan = update.plan, acceptsPlan(update) {
             receivedPlan = true
             if !update.isHistory { acceptsRestoredPlan = false }
@@ -362,7 +375,8 @@ final class TurnProgressStore {
             }
             let slot = slots[scope]?[turn] ?? TurnProgressSlot()
             let wasEmpty = slot.content.isEmpty
-            for member in change.members where member.parentThreadID == scope.sessionID && member.id != scope.sessionID {
+            // Native Harness interactions are scoped to the root channel. No child RPC owners.
+            for member in change.members where !change.harnessReplacement && member.parentThreadID == scope.sessionID && member.id != scope.sessionID {
                 let candidate = Owner(turn: turn, history: change.isHistory, position: member.historyPosition, sequence: change.sequence)
                 let previous = owners[scope]?[member.id]
                 guard previous?.accepts(candidate) != false else { continue }

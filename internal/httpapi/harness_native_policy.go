@@ -449,8 +449,27 @@ func (r *Router) harnessNativeVisibleSessions(
 	if err != nil {
 		return nil, err
 	}
+	// A conflict must be detected before filtering by workspace. Otherwise the
+	// surviving duplicate could establish a false parent or member identity.
+	type identity struct {
+		cwd, parent string
+		child       bool
+	}
+	seen := make(map[string]identity, len(sessions))
+	conflicts := make(map[string]bool)
+	for _, session := range sessions {
+		key := identity{session.CWD, session.ParentSessionID, harnessNativeIsSubagent(session)}
+		if prior, ok := seen[session.SessionID]; ok && prior != key {
+			conflicts[session.SessionID] = true
+		}
+		seen[session.SessionID] = key
+	}
 	visible := make([]harnessclient.SessionSummary, 0, len(sessions))
 	for _, session := range sessions {
+		if conflicts[session.SessionID] || session.SessionID == "" || session.SessionID == session.ParentSessionID ||
+			strings.TrimSpace(session.SessionID) != session.SessionID || strings.TrimSpace(session.ParentSessionID) != session.ParentSessionID {
+			continue
+		}
 		if strings.TrimSpace(session.CWD) == "" {
 			// 没有 cwd 的会话无法证明属于授权工作区，fail closed。
 			continue

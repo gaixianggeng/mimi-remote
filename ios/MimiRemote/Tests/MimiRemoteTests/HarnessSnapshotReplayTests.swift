@@ -578,6 +578,153 @@ final class HarnessSnapshotReplayTests: XCTestCase {
         XCTAssertEqual(after.address, before.address, "容量够用时追加片段不应重新分配并复制前缀")
     }
 
+    // Synthetic examples derived from the upstream protocol. No account is used.
+    private func todos(_ seq: Int, titles: [String]) -> HarnessDurableEvent {
+        .init(type: "todo/write", seq: seq, time: nil, data: .object([
+            "todos": .array(titles.map { .object(["status": .string("in_progress"), "content": .string($0)]) })
+        ]))
+    }
+
+    func testHarnessProgressUsesTheOriginalTurnAndAcknowledgesAfterApplication() async throws {
+        let start = turnEvent(type: "turn/start", seq: 6, turn: 3)
+        let user = messageEvent(type: "user/message", seq: 7, text: "Scope")
+        let plan = todos(8, titles: ["A", "B"])
+        let opening = snapshot(cursor: 8, events: [plan, user, start])
+        var events: [AgentEvent] = []
+        var acknowledged: [Int] = []
+        let client = makeClient(
+            snapshot: opening, coveredSequence: { _ in 7 },
+            reportCoveredSequence: { _, value in acknowledged.append(value) },
+            reconcile: { _, _ in .init() }
+        )
+        client.onEvent = { events.append($0) }
+        client.connect(sessionID: sessionID, replayBufferedEvents: false)
+        defer { client.disconnect() }
+        await waitFor { client.journal?.hasOpenedSnapshot == true }
+        let event = try XCTUnwrap(events.first { if case .sessionContext = $0 { return true }; return false })
+        guard case .sessionContext(let context, let metadata) = event else { return XCTFail("missing context") }
+        XCTAssertEqual(metadata.turnID, "h-turn-3")
+        XCTAssertTrue(acknowledged.isEmpty)
+        client.acknowledgeAppliedEvent(event)
+        XCTAssertEqual(acknowledged, [8])
+        XCTAssertFalse(client.apply(durableEvent: plan))
+        let store = SessionContextStore()
+        store.activate(profileID: "host")
+        let key = ScopedSessionID(profileID: "host", sessionID: sessionID)
+        store.upsert(context, fallbackSessionID: nil)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: key, turn: "h-turn-3"))
+        XCTAssertEqual(slot.content.plan?.steps.map(\.status), ["inProgress", "inProgress"])
+        let history = HarnessHistoryProjection.messages(from: [start, user, plan], sessionID: sessionID)
+        XCTAssertEqual(history.map(\.turnID), ["h-turn-3"])
+        XCTAssertTrue(client.apply(durableEvent: turnEvent(type: "turn/end", seq: 9, turn: 3)))
+        XCTAssertTrue(client.apply(durableEvent: turnEvent(type: "turn/start", seq: 10, turn: 4)))
+        XCTAssertTrue(client.apply(durableEvent: todos(11, titles: ["C"])))
+        for case .sessionContext(let delta, _) in events { store.upsert(delta, fallbackSessionID: nil) }
+        XCTAssertEqual(slot.content.plan?.steps.count, 2)
+        XCTAssertEqual(store.turnProgress.slot(for: key, turn: "h-turn-4")?.content.plan?.steps.first?.title, "C")
+        XCTAssertTrue(client.apply(durableEvent: todos(12, titles: [])))
+        for case .sessionContext(let delta, _) in events.reversed() { store.upsert(delta, fallbackSessionID: nil) }
+        XCTAssertNil(store.turnProgress.slot(for: key, turn: "h-turn-4")?.content.plan)
+        XCTAssertTrue(HarnessPresentationProjector.project(durableEvent: plan, sessionID: sessionID).isEmpty)
+    }
+
+    func testProjectionOnlyOpeningRestoresWithoutClaimingJournalAck() async throws {
+        let start = turnEvent(type: "turn/start", seq: 1, turn: 5)
+        let base = snapshot(cursor: 8, events: [start])
+        let opening = HarnessSnapshot(type: base.type, header: base.header, cursor: 8,
+            records: base.records, hasMore: true, projections: .object([
+                "asOfSeq": .number(8), "values": .object(["todos": todos(5, titles: ["sample"]).data!["todos"]!])
+            ]), assistantStream: base.assistantStream)
+        var events: [AgentEvent] = []
+        var acknowledged: [Int] = []
+        let client = makeClient(
+            snapshot: opening, coveredSequence: { _ in nil },
+            reportCoveredSequence: { _, seq in acknowledged.append(seq) }, reconcile: { _, _ in .init() }
+        )
+        client.onEvent = { events.append($0) }
+        client.connect(sessionID: sessionID, replayBufferedEvents: false)
+        defer { client.disconnect() }
+        await waitFor { client.journal?.hasOpenedSnapshot == true }
+        for event in events { client.acknowledgeAppliedEvent(event) }
+        XCTAssertEqual(acknowledged, [1])
+        let facts = events.compactMap { event -> HarnessProgressFact? in
+            if case .sessionContext(let context, _) = event { return context.harnessFacts.first }
+            return nil
+        }
+        XCTAssertEqual(facts.first?.seq, 8)
+        XCTAssertEqual(facts.first?.turn, "h-turn-5")
+    }
+
+    func testOpeningWithStartOutsideWindowUsesAttemptOnlyForCurrentFacts() async throws {
+        let attempt = HarnessActiveAttempt(attemptId: "active", startedAfterSeq: 8, turn: 3,
+                                          step: 1, nextIndex: 0, stream: [])
+        let base = snapshot(cursor: 9, events: [todos(6, titles: ["no anchor"])],
+                            assistantStream: .init(revision: 1, activeAttempt: attempt))
+        let opening = HarnessSnapshot(type: base.type, header: base.header, cursor: 9, records: base.records,
+            hasMore: true, projections: .object([
+                "asOfSeq": .number(9), "values": .object(["todos": todos(9, titles: ["latest"]).data!["todos"]!])
+            ]), assistantStream: base.assistantStream)
+        var rows: [HarnessProgressFact] = []
+        let client = makeClient(snapshot: opening, coveredSequence: { _ in nil },
+            reportCoveredSequence: { _, _ in }, reconcile: { _, _ in .init() })
+        client.onEvent = { if case .sessionContext(let context, _) = $0 { rows += context.harnessFacts } }
+        client.connect(sessionID: sessionID, replayBufferedEvents: false)
+        defer { client.disconnect() }
+        await waitFor { client.journal?.hasOpenedSnapshot == true }
+        XCTAssertTrue(client.apply(durableEvent: todos(10, titles: ["next"])))
+        XCTAssertEqual(rows.map(\.seq), [9, 10])
+        XCTAssertEqual(rows.map(\.turn), ["h-turn-3", "h-turn-3"])
+    }
+
+    func testOlderDirectoryCannotGrantConflictingIdentity() throws {
+        func row(_ id: String, _ parent: String, _ cwd: String) -> HarnessJSONValue {
+            .object(["sessionId": .string(id), "parentSessionId": .string(parent), "cwd": .string(cwd)])
+        }
+        let items: [HarnessJSONValue] = [
+            row("worker", "root", "/workspace"), row("worker", "different", "/workspace"),
+            row("elsewhere", "root", "/a"), row("elsewhere", "root", "/b"),
+            row("valid", "root", "/a"), row("valid", "root", "/a")
+        ]
+        let page = try HarnessSessionDirectoryDecoding.sessionsPage(from: .object(["items": .array(items)]),
+                                                                     runtimeProvider: "deepseek", workspace: nil)
+        XCTAssertEqual(page.sessions.map(\.id), ["valid"])
+    }
+
+    func testHistoryPageCarriesDurableTaskFactsWithoutExposingSettlementText() async throws {
+        let rpc = FakeHarnessRPCTransport()
+        let stream = FakeHarnessStreamTransport()
+        func row(_ type: String, _ seq: Int, _ data: HarnessJSONValue) -> HarnessJSONValue {
+            .object(["type": .string("event"), "event": .object([
+                "type": .string(type), "seq": .number(Double(seq)), "data": data
+            ])])
+        }
+        let board: HarnessJSONValue = .object([
+            "version": .number(2), "teamId": .string(sessionID),
+            "task": .object(["revision": .number(1), "id": .string("task-a"), "subject": .string("scope"),
+                             "status": .string("pending"), "blockedBy": .array([])])
+        ])
+        let settlement: HarnessJSONValue = .object([
+            "source": .object(["kind": .string("subagent-settled"), "senderSessionId": .string("child"),
+                               "stopReason": .string("aborted")]),
+            "content": .array([.object(["type": .string("text"), "text": .string("child-only")])])
+        ])
+        let records = [
+            row("turn/start", 3, .object(["turn": .number(2)])),
+            messageRecordValue(type: "assistant/message", seq: 4, text: "anchor"),
+            row("todo/write", 5, todos(5, titles: ["scope"]).data!),
+            row("team/task", 6, board), row("user/message", 7, settlement)
+        ]
+        rpc.handler = { _ in .success(.object(["hasMore": .bool(false), "records": .array(records.reversed())])) }
+        let api = HarnessSessionAPIClient(endpoint: "http://localhost", token: "fixture", rpc: rpc, stream: stream)
+        let page = try await loadLatestPage(api: api, stream: stream, snapshotCursor: 8)
+        XCTAssertEqual(page.messages.map(\.content), ["anchor"])
+        XCTAssertEqual(page.messages.first?.turnID, "h-turn-2")
+        XCTAssertEqual(page.snapshotSeq, 7)
+        let progress = try XCTUnwrap(page.context)
+        XCTAssertEqual(progress.harnessFacts.map(\.seq), [5, 6, 7])
+        XCTAssertEqual(progress.harnessFacts.last?.payload, .settlement("child", "cancelled"))
+    }
+
     private func makeClient(
         snapshot: HarnessSnapshot,
         coveredSequence: @escaping @MainActor (SessionID) -> Int?,

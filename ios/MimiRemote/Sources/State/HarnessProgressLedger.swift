@@ -1,0 +1,189 @@
+import Foundation
+
+/// Only compare journal sequence numbers within one root. Directory rows are
+/// authorization and current activity observations, not journal revisions.
+@MainActor
+final class HarnessProgressLedger {
+    typealias Fact = HarnessProgressFact
+
+    private struct Member {
+        var child: Fact.Child
+        var seq: Int
+        var turn: TurnID?
+    }
+
+    private struct Settlement {
+        var seq: Int
+        var status: String
+    }
+
+    private var catalog: [String: Member] = [:]
+    private var catalogThrough = -1
+    private var settlements: [String: Settlement] = [:]
+    private var authorized: [String: Bool] = [:]
+    private var lastSequence = -1
+    private var settlementFloor: [String: Int] = [:]
+    private var stepsThrough: [TurnID: Int] = [:]
+    private var tasks: [String: Fact.Task] = [:]
+    private var order: [String] = []
+    private var teamThrough = -1
+    private var teamTurn: TurnID?
+    private var frozen = false
+    private var renderedTurns = Set<TurnID>()
+    private(set) var rows: [SessionContextSubagent] = []
+    private(set) var team: TurnPlanSnapshot?
+    private var rendered = false
+
+    func updateDirectory(_ new: [String: Bool]) {
+        guard new != authorized else { return }
+        for (id, running) in new where running && authorized[id] != true {
+            // A continuable child can run again without a new catalog record.
+            settlementFloor[id] = lastSequence
+            settlements[id] = nil
+        }
+        for id in authorized.keys where new[id] == nil {
+            settlementFloor[id] = lastSequence
+            settlements[id] = nil
+            catalog[id] = nil
+        }
+        authorized = new
+        rendered = false
+    }
+
+    func ingest(_ facts: [Fact], parent: SessionID) -> [TurnProgressUpdate] {
+        var plans: [TurnID: TurnPlanSnapshot] = [:]
+        for fact in facts {
+            lastSequence = max(lastSequence, fact.seq)
+            switch fact.payload {
+            case .checklist(let plan):
+                guard let turn = fact.turn, fact.seq > (stepsThrough[turn] ?? -1) else { continue }
+                stepsThrough[turn] = fact.seq
+                plans[turn] = plan
+            case .teamChange(let task):
+                guard fact.seq > teamThrough, !frozen else { continue }
+                teamThrough = fact.seq
+                teamTurn = fact.turn ?? teamTurn
+                rendered = false
+                let prior = tasks[task.id]
+                guard prior?.status != "deleted", task.revision == (prior?.revision ?? 0) + 1,
+                      task.status != "deleted" || prior != nil else { frozen = true; continue }
+                tasks[task.id] = task
+                guard validGraph(tasks) else {
+                    tasks[task.id] = prior
+                    frozen = true
+                    continue
+                }
+                if prior == nil { order.append(task.id) }
+            case .teamSnapshot(let list, let failed):
+                guard fact.seq >= teamThrough else { continue }
+                var next: [String: Fact.Task] = [:]
+                for task in list where task.status != "deleted" { next[task.id] = task }
+                guard next.count == list.count, validGraph(next) else { continue }
+                teamThrough = fact.seq
+                teamTurn = fact.turn ?? teamTurn
+                frozen = failed
+                tasks = next
+                order = list.map(\.id)
+                rendered = false
+            case .catalog(let child):
+                guard child.id != parent else { continue }
+                if fact.seq <= catalogThrough {
+                    // An older page may prove the original turn, never membership.
+                    if var member = catalog[child.id], member.child.created == child.created,
+                       member.turn == nil, let turn = fact.turn, member.child.local && child.local {
+                        member.turn = turn
+                        member.seq = fact.seq
+                        catalog[child.id] = member
+                        rendered = false
+                    }
+                    continue
+                }
+                guard fact.seq > (catalog[child.id]?.seq ?? -1) else { continue }
+                catalog[child.id] = Member(child: child, seq: fact.seq, turn: fact.turn)
+                if let settlement = settlements[child.id], settlement.seq <= fact.seq { settlements[child.id] = nil }
+                rendered = false
+            case .catalogSnapshot(let children):
+                guard fact.seq >= catalogThrough else { continue }
+                catalogThrough = fact.seq
+                var next = catalog.filter { $0.value.seq > fact.seq }
+                for child in children where child.id != parent && next[child.id] == nil {
+                    if var previous = catalog[child.id], previous.child.created == child.created {
+                        previous.child = child
+                        next[child.id] = previous
+                    } else {
+                        if catalog[child.id] != nil { settlements[child.id] = nil }
+                        next[child.id] = Member(child: child, seq: -1, turn: nil)
+                    }
+                }
+                catalog = next
+                rendered = false
+            case .settlement(let id, let status):
+                guard fact.seq > (settlementFloor[id] ?? -1),
+                      fact.seq > (settlements[id]?.seq ?? -1), fact.seq > (catalog[id]?.seq ?? -1) else { continue }
+                settlements[id] = Settlement(seq: fact.seq, status: status)
+                rendered = false
+            }
+        }
+
+        var changes = plans.map { TurnProgressUpdate(turnID: $0.key, plan: $0.value, isHistory: true) }
+        guard !rendered else { return changes }
+        rendered = true
+        var byTurn: [TurnID: [SessionContextSubagent]] = [:]
+        var labels: [String: String] = [:]
+        rows = []
+        for id in catalog.keys.sorted() {
+            guard let member = catalog[id], member.child.local, let running = authorized[id] else { continue }
+            let status = running ? "running" : settlements[id]?.status ?? "unknown"
+            var row = SessionContextSubagent(id: id, parentThreadID: parent, nickname: member.child.label,
+                                            status: status, canAcceptDirectInput: false)
+            row.harnessMember = true
+            row.isHistory = true
+            rows.append(row)
+            labels[id] = row.displayName
+            if let turn = member.turn { byTurn[turn, default: []].append(row) }
+        }
+        let teamSteps = order.compactMap { id -> TurnPlanSnapshot.Step? in
+            guard let task = tasks[id], task.status != "deleted" else { return nil }
+            let owner = task.owner.flatMap { labels[$0] != nil ? $0 : nil }
+            return .init(title: task.title, status: task.status == "in_progress" ? "inProgress" : task.status,
+                         taskID: id, memberID: owner, ownerLabel: owner.flatMap { labels[$0] },
+                         dependencies: task.dependencies)
+        }
+        team = teamSteps.isEmpty && !frozen ? nil : TurnPlanSnapshot(
+            steps: teamSteps, explanation: frozen ? L10n.text("ui.turn_progress_team_stale") : nil,
+            isCompleteList: !frozen
+        )
+
+        var turns = Set(byTurn.keys)
+        if team != nil, let teamTurn { turns.insert(teamTurn) }
+        for turn in turns.union(renderedTurns) {
+            changes.append(TurnProgressUpdate(turnID: turn, members: byTurn[turn] ?? [],
+                isHistory: true, harnessReplacement: true, team: turn == teamTurn ? team : nil))
+        }
+        renderedTurns = turns
+        return changes
+    }
+
+    // Validate dependency existence and acyclicity without recursive traversal.
+    private func validGraph(_ tasks: [String: Fact.Task]) -> Bool {
+        var remaining: [String: Int] = [:]
+        var waiting: [String: [String]] = [:]
+        var queue: [String] = []
+        for task in tasks.values where task.status != "deleted" {
+            if task.dependencies.isEmpty { queue.append(task.id) }
+            remaining[task.id] = task.dependencies.count
+            for id in task.dependencies {
+                guard let dependency = tasks[id], dependency.status != "deleted" else { return false }
+                waiting[id, default: []].append(task.id)
+            }
+        }
+        while let id = queue.popLast() {
+            remaining.removeValue(forKey: id)
+            for dependent in waiting[id] ?? [] {
+                remaining[dependent, default: 0] -= 1
+                if remaining[dependent] == 0 { queue.append(dependent) }
+            }
+        }
+        return remaining.isEmpty
+    }
+}
