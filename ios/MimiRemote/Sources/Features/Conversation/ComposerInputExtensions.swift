@@ -1656,8 +1656,30 @@ extension ComposerView {
             default:
                 break
             }
+        } else if case AgentAPIError.server(_, let serverMessage) = error,
+                  let readable = Self.readableVoiceTranscriptionServerMessage(serverMessage) {
+            message = readable
+        } else {
+            // 协议包装、HTTP 状态和解码细节只留给诊断；输入框复用统一的错误分类文案。
+            message = UserFacingError(error).message
         }
         return L10n.format("ui.speech_transcription_failed", message)
+    }
+
+    nonisolated static func readableVoiceTranscriptionServerMessage(_ rawMessage: String) -> String? {
+        let message = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if message == "Codex 在 Mimi 中已关闭，语音转写不可用" {
+            return L10n.text("ui.voice_transcription_codex_disabled")
+        }
+        if message.hasPrefix("未找到 Codex 登录态，") {
+            return L10n.text("ui.voice_transcription_codex_login_missing")
+        }
+        // 电脑端的登录指引是中文，按已知原因提供当前语言的操作提示，避免把普通上游错误也当作登录失败。
+        if message.hasPrefix("Codex 登录态已过期，") || message.hasPrefix("Codex 登录态已失效，")
+            || message.hasPrefix("Codex 登录态缺少 access_token，") || message.hasPrefix("当前 Codex 不是 ChatGPT 登录模式，") {
+            return L10n.text("ui.voice_transcription_codex_sign_in")
+        }
+        return nil
     }
 
     nonisolated static func isRetryableVoiceTranscriptionError(_ error: Error) -> Bool {

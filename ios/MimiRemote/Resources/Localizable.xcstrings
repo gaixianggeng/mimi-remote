@@ -27980,6 +27980,23 @@
         }
       }
     },
+    "ui.photo_picker_select_again": {
+      "comment": "Recovery advice after the image reading failure prefix in the composer.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select the image again or try another one."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请重新选择图片，或换一张再试。"
+          }
+        }
+      }
+    },
     "ui.picture_loading": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -48480,6 +48497,23 @@
         }
       }
     },
+    "ui.voice_transcription_codex_disabled": {
+      "comment": "Shown when Codex is turned off on the paired computer and cannot transcribe voice input.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex is turned off in Mimi, so voice transcription is unavailable."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 在 Mimi 中已关闭，语音转写不可用"
+          }
+        }
+      }
+    },
     "ui.voice_transcription_failed_please_try_again_later": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -48493,6 +48527,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "语音转写失败，请稍后重试"
+          }
+        }
+      }
+    },
+    "ui.voice_transcription_codex_login_missing": {
+      "comment": "Shown when voice transcription cannot find the Codex sign-in on the paired computer. The computer may provide either a terminal command or another sign-in route.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex is not signed in. Follow the Codex sign-in instructions on your computer, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到 Codex 登录态，请按电脑上的 Codex 登录指引完成登录后重试"
+          }
+        }
+      }
+    },
+    "ui.voice_transcription_codex_sign_in": {
+      "comment": "Recovery when the computer needs a new ChatGPT sign-in for Codex voice transcription.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in to Codex with ChatGPT on your computer, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在电脑上使用 ChatGPT 账号重新登录 Codex 后重试。"
           }
         }
       }

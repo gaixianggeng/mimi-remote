@@ -28,6 +28,7 @@ class SimplifiedChineseSnapshotTestCase: XCTestCase {
     private var hadStoredAppLanguage = false
     private var previousAppLanguageRawValue: String?
     private var didOverrideAppLanguage = false
+    private var previousTimeZone: (defaultZone: TimeZone, processOverride: String?)?
 
     private var snapshotHostWindow: UIWindow?
 
@@ -61,6 +62,17 @@ class SimplifiedChineseSnapshotTestCase: XCTestCase {
     override func tearDownWithError() throws {
         snapshotHostWindow?.isHidden = true
         snapshotHostWindow = nil
+        if let previousTimeZone {
+            if let processOverride = previousTimeZone.processOverride {
+                setenv("TZ", processOverride, 1)
+            } else {
+                unsetenv("TZ")
+            }
+            tzset()
+            CFTimeZoneResetSystem()
+            NSTimeZone.default = previousTimeZone.defaultZone
+            self.previousTimeZone = nil
+        }
         if didOverrideAppLanguage {
             let defaults = UserDefaults.standard
             if hadStoredAppLanguage {
@@ -72,17 +84,23 @@ class SimplifiedChineseSnapshotTestCase: XCTestCase {
         }
         try super.tearDownWithError()
     }
+
+    /// 已有会话快照按东八区录制。固定进程时区，让托管机的时间标签与基线一致。
+    func pinSnapshotTimeZoneToShanghai() {
+        previousTimeZone = (.current, getenv("TZ").map { String(cString: $0) })
+        setenv("TZ", "Asia/Shanghai", 1)
+        tzset()
+        if let zone = CFTimeZoneCreateWithName(nil, "Asia/Shanghai" as CFString, true) {
+            CFTimeZoneSetDefault(zone)
+        }
+        NSTimeZone.default = TimeZone(identifier: "Asia/Shanghai")!
+        XCTAssertEqual(TimeZone.current.identifier, "Asia/Shanghai")
+    }
 }
 
 @MainActor
 final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
-    // 快照只验证布局和样式。绝对时间 1782879660 在 Asia/Shanghai 是 07/01 12:21，
-    // 在 UTC 是 07/01 04:21。旧基线按东八区写入；GitHub 托管机是 UTC，时差只占
-    // 不到 2% 像素，所以 main 上这组测试仍能过。整图重录会把 UTC 写进基线，
-    // 这里把进程时区固定回上海，重录和以后的比对都得到 12:21。
     private let snapshotMessageDate = Date(timeIntervalSince1970: 1_782_879_660)
-    private var previousTimeZone: TimeZone?
-    private var didPinSnapshotTimeZone = false
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -92,30 +110,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             UIDevice.current.userInterfaceIdiom == .pad,
             "Snapshot 基线按 iPad 设备录制，iPhone 目标跳过这组视觉基线。"
         )
-        previousTimeZone = .current
-        setenv("TZ", "Asia/Shanghai", 1)
-        tzset()
-        if let zone = CFTimeZoneCreateWithName(nil, "Asia/Shanghai" as CFString, true) {
-            CFTimeZoneSetDefault(zone)
-        }
-        NSTimeZone.default = TimeZone(identifier: "Asia/Shanghai")!
-        didPinSnapshotTimeZone = true
-        XCTAssertEqual(
-            TimeZone.current.identifier,
-            "Asia/Shanghai",
-            "会话快照必须把进程时区固定在东八区，否则 1782879660 会显示成 04:21。"
-        )
-    }
-
-    override func tearDownWithError() throws {
-        if didPinSnapshotTimeZone, let previousTimeZone {
-            unsetenv("TZ")
-            tzset()
-            CFTimeZoneResetSystem()
-            NSTimeZone.default = previousTimeZone
-            didPinSnapshotTimeZone = false
-        }
-        try super.tearDownWithError()
+        pinSnapshotTimeZoneToShanghai()
     }
 
     // 路径条要在深路径下仍然只占一行高度，并从绝对路径的左侧开始展示。
@@ -781,7 +776,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
     }
 
-    func testEmptyConversationShowsCurrentDirectoryAcrossAppearances() {
+    func testEmptyConversationShowsCurrentDirectoryAcrossAppearances() async throws {
         assertSnapshot(
             of: makeEmptyConversation(
                 workspacePath: "/Users/demo/Projects/Clients/2026/Mimi Remote/codex-ipad-agent",
@@ -797,19 +792,16 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             named: "iphone-long-path-light"
         )
 
-        assertSnapshot(
+        try await assertStabilizedConversationSnapshot(
             of: makeEmptyConversation(
                 workspacePath: "/Users/demo/code/codex-ipad-agent",
                 colorScheme: .dark,
                 width: 1024,
                 height: 768
             ),
-            as: .image(
-                precision: 0.98,
-                layout: .fixed(width: 1024, height: 768),
-                traits: UITraitCollection(displayScale: 2)
-            ),
-            named: "ipad-dark"
+            size: CGSize(width: 1024, height: 768),
+            named: "ipad-dark",
+            warmUpRenderer: true
         )
     }
 
