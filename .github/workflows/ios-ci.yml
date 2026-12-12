@@ -444,8 +444,7 @@ jobs:
           go-version-file: experiments/tailcat/go.mod
           cache-dependency-path: experiments/tailcat/go.sum
 
-      # 所有签名材料都在后续 step 才注入；这里先锁定官方仓库当前 main
-      # 的同一个 immutable commit，手工从其他分支触发会 fail closed。
+      # 签名前确认 checkout 仍是本次运行已验证的提交，且仍可从官方 main 到达。
       - name: Trust gate before App Store signing
         shell: bash
         env:
@@ -461,16 +460,13 @@ jobs:
           [[ "$CANDIDATE_SOURCE_REF" =~ ^[0-9a-f]{40}$ ]] \
             || { echo "iOS TestFlight source_ref 必须是 40 位 commit SHA。" >&2; exit 1; }
           head_sha="$(git rev-parse HEAD)"
+          [[ "$head_sha" == "$GITHUB_SHA" && "$GITHUB_SHA" == "$CANDIDATE_SOURCE_REF" ]] \
+            || { echo "iOS TestFlight checkout 和 source_ref 必须与事件提交一致。" >&2; exit 1; }
           git fetch --no-tags origin \
             +refs/heads/main:refs/remotes/origin/main
           main_sha="$(git rev-parse refs/remotes/origin/main)"
-          [[ "$head_sha" == "$GITHUB_SHA" &&
-            "$GITHUB_SHA" == "$CANDIDATE_SOURCE_REF" &&
-            "$main_sha" == "$CANDIDATE_SOURCE_REF" ]] \
-            || {
-              echo "iOS TestFlight source 不是当前 origin/main：head=$head_sha event=$GITHUB_SHA source=$CANDIDATE_SOURCE_REF main=$main_sha" >&2
-              exit 1
-            }
+          git merge-base --is-ancestor "$CANDIDATE_SOURCE_REF" "$main_sha" \
+            || { echo "iOS TestFlight source 不在当前 origin/main 历史中。" >&2; exit 1; }
 
       - name: Select exact stable Xcode
         shell: bash

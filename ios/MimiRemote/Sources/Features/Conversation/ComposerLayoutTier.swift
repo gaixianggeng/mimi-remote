@@ -7,7 +7,7 @@ import SwiftUI
 enum ComposerLayoutTier: Int, Comparable, CaseIterable {
     /// 所有 iPhone 竖屏、iPad 1/3 分屏与侧拉：无上下文行，权限进「选项」，Skill 进「+」。
     case narrow
-    /// iPhone 横屏、大 iPad 1/2 分屏：有上下文行，工具栏纯图标，模型带名称。
+    /// iPhone 横屏、大 iPad 1/2 分屏：上下文按内容决定是否独立成行，投递只显示图标。
     case medium
     /// iPad 全屏、iPad mini 竖屏与 2/3 分屏：投递方式带文字、模型显示完整名称。
     case wide
@@ -93,11 +93,12 @@ extension ConversationLayout {
     static let mediumComposerFixedToolbarWidth: CGFloat = 24 + 44 + 47 + 6 + 30 + 46 + 94 + 44
     static let mediumComposerInlineDeliveryWidth: CGFloat = 50
 
-    /// 模型名的最大宽度：窄档按宽度分级；中档按剩余宽度算，上限 160、下限 48；宽档 220。
+    /// 模型名的最大宽度：窄档按宽度分级；中档按剩余宽度算，默认上限 160、下限 48；宽档 220。
     static func composerModelTitleMaxWidth(
         tier: ComposerLayoutTier,
         availableWidth: CGFloat?,
-        showsInlineDelivery: Bool = false
+        showsInlineDelivery: Bool = false,
+        fontScale: Double = 1
     ) -> CGFloat {
         switch tier {
         case .narrow:
@@ -105,9 +106,70 @@ extension ConversationLayout {
         case .medium:
             guard let availableWidth else { return 120 }
             let fixed = mediumComposerFixedToolbarWidth + (showsInlineDelivery ? mediumComposerInlineDeliveryWidth : 0)
-            return min(160, max(48, (availableWidth - fixed).rounded(.down)))
+            // mini 的默认字号为 1.1 倍。空间有余时保留完整名称，窄窗仍优先让给操作键。
+            let preferredLimit = min(220, 160 * max(1, CGFloat(fontScale)))
+            return min(preferredLimit, max(48, (availableWidth - fixed).rounded(.down)))
         case .wide:
             return 220
         }
+    }
+}
+
+/// 只有一份编辑器、菜单与浮窗锚点。按控件的真实宽度重排，避免在切换语言、
+/// 分屏、接收运行态更新时，用另一棵输入树替换正在组词的 UITextView。
+struct ExpandedComposerLayout: Layout {
+    private let gap = ConversationMetrics.composerSpacing
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? ComposerLayoutTier.wideMinimumWidth
+        let frames = frames(width: width, subviews: subviews)
+        return CGSize(width: width, height: frames.map(\.maxY).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, frame) in zip(subviews, frames(width: bounds.width, subviews: subviews)) {
+            view.place(
+                at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(frame.size)
+            )
+        }
+    }
+
+    private func frames(width: CGFloat, subviews: Subviews) -> [CGRect] {
+        // 与 expandedComposerFields 的五个稳定分组一一对应。可选按钮收在各自的栈内。
+        let collapse = subviews[1].sizeThatFits(.unspecified)
+        let actions = subviews[4].sizeThatFits(.unspecified)
+        let leading = subviews[2].sizeThatFits(
+            ProposedViewSize(width: max(0, width - actions.width - gap), height: nil)
+        )
+        let context = subviews[3].sizeThatFits(.unspecified)
+        let separate = context.width > 0 && leading.width + context.width + actions.width + 4 * gap > width
+        let firstRowWidth = max(0, width - collapse.width - (collapse.width > 0 ? gap : 0))
+        let headerHeight = separate ? max(context.height, collapse.height) : 0
+        let editorTop = separate ? headerHeight + gap : 0
+        let editorWidth = separate ? width : firstRowWidth
+        let editor = subviews[0].sizeThatFits(ProposedViewSize(width: editorWidth, height: nil))
+        let toolsTop = editorTop + max(editor.height, separate ? 0 : collapse.height) + gap
+        // 极窄的浮动窗口下，固定操作的命中区比整行还宽。动作另起一行，不能覆盖模型入口。
+        let wrapActions = leading.width + gap + actions.width > width
+        let toolsHeight = wrapActions ? leading.height : max(leading.height, actions.height, separate ? 0 : context.height)
+        let actionFrame = wrapActions
+            ? CGRect(x: width - actions.width, y: toolsTop + toolsHeight + gap, width: actions.width, height: actions.height)
+            : toolbarFrame(actions, x: width - actions.width)
+
+        func toolbarFrame(_ size: CGSize, x: CGFloat) -> CGRect {
+            CGRect(x: x, y: toolsTop + (toolsHeight - size.height) / 2, width: size.width, height: size.height)
+        }
+
+        return [
+            CGRect(x: 0, y: editorTop, width: editorWidth, height: editor.height),
+            CGRect(x: width - collapse.width, y: 0, width: collapse.width, height: collapse.height),
+            toolbarFrame(leading, x: 0),
+            separate
+                ? CGRect(x: 0, y: 0, width: min(context.width, firstRowWidth), height: headerHeight)
+                : toolbarFrame(context, x: leading.width + gap),
+            actionFrame
+        ]
     }
 }

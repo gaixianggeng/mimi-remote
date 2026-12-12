@@ -208,6 +208,26 @@ run_capabilities_json_tests() {
     | bash "$ROOT_DIR/scripts/check-macos-installer.sh" --verify-capabilities-json claude 0.3.0 >"$log_file" 2>&1 \
     || fail "Go SimpleFold 字段匹配不一致：$(<"$log_file")"
 
+  local kind runtime minimum
+  for kind in agy claude; do
+    runtime=agy
+    if [[ "$kind" == claude ]]; then
+      runtime=claudeCode
+    fi
+    for minimum in 'v09223372036854775807.9223372036854775807.9223372036854775807' '0.0.0000000000000000000001'; do
+      printf '{"version":"0.1.0","methods":["turn/start"],"%s":{"minimumVersion":"%s"}}' "$runtime" "$minimum" \
+        | bash "$ROOT_DIR/scripts/check-macos-installer.sh" --verify-capabilities-json "$kind" 0.1.0 >"$log_file" 2>&1 \
+        || fail "可比较的 ${runtime}.minimumVersion 被误拒：$(<"$log_file")"
+    done
+    for minimum in '9223372036854775808.0.0' '1.09223372036854775808.0' 'v1.2.9223372036854775808' '1.2.10000000000000000000'; do
+      if printf '{"version":"0.1.0","methods":["turn/start"],"%s":{"minimumVersion":"%s"}}' "$runtime" "$minimum" \
+        | bash "$ROOT_DIR/scripts/check-macos-installer.sh" --verify-capabilities-json "$kind" 0.1.0 >"$log_file" 2>&1; then
+        fail "放行了超出 agentd 范围的 ${runtime}.minimumVersion（${minimum}）。"
+      fi
+      grep -Fq "${runtime}.minimumVersion 的数字段超出" "$log_file" || fail "未指出最低版本越界：$(<"$log_file")"
+    done
+  done
+
   local replacement_methods
   for replacement_methods in '[]' '["initialize"]'; do
     if printf '{"version":"0.1.0","methods":["turn/start"],"Methods":%s,"agy":{"minimumVersion":"1.5.0"}}' "$replacement_methods" \
@@ -571,6 +591,40 @@ run_fixed_entry_path_tests() {
   assert_fast_entries_reject "$linked_app" '固定入口的父目录'
 }
 
+run_literal_identifier_tests() {
+  local app="$TEMP_DIR/LiteralIdentifier.app"
+  local helper="$app/Contents/Resources/helper-signed"
+  local identifier='org.example.with\slash'
+
+  run_logged "复制单行 identifier 测试 App" ditto "$1" "$app"
+  run_logged "签入含反斜杠的单行 identifier" \
+    codesign --force --sign - --identifier "$identifier" --options runtime --timestamp=none "$helper"
+  run_logged "重封含反斜杠 identifier 的 App" codesign --force --sign - --options runtime --timestamp=none "$app"
+  run_logged "检查反斜杠签名样例完整性" codesign --verify --deep --strict "$app"
+  run_logged "checker 接受合法单行 identifier" \
+    bash "$ROOT_DIR/scripts/check-macos-installer.sh" --verify-app-macho-signatures "$app"
+  run_logged "builder 接受合法单行 identifier" \
+    bash "$ROOT_DIR/scripts/build-macos-installer.sh" --verify-only --snapshot "$app"
+
+  # 相同首行后追加换行，防止按文本首行比较时误放行。
+  run_logged "签入含反斜杠的多行 identifier" \
+    codesign --force --sign - --identifier "$identifier"$'\nextra' --options runtime --timestamp=none "$helper"
+  run_logged "重封多行标识符样例" codesign --force --sign - --options runtime --timestamp=none "$app"
+  run_logged "检查多行签名样例完整性" codesign --verify --deep --strict "$app"
+  assert_fast_entries_reject "$app" 'helper-signed（'
+
+  # 两个切片分别签入不同标识符，逐切片读取必须准确，跨切片比较仍须拒绝。
+  local arch
+  for arch in arm64 x86_64; do
+    run_logged "拆出 $arch 切片" lipo "$helper" -thin "$arch" -output "$TEMP_DIR/literal-$arch"
+    run_logged "为 $arch 签入独立标识符" codesign --force --sign - \
+      --identifier "$identifier.$arch" --options runtime --timestamp=none "$TEMP_DIR/literal-$arch"
+  done
+  run_logged "合并标识符不同的切片" lipo -create "$TEMP_DIR/literal-arm64" "$TEMP_DIR/literal-x86_64" -output "$helper"
+  run_logged "重封切片标识符不同的 App" codesign --force --sign - --options runtime --timestamp=none "$app"
+  assert_fast_entries_reject "$app" "切片（$identifier."
+}
+
 run_multiline_signing_tests() {
   local valid_app="$1" sample="$2"
   local app="$TEMP_DIR/MultilineIdentifier.app"
@@ -911,6 +965,7 @@ run_macos_codesign_tests() {
   baseline_summary="$(cat "$test_log")"
   bash "$ROOT_DIR/scripts/build-macos-installer.sh" --verify-only --snapshot "$app_dir" >"$test_log" 2>&1 \
     || fail "合法签名的测试 App 未通过 builder 封包前校验：$(<"$test_log")"
+  run_literal_identifier_tests "$app_dir"
   run_multiline_signing_tests "$app_dir" "$sample_universal"
 
   # 2. P2-4：目录符号链接指向 .app 与真实路径等价（并抗 CDPATH 污染）。
@@ -1740,7 +1795,13 @@ XCODE_STUB
   grep -Eq 'not signed at all|DMG 镜像' "$test_log" \
     || fail "未签名 DMG 在 --require-developer-id 下的报错不准确：$(<"$test_log")"
 
-  run_logged "给测试 DMG 签入 ad-hoc 签名" codesign --force --sign - "$dmg_unsigned_path"
+  run_logged "给测试 DMG 签入 ad-hoc 签名" \
+    codesign --force --sign - --identifier 'org.example.dmg\slash' "$dmg_unsigned_path"
+  (
+    source "$ROOT_DIR/scripts/macos-installer-signing.sh"
+    dmg_details="$(read_codesign_details "$dmg_unsigned_path" "测试 DMG")"
+    verify_codesign_identifier "$dmg_unsigned_path" "测试 DMG" "$dmg_details" "" >/dev/null
+  )
   : > "$requirement_log"
   if PATH="$fake_bin_dir:$PATH" TEST_REAL_DEVELOPER_ID_REQUIREMENT=1 TEST_REQUIREMENT_LOG="$requirement_log" \
     bash "$ROOT_DIR/scripts/check-macos-installer.sh" --require-developer-id "$dmg_unsigned_path" >"$test_log" 2>&1; then

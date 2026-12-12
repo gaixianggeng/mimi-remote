@@ -1184,11 +1184,106 @@ func conversationTimelineIsStabilizing(in rootView: UIView) -> Bool {
     return isViewEffectivelyVisible(marker, within: rootView)
 }
 
+enum SnapshotTestEnvironment {
+    static let requiredSimulatorName = "iPad Pro 13-inch (M5)"
+
+    static func requireFixedSimulator() throws {
+        let actualName = ProcessInfo.processInfo.environment["SIMULATOR_DEVICE_NAME"]
+            ?? UIDevice.current.name
+        guard actualName == requiredSimulatorName else {
+            throw NSError(
+                domain: "MimiRemoteSnapshotEnvironment",
+                code: 1,
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "视觉快照必须在 \(requiredSimulatorName) 运行；当前目标是 \(actualName)。"
+                ]
+            )
+        }
+    }
+}
+
+@MainActor
+class SimplifiedChineseSnapshotTestCase: XCTestCase {
+    private var hadStoredAppLanguage = false
+    private var previousAppLanguageRawValue: String?
+    private var didOverrideAppLanguage = false
+    private var previousTimeZone: (defaultZone: TimeZone, processOverride: String?)?
+
+    private var snapshotHostWindow: UIWindow?
+
+    override func setUp() async throws {
+        try await super.setUp()
+        // 纯快照测试有时先于 SwiftUI 的根窗口启动；为已连接的 Scene 提供绘图宿主。
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(5)
+        while UIApplication.shared.connectedScenes.isEmpty && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        if scenes.contains(where: { $0.windows.contains(where: \.isKeyWindow) }) { return }
+        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive } ?? scenes.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        snapshotHostWindow = window
+    }
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        try SnapshotTestEnvironment.requireFixedSimulator()
+        let defaults = UserDefaults.standard
+        hadStoredAppLanguage = defaults.object(forKey: AppLanguage.preferenceKey) != nil
+        previousAppLanguageRawValue = defaults.string(forKey: AppLanguage.preferenceKey)
+        defaults.set(AppLanguage.simplifiedChinese.rawValue, forKey: AppLanguage.preferenceKey)
+        didOverrideAppLanguage = true
+    }
+
+    override func tearDownWithError() throws {
+        snapshotHostWindow?.isHidden = true
+        snapshotHostWindow = nil
+        if let previousTimeZone {
+            if let processOverride = previousTimeZone.processOverride {
+                setenv("TZ", processOverride, 1)
+            } else {
+                unsetenv("TZ")
+            }
+            tzset()
+            CFTimeZoneResetSystem()
+            NSTimeZone.default = previousTimeZone.defaultZone
+            self.previousTimeZone = nil
+        }
+        if didOverrideAppLanguage {
+            let defaults = UserDefaults.standard
+            if hadStoredAppLanguage {
+                defaults.set(previousAppLanguageRawValue, forKey: AppLanguage.preferenceKey)
+            } else {
+                defaults.removeObject(forKey: AppLanguage.preferenceKey)
+            }
+            didOverrideAppLanguage = false
+        }
+        try super.tearDownWithError()
+    }
+
+    /// 已有会话快照按东八区录制。固定进程时区，让托管机的时间标签与基线一致。
+    func pinSnapshotTimeZoneToShanghai() {
+        previousTimeZone = (.current, getenv("TZ").map { String(cString: $0) })
+        setenv("TZ", "Asia/Shanghai", 1)
+        tzset()
+        if let zone = CFTimeZoneCreateWithName(nil, "Asia/Shanghai" as CFString, true) {
+            CFTimeZoneSetDefault(zone)
+        }
+        NSTimeZone.default = TimeZone(identifier: "Asia/Shanghai")!
+        XCTAssertEqual(TimeZone.current.identifier, "Asia/Shanghai")
+    }
+}
+
 @MainActor
 func assertStabilizedConversationSnapshot<Content: View>(
     of view: Content,
     size: CGSize,
     precision: Float = 0.98,
+    scheme: ColorScheme = .light,
     contrast: UIAccessibilityContrast? = nil,
     named: String? = nil,
     warmUpRenderer: Bool = false,
@@ -1202,11 +1297,25 @@ func assertStabilizedConversationSnapshot<Content: View>(
     let windowScene = try XCTUnwrap(
         UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
     )
+    // 小于设备的窗口可能折射边界外的内容。隔开测试宿主，只让真实玻璃
+    // 采样固定背景和当前会话，不改变被测窗口尺寸、画面边缘或比较精度。
+    let previousKeyWindow = windowScene.keyWindow
+    let backdrop = UIWindow(windowScene: windowScene)
+    backdrop.frame = windowScene.coordinateSpace.bounds
+    backdrop.overrideUserInterfaceStyle = scheme == .dark ? .dark : .light
+    backdrop.rootViewController = UIViewController()
+    backdrop.rootViewController?.view.backgroundColor = .systemBackground
+    backdrop.isHidden = false
     let window = UIWindow(windowScene: windowScene)
+    window.overrideUserInterfaceStyle = backdrop.overrideUserInterfaceStyle
     window.frame = CGRect(origin: .zero, size: size)
     window.rootViewController = host
     window.makeKeyAndVisible()
-    defer { window.isHidden = true }
+    defer {
+        window.isHidden = true
+        backdrop.isHidden = true
+        previousKeyWindow?.makeKey()
+    }
 
     host.view.frame = window.bounds
     host.view.setNeedsLayout()

@@ -299,6 +299,49 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         XCTAssertEqual(unchanged.revision, switched.revision)
     }
 
+    func testAdjacentMessageTimestampsUseOneCaptionPerMinute() {
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let messages: [ConversationTimelineItem] = [
+            .message(ConversationMessage(role: .user, content: "提问", createdAt: time)),
+            .message(ConversationMessage(role: .assistant, content: "回复", createdAt: time.addingTimeInterval(2))),
+            .message(ConversationMessage(role: .user, content: "追问", createdAt: time.addingTimeInterval(3))),
+            .message(ConversationMessage(role: .assistant, content: "第二条", createdAt: time.addingTimeInterval(60)))
+        ]
+        func repeats(_ index: Int, hasSeparator: Bool = false) -> Bool {
+            ConversationTimestampSeparatorPolicy.repeatsCaption(
+                at: index, in: messages, hasSeparator: hasSeparator, calendar: Calendar(identifier: .gregorian)
+            )
+        }
+        XCTAssertFalse(repeats(0))
+        XCTAssertTrue(repeats(1))
+        XCTAssertTrue(repeats(2))
+        XCTAssertFalse(repeats(3))
+        XCTAssertTrue(repeats(3, hasSeparator: true))
+    }
+
+    func testShortStreamingReplyKeepsTheSameTimestampLayoutAtCompletion() {
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let user = ConversationMessage(role: .user, content: "问题", createdAt: time)
+        var reply = ConversationMessage(
+            role: .assistant, content: "回答", createdAt: time.addingTimeInterval(1), sendStatus: .sending
+        )
+        func repeats(_ message: ConversationMessage) -> Bool {
+            ConversationTimestampSeparatorPolicy.repeatsCaption(
+                at: 1, in: [.message(user), .message(message)], hasSeparator: false, calendar: .current
+            )
+        }
+        XCTAssertTrue(repeats(reply))
+        reply.sendStatus = .confirmed
+        XCTAssertTrue(repeats(reply))
+        reply.sendStatus = .sending
+        reply.updatedAt = time.addingTimeInterval(61)
+        XCTAssertFalse(repeats(reply))
+        reply.updatedAt = nil
+        reply.isTimestampFallback = true
+        XCTAssertFalse(repeats(reply))
+        XCTAssertFalse(repeats(ConversationMessage(role: .user, content: "追加", createdAt: time, sendStatus: .sending)))
+    }
+
     func testTimestampSeparatorAppearsAcrossDayAndLongGapOnly() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!

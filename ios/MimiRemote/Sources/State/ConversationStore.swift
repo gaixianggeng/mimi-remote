@@ -297,7 +297,8 @@ final class ConversationStore: ObservableObject {
     func replaceHistorySnapshot(
         _ history: [CodexHistoryMessage],
         sessionID: String,
-        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:]
+        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
+        resumesStreamingItems: Bool = false
     ) {
         let scopedSessionID = scopedSessionID(for: sessionID)
         _ = flushPendingAssistantDelta(sessionID: sessionID)
@@ -326,7 +327,8 @@ final class ConversationStore: ObservableObject {
             converted,
             with: messagesByScopedSessionID[scopedSessionID] ?? [],
             sessionID: sessionID,
-            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems
+            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
+            resumesStreamingItems: resumesStreamingItems
         )
         recordTurnLifecycles(from: snapshot, sessionID: sessionID)
         if let current = messagesByScopedSessionID[scopedSessionID], areMessagesEquivalent(current, snapshot) {
@@ -1175,7 +1177,7 @@ final class ConversationStore: ObservableObject {
     }
 
     @discardableResult
-    private func flushPendingAssistantDelta(sessionID: String) -> Bool {
+    func flushPendingAssistantDelta(sessionID: String) -> Bool {
         flushPendingAssistantDelta(scopedSessionID: scopedSessionID(for: sessionID))
     }
 
@@ -1643,7 +1645,8 @@ final class ConversationStore: ObservableObject {
         with local: [ConversationMessage],
         sessionID: String,
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
-        snapshotOrdering: ConversationTimelineReducer.SnapshotOrdering = .authoritative
+        snapshotOrdering: ConversationTimelineReducer.SnapshotOrdering = .authoritative,
+        resumesStreamingItems: Bool = false
     ) -> [ConversationMessage] {
 #if DEBUG
         historyMergeInvocationCountForTesting += 1
@@ -1652,7 +1655,8 @@ final class ConversationStore: ObservableObject {
             snapshot: history,
             current: local,
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
-            snapshotOrdering: snapshotOrdering
+            snapshotOrdering: snapshotOrdering,
+            resumesStreamingItems: resumesStreamingItems
         )
         for (stableID, uuid) in result.stableIDAliases {
             messageUUIDByStableMessageID[stableCacheKey(stableID: stableID, sessionID: sessionID)] = uuid

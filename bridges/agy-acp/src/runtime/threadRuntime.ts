@@ -12,6 +12,7 @@ import type {
   AcpSessionUpdate,
 } from "../acp/types.ts";
 import { updatesToTurns } from "../agy/history.ts";
+import { registerOrigins, type CursorOrigins } from "../agy/cursorOrigins.ts";
 import type { PersistedToolMapping } from "../agy/overlay.ts";
 import { isAgySuspension } from "../agy/suspension.ts";
 import { setTimeout as wait } from "node:timers/promises";
@@ -115,6 +116,7 @@ export interface RuntimeHost {
       startedAtMs?: number;
     },
   ): Promise<{ turnId: string; attemptId: string }>;
+  projectReplay?(threadId: string, nativeTurns: Turn[]): { turns: Turn[]; origins: CursorOrigins };
   existingTurnCount?(threadId: string, cwd: string, appDataDirName?: string): Promise<number>;
   existingTurnInfo?(threadId: string, cwd: string, appDataDirName?: string): Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }>;
   recordTurnClientId?(turnId: string, clientId: string): void;
@@ -175,6 +177,9 @@ export class ThreadRuntime {
   private readonly pendingApprovals = new Map<string, PendingApprovalState>();
   private approvalRequestSeq = 0;
   private historyTurns: Turn[] | undefined;
+  private liveOrigins: CursorOrigins = new Map();
+  // ACP 回放中的原生数量加随后成功的回合，不受合成失败项或终态回填影响。
+  private historyNativeCount = 0;
   private availableCommands: AcpAvailableCommand[] | undefined;
   readonly createdAt: number;
   updatedAt: number;
@@ -231,10 +236,13 @@ export class ThreadRuntime {
   liveHistoryTurns(): Turn[] | undefined {
     if (!this.historyTurns) return undefined;
     if (this.currentTurn) {
-      return [...this.historyTurns, this.currentTurn.snapshot(true)];
+      const turns = [...this.historyTurns, this.currentTurn.snapshot(true)];
+      registerOrigins(turns, this.liveOrigins);
+      return turns;
     }
     // 已落盘的会话在空闲时优先走磁盘/transcript 读取，避免桌面端或终端追加的新消息被旧内存快照遮蔽。
     if (this.persisted) return undefined;
+    registerOrigins(this.historyTurns, this.liveOrigins);
     return this.historyTurns;
   }
 
@@ -296,8 +304,12 @@ export class ThreadRuntime {
       if (client !== this.client) {
         this.detachSessionHandlers();
         const { result, updates } = await client.sessionLoadWithReplay(this.threadId, this.cwd);
+        const nativeTurns = updatesToTurns(this.threadId, this.cwd, updates, false, roster?.members);
+        const projected = this.host.projectReplay?.(this.threadId, nativeTurns);
         this.attachClient(client, this.threadId);
-        this.historyTurns = updatesToTurns(this.threadId, this.cwd, updates, false, roster?.members);
+        this.historyTurns = projected?.turns ?? nativeTurns;
+        this.liveOrigins = projected?.origins ?? new Map();
+        this.historyNativeCount = nativeTurns.length;
         this.recordSessionMeta(result, false);
       }
 
@@ -337,8 +349,7 @@ export class ThreadRuntime {
             maxTurnOrdinal: 0,
           }
         : { nativeTurnCount: 0, maxTurnOrdinal: 0 };
-      const historyCompletedCount = this.historyTurns?.filter((t) => t.status === "completed").length ?? 0;
-      const persistedBefore = Math.max(historyCompletedCount, diskInfo.nativeTurnCount);
+      const persistedBefore = Math.max(this.historyNativeCount, diskInfo.nativeTurnCount);
       const nextTurnIndex = Math.max(this.historyTurns?.length ?? 0, diskInfo.nativeTurnCount, diskInfo.maxTurnOrdinal) + 1;
       const startedAtMs = Date.now();
       const clientId = req.clientUserMessageId?.trim() ? req.clientUserMessageId : undefined;
@@ -371,6 +382,7 @@ export class ThreadRuntime {
       const turnGeneration = ++this.turnGeneration;
       this.currentTurn = turn;
       this.currentAttempt = attemptMeta;
+      this.liveOrigins.set(turnId, { attempt: attemptMeta.attemptId });
       this.startingTurn = false;
 
       this.host.onOwnTurnWatermark?.(this.threadId, null);
@@ -501,7 +513,6 @@ export class ThreadRuntime {
         const promptAbort = new AbortController();
         this.cancelPendingPrompt = () => {
           if (interruptTimer !== undefined) return;
-          client.sessionCancel(this.threadId);
           interruptTimer = setTimeout(() => {
             if (this.currentTurn !== turn || turn.finished || this.client !== client || client.isClosed) return;
             // 先阻止新回合使用旧进程，再停止本回合的等待和监听。其他会话仍可继续。
@@ -510,6 +521,11 @@ export class ThreadRuntime {
             promptAbort.abort();
           }, INTERRUPT_GRACE_MS);
           interruptTimer.unref?.();
+          try {
+            client.sessionCancel(this.threadId);
+          } catch {
+            // 取消帧写入失败时仍由同一个期限结束等待，保留中断或外部冲突的原始原因。
+          }
         };
         res = await client.sessionPrompt(this.threadId, blocks, promptAbort.signal);
         this.persisted = true;
@@ -551,6 +567,7 @@ export class ThreadRuntime {
       this.host.releaseClient?.(client, this.appDataDirName);
       // close() 已结算的回合不再写入转写水位和回合终态。
       if (!finishedTurn) return;
+      if (finishedTurn.status === "completed") this.historyNativeCount++;
       const isCurrentTurn = this.currentTurn === turn;
       const hadConflict = isCurrentTurn && Boolean(this.externalWriteConflict);
       const savedBaseline = isCurrentTurn ? this.externalWriteBaseline : undefined;
@@ -1009,7 +1026,8 @@ export class ThreadRuntime {
         entry.abortController.abort();
       }
     }
-    this.client?.sessionCancel(this.threadId);
+    // 复用中断的超时退役机制，但保留外部冲突的失败语义。
+    this.cancelPendingPrompt?.();
   }
 
   private async checkExternalWriteConflict(

@@ -15,6 +15,7 @@ import {
 } from "./env.ts";
 import { directoryExists, normalizeNativeCwd, type GitRepoIndex } from "./git.ts";
 import { updatesToTurns } from "./history.ts";
+import { cursorOrigin, registerOrigins, type CursorOrigins } from "./cursorOrigins.ts";
 import { parseTurnOrdinal, type AgyOverlay, type PersistedToolMapping, type TurnAttemptRecord, type TurnOutcomeRecord } from "./overlay.ts";
 import { readAgySwarmRoster, type AgySwarmMember, type SwarmSnapshot } from "./swarm.ts";
 import { refreshHistoryRoster, remapSwarmReferences } from "./swarmTracker.ts";
@@ -835,6 +836,7 @@ export class AgyCatalog {
 const HISTORY_CACHE_LIMIT = 8;
 
 export class AgyHistoryStore {
+  readonly cursorOrigin = cursorOrigin;
   private readonly cache = new Map<
     string,
     {
@@ -930,9 +932,9 @@ export class AgyHistoryStore {
       nativeTurns = updatesToTurns(sessionId, record.cwd, updates, running || holderActive, members);
     }
     const nativeTurnCount = nativeTurns.length;
-    let turns = this.applyKnownTurnOutcomes(sessionId, nativeTurns);
-    turns = this.applyKnownToolMappings(sessionId, turns);
-    turns = this.attachKnownClientIds(turns);
+    const { turns, origins } = this.projectHistory(sessionId, nativeTurns);
+    registerOrigins(turns, origins);
+
     let maxTurnOrdinal = nativeTurnCount;
     for (const turn of turns) {
       maxTurnOrdinal = Math.max(maxTurnOrdinal, parseTurnOrdinal(sessionId, turn.id));
@@ -949,6 +951,14 @@ export class AgyHistoryStore {
       this.cache.delete(first);
     }
     return turns;
+  }
+
+  /** 磁盘读取与新 ACP 的回放使用同一套身份、终态与工具映射，不额外请求历史。 */
+  projectHistory(sessionId: string, nativeTurns: Turn[]): { turns: Turn[]; origins: CursorOrigins } {
+    const origins: CursorOrigins = new Map();
+    let turns = this.applyKnownTurnOutcomes(sessionId, nativeTurns, origins);
+    turns = this.applyKnownToolMappings(sessionId, turns);
+    return { turns: this.attachKnownClientIds(turns), origins };
   }
 
   private attachKnownClientIds(turns: Turn[]): Turn[] {
@@ -968,12 +978,12 @@ export class AgyHistoryStore {
     });
   }
 
-  private applyKnownTurnOutcomes(sessionId: string, turns: Turn[]): Turn[] {
+  private applyKnownTurnOutcomes(sessionId: string, turns: Turn[], origins?: CursorOrigins): Turn[] {
     const attempts = this.turnAttemptsForSession?.(sessionId) ?? [];
     let resolvedTurns = turns;
     let attemptControlledIds = new Set<string>();
     if (attempts.length > 0) {
-      const merged = mergeTurnsWithAttempts(sessionId, turns, attempts);
+      const merged = mergeTurnsWithAttempts(sessionId, turns, attempts, origins);
       resolvedTurns = merged.turns;
       attemptControlledIds = merged.attemptControlledIds;
     }
@@ -1473,6 +1483,7 @@ function mergeTurnsWithAttempts(
   sessionId: string,
   nativeTurns: readonly Turn[],
   attempts: readonly TurnAttemptRecord[],
+  origins?: CursorOrigins,
 ): { turns: Turn[]; attemptControlledIds: Set<string> } {
   const finishedAttempts = attempts.filter((entry) => entry.status !== "inProgress");
   if (finishedAttempts.length === 0) {
@@ -1513,6 +1524,7 @@ function mergeTurnsWithAttempts(
     }
     const uniqueId = allocateUniqueTurnId();
     usedIds.add(uniqueId);
+    origins?.set(uniqueId, { native: turn.id });
     out.push(rewriteTurnId(turn, uniqueId));
   };
 
@@ -1604,6 +1616,7 @@ function mergeTurnsWithAttempts(
         usedIds.add(synth.id);
         attemptControlledIds.add(synth.id);
         advanceOrdinalPast(synth.id);
+        origins?.set(synth.id, { attempt: attempt.attemptId });
         out.push(synth);
       }
       continue;
@@ -1616,6 +1629,7 @@ function mergeTurnsWithAttempts(
     usedIds.add(uniqueApplied.id);
     attemptControlledIds.add(uniqueApplied.id);
     advanceOrdinalPast(uniqueApplied.id);
+    origins?.set(uniqueApplied.id, { native: candidate!.id, attempt: attempt.attemptId });
     out.push(uniqueApplied);
     nativeIdx += 1;
   }

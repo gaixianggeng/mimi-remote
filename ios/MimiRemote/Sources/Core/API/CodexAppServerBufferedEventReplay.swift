@@ -1,5 +1,64 @@
 import Foundation
 
+extension CodexAppServerSessionRuntime {
+    func validatedReplayGeneration(_ boundary: HistoryReplayBoundary?, sessionID: SessionID) -> Int? {
+        guard let boundary, boundary.runtimeID == historyReplayRuntimeID,
+              boundary.sessionID == sessionID,
+              boundary.generation <= bufferedEventGenerationBySessionID[sessionID, default: 0] else { return nil }
+        return boundary.generation
+    }
+
+    func completeDeferredStateReplay(
+        sessionID: SessionID,
+        token: UUID,
+        replayPolicy: CodexAppServerBufferedEventReplayPolicy = .stateOnly,
+        historyReplayBoundary: HistoryReplayBoundary? = nil
+    ) {
+        guard let mailbox = eventMailboxesBySessionID[sessionID]?[token],
+              let generation = deferredStateReplayEventsBySessionID[sessionID]?.removeValue(forKey: token)
+        else {
+            return
+        }
+        let hasRemainingDeferredSubscriber = deferredStateReplayEventsBySessionID[sessionID]?.isEmpty == false
+        if !hasRemainingDeferredSubscriber {
+            deferredStateReplayEventsBySessionID.removeValue(forKey: sessionID)
+        }
+        let captured = bufferedEventsBySessionID[sessionID] ?? []
+        if hasRemainingDeferredSubscriber {
+            completedDeferredStateReplaySessionIDs.insert(sessionID)
+        } else {
+            bufferedEventsBySessionID.removeValue(forKey: sessionID)
+            completedDeferredStateReplaySessionIDs.remove(sessionID)
+        }
+        var replayedInteractionIDs: Set<String> = []
+        let replay: [AgentEvent]
+        switch replayPolicy {
+        case .all:
+            // 恢复首屏失败时，仍需交付订阅建立之前和等待历史期间的所有内容。
+            replay = captured.map(\.event)
+        case .stateOnly:
+            // 预先建立监听的订阅，到此才知道页面实际采用的是哪次读取。
+            let boundary = validatedReplayGeneration(historyReplayBoundary, sessionID: sessionID)
+            replay = stateOnlyBufferedEvents(
+                captured, sessionID: sessionID, activeIncrementalPayloadFromGeneration: boundary ?? generation
+            )
+        }
+        for event in replay {
+            if let interactionID = pendingInteractionReplayID(for: event) {
+                replayedInteractionIDs.insert(interactionID)
+            }
+            mailbox.send(event)
+        }
+        for event in pendingInteractionEvents(sessionID: sessionID) {
+            guard let interactionID = pendingInteractionReplayID(for: event),
+                  replayedInteractionIDs.insert(interactionID).inserted else {
+                continue
+            }
+            mailbox.send(event)
+        }
+    }
+}
+
 /// 历史页已经先读取权威快照；这里只保留恢复窗口中的完成内容与当前状态，避免旧回合
 /// 逐条发布 running/completed。生产调用在 connect 成功后必有 currentSession；缺失时不猜状态。
 enum CodexAppServerBufferedEventReplay {
@@ -305,6 +364,56 @@ extension CodexAppServerSessionRuntime {
             // 真正错过 turn/started 的 live 通知仍可补齐发送层所需的 activeTurnID。
             item.status = "running"
             item.activeTurnID = turnID
+        }
+    }
+}
+
+extension AgentEvent {
+    func withReplayBoundarySequence(_ sequence: UInt64?, epoch: UInt64?) -> AgentEvent {
+        guard let sequence else { return self }
+        switch self {
+        case .session, .promptSuggestion, .unknown:
+            return self
+        case .sessionRow(let row, let metadata):
+            return .sessionRow(row, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .sessionStatus(let status, let metadata):
+            return .sessionStatus(status, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .sessionContext(let context, let metadata):
+            return .sessionContext(context, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .permissionProfileUpdated(let profile, let metadata):
+            return .permissionProfileUpdated(profile, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .collaborationModeUpdated(let mode, let metadata):
+            return .collaborationModeUpdated(mode, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .goalUpdated(let goal, let metadata):
+            return .goalUpdated(goal, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .goalCleared(let metadata):
+            return .goalCleared(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .turnStarted(let metadata):
+            return .turnStarted(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .assistantDelta(let delta, let metadata):
+            return .assistantDelta(delta, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .messageCompleted(let message, let metadata):
+            return .messageCompleted(message, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .processItemCompleted(let message, let context, let metadata):
+            return .processItemCompleted(message, context, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .logDelta(let delta, let metadata):
+            return .logDelta(delta, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .diffUpdated(let diff, let metadata):
+            return .diffUpdated(diff, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .approvalRequest(let request, let metadata):
+            return .approvalRequest(request, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .approvalResolved(let metadata):
+            return .approvalResolved(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .userInputRequest(let request, let metadata):
+            return .userInputRequest(request, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .userInputResolved(let metadata, let skipped):
+            return .userInputResolved(metadata.withReplayBoundarySequence(sequence, epoch: epoch), skipped: skipped)
+        case .turnCompleted(let metadata):
+            return .turnCompleted(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .warning(let warning, let metadata):
+            return .warning(warning, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
+        case .error(let error, let metadata):
+            return .error(error, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
         }
     }
 }

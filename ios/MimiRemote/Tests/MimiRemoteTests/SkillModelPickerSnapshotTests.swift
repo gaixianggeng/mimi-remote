@@ -286,6 +286,20 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         XCTAssertEqual(ModelReasoningGridCatalog.effortTitle(.ultra), "Ultra")
     }
 
+    func testNarrowListTracksSelectedModelOutsideFirstThreeRows() {
+        let fourth = CodexAppServerModelOption(
+            id: "other", title: "Other", supportedReasoningEfforts: ["medium", "high"]
+        )
+        let catalog = codex56SnapshotModels + [fourth]
+        let grid = ModelReasoningGridCatalog.layout(runtimeProvider: "codex", options: catalog)
+        let selection = ModelReasoningGridSelection(option: fourth, effort: .medium)
+        XCTAssertFalse(grid.models.contains { $0.id == fourth.id })
+        XCTAssertEqual(grid.listModel(for: selection, options: catalog)?.id, fourth.id)
+        XCTAssertNil(grid.listModel(for: selection, options: codex56SnapshotModels))
+        XCTAssertGreaterThan(grid.minimumGridWidth, 320)
+        XCTAssertLessThanOrEqual(grid.minimumGridWidth, 390)
+    }
+
     func testModelPickerContentHeightTracksVisibleModelRows() {
         let oneModel = [
             CodexAppServerModelOption(id: "model-1", title: "Model 1")
@@ -645,8 +659,8 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let view = HStack(spacing: 18) {
             ComposerToolbarControlLabel(
                 title: "GPT-5.6 Sol · xhigh",
-                systemImage: "cpu",
-                trailingSystemImage: nil,
+                systemImage: nil,
+                trailingSystemImage: "chevron.down",
                 isSelected: false,
                 tint: nil,
                 titleMaxWidth: 150,
@@ -655,7 +669,7 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
             ComposerToolbarControlLabel(
                 title: "GPT-5.6 Sol · xhigh",
-                systemImage: "cpu",
+                systemImage: nil,
                 trailingSystemImage: "bolt.fill",
                 isSelected: false,
                 tint: nil,
@@ -1684,11 +1698,9 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let beforeImage = renderWindowImage(window, scale: 1)
         let triggerFrame = triggerBridge.triggerFrameInGlobal
         exportDebugImageIfRequested(beforeImage, name: "\(label)-before")
-        // 从同一窗口内真实渲染的 Composer 输入卡采样实际底色：避开模型按钮本身，取输入卡内侧空白处。
-        let composerCardSamplePoint = CGPoint(
-            x: min(max(triggerFrame.maxX + 24, 36), windowSize.width - 36),
-            y: min(max(triggerFrame.midY, 20), windowSize.height - 24)
-        )
+        // 工具栏右邻可能是技能或锁图标。在入口正下方的 6–8pt 内边距中取样。
+        let composerCardSamplePoint = CGPoint(x: triggerFrame.midX, y: triggerFrame.maxY + 2)
+        XCTAssertTrue(window.bounds.contains(composerCardSamplePoint), label)
         let actualComposerCardRGB = try XCTUnwrap(sampleRGB(in: beforeImage, at: composerCardSamplePoint))
 
         // 真实激活 `composer.model` 打开模型切换面板。

@@ -48,6 +48,13 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
         )
     }
 
+    func testWorkspacePinAndUnreadAtSplitWidth() async throws {
+        try await renderWorkspaceSnapshot(
+            width: 375, height: 812, hasBottomTabBar: false,
+            testName: "testWorkspacePinAndUnreadAtSplitWidth", showsPin: true
+        )
+    }
+
     func testAccessibilityWorkspaceRowsGrowAndKeepDistinctPreview() async throws {
         try await renderWorkspaceSnapshot(
             width: 744,
@@ -65,7 +72,8 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
         hasBottomTabBar: Bool,
         testName: String,
         dynamicTypeSize: DynamicTypeSize = .large,
-        precision: Float = 0.98
+        precision: Float = 0.98,
+        showsPin: Bool = false
     ) async throws {
         let previousLanguage = UserDefaults.standard.string(forKey: AppLanguage.preferenceKey)
         UserDefaults.standard.set(AppLanguage.simplifiedChinese.rawValue, forKey: AppLanguage.preferenceKey)
@@ -217,6 +225,7 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
         )
         sessionStore.reloadRecentWorkspaces()
         sessionStore.sessions = sessions
+        if showsPin { sessionStore.pinnedSessionIDs = ["workspace-history"] }
         sessionStore.workspaceGitSummaryByPath = [
             projects[0].path: gitSummary(
                 project: projects[0],
@@ -293,6 +302,7 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
         .environmentObject(themeStore)
         .environment(\.colorScheme, .light)
         .environment(\.workbenchHasCompactTabBar, true)
+        .environment(\.compactWorkspaceWidth, width)
         .environment(\.workbenchHasBottomTabBar, hasBottomTabBar)
         .environment(\.workbenchBottomChromeClearance, bottomChromeClearance)
         .environment(\.calendar, snapshotCalendar)

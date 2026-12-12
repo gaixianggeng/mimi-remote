@@ -6,6 +6,136 @@ import XCTest
 /// 列表落地之后，晚到的列表快照不能盖掉状态点读。
 @MainActor
 final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
+    func testRunningTurnReentryKeepsProgressUntilFreshHistoryAndLiveUpdatesArrive() async throws {
+        for (fromBackground, kind) in [(false, MessageKind.message), (true, .message), (false, .commentary), (true, .commentary)] {
+            let turnID = "running-turn"
+            let fixture = makeFixture(status: "running", runtimeProvider: "codex", activeTurnID: turnID)
+            let store = fixture.store
+            defer { store.disconnectWebSocket() }
+            let session = fixture.session
+            let user = CodexHistoryMessage(
+                id: "user", role: "user", content: "开始任务", createdAt: Date(timeIntervalSince1970: 10),
+                turnID: turnID, itemID: "user", turnLifecycle: .inProgress
+            )
+            fixture.client.historyPage = HistoryMessagesPage(messages: [user])
+            await store.refreshAll(autoAttach: false)
+            store.takeOverSession(session)
+            await store.selectSession(session)
+            fixture.socket.emitStatus(.connected)
+            await waitUntil("初次接入") { store.webSocketStatus == .connected }
+            func emitText(_ text: String, revision: Int) {
+                fixture.socket.emitEvent(.assistantDelta(
+                    AgentDelta(text: text, role: .assistant, kind: kind),
+                    AgentEventMetadata(seq: nil, sessionID: session.id, turnID: turnID, itemID: "answer",
+                                       messageID: "appserver:\(turnID):answer", clientMessageID: nil,
+                                       revision: revision, createdAt: nil)
+                ))
+            }
+            emitText("当前", revision: 1)
+            await waitUntil("离开前已有实时正文") { store.conversationStore.messages(for: session.id).last?.content == "当前" }
+            if fromBackground {
+                store.suspendForBackground()
+            } else {
+                store.returnToSessionList()
+            }
+
+            fixture.client.blocksHistory = true
+            fixture.client.pointReadSession = session
+            let reopen = Task {
+                if fromBackground {
+                    await store.resumeFromForeground()
+                } else {
+                    await store.selectSession(session)
+                }
+            }
+            await waitUntil("重开时读取最新历史") { fixture.client.blockedHistoryCount == 1 }
+            XCTAssertEqual(store.conversationStore.messages(for: session.id).map(\.content), ["开始任务", "当前"])
+            XCTAssertNil(store.conversationReadiness(for: session).title, "已有当前回合，fromBackground=\(fromBackground)")
+            fixture.client.historyPage = HistoryMessagesPage(messages: [user, CodexHistoryMessage(
+                id: "appserver:\(turnID):answer", role: "assistant", kind: kind, content: "当前进展",
+                createdAt: Date(timeIntervalSince1970: 20),
+                turnID: turnID, itemID: "answer", sendStatus: .sending, turnLifecycle: .inProgress
+            )])
+            let boundary = HistoryReplayBoundary(runtimeID: UUID(), sessionID: session.id, generation: 1)
+            fixture.client.historyPage.replayBoundary = boundary
+            fixture.client.releaseBlockedHistory()
+            await reopen.value
+            await waitUntil("显示离开期间的进展") { store.conversationStore.messages(for: session.id).last?.content == "当前进展" }
+            await waitUntil("仅接收恢复首屏之后的新进展") { fixture.socket.historyReplayBoundariesByConnect.last == boundary }
+            XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, false)
+            XCTAssertNil(store.conversationReadiness(for: session).title)
+            fixture.socket.emitStatus(.connected)
+            await waitUntil("实时连接恢复") { store.webSocketStatus == .connected }
+            emitText("更新", revision: 3)
+            await waitUntil("后续进展继续进入同一个气泡") {
+                store.conversationStore.messages(for: session.id).map(\.content) == ["开始任务", "当前进展更新"]
+            }
+        }
+    }
+
+    func testNetworkRecoveryTakesOverPendingRunningTurnReopen() async {
+        let fixture = await cachedRunningTurnOnList()
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        fixture.client.blocksHistory = true
+        await store.selectSession(fixture.session)
+        await waitUntil("首次补齐正在等待") { fixture.client.blockedHistoryCount == 1 }
+        store.applyNetworkReachabilityStatus(.init(sequence: 1, status: .unsatisfied))
+        XCTAssertEqual(store.conversationReadiness(for: fixture.session), .disconnected)
+        store.applyNetworkReachabilityStatus(.init(sequence: 2, status: .satisfied))
+        let recovery = store.networkRecoveryTask
+        await waitUntil("网络恢复接手本轮补齐") { fixture.client.blockedHistoryCount == 2 }
+        fixture.client.releaseBlockedHistory()
+        await recovery?.value
+        await waitUntil("旧请求退出") { store.resumingTurnSelection == nil }
+        XCTAssertEqual(store.connectedSessionID, fixture.session.id)
+        XCTAssertEqual(fixture.socket.connectedSessionIDs.count, 2)
+    }
+
+    func testCachedRunningTurnReopenDoesNotReconnectAfterLeavingAgain() async {
+        let fixture = await cachedRunningTurnOnList()
+        let store = fixture.store
+        fixture.client.blocksHistory = true
+        await store.selectSession(fixture.session)
+        await waitUntil("缓存可读，后台正在补齐") { fixture.client.blockedHistoryCount == 1 }
+        store.returnToSessionList()
+        fixture.client.releaseBlockedHistory()
+        await waitUntil("重开请求结束") { store.resumingTurnSelection == nil }
+        XCTAssertNil(store.selectedSessionID)
+        XCTAssertNil(store.connectedSessionID)
+        XCTAssertEqual(fixture.socket.connectedSessionIDs.count, 1)
+    }
+
+    func testCachedRunningTurnReopenFallsBackToReplayAndReportsNetworkFailure() async {
+        let fixture = await cachedRunningTurnOnList()
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        fixture.client.historyError = URLError(.networkConnectionLost)
+        await store.selectSession(fixture.session)
+        await waitUntil("首屏失败仍恢复实时订阅") { fixture.socket.connectedSessionIDs.count == 2 }
+        XCTAssertEqual(fixture.socket.replayBufferedEventsByConnect.last, true)
+        XCTAssertEqual(store.conversationReadiness(for: fixture.session), .resumingTurn)
+        store.networkReachabilityStatus = .unsatisfied
+        XCTAssertEqual(store.conversationReadiness(for: fixture.session), .disconnected)
+        store.connectionTermination = .credentialsInvalid
+        XCTAssertEqual(store.conversationReadiness(for: fixture.session), .unavailable(.credentialsInvalid))
+    }
+
+    private func cachedRunningTurnOnList() async -> Fixture {
+        let fixture = makeFixture(status: "running", runtimeProvider: "codex", activeTurnID: "running-turn")
+        fixture.client.historyPage = HistoryMessagesPage(messages: [
+            CodexHistoryMessage(
+                id: "user", role: "user", content: "开始任务", createdAt: Date(timeIntervalSince1970: 10),
+                turnID: "running-turn", itemID: "user", turnLifecycle: .inProgress
+            )
+        ])
+        await fixture.store.refreshAll(autoAttach: false)
+        fixture.store.takeOverSession(fixture.session)
+        await fixture.store.selectSession(fixture.session)
+        fixture.store.returnToSessionList()
+        return fixture
+    }
+
     func testVerifiedTailcatForegroundPreparesCodexWhileFetchingProjects() async {
         let fixture = makeFixture(status: SessionStatus.idle.rawValue)
         let client = fixture.client
@@ -370,6 +500,7 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
     private func makeFixture(
         status: String,
         runtimeProvider: String = "claude",
+        activeTurnID: TurnID? = nil,
         sessionListSleep: @escaping (UInt64) async -> Void = { _ in }
     ) -> Fixture {
         let project = makeProject(id: "proj_gh790_foreground")
@@ -379,7 +510,8 @@ final class ForegroundRecoveryHistoryOrderingTests: XCTestCase {
             title: "Claude 会话",
             status: status,
             source: runtimeProvider,
-            runtimeProvider: runtimeProvider
+            runtimeProvider: runtimeProvider,
+            activeTurnID: activeTurnID
         )
         let listPage = SessionsPage(sessions: [session])
         let client = ForegroundRecoveryOrderingClient(projects: [project], listPage: listPage)

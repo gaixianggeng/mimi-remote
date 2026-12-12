@@ -196,6 +196,7 @@ export function createApp(options: AppOptions): App {
       });
     },
     reserveTurnAttempt: (threadId, info) => overlay.reserveTurnAttempt(threadId, info),
+    projectReplay: (threadId, nativeTurns) => history.projectHistory(threadId, nativeTurns),
     existingTurnCount: (threadId, cwd, appDataDirName) =>
       historyRef?.persistedTurnCount(threadId, cwd, originFor(appDataDirName)) ?? Promise.resolve(0),
     existingTurnInfo: (threadId, cwd, appDataDirName) =>
@@ -214,7 +215,7 @@ export function createApp(options: AppOptions): App {
     inMemorySessions: () => manager.inMemorySessionSnapshots(),
   });
   catalogRef = catalog;
-  const history = new AgyHistoryStore(
+  const history: AgyHistoryStore = new AgyHistoryStore(
     catalog,
     backend,
     (sessionId) => manager.liveTurns(sessionId),
