@@ -334,6 +334,14 @@ if not isinstance(min_ver, str) or not re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+",
         file=sys.stderr,
     )
     sys.exit(1)
+
+# 两种适配器都由 claudebridge.numericParts 用 strconv.Atoi 解析。Mac agentd 的 int 为 64 位。
+# 先去掉前导零再比较，避免将任意长的数字交给 Python 的 int 转换。
+max_part = str((1 << 63) - 1)
+for part in min_ver.lstrip("v").split("."):
+    digits = part.lstrip("0") or "0"
+    if (len(digits), digits) > (len(max_part), max_part):
+        fail(f"capabilities.{runtime_key}.minimumVersion 的数字段超出 agentd 可比较的范围。")
 '
 
   if ! python3 -c "$py_validator" "$adapter_kind" "$expected_version" "$capabilities_source"; then

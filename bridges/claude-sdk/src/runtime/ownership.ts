@@ -11,6 +11,8 @@ export interface OwnershipWatcherOptions {
   /** 需要关注的会话（有订阅或有常驻进程）。 */
   tracked(): Iterable<string>;
   read(): Promise<Map<string, SessionHolder>>;
+  /** 冷启动期间已经通知过的外部持有方，仍可能与随后就绪的本地进程冲突。 */
+  hasLiveProcess?(threadId: string): boolean;
   /**
    * `freshSince`：本轮读完登记时取的先后标记（nextFreshnessMark）。同一轮里的各个变化共用它：
    * 晚于它开始的 transcript 索引扫描已包含持有方报告空闲前写下的内容，不必每个变化各扫一次（#912）。
@@ -106,7 +108,8 @@ export class OwnershipWatcher {
     for (const threadId of candidates) {
       const holder = holders.get(threadId);
       const key = stateKey(holder);
-      if ((this.known.get(threadId) ?? "") === key) continue;
+      const unchanged = (this.known.get(threadId) ?? "") === key;
+      if (unchanged && !(holder && this.options.hasLiveProcess?.(threadId))) continue;
       try {
         if (await this.options.onChange(threadId, holder, freshSince) === false) continue;
         // 只记住处理成功的观察。没有持有方时缺少缓存条目即代表空状态。

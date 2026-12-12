@@ -109,15 +109,15 @@
 | iOS 前台凭据恢复与场景退役 | 通知对账期间退后台或任务取消后，旧恢复任务仍重新把凭据写回内存。已修复。 | `ios/MimiRemote/Sources/RootView.swift:restoreForegroundCredentials`，`AppStore.swift:restoreCredentialsForForeground` |
 | Agy 命令目录发现缓存恢复 | 失败发现未释放 `inflight` 槽位且慢速发现覆盖更新的实时命令。已修复。 | `bridges/agy-acp/src/agy/commands.ts:CommandCatalog` |
 | iOS Live Activity 票据登记与档案换绑 | 签发或登记期间关闭开关或同档案重配后，旧操作仍向新主机登记或发布 `.ready`。已修复。 | `ios/MimiRemote/Sources/State/LiveActivityCoordinator.swift:issueAndRegister/registerStartTokenIfNeeded` |
-| Claude 冷启动与外部持有方 | 冷启动期间出现的桌面持有方被缓存为已知，本地查询启动后不再复核，可能同时写入。待处理。 | `bridges/claude-sdk/src/runtime/{manager,ownership,threadRuntime}.ts` |
-| Agy 外部写入冲突后的取消 | ACP 不响应取消且保持输出时，回合与租约没有超时结算。待处理。 | `bridges/agy-acp/src/runtime/threadRuntime.ts` 的外部写入失败路径 |
+| Claude 冷启动与外部持有方 | 本地查询启动后，即使外部持有方摘要未变也复查登记，确认仍在时让出。已修复。 | `bridges/claude-sdk/src/runtime/{manager,ownership,threadRuntime}.ts` |
+| Agy 外部写入冲突后的取消 | ACP 不响应取消时，宽限期结束后退役旧连接、结算冲突并释放租约。已修复。 | `bridges/agy-acp/src/runtime/threadRuntime.ts` 的外部写入失败路径 |
 | iOS 自动重试错误的回合归属 | app-server 明确发送 `willRetry: true` 时显示非终态提示，保留当前回合与等待中的审批或输入。真实终态仍结算并通知。已修复。 | `ios/MimiRemote/Sources/Core/Models/AgentEvent.swift`，`ConversationDataFlowTests/testAppServerAutomaticRetryPreservesTurnAndPendingInteractionUntilTerminalError` |
-| 共享历史游标与修订后的历史 | 失败尝试结算后序号重排，续页可能跳过或重复一条。待处理。 | `bridges/appserver-kit/src/server/history.ts`，`bridges/agy-acp/src/agy/catalog.ts` |
+| 共享历史游标与修订后的历史 | 失败尝试结算后序号重排，续页按原生条目或尝试身份定位。已修复。 | `bridges/appserver-kit/src/server/history.ts`，`bridges/agy-acp/src/agy/catalog.ts` |
 | Tailcat 临时配对节点取消后取回 | 调用方取消 `/pair` 或取消 `/status` 取回后丢失待取回标记或误重发 `/pair`。已修复。 | `internal/httpapi/tailcat_sidecar.go:Pair/reclaimTimedOutPair` |
 | 锁屏审批 pending 与 resolved 投递顺序 | 独立 goroutine 并发导致迟到 `pending` 在 `resolved` 之后送达。已修复。 | `internal/pushbridge/manager.go:PreparePending/PrepareResolve/fanoutResolved` |
 | Live Activity 启动票据轮换与重试预算 | 旧 start 票据失败阻塞新票据，且 `startAttempts` 跨活跃期累积。已修复。 | `internal/pushbridge/liveactivity.go:reconcileLocked/complete` |
 
-待处理项涉及正在修改的文件或需要确认交互语义，模型草稿未入库。其余候选按风险排在之后，包括 Windows 状态轮询与读回、Windows 会话前缀缓存、目录冷却与首页请求、Codex 分叉超时对账等。
+尚未展开的候选包括 Windows 状态轮询与读回、Windows 会话前缀缓存、目录冷却与首页请求、Codex 分叉超时对账等。
 
 ## 下一层覆盖
 

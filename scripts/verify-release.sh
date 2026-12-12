@@ -106,6 +106,7 @@ resolve_macos_snapshot_output_dir() {
 import ctypes
 import os
 import sys
+import unicodedata
 
 requested_dir, repo_root = sys.argv[1:3]
 repo_real = os.path.realpath(repo_root)
@@ -216,13 +217,44 @@ def is_dist_entry(parent, child):
     )
 
 
+def existing_ancestor(path):
+    missing = []
+    while True:
+        identity = stat_id(path)
+        if identity is not None:
+            return path, identity, missing[::-1]
+        parent, name = os.path.split(path)
+        if parent == path:
+            raise OSError("无法确定输出目录的物理祖先。")
+        missing.append(name)
+        path = parent
+
+
+def targets_missing_dist():
+    # dist 可以是跨卷的悬空链接。以目标卷已有祖先的身份为准，只比较尚无 inode 的路径组件。
+    ancestor, identity, dist_tail = existing_ancestor(dist_real)
+    if not dist_tail:
+        return False
+    _, target_identity, target_tail = existing_ancestor(target_real)
+    if identity != target_identity or len(target_tail) < len(dist_tail):
+        return False
+    prefix = target_tail[:len(dist_tail)]
+    if not is_case_insensitive_dir(ancestor):
+        return prefix == dist_tail
+    return all(unicodedata.normalize("NFD", a).casefold() == unicodedata.normalize("NFD", b).casefold()
+               for a, b in zip(prefix, dist_tail))
+
+
 raw_parent = "/" if os.path.isabs(requested_dir) else os.getcwd()
 for component in requested_dir.split(os.sep):
     if is_dist_entry(raw_parent, component):
         reject_dist()
     raw_parent = os.path.join(raw_parent, component)
 
-# 解析后的父子关系也要比较路径本身，悬空链接的目标没有可比较的 inode。
+if targets_missing_dist():
+    reject_dist()
+
+# 已存在的 dist 及其别名通过路径和 inode 识别。
 dist_ids = {fn(candidate) for candidate in (dist_path, dist_real) for fn in (stat_id, lstat_id)}
 dist_ids.discard(None)
 cur = target_real
@@ -576,16 +608,32 @@ self_test() (
     echo "本地发布自测失败：大小写敏感卷上独立目录 DIST 不应被误拒。" >&2
     return 1
   fi
-  ln -s "$test_root/not-created" "$fake_repo/dist"
-  ln -s "$test_root/not-created" "$test_root/dangling-dist-alias"
-  for forbidden_path in "dist" "dist/nested" "$test_root/dangling-dist-alias/nested"; do
+  local external="$test_root/External"
+  mkdir "$external"
+  ln -s "$external/NotCreated" "$fake_repo/dist"
+  ln -s "$external/NotCreated" "$test_root/dangling-dist-alias"
+  for forbidden_path in "dist" "dist/nested" "$test_root/dangling-dist-alias/nested" "$external/NotCreated"; do
     if (cd "$fake_repo" && resolve_macos_snapshot_output_dir "$forbidden_path" "$fake_repo" >/dev/null 2>&1); then
       rm -rf -- "$test_root"
       echo "本地发布自测失败：悬空 dist 链接的危险路径未被拒绝（${forbidden_path}）。" >&2
       return 1
     fi
   done
-  [[ ! -e "$test_root/not-created" ]]
+  for forbidden_path in "$external/notcreated" "$external/notcreated/nested"; do
+    if MIMI_VERIFY_RELEASE_TEST_CASE_SENSITIVE=0 resolve_macos_snapshot_output_dir "$forbidden_path" "$fake_repo" >/dev/null 2>&1; then
+      echo "本地发布自测失败：不区分大小写时放行了悬空 dist 的目标别名。" >&2
+      return 1
+    fi
+    MIMI_VERIFY_RELEASE_TEST_CASE_SENSITIVE=1 resolve_macos_snapshot_output_dir "$forbidden_path" "$fake_repo" >/dev/null
+  done
+  if [[ "$fs_is_case_insensitive" == "1" ]] && \
+    resolve_macos_snapshot_output_dir "$test_root/external/notcreated/nested" "$fake_repo" >/dev/null 2>&1; then
+    echo "本地发布自测失败：父目录拼写变化后放行了悬空 dist 的目标别名。" >&2
+    return 1
+  fi
+  resolve_macos_snapshot_output_dir "$external/notcreated-backup" "$fake_repo" >/dev/null
+  resolve_macos_snapshot_output_dir "$test_root/notcreated" "$fake_repo" >/dev/null
+  [[ ! -e "$external/NotCreated" ]]
   rm -- "$fake_repo/dist"
   mkdir -p "$fake_repo/dist"
 
