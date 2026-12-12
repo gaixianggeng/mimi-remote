@@ -42,6 +42,9 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | [MacPairingEnable](MacPairingEnable.tla) | macOS 的 `PairingWindowStore.handleAppear/enableSelectedTransport`。 | 一次启用和两次窗口激活。迟到失败只属于原窗口，替代窗口可在启用结算后复核并签发。 | 13 |
 | [MacAppUpdate](MacAppUpdate.tla) | macOS 的 `AppUpdateStore.check/deferUpdate/runAutomaticChecks`。 | 两次检查、一个重启和三个版本。检查单飞、自动检查节流、安装版本下限和按具体版本延后。时间以一个检查窗口抽象。 | 262 |
 | [ClaudeOwnershipObservation](ClaudeOwnershipObservation.tla) | `OwnershipWatcher.scan` 和持有方复查、通知回调。 | 一个会话与三种登记状态。处理成功后才能记录去重键。在登记稳定且读取与交付能成功的公平性假设下，最终发布持有方。 | 27 |
+| [ClaudeColdOwnership](ClaudeColdOwnership.tla) | `OwnershipWatcher.scan` 和 `ThreadManager.ownershipChanged` 复查冷启动期间的持有方。 | 一个会话，一次本地启动。外部持有方稳定且扫描持续完成时，本地进程最终让出。只有复查确认外部持有方仍在才让出。 | 28 |
+| [AgyConflictCancellation](AgyConflictCancellation.tla) | `ThreadRuntime.triggerExternalWriteFailure/runPrompt` 的取消、超时、退役和租约释放。 | 一个冲突回合和一个替代回合。上游持续输出但不响应取消时，定时器最终触发即能结算。迟到响应不结算替代回合。 | 16 |
+| [AgyHistorySettlement](AgyHistorySettlement.tla) | `mergeTurnsWithAttempts` 插入未落盘的失败尝试，`startAfter` 用来源查找锚点。 | 三条原生记录和一次插入。检查正序、倒序和包含锚点的反向游标。续读边界跟随原条目，假设原生转写顺序保持不变。 | 144 |
 | [ClaudeIdleTurnHandoff](ClaudeIdleTurnHandoff.tla) | `ThreadRuntime.startTurn/ensureQuery/stopQuery` 的输入关闭、进程清理和后继进程。 | 一个已有进程和一次后续启动。发布回合前必须成功写入输入队列。等待中让出时不启动替代进程。进展依赖旧 pump 最终退出。 | 15 |
 | [AgyReplayCapture](AgyReplayCapture.tla) | `AcpClient.sessionLoadWithReplay` 的同会话捕获、交接和连接退出。 | 一个会话、三个请求、两个参数范围。回放捕获须由未结束的请求持有，旧完成回调不能恢复已退役捕获。 | 128 |
 | [AgyReplayTimeout](AgyReplayTimeout.tla) | `AcpClient` 超时隔离与 `SharedReadonlyAcp.acquireClient` 的进程退役。 | 两个连接代次、一个发生超时的会话和独立借用者。超时后的历史帧不能进入实时流。隔离会话等待新连接，退役不得中断独立借用者。 | 165 |
@@ -123,6 +126,9 @@ TLC_SHOW_COUNTEREXAMPLES=1 bash docs/quality/formal/check.sh /path/to/tla2tools.
 | 旧前台恢复任务在通知对账期间应用退后台并清空内存凭据，对账返回后仍读取最新代次并从 Keychain 重新加载 Token，或被取消后仍发布凭据。 | 前台恢复开始时捕获 `credentialLifecycleGeneration`，对账返回前及 `restoreCredentialsForForeground` 入口与每个 `await` 后核对任务取消与原代次。iOS `NotificationRoutingGateTests` 中的两项前台凭据恢复回归。 |
 | `CommandCatalog.list` 发现失败后 `.catch` 未清除 `inflight`，后续查询与强制刷新永久复用失败结果；慢速发现完成还会覆盖更新的 `observeLiveCommands`。 | 为缓存项维护递增修订号，失败时清理当前修订的 `inflight`，成功提交核对修订号，强制刷新开启新修订。Bun `modelsAndCommands.test.ts` 中的两项 `CommandCatalog` 回归。 |
 | Live Activity 换票据或向 agentd 登记期间关闭开关或同 `profileID` 重新配对，迟到回调仍按新客户端登记旧绑定票据或把状态改回 `.ready`；立即注销/撤销失败时票据也会被静默丢弃。 | 绑定快照纳入 `profileRevision`，在签发后、解析客户端后与登记后统一核对 `isBindingCurrent`，失效即清理并将失败的注销/撤销落盘至 `LiveActivityRevocationBacklog`（关闭态保持 `.disablePending`）。iOS `LiveActivityBackgroundRegistrationTests` 中的三项重配、关开关与待撤销落盘回归。 |
+| 外部持有方的状态在本地进程就绪前已经发布，进程就绪时相同摘要被去重。 | 本地进程与外部登记并存时重新核对持有方。Bun `coldOwnership.test.ts`。 |
+| 外部写入冲突后，忽略取消的 ACP 一直占用回合。 | 与显式中断共用超时退役逻辑，仍报告外部冲突。Bun `interruptWatermark.test.ts`。 |
+| 失败尝试补入历史时，原生条目的显示序号可能被复用，续页重复或漏读。 | 在不透明游标内记录原生或尝试身份。Bun `historySettlement.test.ts`、`historyPagination.test.ts`。 |
 
 Tailcat 活性检查假设底层关闭完成回调最终返回。目标请求活性检查采用弱公平性，假设一直可完成的请求最终返回。退订的活性检查依赖工作协程运行和上游回应。Claude 持有方的活性检查依赖继续轮询以及回调最终成功。业务层的重试时钟、文件系统语义、APNs 实际交付、第三方 Runtime 以及不同模型间的交错仍需独立验证。
 

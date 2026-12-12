@@ -137,6 +137,7 @@ export class ThreadManager {
       dir: sessionsDir(),
       tracked: () => this.trackedThreads(),
       read: () => this.holders(),
+      hasLiveProcess: (threadId) => this.runtimes.get(threadId)?.hasLiveProcess() ?? false,
       onChange: (threadId, holder, freshSince) => this.ownershipChanged(threadId, holder, freshSince),
       log: options.log,
       ...(options.ownershipPollMs !== undefined ? { pollMs: options.ownershipPollMs } : {}),
