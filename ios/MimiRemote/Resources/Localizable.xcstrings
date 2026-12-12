@@ -48548,6 +48548,23 @@
         }
       }
     },
+    "ui.voice_transcription_codex_sign_in": {
+      "comment": "Recovery when the computer needs a new ChatGPT sign-in for Codex voice transcription.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in to Codex with ChatGPT on your computer, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在电脑上使用 ChatGPT 账号重新登录 Codex 后重试。"
+          }
+        }
+      }
+    },
     "ui.wait_for_file_upload_to_complete": {
       "comment": "Shown when the user sends while a file is still preparing or uploading.",
       "localizations": {

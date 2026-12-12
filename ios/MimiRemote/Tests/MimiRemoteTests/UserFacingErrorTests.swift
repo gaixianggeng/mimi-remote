@@ -102,6 +102,32 @@ final class UserFacingErrorTests: XCTestCase {
     }
 
     @MainActor
+    func testVoiceTranscriptionRequiresSignInWhenCodexLoginExpires() {
+        let composer = ComposerView()
+        let reasons = [
+            "Codex 登录态已过期，请在 Mac 上运行 codex login status 或重新登录 Codex",
+            "Codex 登录态已失效，请先在 Mac 上运行 codex login 或打开 Codex Desktop 重新登录",
+            "Codex 登录态已过期，请在 Mimi Remote Mac 的 Codex 详情中复制登录命令，并在终端为共享目录重新登录",
+            "Codex 登录态缺少 access_token，请重新登录 Codex",
+            "当前 Codex 不是 ChatGPT 登录模式，无法使用 Codex 内置语音转写"
+        ]
+        for language in [AppLanguage.english, .simplifiedChinese] {
+            withInterfaceLanguage(language) {
+                let guidance = L10n.text("ui.voice_transcription_codex_sign_in")
+                XCTAssertEqual(guidance, L10n.text("ui.voice_transcription_codex_sign_in", language: language))
+                XCTAssertTrue(guidance.contains(language == .english ? "Sign in" : "重新登录"))
+                for reason in reasons {
+                    let error = AgentAPIError.server(status: 503, message: reason)
+                    XCTAssertEqual(
+                        composer.userFacingVoiceTranscriptionError(error),
+                        L10n.format("ui.speech_transcription_failed", guidance)
+                    )
+                }
+            }
+        }
+    }
+
+    @MainActor
     func testVoiceTranscriptionHidesServerAndDecodingDetails() {
         let composer = ComposerView()
         let serverDetail = "Codex 登录态语音转写返回 HTTP 500：upstream internal response"

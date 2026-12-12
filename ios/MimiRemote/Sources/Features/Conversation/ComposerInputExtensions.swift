@@ -1674,6 +1674,11 @@ extension ComposerView {
         if message.hasPrefix("未找到 Codex 登录态，") {
             return L10n.text("ui.voice_transcription_codex_login_missing")
         }
+        // 电脑端的登录指引是中文，按已知原因提供当前语言的操作提示，避免把普通上游错误也当作登录失败。
+        if message.hasPrefix("Codex 登录态已过期，") || message.hasPrefix("Codex 登录态已失效，")
+            || message.hasPrefix("Codex 登录态缺少 access_token，") || message.hasPrefix("当前 Codex 不是 ChatGPT 登录模式，") {
+            return L10n.text("ui.voice_transcription_codex_sign_in")
+        }
         return nil
     }
 
