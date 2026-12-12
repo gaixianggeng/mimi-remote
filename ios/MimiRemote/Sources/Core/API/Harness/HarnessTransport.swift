@@ -516,6 +516,7 @@ final class URLSessionHarnessStreamTransport: HarnessStreamTransport {
         request.timeoutInterval = 20
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         MimiProtocolContract.applyClientHeaders(to: &request)
+        MimiClientPresence.apply(to: &request, token: token)
         return request
     }
 

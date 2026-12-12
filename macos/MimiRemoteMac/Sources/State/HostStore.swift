@@ -16,6 +16,7 @@ enum DiagnosticsFocus: Equatable, Hashable, Sendable {
 @MainActor
 @Observable
 final class HostStore {
+    let workspace = WorkspaceState()
     var lifecycle: HostLifecycleState = .loading {
         didSet {
             // 重启期间会暂时没有登记。此前发出的观察不能把这次换代当成服务已停止。
@@ -1090,13 +1091,15 @@ final class HostStore {
 
     /// 菜单栏弹窗关闭后对应 View 可能立即销毁，因此停止任务必须由长生命周期的 Store 持有。
     /// 这个同步入口还会立即更新 UI，让用户明确知道点击已经生效。
-    func requestStopServiceAndQuit() {
+    func requestStopServiceAndQuit(onFailure: @escaping @MainActor () -> Void = {}) {
         guard !isBusy, stopServiceAndQuitTask == nil else { return }
         isBusy = true
         isStoppingForQuit = true
         lastError = nil
         stopServiceAndQuitTask = Task { [weak self] in
-            await self?.performStopServiceAndQuit()
+            guard let self else { return }
+            await self.performStopServiceAndQuit()
+            if !self.isStoppingForQuit { onFailure() }
         }
     }
 

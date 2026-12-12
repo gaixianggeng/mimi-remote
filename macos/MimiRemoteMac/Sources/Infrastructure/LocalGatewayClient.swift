@@ -138,6 +138,8 @@ typealias TCPPeerPIDVerifier = @Sendable (
 struct DesktopSessionListing: Equatable, Sendable {
     let sessions: [DesktopSession]
     let hasMore: Bool
+    /// 已读到可展示的会话，但服务明确提示存在缺失或无法确认列表是否完整。
+    var warning: String? = nil
 }
 
 protocol DesktopSessionSource: Sendable {
@@ -216,23 +218,191 @@ struct LocalGatewayClient: DesktopSessionSource {
     }
 
     func listSessions(runtime: SessionRuntime, port: Int, pageBudget: Int) async throws -> DesktopSessionListing {
+        if runtime == .deepseek {
+            // DeepSeek 只支持 Harness 原生中继，不允许降级到 app-server。
+            return try await listHarnessSessions(port: port)
+        }
         let channel = try await connect(runtime: runtime, port: port)
         defer { channel.close() }
+        return try await Self.readThreadList(runtime: runtime, pageBudget: pageBudget) { cursor in
+            try await channel.call("thread/list", params: Self.threadListParams(cursor: cursor))
+        }
+    }
 
+    static func readThreadList(
+        runtime: SessionRuntime,
+        pageBudget: Int,
+        fetch: (String?) async throws -> [String: Any]
+    ) async throws -> DesktopSessionListing {
         var sessions: [DesktopSession] = []
         var seen = Set<String>()
         var cursor: String?
         var pages = 0
+        var retriedPage = false
+        var warning: String?
         repeat {
-            let result = try await channel.call("thread/list", params: Self.threadListParams(cursor: cursor))
+            try Task.checkCancellation()
+            let result = try await fetch(cursor)
+            if runtime == .agy, !(result["data"] is [[String: Any]]) {
+                throw LocalGatewayError.invalidResponse
+            }
             let page = DesktopSessionParser.page(from: result, runtime: runtime)
             for session in page.sessions where seen.insert(session.id).inserted {
                 sessions.append(session)
             }
             cursor = page.nextCursor
+            if runtime == .agy {
+                let metadata = result["listMeta"] as? [String: Any]
+                let disposition = metadata?["pageDisposition"] as? String
+                if disposition == "same_page_retry" {
+                    // 网关可能正在核对仓库归属。仅在签发游标的连接内重取一次，这次不消耗翻页预算。
+                    if !retriedPage, cursor != nil {
+                        retriedPage = true
+                        continue
+                    }
+                    warning = "Antigravity 部分会话仍在确认项目归属，请稍后刷新。"
+                    cursor = nil
+                    break
+                }
+                if metadata?["schemaVersion"] as? Int != 1 ||
+                    metadata?["complete"] as? Bool != true || disposition != "advance" {
+                    warning = "Antigravity 的会话列表可能不完整，请稍后刷新。"
+                }
+                retriedPage = false
+            }
             pages += 1
         } while cursor != nil && pages < max(1, pageBudget)
-        return DesktopSessionListing(sessions: sessions, hasMore: cursor != nil)
+        return DesktopSessionListing(sessions: sessions, hasMore: cursor != nil, warning: warning)
+    }
+
+    private func listHarnessSessions(port: Int) async throws -> DesktopSessionListing {
+        let token = try await claimToken(port: port)
+        let rpcID = UUID().uuidString
+        let request = try harnessListRequest(port: port, token: token, rpcID: rpcID)
+        let response: URLResponse
+        let data: Data
+        do {
+            (data, response) = try await session.data(for: request, delegate: LocalRequestDelegate())
+        } catch let error as URLError where error.code == .timedOut {
+            throw LocalGatewayError.timedOut
+        } catch {
+            try Task.checkCancellation()
+            throw LocalGatewayError.connectionFailed("无法连接本机的 Mimi 服务。")
+        }
+        guard let response = response as? HTTPURLResponse else { throw LocalGatewayError.invalidResponse }
+        return try Self.decodeHarnessListing(data: data, status: response.statusCode, rpcID: rpcID)
+    }
+
+    func harnessListRequest(port: Int, token: String, rpcID: String) throws -> URLRequest {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/api/harness/rpc") else {
+            throw LocalGatewayError.invalidResponse
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: requestTimeout)
+        request.httpMethod = "POST"
+        request.httpShouldHandleCookies = false
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        // session/list 无服务端分页。省略 cwd 以复用网关的授权目录裁剪。
+        request.httpBody = try JSONSerialization.data(withJSONObject: [
+            "rpcId": rpcID,
+            "method": "session/list",
+            "args": ["_request": [String: String]()],
+        ] as [String: Any])
+        return request
+    }
+
+    static func decodeHarnessListing(data: Data, status: Int, rpcID: String) throws -> DesktopSessionListing {
+        switch status {
+        case 200: break
+        case 401, 403:
+            throw LocalGatewayError.claimRejected("本机服务拒绝了会话请求，请重新验证连接。")
+        case 404, 405:
+            throw LocalGatewayError.runtimeUnavailable("本机服务暂不支持读取 DeepSeek 会话，请检查服务版本。")
+        case 429:
+            throw LocalGatewayError.runtimeUnavailable("DeepSeek 请求过多，请稍后再试。")
+        default:
+            throw LocalGatewayError.runtimeUnavailable("无法读取 DeepSeek 会话，请在「助手」中检查 Harness 连接。")
+        }
+        guard let response = try? JSONDecoder().decode(HarnessListResponse.self, from: data),
+              response.type == "server-response", response.rpcId == rpcID else {
+            throw LocalGatewayError.invalidResponse
+        }
+        guard response.result.ok else {
+            // HTTP 200 仍可能是上游业务失败。不要将上游详情或启动凭据放进界面。
+            throw LocalGatewayError.runtimeUnavailable("Harness 未能返回会话，请在「助手」中重新检测 DeepSeek。")
+        }
+        guard let items = response.result.value?.items else {
+            throw LocalGatewayError.invalidResponse
+        }
+        var seen = Set<String>()
+        var sessions: [DesktopSession] = []
+        for item in items {
+            let id = item.sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty else { throw LocalGatewayError.invalidResponse }
+            let parent = item.parentSessionId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard seen.insert(id).inserted, parent.isEmpty, item.origin != "subagent", item.blank != true else { continue }
+            let cwd = item.cwd ?? ""
+            let title = item.projections?.values?.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let updatedAt = item.updatedAt.flatMap { $0 > 0 ? Date(timeIntervalSince1970: Double($0) / 1000) : nil }
+            sessions.append(DesktopSession(
+                threadID: id,
+                runtime: .deepseek,
+                title: title.isEmpty ? DesktopSessionParser.untitled : title,
+                projectName: cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent,
+                cwd: cwd,
+                updatedAt: updatedAt,
+                activity: item.running == true ? .running : .idle,
+                holder: nil
+            ))
+        }
+        return DesktopSessionListing(sessions: sessions, hasMore: false)
+    }
+
+    private struct HarnessListResponse: Decodable {
+        let type: String
+        let rpcId: String
+        let result: RPCResult
+
+        struct RPCResult: Decodable {
+            let ok: Bool
+            let value: Value?
+        }
+
+        struct Value: Decodable {
+            let items: [Item]
+        }
+
+        struct Item: Decodable {
+            let sessionId: String
+            let parentSessionId: String?
+            let origin: String?
+            let blank: Bool?
+            let cwd: String?
+            let updatedAt: Int64?
+            let running: Bool?
+            let projections: Projections?
+        }
+
+        struct Projections: Decodable {
+            let values: Values?
+        }
+
+        struct Values: Decodable {
+            let title: String?
+        }
+    }
+
+    /// 本机带凭据的请求只发送到回环地址。
+    private final class LocalRequestDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping @Sendable (URLRequest?) -> Void
+        ) {
+            completionHandler(nil)
+        }
     }
 
     /// 默认对端 PID 核验：在写入任何凭据字节前，通过内核 `lsof` 确认 `expectedPID` 自身持有该条已建立 TCP 四元组。

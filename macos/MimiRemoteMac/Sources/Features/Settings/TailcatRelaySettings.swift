@@ -271,7 +271,6 @@ enum TailcatRelayPresentation {
 struct TailcatRelaySettings: View {
     let store: HostStore
 
-    @Environment(\.openWindow) private var openWindow
     @State private var confirmsTailcatReset = false
     @State private var isApplyingRelay = false
 
@@ -294,10 +293,6 @@ struct TailcatRelaySettings: View {
     }
 
     private func showPairing() async {
-        store.preferredPairingTransport = .tailcat
-        openWindow(id: AppWindow.pairing.rawValue)
-        DispatchQueue.main.async {
-            NSApplication.shared.activate(ignoringOtherApps: true)
-        }
+        store.presentPairing(.tailcat)
     }
 }

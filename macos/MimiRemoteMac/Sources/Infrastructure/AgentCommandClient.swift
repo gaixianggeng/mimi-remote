@@ -179,6 +179,9 @@ struct AgentCommandClient: Sendable {
     var restoreNetwork: @Sendable (NetworkConfigurationResult) async throws -> NetworkConfigurationResult = { _ in
         throw AgentClientError.commandFailed("当前 agentd 不支持连接配置恢复。")
     }
+    var connectedClients: @Sendable () async throws -> ClientSnapshot = {
+        throw AgentClientError.commandFailed("当前服务暂不支持查看在线客户端。")
+    }
     var diagnosticsStatus: @Sendable () async throws -> AgentDiagnosticsStatus = {
         throw AgentClientError.commandFailed("当前 agentd 不支持诊断日志，请更新 App。")
     }
@@ -730,6 +733,14 @@ extension AgentCommandClient {
                     timeout: AgentCommandTimeouts.network
                 ))
             },
+            connectedClients: {
+                let binary = try requireEmbeddedBinary()
+                return try decode(ClientSnapshot.self, from: try await execute(
+                    binary: binary,
+                    arguments: diagnosticsArguments(action: .clients),
+                    timeout: .seconds(4)
+                ))
+            },
             diagnosticsStatus: {
                 let binary = try requireEmbeddedBinary()
                 return try decode(AgentDiagnosticsStatus.self, from: try await execute(
@@ -937,7 +948,7 @@ extension AgentCommandClient {
     }
 
     enum DiagnosticsAction: String {
-        case status, start, stop, clear, export
+        case status, start, stop, clear, export, clients
     }
 
     static func diagnosticsArguments(action: DiagnosticsAction) -> [String] {

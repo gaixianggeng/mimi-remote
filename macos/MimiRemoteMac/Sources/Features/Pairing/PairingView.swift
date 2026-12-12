@@ -6,8 +6,7 @@ struct PairingView: View {
     let store: HostStore
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.openSettings) private var openSettings
-    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismiss) private var dismiss
     @State private var pairingStore: PairingWindowStore?
     @State private var contentOverflows = false
     @State private var isApplyingRelay = false
@@ -17,6 +16,15 @@ struct PairingView: View {
 
     var body: some View {
         VStack(spacing: 10) {
+            HStack {
+                Text("配对设备").font(.title3.weight(.semibold))
+                Spacer()
+                Button("完成") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(cannotDismiss)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 16)
             if let pairingStore {
                 PairingNetworkPicker(
                     selection: Binding(
@@ -38,14 +46,15 @@ struct PairingView: View {
                 PairingLoadingState()
             }
         }
-        .frame(minWidth: 440, minHeight: 580)
+        .frame(width: 478, height: min(680, max(420, (NSScreen.main?.visibleFrame.height ?? 760) - 110)))
+        .interactiveDismissDisabled(cannotDismiss)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if let pairingStore {
                 pairingFooter(pairingStore)
             }
         }
         // macOS 26 的玻璃材质留给窗口 chrome 和操作控件，二维码内容层保持安静、稳定。
-        .containerBackground(for: .window) {
+        .background {
             PairingWindowBackdrop()
         }
         .task {
@@ -103,8 +112,7 @@ struct PairingView: View {
         if let pairingStore { return pairingStore }
         let created = PairingWindowStore(
             dependencies: .live(hostStore: store, openWindow: { window in
-                openWindow(id: window.rawValue)
-                activateApplication()
+                leavePairing(for: window == .diagnostics ? .diagnostics : .overview)
             }) { target in
                 handleOpenSettings(target)
             },
@@ -129,26 +137,28 @@ struct PairingView: View {
         case .dateTime:
             store.openDateTimeSettings()
         case .assistants:
-            store.requestedSettingsSection = .assistants
-            openSettings()
-            activateApplication()
+            leavePairing(for: .assistants)
         case .managedConnection:
-            store.requestedSettingsSection = .connections
-            openSettings()
-            activateApplication()
+            leavePairing(for: .connections)
+            store.workspace.reveal(.tailcat)
+        case .connections:
+            leavePairing(for: .connections)
         case .hostRecovery:
             store.requestedDiagnosticsFocus = .hostRecovery
-            openWindow(id: AppWindow.diagnostics.rawValue)
-            activateApplication()
-        case .connections, .windowsFirewall, .windowsNetworkProfile:
+            leavePairing(for: .diagnostics)
+        case .windowsFirewall, .windowsNetworkProfile:
             break
         }
     }
 
-    private func activateApplication() {
-        DispatchQueue.main.async {
-            NSApplication.shared.activate(ignoringOtherApps: true)
-        }
+    private var cannotDismiss: Bool {
+        isApplyingRelay || pairingStore?.isApplyingFix == true || pairingStore?.isEnablingTransport == true
+    }
+
+    private func leavePairing(for page: WorkspacePage) {
+        guard let pairingStore else { return }
+        pairingStore.invalidateIssuedPairing()
+        store.workspace.leavePairing(for: page, transport: pairingStore.selectedTransport)
     }
 
     @ViewBuilder

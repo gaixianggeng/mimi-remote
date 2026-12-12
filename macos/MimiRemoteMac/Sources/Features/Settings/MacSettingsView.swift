@@ -5,223 +5,218 @@ import UniformTypeIdentifiers
 struct MacSettingsView: View {
     let store: HostStore
     let updates: AppUpdateStore
-    @Environment(\.openWindow) private var openWindow
+    @AppStorage("showMenuBarExtra") private var showsMenu = true
     @State private var confirmsCodexSessionRepair = false
     @State private var confirmsRestore = false
     @State private var workspaceScopeStore: WorkspaceScopeStore?
     @State private var isChoosingBrowseScope = false
 
     var body: some View {
-        ScrollViewReader { proxy in
-            Form {
-                Section("软件更新") {
-                    AppUpdateView(updates: updates)
-                }
-
-                // 明确 `open_settings(assistants)` 落点：在设置页可直接管理 4 个 AI 编程助手。
-                Section("AI 编程助手") {
-                    if MenuBarPresentation.showsUnconfiguredGuideCard(
-                        lifecycle: store.lifecycle,
-                        isOnboardingInProgress: store.isOnboardingInProgress,
-                        hasConfiguration: store.hasConfiguration()
-                    ) {
-                        Text("完成首次设置后，即可在此统一启用、关闭或排查 Codex、Claude Code、Antigravity 与 DeepSeek。")
-                            .font(.caption)
+        @Bindable var workspace = store.workspace
+        TabView(selection: $workspace.settings) {
+            Tab("通用", systemImage: "gearshape", value: SettingsTab.general) {
+                Form {
+                    Section("窗口与菜单栏") {
+                        Toggle("在菜单栏显示 Mimi", isOn: $showsMenu)
+                        Text("关闭主窗口后服务继续运行。点按 Dock 中的 Mimi 图标可重新打开窗口。")
+                            .font(.callout)
                             .foregroundStyle(.secondary)
-                        Button(MenuBarPresentation.unconfiguredGuideButtonTitle(isOnboardingInProgress: store.isOnboardingInProgress)) {
-                            openWindow(id: AppWindow.dashboard.rawValue)
-                            NSApplication.shared.activate(ignoringOtherApps: true)
-                        }
-                    } else {
-                        ModuleControlsGroup(store: store, group: .agents)
                     }
-                }
-                .id(MacSettingsSection.assistants)
-
-                Section("启动") {
-                    Toggle("登录 Mac 时启动菜单栏和服务", isOn: Binding(
-                        get: { store.launchesAtLogin },
-                        set: { enabled in
-                            Task { await store.setLaunchAtLogin(enabled) }
-                        }
-                    ))
-                    Button("打开系统登录项设置…") {
-                        store.openLoginItemsSettings()
-                    }
-                }
-
-                Section("服务") {
-                    LabeledContent("当前状态", value: store.lifecycle.title)
-                    LabeledContent("运行方式", value: ownerTitle)
-                    if let status = store.status {
-                        LabeledContent("Endpoint", value: status.endpoint)
-                        LabeledContent("agentd 版本", value: status.version)
-                    }
-                    Button("修复共享运行环境…") { confirmsCodexSessionRepair = true }
-                        .disabled(store.isBusy || store.owner != .macApp)
-                    if let notice = store.codexSessionRepairNotice { Text(notice) }
-                    if store.lastError != nil { Text("服务操作未完成，请在诊断中重新检查。") }
-                    if store.canRestoreHomebrew {
-                        Button("停止 App 服务并恢复 Homebrew…", role: .destructive) {
-                            confirmsRestore = true
-                        }
-                    }
-                }
-
-                TailcatRelaySettings(store: store)
-                    .id(MacSettingsSection.connections)
-
-                Section("代码目录与浏览范围") {
-                    if let scope = workspaceScopeStore {
-                        LabeledContent("代码目录", value: scope.scanRoot?.path ?? "未读取")
-                        LabeledContent("手机可浏览范围", value: scope.browseRoot?.path ?? "未读取")
-                        Text("默认按最小权限仅授权手机访问所选代码目录。如需让手机浏览更大目录树，可在此查看完整授权范围并显式确认；取消不会影响已有配对。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        HStack(spacing: 10) {
-                            Button("扩大代码浏览范围（可选）…") {
-                                isChoosingBrowseScope = true
-                            }
-                            .disabled(!scope.canWidenBrowseScope)
-
-                            Button("刷新目录范围") {
-                                Task { await scope.refresh() }
-                            }
-                            .disabled(scope.isLoading || scope.isApplying)
-                        }
-
-                        if let statusMessage = scope.statusMessage {
-                            Text(statusMessage)
-                                .font(.caption)
-                                .foregroundStyle(Color.mimiPrimary)
-                        }
-                        if let errorMessage = scope.errorMessage {
-                            Text(errorMessage)
-                                .font(.caption)
-                                .foregroundStyle(.red)
-                        }
-                    } else {
-                        ProgressView("正在读取当前代码目录范围…")
-                            .controlSize(.small)
-                    }
-                }
-
-                Section("文件访问与本地网络权限") {
-                    let fileAccess = FileAccessSettingsPresentation.make(
-                        owner: store.owner,
-                        photosAccess: store.photosAccess
-                    )
-                    LabeledContent("本地网络", value: workspaceScopeStore?.localNetworkStatus ?? "尚未确认")
-                    Button(FileAccessSettingsPresentation.localNetworkActionTitle) {
-                        store.openLocalNetworkSettings()
-                    }
-                    Text(fileAccess.localNetworkCaption)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    Divider()
-
-                    LabeledContent("照片图库", value: fileAccess.photosStatus)
-                    if let action = fileAccess.photosAction {
-                        Button(action.title) {
-                            Task { await store.requestPhotosAccess() }
-                        }
-                    }
-                    Text(fileAccess.photosCaption)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button(FileAccessSettingsPresentation.fullDiskAccessActionTitle) {
-                        store.openFullDiskAccessSettings()
-                    }
-                    Text(fileAccess.fullDiskAccessCaption)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                .id(MacSettingsSection.fileAccess)
-                .onAppear {
-                    store.refreshPermissionsOnReturn()
-                }
-
-                Section("隐私") {
-                    Text("Mimi Remote Mac 不上传日志、代码、Token 或使用数据。长期 Token 只保存在 agentd 的私有配置中，App 只处理短期配对票据。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    startupSection
+                    privacySection
                 }
             }
-            .formStyle(.grouped)
-            .scenePadding()
-            .frame(width: 560, height: 740)
-            .task {
-                if workspaceScopeStore == nil {
-                    workspaceScopeStore = WorkspaceScopeStore(dependencies: .live(hostStore: store))
+            Tab("目录与权限", systemImage: "folder.badge.gearshape", value: SettingsTab.permissions) {
+                permissions
+            }
+            Tab("更新", systemImage: "arrow.down.circle", value: SettingsTab.updates) {
+                Form {
+                    Section("软件更新") { AppUpdateView(updates: updates) }
                 }
-                await store.refreshIfNeeded()
-                await store.refreshTailcatStatus()
-                await workspaceScopeStore?.refresh()
-                scrollToRequestedSectionIfNeeded(using: proxy)
+                .disabled(workspace.isDemo)
             }
-            .onChange(of: store.requestedSettingsSection) { _, _ in
-                scrollToRequestedSectionIfNeeded(using: proxy)
+            Tab("高级", systemImage: "slider.horizontal.3", value: SettingsTab.advanced) {
+                Form { serviceSection }
             }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                // 从系统设置返回时自动做被动权限与目录范围刷新，绝不主动启动服务。
-                store.refreshPermissionsOnReturn()
-                Task { await workspaceScopeStore?.refresh() }
+        }
+        .formStyle(.grouped)
+        .frame(width: 568, height: 462)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard !workspace.isDemo else { return }
+            store.refreshPermissionsOnReturn()
+            if workspace.settings == .permissions { Task { await workspaceScopeStore?.refresh() } }
+        }
+        .confirmationDialog(
+            "修复共享运行环境？",
+            isPresented: $confirmsCodexSessionRepair,
+            titleVisibility: .visible
+        ) {
+            Button("停止服务并修复", role: .destructive) {
+                Task { await store.repairSharedCodexRuntime() }
             }
-            .fileImporter(
-                isPresented: $isChoosingBrowseScope,
-                allowedContentTypes: [.folder],
-                allowsMultipleSelection: false
-            ) { result in
-                guard let url = try? result.get().first else { return }
-                workspaceScopeStore?.prepareWidenPreview(proposedBrowseRoot: url)
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("请先结束所有共享的 Codex 任务和其他 Mimi 活动任务，并关闭 Codex Desktop 的 SSH 共享页面。此操作不会修改钥匙串授权或删除任务历史。检测到活动任务或其他连接时会拒绝修复。")
+        }
+        .alert("恢复 Homebrew 服务？", isPresented: $confirmsRestore) {
+            Button("取消", role: .cancel) {}
+            Button("停止 App 服务并恢复", role: .destructive) {
+                Task { await store.restoreHomebrew() }
             }
-            .sheet(
-                item: Binding(
-                    get: { workspaceScopeStore?.pendingPreview.map(IdentifiedBrowseScopePreview.init) },
-                    set: { if $0 == nil { workspaceScopeStore?.cancelWidenPreview() } }
-                )
-            ) { item in
-                WidenBrowseScopeConfirmationSheet(
-                    preview: item.preview,
-                    isApplying: workspaceScopeStore?.isApplying ?? false,
-                    onCancel: { workspaceScopeStore?.cancelWidenPreview() },
-                    onConfirm: { Task { await workspaceScopeStore?.confirmWidenBrowseScope() } }
-                )
-            }
-            .confirmationDialog(
-                "修复共享运行环境？",
-                isPresented: $confirmsCodexSessionRepair,
-                titleVisibility: .visible
-            ) {
-                Button("停止服务并修复", role: .destructive) {
-                    Task { await store.repairSharedCodexRuntime() }
+        } message: {
+            Text("切换期间移动设备会短暂断开；Homebrew 启动失败时会自动恢复 App 服务。")
+        }
+    }
+
+    private var startupSection: some View {
+        Section("启动") {
+            Toggle("登录 Mac 时启动 Mimi 和后台服务", isOn: Binding(
+                get: { store.launchesAtLogin },
+                set: { enabled in
+                    Task { await store.setLaunchAtLogin(enabled) }
                 }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("请先结束所有共享的 Codex 任务和其他 Mimi 活动任务，并关闭 Codex Desktop 的 SSH 共享页面。此操作不会修改钥匙串授权或删除任务历史。检测到活动任务或其他连接时会拒绝修复。")
-            }
-            .alert("恢复 Homebrew 服务？", isPresented: $confirmsRestore) {
-                Button("取消", role: .cancel) {}
-                Button("停止 App 服务并恢复", role: .destructive) {
-                    Task { await store.restoreHomebrew() }
-                }
-            } message: {
-                Text("切换期间移动设备会短暂断开；Homebrew 启动失败时会自动恢复 App 服务。")
+            ))
+            Button("打开系统登录项设置…") {
+                store.openLoginItemsSettings()
             }
         }
     }
 
-    private func scrollToRequestedSectionIfNeeded(using proxy: ScrollViewProxy) {
-        guard let section = store.requestedSettingsSection else { return }
-        DispatchQueue.main.async {
-            withAnimation {
-                proxy.scrollTo(section, anchor: .top)
+    private var privacySection: some View {
+        Section("隐私") {
+            Text("Mimi Remote Mac 不上传日志、代码、Token 或使用数据。长期 Token 只保存在 agentd 的私有配置中，App 只处理短期配对票据。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var serviceSection: some View {
+        Section("服务") {
+            LabeledContent("当前状态", value: store.lifecycle.title)
+            LabeledContent("运行方式", value: ownerTitle)
+            if let status = store.status {
+                LabeledContent("服务地址", value: status.endpoint).textSelection(.enabled)
+                LabeledContent("已授权项目", value: String(status.projects))
+                LabeledContent("agentd 版本", value: status.version)
             }
-            store.requestedSettingsSection = nil
+            Button("修复共享运行环境…") { confirmsCodexSessionRepair = true }
+                .disabled(store.isBusy || store.owner != .macApp)
+            if let notice = store.codexSessionRepairNotice { Text(notice) }
+            if store.lastError != nil { Text("服务操作未完成，请在诊断中重新检查。") }
+            if store.canRestoreHomebrew {
+                Button("停止 App 服务并恢复 Homebrew…", role: .destructive) {
+                    confirmsRestore = true
+                }
+            }
+        }
+    }
+
+    private var permissions: some View {
+        Form {
+            Section("代码目录与浏览范围") {
+                if let scope = workspaceScopeStore {
+                    LabeledContent("代码目录", value: scope.scanRoot?.path ?? "未读取")
+                    LabeledContent("手机可浏览范围", value: scope.browseRoot?.path ?? "未读取")
+                    Text("默认按最小权限仅授权手机访问所选代码目录。如需让手机浏览更大目录树，可在此查看完整授权范围并显式确认；取消不会影响已有配对。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    HStack(spacing: 10) {
+                        Button("扩大代码浏览范围（可选）…") {
+                            isChoosingBrowseScope = true
+                        }
+                        .disabled(!scope.canWidenBrowseScope)
+
+                        Button("刷新目录范围") {
+                            Task { await scope.refresh() }
+                        }
+                        .disabled(scope.isLoading || scope.isApplying)
+                    }
+
+                    if let statusMessage = scope.statusMessage {
+                        Text(statusMessage)
+                            .font(.caption)
+                            .foregroundStyle(Color.mimiPrimary)
+                    }
+                    if let errorMessage = scope.errorMessage {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                } else if store.workspace.isDemo {
+                    Text("演示模式下不读取本机目录。")
+                } else {
+                    ProgressView("正在读取当前代码目录范围…")
+                        .controlSize(.small)
+                }
+            }
+
+            Section("文件访问与本地网络权限") {
+                let fileAccess = FileAccessSettingsPresentation.make(
+                    owner: store.owner,
+                    photosAccess: store.photosAccess
+                )
+                LabeledContent("本地网络", value: workspaceScopeStore?.localNetworkStatus ?? "尚未确认")
+                Button(FileAccessSettingsPresentation.localNetworkActionTitle) {
+                    store.openLocalNetworkSettings()
+                }
+                Text(fileAccess.localNetworkCaption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Divider()
+
+                LabeledContent("照片图库", value: fileAccess.photosStatus)
+                if let action = fileAccess.photosAction {
+                    Button(action.title) {
+                        Task { await store.requestPhotosAccess() }
+                    }
+                }
+                Text(fileAccess.photosCaption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button(FileAccessSettingsPresentation.fullDiskAccessActionTitle) {
+                    store.openFullDiskAccessSettings()
+                }
+                Text(fileAccess.fullDiskAccessCaption)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .id(MacSettingsSection.fileAccess)
+            .onAppear {
+                store.refreshPermissionsOnReturn()
+            }
+
+        }
+        .task {
+            guard !store.workspace.isDemo else { return }
+            if workspaceScopeStore == nil {
+                workspaceScopeStore = WorkspaceScopeStore(dependencies: .live(hostStore: store))
+            }
+            await workspaceScopeStore?.refresh()
+        }
+        .fileImporter(
+            isPresented: $isChoosingBrowseScope,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            guard let url = try? result.get().first else { return }
+            workspaceScopeStore?.prepareWidenPreview(proposedBrowseRoot: url)
+        }
+        .sheet(
+            item: Binding(
+                get: { workspaceScopeStore?.pendingPreview.map(IdentifiedBrowseScopePreview.init) },
+                set: { if $0 == nil { workspaceScopeStore?.cancelWidenPreview() } }
+            )
+        ) { item in
+            WidenBrowseScopeConfirmationSheet(
+                preview: item.preview,
+                isApplying: workspaceScopeStore?.isApplying ?? false,
+                onCancel: { workspaceScopeStore?.cancelWidenPreview() },
+                onConfirm: { Task { await workspaceScopeStore?.confirmWidenBrowseScope() } }
+            )
         }
     }
 

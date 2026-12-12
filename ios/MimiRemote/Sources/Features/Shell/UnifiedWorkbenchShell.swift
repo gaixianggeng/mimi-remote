@@ -67,6 +67,7 @@ struct UnifiedWorkbenchShell: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let scope = sessionScopeSync
 
         GeometryReader { proxy in
             let interfaceIdiom = interfaceIdiom ?? UIDevice.current.userInterfaceIdiom
@@ -227,6 +228,7 @@ struct UnifiedWorkbenchShell: View {
             }
         }
         .environment(\.composerLayoutHandoff, composerLayoutHandoff)
+        .task(id: scope) { await synchronizeSessionScope(scope) }
         .background {
             WorkbenchSizeTransitionObserver(gate: layoutModeCommitGate)
                 .accessibilityHidden(true)
@@ -1196,18 +1198,57 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
+    private var preferredWorkspaceRuntime: WorkspaceSessionRuntimeChoice {
+        WorkspaceSessionRuntimeChoice.resolvedPreferred(
+            preferredRawValue: preferredWorkspaceRuntimeRawValue,
+            enabledRawValue: enabledWorkspaceRuntimesRawValue
+        )
+    }
+
+    private var resolvedWorkspaceScope: WorkspaceSessionBrowseScope {
+        workspaceRuntimeSelection.resolvedBrowseScope(
+            preferredRuntime: preferredWorkspaceRuntime,
+            defaultShowAllRuntimes: defaultShowAllWorkspaceRuntimes,
+            availableRuntimeProviders: sessionStore.confirmedRuntimeProviders,
+            enabledRuntimes: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledWorkspaceRuntimesRawValue)
+        )
+    }
+
+    private struct SessionScopeSync: Equatable {
+        let host: HostScope
+        let generation: Int
+        let enabled: [WorkspaceSessionRuntimeChoice]
+        let selection: WorkspaceSessionBrowseScope
+    }
+
+    private var sessionScopeSync: SessionScopeSync? {
+        guard scenePhase == .active, appStore.connectionStatus.isConnected,
+              !appStore.isCredentialMemorySuspended, !appStore.requiresRePairing else { return nil }
+        return SessionScopeSync(
+            host: appStore.activeHostScope,
+            generation: appStore.connectionGeneration,
+            enabled: WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledWorkspaceRuntimesRawValue),
+            selection: resolvedWorkspaceScope
+        )
+    }
+
+    private func synchronizeSessionScope(_ input: SessionScopeSync?) async {
+        guard let input, !Task.isCancelled, input == sessionScopeSync,
+              let token = try? appStore.client().token,
+              let scope = MimiClientPresence.rememberScope(
+                  token: token, enabled: input.enabled.map(\.runtimeProvider), selection: input.selection.id
+              ) else { return }
+        await MimiClientPresence.synchronize(scope) {
+            guard input == sessionScopeSync, let client = try? appStore.client(), client.token == token else { return nil }
+            return client
+        }
+    }
+
     func workspaces(
         layout: WorkbenchLayout,
         bottomContentMargin: CGFloat? = nil
     ) -> some View {
-        let preferredRuntime = WorkspaceSessionRuntimeChoice.resolvedPreferred(
-            preferredRawValue: preferredWorkspaceRuntimeRawValue,
-            enabledRawValue: enabledWorkspaceRuntimesRawValue
-        )
-        let enabledSet = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(
-            from: enabledWorkspaceRuntimesRawValue
-        )
-        return WorkspaceWorkbenchRootView(
+        WorkspaceWorkbenchRootView(
             usesCompactNavigation: layout.usesCompactNavigation,
             isPhone: layout.isPhone,
             bottomContentMargin: bottomContentMargin,
@@ -1219,17 +1260,10 @@ struct UnifiedWorkbenchShell: View {
                 openSession(session, source: .workspaces, layout: layout)
             },
             browseScope: Binding(
-                get: {
-                    workspaceRuntimeSelection.resolvedBrowseScope(
-                        preferredRuntime: preferredRuntime,
-                        defaultShowAllRuntimes: defaultShowAllWorkspaceRuntimes,
-                        availableRuntimeProviders: sessionStore.confirmedRuntimeProviders,
-                        enabledRuntimes: enabledSet
-                    )
-                },
+                get: { resolvedWorkspaceScope },
                 set: { workspaceRuntimeSelection.setBrowseScope($0) }
             ),
-            preferredRuntime: preferredRuntime,
+            preferredRuntime: preferredWorkspaceRuntime,
             browseSelection: workspaceBrowseSelection
         )
         .environment(\.workspaceOpenAllSessions, {

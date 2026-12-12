@@ -370,6 +370,7 @@ func (r *Router) appServerClaudeGatewayWS(w http.ResponseWriter, req *http.Reque
 		}
 	}
 
+	defer r.trackConnectedClient(req, appServerRuntimeClaudeID)()
 	monitor := r.monitor.startGatewayConnection(requestRemoteHost(req), req.Host, "claude:"+filepath.Base(bin), time.Since(start))
 	done := make(chan string, 3)
 	var clientWriteMu sync.Mutex
@@ -881,6 +882,9 @@ func sanitizeClaudeBridgeDiagnostic(value string, sensitiveValues []string) stri
 
 func sanitizeGatewayDiagnostic(value string) string {
 	line := strings.TrimSpace(value)
+	if isClientSessionName(line) {
+		return "<redacted client>"
+	}
 	if line == "" {
 		return ""
 	}
