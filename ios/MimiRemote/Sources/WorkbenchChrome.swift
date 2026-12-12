@@ -1334,16 +1334,38 @@ struct SessionInspectorPresentation: ViewModifier {
 /// iPad 将它放入附着检查器列；iPhone 由外层 NavigationStack 原生 push。
 struct RelatedSessionConversationView: View {
     @EnvironmentObject private var sessionStore: SessionStore
-    @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-
     let relation: SessionContextSubagent
     let parentSessionID: SessionID
     let showsCloseButton: Bool
     var shouldHideTabBar = false
     let onClose: () -> Void
 
+    var body: some View {
+        RelatedSessionContent(
+            contextStore: sessionStore.contextStore, initial: relation, parentSessionID: parentSessionID,
+            showsCloseButton: showsCloseButton, shouldHideTabBar: shouldHideTabBar, onClose: onClose
+        )
+        .id(relation.id)
+    }
+}
+
+private struct RelatedSessionContent: View {
+    @EnvironmentObject private var sessionStore: SessionStore
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @ObservedObject var contextStore: SessionContextStore
+    let initial: SessionContextSubagent
+    let parentSessionID: SessionID
+    let showsCloseButton: Bool
+    let shouldHideTabBar: Bool
+    let onClose: () -> Void
+
+    private var relation: SessionContextSubagent {
+        contextStore.context(for: parentSessionID)?.subagents.first(where: { $0.id == initial.id }) ?? initial
+    }
+
+    @State private var attempt = 0
     @State private var isLoading = true
     @State private var didFailToLoad = false
     @State private var measuredContentWidth: CGFloat?
@@ -1385,16 +1407,18 @@ struct RelatedSessionConversationView: View {
                     .overlay(tokens.border.opacity(0.72))
 
                 ZStack {
-                    ConversationTimelineView(layout: layout, sessionID: relation.id)
-
                     if isLoading {
                         LoadingStateView(message: L10n.text("ui.loading"))
-                    } else if didFailToLoad && childSession == nil {
-                        ContentUnavailableView(
-                            L10n.text("ui.sub_agent"),
-                            systemImage: "exclamationmark.triangle",
-                            description: Text(L10n.text("ui.sub_agent_unavailable"))
-                        )
+                    } else if didFailToLoad || sessionStore.selectedSessionID != parentSessionID {
+                        ContentUnavailableView {
+                            Label(L10n.text("ui.sub_agent"), systemImage: "exclamationmark.triangle")
+                        } description: {
+                            Text(L10n.text("ui.sub_agent_unavailable"))
+                        } actions: {
+                            Button(L10n.text("ui.retry")) { attempt += 1 }
+                        }
+                    } else {
+                        ConversationTimelineView(layout: layout, sessionID: relation.id)
                     }
                 }
             }
@@ -1413,7 +1437,7 @@ struct RelatedSessionConversationView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
         .accessibilityIdentifier("subagent.conversation.\(relation.id)")
-        .task(id: relation.id) {
+        .task(id: attempt) {
             isLoading = true
             didFailToLoad = false
             let loaded = await sessionStore.prepareRelatedSession(
@@ -1445,7 +1469,7 @@ struct RelatedSessionConversationView: View {
                     if let role = relation.role, !role.isEmpty {
                         Text(role)
                     }
-                    Text(childSession?.displayStatusText ?? statusText)
+                    Text(statusText)
                     if isReadOnly {
                         Label(L10n.text("ui.read_only"), systemImage: "lock.fill")
                     }
@@ -1477,66 +1501,46 @@ struct RelatedSessionConversationView: View {
     }
 
     private func relatedFooter(tokens: ThemeTokens) -> some View {
-        Label(
-            isReadOnly
-                ? L10n.text("ui.sub_agent_managed_read_only")
-                : L10n.text("ui.sub_agent_managed_by_parent"),
-            systemImage: isReadOnly ? "lock.fill" : "person.2.fill"
-        )
-        .font(themeStore.uiFont(.caption, weight: .medium))
-        .foregroundStyle(tokens.secondaryText)
-        .frame(maxWidth: .infinity, minHeight: 44)
-        .padding(.horizontal, 12)
+        VStack(spacing: 0) {
+            if !isLoading && !didFailToLoad {
+                SubagentApprovalCards(parent: parentSessionID, child: relation.id, contextStore: contextStore)
+                    .padding(.horizontal, 12)
+            }
+
+            Label(
+                isReadOnly
+                    ? L10n.text("ui.sub_agent_managed_read_only")
+                    : L10n.text("ui.sub_agent_managed_by_parent"),
+                systemImage: isReadOnly ? "lock.fill" : "person.2.fill"
+            )
+            .font(themeStore.uiFont(.caption, weight: .medium))
+            .foregroundStyle(tokens.secondaryText)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .padding(.horizontal, 12)
+        }
         .background(WorkbenchMaterial.surface)
         .overlay(alignment: .top) {
             Rectangle()
                 .fill(tokens.border.opacity(0.72))
                 .frame(height: 0.5)
         }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
-    private var normalizedStatus: String {
-        (childSession?.status ?? relation.status ?? "").lowercased()
+    private var productStatus: SubagentProductStatus {
+        SubagentStatusPresentation.productStatus(for: relation, session: childSession)
     }
 
     private var statusText: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return L10n.text("ui.running")
-        case "completed", "complete", "success", "succeeded":
-            return L10n.text("ui.complete")
-        case "systemerror", "failed":
-            return L10n.text("ui.abnormal")
-        default:
-            return L10n.text("ui.history")
-        }
+        productStatus.localizedText
     }
 
     private var statusSymbolName: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return "circle.fill"
-        case "completed", "complete", "success", "succeeded":
-            return "checkmark.circle.fill"
-        case "systemerror", "failed":
-            return "exclamationmark.triangle.fill"
-        default:
-            return "circle"
-        }
+        productStatus.symbolName
     }
 
     private func statusColor(tokens: ThemeTokens) -> Color {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return tokens.tint(for: .active)
-        case "completed", "complete", "success", "succeeded":
-            return .green
-        case "systemerror", "failed":
-            return .red
-        default:
-            return tokens.tertiaryText
-        }
+        productStatus.color(tokens: tokens)
     }
 }
 

@@ -39558,6 +39558,57 @@
         }
       }
     },
+    "ui.sub_agent_approval_from": {
+      "comment": "Approval card header when a Codex sub-agent raised the request. Arg0 is the sub-agent display name.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sub-Agent · %@ · Pending approval"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "子 Agent · %@ · 待审批"
+          }
+        }
+      }
+    },
+    "ui.sub_agent_dispatched": {
+      "comment": "Subagent work was dispatched but has no execution status yet.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dispatched"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已派发"
+          }
+        }
+      }
+    },
+    "ui.sub_agent_group_count": {
+      "comment": "Collapsible inspector label for many Codex sub-agents. Arg0 is the count.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ Sub-Agents"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 个子 Agent"
+          }
+        }
+      }
+    },
     "ui.sub_agent_unavailable": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {

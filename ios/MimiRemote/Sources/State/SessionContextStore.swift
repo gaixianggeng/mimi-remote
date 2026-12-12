@@ -6,6 +6,7 @@ final class SessionContextStore: ObservableObject {
     @Published private var contextsBySessionID: [ScopedSessionID: SessionContextSnapshot] = [:]
 
     private let maxTasks = 8
+    private var memberIndices: [ScopedSessionID: [String: Int]] = [:]
 
     func activate(profileID: String) {
         guard activeProfileID != profileID else {
@@ -15,6 +16,7 @@ final class SessionContextStore: ObservableObject {
     }
 
     func remove(profileID: String) {
+        memberIndices = memberIndices.filter { $0.key.profileID != profileID }
         let filteredContexts = contextsBySessionID.filter { $0.key.profileID != profileID }
         if filteredContexts.count != contextsBySessionID.count {
             contextsBySessionID = filteredContexts
@@ -36,12 +38,12 @@ final class SessionContextStore: ObservableObject {
         var next = context
         next.sessionID = sessionID
         let scopedSessionID = scopedSessionID(for: sessionID)
-        let merged = Self.merged(base: contextsBySessionID[scopedSessionID], update: next, maxTasks: maxTasks)
+        let merged = mergeContext(next, key: scopedSessionID)
         guard contextsBySessionID[scopedSessionID] != merged else {
             return
         }
         contextsBySessionID[scopedSessionID] = merged
-        attachSubagentsToParents(from: merged)
+        attachSubagentsToParents(changes: next.subagents, merged: merged)
     }
 
     func upsert(from session: AgentSession) {
@@ -127,26 +129,81 @@ final class SessionContextStore: ObservableObject {
         contextsBySessionID[scopedSessionID] = context
     }
 
-    private func attachSubagentsToParents(from context: SessionContextSnapshot) {
-        for subagent in context.subagents {
-            guard let parentThreadID = subagent.parentThreadID, !parentThreadID.isEmpty else {
-                continue
+    /// 把子 Agent 审批副本挂到父会话目录，或在解决后显式清除。
+    func setSubagentPendingApproval(
+        parentSessionID: SessionID,
+        childSessionID: SessionID,
+        approval: ApprovalSummary?,
+        nickname: String? = nil,
+        role: String? = nil,
+        statusMessage: String? = nil,
+        resolvedApprovalID: String? = nil
+    ) {
+        guard !childSessionID.isEmpty, !parentSessionID.isEmpty, childSessionID != parentSessionID,
+              childSessionID == childSessionID.trimmingCharacters(in: .whitespacesAndNewlines),
+              parentSessionID == parentSessionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        else { return }
+        let attributed = approval?.attributed(
+            owningSessionID: childSessionID,
+            parentSessionID: parentSessionID,
+            nickname: nickname,
+            role: role
+        )
+        let relation = SessionContextSubagent(
+            id: childSessionID,
+            parentThreadID: parentSessionID,
+            nickname: nickname,
+            role: role,
+            statusMessage: statusMessage,
+            pendingApproval: attributed,
+            clearsPendingApproval: attributed == nil,
+            resolvedApprovalID: resolvedApprovalID
+        )
+        let update = SessionContextSnapshot(
+            sessionID: parentSessionID,
+            threadID: parentSessionID,
+            subagents: [relation],
+            updatedAt: Date()
+        )
+        upsert(update, fallbackSessionID: parentSessionID)
+    }
+
+    // Only propagate the incoming delta. Replaying the entire catalog once per
+    // child makes a one-row update quadratic and can revive stale requests.
+    private func attachSubagentsToParents(
+        changes: [SessionContextSubagent],
+        merged: SessionContextSnapshot
+    ) {
+        guard !changes.isEmpty else { return }
+        var byParent: [SessionID: [SessionContextSubagent]] = [:]
+        var knownParents: [SessionID: SessionID]?
+        for var change in changes {
+            if change.parentThreadID == nil {
+                if knownParents == nil {
+                    knownParents = [:]
+                    for member in merged.subagents {
+                        knownParents?[member.id] = member.parentThreadID
+                    }
+                }
+                change.parentThreadID = knownParents?[change.id]
             }
-            var candidateIDs = [parentThreadID]
-            if !parentThreadID.hasPrefix("codex_") {
-                candidateIDs.append("codex_\(parentThreadID)")
+            guard let parent = change.parentThreadID, !parent.isEmpty, parent != change.id else { continue }
+            byParent[parent, default: []].append(change)
+        }
+        for (parent, updates) in byParent {
+            var candidates = [parent]
+            let provider = merged.environment?.runtimeProvider
+            if !parent.hasPrefix("codex_") && (provider == nil || provider == "codex") {
+                candidates.append("codex_" + parent)
             }
-            for parentSessionID in Set(candidateIDs) {
-                let scopedParentSessionID = scopedSessionID(for: parentSessionID)
-                let parentUpdate = SessionContextSnapshot(
-                    sessionID: parentSessionID,
-                    threadID: parentThreadID,
-                    subagents: [subagent],
-                    updatedAt: Date()
+            for candidate in candidates where candidate != merged.sessionID {
+                let key = scopedSessionID(for: candidate)
+                let update = SessionContextSnapshot(
+                    sessionID: candidate, threadID: parent, subagents: updates, updatedAt: merged.updatedAt
                 )
-                let merged = Self.merged(base: contextsBySessionID[scopedParentSessionID], update: parentUpdate, maxTasks: maxTasks)
-                if contextsBySessionID[scopedParentSessionID] != merged {
-                    contextsBySessionID[scopedParentSessionID] = merged
+                let next = mergeContext(update, key: key)
+                if contextsBySessionID[key] != next {
+                    contextsBySessionID[key] = next
                 }
             }
         }
@@ -156,14 +213,44 @@ final class SessionContextStore: ObservableObject {
         ScopedSessionID(profileID: activeProfileID, sessionID: sessionID)
     }
 
+    func clearLiveApprovals(parent: SessionID) {
+        guard let context = context(for: parent) else { return }
+        let clears = context.subagents.compactMap { member -> SessionContextSubagent? in
+            guard member.parentThreadID == parent,
+                  member.liveApprovals?.isEmpty == false || (member.liveInputCount ?? 0) > 0 else { return nil }
+            var delta = SessionContextSubagent(id: member.id, parentThreadID: parent)
+            delta.liveApprovals = []
+            delta.liveInputCount = 0
+            return delta
+        }
+        guard !clears.isEmpty else { return }
+        upsert(SessionContextSnapshot(sessionID: parent, subagents: clears), fallbackSessionID: parent)
+    }
+
+    private func mergeContext(_ update: SessionContextSnapshot, key: ScopedSessionID) -> SessionContextSnapshot {
+        let base = contextsBySessionID[key]
+        let members: [SessionContextSubagent]
+        if update.subagents.isEmpty {
+            members = base?.subagents ?? []
+        } else {
+            members = Self.mergeSubagents(base?.subagents ?? [], update.subagents, positions: &memberIndices[key, default: [:]])
+        }
+        var merged = Self.merged(base: base, update: update, maxTasks: maxTasks, members: members)
+        // A replay with a fresh receive timestamp is not a UI change.
+        if merged != base { merged.updatedAt = update.updatedAt ?? merged.updatedAt ?? Date() }
+        return merged
+    }
+
     private static func merged(
         base: SessionContextSnapshot?,
         update: SessionContextSnapshot,
-        maxTasks: Int
+        maxTasks: Int,
+        members: [SessionContextSubagent]
     ) -> SessionContextSnapshot {
         guard var base else {
             var next = update
             next.tasks = Array(update.tasks.prefix(maxTasks))
+            next.subagents = members
             next.parentThreadID = nonEmpty(next.parentThreadID, nil)
             next.isSubagent = mergedSubagentFlag(
                 base: nil,
@@ -188,8 +275,7 @@ final class SessionContextStore: ObservableObject {
         base.goal = update.goal ?? base.goal
         base.tasks = mergeTasks(base.tasks, update.tasks, limit: maxTasks)
         base.sources = mergeSources(base.sources, update.sources)
-        base.subagents = mergeSubagents(base.subagents, update.subagents)
-        base.updatedAt = update.updatedAt ?? base.updatedAt ?? Date()
+        base.subagents = members
         return base
     }
 
@@ -245,34 +331,45 @@ final class SessionContextStore: ObservableObject {
 
     private static func mergeSubagents(
         _ base: [SessionContextSubagent],
-        _ update: [SessionContextSubagent]
+        _ update: [SessionContextSubagent],
+        positions: inout [String: Int]
     ) -> [SessionContextSubagent] {
-        var result: [SessionContextSubagent] = []
-        var indexByKey: [String: Int] = [:]
-        for subagent in update + base {
-            let key = subagent.id.isEmpty ? subagent.displayName : subagent.id
-            guard !key.isEmpty else { continue }
-            if let index = indexByKey[key] {
-                var current = result[index]
-                current.id = nonEmpty(current.id, subagent.id) ?? ""
-                current.parentThreadID = nonEmpty(current.parentThreadID, subagent.parentThreadID)
-                current.sessionID = nonEmpty(current.sessionID, subagent.sessionID)
-                current.nickname = nonEmpty(current.nickname, subagent.nickname)
-                current.role = nonEmpty(current.role, subagent.role)
-                current.status = nonEmpty(current.status, subagent.status)
-                current.statusMessage = nonEmpty(current.statusMessage, subagent.statusMessage)
-                switch (current.canAcceptDirectInput, subagent.canAcceptDirectInput) {
-                case (.some(false), _), (_, .some(false)):
-                    current.canAcceptDirectInput = false
-                case (nil, let fallback):
-                    current.canAcceptDirectInput = fallback
-                default:
-                    break
-                }
-                result[index] = current
+        var result = base
+        for var change in update {
+            guard CodexSubagentItemProjection.validID(change.id) != nil,
+                  change.id != change.parentThreadID else { continue }
+            let index = positions[change.id]
+            let previous = index.map { result[$0] }
+            if let parent = previous?.parentThreadID, let next = change.parentThreadID, parent != next { continue }
+            if change.clearsPendingApproval {
+                guard let previous else { continue }
+                if let resolved = change.resolvedApprovalID, previous.pendingApproval?.id != resolved { continue }
+                change.pendingApproval = nil
             } else {
-                indexByKey[key] = result.count
-                result.append(subagent)
+                change.pendingApproval = change.pendingApproval ?? previous?.pendingApproval
+            }
+            change.liveApprovals = change.liveApprovals ?? previous?.liveApprovals
+            change.liveInputCount = change.liveInputCount ?? previous?.liveInputCount
+            if let live = change.liveApprovals { change.pendingApproval = live.first?.approval }
+            if let previous {
+                change.supplement(from: previous)
+                if change.pendingApproval == nil && previous.pendingApproval != nil {
+                    if change.status == SessionStatus.waitingForApproval.rawValue { change.status = nil }
+                    if change.statusMessage == previous.pendingApproval?.title { change.statusMessage = nil }
+                }
+            }
+            change.clearsPendingApproval = false
+            change.resolvedApprovalID = nil
+            change.startsExecution = false
+            if change.status == nil && change.pendingApproval != nil {
+                change.status = SessionStatus.waitingForApproval.rawValue
+            }
+            if change == previous { continue }
+            if let index {
+                result[index] = change
+            } else {
+                positions[change.id] = result.count
+                result.append(change)
             }
         }
         return result

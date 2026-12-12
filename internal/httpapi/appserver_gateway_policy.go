@@ -381,6 +381,12 @@ func (p *appServerGatewayPolicy) validateThreadCapability(frame *appServerGatewa
 					return fmt.Errorf("thread/items/list.sortDirection 只支持 asc/desc")
 				}
 			}
+			turnID, _ := params["turnId"].(string)
+			if err := p.rememberPendingThreadRequest(frame.ID, appServerGatewayPendingThreadRequest{
+				method: method, threadID: threadID, itemsTurnID: turnID,
+			}); err != nil {
+				return err
+			}
 		}
 		if method == "thread/settings/update" {
 			if gatewayThreadRejectsWrites(thread) {
@@ -613,7 +619,7 @@ func (p *appServerGatewayPolicy) validateClientResponse(payload []byte, frame *a
 	}
 	// 只有 response 结构和必要改写全部成功后才消费 pending。
 	// 坏帧或策略拒绝仍可重试，且断线重放仍对应真实 outstanding request。
-	if _, ok := p.consumePendingServerRequest(frame.ID); !ok {
+	if !p.submitPendingRequest(frame.ID, request) {
 		return nil, fmt.Errorf("JSON-RPC response id 已被处理")
 	}
 	if request.method == "item/tool/call" && p.router != nil {
