@@ -105,6 +105,13 @@ func (m *Manager) PrepareMessage(message Message) PreparedDelivery {
 	}
 }
 
+// HasRecordedTurn 查询所有连接共享的终态记录，沿用投递去重的身份和有效期。
+// 未投递的中间结果也算已结束，不要求记录中有可定位的设备。
+func (m *Manager) HasRecordedTurn(runtime, threadID, turnID string) bool {
+	key := LocateRecord{Kind: RouteKindMessage, Runtime: runtime, ThreadID: threadID, MessageID: "turn:" + turnID}
+	return m.routes.hasTerminal(m.now(), key)
+}
+
 func (m *Manager) MessageRoute(id, deviceID string) (Message, bool) {
 	record, outcome := m.LocateRoute(id, deviceID)
 	if outcome != OutcomeProceed || record.Kind != RouteKindMessage {

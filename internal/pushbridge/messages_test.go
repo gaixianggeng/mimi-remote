@@ -497,3 +497,24 @@ func TestTerminalOnlyDeviceSkipsApprovalsWaitingProgressAndIntermediateResults(t
 		t.Fatal("expected one result")
 	}
 }
+
+func TestRecordedTurnRespectsScopeAndExpiry(t *testing.T) {
+	manager, _ := newTestManager(t, true, "one")
+	now := time.Now()
+	manager.now = func() time.Time { return now }
+	if manager.PrepareMessage(Message{
+		Runtime: "codex", ThreadID: "thread", MessageID: "turn:first", Event: EventTurnFailed,
+	}) == nil {
+		t.Fatal("expected a terminal message")
+	}
+	if !manager.HasRecordedTurn("codex", "thread", "first") ||
+		manager.HasRecordedTurn("claude", "thread", "first") ||
+		manager.HasRecordedTurn("codex", "other", "first") ||
+		manager.HasRecordedTurn("codex", "thread", "next") {
+		t.Fatal("terminal evidence must match runtime, thread and turn")
+	}
+	now = now.Add(messageTTL)
+	if manager.HasRecordedTurn("codex", "thread", "first") {
+		t.Fatal("an expired result must not hide a later active turn")
+	}
+}

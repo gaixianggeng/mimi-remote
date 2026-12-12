@@ -134,14 +134,13 @@ func (r *Router) hasFollowingTurn(frame *appServerGatewayFrame, threadID, turnID
 		brokers = append(brokers, b)
 	}
 	r.codexBrokerMu.Unlock()
-	var queued []string
+	var queued, active []string
 	for _, b := range brokers {
 		b.mu.Lock()
 		if !b.closed {
 			for key := range b.activeTurns {
 				if key.threadID == threadID && key.turnID != "" && key.turnID != turnID {
-					b.mu.Unlock()
-					return true
+					active = append(active, key.turnID)
 				}
 			}
 			for key, message := range b.queuedTurns {
@@ -151,6 +150,13 @@ func (r *Router) hasFollowingTurn(frame *appServerGatewayFrame, threadID, turnID
 			}
 		}
 		b.mu.Unlock()
+	}
+	// 各连接独立消费事件。慢连接可能仍把上一轮列为活跃，先排除其他连接
+	// 已记录的终态（包括未投递的中间结果）。查去重表时不持有连接锁。
+	for _, id := range active {
+		if r.push == nil || !r.push.HasRecordedTurn(appServerRuntimeCodexID, threadID, id) {
+			return true
+		}
 	}
 	if len(queued) == 0 {
 		return false
