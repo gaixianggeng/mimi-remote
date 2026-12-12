@@ -82,19 +82,55 @@ extract_unique_codesign_field() {
   ' <<<"$1"
 }
 
+matches_signed_identifier() {
+  local target="$1" identifier="$2"
+  shift 2
+  # 固定入口和普通标识符继续交给系统 requirement 做严格校验。
+  if [[ "$identifier" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+    codesign --verify --strict --test-requirement="=identifier \"$identifier\"" "$@" "$target"
+    return
+  fi
+
+  # 反斜杠等合法字符不能直接拼进 requirement。将完整值作为参数传入，
+  # 由 Security.framework 对指定切片或 DMG 严格验签并核对实际 Identifier。
+  local arch=""
+  if [[ $# -gt 0 ]]; then
+    [[ $# -eq 2 && "$1" == --arch && -n "$2" ]] || return 1
+    arch="$2"
+  fi
+  /usr/bin/osascript -l JavaScript - "$target" "$identifier" "$arch" <<'JS'
+ObjC.import("Security")
+function run([target, expected, arch]) {
+    const attributes = $.NSMutableDictionary.alloc.init
+    if (arch) {
+        const archKey = ObjC.castRefToObject($.kSecCodeAttributeArchitecture)
+        attributes.setObjectForKey($(arch), archKey)
+    }
+    const url = $.NSURL.fileURLWithPath(target)
+    const code = Ref(), info = Ref()
+    if ($.SecStaticCodeCreateWithPathAndAttributes(url, 0, attributes, code) !== 0 ||
+        $.SecStaticCodeCheckValidity(code[0], $.kSecCSStrictValidate, null) !== 0 ||
+        $.SecCodeCopySigningInformation(code[0], 0, info) !== 0 ||
+        !$.CFDictionaryContainsKey(info[0], $.kSecCodeInfoIdentifier)) {
+        throw Error("无法验证签名信息")
+    }
+    const identifier = $.CFDictionaryGetValue(info[0], $.kSecCodeInfoIdentifier)
+    if (ObjC.unwrap(ObjC.castRefToObject(identifier)) !== expected) throw Error("签名 identifier 不匹配")
+}
+JS
+}
+
 verify_codesign_identifier() {
   local target="$1" label="$2" details="$3" expected="$4"
   shift 4
-  local identifier escaped_identifier
+  local identifier
   if ! identifier="$(extract_unique_codesign_field "$details" Identifier)"; then
     echo "Mac 安装包签名校验失败：${label} 缺少唯一、非空的签名 identifier。" >&2
     return 1
   fi
   local required_identifier="${expected:-$identifier}"
-  escaped_identifier="${required_identifier//\\/\\\\}"
-  escaped_identifier="${escaped_identifier//\"/\\\"}"
   # 即使没有固定值，也要让系统确认文本读出的 identifier 等于签名中的完整值。
-  if ! codesign --verify --strict --test-requirement="=identifier \"$escaped_identifier\"" "$@" "$target" >&2; then
+  if ! matches_signed_identifier "$target" "$required_identifier" "$@" >&2; then
     echo "Mac 安装包签名校验失败：${label} 的签名 identifier 不匹配或含换行（期望 ${required_identifier}）。" >&2
     return 1
   fi
