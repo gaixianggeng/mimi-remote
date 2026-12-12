@@ -1433,7 +1433,7 @@ extension SessionStore {
         guard let notification else {
             return
         }
-        guard notification.kind == .approval || runtimeCompletionNotificationsEnabled else {
+        guard notification.kind != .approval && runtimeCompletionNotificationsEnabled else {
             return
         }
         let profileID = hostScope.profileID
@@ -1682,24 +1682,9 @@ extension SessionStore {
 
     func runtimeNotification(for event: AgentEvent, fallbackSessionID: SessionID) -> SessionRuntimeNotification? {
         switch event {
-        case .approvalRequest(let request, let metadata):
-            let sessionID = metadata.sessionID ?? fallbackSessionID
-            return SessionRuntimeNotification(
-                id: "approval:\(sessionID):\(request.id)",
-                sessionID: sessionID,
-                title: L10n.text("ui.waiting_for_approval"),
-                body: L10n.format("ui.labeled_value", sessionDisplayTitle(sessionID: sessionID), request.title),
-                kind: .approval
-            )
-        case .userInputRequest(let request, let metadata):
-            let sessionID = metadata.sessionID ?? request.threadID
-            return SessionRuntimeNotification(
-                id: "user-input:\(sessionID):\(request.id)",
-                sessionID: sessionID,
-                title: L10n.text("ui.waiting_for_additional_information"),
-                body: L10n.format("ui.labeled_value", sessionDisplayTitle(sessionID: sessionID), request.title),
-                kind: .approval
-            )
+        case .approvalRequest, .userInputRequest:
+            // 待办只留在会话内，不能再排入本地通知队列。
+            return nil
         case .turnCompleted(let metadata):
             let sessionID = metadata.sessionID ?? fallbackSessionID
             // 还有下一轮待发送时，这只是队列中的中间完成点，不应通知用户“会话已完成”。

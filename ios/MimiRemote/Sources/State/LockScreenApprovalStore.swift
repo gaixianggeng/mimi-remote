@@ -19,6 +19,8 @@ final class LockScreenApprovalStore: ObservableObject {
         case unavailableOnHost
         /// 用户开了，但系统通知权限被拒；不能谎称锁屏提醒已生效。
         case notificationsDenied
+        case permissionRequired
+        case hostUpdateRequired
         /// 正在注册或刷新 Ticket。
         case registering
         case active(expiresAt: Date)
@@ -75,13 +77,14 @@ final class LockScreenApprovalStore: ObservableObject {
 		let providerBaseURL: String?
 		let providerHost: String?
 		let providerIsOfficial: Bool
-		let registeredDeviceSupportsHolderWaiting: Bool?
+		let needsHostUpdate: Bool
+		let registeredDeviceTerminalOnly: Bool?
 		let registeredDeviceSupportsDeepSeekMessages: Bool?
 
 		/// 本机设备在这台 agentd 上的登记缺少当前 App 已支持的推送能力。nil 表示旧
 		/// agentd 不回报该字段，补登记也无从生效，等它升级。
 		var registeredDeviceNeedsCapabilityRefresh: Bool {
-			registeredDeviceSupportsHolderWaiting == false
+			registeredDeviceTerminalOnly == false
 				|| registeredDeviceSupportsDeepSeekMessages == false
 		}
 	}
@@ -107,6 +110,7 @@ final class LockScreenApprovalStore: ObservableObject {
 	private let clearNotificationTitleCache: () -> Void
 	private let providerClientFactory: ProviderClientFactory
 	private let requestAuthorization: NotificationAuthorizationRequest
+	private let permissionUndetermined: () async -> Bool
 	private let identity: PushInstallationIdentity?
 	private var deviceTokenContinuations: [CheckedContinuation<String, Error>] = []
 	private var cachedDeviceToken: String?
@@ -123,6 +127,7 @@ final class LockScreenApprovalStore: ObservableObject {
         environment: PushEnvironment = .current(),
 		clearNotificationTitleCache: @escaping () -> Void = { NotificationTitleCache.clear() },
 		providerClientFactory: @escaping ProviderClientFactory = { PushProviderClient(baseURL: $0) },
+		permissionUndetermined: (() async -> Bool)? = nil,
 		requestAuthorization: NotificationAuthorizationRequest? = nil
     ) {
         self.defaults = defaults
@@ -132,11 +137,12 @@ final class LockScreenApprovalStore: ObservableObject {
 		self.notificationsEnabled = MessageNotificationPreferences.migrate(in: defaults)
 		self.clearNotificationTitleCache = clearNotificationTitleCache
 		self.providerClientFactory = providerClientFactory
+		self.permissionUndetermined = permissionUndetermined ?? {
+			guard requestAuthorization == nil else { return false }
+			return await center.notificationSettings().authorizationStatus == .notDetermined
+		}
 		self.requestAuthorization = requestAuthorization ?? {
-			// 设备 Token 回调也可能在后台到达；只有前台流程可以首次请求权限。
-			try await NotificationAuthorizationController.shared.authorize(
-				requestIfNeeded: UIApplication.shared.applicationState == .active
-			)
+			try await NotificationAuthorizationController.shared.authorize(requestIfNeeded: false)
 		}
 		do {
 			let resolution = try Self.resolveIdentity(
@@ -206,6 +212,8 @@ final class LockScreenApprovalStore: ObservableObject {
 		guard notificationsEnabled else { return L10n.text("ui.push_status_off") }
 		switch status {
 		case .active: return L10n.text("ui.push_status_on")
+		case .permissionRequired: return L10n.text("ui.push_permission_required")
+		case .hostUpdateRequired: return L10n.text("ui.push_update_host")
 		case .notificationsDenied: return L10n.text("ui.push_status_notifications_denied")
 		case .registering: return L10n.text("ui.push_status_registering")
 		case .unavailableOnHost: return L10n.text("ui.push_status_unavailable_on_host")
@@ -226,7 +234,35 @@ final class LockScreenApprovalStore: ObservableObject {
 			guard registeredProfileID == nil || registeredProfileID == profileID else { return }
 			await refreshHostSupport(client: client, profileID: profileID)
 			guard notificationsEnabled else { return }
-			// 系统权限属于 App；旧电脑未配置远程推送时，本地通知也可以获得授权。
+			if hostSupport(for: profileID)?.needsHostUpdate == true {
+				// 仅暂停旧电脑的投递。保留绑定归属，避免切换工作台时自动换绑。
+				if registeredProfileID == profileID, isEnabled {
+					guard let identity else { markRegistrationFailed(); return }
+					do {
+						try await client.unregisterPushDevice(deviceID: identity.deviceID)
+						defaults.set(false, forKey: Key.enabled)
+						defaults.set(true, forKey: Key.registrationNeedsRepair)
+						await clearOffStateArtifacts()
+					} catch {
+						markRegistrationFailed()
+						return
+					}
+				}
+				status = .hostUpdateRequired
+				return
+			}
+			guard hostSupportsPush(for: profileID) else {
+				status = .unavailableOnHost
+				return
+			}
+			guard hasConsented(for: profileID) else {
+				status = .failed(message: L10n.text("ui.push_consent_required"))
+				return
+			}
+			if await permissionUndetermined() {
+				status = .permissionRequired
+				return
+			}
 			do {
 				guard try await requestNotificationAuthorization() else {
 					status = .notificationsDenied
@@ -237,14 +273,6 @@ final class LockScreenApprovalStore: ObservableObject {
 				return
 			}
 			guard notificationsEnabled else { return }
-			guard hostSupportsPush(for: profileID) else {
-				status = .unavailableOnHost
-				return
-			}
-			guard hasConsented(for: profileID) else {
-				status = .failed(message: L10n.text("ui.push_consent_required"))
-				return
-			}
 			if isEnabled,
 			   !defaults.bool(forKey: Key.registrationNeedsRepair),
 			   registeredProviderMatchesCurrentProvider(for: profileID),
@@ -274,6 +302,19 @@ final class LockScreenApprovalStore: ObservableObject {
 				client: client, profileID: profileID, providerURL: nil,
 				previousClient: nil, previousClientProfileID: nil
 			)
+		}
+	}
+
+	/// 仅供用户点按会话引导或设置操作。冷启动、重连、Token 刷新只查询权限。
+	func requestPermissionIfNeeded() async {
+		guard notificationsEnabled, await permissionUndetermined(),
+		      UIApplication.shared.applicationState == .active else { return }
+		do {
+			let allowed = try await NotificationAuthorizationController.shared.authorize(requestIfNeeded: true)
+			guard notificationsEnabled else { return }
+			status = allowed ? .registering : .notificationsDenied
+		} catch {
+			markRegistrationFailed()
 		}
 	}
 
@@ -309,26 +350,27 @@ final class LockScreenApprovalStore: ObservableObject {
 			let providerHost = providerBaseURL.flatMap { URL(string: $0)?.host }
 			let registeredDevice = response.devices?.first { $0.deviceID == deviceID }
 			let support = HostSupport(
-				enabled: response.enabled && response.providerConfigured && providerBaseURL != nil,
+				enabled: response.enabled && response.providerConfigured && providerBaseURL != nil && response.supportsTerminalOnly == true,
 				providerBaseURL: providerBaseURL,
 				providerHost: providerHost,
 				providerIsOfficial: providerBaseURL == Self.normalizedProviderURL(
 					PushProviderClient.defaultBaseURL
 				),
-				registeredDeviceSupportsHolderWaiting: registeredDevice?.supportsHolderWaiting,
+				needsHostUpdate: response.enabled && response.providerConfigured && response.supportsTerminalOnly != true,
+				registeredDeviceTerminalOnly: response.devices == nil ? nil : (registeredDevice?.terminalOnly ?? false),
 				registeredDeviceSupportsDeepSeekMessages: registeredDevice?.supportsDeepSeekMessages
 			)
 			hostSupportByProfileID[profileID] = support
 			if !support.enabled, !isEnabled || registeredProfileID == profileID {
-				status = .unavailableOnHost
+				status = support.needsHostUpdate ? .hostUpdateRequired : .unavailableOnHost
 			} else if isEnabled,
 					  registeredProfileID == profileID,
 					  !registeredProviderMatchesCurrentProvider(for: profileID) {
 				// 保留旧绑定以便显式换绑时回滚；这里只把开关呈现为需要重新同意。
 				status = .failed(message: L10n.text("ui.push_consent_required"))
-			} else if !isEnabled {
+			} else if !isEnabled && status != .permissionRequired {
 				status = .off
-			} else if registeredProfileID == profileID,
+			} else if isEnabled, registeredProfileID == profileID,
 			          let expiry = defaults.object(forKey: Key.ticketExpiresAt) as? Date,
 			          expiry > Date() {
 				status = .active(expiresAt: expiry)
@@ -339,7 +381,8 @@ final class LockScreenApprovalStore: ObservableObject {
 				providerBaseURL: nil,
 				providerHost: nil,
 				providerIsOfficial: false,
-				registeredDeviceSupportsHolderWaiting: nil,
+				needsHostUpdate: false,
+				registeredDeviceTerminalOnly: nil,
 				registeredDeviceSupportsDeepSeekMessages: nil
 			)
 			if !isEnabled || registeredProfileID == profileID {
