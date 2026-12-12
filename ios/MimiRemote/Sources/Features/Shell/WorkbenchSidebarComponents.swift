@@ -316,7 +316,7 @@ struct WorkbenchSidebarDestinationButton: View {
                     .frame(width: 20, height: 20)
                     .font(themeStore.uiFont(size: 18, weight: isSelected ? .semibold : .medium))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(titleColor)
+                    .foregroundStyle(isSelected ? tokens.accentText : titleColor)
                     .frame(width: 24)
 
                 Text(title)
@@ -327,19 +327,7 @@ struct WorkbenchSidebarDestinationButton: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-            .background(
-                isSelected ? tokens.selectionFill : Color.clear,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-            )
-            .overlay(alignment: .leading) {
-                if isSelected {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(tokens.primaryAction)
-                        .frame(width: 3, height: 22)
-                        .padding(.leading, 3)
-                }
-            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
@@ -695,6 +683,7 @@ struct SessionSidebarMonitorRow: View {
     @Environment(\.calendar) private var calendar
     @Environment(\.locale) private var locale
     @Environment(\.timeZone) private var timeZone
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     /// 侧栏最近条目比导航入口低一档：标题 subheadline 15、时间 footnote 13；
     /// 同样先跟随系统字号，再叠应用内比例（#563）。
     @ScaledMetric(relativeTo: .subheadline) private var titlePointSize: CGFloat = 15
@@ -716,7 +705,12 @@ struct SessionSidebarMonitorRow: View {
             // 所有状态共用固定 leading 槽；同项目后续行只隐藏视觉菊花，
             // 仍保留“进行中”无障碍语义，同时避免标题横向跳动。
             Group {
-                if showsStateMarker {
+                if isRecentlyCompleted {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(tokens.success)
+                        .accessibilityHidden(true)
+                } else if showsStateMarker {
                     stateMarker(tokens: tokens)
                 } else if kind == .running {
                     Color.clear
@@ -738,32 +732,28 @@ struct SessionSidebarMonitorRow: View {
             }
             .frame(width: 20, height: 20)
 
-            // 15pt 常规字重：比照 Notion iPad 侧栏的条目，13pt 中粗在大屏上显得局促。
-            // 非选中条目用列表标题灰（跳转器再降一档），选中才提亮到正文色。
-            Text(SessionListPresentation.titleDisplayText(for: session))
-                .font(themeStore.uiFont(size: titlePointSize, weight: isSelected ? .medium : .regular))
-                .foregroundStyle(titleColor(tokens: tokens))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .layoutPriority(1)
+            let accessibility = dynamicTypeSize.isAccessibilitySize
+            let layout = accessibility
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+            layout {
+                Text(SessionListPresentation.titleDisplayText(for: session))
+                    .font(themeStore.uiFont(size: titlePointSize, weight: isSelected ? .medium : .regular))
+                    .foregroundStyle(titleColor(tokens: tokens))
+                    .lineLimit(accessibility ? nil : 1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-            Spacer(minLength: 4)
-            detail(tokens: tokens)
+                detail(tokens: tokens)
+            }
         }
         .padding(.horizontal, 8)
-        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .background {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(rowFill(tokens: tokens))
-        }
-        .overlay(alignment: .leading) {
-            if isSelected {
-                Capsule()
-                    .fill(tokens.primaryAction)
-                    .frame(width: 3)
-                    .padding(.vertical, 7)
-                    .padding(.leading, 1)
-            }
+                .padding(.vertical, 2)
         }
         .animation(
             MimiMotion.stateTransition.animation(reduceMotion: reduceMotion),
@@ -824,10 +814,10 @@ struct SessionSidebarMonitorRow: View {
             }
         }
         .font(themeStore.uiFont(size: detailPointSize))
-        .foregroundStyle(tokens.tertiaryText)
+        .foregroundStyle(kind == .needYou ? tokens.conversationSecondaryText : tokens.conversationTertiaryText)
         .monospacedDigit()
-        .lineLimit(1)
-        .fixedSize(horizontal: true, vertical: false)
+        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+        .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
     }
 
     private func titleColor(tokens: ThemeTokens) -> Color {
@@ -838,9 +828,6 @@ struct SessionSidebarMonitorRow: View {
     }
 
     private func rowFill(tokens: ThemeTokens) -> Color {
-        if isRecentlyCompleted {
-            return tokens.success.opacity(colorScheme == .dark ? 0.18 : 0.12)
-        }
         if isSelected {
             return tokens.selectionFill
         }

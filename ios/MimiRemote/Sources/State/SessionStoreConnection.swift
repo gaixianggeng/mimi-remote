@@ -165,13 +165,14 @@ extension SessionStore {
            case .connected = webSocketStatus {
             return
         }
+        let prepared = preparedRecoverySocket.flatMap { $0.sessionID == session.id ? $0.socket : nil }
         disconnectWebSocket(cancelReconnect: !isReconnectAttempt)
 
         let hostScope = appStore.activeHostScope
         let eventLease = HostSessionLease(hostScope: hostScope, sessionID: session.id)
         webSocketConnectionGeneration += 1
         let connectionGeneration = webSocketConnectionGeneration
-        let socket = sessionWebSocketFactory?(session) ?? webSocketFactory()
+        let socket: any SessionWebSocketClient = prepared ?? sessionWebSocketFactory?(session) ?? webSocketFactory()
         socket.onStatus = { [weak self] status in
             Task { @MainActor in
                 guard self?.isCurrentWebSocketConnection(
@@ -203,6 +204,7 @@ extension SessionStore {
             }
         }
         let terminalStreamStore = terminalStreamStore
+        observeOpeningEvents(on: socket, lease: eventLease, generation: connectionGeneration)
         socket.onEvent = { [weak self, terminalStreamStore] event in
             guard let self,
                   self.isCurrentWebSocketConnection(
@@ -1107,10 +1109,7 @@ extension SessionStore {
                 return
             }
             HostSwitchSignpost.event("runtime_event_mailbox_drained")
-            for event in events {
-                guard appStore.activeHostScope == lease.hostScope else { return }
-                await applyRuntimeEvent(event, lease: lease)
-            }
+            await applyRuntimeEventBatch(events, lease: lease)
             // applyRuntimeEvent 的 await 窗口里到达的新事件不会另起消费者；
             // 回到这里继续 drain，保持同一 lease 的网络到达顺序与 Store 提交顺序一致。
         }

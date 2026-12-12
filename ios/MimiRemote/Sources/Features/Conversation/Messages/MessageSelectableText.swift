@@ -73,7 +73,7 @@ final class InlineCodeLayoutManager: NSLayoutManager {
             guard let color = value as? UIColor else { return }
             let runGlyphRange = self.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             guard runGlyphRange.length > 0 else { return }
-            let fontLineHeight = (storage.attribute(.font, at: range.location, effectiveRange: nil) as? UIFont)?.lineHeight
+            let codeFont = storage.attribute(.font, at: range.location, effectiveRange: nil) as? UIFont
 
             self.enumerateLineFragments(forGlyphRange: runGlyphRange) { lineRect, usedRect, _, lineGlyphRange, _ in
                 let clipped = NSIntersectionRange(runGlyphRange, lineGlyphRange)
@@ -89,10 +89,13 @@ final class InlineCodeLayoutManager: NSLayoutManager {
                 let horizontalPadding: CGFloat = 2
                 let clampedX = max(origin.x, origin.x + minX - horizontalPadding)
                 let rightEdge = min(origin.x + lineRect.maxX, origin.x + maxX + horizontalPadding)
-                let pillHeight = fontLineHeight.map { min(usedRect.height, ceil($0) + 1) } ?? usedRect.height
+                let pillHeight = codeFont.map { min(usedRect.height, ceil($0.lineHeight) + 1) } ?? usedRect.height
+                // 混排行的正文和代码字号不同，用代码基线放置底纹，避免偏向标题顶部。
+                let baseline = lineRect.minY + self.location(forGlyphAt: clipped.location).y
+                let top = codeFont.map { baseline - $0.ascender - 0.5 } ?? usedRect.minY
                 let pillRect = CGRect(
                     x: clampedX,
-                    y: origin.y + usedRect.minY,
+                    y: origin.y + max(usedRect.minY, min(top, usedRect.maxY - pillHeight)),
                     width: max(1, rightEdge - clampedX),
                     height: max(1, pillHeight)
                 )
@@ -236,7 +239,44 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         textContainer.size = CGSize(width: width, height: .greatestFiniteMagnitude)
         layoutManager.ensureLayout(for: textContainer)
         let used = layoutManager.usedRect(for: textContainer)
-        return CGSize(width: fillsWidth ? width : max(1, min(width, ceil(used.maxX))), height: max(1, ceil(used.maxY) + (codeBlocks.last?.range.upperBound == textStorage.length ? 10 : 0)))
+        if !fillsWidth, let balanced = balancedPromptSize(originalBounds: used) {
+            return balanced
+        }
+        let endsInCode = codeBlocks.last?.range.upperBound == textStorage.length
+        return CGSize(
+            width: fillsWidth ? width : max(1, min(width, ceil(used.maxX))),
+            height: max(1, ceil(used.maxY) + (endsInCode ? 10 : 0))
+        )
+    }
+
+    /// 短提问只剩几个字另起一行时试排一次。只收窄气泡，不改原文、手动换行或选区。
+    private func balancedPromptSize(originalBounds: CGRect) -> CGSize? {
+        guard messageStyle?.markdown.role == .user,
+              case .plain(let prompt)? = renderedContent,
+              layoutManager.numberOfGlyphs > 0 else { return nil }
+
+        var line = NSRange()
+        let first = layoutManager.lineFragmentUsedRect(forGlyphAt: 0, effectiveRange: &line)
+        let next = NSMaxRange(line)
+        guard next < layoutManager.numberOfGlyphs else { return nil }
+        let last = layoutManager.lineFragmentUsedRect(forGlyphAt: next, effectiveRange: &line)
+        guard NSMaxRange(line) == layoutManager.numberOfGlyphs,
+              last.width > 0, last.width * 3 < first.width,
+              prompt.rangeOfCharacter(from: .newlines) == nil else { return nil }
+
+        // 均分字形宽度，留半个字给标点和取整。长单词或混排导致增行时回退。
+        let originalSize = textContainer.size
+        let width = ceil((first.width + last.width) / 2 + first.height / 3)
+        guard width < originalSize.width else { return nil }
+        textContainer.size.width = width
+        layoutManager.ensureLayout(for: textContainer)
+        let balanced = layoutManager.usedRect(for: textContainer)
+        if ceil(balanced.maxY) == ceil(originalBounds.maxY), balanced.maxX <= width {
+            return CGSize(width: width, height: ceil(balanced.maxY))
+        }
+        textContainer.size = originalSize
+        layoutManager.ensureLayout(for: textContainer)
+        return nil
     }
 
     override func layoutSubviews() {
@@ -399,7 +439,8 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         while codeBackgrounds.count < codeBlocks.count {
             let background = UIView()
             background.isUserInteractionEnabled = false
-            background.layer.cornerRadius = 8
+            background.layer.cornerRadius = 10
+            background.layer.cornerCurve = .continuous
             insertSubview(background, at: 0)
             codeBackgrounds.append(background)
             let label = UILabel()
@@ -417,7 +458,7 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         for (index, block) in codeBlocks.enumerated() {
             codeBackgrounds[index].backgroundColor = UIColor(style.markdown.codeBackground)
             codeLabels[index].text = block.language
-            codeLabels[index].font = style.font(size: 13)
+            codeLabels[index].font = style.font(size: 13, weight: .medium, code: true)
             codeLabels[index].textColor = UIColor(style.markdown.codeForeground).withAlphaComponent(0.75)
             codeCopyButtons[index].tintColor = UIColor(style.markdown.codeForeground).withAlphaComponent(0.75)
         }
@@ -427,9 +468,18 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         for (index, block) in codeBlocks.enumerated() {
             let glyphs = layoutManager.glyphRange(forCharacterRange: block.range, actualCharacterRange: nil)
             let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
-            codeBackgrounds[index].frame = CGRect(x: 0, y: rect.minY, width: bounds.width, height: rect.height + 10)
-            codeLabels[index].frame = CGRect(x: 10, y: rect.minY, width: max(0, bounds.width - 64), height: 38)
-            codeCopyButtons[index].frame = CGRect(x: max(0, bounds.width - 44), y: rect.minY, width: 44, height: 44)
+            // 代码位于列表内时，底板和语言标签跟随文字缩进，避开左边的序号列。
+            let header = block.headerHeight
+            let inset = MessageTextDocument.CodeBlock.inset
+            let copyX = max(0, bounds.width - header)
+            let leading = min(block.indent, copyX)
+            codeBackgrounds[index].frame = CGRect(
+                x: leading, y: rect.minY, width: bounds.width - leading, height: rect.height + 10
+            )
+            codeLabels[index].frame = CGRect(
+                x: leading + inset, y: rect.minY, width: max(0, copyX - leading - inset), height: header
+            )
+            codeCopyButtons[index].frame = CGRect(x: copyX, y: rect.minY, width: header, height: header)
         }
     }
 

@@ -494,6 +494,18 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             ConnectionProfile(id: "test", displayName: "Demo", endpoint: "https://example.invalid", lastSuccessfulAt: nil)
         ])
         sessionStore.applyDebugWorkbenchUISeedIfNeeded()
+        let projectID = try XCTUnwrap(sessionStore.sessions.first?.projectID)
+        sessionStore.sessions += (0..<48).map { index in
+            makeSession(
+                id: "scroll-\(index)", projectID: projectID, title: "回到会话列表查看位置 \(index)",
+                status: SessionStatus.history.rawValue, source: "codex", preview: "列表长于一屏",
+                recencyAt: Date().addingTimeInterval(-Double(index + 1) * 180)
+            )
+        }
+        sessionStore.lastSessionLibraryIndexRefreshAt = sessionStore.sessionListNow()
+        sessionStore.settleInitialSessionLibrary(profileID: appStore.activeHostScope.profileID)
+        let theme = ThemeStore(defaults: defaults)
+        theme.applyDeviceDefaultFontScale(isPad: true, screenSize: CGSize(width: 744, height: 1_133))
         let settingsNavigation = SettingsNavigationState()
         let root = UnifiedWorkbenchShell(
             showingInspector: .constant(false),
@@ -508,7 +520,7 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         .environmentObject(conversationStore)
         .environmentObject(logStore)
         .environmentObject(SessionContextStore())
-        .environmentObject(ThemeStore(defaults: defaults))
+        .environmentObject(theme)
         .environmentObject(WorkspaceAppearanceStore(defaults: defaults))
         .environmentObject(SessionNotificationResponseAdapter())
         .environmentObject(HostStatusStore())
@@ -526,6 +538,7 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previousKeyWindow = scene.keyWindow
         let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 744, height: 1_133)
         let host = UIHostingController(rootView: root)
         window.rootViewController = host
         window.makeKeyAndVisible()
@@ -553,7 +566,13 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
                 let bars = visibleTabBars(in: host.view)
                 let systemTabs = tabControllers(in: host)
                 if systemTabs.allSatisfy(\.isTabBarHidden),
-                   systemTabs.contains(where: { $0.selectedIndex == index }),
+                   systemTabs.contains(where: { controller in
+                       guard controller.selectedIndex == index,
+                             let page = controller.selectedViewController,
+                             page.viewIfLoaded?.window === window else { return false }
+                       // 等离开的页面完成切换，避免立即反向切换打断上一次转场。
+                       return controller.transitionCoordinator == nil && page.transitionCoordinator == nil
+                   }),
                    bars.count == 1,
                    let bar = bars.first,
                    bar.accessibilityIdentifier == "compactTabletTabBar",
@@ -588,10 +607,41 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             CompactWorkbenchTab.allCases.map { Optional($0.accessibilityIdentifier) }
         )
 
-        for tab in [CompactWorkbenchTab.devices, .me, .workspaces, .sessions] {
+        let sessionsIndex = try XCTUnwrap(CompactWorkbenchTab.allCases.firstIndex(of: .sessions))
+        let probe = SessionTabMotionProbe(window: window) {
+            // 转场中可能同时存在两个列表，只在已选中的会话页查找搜索框和首行。
+            tabControllers(in: host).first {
+                $0.selectedIndex == sessionsIndex && $0.selectedViewController?.viewIfLoaded?.window === window
+            }?.selectedViewController?.viewIfLoaded
+        }
+        let display = CADisplayLink(target: probe, selector: #selector(SessionTabMotionProbe.tick(_:)))
+        display.add(to: .main, forMode: .common)
+        defer { display.invalidate() }
+        var previous: CompactWorkbenchTab = .sessions
+        for tab in [CompactWorkbenchTab.devices, .sessions, .me, .sessions, .workspaces, .sessions] {
+            if tab == .sessions { probe.start() }
             let item = try XCTUnwrap(bar.items?.first { $0.accessibilityIdentifier == tab.accessibilityIdentifier })
             bar.delegate?.tabBar?(bar, didSelect: item)
             bar = try waitForSelection(tab)
+            if tab == .sessions {
+                // 从点击前开始保留每一帧，按首个有效呈现帧计算覆盖时长，避免慢速 CI 空采。
+                let deadline = CACurrentMediaTime() + 4
+                while !probe.hasCoverage && CACurrentMediaTime() < deadline {
+                    RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+                }
+                probe.stop()
+                let frames = probe.samples
+                guard probe.hasCoverage else {
+                    XCTFail("从 \(previous) 返回会话的可见帧不足：\(probe.diagnostics)")
+                    return
+                }
+                let minClearance = try XCTUnwrap(frames.map(\.clearance).min())
+                XCTAssertGreaterThanOrEqual(minClearance, -1, "切回会话时列表视口不能延伸到搜索框后面")
+                let first = try XCTUnwrap(frames.first)
+                XCTAssertTrue(frames.allSatisfy { abs($0.rowTop - first.rowTop) <= 1 },
+                              "从 \(previous) 返回时首行出现位移：\(frames.map(\.rowTop))")
+            }
+            previous = tab
             if tab == .me {
                 settingsNavigation.mePath = [.language]
                 let deadline = Date().addingTimeInterval(3)
@@ -1678,5 +1728,66 @@ private struct ReadOnlySubagentTabBarHost: View {
                 onClose: {}
             )
         }
+    }
+}
+
+/// 测量已呈现的视图层。选中 Tab 后控制器和 cell 都可能被替换，每帧重新寻找同一行。
+@MainActor
+private final class SessionTabMotionProbe: NSObject {
+    private let window: UIWindow
+    private let sessionPage: () -> UIView?
+    private var recording = false
+    private var ticks = 0
+    private(set) var samples: [(timestamp: CFTimeInterval, clearance: CGFloat, rowTop: CGFloat)] = []
+
+    init(window: UIWindow, sessionPage: @escaping () -> UIView?) {
+        self.window = window
+        self.sessionPage = sessionPage
+    }
+
+    private var duration: CFTimeInterval {
+        guard let first = samples.first, let last = samples.last else { return 0 }
+        return last.timestamp - first.timestamp
+    }
+
+    var hasCoverage: Bool { samples.count >= 2 && duration >= 0.55 }
+    var diagnostics: String { "回调 \(ticks) 次，可见 \(samples.count) 帧，覆盖 \(duration) 秒" }
+
+    func start() {
+        samples.removeAll(keepingCapacity: true)
+        ticks = 0
+        recording = true
+    }
+
+    func stop() {
+        recording = false
+    }
+
+    @objc func tick(_ display: CADisplayLink) {
+        guard recording else { return }
+        ticks += 1
+        guard let page = sessionPage(), let target = window.layer.presentation() else { return }
+        var search: UITextField?
+        var list: UICollectionView?
+        func visit(_ view: UIView) {
+            guard !view.isHidden, view.alpha > 0.01, search == nil || list == nil else { return }
+            if let field = view as? UITextField { search = field }
+            if let collection = view as? UICollectionView, collection.bounds.height > window.bounds.height / 2 {
+                list = collection
+                return
+            }
+            for child in view.subviews { visit(child) }
+        }
+        visit(page)
+        guard let search = search?.layer.presentation(), let list,
+              let viewport = list.layer.presentation(),
+              let section = (0..<list.numberOfSections).first(where: { list.numberOfItems(inSection: $0) > 0 }),
+              let row = list.cellForItem(at: IndexPath(item: 0, section: section))?.layer.presentation() else { return }
+        let bottom = search.convert(search.bounds, to: target).maxY
+        samples.append((
+            timestamp: display.timestamp,
+            clearance: viewport.convert(viewport.bounds, to: target).minY - bottom,
+            rowTop: row.convert(row.bounds, to: target).minY
+        ))
     }
 }

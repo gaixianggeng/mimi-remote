@@ -82,54 +82,6 @@ enum AgentEvent {
 }
 
 extension AgentEvent {
-    func withReplayBoundarySequence(_ sequence: UInt64?, epoch: UInt64?) -> AgentEvent {
-        guard let sequence else { return self }
-        switch self {
-        case .session, .promptSuggestion, .unknown:
-            return self
-        case .sessionRow(let row, let metadata):
-            return .sessionRow(row, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .sessionStatus(let status, let metadata):
-            return .sessionStatus(status, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .sessionContext(let context, let metadata):
-            return .sessionContext(context, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .permissionProfileUpdated(let profile, let metadata):
-            return .permissionProfileUpdated(profile, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .collaborationModeUpdated(let mode, let metadata):
-            return .collaborationModeUpdated(mode, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .goalUpdated(let goal, let metadata):
-            return .goalUpdated(goal, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .goalCleared(let metadata):
-            return .goalCleared(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .turnStarted(let metadata):
-            return .turnStarted(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .assistantDelta(let delta, let metadata):
-            return .assistantDelta(delta, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .messageCompleted(let message, let metadata):
-            return .messageCompleted(message, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .processItemCompleted(let message, let context, let metadata):
-            return .processItemCompleted(message, context, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .logDelta(let delta, let metadata):
-            return .logDelta(delta, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .diffUpdated(let diff, let metadata):
-            return .diffUpdated(diff, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .approvalRequest(let request, let metadata):
-            return .approvalRequest(request, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .approvalResolved(let metadata):
-            return .approvalResolved(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .userInputRequest(let request, let metadata):
-            return .userInputRequest(request, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .userInputResolved(let metadata, let skipped):
-            return .userInputResolved(metadata.withReplayBoundarySequence(sequence, epoch: epoch), skipped: skipped)
-        case .turnCompleted(let metadata):
-            return .turnCompleted(metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .warning(let warning, let metadata):
-            return .warning(warning, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        case .error(let error, let metadata):
-            return .error(error, metadata.withReplayBoundarySequence(sequence, epoch: epoch))
-        }
-    }
-
     var contiguousPayloadByteCount: Int? {
         switch self {
         case .assistantDelta(let delta, _):
@@ -209,6 +161,28 @@ final class CodexAppServerEventMailbox: @unchecked Sendable {
         }
         lock.unlock()
         waitingConsumer?.resume(returning: event)
+    }
+
+    /// 首次迭代前取走建连期间已经排队的内容，后续事件仍由同一消费者按序读取。
+    func takeOpeningEvents() -> [AgentEvent] {
+        var events: [AgentEvent] = []
+        lock.withLock {
+            precondition(pendingHead == 0 && waiter == nil)
+            swap(&events, &pendingEvents)
+        }
+        // 与 next() 一样，在交付前合并相邻的分层 chunk。移出锁后原地压实，
+        // 不让大量积压事件阻塞新事件入队或为整批事件分配第二份空间。
+        var count = 0
+        for index in events.indices {
+            if count > 0, let merged = events[count - 1].mergingContiguous(with: events[index]) {
+                events[count - 1] = merged
+            } else {
+                if count != index { events[count] = events[index] }
+                count += 1
+            }
+        }
+        events.removeLast(events.count - count)
+        return events
     }
 
     func next() async -> AgentEvent? {
@@ -373,6 +347,10 @@ struct CodexAppServerEventStream: AsyncSequence, Sendable {
 
     func makeAsyncIterator() -> AsyncIterator {
         AsyncIterator(lease: lease)
+    }
+
+    func takeOpeningEvents() -> [AgentEvent] {
+        lease.mailbox.takeOpeningEvents()
     }
 
     func cancel() {

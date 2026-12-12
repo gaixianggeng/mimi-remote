@@ -11,6 +11,7 @@ struct ConversationTimelineView: View {
     @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
     @Environment(\.phoneConversationDetailIsActive) private var isPhoneDetailActive
     @Environment(\.locale) private var locale
+    @ScaledMetric(relativeTo: .caption) private var separatorSize: CGFloat = 12
     @Environment(\.calendar) private var calendar
     let layout: ConversationLayout
     let explicitSessionID: SessionID?
@@ -55,10 +56,12 @@ struct ConversationTimelineView: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let source = conversationStore.timelineSource(for: displayedSessionID ?? "__none__")
-        let scope = source.scope
         let isDetailActive = isPhoneDetailActive
-        let displayedSession = isDetailActive ? displayedSessionID.flatMap { sessionStore.sessionsByID[$0] } : nil
+        let currentSource = conversationStore.timelineSource(for: displayedSessionID ?? "__none__")
+        let frame = isDetailActive ? sessionStore.timelineFrame(for: displayedSessionID, source: currentSource) : nil
+        let source = frame?.source ?? currentSource
+        let scope = source.scope
+        let displayedSession = frame?.session
         let timelineProvider = ConversationTimelineProvider(
             runtimeProvider: displayedSession?.runtimeProvider ?? displayedSession?.source
         )
@@ -75,6 +78,7 @@ struct ConversationTimelineView: View {
             isActive: isDetailActive
         )
         let timelineItems = timelineSnapshot.rows
+        let indexedItems = timelineItems.indices.lazy.map { (index: $0, item: timelineItems[$0]) }
         let timestampSeparators = timelineSnapshot.timestampSeparators
         let timelineListIdentity = ConversationTimelineListIdentity(
             scope: renderedScope,
@@ -93,17 +97,7 @@ struct ConversationTimelineView: View {
                 messages: source.messages
             )
             let isHistoryLoading = sessionStore.isShowingHistoryLoading(sessionID: displayedSessionID)
-            let liveStatus = displayedSessionID.flatMap { sessionID -> ConversationLiveStatus? in
-                guard let session = displayedSession else { return nil }
-                return ConversationLiveStatus.make(
-                    session: session,
-                    messages: source.messages,
-                    foregroundActivity: sessionStore.foregroundActivity(for: sessionID),
-                    runtimeActivity: sessionStore.runtimeActivitySnapshot(for: sessionID),
-                    tokenCounter: sessionStore.turnOutputTokensBySessionID[sessionID],
-                    readiness: sessionStore.conversationReadiness(for: session)
-                )
-            }
+            let liveStatus = frame?.status
             activeTurn = liveStatus.map { _ in ConversationTimelineActiveTurn(id: displayedSession?.activeTurnID) }
             let effectiveTimestampLocale = ConversationTimestampSeparatorPolicy.effectiveLocale(
                 appLocale: locale
@@ -134,8 +128,17 @@ struct ConversationTimelineView: View {
                 hasHistorySavingsNotice: explicitSessionID == nil && sessionStore.selectedHistorySavingsNotice != nil,
                 liveStatusReadiness: liveStatus?.readiness
             )
-            tailStatus = liveStatus.map { .live($0) }
-                ?? (shouldShowInlineHistoryLoading ? .historyLoading : nil)
+            // 主会话的输入区已有只读提示，阅读侧栏和没有输入框的页面仍需保留尾部状态。
+            let repeatsObservation = liveStatus?.readiness == .observing
+                && explicitSessionID == nil
+                && !sessionStore.selectedSessionShowsWriterConflictCard
+                && sessionStore.selectedSessionControlNotice != nil
+            if repeatsObservation {
+                tailStatus = nil
+            } else {
+                tailStatus = liveStatus.map { .live($0) }
+                    ?? (shouldShowInlineHistoryLoading ? .historyLoading : nil)
+            }
             rowContext = ConversationTimelineFrozenRowContext(
                 provider: timelineProvider,
                 activeUserDeliveryMessageID: activeUserDeliveryMessageID,
@@ -173,14 +176,19 @@ struct ConversationTimelineView: View {
                                     .listRowInsets(layout.messageRowInsets)
                                     .listRowBackground(Color.clear)
                             }
-                            ForEach(timelineItems) { item in
+                            ForEach(indexedItems, id: \.item.id) { index, item in
+                                let timestamp = timestampSeparators[item.id]
                                 timelineListRow(
                                     item,
+                                    insets: layout.timelineRowInsets(at: index, in: timelineItems, hasTimestamp: timestamp != nil),
                                     provider: rowContext.provider,
                                     activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
                                     crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
                                     skills: rowContext.skills,
-                                    timestampSeparator: timestampSeparators[item.id],
+                                    timestampSeparator: timestamp,
+                                    repeatsTimestamp: ConversationTimestampSeparatorPolicy.repeatsCaption(
+                                        at: index, in: timelineItems, hasSeparator: timestamp != nil, calendar: calendar
+                                    ),
                                     tokens: tokens
                                 )
                             }
@@ -231,7 +239,7 @@ struct ConversationTimelineView: View {
                 }
                 .listStyle(.plain)
                 // 过程步骤按自身高度紧凑排列；其余行各自用系统原值兜底（见
-                // systemMinimumRowContentHeight），间距与改动前一致。
+                // systemMinimumRowContentHeight）。
                 .environment(\.defaultMinListRowHeight, 0)
                 // 支持该语义的系统会在 List 首次提交前计算底部 offset；其余系统由下方
                 // 的稳定遮罩兜住首次布局，不能让尚未贴底的正文成为可读画面。
@@ -328,23 +336,24 @@ struct ConversationTimelineView: View {
     @ViewBuilder
     private func timelineListRow(
         _ item: ConversationTimelineItem,
+        insets: EdgeInsets,
         provider: ConversationTimelineProvider,
         activeUserDeliveryMessageID: UUID?,
         crossSessionOriginMessageID: UUID?,
         skills: [SkillCapability],
         timestampSeparator: String?,
+        repeatsTimestamp: Bool,
         tokens: ThemeTokens
     ) -> some View {
         Group {
             if let timestampSeparator {
-                VStack(spacing: 12) {
+                VStack(spacing: ConversationMetrics.turnSpacing / 2) {
                     Text(timestampSeparator)
-                        .font(themeStore.uiFont(.caption2, weight: .medium))
-                        .foregroundStyle(tokens.tertiaryText)
+                        .font(themeStore.uiFont(size: separatorSize, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(tokens.conversationTertiaryText)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 4)
-                        .padding(.bottom, 2)
                         .accessibilityIdentifier("conversation.timeline.timestampSeparator")
                     timelineRow(
                         item,
@@ -364,6 +373,7 @@ struct ConversationTimelineView: View {
                 )
             }
         }
+        .environment(\.conversationRepeatedTimestamp, repeatsTimestamp)
         .modifier(ConversationHistoryAnchorGeometryModifier(
             // List 只实例化视口附近的少量 cell。持续量这些真实行，才能在派生行 ID
             // 重建时仍按 raw message UUID 选中锚点。
@@ -372,11 +382,11 @@ struct ConversationTimelineView: View {
             action: anchorFrameRecorder(),
             bindView: anchorViewBinder()
         ))
-        .frame(minHeight: item.isActivityStep ? 0 : systemMinimumRowContentHeight(insets: layout.messageRowInsets))
+        .frame(minHeight: item.isActivityStep ? 0 : systemMinimumRowContentHeight(insets: insets))
         .id(item.id)
         // List 行属性必须位于自定义 modifier 外层，否则 SwiftUI 会恢复默认分隔线和 inset。
         .listRowSeparator(.hidden)
-        .listRowInsets(item.isActivityStep ? layout.processStepRowInsets : layout.messageRowInsets)
+        .listRowInsets(insets)
         .listRowBackground(Color.clear)
     }
 
@@ -464,11 +474,8 @@ struct ConversationTimelineView: View {
             Button {
                 showFileChanges(changes)
             } label: {
-                Label(L10n.text("ui.view_file_changes"), systemImage: "doc.text.magnifyingglass")
-                    .font(themeStore.uiFont(.footnote, weight: .medium))
-                    .foregroundStyle(workbenchSecondaryText)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                ConversationTranscriptLabel(title: L10n.text("ui.view_file_changes"))
+                    .frame(maxWidth: layout.assistantBubbleMaxWidth, alignment: .leading)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("conversation.fileChanges.\(changes.id)")
@@ -656,59 +663,44 @@ struct ConversationTimelineView: View {
 
     private var emptyState: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        return VStack(spacing: 14) {
+        return VStack(spacing: 18) {
             Image(systemName: "bubble.left.and.bubble.right.fill")
-                .font(themeStore.uiFont(size: 24, weight: .semibold))
+                .font(themeStore.uiFont(size: 32, weight: .regular))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(tokens.accentText)
-                .frame(width: 52, height: 52)
-                .background(tokens.accentSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .accessibilityHidden(true)
 
-            VStack(spacing: 6) {
+            VStack(spacing: 10) {
                 Text(L10n.text("ui.start_this_conversation"))
-                    .font(themeStore.uiFont(.headline, weight: .semibold))
+                    .font(themeStore.uiFont(size: 22, weight: .semibold))
                     .foregroundStyle(workbenchPrimaryText)
+                    .accessibilityAddTraits(.isHeader)
                 Text(L10n.text("ui.enter_your_tasks_below_and_mimi_remote_retains"))
-                    .font(themeStore.uiFont(.callout))
-                    .foregroundStyle(workbenchSecondaryText)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: layout.emptyStateMaxWidth)
+                    .font(themeStore.uiFont(size: 16))
+                    .lineSpacing(4)
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                    .frame(maxWidth: 320)
             }
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
 
             if let directoryPath = emptyStateDirectoryPath {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     Image(systemName: "folder")
-                        .font(themeStore.uiFont(.caption, weight: .semibold))
-                        .foregroundStyle(tokens.accentText)
-
                     Text(directoryPath)
-                        .font(themeStore.uiFont(.caption))
-                        .foregroundStyle(workbenchSecondaryText)
                         .lineLimit(1)
-                        // 中间截断同时保留根路径和末级目录名，长路径也不会撑破空状态卡。
                         .truncationMode(.middle)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(tokens.border.opacity(0.45), lineWidth: 1)
-                }
+                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
+                .foregroundStyle(tokens.conversationSecondaryText)
+                .padding(.vertical, 4)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(L10n.format("ui.directory_value", directoryPath))
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 26)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 28)
         .frame(maxWidth: layout.emptyStateMaxWidth)
-        .background(tokens.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(tokens.border.opacity(0.58), lineWidth: 1)
-        }
-        .shadow(color: Color.black.opacity(tokens.resolvedScheme == .light ? 0.045 : 0.16), radius: 12, y: 5)
         .frame(maxWidth: .infinity)
     }
 

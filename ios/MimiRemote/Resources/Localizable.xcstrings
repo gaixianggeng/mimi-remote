@@ -14878,6 +14878,23 @@
         }
       }
     },
+    "ui.file_picker_failed_select_again_or_check_access": {
+      "comment": "Shown when the system file picker fails before a file can be selected.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t select the file. Try selecting it again, or check that you have access."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法选择文件。请重新选择，或检查你是否有访问权限。"
+          }
+        }
+      }
+    },
     "ui.file_preview_agy_styles_unavailable": {
       "comment": "Shown above an interactive agy HTML artifact when its stylesheet runtime could not load.",
       "localizations": {
@@ -27963,6 +27980,23 @@
         }
       }
     },
+    "ui.photo_picker_select_again": {
+      "comment": "Recovery advice after the image reading failure prefix in the composer.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select the image again or try another one."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请重新选择图片，或换一张再试。"
+          }
+        }
+      }
+    },
     "ui.picture_loading": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -30641,6 +30675,22 @@
         }
       }
     },
+    "ui.queue_cleanup_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t clear the local queue. Unsent messages may still be on this device."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未能清理本地队列，设备上可能还保留着待发消息。"
+          }
+        }
+      }
+    },
     "ui.queue_default": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -30671,6 +30721,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "排队到下一回合"
+          }
+        }
+      }
+    },
+    "ui.queue_free_space_before_retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Free up space on this device and try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请释放设备存储空间后重试。"
+          }
+        }
+      }
+    },
+    "ui.queue_restore_failed": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t restore queued messages. Try again later."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法恢复待发消息，请稍后重试。"
           }
         }
       }
@@ -48449,6 +48531,23 @@
         }
       }
     },
+    "ui.voice_transcription_codex_disabled": {
+      "comment": "Shown when Codex is turned off on the paired computer and cannot transcribe voice input.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex is turned off in Mimi, so voice transcription is unavailable."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex 在 Mimi 中已关闭，语音转写不可用"
+          }
+        }
+      }
+    },
     "ui.voice_transcription_failed_please_try_again_later": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -48462,6 +48561,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "语音转写失败，请稍后重试"
+          }
+        }
+      }
+    },
+    "ui.voice_transcription_codex_login_missing": {
+      "comment": "Shown when voice transcription cannot find the Codex sign-in on the paired computer. The computer may provide either a terminal command or another sign-in route.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codex is not signed in. Follow the Codex sign-in instructions on your computer, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未找到 Codex 登录态，请按电脑上的 Codex 登录指引完成登录后重试"
+          }
+        }
+      }
+    },
+    "ui.voice_transcription_codex_sign_in": {
+      "comment": "Recovery when the computer needs a new ChatGPT sign-in for Codex voice transcription.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign in to Codex with ChatGPT on your computer, then try again."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在电脑上使用 ChatGPT 账号重新登录 Codex 后重试。"
           }
         }
       }

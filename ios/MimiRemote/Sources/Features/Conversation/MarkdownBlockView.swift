@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 struct MarkdownBlockView: View {
+    @Environment(\.layoutDirection) private var layoutDirection
     @EnvironmentObject private var themeStore: ThemeStore
     let block: MarkdownBlock
     let style: MarkdownStyle
@@ -9,11 +10,9 @@ struct MarkdownBlockView: View {
     var blockPath: [Int] = []
 
     private enum ListMetrics {
-        // 缩短 marker 占位和 marker 到正文的间距，减少多层列表的 leading；
-        // 有序列表和 task list 保留原有 marker 宽度，避免多位序号或复选框被挤压。
+        // 有序列表另按最大序号测量宽度，与可选正文共用悬挂缩进。
         static let markerContentSpacing: CGFloat = 6
         static let bulletMarkerWidth: CGFloat = 16
-        static let orderedMarkerWidth: CGFloat = 30
         static let taskMarkerWidth: CGFloat = 20
     }
 
@@ -41,15 +40,20 @@ struct MarkdownBlockView: View {
                 }
             }
         case let .orderedList(start, items, tight):
+            // 序号使用等宽数字，最长的末项即可决定整列宽度。
+            let last = start + max(0, items.count - 1)
+            let markerWidth = textStyle.resolvedListMarkerWidth(markers: ["\(last)."], ordered: true)
+                - ListMetrics.markerContentSpacing
             listStack(items: items, tight: tight) { index, item in
                 if let checked = item.checkbox {
-                    taskCheckbox(checked, width: ListMetrics.orderedMarkerWidth)
+                    taskCheckbox(checked, width: markerWidth)
                 } else {
                     Text("\(start + index).")
                         .font(style.bodyFont)
                         .foregroundStyle(style.secondaryColor)
                         .monospacedDigit()
-                        .frame(width: ListMetrics.orderedMarkerWidth, alignment: .trailing)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: markerWidth, alignment: .trailing)
                 }
             }
         case let .taskList(items):
@@ -80,13 +84,21 @@ struct MarkdownBlockView: View {
     }
 
     @ViewBuilder
-    private func inlineText(_ inline: MarkdownInlineText, font: Font? = nil, expand: Bool = false, headingLevel: Int? = nil, bold: Bool = false) -> some View {
+    private func inlineText(
+        _ inline: MarkdownInlineText,
+        font: Font? = nil,
+        headingLevel: Int? = nil,
+        bold: Bool = false,
+        column: MarkdownColumnAlignment? = nil
+    ) -> some View {
         if selectable {
             let nativeFont = headingLevel.map { textStyle.headingFont(level: $0) } ?? textStyle.font(weight: bold ? .semibold : .regular)
             MessageSelectableText(
-                content: .attributed(textStyle.inline(inline, font: nativeFont)),
+                content: .attributed(textStyle.inline(
+                    inline, font: nativeFont, alignment: nativeAlignment(for: column)
+                )),
                 style: textStyle,
-                fillsWidth: expand
+                fillsWidth: column != nil
             )
         } else {
             let text = Text(styledInlineText(inline))
@@ -96,9 +108,14 @@ struct MarkdownBlockView: View {
                 .lineSpacing(style.textLineSpacing)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if expand {
+            switch column {
+            case .trailing:
+                text.multilineTextAlignment(.trailing).frame(maxWidth: .infinity, alignment: .trailing)
+            case .center:
+                text.multilineTextAlignment(.center).frame(maxWidth: .infinity)
+            case .leading:
                 text.frame(maxWidth: .infinity, alignment: .leading)
-            } else {
+            case nil:
                 text
             }
         }
@@ -128,7 +145,7 @@ struct MarkdownBlockView: View {
         tight: Bool,
         @ViewBuilder marker: @escaping (Int, MarkdownListItem) -> Marker
     ) -> some View {
-        VStack(alignment: .leading, spacing: tight ? 4 : 8) {
+        VStack(alignment: .leading, spacing: tight ? style.textLineSpacing : style.blockSpacing) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 HStack(alignment: .top, spacing: ListMetrics.markerContentSpacing) {
                     marker(index, item)
@@ -148,7 +165,7 @@ struct MarkdownBlockView: View {
     }
 
     private func taskList(_ items: [MarkdownTaskListItem]) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: style.textLineSpacing) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 HStack(alignment: .top, spacing: ListMetrics.markerContentSpacing) {
                     taskCheckbox(item.checked, width: ListMetrics.taskMarkerWidth)
@@ -176,11 +193,7 @@ struct MarkdownBlockView: View {
     }
 
     private func blockquote(_ blocks: [MarkdownBlock]) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .fill(style.quoteBar)
-                .frame(width: 3)
-
+        Group {
             if selectable {
                 MessageMarkdownBody(blocks: blocks, style: style, blockPathPrefix: blockPath)
             } else {
@@ -191,7 +204,15 @@ struct MarkdownBlockView: View {
                 }
             }
         }
+        .padding(.leading, 14)
         .padding(.vertical, 2)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(style.quoteBar)
+                .frame(width: 2)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 
     private func codeBlock(language: String?, code: String) -> some View {
@@ -274,46 +295,68 @@ struct MarkdownBlockView: View {
         rows: [[MarkdownInlineText]],
         alignments: [MarkdownColumnAlignment]
     ) -> some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+        let widths = tableColumnWidths(header: header, rows: rows)
+        return ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 10) {
                 GridRow {
-                    ForEach(Array(header.enumerated()), id: \.offset) { index, cell in
-                        inlineText(cell, font: style.bodyFont.weight(.semibold), expand: true, bold: true)
-                            .frame(minWidth: 96, alignment: alignment(for: alignments, index: index))
+                    ForEach(header.indices, id: \.self) { index in
+                        inlineText(
+                            header[index], font: style.bodyFont.weight(.semibold), bold: true,
+                            column: index < alignments.count ? alignments[index] : .leading
+                        )
+                        .frame(width: widths[index])
                     }
                 }
 
                 Divider()
-                    .overlay(style.dividerColor)
-                    .gridCellColumns(max(header.count, 1))
+                    .overlay(style.textColor.opacity(0.14))
+                    .gridCellColumns(max(widths.count, 1))
 
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     GridRow {
-                        ForEach(0..<max(header.count, row.count), id: \.self) { index in
-                            inlineText(index < row.count ? row[index] : .empty, expand: true)
-                                .frame(minWidth: 96, alignment: alignment(for: alignments, index: index))
+                        ForEach(widths.indices, id: \.self) { index in
+                            inlineText(
+                                index < row.count ? row[index] : .empty,
+                                column: index < alignments.count ? alignments[index] : .leading
+                            )
+                            .frame(width: widths[index])
                         }
                     }
                 }
             }
-            .padding(8)
-            .background(style.tableBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(style.tableBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func alignment(for alignments: [MarkdownColumnAlignment], index: Int) -> Alignment {
-        guard index < alignments.count else {
-            return .leading
+    // 三列短值在 284pt 正文宽度内即可读完。长说明先换行，宽表仍然可以横向滚动。
+    private func tableColumnWidths(header: [MarkdownInlineText], rows: [[MarkdownInlineText]]) -> [CGFloat] {
+        let count = rows.reduce(header.count) { max($0, $1.count) }
+        let limit = min(260, style.scaled(224))
+        var widths = Array(repeating: min(limit, style.scaled(76)), count: count)
+        func measure(_ row: [MarkdownInlineText], font: UIFont) {
+            for (index, cell) in row.enumerated() where widths[index] < limit {
+                // 极长的日志或 URL 必然换行，只测足以填满列宽的前缀。
+                let sample = String(cell.plain.prefix(64))
+                let width = (sample as NSString).size(withAttributes: [.font: font]).width
+                widths[index] = min(limit, max(widths[index], ceil(width)))
+            }
         }
+        measure(header, font: textStyle.font(weight: .semibold))
+        let font = textStyle.font()
+        for row in rows { measure(row, font: font) }
+        return widths
+    }
 
-        switch alignments[index] {
-        case .leading:
-            return .leading
-        case .center:
-            return .center
-        case .trailing:
-            return .trailing
+    // 可选择文字占满单元格，需要把对齐规则交给 TextKit 的段落样式。
+    private func nativeAlignment(for column: MarkdownColumnAlignment?) -> NSTextAlignment {
+        switch column {
+        case .leading: layoutDirection == .leftToRight ? .left : .right
+        case .trailing: layoutDirection == .leftToRight ? .right : .left
+        case .center: .center
+        case nil: .natural
         }
     }
 }

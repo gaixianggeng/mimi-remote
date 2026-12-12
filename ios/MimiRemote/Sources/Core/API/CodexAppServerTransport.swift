@@ -99,6 +99,8 @@ struct ControlCommandFailure: Equatable {
 
 protocol SessionWebSocketClient: AnyObject {
     var turnDeliveryMode: TurnDeliveryMode { get }
+    /// 紧接着会在同一 MainActor 任务内按序交付订阅时积压的事件。
+    var onWillReplayEvents: (@MainActor () -> Void)? { get set }
     var onEvent: (@MainActor (AgentEvent) -> Void)? { get set }
     var onStatus: ((WebSocketStatus) -> Void)? { get set }
     var onSendAccepted: ((ClientMessageID?) -> Void)? { get set }
@@ -130,6 +132,10 @@ protocol SessionWebSocketClient: AnyObject {
 
 extension SessionWebSocketClient {
     var turnDeliveryMode: TurnDeliveryMode { .direct }
+    var onWillReplayEvents: (@MainActor () -> Void)? {
+        get { nil }
+        set {}
+    }
 
     func connect(sessionID: SessionID, replayBufferedEvents: Bool) {
         connect(sessionID: sessionID)

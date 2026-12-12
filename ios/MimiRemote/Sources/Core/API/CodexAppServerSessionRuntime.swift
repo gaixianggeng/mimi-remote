@@ -2316,18 +2316,9 @@ actor CodexAppServerSessionRuntime {
         if defersStateReplay {
             // 初始 backlog 在门打开前保持共享。旧订阅取消与新订阅 attach 可能交错；若这里
             // 提前搬进旧 token 的私有数组，新订阅会看到“已有订阅者”并永久丢掉 backlog。
-            let currentGeneration = bufferedEventGenerationBySessionID[sessionID, default: 0]
+            let boundary = validatedReplayGeneration(historyReplayBoundary, sessionID: sessionID)
             let attachGeneration = advanceBufferedEventGeneration(sessionID: sessionID)
-            let boundary: Int
-            if let historyReplayBoundary,
-               historyReplayBoundary.runtimeID == historyReplayRuntimeID,
-               historyReplayBoundary.sessionID == sessionID,
-               historyReplayBoundary.generation <= currentGeneration {
-                boundary = historyReplayBoundary.generation
-            } else {
-                boundary = attachGeneration
-            }
-            deferredStateReplayEventsBySessionID[sessionID, default: [:]][token] = boundary
+            deferredStateReplayEventsBySessionID[sessionID, default: [:]][token] = boundary ?? attachGeneration
             return CodexAppServerDeferredEventAttachment(
                 events: CodexAppServerEventStream(mailbox: mailbox),
                 token: token
@@ -2358,46 +2349,6 @@ actor CodexAppServerSessionRuntime {
             events: CodexAppServerEventStream(mailbox: mailbox),
             token: token
         )
-    }
-
-    func completeDeferredStateReplay(
-        sessionID: SessionID,
-        token: UUID
-    ) {
-        guard let mailbox = eventMailboxesBySessionID[sessionID]?[token],
-              let generation = deferredStateReplayEventsBySessionID[sessionID]?.removeValue(forKey: token)
-        else {
-            return
-        }
-        let hasRemainingDeferredSubscriber = deferredStateReplayEventsBySessionID[sessionID]?.isEmpty == false
-        if !hasRemainingDeferredSubscriber {
-            deferredStateReplayEventsBySessionID.removeValue(forKey: sessionID)
-        }
-        let captured = bufferedEventsBySessionID[sessionID] ?? []
-        if hasRemainingDeferredSubscriber {
-            completedDeferredStateReplaySessionIDs.insert(sessionID)
-        } else {
-            bufferedEventsBySessionID.removeValue(forKey: sessionID)
-            completedDeferredStateReplaySessionIDs.remove(sessionID)
-        }
-        var replayedInteractionIDs: Set<String> = []
-        for event in stateOnlyBufferedEvents(
-            captured,
-            sessionID: sessionID,
-            activeIncrementalPayloadFromGeneration: generation
-        ) {
-            if let interactionID = pendingInteractionReplayID(for: event) {
-                replayedInteractionIDs.insert(interactionID)
-            }
-            mailbox.send(event)
-        }
-        for event in pendingInteractionEvents(sessionID: sessionID) {
-            guard let interactionID = pendingInteractionReplayID(for: event),
-                  replayedInteractionIDs.insert(interactionID).inserted else {
-                continue
-            }
-            mailbox.send(event)
-        }
     }
 
     func isDeferredStateReplay(sessionID: SessionID, token: UUID) -> Bool {
@@ -2436,7 +2387,7 @@ actor CodexAppServerSessionRuntime {
         }
     }
 
-    private func stateOnlyBufferedEvents(
+    func stateOnlyBufferedEvents(
         _ events: [BufferedEvent],
         sessionID: SessionID,
         activeIncrementalPayloadFromGeneration: Int? = nil

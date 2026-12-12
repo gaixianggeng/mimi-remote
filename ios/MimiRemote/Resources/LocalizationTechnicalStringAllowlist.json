@@ -74,6 +74,30 @@
       "reason": "Matches an upstream protocol/error payload and is not displayed as product UI."
     },
     {
+      "value": "Codex 在 Mimi 中已关闭，语音转写不可用",
+      "reason": "Matches an agentd voice-transcription error and is remapped to localized product UI."
+    },
+    {
+      "value": "未找到 Codex 登录态，",
+      "reason": "Matches an agentd voice-transcription error prefix and is remapped to localized product UI."
+    },
+    {
+      "value": "Codex 登录态已过期，",
+      "reason": "Matches an agentd voice sign-in error prefix. The UI displays a localized recovery instruction."
+    },
+    {
+      "value": "Codex 登录态已失效，",
+      "reason": "Matches an agentd voice sign-in error prefix. The UI displays a localized recovery instruction."
+    },
+    {
+      "value": "Codex 登录态缺少 access_token，",
+      "reason": "Matches an agentd voice sign-in error prefix. The UI displays a localized recovery instruction."
+    },
+    {
+      "value": "当前 Codex 不是 ChatGPT 登录模式，",
+      "reason": "Matches an agentd voice sign-in error prefix. The UI displays a localized recovery instruction."
+    },
+    {
       "value": "登录态已失效",
       "reason": "Matches an upstream protocol/error payload and is not displayed as product UI."
     },

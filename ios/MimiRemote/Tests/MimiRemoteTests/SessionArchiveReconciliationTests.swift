@@ -673,6 +673,8 @@ extension SessionArchiveReconciliationTests {
         )
         XCTAssertEqual(snap1.visibleSessions.map(\.id), snap2.visibleSessions.map(\.id))
         XCTAssertEqual(snap1.lifecycleRevision, snap2.lifecycleRevision)
+        XCTAssertFalse(snap1.displayedMembership.activeIDs.isEmpty)
+        XCTAssertEqual(snap1.displayedMembership, snap1.lifecycleInput.membership, "初次登记分组时无需动画重排")
         XCTAssertEqual(cache.missCount, 1)
         XCTAssertEqual(cache.hitCount, 1)
 
@@ -704,6 +706,8 @@ extension SessionArchiveReconciliationTests {
         )
         XCTAssertEqual(cache.missCount, 3)
         XCTAssertEqual(frozenSnap.familyPartition.active.count, 0)
+        XCTAssertEqual(frozenSnap.displayedMembership, frozenMembership)
+        XCTAssertNotEqual(frozenSnap.displayedMembership, frozenSnap.lifecycleInput.membership)
 
         // 未读集合与前台活跃态变更必须失效缓存，且活跃态变化会推进 lifecycleRevision
         store.markHistorySessionUnread(historySession.id)

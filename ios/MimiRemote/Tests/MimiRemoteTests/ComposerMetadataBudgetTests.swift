@@ -61,7 +61,7 @@ final class ComposerMetadataBudgetTests: XCTestCase {
     }
 
     func testComposerToolbarsOnlyHoldErasedControls() {
-        // 宽档与紧凑档两条分支都在这个类型里；任一分支直接平铺 Menu 都会超过预算。
+        // 主要动作栏只应持有已擦除的子控件，直接平铺 Menu 将超过预算。
         let metrics = ViewTypeMetrics.value(of: \ComposerView.primaryComposerToolbar)
 
         XCTAssertLessThanOrEqual(metrics.depth, 8, metrics.summary("primaryComposerToolbar"))
@@ -70,7 +70,7 @@ final class ComposerMetadataBudgetTests: XCTestCase {
     func testComposerCardsStayWithinMetadataDepthBudget() {
         let cards = [
             ("composerCard", ViewTypeMetrics.result(of: ComposerView.composerCard)),
-            ("phoneComposerCard", ViewTypeMetrics.result(of: ComposerView.phoneComposerCard)),
+            ("expandedComposerFields", ViewTypeMetrics.result(of: ComposerView.expandedComposerFields)),
             ("integratedPhoneComposerCard", ViewTypeMetrics.result(of: ComposerView.integratedPhoneComposerCard)),
             ("collapsedIPadComposerCard", ViewTypeMetrics.result(of: ComposerView.collapsedIPadComposerCard)),
         ]

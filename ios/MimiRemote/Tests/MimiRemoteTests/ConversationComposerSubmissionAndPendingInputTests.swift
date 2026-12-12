@@ -137,7 +137,16 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(ConversationLayout.composerModelTitleMaxWidth(tier: .narrow, availableWidth: 386), 88)
         XCTAssertEqual(ConversationLayout.composerModelTitleMaxWidth(tier: .medium, availableWidth: 600), 160)
         // 中档靠近 480 时按剩余宽度收窄，运行中平铺投递方式再让出 50pt，工具栏不会撑出卡片（#841 评审）。
+        XCTAssertEqual(
+            ConversationLayout.composerModelTitleMaxWidth(tier: .medium, availableWidth: 696, fontScale: 1.1), 176
+        )
         let fixed = ConversationLayout.mediumComposerFixedToolbarWidth
+        XCTAssertEqual(
+            ConversationLayout.composerModelTitleMaxWidth(
+                tier: .medium, availableWidth: 480, showsInlineDelivery: true, fontScale: 1.35
+            ),
+            480 - fixed - ConversationLayout.mediumComposerInlineDeliveryWidth
+        )
         XCTAssertEqual(ConversationLayout.composerModelTitleMaxWidth(tier: .medium, availableWidth: 480), min(160, 480 - fixed))
         XCTAssertEqual(
             ConversationLayout.composerModelTitleMaxWidth(tier: .medium, availableWidth: 480, showsInlineDelivery: true),
@@ -204,8 +213,23 @@ extension ConversationDataFlowTests {
                 usesCompactMetrics: true,
                 fontLineHeight: 20
             ),
-            72
+            56
         )
+        XCTAssertEqual(ComposerTextLayoutPolicy.minimumHeight(
+            isPhone: false, usesCompactMetrics: false, fontLineHeight: 22
+        ), 64)
+        XCTAssertGreaterThan(ComposerTextLayoutPolicy.minimumHeight(
+            isPhone: false, usesCompactMetrics: false, fontLineHeight: 70
+        ), 70)
+    }
+
+    func testPhoneComposerKeepsMinimumHeightAndExpandsForWarnings() {
+        XCTAssertEqual(PhoneComposerPresentation.collapsedHeight(lineHeight: 22), 56)
+        XCTAssertGreaterThan(PhoneComposerPresentation.collapsedHeight(lineHeight: 48), 56)
+        XCTAssertFalse(PhoneComposerPresentation.showsSingleLine(
+            keyboardVisible: false, isEditing: false, isComposing: false,
+            draft: ComposerState(), requiresAttention: true
+        ))
     }
 
     func testPhoneComposerShowsSingleLineOnlyWhenIdleAndKeyboardIsHidden() {
@@ -398,6 +422,185 @@ extension ConversationDataFlowTests {
             ),
             .collapsedToSheetSummary
         )
+    }
+
+    func testPhoneComposerKeepsEditorDraftAndSelectionWhileChangingScaleAndKeyboard() throws {
+        let suite = "PhoneComposerScale.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let session = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+
+        func root(keyboard: Bool) -> some View {
+            ComposerView(availableWidth: 374)
+                .environmentObject(session)
+                .environmentObject(theme)
+                .environment(\.phoneConversationKeyboardVisible, keyboard)
+                .environment(\.horizontalSizeClass, .compact)
+                .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
+                .defaultAppStorage(defaults)
+                .frame(width: 374, height: 360)
+        }
+        func editor(in view: UIView) -> CommandSubmitTextView? {
+            if let input = view as? CommandSubmitTextView { return input }
+            for child in view.subviews {
+                if let input = editor(in: child) { return input }
+            }
+            return nil
+        }
+
+        theme.setFontScale(1)
+        let host = UIHostingController(rootView: root(keyboard: false))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 374, height: 360)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.frame = window.bounds
+        host.view.layoutIfNeeded()
+        let input = try XCTUnwrap(editor(in: host.view))
+        XCTAssertEqual(try XCTUnwrap(input.font).pointSize, 18, accuracy: 0.01)
+        host.rootView = root(keyboard: true)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        XCTAssertTrue(editor(in: host.view) === input)
+
+        let draft = "继续🧩修复中文草稿"
+        let selection = (draft as NSString).range(of: "修复中文")
+        input.text = draft
+        input.delegate?.textViewDidChange?(input)
+        input.selectedRange = selection
+        for (scale, keyboard) in [(1.35, true), (1.0, false)] {
+            theme.setFontScale(scale)
+            host.rootView = root(keyboard: keyboard)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let current = try XCTUnwrap(editor(in: host.view))
+            XCTAssertTrue(current === input)
+            XCTAssertEqual(try XCTUnwrap(current.font).pointSize, 18 * CGFloat(scale), accuracy: 0.01)
+            XCTAssertEqual(current.text, draft)
+            XCTAssertEqual(current.selectedRange, selection)
+        }
+    }
+
+    func testTabletComposerRetainsEditorAcrossSplitAndContentSizeChanges() throws {
+        let suite = "TabletComposerSplit.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+        var session = makeSession(
+            id: "split", projectID: "draft", title: "中文草稿", status: "completed", source: "codex"
+        )
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+
+        func root(width: CGFloat, type: DynamicTypeSize) -> some View {
+            ComposerView(availableWidth: width)
+                .environmentObject(store)
+                .environmentObject(theme)
+                .environment(\.dynamicTypeSize, type)
+                .environment(\.horizontalSizeClass, width < 600 ? .compact : .regular)
+                .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
+                .defaultAppStorage(defaults)
+                .frame(width: width, height: 400)
+        }
+
+        func editor(in view: UIView) -> CommandSubmitTextView? {
+            if let input = view as? CommandSubmitTextView { return input }
+            for child in view.subviews {
+                if let input = editor(in: child) { return input }
+            }
+            return nil
+        }
+
+        let host = UIHostingController(rootView: root(width: 712, type: .large))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 712, height: 400)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.layoutIfNeeded()
+        let input = try XCTUnwrap(editor(in: host.view))
+        XCTAssertTrue(input.becomeFirstResponder())
+        let draft = "继续🧩修复中文草稿"
+        let selection = (draft as NSString).range(of: "修复中文")
+        input.text = draft
+        input.delegate?.textViewDidChange?(input)
+        input.selectedRange = selection
+
+        let cases: [(CGFloat, DynamicTypeSize)] = [
+            (534, .large), (534, .accessibility2), (359, .large), (712, .large)
+        ]
+        for (width, type) in cases {
+            session.status = width < 600 ? "running" : "completed"
+            session.activeTurnID = width < 600 ? "turn" : nil
+            store.sessionsByID[session.id] = session
+            theme.setFontScale(width < 600 ? 1.35 : 1)
+            window.frame.size.width = width
+            host.rootView = root(width: width, type: type)
+            host.view.frame = window.bounds
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let current = try XCTUnwrap(editor(in: host.view))
+            XCTAssertTrue(current === input)
+            XCTAssertTrue(current.isFirstResponder)
+            let size = try XCTUnwrap(current.font).pointSize
+            let appSize = CGFloat(theme.fontScale) * ConversationMetrics.bodySize
+            if type.isAccessibilitySize {
+                XCTAssertGreaterThan(size, appSize)
+            } else {
+                XCTAssertEqual(size, appSize, accuracy: 0.01)
+            }
+            XCTAssertEqual(current.text, draft)
+            XCTAssertEqual(current.selectedRange, selection)
+        }
+
+        input.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0))
+        XCTAssertNotNil(input.markedTextRange)
+        host.rootView = root(width: 359, type: .large)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        XCTAssertTrue(editor(in: host.view) === input)
+        XCTAssertNotNil(input.markedTextRange)
+        input.unmarkText()
+        input.resignFirstResponder()
+    }
+
+    func testComposerCancelsStaleHeightAfterImmediateResize() async {
+        var heights: [CGFloat] = []
+        let parent = makeComposerTextView(
+            text: .constant("中文"), focusRequestID: .constant(nil),
+            onContentHeightChange: { heights.append($0) }
+        )
+        let coordinator = parent.makeCoordinator()
+        let input = CommandSubmitTextView()
+        func report(_ height: CGFloat) {
+            input.contentSize = CGSize(width: 360, height: height)
+            coordinator.reportContentHeight(for: input)
+        }
+        func flushMainQueue() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        report(85)
+        await flushMainQueue()
+        XCTAssertEqual(heights, [85])
+        report(140)
+        report(85)
+        await flushMainQueue()
+        XCTAssertEqual(heights, [85], "窗口迅速恢复原宽度时不应回写临时高度")
+        report(112)
+        await flushMainQueue()
+        XCTAssertEqual(heights, [85, 112])
     }
 
     func testCompactComposerToolbarRendersWithoutGenericMetadataStackOverflow() throws {
@@ -1112,6 +1315,7 @@ extension ConversationDataFlowTests {
     private func makeComposerTextView(
         text: Binding<String>,
         focusRequestID: Binding<UUID?>,
+        onContentHeightChange: @escaping (CGFloat) -> Void = { _ in },
         onSkillQueryChange: @escaping (ComposerSkillQuery?) -> Void = { _ in }
     ) -> ComposerTextView {
         ComposerTextView(
@@ -1125,7 +1329,7 @@ extension ConversationDataFlowTests {
             minHeight: 72,
             maxHeight: 220,
             onSubmit: { true },
-            onContentHeightChange: { _ in },
+            onContentHeightChange: onContentHeightChange,
             onCompositionStateChange: { _ in },
             onVoiceShortcutPressChanged: { _ in },
             skillAutocompleteActive: false,
@@ -1206,13 +1410,13 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         XCTAssertFalse(ComposerStatusTrayPlacement.embedded.usesIndependentSurface)
         XCTAssertTrue(ComposerStatusTrayPlacement.embedded.usesEmbeddedStatusChip)
         XCTAssertEqual(ComposerStatusTrayPlacement.embedded.expandedContentPadding, 2)
-        XCTAssertEqual(ComposerStatusTrayPlacement.embedded.collapsedLeadingPadding, 0)
+        XCTAssertEqual(ComposerStatusTrayPlacement.embedded.collapsedLeadingPadding, 10)
         XCTAssertEqual(ComposerStatusTrayPlacement.embedded.visualHeight, 36)
 
         XCTAssertTrue(ComposerStatusTrayPlacement.standalone.usesIndependentSurface)
         XCTAssertFalse(ComposerStatusTrayPlacement.standalone.usesEmbeddedStatusChip)
         XCTAssertEqual(ComposerStatusTrayPlacement.standalone.expandedContentPadding, 10)
-        XCTAssertEqual(ComposerStatusTrayPlacement.standalone.collapsedLeadingPadding, 10)
+        XCTAssertEqual(ComposerStatusTrayPlacement.standalone.collapsedLeadingPadding, 16)
         XCTAssertEqual(ComposerStatusTrayPlacement.standalone.visualHeight, 44)
     }
 
@@ -1416,68 +1620,70 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         )
     }
 
-    /// iPhone 收起态「正在电脑上运行」与模型锁小组件合并为单排；展开或缺失目录横幅时回落到下方。
-    func testEmbeddedStatusTrayMergesInlineAccessoryOnlyInCollapsedChipRow() {
-        let owner = ClaudeSessionOwner(entrypoint: "claude-desktop", kind: "interactive", status: "running", pid: 4242)
-        let ownershipNotice = SessionOwnershipNotice(sessionID: "held", owner: owner, canTakeOver: true)
-        let lockPill = AnyView(
-            HStack(spacing: 4) {
-                Image(systemName: "cpu")
-                Image(systemName: "lock.fill")
-            }
-            .padding(.horizontal, 9)
-            .frame(minHeight: 28)
+    func testPhoneStatusSummaryKeepsReadOnlyQuotaAndBlockedGoalVisible() {
+        let usage = CodexUsageDisplaySummary(
+            title: "Daily", primaryText: "90%", secondaryText: "Soon",
+            progress: 0.9, resetDate: nil, isNearLimit: true, isExhausted: false
         )
-
-        let collapsedMerged = makeTray(
-            ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
-            isGoalExpanded: false
-        )
-        XCTAssertTrue(collapsedMerged.mergesInlineAccessoryInCollapsedRow)
-
-        let expanded = makeTray(
-            ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
-            isGoalExpanded: true
-        )
-        XCTAssertFalse(expanded.mergesInlineAccessoryInCollapsedRow)
-
-        let missingDirOnly = makeTray(
-            missingDirectoryNotice: "原工作目录已移动或删除，当前会话仅可查看历史记录。",
-            inlineAccessory: lockPill,
-            isGoalExpanded: false
-        )
-        XCTAssertFalse(missingDirOnly.mergesInlineAccessoryInCollapsedRow)
-
-        let withoutAccessory = makeTray(
-            ownershipNotice: ownershipNotice,
-            inlineAccessory: nil,
-            isGoalExpanded: false
-        )
-        XCTAssertFalse(withoutAccessory.mergesInlineAccessoryInCollapsedRow)
+        let goal = ThreadGoal(threadID: "summary", objective: "Check input", status: .blocked)
+        for expanded in [false, true] {
+            let tray = makeTray(
+                sessionControlNotice: L10n.text("ui.read_only"),
+                usage: usage,
+                goal: goal,
+                usesPhoneLayout: true,
+                isGoalExpanded: expanded
+            )
+            XCTAssertEqual(
+                tray.phoneSummaryTitle,
+                [L10n.text("ui.read_only"), L10n.text("ui.quota"), L10n.text("ui.blocked")].joined(separator: " · ")
+            )
+            XCTAssertTrue(tray.hasExpandableDetail)
+        }
     }
 
-    /// 实测内嵌状态条合并模型锁药丸后的单排高度，避免退回两排堆叠拉高输入框。
-    func testEmbeddedStatusTrayWithInlineAccessoryStaysSingleRowHeightWhenCollapsed() {
+    func testPhoneStatusMissingDirectoryKeepsItsOwnBannerBesideOtherNotices() {
+        let notice = "原工作目录已移动或删除，当前会话仅可查看历史记录。"
+        let directory = makeTray(missingDirectoryNotice: notice, usesPhoneLayout: true)
+        XCTAssertTrue(directory.phoneSummaryTitle.isEmpty)
+        XCTAssertFalse(directory.hasExpandableDetail)
+
+        let owner = ClaudeSessionOwner(entrypoint: "claude-desktop", kind: "interactive", status: "running", pid: 4242)
+        let ownership = SessionOwnershipNotice(sessionID: "held", owner: owner, canTakeOver: true)
+        let combined = makeTray(missingDirectoryNotice: notice, ownershipNotice: ownership, usesPhoneLayout: true)
+        XCTAssertEqual(combined.phoneSummaryTitle, ownership.title)
+        XCTAssertTrue(combined.hasExpandableDetail)
+        let size = UIHostingController(rootView: combined.environmentObject(ThemeStore()))
+            .sizeThatFits(in: CGSize(width: 320, height: 240))
+        XCTAssertGreaterThanOrEqual(size.height, ConversationMetrics.hitTarget + ConversationMetrics.pillHeight)
+        XCTAssertLessThanOrEqual(size.width, 320)
+    }
+
+    func testNarrowPhoneSummaryFitsOneRowWithUsageAndGoal() {
+        let tray = makeTray(
+            sessionControlNotice: L10n.text("ui.read_only"),
+            usage: CodexUsageDisplaySummary(
+                title: "Daily", primaryText: "Used 85%", secondaryText: "Soon",
+                progress: 0.85, resetDate: nil, isNearLimit: true, isExhausted: false
+            ),
+            goal: ThreadGoal(threadID: "summary", objective: "Check input", status: .active),
+            usesPhoneLayout: true,
+            allowsTakeOver: true
+        )
+        .environmentObject(ThemeStore())
+        .environment(\.locale, Locale(identifier: "en"))
+        let size = UIHostingController(rootView: tray).sizeThatFits(in: CGSize(width: 292, height: 200))
+        XCTAssertLessThanOrEqual(size.width, 292)
+        XCTAssertEqual(size.height, ConversationMetrics.hitTarget, accuracy: 0.5)
+    }
+
+    func testPhoneStatusRowLeavesTheModelInTheToolbar() {
         let themeStore = ThemeStore()
         let owner = ClaudeSessionOwner(entrypoint: "claude-desktop", kind: "interactive", status: "running", pid: 4242)
         let ownershipNotice = SessionOwnershipNotice(sessionID: "held", owner: owner, canTakeOver: true)
-        let lockPill = AnyView(
-            HStack(spacing: 4) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 11, weight: .medium))
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 10, weight: .semibold))
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .frame(minHeight: 28)
-        )
-
         let collapsedTray = makeTray(
             ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
+            usesPhoneLayout: true,
             isGoalExpanded: false
         )
         .environmentObject(themeStore)
@@ -1489,14 +1695,14 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
 
         XCTAssertEqual(
             collapsedSize.height,
-            ComposerStatusTrayPlacement.embedded.visualHeight,
-            accuracy: 4,
-            "「正在电脑上运行」与模型锁同排展示后，收起态应保持单排高度"
+            ConversationMetrics.hitTarget,
+            accuracy: 0.5,
+            "收起态应保持单排高度"
         )
 
         let expandedTray = makeTray(
             ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
+            usesPhoneLayout: true,
             isGoalExpanded: true
         )
         .environmentObject(themeStore)
@@ -1509,7 +1715,7 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         XCTAssertGreaterThan(
             expandedSize.height,
             collapsedSize.height + 24,
-            "展开态应展示完整持有说明并将模型锁排在下方"
+            "展开态应在摘要下方展示完整持有说明"
         )
     }
 
@@ -1520,7 +1726,7 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         quotaNotice: CodexQuotaNotice? = nil,
         usage: CodexUsageDisplaySummary? = nil,
         goal: ThreadGoal? = nil,
-        inlineAccessory: AnyView? = nil,
+        usesPhoneLayout: Bool = false,
         isGoalExpanded: Bool = false,
         allowsTakeOver: Bool = false
     ) -> ComposerStatusTray {
@@ -1532,7 +1738,7 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
             usage: usage,
             goal: goal,
             placement: .embedded,
-            inlineAccessory: inlineAccessory,
+            usesPhoneLayout: usesPhoneLayout,
             isGoalExpanded: isGoalExpanded,
             isGoalUpdating: false,
             goalErrorMessage: nil,

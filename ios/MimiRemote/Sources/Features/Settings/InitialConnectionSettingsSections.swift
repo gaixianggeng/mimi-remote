@@ -626,11 +626,14 @@ struct InitialConnectionSettingsSections: View {
     private func currentComputerRow(_ item: ConnectionProfileSettingsItem) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        return HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+        return HStack(
+            alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center,
+            spacing: SettingsLayoutMetrics.iconSpacing
+        ) {
             computerGlyph(item)
 
-            VStack(alignment: .leading, spacing: 3) {
-                // 电脑行固定两行：名称一行、平台与状态一行，当前电脑与其他电脑同一种写法。
+            VStack(alignment: .leading, spacing: 5) {
+                // 名称和状态各占一行起点，窄屏或大字号下允许完整换行。
                 // 线路、连接方式、诊断都是它下面的单行功能行，不再挤进这一块（#575）。
                 computerNameText(item, tokens: tokens)
 
@@ -641,7 +644,7 @@ struct InitialConnectionSettingsSections: View {
                         stateTint: statusColor
                     )
                     .font(themeStore.uiFont(size: profileDetailPointSize))
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
 
                     if devicePresentation.isConnecting {
                         ProgressView()
@@ -653,7 +656,7 @@ struct InitialConnectionSettingsSections: View {
 
             profileMenu(item)
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 12)
         .frame(minHeight: SettingsLayoutMetrics.deviceRowHeight)
         .alignmentGuide(.listRowSeparatorLeading) { _ in SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing }
         .accessibilityElement(children: .contain)
@@ -668,10 +671,13 @@ struct InitialConnectionSettingsSections: View {
             : AnyLayout(HStackLayout(alignment: .center, spacing: 8))
 
         return layout {
-            HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+            HStack(
+                alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center,
+                spacing: SettingsLayoutMetrics.iconSpacing
+            ) {
                 computerGlyph(item)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 5) {
                     computerNameText(item, tokens: tokens)
 
                     // 没有实际检测过就只能说「已保存」；没连接不等于确认离线。
@@ -710,7 +716,8 @@ struct InitialConnectionSettingsSections: View {
                             .font(themeStore.uiFont(size: profileDetailPointSize, weight: .medium))
                             .foregroundStyle(tokens.accent)
                             .padding(.horizontal, SettingsChoiceMetrics.capsuleHorizontalPadding)
-                            .frame(minHeight: 30)
+                            .padding(.vertical, 5)
+                            .frame(minHeight: 32)
                             .overlay(Capsule().strokeBorder(tokens.groupRule, lineWidth: 1))
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
@@ -726,7 +733,7 @@ struct InitialConnectionSettingsSections: View {
             .padding(.leading, dynamicTypeSize.isAccessibilitySize ? SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing : 0)
         }
         // 与当前电脑行同一行高，两组电脑行节奏一致。
-        .padding(.vertical, 8)
+        .padding(.vertical, 12)
         .frame(minHeight: SettingsLayoutMetrics.deviceRowHeight)
         .alignmentGuide(.listRowSeparatorLeading) { _ in SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing }
         .accessibilityElement(children: .contain)
@@ -753,6 +760,9 @@ struct InitialConnectionSettingsSections: View {
         )
         .foregroundStyle(themeStore.tokens(for: colorScheme).settingsIconTint)
         .frame(width: SettingsLayoutMetrics.iconSlot, height: SettingsLayoutMetrics.iconSlot)
+        .alignmentGuide(.firstTextBaseline) { [titleSize = profileTitlePointSize] dimensions in
+            dimensions.height / 2 + titleSize * 0.36
+        }
         .accessibilityHidden(true)
     }
 
@@ -773,7 +783,7 @@ struct InitialConnectionSettingsSections: View {
         stateTint: Color
     ) -> Text {
         let tokens = themeStore.tokens(for: colorScheme)
-        let stateText = Text(state).foregroundStyle(stateTint)
+        let stateText = Text(state).fontWeight(item.isCurrent ? .medium : .regular).foregroundStyle(stateTint)
         guard let platformName = item.profile.hostPlatform.displayName else {
             return stateText
         }
@@ -1090,6 +1100,7 @@ struct InitialConnectionSettingsSections: View {
             )
         } footer: {
             Text(L10n.text("ui.first_connection_codex_note"))
+                .lineSpacing(2)
                 .settingsSectionFooterStyle()
         }
         .settingsGroupRowStyle()
@@ -1097,6 +1108,7 @@ struct InitialConnectionSettingsSections: View {
         Section {
             Text(L10n.text("ui.first_connection_open_qr_detail"))
                 .settingsDetailFont()
+                .lineSpacing(3)
                 .foregroundStyle(tokens.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 14)
@@ -1153,8 +1165,8 @@ struct InitialConnectionSettingsSections: View {
             }
 
             Text(L10n.text("ui.first_connection_paste_hint"))
-                .font(themeStore.uiFont(.footnote))
-                .foregroundStyle(tokens.secondaryText)
+                .settingsCaptionStyle()
+                .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 12)
                 .settingsRow()

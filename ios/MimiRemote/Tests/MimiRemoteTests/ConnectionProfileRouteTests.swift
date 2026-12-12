@@ -169,6 +169,42 @@ final class ConnectionProfileRouteTests: XCTestCase {
         XCTAssertFalse(probeURLs.contains { $0.absoluteString.contains("runtime=codex") })
     }
 
+    func testDefaultPreflightDistinguishesCancelledHandshakeFromNetworkFailure() async throws {
+        let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")
+        defer { fixture.invalidate() }
+        let transports = FakeCodexAppServerTransportPool()
+        let store = try makeConnectionDiagnosticStore(fixture: fixture, transports: transports)
+        let previousStatus = store.connectionStatus
+        let previousError = store.lastError
+
+        // 外层任务仍在运行，只有握手的底层传输被取消。
+        let first = Task { await store.preflightConnection(force: true) }
+        defer { first.cancel() }
+        let cancelled = try await waitForFakeAppServerTransport(in: transports, index: 0)
+        _ = try await waitForFakeAppServerRequest(cancelled, method: "initialize")
+        cancelled.failReceive(NSError(domain: "ProbeFixture", code: 1, userInfo: [
+            NSUnderlyingErrorKey: URLError(.cancelled)
+        ]))
+        let firstResult = await first.value
+        XCTAssertFalse(firstResult)
+        XCTAssertEqual(store.connectionStatus, previousStatus)
+        XCTAssertEqual(store.lastError, previousError)
+        let closes = await cancelled.closeCallCount()
+        XCTAssertGreaterThanOrEqual(closes, 1)
+
+        let second = Task { await store.preflightConnection(force: true) }
+        defer { second.cancel() }
+        let failed = try await waitForFakeAppServerTransport(in: transports, index: 1)
+        _ = try await waitForFakeAppServerRequest(failed, method: "initialize")
+        failed.failReceive(URLError(.networkConnectionLost))
+        let secondResult = await second.value
+        XCTAssertFalse(secondResult)
+        guard case .failed(let message) = store.connectionStatus else {
+            return XCTFail("真实的握手故障仍应在设备页显示")
+        }
+        XCTAssertEqual(store.lastError, message)
+    }
+
     func testGatewayProbeHonorsItsInitializeTimeoutAndClosesTransport() async throws {
         let transport = FakeCodexAppServerTransport()
         let fixture = ClaudeOnlyProbeHTTPFixture(installationID: "10000000-0000-4000-8000-000000000043")

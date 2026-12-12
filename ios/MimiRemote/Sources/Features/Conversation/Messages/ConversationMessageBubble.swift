@@ -2,6 +2,14 @@ import QuickLook
 import SwiftUI
 
 struct ConversationMessageContent: View {
+    var typography = ConversationTypography()
+    @Environment(\.conversationRepeatedTimestamp) private var repeatsTimestamp
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+
+    private var showsTimestamp: Bool {
+        !repeatsTimestamp || voiceOverEnabled
+    }
+
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
@@ -47,7 +55,7 @@ struct ConversationMessageContent: View {
         let style = MarkdownStyle.make(
             role: message.role,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale,
+            fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
         return userImageContent(style: style)
@@ -86,8 +94,8 @@ struct ConversationMessageContent: View {
                 // 纯文本用户消息只把正文放进气泡；时间单独落在下方，避免正文右下角
                 // 被时间占位挤出不必要的空白。context menu 仍锚定真实气泡边界。
                 .foregroundStyle(foreground)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
+                .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
                 .background(background, in: shape)
                 .contentShape(.interaction, shape)
                 .contentShape(.contextMenuPreview, shape)
@@ -99,12 +107,14 @@ struct ConversationMessageContent: View {
                     stop: stop
                 )
 
-            MessageTimestampCaption(
-                text: message.displayTimestampText,
-                isFallback: message.isTimestampFallback,
-                foreground: timestampForeground,
-                details: message.timestampCaptionText
-            )
+            if showsTimestamp {
+                MessageTimestampCaption(
+                    text: message.displayTimestampText,
+                    isFallback: message.isTimestampFallback,
+                    foreground: timestampForeground,
+                    details: message.timestampCaptionText
+                )
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -125,8 +135,8 @@ struct ConversationMessageContent: View {
                 renderContent
             }
             .foregroundStyle(foreground)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
+            .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
             .background(background, in: shape)
             .contentShape(.interaction, shape)
             .contentShape(.contextMenuPreview, shape)
@@ -153,13 +163,13 @@ struct ConversationMessageContent: View {
             // 内容仍走原有 MessageRenderPlanCache，流式增量解析和稳定块复用保持不变。
             renderContent
 
-            HStack(spacing: 0) {
-                Spacer(minLength: 0)
+            if showsTimestamp {
                 MessageTimestampCaption(
                     text: message.displayTimestampText,
                     isFallback: message.isTimestampFallback,
                     details: message.timestampCaptionText
                 )
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .foregroundStyle(tokens.conversationPrimaryText)
@@ -179,8 +189,8 @@ struct ConversationMessageContent: View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return contentWithTimestamp
             .foregroundStyle(foreground)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, message.role == .user ? ConversationMetrics.bubbleHorizontalPadding : 14)
+            .padding(.vertical, message.role == .user ? ConversationMetrics.bubbleVerticalPadding : 10)
             .background(background, in: shape)
             .overlay {
                 shape.strokeBorder(message.role == .user ? .clear : bubbleBorder, lineWidth: 1)
@@ -188,9 +198,8 @@ struct ConversationMessageContent: View {
     }
 
     private var contentWithTimestamp: some View {
-        ZStack(alignment: .bottomTrailing) {
+        VStack(alignment: .trailing, spacing: 3) {
             renderContent
-                .padding(.bottom, 16)
             MessageTimestampCaption(text: message.timestampCaptionText, isFallback: message.isTimestampFallback, foreground: timestampForeground)
         }
     }
@@ -201,7 +210,7 @@ struct ConversationMessageContent: View {
         let style = MarkdownStyle.make(
             role: message.role,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale,
+            fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
         let presentationContent = message.role == .user
@@ -266,8 +275,8 @@ struct ConversationMessageContent: View {
             if !text.isEmpty {
                 userTextContent(text, plan: plan, style: style, context: context)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
+                    .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
                     .background(tokens.userBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
 
@@ -275,12 +284,14 @@ struct ConversationMessageContent: View {
 
             userPayloadAccessories(style: style)
 
-            MessageTimestampCaption(
-                text: message.displayTimestampText,
-                isFallback: message.isTimestampFallback,
-                foreground: tokens.secondaryText,
-                details: message.timestampCaptionText
-            )
+            if showsTimestamp {
+                MessageTimestampCaption(
+                    text: message.displayTimestampText,
+                    isFallback: message.isTimestampFallback,
+                    foreground: tokens.secondaryText,
+                    details: message.timestampCaptionText
+                )
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -295,7 +306,7 @@ struct ConversationMessageContent: View {
         let statusStyle = MarkdownStyle.make(
             role: .assistant,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale,
+            fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
         if sources.count > 1 {
