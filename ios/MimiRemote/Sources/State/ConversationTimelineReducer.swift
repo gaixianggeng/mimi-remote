@@ -496,7 +496,7 @@ struct ConversationTimelineReducer {
             // 只有恢复首屏有明确的后续回放边界。在线刷新、分页和无边界快照不能
             // 按正文相似性吞掉或重复计算仍在路上的增量。
             if resumesStreamingItems, existing.role == .assistant, snapshot.role == .assistant,
-               existing.kind == .message, snapshot.kind == .message,
+               existing.kind == snapshot.kind, existing.kind == .message || existing.kind == .commentary,
                existing.sendStatus == .sending, snapshot.sendStatus == .sending,
                snapshot.contentByteCount > existing.contentByteCount, snapshot.content.hasPrefix(existing.content) {
                 return false

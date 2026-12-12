@@ -165,13 +165,14 @@ extension SessionStore {
            case .connected = webSocketStatus {
             return
         }
+        let prepared = preparedRecoverySocket.flatMap { $0.sessionID == session.id ? $0.socket : nil }
         disconnectWebSocket(cancelReconnect: !isReconnectAttempt)
 
         let hostScope = appStore.activeHostScope
         let eventLease = HostSessionLease(hostScope: hostScope, sessionID: session.id)
         webSocketConnectionGeneration += 1
         let connectionGeneration = webSocketConnectionGeneration
-        let socket = sessionWebSocketFactory?(session) ?? webSocketFactory()
+        let socket: any SessionWebSocketClient = prepared ?? sessionWebSocketFactory?(session) ?? webSocketFactory()
         socket.onStatus = { [weak self] status in
             Task { @MainActor in
                 guard self?.isCurrentWebSocketConnection(

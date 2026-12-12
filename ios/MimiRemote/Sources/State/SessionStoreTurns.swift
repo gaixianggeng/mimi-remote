@@ -1779,7 +1779,7 @@ extension SessionStore {
 
         let reconnectSessionID = connectedSessionID
             ?? (webSocketReconnectTask == nil ? nil : selectedSessionID)
-            ?? resumingTurnSelection.flatMap { isSelectionLeaseCurrent($0) ? $0.sessionID : nil }
+            ?? resumingTurnSessionID
             ?? networkSuspendedSessionID
         if let reconnectSessionID, sessionsByID[reconnectSessionID] != nil {
             if isNetworkUnavailable {

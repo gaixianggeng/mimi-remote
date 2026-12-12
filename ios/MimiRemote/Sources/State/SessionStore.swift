@@ -420,11 +420,15 @@ final class SessionStore: ObservableObject {
     let notificationNavigation = NotificationNavigationOwnership()
     var sessionCreationLoadingLease: SessionSelectionLease?
     var selectionGeneration: UInt64 = 0 {
-        didSet { clearSessionCreationLoading() }
+        didSet {
+            clearSessionCreationLoading()
+            preparedRecoverySocket = nil
+        }
     }
     @Published var asyncQuestionSubmissions: Set<AsyncQuestionSubmissionKey> = []
     var webSocketConnectionGeneration = 0 {
         didSet {
+            preparedRecoverySocket = nil
             if openingTimeline != nil { openingTimeline = nil }
         }
     }
@@ -435,7 +439,10 @@ final class SessionStore: ObservableObject {
     var lastAppliedNetworkPathSequence: UInt64 = 0
     var networkPathGeneration = 0
     /// 前台/网络恢复各自推进一次代次；同一代次对当前会话只做一次强制历史对账。
-    var recoveryHistoryGeneration: UInt64 = 0
+    var recoveryHistoryGeneration: UInt64 = 0 {
+        didSet { preparedRecoverySocket = nil }
+    }
+    var preparedRecoverySocket: (sessionID: SessionID, socket: any HistoryRecoverySocket)?
     var reconciledRecoveryGenerationBySessionID: [SessionID: UInt64] = [:]
     var recoveryHistorySucceededBySessionID: [SessionID: Bool] = [:]
     var networkSuspendedSessionID: SessionID?

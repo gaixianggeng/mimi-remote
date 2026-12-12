@@ -932,7 +932,22 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
 
 }
 
-final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
+/// 已经离开页面的 Codex thread 会退订。在读取恢复首屏前先重新监听，
+/// 读取期间的事件暂存到同一订阅，等页面采用快照后再确定回放边界。
+protocol HistoryRecoverySocket: SessionWebSocketClient {
+    func prepareForRecovery(sessionID: SessionID) async throws
+}
+
+final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket {
+    private var preparedClient: (sessionID: SessionID, client: CodexAppServerSessionWebSocketClient)?
+
+    func prepareForRecovery(sessionID: SessionID) async throws {
+        guard bundle.nativeClient(forSessionID: sessionID) == nil else { return }
+        let client = try CodexAppServerSessionWebSocketClient(runtime: bundle.runtime(forSessionID: sessionID))
+        try await client.prepareForRecovery(sessionID: sessionID)
+        preparedClient = (sessionID, client)
+    }
+
     var onWillReplayEvents: (@MainActor () -> Void)?
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?
@@ -971,7 +986,9 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
         observationGeneration &+= 1
         let generation = observationGeneration
         let client: any SessionWebSocketClient
-        if let native = bundle.nativeClient(forSessionID: sessionID) {
+        if let preparedClient, preparedClient.sessionID == sessionID {
+            client = preparedClient.client
+        } else if let native = bundle.nativeClient(forSessionID: sessionID) {
             client = native.makeEventClient(sessionID: sessionID)
         } else {
             let runtime: CodexAppServerSessionRuntime
@@ -985,6 +1002,7 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
             }
             client = CodexAppServerSessionWebSocketClient(runtime: runtime)
         }
+        preparedClient = nil
         // “单活”边界是当前 Mac，而不是 Runtime provider。同一台 Mac 上当前会话与后台
         // 排队会话可能分别属于 Codex/Claude；两者各复用一条共享连接，不能互相退役。
         // 切换 Mac、进入后台或凭据失效时仍由 AppServerRuntimeBundle 整体关闭。
@@ -1000,6 +1018,7 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
     }
 
     func disconnect() {
+        preparedClient = nil
         observationGeneration &+= 1
         let previous = activeClient
         activeClient = nil
@@ -1113,7 +1132,17 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
     }
 }
 
-final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
+final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket {
+    private var preparedAttachment: CodexAppServerDeferredEventAttachment?
+
+    func prepareForRecovery(sessionID: SessionID) async throws {
+        let attachment = await runtime.attachEventsDeferringStateReplay(sessionID: sessionID)
+        try await runtime.connectForEvents(sessionID: sessionID)
+        try Task.checkCancellation()
+        self.sessionID = sessionID
+        preparedAttachment = attachment
+    }
+
     var onWillReplayEvents: (@MainActor () -> Void)?
     private(set) var turnDeliveryMode: TurnDeliveryMode = .direct
     var onEvent: (@MainActor (AgentEvent) -> Void)?
@@ -1143,6 +1172,8 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
     }
 
     func connect(sessionID threadID: SessionID, replayBufferedEvents: Bool, afterSequence: EventSequence?, historyReplayBoundary: HistoryReplayBoundary?) {
+        let prepared = sessionID == threadID ? preparedAttachment : nil
+        preparedAttachment = nil
         sessionID = threadID
         onStatus?(.connecting)
         eventPumpTask?.cancel()
@@ -1154,11 +1185,18 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
             guard !Task.isCancelled else { return }
             let deferredAttachment: CodexAppServerDeferredEventAttachment?
             let events: CodexAppServerEventStream
-            if replayPolicy == .stateOnly {
+            let needsConnection: Bool
+            if let prepared, await runtime.isDeferredStateReplay(sessionID: threadID, token: prepared.token) {
+                needsConnection = false
+                deferredAttachment = prepared
+                events = prepared.events
+            } else if replayPolicy == .stateOnly {
+                needsConnection = true
                 let attachment = await runtime.attachEventsDeferringStateReplay(sessionID: threadID, historyReplayBoundary: historyReplayBoundary)
                 deferredAttachment = attachment
                 events = attachment.events
             } else {
+                needsConnection = true
                 deferredAttachment = nil
                 events = await runtime.attachEvents(sessionID: threadID, replayPolicy: replayPolicy)
             }
@@ -1168,14 +1206,18 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
             }
             do {
                 try Task.checkCancellation()
-                try await runtime.connectForEvents(sessionID: threadID)
+                if needsConnection {
+                    try await runtime.connectForEvents(sessionID: threadID)
+                }
                 guard !Task.isCancelled else {
                     return
                 }
                 if let deferredAttachment {
                     await runtime.completeDeferredStateReplay(
                         sessionID: threadID,
-                        token: deferredAttachment.token
+                        token: deferredAttachment.token,
+                        replayPolicy: replayPolicy,
+                        historyReplayBoundary: needsConnection ? nil : historyReplayBoundary
                     )
                 }
                 guard !Task.isCancelled else {
@@ -1222,6 +1264,7 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
     }
 
     func disconnect() {
+        preparedAttachment = nil
         eventPumpTask?.cancel()
         eventPumpTask = nil
         onStatus?(.disconnected)

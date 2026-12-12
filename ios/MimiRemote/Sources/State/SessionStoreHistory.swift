@@ -810,7 +810,10 @@ extension SessionStore {
             historyHasMoreBeforeBySessionID.removeValue(forKey: sessionID)
             historySeenPreviousCursorsBySessionID.removeValue(forKey: sessionID)
         }
-        applyHistoryFirstPage(result.page, sessionID: sessionID, isRecovery: job.recoveryGeneration != nil)
+        let resumesSelection = job.recoveryGeneration == recoveryHistoryGeneration && selectedSessionID == sessionID
+            && (resumingTurnSessionID == sessionID || appLifecycleSuspendedSessionID == sessionID
+                || networkSuspendedSessionID == sessionID)
+        applyHistoryFirstPage(result.page, sessionID: sessionID, isRecovery: resumesSelection)
         updateHistoryPageState(sessionID: sessionID, page: result.page, preserveExistingCursorOnEmptyPage: true)
         historyLoadedSignatureBySessionID[sessionID] = job.sessionSignature
         // full 页自带 notice 只有一种成因：本页 Turn 需要补 Item，而当前 runtime 没有
@@ -3005,58 +3008,6 @@ extension SessionStore {
         } else if connectedSessionID != nil {
             disconnectWebSocket()
         }
-    }
-
-    func beginRecoveryHistoryGeneration() -> UInt64 {
-        recoveryHistoryGeneration &+= 1
-        return recoveryHistoryGeneration
-    }
-
-    /// App 回前台或网络恢复时，不能复用“签名没变化”的旧快照。Claude 自主 turn 可能在
-    /// detached 期间完成，而 thread/list 的 revision 尚未及时更新；每个恢复代次必须绕过缓存
-    /// 拉一次完整历史。成功后只需状态回放，失败时由调用方保留 full replay 兜底。
-    /// 与列表刷新并行的调用方传 `reconcilesSessionState: false`，等列表落地后再自行校准状态。
-    func reconcileHistoryForRecovery(
-        sessionID: SessionID,
-        generation: UInt64,
-        reconcilesSessionState: Bool = true
-    ) async -> Bool {
-        if reconciledRecoveryGenerationBySessionID[sessionID] == generation {
-            // 必须返回本代请求结果，不能用旧 full snapshot 冒充本次成功。
-            return recoveryHistorySucceededBySessionID[sessionID] == true
-        }
-        guard generation == recoveryHistoryGeneration,
-              let session = sessionsByID[sessionID] else {
-            return false
-        }
-        if session.isLocalDraft {
-            reconciledRecoveryGenerationBySessionID[sessionID] = generation
-            recoveryHistorySucceededBySessionID[sessionID] = true
-            return true
-        }
-        let didLoad = await loadHistory(
-            for: session,
-            quiet: true,
-            loadMode: .full,
-            force: true,
-            reason: .automatic,
-            recoveryGeneration: generation
-        )
-        guard generation == recoveryHistoryGeneration else {
-            return false
-        }
-        // full 首屏的状态已对账时，未完成的 Item 明细由既有分页任务继续补齐；
-        // 不能把 enriching 当作读取失败，否则正文先出现后又逐条回放旧生命周期。
-        // summary 没有完整基线，仍须保留内容回放，不能静默丢掉离线输出。
-        let quality = historyLoadedQualityBySessionID[sessionID]
-        let didLoadHistorySnapshot = didLoad && (quality == .full || quality == .enriching)
-        reconciledRecoveryGenerationBySessionID[sessionID] = generation
-        recoveryHistorySucceededBySessionID[sessionID] = didLoadHistorySnapshot
-        if didLoadHistorySnapshot, reconcilesSessionState, let refreshed = sessionsByID[sessionID] {
-            // 历史内容和 thread 状态是两个权威面；随后再校准一次状态，清除陈旧 running。
-            await reconcileSessionStateAfterHistoryRefresh(refreshed)
-        }
-        return didLoadHistorySnapshot
     }
 
     static func replacingSessions(_ current: [AgentSession], with fresh: [AgentSession], projectID: String?) -> [AgentSession] {
