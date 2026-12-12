@@ -6,9 +6,10 @@ import Foundation
 // 不碰标题、摘要和分页成员。
 extension SessionStore {
     func installSessionIndexObserver() {
-        contextStore.onHarnessRevocation = { [weak self] profile, members in
-            guard let self, self.appStore.activeHostScope.profileID == profile else { return }
-            self.appStore.activeRuntimeBundle?.harness?.revokeHostInteractions(for: members)
+        contextStore.onHarnessRevocation = { [weak self] owner, members in
+            guard let self, let owner, owner.host == self.appStore.activeHostScope,
+                  let bundle = self.appStore.activeRuntimeBundle, owner.bundle == ObjectIdentifier(bundle) else { return }
+            bundle.harness?.revokeHostInteractions(for: members)
             self.refreshHarnessAttention()
         }
         contextStore.onHarnessMembers = { [weak self] roster in

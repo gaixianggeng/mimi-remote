@@ -19,10 +19,12 @@ final class HarnessProgressLedger {
 
     private var catalog: [String: Member] = [:]
     private var catalogThrough = -1
+    private var unavailableThrough: Int?
     private var settlements: [String: Settlement] = [:]
     private var authorized: [String: Bool] = [:]
     private var lastSequence = -1
     private var settlementFloor: [String: Int] = [:]
+    private var removedMembers = Set<SessionID>()
     private var stepsThrough: [TurnID: Int] = [:]
     private var tasks: [String: Fact.Task] = [:]
     private var order: [String] = []
@@ -35,8 +37,8 @@ final class HarnessProgressLedger {
     private var rendered = false
 
     func matches(_ address: HarnessMemberAddress) -> Bool {
-        guard let row = catalog[address.child]?.child, row.local else { return false }
-        return row.created == address.created && row.mode == address.mode
+        guard let member = catalog[address.child], member.child.local, isVisible(member) else { return false }
+        return member.child.created == address.created && member.child.mode == address.mode
     }
 
     func updateDirectory(_ new: [String: Bool]) {
@@ -49,14 +51,30 @@ final class HarnessProgressLedger {
         for id in authorized.keys where new[id] == nil {
             settlementFloor[id] = lastSequence
             settlements[id] = nil
+            removedMembers.insert(id)
             catalog[id] = nil
         }
         authorized = new
         rendered = false
     }
 
-    func ingest(_ facts: [Fact], parent: SessionID) -> [TurnProgressUpdate] {
+    private func isVisible(_ member: Member) -> Bool {
+        unavailableThrough.map { member.seq > $0 } ?? true
+    }
+
+    func ingest(_ facts: [Fact], parent: SessionID) -> (changes: [TurnProgressUpdate], revoked: Set<SessionID>) {
         var plans: [TurnID: TurnPlanSnapshot] = [:]
+        var revoked = Set<SessionID>()
+        func retire(_ old: Member, at sequence: Int) {
+            let id = old.child.id
+            if old.child.local && authorized[id] != nil { revoked.insert(id) }
+            settlements[id] = nil
+            settlementFloor[id] = max(settlementFloor[id] ?? -1, sequence)
+        }
+        func readmit(_ id: SessionID, at sequence: Int) {
+            guard removedMembers.remove(id) != nil else { return }
+            settlementFloor[id] = max(settlementFloor[id] ?? -1, sequence)
+        }
         for fact in facts {
             lastSequence = max(lastSequence, fact.seq)
             switch fact.payload {
@@ -94,7 +112,7 @@ final class HarnessProgressLedger {
                 guard child.id != parent else { continue }
                 if fact.seq <= catalogThrough {
                     // An older page may prove the original turn, never membership.
-                    if var member = catalog[child.id], member.child.created == child.created,
+                    if var member = catalog[child.id], member.child.matches(child),
                        member.turn == nil, let turn = fact.turn, member.child.local && child.local {
                         member.turn = turn
                         member.seq = fact.seq
@@ -104,26 +122,44 @@ final class HarnessProgressLedger {
                     continue
                 }
                 guard fact.seq > (catalog[child.id]?.seq ?? -1) else { continue }
+                if let previous = catalog[child.id], !previous.child.matches(child) {
+                    retire(previous, at: fact.seq)
+                }
+                readmit(child.id, at: fact.seq)
                 catalog[child.id] = Member(child: child, seq: fact.seq, turn: fact.turn)
                 if let settlement = settlements[child.id], settlement.seq <= fact.seq { settlements[child.id] = nil }
+                rendered = false
+            case .catalogUnavailable:
+                // A malformed baseline cannot authorize a reader or prove a deletion.
+                guard fact.seq >= catalogThrough else { continue }
+                catalogThrough = fact.seq
+                unavailableThrough = fact.seq
                 rendered = false
             case .catalogSnapshot(let children):
                 guard fact.seq >= catalogThrough else { continue }
                 catalogThrough = fact.seq
+                unavailableThrough = nil
                 var next = catalog.filter { $0.value.seq > fact.seq }
                 for child in children where child.id != parent && next[child.id] == nil {
-                    if var previous = catalog[child.id], previous.child.created == child.created {
+                    if var previous = catalog[child.id], previous.child.matches(child) {
                         previous.child = child
                         next[child.id] = previous
                     } else {
-                        if catalog[child.id] != nil { settlements[child.id] = nil }
+                        readmit(child.id, at: fact.seq)
                         next[child.id] = Member(child: child, seq: -1, turn: nil)
                     }
+                }
+                for (id, old) in catalog where next[id]?.child.matches(old.child) != true {
+                    retire(old, at: fact.seq)
+                    if next[id] == nil { removedMembers.insert(id) }
                 }
                 catalog = next
                 rendered = false
             case .settlement(let id, let status):
-                guard fact.seq > (settlementFloor[id] ?? -1),
+                // A notification carries only a sender ID. Never cache it across a gap
+                // in membership, even if the next child has the same ID.
+                guard !removedMembers.contains(id),
+                      fact.seq > (settlementFloor[id] ?? -1),
                       fact.seq > (settlements[id]?.seq ?? -1), fact.seq > (catalog[id]?.seq ?? -1) else { continue }
                 settlements[id] = Settlement(seq: fact.seq, status: status)
                 rendered = false
@@ -131,13 +167,14 @@ final class HarnessProgressLedger {
         }
 
         var changes = plans.map { TurnProgressUpdate(turnID: $0.key, plan: $0.value, isHistory: true) }
-        guard !rendered else { return changes }
+        guard !rendered else { return (changes, revoked) }
         rendered = true
         var byTurn: [TurnID: [SessionContextSubagent]] = [:]
         var labels: [String: String] = [:]
         rows = []
         for id in catalog.keys.sorted() {
-            guard let member = catalog[id], member.child.local, let running = authorized[id] else { continue }
+            guard let member = catalog[id], isVisible(member), member.child.local,
+                  let running = authorized[id] else { continue }
             let status = running ? "running" : settlements[id]?.status ?? "unknown"
             var row = SessionContextSubagent(id: id, parentThreadID: parent, nickname: member.child.label,
                                             status: status, canAcceptDirectInput: false)
@@ -169,7 +206,7 @@ final class HarnessProgressLedger {
                 isHistory: true, harnessReplacement: true, team: turn == teamTurn ? team : nil))
         }
         renderedTurns = turns
-        return changes
+        return (changes, revoked)
     }
 
     // Validate dependency existence and acyclicity without recursive traversal.

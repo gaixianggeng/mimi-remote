@@ -18,6 +18,10 @@ struct HarnessProgressFact: Hashable {
         let label: String?
         let local: Bool
         var mode: String? = nil
+
+        func matches(_ other: Child) -> Bool {
+            id == other.id && created == other.created && mode == other.mode && local == other.local
+        }
     }
 
     enum Payload: Hashable {
@@ -26,6 +30,7 @@ struct HarnessProgressFact: Hashable {
         case teamSnapshot([Task], frozen: Bool)
         case catalog(Child)
         case catalogSnapshot([Child])
+        case catalogUnavailable
         case settlement(SessionID, String)
     }
 
@@ -75,6 +80,10 @@ struct HarnessProgressFact: Hashable {
         let version = number(raw["version"])
         let name = CodexSubagentItemProjection.preview(raw["name"]?.stringValue)
         let label = CodexSubagentItemProjection.preview(raw["label"]?.stringValue)
+        if snapshot {
+            guard let mode, ["one-shot", "continuable", "external", "unknown"].contains(mode),
+                  mode != "continuable" || label != nil else { return nil }
+        }
         let known = snapshot || version == 0 || version == 1 || (version == 3 && mode == "continuable" && name != nil)
         let local = known && (mode == "one-shot" || (mode == "continuable" && label != nil))
         return Child(id: key, created: created, label: local ? name ?? label : nil, local: local, mode: local ? mode : nil)
@@ -117,10 +126,14 @@ struct HarnessProgressFact: Hashable {
         if let turn, let plan = checklist(values["todos"]) {
             result.append(.init(seq: seq, turn: turn, payload: .checklist(plan), snapshot: true))
         }
-        if let entries = values["subagentCatalog"]?.arrayValue {
+        if let raw = values["subagentCatalog"] {
+            let entries = raw.arrayValue ?? []
             let children = entries.compactMap { child($0, snapshot: true) }
-            let valid = children.count == entries.count && Set(children.map(\.id)).count == entries.count
-            result.append(.init(seq: seq, turn: nil, payload: .catalogSnapshot(valid ? children : []), snapshot: true))
+            let sequenced = projections["kind"] == nil || projections["kind"]?.stringValue == "sequenced"
+            let valid = sequenced && raw.arrayValue != nil && children.count == entries.count
+                && Set(children.map(\.id)).count == entries.count
+            let payload: Payload = valid ? .catalogSnapshot(children) : .catalogUnavailable
+            result.append(.init(seq: seq, turn: nil, payload: payload, snapshot: true))
         }
         if let team = values["agentTeam"], let rows = team["tasks"]?.arrayValue {
             let tasks = rows.compactMap(task)

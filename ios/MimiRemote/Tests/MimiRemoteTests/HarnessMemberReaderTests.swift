@@ -15,8 +15,11 @@ final class HarnessMemberReaderTests: XCTestCase {
         ])])
     }
 
-    private func baseline(_ from: Int, to: Int, cursor: Int = 6) -> HarnessJSONValue {
-        .object(["type": .string("snapshot"), "address": target.wire, "memberCreatedAt": .number(100),
+    private func baseline(
+        _ from: Int, to: Int, cursor: Int = 6, for member: HarnessMemberAddress? = nil
+    ) -> HarnessJSONValue {
+        let address = member ?? target
+        return .object(["type": .string("snapshot"), "address": address.wire, "memberCreatedAt": .number(Double(address.created)),
                  "memberFloor": .number(2), "cursor": .number(Double(cursor)), "hasMore": .bool(from > 3),
                  "records": .array((from...to).map { event($0) })])
     }
@@ -147,6 +150,7 @@ final class HarnessMemberReaderTests: XCTestCase {
         try await wait { self.stream.connectCount == 2 && self.stream.sentFrames.count >= 2 }
         let newID = try await opened(after: stream.sentFrames.count - 1)
         XCTAssertNotEqual(initial, newID)
+        XCTAssertFalse(reader.needsParentRefresh)
         push(baseline(9, to: 10, cursor: 10), id: newID)
         try await wait { reader.phase == .following }
         XCTAssertEqual(reader.activities.map(\.id), [9, 10])
@@ -155,7 +159,61 @@ final class HarnessMemberReaderTests: XCTestCase {
         try await wait { reader.phase == .unavailable }
         await follow.value
         XCTAssertTrue(reader.activities.isEmpty)
+        XCTAssertTrue(reader.needsParentRefresh)
         XCTAssertEqual(stream.connectCount, 2)
+        await host.shutdown()
+    }
+
+    func testSwitchToSiblingWhileEarlierPageIsInFlightKeepsOnlyNewTranscript() async throws {
+        let host = runtime()
+        let reader = HarnessMemberReader(runtime: host)
+        let generation = try await host.connect()
+        try await host.openStream(streamID: "parent", endpoint: HarnessWireEndpoint.sessionFollow,
+                                  expectedGeneration: generation)
+        let first = Task { await reader.follow(target) { true } }
+        defer { first.cancel() }
+        let a = try await opened(after: 1)
+        push(baseline(5, to: 6), id: a)
+        try await wait { reader.phase == .following }
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let previous = baseline(3, to: 4)
+        rpc.handler = { _ in
+            _ = gate.wait(timeout: .now() + 3)
+            return .success(previous)
+        }
+        reader.earlier()
+        try await wait { self.rpc.requests.count == 1 }
+        let sibling = HarnessMemberAddress(parent: target.parent, child: "second", mode: "one-shot", created: 200)
+        let second = Task { await reader.follow(sibling) { true } }
+        defer { second.cancel() }
+        try await wait {
+            self.stream.sentFrames.contains { frame in
+                if case .open(_, _, let args) = frame { return args == sibling.arguments() }
+                return false
+            }
+        }
+        let b = try XCTUnwrap(stream.sentFrames.compactMap { frame -> String? in
+            if case .open(let id, _, let args) = frame, args == sibling.arguments() { return id }
+            return nil
+        }.first)
+        XCTAssertTrue(reader.activities.isEmpty)
+        push(baseline(9, to: 10, cursor: 10, for: sibling), id: b)
+        try await wait { reader.phase == .following }
+        gate.signal()
+        await first.value
+        push(event(7), id: a)
+        push(event(11), id: b)
+        try await wait { reader.activities.last?.id == 11 }
+        XCTAssertEqual(reader.activities.map(\.id), [9, 10, 11])
+        XCTAssertFalse(reader.paging)
+        reader.stop()
+        await second.value
+        let retained = await host.openStreamIDs()
+        XCTAssertEqual(retained, ["parent"])
+        for id in [a, b] {
+            XCTAssertEqual(stream.sentFrames.filter { $0 == .cancel(streamID: id) }.count, 1)
+        }
         await host.shutdown()
     }
 

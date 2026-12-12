@@ -105,12 +105,14 @@ final class HarnessMemberReader: ObservableObject {
     private var address: HarnessMemberAddress?
     private var pageTask: Task<Void, Never>?
     private var current: () -> Bool = { false }
+    private(set) var needsParentRefresh = false
 
     init(runtime: HarnessSessionRuntime) { self.runtime = runtime }
 
     func follow(_ target: HarnessMemberAddress, current: @escaping () -> Bool) async {
         guard !Task.isCancelled else { return }
         stop()
+        needsParentRefresh = false
         guard current(), target.valid else { return }
         self.current = current
         let run = UUID()
@@ -154,7 +156,9 @@ final class HarnessMemberReader: ObservableObject {
                 else { return true }
                 guard active(id), frame.streamId == id else { return false }
                 if frame.type == "error", let error = frame.error {
-                    return HarnessTransportError.carrier(error).shouldReconnect
+                    let reconnect = HarnessTransportError.carrier(error).shouldReconnect
+                    needsParentRefresh = !reconnect
+                    return reconnect
                 }
                 guard frame.type == "item", let value = frame.value else { return false }
                 if let expected = next {
@@ -196,7 +200,11 @@ final class HarnessMemberReader: ObservableObject {
                 self.activities.insert(contentsOf: earlier.rows, at: 0)
                 self.paging = false
             } catch {
-                if self?.lease == id { self?.stop() }
+                guard let self, self.lease == id else { return }
+                if let failure = error as? HarnessTransportError, !failure.shouldReconnect, self.active(id) {
+                    self.needsParentRefresh = true
+                }
+                self.stop()
             }
         }
     }

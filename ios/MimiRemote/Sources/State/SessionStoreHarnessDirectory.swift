@@ -211,7 +211,12 @@ extension SessionStore {
             return false
         }
         let alreadyStale = checkTeam && contextStore.context(for: id)?.harnessTeam?.isCompleteList == false
+        let verifyCatalog = context.harnessFacts.contains { $0.payload == .catalogUnavailable }
+            && contextStore.context(for: id)?.subagents.contains(where: { $0.harnessMember }) == true
         contextStore.upsert(context, fallbackSessionID: fallbackSessionID)
+        if verifyCatalog, let id, contextStore.context(for: id)?.subagents.isEmpty == true {
+            recheckHarnessParent(id)
+        }
         if checkTeam, !alreadyStale, contextStore.context(for: id)?.harnessTeam?.isCompleteList == false,
            let parent = selectedSession, parent.id == id, parent.runtimeProvider == Self.nativeHarnessRuntimeProvider {
             scheduleQuietHistoryRefresh(for: parent)
@@ -226,10 +231,20 @@ extension SessionStore {
             case .catalogSnapshot(let rows): return !rows.isEmpty
             default: return false
             }
-        }), isNativeHarnessDirectoryEnabled,
-           let parent = context.sessionID ?? fallbackSessionID,
-           let session = sessionsByID[parent], session.runtimeProvider == Self.nativeHarnessRuntimeProvider,
-           let workspace = workspaceForSession(session), isCurrentWorkspaceIdentity(workspace) else { return }
+        }), let parent = context.sessionID ?? fallbackSessionID, let session = sessionsByID[parent] else { return }
+        refreshMemberDirectory(for: session)
+    }
+
+    func recheckHarnessParent(_ id: SessionID) {
+        guard isNativeHarnessDirectoryEnabled, !isAppInBackground, let parent = selectedSession,
+              parent.id == id, parent.runtimeProvider == Self.nativeHarnessRuntimeProvider else { return }
+        scheduleQuietHistoryRefresh(for: parent)
+        refreshMemberDirectory(for: parent)
+    }
+
+    private func refreshMemberDirectory(for session: AgentSession) {
+        guard isNativeHarnessDirectoryEnabled, session.runtimeProvider == Self.nativeHarnessRuntimeProvider,
+              let workspace = workspaceForSession(session), isCurrentWorkspaceIdentity(workspace) else { return }
         // Reuse the workspace coordinator. It coalesces overlapping invalidations
         // and only polls while the directory is actually visible.
         nativeHarnessDirectoryInstance().activate(query: .init(

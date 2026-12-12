@@ -6,7 +6,7 @@ final class SessionContextStore: ObservableObject {
     @Published private var contextsBySessionID: [ScopedSessionID: SessionContextSnapshot] = [:]
 
     let turnProgress = TurnProgressStore()
-    var onHarnessRevocation: ((String, Set<SessionID>) -> Void)?
+    var onHarnessRevocation: ((HarnessMemberOwner?, Set<SessionID>) -> Void)?
     var onHarnessMembers: (([SessionID: [SessionContextSubagent]]) -> Void)?
     private var harnessLedgers: [ScopedSessionID: HarnessProgressLedger] = [:]
     private var harnessDirectory: [
@@ -185,8 +185,11 @@ final class SessionContextStore: ObservableObject {
                 continue
             }
             if let prior {
-                if !sameOwner { changedOwner = true }
-                revoked.formUnion(Set(prior.running.keys).subtracting(next.keys))
+                if !sameOwner {
+                    changedOwner = true
+                } else {
+                    revoked.formUnion(Set(prior.running.keys).subtracting(next.keys))
+                }
             }
             harnessDirectory[key] = next.isEmpty ? nil : (workspace, next, owner)
             if let ledger = harnessLedgers[key] {
@@ -195,7 +198,7 @@ final class SessionContextStore: ObservableObject {
             }
         }
         if changedOwner { objectWillChange.send() }
-        if !revoked.isEmpty { onHarnessRevocation?(activeProfileID, revoked) }
+        if !revoked.isEmpty { onHarnessRevocation?(owner, revoked) }
         if !updates.isEmpty { onHarnessMembers?(updates) }
     }
 
@@ -205,10 +208,10 @@ final class SessionContextStore: ObservableObject {
             if let ids, !ids.contains(key.sessionID) {
                 let next = directory.running.filter { !ids.contains($0.key) }
                 if directory.running.count == next.count { continue }
-                onHarnessRevocation?(key.profileID, Set(directory.running.keys).subtracting(next.keys))
+                onHarnessRevocation?(directory.owner, Set(directory.running.keys).subtracting(next.keys))
                 harnessDirectory[key] = next.isEmpty ? nil : (directory.workspace, next, directory.owner)
             } else {
-                onHarnessRevocation?(key.profileID, Set(directory.running.keys))
+                onHarnessRevocation?(directory.owner, Set(directory.running.keys))
                 harnessDirectory[key] = nil
             }
             if harnessLedgers[key] != nil { applyHarness([], key: key) }
@@ -219,7 +222,10 @@ final class SessionContextStore: ObservableObject {
         let ledger = harnessLedgers[key] ?? HarnessProgressLedger()
         harnessLedgers[key] = ledger
         ledger.updateDirectory(harnessDirectory[key]?.running ?? [:])
-        let changes = ledger.ingest(facts, parent: key.sessionID)
+        let (changes, revoked) = ledger.ingest(facts, parent: key.sessionID)
+        if !revoked.isEmpty {
+            onHarnessRevocation?(harnessDirectory[key]?.owner, revoked)
+        }
         turnProgress.receive(changes, for: key, interactions: []) { _ in nil }
         var context = contextsBySessionID[key] ?? SessionContextSnapshot(sessionID: key.sessionID)
         guard context.subagents != ledger.rows || context.harnessTeam != ledger.team else { return }

@@ -76,6 +76,11 @@ struct HarnessMemberDetails: View {
         reader = observer
         loading = false
         await observer.follow(target.address) { selection == target }
+        // A refusal may mean the directory or parent catalog has changed.
+        // Recheck once, without reopening the denied stream or a different selection.
+        if observer.needsParentRefresh, !Task.isCancelled, reader === observer, selection == target {
+            sessions.recheckHarnessParent(parent)
+        }
     }
 }
 
