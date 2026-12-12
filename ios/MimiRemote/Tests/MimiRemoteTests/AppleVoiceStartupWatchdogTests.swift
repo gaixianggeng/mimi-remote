@@ -42,6 +42,35 @@ final class AppleVoiceStartupWatchdogTests: XCTestCase {
         XCTAssertFalse(error.errorDescription?.isEmpty ?? true)
     }
 
+    func testAppleSpeechFailureHidesSystemFrameworkDetailsAndKeepsKnownRecovery() {
+        let systemError = NSError(
+            domain: "SyntheticSpeechFramework",
+            code: 17,
+            userInfo: [NSLocalizedDescriptionKey: "speech-framework-internal-detail"]
+        )
+
+        XCTAssertEqual(
+            VoiceInputController.userFacingAppleSpeechError(systemError),
+            L10n.text("ui.apple_voice_input_stopped_please_try_again")
+        )
+        XCTAssertFalse(
+            VoiceInputController.userFacingAppleSpeechError(systemError)
+                .contains("speech-framework-internal-detail")
+        )
+        XCTAssertEqual(
+            VoiceInputController.userFacingAppleSpeechError(
+                AppleSpeechTranscriptionError.audioSessionInterrupted
+            ),
+            L10n.text("ui.apple_voice_input_was_interrupted_please_try_again")
+        )
+        XCTAssertEqual(
+            VoiceInputController.userFacingAppleSpeechError(
+                AppleSpeechTranscriptionError.unsupportedLocale
+            ),
+            L10n.text("ui.apple_voice_input_does_not_support_the_current_language")
+        )
+    }
+
     func testCodexRecordingStartupFailureHidesSystemAudioErrorAndSuggestsRetry() {
         let systemError = NSError(
             domain: "com.apple.coreaudio.avfaudio",

@@ -1097,7 +1097,7 @@ final class VoiceInputController: NSObject, ObservableObject {
                         // 防止外层启动任务随后又把已经失败的会话标成录音中。
                         startRequestID = nil
                         cancelAppleStartupWatchdog()
-                        errorMessage = userFacingAppleSpeechError(error)
+                        errorMessage = Self.userFacingAppleSpeechError(error)
                         isPreparing = false
                         isRecording = false
                         levelMeter.reset()
@@ -1126,7 +1126,7 @@ final class VoiceInputController: NSObject, ObservableObject {
             } catch {
                 await session.cancel()
                 guard startRequestID == requestID else { return }
-                errorMessage = userFacingAppleSpeechError(error)
+                errorMessage = Self.userFacingAppleSpeechError(error)
                 completeAppleInteraction(notifyFinish: true)
             }
         }
@@ -1188,7 +1188,7 @@ final class VoiceInputController: NSObject, ObservableObject {
             } catch is CancellationError {
                 await session.cancel()
             } catch {
-                errorMessage = userFacingAppleSpeechError(error)
+                errorMessage = Self.userFacingAppleSpeechError(error)
                 await session.cancel()
             }
             completeAppleInteraction(notifyFinish: true)
@@ -1259,14 +1259,14 @@ final class VoiceInputController: NSObject, ObservableObject {
                 return
             }
             (self.appleSession as? AppleSpeechTranscriptionSession)?.logStartupTimeout()
-            self.errorMessage = self.userFacingAppleSpeechError(
+            self.errorMessage = Self.userFacingAppleSpeechError(
                 AppleSpeechTranscriptionError.startupTimedOut
             )
             self.cancelAppleTranscription(notifyFinish: true)
         }
     }
 
-    private func userFacingAppleSpeechError(_ error: Error) -> String {
+    static func userFacingAppleSpeechError(_ error: Error) -> String {
         let message = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else {
             return L10n.text("ui.apple_voice_input_is_currently_unavailable")
@@ -1274,7 +1274,8 @@ final class VoiceInputController: NSObject, ObservableObject {
         if error is AppleSpeechTranscriptionError {
             return message
         }
-        return L10n.format("ui.apple_voice_input_failed", message)
+        // 系统语音框架的原始说明仅供诊断，输入区应给出用户可以执行的恢复动作。
+        return L10n.text("ui.apple_voice_input_stopped_please_try_again")
     }
 
     func setErrorMessage(_ message: String?) {
