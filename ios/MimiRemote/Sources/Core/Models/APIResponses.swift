@@ -853,7 +853,11 @@ struct SkillCapability: Codable, Hashable, Identifiable {
             ?? description?.trimmingCharacters(in: .whitespacesAndNewlines).appServerNilIfEmpty
     }
 
-    static func parseAppServerListResult(_ result: CodexAppServerJSONValue?, cwd: String) -> [SkillCapability] {
+    static func parseAppServerListResult(
+        _ result: CodexAppServerJSONValue?,
+        cwd: String,
+        requiresExactCWD: Bool = false
+    ) -> [SkillCapability] {
         guard let entries = result?.objectValue?["data"]?.arrayValue else {
             return []
         }
@@ -865,7 +869,7 @@ struct SkillCapability: Codable, Hashable, Identifiable {
             // cwd 属于远端宿主；只比较清理空白后的原始字符串，不能让 iOS 改写 Windows 路径。
             return entryCWD.trimmingCharacters(in: .whitespacesAndNewlines) == normalizedCWD
         }
-        let sourceEntries = matchingEntries.isEmpty ? entries : matchingEntries
+        let sourceEntries = matchingEntries.isEmpty && !requiresExactCWD ? entries : matchingEntries
         var seenPaths: Set<String> = []
         return sourceEntries
             .flatMap { $0.objectValue?["skills"]?.arrayValue ?? [] }

@@ -573,6 +573,7 @@ extension ComposerView {
         .modifier(ComposerAddContentEntryTriggerRegistration(action: { showsAddContentPanel.toggle() }))
         #endif
         .popover(isPresented: $showsAddContentPanel, arrowEdge: .bottom) {
+            let request = composerSkillRequest
             AddContentPanel(
                 skillShortcuts: enabledSkillShortcuts,
                 pluginShortcuts: installedPluginShortcuts,
@@ -600,6 +601,7 @@ extension ComposerView {
                     presentPhotoLibraryPicker()
                 },
                 onToggleSkill: { skill in
+                    guard canSelectCatalogSkill(skill, from: request) else { return }
                     toggleSkillAttachment(skill)
                 },
                 onManualAddSkill: {
@@ -622,6 +624,11 @@ extension ComposerView {
                     composerState.insertShortcut(shortcut)
                     clearVoiceTransientStatus()
                     showsAddContentPanel = false
+                },
+                skillCatalog: composerClaudeSkillCatalog,
+                onRefreshSkills: {
+                    guard let request else { return }
+                    Task { await refreshComposerSkillCatalog(request, forceReload: true) }
                 }
             )
             .environmentObject(themeStore)

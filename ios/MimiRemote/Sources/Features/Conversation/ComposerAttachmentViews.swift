@@ -489,6 +489,8 @@ struct AddContentPanel: View {
     let onRefreshCapabilities: () -> Void
     let onPermissionMode: (ComposerPermissionMode) -> Void
     let onShortcut: (String) -> Void
+    var skillCatalog: ConversationSkillCatalog?
+    var onRefreshSkills: (() -> Void)?
 
     private var increasedContrast: Bool {
         colorSchemeContrast == .increased
@@ -530,8 +532,8 @@ struct AddContentPanel: View {
                     SkillSelectionContent(
                         skills: skillShortcuts,
                         selectedPaths: selectedSkillPaths,
-                        errorMessage: capabilityErrorMessage,
-                        isRefreshing: isRefreshingCapabilities,
+                        errorMessage: skillCatalog == nil ? capabilityErrorMessage : skillCatalog?.errorMessage,
+                        isRefreshing: skillCatalog == nil ? isRefreshingCapabilities : skillCatalog?.requestID != nil,
                         maxListHeight: 320,
                         usesTranslucentChrome: usesTranslucentInnerChrome,
                         onBack: {
@@ -539,7 +541,7 @@ struct AddContentPanel: View {
                             page = .root
                         },
                         onToggle: onToggleSkill,
-                        onRefresh: onRefreshCapabilities,
+                        onRefresh: onRefreshSkills ?? onRefreshCapabilities,
                         onManualAdd: {
                             // 先让当前展示层退出，再交给外层打开手动添加 Sheet，
                             // 避免两个 presentation 在同一更新周期争抢宿主控制器。

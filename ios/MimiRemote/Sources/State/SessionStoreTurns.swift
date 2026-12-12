@@ -497,26 +497,6 @@ extension SessionStore {
         normalizedRuntimeProvider == "codex" ? nil : normalizedRuntimeProvider
     }
 
-    func refreshCapabilities(forceReload: Bool = false) async {
-        if isRefreshingCapabilities {
-            return
-        }
-        let path = selectedCommandActionPath?.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        isRefreshingCapabilities = true
-        defer { isRefreshingCapabilities = false }
-        do {
-            let response = try await clientFactory().capabilities(
-                path: path?.isEmpty == true ? nil : path,
-                forceReload: forceReload
-            )
-            capabilityList = response
-            capabilityErrorMessage = nil
-        } catch {
-            capabilityErrorMessage = error.localizedDescription
-        }
-    }
-
     func loadEarlierHistoryForSelectedSession() async {
         guard let selectedSessionID else { return }
         await loadEarlierHistory(sessionID: selectedSessionID)

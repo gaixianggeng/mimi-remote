@@ -119,6 +119,7 @@ protocol SessionStoreAPIClient: FileImageReading {
     /// 该 Runtime 的通道是否声明了当前回合引导（turn/steer）；决定是否开放引导入口（#1172）。
     func runtimeSupportsTurnSteer(runtimeProvider: String) async throws -> Bool
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse
+    func claudeSkills(workspace: AgentWorkspace, forceReload: Bool) async throws -> [SkillCapability]
     func resolveWorkspace(path: String) async throws -> AgentWorkspace
     func createWorktree(path: String, name: String?, base: String?, branch: String?) async throws -> WorktreeCreateResponse
     func worktreeBranches(path: String) async throws -> WorktreeBranchListResponse
@@ -321,6 +322,10 @@ extension SessionStoreAPIClient {
 
     func capabilities(path: String?, forceReload: Bool) async throws -> CapabilityListResponse {
         throw AgentAPIError.invalidResponse
+    }
+
+    func claudeSkills(workspace: AgentWorkspace, forceReload: Bool) async throws -> [SkillCapability] {
+        throw ClaudeSkillCatalogError.unsupported
     }
 
     func capabilities(path: String?) async throws -> CapabilityListResponse {
