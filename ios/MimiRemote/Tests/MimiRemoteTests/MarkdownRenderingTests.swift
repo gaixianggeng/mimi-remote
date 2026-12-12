@@ -880,12 +880,11 @@ final class MarkdownRenderingTests: XCTestCase {
     func testMarkdownStyleKeepsConversationTypographyReadableAndScaled() {
         let style = MarkdownStyle.make(role: .assistant, colorScheme: .light, fontScale: 1.2)
 
-        // 正文对齐 iOS .body 的 17pt 阅读档；行距与段间距同步上移，
-        // 段落边界仍要比行间距明显一档，否则长回复会糊成一整块。
-        XCTAssertEqual(style.blockSpacing, 12)
-        XCTAssertEqual(style.textLineSpacing, 5)
+        XCTAssertEqual(style.bodySize, 18)
+        XCTAssertEqual(style.blockSpacing, 16)
+        XCTAssertEqual(style.textLineSpacing, 6)
         XCTAssertGreaterThan(style.blockSpacing, style.textLineSpacing)
-        XCTAssertEqual(style.scaled(17), 20.4, accuracy: 0.001)
+        XCTAssertEqual(style.scaled(style.bodySize), 21.6, accuracy: 0.001)
     }
 
     func testStreamingMarkdownPerformanceStaysBoundedForLargeOpenBlocks() {

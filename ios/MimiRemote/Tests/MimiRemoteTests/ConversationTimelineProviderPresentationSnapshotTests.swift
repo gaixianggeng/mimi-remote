@@ -14,7 +14,7 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
         ] {
             try await assertStabilizedConversationSnapshot(
                 of: processConversation(width: width, detailed: detailed, scheme: scheme),
-                size: CGSize(width: width, height: 640), named: name
+                size: CGSize(width: width, height: 640), scheme: scheme, named: name
             )
         }
     }
@@ -26,7 +26,7 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
         for (name, scheme) in [("phone-dark", ColorScheme.dark), ("phone-light", ColorScheme.light)] {
             try await assertStabilizedConversationSnapshot(
                 of: runningClaudeConversation(width: 390, scheme: scheme),
-                size: CGSize(width: 390, height: 480), named: name
+                size: CGSize(width: 390, height: 480), scheme: scheme, named: name
             )
         }
     }
@@ -450,7 +450,32 @@ final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChi
     }
 }
 
-private extension View {
+extension View {
+    /// 使用紧凑工作台的三段式顶栏和相同的安全区插入方式，包含第一条消息与顶栏的间距。
+    @ViewBuilder
+    func snapshotDetailHeader(width: CGFloat, theme: ThemeStore, floating: Bool, scheme: ColorScheme) -> some View {
+        if floating {
+            let tokens = theme.tokens(for: scheme)
+            let title = SessionNavigationTitleDisplayData(
+                title: "检查会话草稿", subtitle: "", showsStatus: false,
+                subtitleColor: tokens.tertiaryText,
+                subtitleFont: theme.uiFont(.caption2, weight: .medium),
+                accessibilityValue: "Mimi", workspaceIcon: .emoji("🐱")
+            )
+            self.environment(\.workbenchHasCompactTabBar, true)
+                .environment(\.workbenchUsesFloatingCapsuleHeader, true)
+                .toolbar(.hidden, for: .navigationBar)
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    PhoneSessionFloatingCapsuleHeader(
+                        data: title, tokens: tokens, availableWidth: width,
+                        isMenuDisabled: false, onBack: {}
+                    ) { Button("刷新") {} }
+                }
+        } else {
+            self.navigationTitle("Mimi").navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
     /// PR Gate 的 iOS 26.2 静止时不画顶部滚动边缘虚化，本机 iOS 27.2 会画；时间线快照只比对
     /// 正文与行距，关掉顶部边缘效果，两个版本录出的基线才能互相通过。
     @ViewBuilder

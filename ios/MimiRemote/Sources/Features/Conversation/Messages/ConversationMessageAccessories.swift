@@ -161,6 +161,7 @@ struct FileReferencePreviewStrip: View {
 }
 
 struct SystemNotice: View {
+    @ScaledMetric(relativeTo: .footnote) private var noticeSize: CGFloat = 14
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let message: ConversationMessage
@@ -168,8 +169,8 @@ struct SystemNotice: View {
 
     var body: some View {
         noticeSurface
-            .contentShape(.interaction, Capsule())
-            .contentShape(.contextMenuPreview, Capsule())
+            .contentShape(.interaction, RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 16, style: .continuous))
             .messageContextMenu(for: message)
             .frame(maxWidth: layout.systemMaxWidth)
     }
@@ -177,22 +178,22 @@ struct SystemNotice: View {
     private var noticeSurface: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        return ZStack(alignment: .bottomTrailing) {
+        return VStack(alignment: .trailing, spacing: 3) {
             Text(message.content)
-                .font(themeStore.uiFont(.caption))
-                .foregroundStyle(tokens.secondaryText)
+                .font(themeStore.uiFont(size: noticeSize))
+                .foregroundStyle(tokens.conversationSecondaryText)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, 14)
             MessageTimestampCaption(text: message.timestampCaptionText, isFallback: message.isTimestampFallback)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(tokens.systemBubble, in: Capsule())
+        .background(tokens.systemBubble, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 
 struct RuntimeSummaryCard: View {
+    var typography = ConversationTypography()
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -404,7 +405,7 @@ struct RuntimeSummaryCard: View {
         let style = MarkdownStyle.make(
             role: .assistant,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale * 0.94,
+            fontScale: typography.scale(preference: themeStore.fontScale) * 0.94,
             tokens: tokens
         )
         let plan = MessageRenderPlanCache.shared.plan(for: message)
@@ -774,7 +775,19 @@ extension View {
     }
 }
 
+private struct ConversationRepeatedTimestampKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var conversationRepeatedTimestamp: Bool {
+        get { self[ConversationRepeatedTimestampKey.self] }
+        set { self[ConversationRepeatedTimestampKey.self] = newValue }
+    }
+}
+
 struct MessageTimestampCaption: View {
+    @ScaledMetric(relativeTo: .caption) private var timestampSize: CGFloat = 12
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let text: String
@@ -787,8 +800,9 @@ struct MessageTimestampCaption: View {
         // 估算时间不使用 warning 色，改用 tertiaryText，并在可见文字前加“~ ”；
         // VoiceOver 仍通过完整本地化文案明确朗读“估算”，不依赖颜色或符号猜测。
         Text(isFallback ? "~ \(text)" : text)
-            .font(themeStore.uiFont(.caption2, weight: .medium))
-            .foregroundStyle(isFallback ? tokens.tertiaryText : (foreground ?? tokens.tertiaryText))
+            .font(themeStore.uiFont(size: timestampSize))
+            .monospacedDigit()
+            .foregroundStyle(isFallback ? tokens.conversationTertiaryText : (foreground ?? tokens.conversationTertiaryText))
             .lineLimit(1)
             .minimumScaleFactor(0.88)
             .accessibilityLabel(isFallback ? L10n.format("ui.message_time_full_estimate_value", text) : L10n.format("ui.message_time_value", text))
@@ -798,8 +812,12 @@ struct MessageTimestampCaption: View {
 }
 
 extension ConversationMessage {
+    var displayTimestamp: Date {
+        role == .assistant && sendStatus != .sending ? (updatedAt ?? createdAt) : createdAt
+    }
+
     var displayTimestampText: String {
-        Self.compactTime(role == .assistant && sendStatus != .sending ? (updatedAt ?? createdAt) : createdAt)
+        Self.compactTime(displayTimestamp)
     }
 
     var timestampCaptionText: String {

@@ -130,6 +130,7 @@ struct WorkspaceProjectChip: View {
     let isSelected: Bool
     /// 宽屏信息密度底值。名称可半展开，但选中材质仍只读取分页进度。
     let restingNameDisclosure: CGFloat
+    var nameWidthLimit: CGFloat? = nil
     /// 当前胶囊专属的滚动过渡槽；仅当本胶囊位于受影响邻域内时才会产生属性更新。
     let transitionSlot: WorkspaceChipTransitionSlot?
     let allowsCustomization: Bool
@@ -149,7 +150,7 @@ struct WorkspaceProjectChip: View {
             isSelected: isSelected
         )
         let resolvedNameWidth = WorkspaceProjectChipPresentation.resolvedNameWidth(
-            measuredNameWidth: measuredNameWidth,
+            measuredNameWidth: min(measuredNameWidth, nameWidthLimit ?? .infinity),
             restingNameDisclosure: restingNameDisclosure,
             selectionProgress: progress
         )
@@ -170,8 +171,10 @@ struct WorkspaceProjectChip: View {
                         )
                     )
                     .lineLimit(1)
-                    .fixedSize()
+                    .truncationMode(.middle)
                     .padding(.leading, 8)
+                    .frame(maxWidth: nameWidthLimit, alignment: .leading)
+                    .fixedSize()
                     .frame(width: resolvedNameWidth, alignment: .leading)
                     .clipped()
                     .opacity(Double(nameOpacity))

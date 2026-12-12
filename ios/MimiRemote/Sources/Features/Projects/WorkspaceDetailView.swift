@@ -5,6 +5,9 @@ private struct WorkspaceOpenAllSessionsKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    /// 紧凑导航没有侧栏，首帧可直接借用工作台已知的容器宽度。
+    @Entry var compactWorkspaceWidth: CGFloat? = nil
+
     var workspaceOpenAllSessions: (() -> Void)? {
         get { self[WorkspaceOpenAllSessionsKey.self] }
         set { self[WorkspaceOpenAllSessionsKey.self] = newValue }
@@ -31,11 +34,13 @@ enum WorkspaceDetailRowDensityPolicy {
 
     static func resolved(
         measuredPrefersTable: Bool?,
+        initialWidth: CGFloat? = nil,
         hasCompactTabBar: Bool,
         dynamicTypeSize: DynamicTypeSize
     ) -> SessionIndexRowDensity {
-        SessionIndexRowDensity.resolved(
-            prefersTable: measuredPrefersTable ?? !hasCompactTabBar,
+        let initialTable = initialWidth.flatMap { Self.measuredPrefersTable(forContainerWidth: $0) }
+        return SessionIndexRowDensity.resolved(
+            prefersTable: measuredPrefersTable ?? initialTable ?? !hasCompactTabBar,
             dynamicTypeSize: dynamicTypeSize
         )
     }
@@ -286,6 +291,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @Environment(\.timeZone) private var timeZone
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.compactWorkspaceWidth) private var compactWorkspaceWidth
     @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @Environment(\.workspaceOpenAllSessions) private var openAllSessions
@@ -294,7 +300,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @ScaledMetric(relativeTo: .footnote) private var compactActionFontSize: CGFloat = 13
     @State private var isLoadingMoreSessions = false
     @StateObject private var sessionActionPresenter = SessionActionSheetPresenter()
-    /// 容器实测宽表档位；首帧未测到前按 `hasCompactTabBar` 种子回退，跨过 600pt 阈值才更新。
+    /// 容器有实测值后优先使用，跨过 600pt 阈值才更新。
     @State private var measuredPrefersTableDensity: Bool?
     @State private var groupingCache = WorkspaceDetailGroupingCache()
 
@@ -324,21 +330,25 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let resolvedBottomContentMargin = WorkspaceBottomContentMarginPolicy.resolvedMargin(
-            explicitMargin: bottomContentMargin,
-            hasCompactTabBar: hasCompactTabBar,
-            hasBottomTabBar: hasBottomTabBar,
-            environmentClearance: bottomChromeClearance,
-            includesFloatingActionButtonAllowance: true
-        )
-
         // 与会话页使用同一条可用宽度规则；工作区不能再按页面身份选择另一套行密度。
         // 阈值由 SessionIndexRowDensity 单独持有，并通过 `.onGeometryChange` 仅在跨阈值时更新，
         // 移除外层冗余 `GeometryReader` 避免分页容器引入额外布局通道。
         let rowDensity = WorkspaceDetailRowDensityPolicy.resolved(
             measuredPrefersTable: measuredPrefersTableDensity,
+            initialWidth: measuredPrefersTableDensity == nil ? compactWorkspaceWidth : nil,
             hasCompactTabBar: hasCompactTabBar,
             dynamicTypeSize: dynamicTypeSize
+        )
+
+        let fabClearance = WorkspaceSessionFabMetrics.viewportInset(
+            isFloating: !hasBottomTabBar, density: rowDensity, insets: fabInsets
+        )
+        let resolvedBottomContentMargin = WorkspaceBottomContentMarginPolicy.resolvedMargin(
+            explicitMargin: bottomContentMargin,
+            hasCompactTabBar: hasCompactTabBar,
+            hasBottomTabBar: hasBottomTabBar,
+            environmentClearance: bottomChromeClearance,
+            includesFloatingActionButtonAllowance: fabClearance == 0
         )
 
         ScrollView {
@@ -368,6 +378,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         // iPhone 底部 Tab 栏按 bottomContentMargin 预留；宽屏与 iPadOS 26 顶部 Tab 仅在浮起 FAB 时让位。
         .contentMargins(.bottom, resolvedBottomContentMargin, for: .scrollContent)
         .scrollIndicators(.hidden)
+        .padding(.bottom, fabClearance)
         .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
         // 底部浮起的按钮和 Tab 栏自己就是玻璃，只该虚化各自盖住的那一块；
         // 全宽的柔化边缘反而会在它们两侧糊出一条雾带。会话页用的也是同一个 helper。
@@ -430,6 +441,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         return VStack(alignment: .leading, spacing: 8) {
             if !showsInlineRuntimePicker {
                 recentSessionsHeader(tokens: tokens)
+                    .padding(.leading, rowDensity.horizontalPadding - SessionIndexRowDensity.compact.horizontalPadding)
             }
 
             // 工作区状态紧贴第一条会话行，与列表共用左右内边距：
@@ -604,8 +616,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         Text(group.title)
             .pageSectionHeaderStyle()
             .frame(maxWidth: .infinity, alignment: .leading)
-            // 小节标题对齐前导图标左缘。
-            .padding(.horizontal, rowDensity.horizontalPadding)
+            .padding(.leading, rowDensity.titleInset(showsRuntime: browseScope.isAll))
+            .padding(.trailing, rowDensity.horizontalPadding)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(sessionCountAccessibilityLabel(for: group, count: count))
             .accessibilityAddTraits(.isHeader)
@@ -693,9 +705,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             Button {
                 onOpenSession(session)
             } label: {
-                // 与会话 tab 同一种单行（#563）：标题 + 时间，宽屏 iPad 多一行摘要；需要处理或
-                // 仍在运行时，状态文字占据时间的位置。单运行时筛选时每行来源相同不重复画来源图标；
-                // 「全部」汇总视图下左侧恢复运行时品牌标记，明确每条会话归属。
+                // 单运行时筛选时隐藏重复的来源图标，「全部」视图保留每条会话的来源。
                 SessionIndexRow(
                     session: session,
                     foregroundActivity: foregroundActivity,
@@ -709,6 +719,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     identityFallback: identityFallback,
                     leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
                     showsSessionPreview: UIDevice.current.userInterfaceIdiom == .pad && rowDensity == .table,
+                    showsWorkspacePin: true,
                     currentDate: currentDate,
                     calendar: calendar,
                     locale: locale,
@@ -737,7 +748,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 row,
                 expansion: sessionStore.sessionHierarchyExpansion,
                 guideX: hierarchyGuideX,
-                contentInset: hierarchyContentInset
+                contentInset: hierarchyContentInset - (isUnread && !browseScope.isAll ? SessionIndexRowDensity.unreadInset : 0)
             )
         }
 
@@ -969,7 +980,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     ) -> some View {
         Text(L10n.text("ui.twelve_hours_ago"))
             .pageSectionHeaderStyle()
-            .padding(.horizontal, rowDensity.horizontalPadding)
+            .padding(.leading, rowDensity.titleInset(showsRuntime: browseScope.isAll))
+            .padding(.trailing, rowDensity.horizontalPadding)
             .padding(.top, WorkspaceSessionRowMetrics.sectionBoundarySpacing)
             .padding(.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -988,11 +1000,12 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 HStack {
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(tokens.elevatedSurface)
-                        .frame(width: 210, height: 12)
+                        .frame(maxWidth: 210)
+                        .frame(height: ConversationMetrics.bodySize)
                     Spacer(minLength: 8)
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(tokens.elevatedSurface)
-                        .frame(width: 36, height: 9)
+                        .frame(width: 36, height: ConversationMetrics.metadataSize)
                 }
                 .padding(.horizontal, rowDensity.horizontalPadding)
                 .frame(minHeight: SessionIndexRow.libraryRowMinimumHeight)

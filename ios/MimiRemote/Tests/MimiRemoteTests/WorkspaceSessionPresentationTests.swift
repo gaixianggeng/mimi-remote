@@ -686,6 +686,44 @@ extension ConversationDataFlowTests {
         XCTAssertFalse(projected.allowsDirectInput)
     }
 
+    func testCompactWorkspaceStripReservesWholeNeighborsBeforeAndAfterMeasurement() {
+        // 手机首帧仅知道扣除页面边距的宽度，后续滚动区测量已扣过两枚固定按钮。
+        let contentWidth: CGFloat = 375 - 32 - 20
+        let viewport = contentWidth - 2 * (WorkbenchChromeIconMetrics.minimumHitTarget + WorkspaceStripLayout.compactControlSpacing)
+        func limit(_ measured: CGFloat) -> CGFloat? {
+            WorkspaceStripLayout.compactNameWidthLimit(
+                projectCount: 3,
+                viewportWidth: measured,
+                contentWidth: contentWidth,
+                showsHostSwitcher: true
+            )
+        }
+
+        let neighbor = WorkspaceStripLayout.chipHeight + WorkspaceStripLayout.chipSpacing
+        let expanded = WorkspaceStripLayout.chipHeight + 8
+        XCTAssertEqual(limit(0), limit(viewport))
+        XCTAssertEqual(limit(viewport), viewport - expanded - 2 * neighbor)
+        XCTAssertEqual(limit(180), 180 - expanded - neighbor)
+    }
+
+    func testWorkspaceDetailUsesCompactContainerWidthUntilPageReportsItsOwnWidth() {
+        func density(_ width: CGFloat, measured: Bool? = nil, type: DynamicTypeSize = .large) -> SessionIndexRowDensity {
+            WorkspaceDetailRowDensityPolicy.resolved(
+                measuredPrefersTable: measured,
+                initialWidth: width,
+                hasCompactTabBar: true,
+                dynamicTypeSize: type
+            )
+        }
+
+        XCTAssertEqual(density(744), .table, "iPad mini 竖屏首帧即显示摘要")
+        XCTAssertEqual(density(744), density(744, measured: true))
+        XCTAssertEqual(density(375), .compact, "分屏仍应使用窄行")
+        XCTAssertEqual(density(744, measured: false), .compact, "页面实测优先于工作台宽度")
+        XCTAssertEqual(density(375, measured: true), .table)
+        XCTAssertEqual(density(744, type: .accessibility3), .compact)
+    }
+
     func testWorkspaceDetailRowDensityPolicyMatchesGeometryThresholdAndAccessibilityFallback() {
         XCTAssertNil(WorkspaceDetailRowDensityPolicy.measuredPrefersTable(forContainerWidth: 0))
         XCTAssertNil(WorkspaceDetailRowDensityPolicy.measuredPrefersTable(forContainerWidth: -10))

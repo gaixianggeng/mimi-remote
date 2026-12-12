@@ -344,12 +344,15 @@ extension ThemeTokens {
         primaryText
     }
 
+    // 浅色会话的小字同时出现在画布、气泡与选中行上，最深的选中底色也需保留对比度。
     var conversationSecondaryText: Color {
-        secondaryText
+        guard preset == .codex, resolvedScheme == .light else { return secondaryText }
+        return Color(red: 92.0 / 255.0, green: 91.0 / 255.0, blue: 88.0 / 255.0)
     }
 
     var conversationTertiaryText: Color {
-        tertiaryText
+        guard preset == .codex, resolvedScheme == .light else { return tertiaryText }
+        return Color(red: 104.0 / 255.0, green: 103.0 / 255.0, blue: 100.0 / 255.0)
     }
 
     /// 设置卡片里「切换」这类描边小胶囊的描边，只用 1 个物理像素。
@@ -712,10 +715,9 @@ extension ThemeTokens {
     /// Notion 的次级灰，叠完压画布只剩约 4.3:1。发送中改用主文字色，叠完恰好落回
     /// 次级灰附近的亮度，发送完成切回次级灰时看不出跳变。
     func userMessageTimestampForeground(isSending: Bool) -> Color {
-        guard preset == .codex, resolvedScheme == .dark else {
-            return userBubbleForeground.opacity(0.64)
-        }
-        return isSending ? primaryText : secondaryText
+        guard preset == .codex else { return userBubbleForeground.opacity(0.64) }
+        if isSending { return primaryText }
+        return resolvedScheme == .light ? conversationTertiaryText : secondaryText
     }
 
     func tint(for tone: AgentSessionStatusTone) -> Color {
@@ -879,6 +881,11 @@ final class ThemeStore: ObservableObject {
     func codeFont(size: CGFloat, weight: Font.Weight = .regular) -> Font {
         let scaled = scaledFontSize(size)
         return codeFontPreset.font(size: scaled, weight: weight)
+    }
+
+    /// 传入已应用 Dynamic Type 的值时，仅叠加 App 字号偏好，避免 Menlo 再按正文缩放。
+    func codeFont(scaledMetric size: CGFloat) -> Font {
+        Font(codeFontPreset.uiFont(size: scaledFontSize(size)))
     }
 
     func codeFont(_ textStyle: Font.TextStyle, weight: Font.Weight = .regular) -> Font {

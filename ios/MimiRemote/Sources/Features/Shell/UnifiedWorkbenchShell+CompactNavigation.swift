@@ -128,6 +128,7 @@ extension UnifiedWorkbenchShell {
                 tokens: tokens
             ) {
                 workspaces(layout: layout, bottomContentMargin: bottomContentMargin)
+                    .environment(\.compactWorkspaceWidth, layout.containerWidth)
             }
             .hidesSystemWorkbenchTabBar(usesTabletBottomTabBar)
             .tabItem { compactTabItem(.workspaces) }

@@ -440,6 +440,8 @@ struct ComposerTextView: UIViewRepresentable {
             }
             let height = visibleContentHeight(for: textView)
             guard abs(lastReportedContentHeight - height) > 0.5 else {
+                // 快速拖动分屏可能在同一轮布局里恢复原高度，取消排队中的过期测量。
+                pendingContentHeight = nil
                 return
             }
             pendingContentHeight = height
