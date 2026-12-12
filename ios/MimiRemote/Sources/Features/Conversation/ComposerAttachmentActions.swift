@@ -300,12 +300,11 @@ extension ComposerView {
         }
 
         return try await withCheckedThrowingContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, error in
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                 if let data {
                     continuation.resume(returning: data)
-                } else if let error {
-                    continuation.resume(throwing: error)
                 } else {
+                    // 整批读取失败时，输入框会直接显示首个错误，不能透出提供程序的内部描述。
                     continuation.resume(throwing: PhotoLibraryPickerError.unreadableImage)
                 }
             }
