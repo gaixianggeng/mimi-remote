@@ -995,7 +995,7 @@ struct UnifiedWorkbenchShell: View {
                     )
                 : nil,
             runtimeActivitySnapshot: sessionStore.runtimeActivitySnapshot(for: session.id),
-            memberSlot: appStore.memberIndex.slot(for: session)
+            memberSlot: appStore.memberIndex.presentationSlot(for: session)
         )
     }
 

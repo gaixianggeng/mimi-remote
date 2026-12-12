@@ -277,7 +277,7 @@ private struct RelatedSessionContent: View {
     }
 
     private var productStatus: SubagentProductStatus {
-        SubagentStatusPresentation.productStatus(for: relation, session: childSession)
+        SubagentStatusPresentation.displayStatus(for: relation, session: childSession)
     }
 
     private var statusText: String {

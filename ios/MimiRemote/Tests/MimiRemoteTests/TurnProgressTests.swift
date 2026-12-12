@@ -23,6 +23,65 @@ final class TurnProgressTests: XCTestCase {
         store.upsert(delta, fallbackSessionID: nil)
     }
 
+    func testHistoricalWaitsAreNotLiveTicketsAndRetiredProgressKeepsEvidence() throws {
+        let store = store()
+        let when = Date(timeIntervalSince1970: 43_200)
+        let plan = TurnPlanSnapshot(steps: [.init(title: "Inspect", status: "inProgress")])
+        var worker = SessionContextSubagent(id: "a", parentThreadID: scope.sessionID, status: "running")
+        worker.executionItemID = "a-1"
+        let finished = SessionContextSubagent(id: "b", parentThreadID: scope.sessionID, status: "completed")
+        apply(.init(turnID: "t", plan: plan, members: [worker, finished], sequence: 1, timestamp: when), to: store)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        store.clearLiveApprovals(parent: scope.sessionID)
+        apply(.init(turnID: "t", ended: true), to: store)
+        XCTAssertNil(slot.content.counts[.running])
+        XCTAssertEqual(slot.content.counts[.completed], 1)
+        XCTAssertEqual(slot.content.plan, plan)
+        XCTAssertTrue(slot.content.summary.contains(L10n.text("ui.turn_progress_sync")))
+        let waits = ["waiting_for_approval", "waiting_for_input"].map { status in
+            var old = SessionContextSubagent(id: status, parentThreadID: scope.sessionID, status: status)
+            old.isHistory = true
+            return old
+        }
+        apply(.init(turnID: "t", members: waits, isHistory: true), to: store)
+        XCTAssertTrue(slot.content.attention.isEmpty)
+        XCTAssertNil(slot.content.counts[.awaitingInput])
+        XCTAssertNil(slot.content.counts[.awaitingApproval])
+        XCTAssertEqual(slot.content.planUpdatedAt, when)
+        XCTAssertEqual(slot.content.counts[.awaitingSync], 3)
+        XCTAssertEqual(slot.content.members.first?.updatedAt, when)
+        XCTAssertTrue(slot.content.members.first?.statusLabel.contains(L10n.text("ui.turn_progress_sync")) == true)
+    }
+
+    func testIndependentPlanAndMemberConfirmationAfterSparseReplay() throws {
+        let store = store()
+        let when = Date(timeIntervalSince1970: 60)
+        let plan = TurnPlanSnapshot(steps: [.init(title: "Inspect", status: "inProgress")])
+        let worker = SessionContextSubagent(id: "a", parentThreadID: scope.sessionID, status: "running")
+        apply(.init(turnID: "t", plan: plan, members: [worker], sequence: 10, timestamp: when), to: store)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        store.clearLiveApprovals(parent: scope.sessionID)
+        let later = when.addingTimeInterval(90)
+        let sparse = SessionContextSubagent(id: "a", parentThreadID: scope.sessionID, nickname: "Analyst")
+        apply(.init(turnID: "t", members: [sparse], sequence: 11, timestamp: later), to: store)
+        apply(.init(turnID: "t", plan: plan, sequence: 9, timestamp: later), to: store)
+        XCTAssertTrue(slot.content.planNeedsSync)
+        XCTAssertEqual(slot.content.planUpdatedAt, when)
+        XCTAssertEqual(slot.content.members.first?.displayStatus, .awaitingSync)
+        XCTAssertEqual(slot.content.members.first?.updatedAt, when)
+        XCTAssertEqual(SubagentStatusPresentation.displayStatus(
+            for: try XCTUnwrap(store.context(for: scope.sessionID)?.subagents.first)), .awaitingSync)
+        apply(.init(turnID: "t", members: [worker], sequence: 12, timestamp: later), to: store)
+        XCTAssertTrue(slot.content.planNeedsSync)
+        XCTAssertEqual(slot.content.members.first?.displayStatus, .running)
+        XCTAssertEqual(slot.content.members.first?.updatedAt, later)
+        apply(.init(turnID: "t", plan: plan, sequence: 13, timestamp: later), to: store)
+        XCTAssertFalse(slot.content.planNeedsSync)
+        XCTAssertEqual(slot.content.planUpdatedAt, later)
+        apply(.init(turnID: "t", plan: plan, sequence: 14, timestamp: Date()), to: store)
+        XCTAssertEqual(slot.content.planUpdatedAt, later)
+    }
+
     func testPlanIsAnOrderedReplacementNotATranscriptAndEmptyClearsIt() async throws {
         let store = store()
         var projector = CodexAppServerEventProjector()
@@ -125,6 +184,23 @@ final class TurnProgressTests: XCTestCase {
         store.remove(profileID: scope.profileID)
         XCTAssertTrue(store.turnProgress.layout(for: scope).turns.isEmpty)
         XCTAssertNil(store.turnProgress.slot(for: scope, turn: "turn"))
+    }
+
+    func testSingleMemberEditRefreshesDuplicateNamesAndPinnedFailures() throws {
+        let store = store()
+        var a = SessionContextSubagent(id: "a", parentThreadID: scope.sessionID, nickname: "A", status: "running")
+        let b = SessionContextSubagent(id: "b", parentThreadID: scope.sessionID, nickname: "B", status: "running")
+        apply(.init(turnID: "t", members: [a, b]), to: store)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        a.nickname = "B"
+        apply(.init(turnID: "t", members: [a]), to: store)
+        XCTAssertEqual(slot.content.nameByID, ["a": "B #1", "b": "B #2"])
+        a.status = "failed"
+        apply(.init(turnID: "t", members: [a]), to: store)
+        a.statusMessage = "Latest failure"
+        apply(.init(turnID: "t", members: [a]), to: store)
+        XCTAssertEqual(slot.content.attention.first?.relation.statusMessage, "Latest failure")
+        XCTAssertEqual(slot.content.counts, [.running: 1, .failed: 1])
     }
 
     func testInteractionFollowsOnlyItsMemberAndCannotLeakFromNewTurnToOld() throws {
@@ -274,6 +350,7 @@ extension TurnProgressTests {
                 .init(title: "核对并行状态", status: "inProgress"),
                 .init(title: "检查断线重连", status: "inProgress")
             ]), []),
+            ("sync", plan, ["running", "completed"]),
             ("history", nil, ["running", "completed"]),
             ("plan", plan, []), ("parallel", nil, ["running", "running"]),
             ("approval", plan, ["running", "completed", "running", "waiting_for_approval"]),
@@ -310,7 +387,12 @@ extension TurnProgressTests {
                     .init(title: "验收报告", status: "pending", taskID: "b", dependencies: ["a"])
                 ])), to: store)
             }
-            apply(.init(turnID: "demo", plan: steps, members: members), to: store)
+            if label == "approval" {
+                members[3].pendingApproval = .init(id: "review", title: "核对", kind: "command", count: 1)
+            }
+            let timestamp = label == "sync" ? Date(timeIntervalSince1970: 1_765_000_000) : nil
+            apply(.init(turnID: "demo", plan: steps, members: members, timestamp: timestamp), to: store)
+            if label == "sync" { store.clearLiveApprovals(parent: scope.sessionID) }
             let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "demo"))
             for appearance in [ColorScheme.light, .dark] {
                 let card = ConversationTurnProgressCard(slot: slot, canNavigate: true)
@@ -412,7 +494,7 @@ extension TurnProgressTests {
 extension TurnProgressTests {
     func testSingleMemberWorkloadDoesNotRebuildRowsOrPublishDuplicateChanges() throws {
         var rows = ["members,steps,iteration,duplicate_ns,change_ns"]
-        for count in [1, 3, 33, 100] {
+        for count in [1, 3, 33, 100, 1_000] {
             let store = store()
             var members = (0..<count).map {
                 SessionContextSubagent(id: "worker-\($0)", parentThreadID: scope.sessionID, status: "running")
@@ -994,6 +1076,49 @@ extension TurnProgressTests {
         XCTAssertNil(index.slot(for: root))
     }
 
+    func testDisconnectedApprovalHasOnlyARefreshHintUntilNewEvidence() async throws {
+        let session = attentionSession()
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        let (events, sink) = AsyncStream<MemberIndexUpdate>.makeStream()
+        await runtime.setMemberIndexObserver { sink.yield($0) }
+        await runtime.recordSubagentOwner(child: "worker", parent: "parent")
+        await runtime.handle(CodexAppServerServerRequest(
+            id: .int(21), method: "item/commandExecution/requestApproval",
+            params: .object(["threadId": .string("worker"), "itemId": .string("check"), "command": .string("sample")])
+        ))
+        _ = await runtime.clearAllPendingServerRequests()
+        sink.finish()
+        let index = MemberAttentionIndex()
+        index.receive(.reset("codex"))
+        XCTAssertNil(index.presentationSlot(for: session))
+        for await update in events { index.receive(update) }
+        index.receive(.queues("codex", [:]))
+        XCTAssertNil(index.slot(for: session))
+        XCTAssertTrue(index.groups.values.isEmpty)
+        let hint = try XCTUnwrap(index.presentationSlot(for: session))
+        XCTAssertEqual(hint.value, .init(needsRefresh: true))
+        XCTAssertNil(index.presentationSlot(for: attentionSession("claude")))
+        index.receive(.activity(.init(session), ["worker": .init(status: .completed)]))
+        XCTAssertNil(index.presentationSlot(for: session))
+        XCTAssertFalse(hint.value.needsRefresh)
+        XCTAssertTrue(index.groups.values.isEmpty)
+        index.receive(.queues("codex", ["parent": .init(questions: 1)]))
+        index.didRefreshMembers(in: session)
+        XCTAssertEqual(index.slot(for: session)?.value.queue.questions, 1)
+        index.receive(.reset("codex"))
+        index.didRefreshMembers(in: attentionSession("claude"))
+        XCTAssertTrue(index.presentationSlot(for: session)?.value.needsRefresh == true)
+        index.didRefreshMembers(in: session)
+        XCTAssertNil(index.presentationSlot(for: session))
+        index.receive(.queues("codex", ["parent": .init(questions: 1)]))
+        index.receive(.reset("codex"))
+        index.clear()
+        XCTAssertNil(index.presentationSlot(for: session))
+        index.receive(.queues("deepseek", ["parent": .init(approvals: 1)]))
+        index.receive(.reset("deepseek"))
+        XCTAssertNil(index.presentationSlot(for: attentionSession("deepseek")))
+    }
+
     func testMemberQueueWithoutPageDeduplicatesRequestsAndReconcilesDesktopResolution() async throws {
         let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
         let (events, sink) = AsyncStream<MemberIndexUpdate>.makeStream()
@@ -1197,11 +1322,14 @@ extension TurnProgressTests {
         let index = MemberAttentionIndex()
         index.receive(.activity(.init(session), ["member": .init(status: .running)]))
         index.receive(.queues("codex", ["parent": .init(approvals: 2, questions: 1)]))
-        for appearance in [ColorScheme.light, .dark] {
+        for (label, appearance) in ["attention", "refresh"].flatMap({ name in
+            [ColorScheme.light, .dark].map { (name, $0) }
+        }) {
+            if label == "refresh" { index.receive(.reset("codex")) }
             let row = SessionIndexRow(
                 session: session, foregroundActivity: nil, isSelected: false, isPinned: false, isArchived: false,
                 reminder: nil, isObserving: false, density: .compact, leadingSlot: .runtimeIcon,
-                currentDate: { Date(timeIntervalSince1970: 60) }, memberSlot: index.slot(for: session)
+                currentDate: { Date(timeIntervalSince1970: 60) }, memberSlot: index.presentationSlot(for: session)
             )
             .padding(12)
             .frame(width: 390)
@@ -1213,7 +1341,7 @@ extension TurnProgressTests {
             let image = try XCTUnwrap(renderer.uiImage)
             XCTAssertGreaterThan(image.size.height, 60)
             let sample = XCTAttachment(image: image)
-            sample.name = "progress-attention-\(appearance == .dark ? "dark" : "light")"
+            sample.name = "progress-\(label)-\(appearance == .dark ? "dark" : "light")"
             sample.lifetime = .keepAlways
             add(sample)
         }

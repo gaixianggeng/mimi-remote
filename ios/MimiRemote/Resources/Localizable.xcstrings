@@ -40008,6 +40008,54 @@
         }
       }
     },
+    "ui.turn_progress_sync": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Awaiting sync"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待同步"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_last_update": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last update %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次更新 %@"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_previous_status": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previously %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次状态为%@"
+          }
+        }
+      }
+    },
     "ui.turn_progress_team_stale": {
       "localizations": {
         "en": {
@@ -40196,6 +40244,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "成员运行中 %@"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_queue_refresh": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reopen this session to refresh member progress."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新打开会话可刷新成员进度。"
           }
         }
       }

@@ -729,7 +729,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     calendar: calendar,
                     locale: locale,
                     timeZone: timeZone,
-                    memberSlot: sessionStore.appStore.memberIndex.slot(for: session)
+                    memberSlot: sessionStore.appStore.memberIndex.presentationSlot(for: session)
                 )
                 .contentShape(Rectangle())
             }

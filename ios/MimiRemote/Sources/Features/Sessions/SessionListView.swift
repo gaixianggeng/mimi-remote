@@ -1392,7 +1392,7 @@ struct SessionListView: View {
                     leadingSlot: .runtimeIcon,
                     // iPad 宽列保留普通摘要；窄屏只在搜索命中时显示第二行。
                     showsSessionPreview: usesWideIPadRow,
-                    memberSlot: sessionStore.appStore.memberIndex.slot(for: session)
+                    memberSlot: sessionStore.appStore.memberIndex.presentationSlot(for: session)
                 )
                 .contentShape(Rectangle())
             }
