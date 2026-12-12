@@ -60,6 +60,11 @@ export class ClaudeTaskProgress {
     return view;
   }
 
+  isTaskOnly(member: Member): boolean {
+    return !!member.taskId && this.byTask.get(member.taskId)?.member === member
+      && !this.byTool.has(member.id.slice("subagent-".length));
+  }
+
   hasVisibleChecklist(turn: string, items: readonly ThreadItem[]): boolean {
     const id = this.checklistSources.get(turn);
     return !!id && items.some(item => item.type === "dynamicToolCall" && item.id === id && item.success === true);

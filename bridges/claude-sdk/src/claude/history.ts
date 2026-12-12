@@ -301,9 +301,16 @@ export function withRuntimeProgress(turns: Turn[], runtime?: ClaudeTaskProgress)
       if (!latest) return row;
       if (row.runId && (!latest.runId || latest.runId < row.runId)) return row;
       return latest;
-    });
+    }) ?? [];
+    // Some SDK task_started frames explicitly identify a local_agent but
+    // have no spawning tool. Bind only those to the visible native turn.
+    for (const member of current.values()) {
+      if (member.taskId && member.id === "subagent-task:" + member.taskId && runtime.isTaskOnly(member)) {
+        members.push(member);
+      }
+    }
     const checklist = recorded?.checklist ?? (runtime.hasVisibleChecklist(turn.id, turn.items) ? live.checklist : undefined);
-    if (!members?.length && !checklist) return turn;
+    if (!members.length && !checklist) return turn;
     return {
       ...turn, claudeProgress: { members, checklist },
       items: turn.items.map(item => runtime.decorate(item)),

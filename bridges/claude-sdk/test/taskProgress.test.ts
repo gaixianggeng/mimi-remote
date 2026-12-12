@@ -218,3 +218,16 @@ test("saved task notices require an explicit SDK origin and known background wor
     expect(turns[0]).toMatchObject({ claudeProgress: { members: [{ status: "dispatched" }] } });
   }
 });
+
+test("reopening the visible turn restores a native local agent without exposing detached tool calls", () => {
+  const progress = new ClaudeTaskProgress();
+  progress.event({ task_id: "worker", task_type: "local_agent", subtype: "task_started" }, "turn");
+  progress.tool("turn", spawn("cut"));
+  progress.event({ task_id: "hidden", task_type: "local_agent", subtype: "task_started" }, "other");
+  const history = messagesToTurns(messages.slice(0, 1), { sessionId: "s", running: false });
+  const projected = withRuntimeProgress(history, progress);
+  expect(projected[0]).toMatchObject({ claudeProgress: { members: [{ id: "subagent-task:worker", status: "running" }] } });
+  expect(JSON.stringify(projected)).not.toContain("subagent-cut");
+  expect(JSON.stringify(projected)).not.toContain("subagent-task:hidden");
+  expect(JSON.stringify(history)).not.toContain("claudeProgress");
+});
