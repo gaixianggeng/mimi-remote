@@ -394,11 +394,20 @@ enum PhoneComposerTrailingAction: Equatable {
 }
 
 enum PhoneComposerPresentation {
+    static var verticalInset: CGFloat {
+        (ConversationMetrics.collapsedComposerHeight - ConversationMetrics.hitTarget) / 2
+    }
+
+    static func collapsedHeight(lineHeight: CGFloat) -> CGFloat {
+        max(ConversationMetrics.hitTarget, ceil(lineHeight) + 12) + 2 * verticalInset
+    }
+
     static func showsSingleLine(
-        keyboardVisible: Bool?, isEditing: Bool, isComposing: Bool, draft: ComposerState
+        keyboardVisible: Bool?, isEditing: Bool, isComposing: Bool, draft: ComposerState,
+        requiresAttention: Bool = false
     ) -> Bool {
         // 等系统移开软键盘，也等 TextKit 完成失焦和输入法提交，再收起空输入框。
-        keyboardVisible == false && !isEditing && !isComposing
+        !requiresAttention && keyboardVisible == false && !isEditing && !isComposing
             && draft.draft.isEmpty && draft.attachments.isEmpty && !draft.voiceDraftNeedsReview
     }
 
@@ -457,8 +466,12 @@ extension ComposerView {
         sessionStore.saveComposerDraft(composerState.draftSnapshot(), for: activeComposerDraftScope)
     }
 
+    var collapsedPhoneCardHeight: CGFloat {
+        PhoneComposerPresentation.collapsedHeight(lineHeight: composerUIFont.lineHeight)
+    }
+
     var singleLinePhoneEditorHeight: CGFloat {
-        max(44, ceil(composerUIFont.lineHeight) + 12)
+        collapsedPhoneCardHeight - 2 * PhoneComposerPresentation.verticalInset
     }
 
     var phoneTrailingAction: PhoneComposerTrailingAction {
@@ -488,14 +501,15 @@ extension ComposerView {
             keyboardVisible: phoneKeyboardVisible,
             isEditing: isComposerTextEditing,
             isComposing: isComposerTextComposing,
-            draft: composerState
+            draft: composerState,
+            requiresAttention: phoneComposerNeedsAttention
         )
         let shape = RoundedRectangle(
-            cornerRadius: singleLine ? singleLinePhoneEditorHeight / 2 + 4 : 26,
+            cornerRadius: singleLine ? collapsedPhoneCardHeight / 2 : 26,
             style: .continuous
         )
 
-        return VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
             if !singleLine {
                 // 状态条与模型/模型锁小组件在收起态合并排布为同一排；无状态时仅保留模型药丸。
                 phoneComposerHeaderBox(tokens: tokens)
@@ -503,7 +517,7 @@ extension ComposerView {
             }
             HStack(spacing: 2) {
                 if singleLine {
-                    Color.clear.frame(width: 44, height: 44)
+                    Color.clear.frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
                 }
                 // 编辑器始终留在同一位置，展开时只改变外壳和旁边的控件。
                 integratedPhoneEditorBox(tokens: tokens, singleLine: singleLine)
@@ -534,8 +548,8 @@ extension ComposerView {
                 }
         }
         .padding(.horizontal, singleLine ? 6 : 8)
-        .padding(.vertical, singleLine ? 4 : 8)
-        .frame(maxWidth: .infinity)
+        .padding(.vertical, singleLine ? PhoneComposerPresentation.verticalInset : ConversationMetrics.composerSpacing)
+        .frame(maxWidth: .infinity, minHeight: singleLine ? ConversationMetrics.collapsedComposerHeight : nil)
         .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
         .tint(tokens.accent)
         .onGeometryChange(for: CGFloat.self) { geometry in
@@ -703,7 +717,7 @@ extension ComposerView {
         return Button(action: expandIPadComposer) {
             HStack(spacing: 8) {
                 Text(collapsedComposerText)
-                    .font(themeStore.uiFont(.body))
+                    .font(themeStore.uiFont(size: ConversationMetrics.bodySize))
                     .foregroundStyle(composerState.draft.isEmpty ? tokens.tertiaryText : tokens.primaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -734,6 +748,10 @@ extension ComposerView {
 
     var usesNarrowComposerLayout: Bool {
         composerTier == .narrow
+    }
+
+    var usesIntegratedPhoneComposer: Bool {
+        phoneKeyboardVisible != nil && usesNarrowComposerLayout
     }
 
     var isIPadComposer: Bool {
@@ -989,7 +1007,7 @@ extension ComposerView {
                     availableDetailHeight: availableHeight,
                     measuredComposerHeight: measuredPhoneComposerCardHeight > 0
                         ? measuredPhoneComposerCardHeight
-                        : singleLinePhoneEditorHeight + 8,
+                        : collapsedPhoneCardHeight,
                     keyboardVisible: phoneKeyboardVisible == true
                 )
             }
@@ -1271,11 +1289,12 @@ extension ComposerView {
     }
 
     var composerMinHeight: CGFloat {
-        ComposerTextLayoutPolicy.minimumHeight(
+        let minimum = ComposerTextLayoutPolicy.minimumHeight(
             isPhone: usesNarrowComposerLayout,
             usesCompactMetrics: usesCompactComposerMetrics,
             fontLineHeight: composerUIFont.lineHeight
         )
+        return usesIntegratedPhoneComposer ? max(ConversationMetrics.hitTarget, minimum) : minimum
     }
 
     var composerMaxHeight: CGFloat {
@@ -1308,7 +1327,7 @@ extension ComposerView {
     }
 
     var composerUIFont: UIFont {
-        let size = themeStore.scaledFontSize(17)
+        let size = themeStore.scaledFontSize(ConversationMetrics.bodySize)
         let base = UIFont.systemFont(ofSize: size)
         let design: UIFontDescriptor.SystemDesign
         switch themeStore.uiFontPreset {

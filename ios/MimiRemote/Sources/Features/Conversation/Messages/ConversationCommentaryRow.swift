@@ -27,10 +27,15 @@ struct ConversationCommentaryRow: View {
             role: .assistant,
             colorScheme: colorScheme,
             fontScale: themeStore.fontScale,
-            tokens: tokens
+            tokens: tokens,
+            isCommentary: true
         )
         let plan = MessageRenderPlanCache.shared.plan(for: message)
-        return MessageMarkdownBody(blocks: plan.blocks, style: style)
+        return MessageMarkdownBody(
+            blocks: plan.blocks,
+            style: style,
+            isProvisionalPlainStreaming: plan.isProvisionalPlainStreaming
+        )
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
     }

@@ -71,8 +71,8 @@ struct MessageRow: View, Equatable {
 
     private var crossSessionOriginBadge: some View {
         Label(L10n.text("ui.created_from_another_conversation"), systemImage: "arrow.triangle.branch")
-            .font(themeStore.uiFont(.caption2, weight: .semibold))
-            .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .semibold))
+            .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(
@@ -97,7 +97,7 @@ struct MessageRow: View, Equatable {
                     supportsAgyHTML: supportsAgyHTML
                 )
             }
-            Spacer(minLength: layout.messageSideSpacer)
+            Spacer(minLength: layout.assistantSideSpacer)
         }
     }
 
@@ -128,7 +128,7 @@ struct MessageRow: View, Equatable {
         switch message.sendStatus {
         case .failed:
             Text(L10n.text("ui.sending_failed"))
-                .font(themeStore.uiFont(.caption2))
+                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
                 .foregroundStyle(.red)
         case .sending:
             deliveryCaption(sendingDeliveryCaption)
@@ -162,8 +162,8 @@ struct MessageRow: View, Equatable {
 
     private func deliveryCaption(_ text: String) -> some View {
         Text(text)
-            .font(themeStore.uiFont(.caption2))
-            .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
+            .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
     }
 
     private var rowAlignment: Alignment {

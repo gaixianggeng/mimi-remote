@@ -484,6 +484,9 @@ struct SessionListView: View {
         let lifecycleInput = projection.lifecycleInput
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
         let showsSessionChrome = presentationState != .noHostConfigured
+        let fabClearance = WorkspaceSessionFabMetrics.viewportInset(
+            isFloating: showsSessionChrome && !hasBottomTabBar, density: rowDensity, insets: fabInsets
+        )
         // 宽屏把搜索放进顶栏；iPhone 常规字号将顶栏与搜索合并为单行极简三件式（设备 + 搜索胶囊 + 新建），
         // 移除空导航栏与右上角筛选按钮；AX 超大字号与紧凑 iPad 保留独立搜索行避免挤压输入空间。
         let showsToolbarSearchField = showsSessionChrome && !usesCompactNavigation && !dynamicTypeSize.isAccessibilitySize
@@ -581,18 +584,17 @@ struct SessionListView: View {
                     }
                 }
                 .listStyle(.plain)
-                .listSectionSpacing(12)
+                .listSectionSpacing(ConversationMetrics.sectionSpacing)
                 // 最新设计把日期恢复成轻量粘性标题，正文保持完全扁平；行距与分隔线由行组件统一控制。
                 .listRowSpacing(0)
                 .scrollContentBackground(.hidden)
                 // 与侧栏 gutter、会话画布同底，宽屏下三块相邻面不出现同亮度色差。
-                .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
                 .workbenchClearBottomScrollEdge()
                 // 只有按钮真的浮在内容之上时才多让一段，最后一条会话才能滚到按钮之上被读到。
                 .contentMargins(
                     .bottom,
                     bottomContentMargin
-                        + (hasBottomTabBar ? 0 : WorkspaceSessionFabMetrics.contentBottomAllowance),
+                        + (hasBottomTabBar || fabClearance > 0 ? 0 : WorkspaceSessionFabMetrics.contentBottomAllowance),
                     for: .scrollContent
                 )
                 .scrollDismissesKeyboard(.interactively)
@@ -631,6 +633,8 @@ struct SessionListView: View {
             guard newWidth > 0 else { return }
             measuredContentWidth = newWidth
         }
+        .padding(.bottom, fabClearance)
+        .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
         // 与工作区页共用浮层边距；bottomContentMargin 仅给可滚动内容留位。
         .overlay(alignment: .bottomTrailing) {
             if showsSessionChrome && !hasBottomTabBar {
@@ -1354,7 +1358,6 @@ struct SessionListView: View {
                     sessionStatus: session.status,
                     isUnread: isUnread,
                     showsNeutralHistoryStatus: false,
-                    statusIsVisible: false,
                     runtime: SessionRuntimePresentation.listAccessibilityTitle(for: session),
                     identity: "\(L10n.text("ui.project")) \(session.project)"
                 )

@@ -109,18 +109,8 @@ extension ComposerView {
 
     @inline(never)
     func phoneComposerHeaderBox(tokens: ThemeTokens) -> AnyView {
-        if hasComposerStatusTrayContent {
-            return AnyView(
-                composerStatusTray(
-                    inlineAccessory: phoneModelPillBox(tokens: tokens)
-                )
-            )
-        }
-        return AnyView(
-            phoneModelPillBox(tokens: tokens)
-                .padding(.horizontal, 2)
-                .padding(.top, 2)
-        )
+        // 状态增减时模型按钮留在同一位置，保持弹出面板的锚点。
+        AnyView(composerStatusTray(inlineAccessory: phoneModelPillBox(tokens: tokens)))
     }
 
     @inline(never)

@@ -131,7 +131,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
         assertSnapshot(
             of: view,
-            as: .image(precision: 0.98, layout: .sizeThatFits)
+            as: .image(precision: 0.98, layout: .sizeThatFits, traits: UITraitCollection(userInterfaceStyle: .light))
         )
     }
 
@@ -154,7 +154,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
         assertSnapshot(
             of: view,
-            as: .image(precision: 0.98, layout: .sizeThatFits)
+            as: .image(precision: 0.98, layout: .sizeThatFits, traits: UITraitCollection(userInterfaceStyle: .light))
         )
     }
 
@@ -171,7 +171,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
         assertSnapshot(
             of: view,
-            as: .image(precision: 0.98, layout: .sizeThatFits)
+            as: .image(precision: 0.98, layout: .sizeThatFits, traits: UITraitCollection(userInterfaceStyle: .light))
         )
     }
 
@@ -310,12 +310,16 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
         sessionStore.selectedSessionID = sessionID
 
-        return ConversationView()
+        return NavigationStack {
+            ConversationView()
+                .navigationTitle("Mimi")
+                .navigationBarTitleDisplayMode(.inline)
+        }
             .environmentObject(sessionStore)
             .environmentObject(conversationStore)
             .environmentObject(themeStore)
             .environment(\.colorScheme, .light)
-            .frame(width: 1024, height: 768)
+            .frame(width: 1024, height: 1100)
     }
 
     private func makeCrossSessionContinuationConversation() -> some View {
@@ -762,6 +766,78 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             .frame(width: 430, height: 900)
     }
 
+    // 固定 M5 上的窄宽度仍可能走非手机输入框；与实际详情宿主一样注入键盘状态。
+    func testPhoneConversationWithIntegratedComposer() async throws {
+        let size = CGSize(width: 390, height: 844)
+        for editing in [false, true] {
+            let appStore = makeSnapshotAppStore()
+            let conversation = makeSnapshotConversationStore(appStore: appStore)
+            let session = SessionStore(appStore: appStore, conversationStore: conversation, logStore: LogStore())
+            let id = "mobile-review"
+            session.selectedSessionID = id
+            conversation.appendUser("帮我检查这次改动，还有什么需要注意？", sessionID: id, createdAt: snapshotMessageDate)
+            conversation.applyAssistantDelta(
+                AgentDelta(
+                    text: """
+                    整理好了。现在重新打开会话时，会直接显示上次的阅读位置。
+
+                    **还有两处值得检查**
+
+                    - 切换项目后，草稿是否还在。
+                    - 用大字号时，审批按钮能否完整显示。
+                    """,
+                    role: .assistant, kind: .message
+                ),
+                metadata: AgentEventMetadata(
+                    seq: 1, sessionID: id, turnID: "first", itemID: "reply",
+                    messageID: nil, clientMessageID: nil, revision: 1, createdAt: snapshotMessageDate
+                ),
+                fallbackSessionID: id
+            )
+            conversation.appendUser("先看草稿恢复。", sessionID: id, createdAt: snapshotMessageDate)
+            let view = NavigationStack {
+                ConversationView()
+                    .navigationTitle("Mimi")
+                    .navigationBarTitleDisplayMode(.inline)
+            }
+                .environmentObject(session)
+                .environmentObject(conversation)
+                .environmentObject(makeThemeStore())
+                .environment(\.phoneConversationKeyboardVisible, editing)
+                .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
+                .environment(\.horizontalSizeClass, .compact)
+                .environment(\.colorScheme, .light)
+                .frame(width: size.width, height: size.height)
+
+            try await assertStabilizedConversationSnapshot(
+                of: view, size: size, precision: 0.995, named: editing ? "editing" : "collapsed", warmUpRenderer: true
+            )
+        }
+    }
+
+    func testNarrowPhoneComposerWithRunningTaskInEnglish() async throws {
+        UserDefaults.standard.set(AppLanguage.english.rawValue, forKey: AppLanguage.preferenceKey)
+        let size = CGSize(width: 320, height: 540)
+        try await assertNarrowPhoneStatus(size: size, expanded: false)
+    }
+
+    func testNarrowPhoneComposerExpandedDetailsInEnglish() async throws {
+        UserDefaults.standard.set(AppLanguage.english.rawValue, forKey: AppLanguage.preferenceKey)
+        try await assertNarrowPhoneStatus(size: CGSize(width: 320, height: 410), expanded: true)
+    }
+
+    private func assertNarrowPhoneStatus(size: CGSize, expanded: Bool, testName: String = #function) async throws {
+        let content = await makeComposerStatusTrayCrowdedView(
+            width: size.width, height: size.height, goalExpanded: expanded, showsNavigation: true
+        )
+        let view = content
+            .environment(\.phoneConversationKeyboardVisible, true)
+            .environment(\.horizontalSizeClass, .compact)
+        try await assertStabilizedConversationSnapshot(
+            of: view, size: size, precision: 0.995, warmUpRenderer: true, testName: testName
+        )
+    }
+
     func testConversationBubbleAlignment() async throws {
         try await assertStabilizedConversationSnapshot(
             of: makeSeededConversation(),
@@ -808,7 +884,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     func testRichMarkdownConversationRendering() async throws {
         try await assertStabilizedConversationSnapshot(
             of: makeRichMarkdownConversation(),
-            size: CGSize(width: 1024, height: 768)
+            size: CGSize(width: 1024, height: 1100)
         )
     }
 
@@ -1109,7 +1185,8 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         let view = await makeComposerStatusTrayCrowdedView(
             width: 375,
             height: 744,
-            usesCompactIPadDefault: true
+            usesCompactIPadDefault: true,
+            showsNavigation: true
         )
 
         try await assertStabilizedConversationSnapshot(
@@ -1191,7 +1268,8 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
         try await assertStabilizedConversationSnapshot(
             of: view,
-            size: CGSize(width: 420, height: 768)
+            size: CGSize(width: 420, height: 768),
+            warmUpRenderer: true
         )
     }
 
@@ -1290,6 +1368,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         height: CGFloat,
         goalExpanded: Bool = false,
         usesCompactIPadDefault: Bool = false,
+        showsNavigation: Bool = false,
         goalStatus: ThreadGoalStatus = .active,
         sessionStatus: String = "running"
     ) async -> some View {
@@ -1375,7 +1454,16 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         composerDefaults.removePersistentDomain(forName: composerDefaultsSuite)
         composerDefaults.set(true, forKey: "composer.shortcuts.expanded")
 
-        return ConversationView(initialGoalStatusExpanded: goalExpanded)
+        let detail = ConversationView(initialGoalStatusExpanded: goalExpanded)
+        return Group {
+            if showsNavigation {
+                NavigationStack {
+                    detail.navigationTitle(project.name).navigationBarTitleDisplayMode(.inline)
+                }
+            } else {
+                detail
+            }
+        }
             .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
             .environmentObject(sessionStore)
             .environmentObject(conversationStore)
@@ -1511,11 +1599,11 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         .environmentObject(themeStore)
         .environment(\.colorScheme, .light)
         .background(themeStore.tokens(for: .light).background)
-        .frame(width: 390, height: 150)
+        .frame(width: 390, height: 180)
 
         assertSnapshot(
             of: view,
-            as: .image(precision: 0.98, layout: .fixed(width: 390, height: 150))
+            as: .image(precision: 0.98, layout: .fixed(width: 390, height: 180))
         )
     }
 
@@ -1628,6 +1716,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 height: scenario.height,
                 colorScheme: scenario.colorScheme,
                 prefersTable: scenario.prefersTable,
+                hasBottomTabBar: scenario.name.hasPrefix("iphone-"),
                 bottomContentMargin: scenario.bottomContentMargin,
                 dynamicTypeSize: scenario.dynamicTypeSize
             )
@@ -1794,9 +1883,18 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         .environment(\.colorScheme, .dark)
         .frame(width: 560, height: 1180)
 
+        // iOS 27 调整了系统导航标题的起始位置。两套基线均由改造前的同一视图录制，
+        // iOS 26 的 PR Gate 继续使用原图，保持相同的比对精度。
+        let baseline: String?
+        if #available(iOS 27.0, *) {
+            baseline = "ios27"
+        } else {
+            baseline = nil
+        }
         assertSnapshot(
             of: view,
-            as: .image(precision: 0.98, layout: .fixed(width: 560, height: 1180))
+            as: .image(precision: 0.98, layout: .fixed(width: 560, height: 1180)),
+            named: baseline
         )
     }
 
@@ -1813,6 +1911,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         height: CGFloat,
         colorScheme: ColorScheme,
         prefersTable: Bool,
+        hasBottomTabBar: Bool,
         bottomContentMargin: CGFloat,
         dynamicTypeSize: DynamicTypeSize
     ) -> some View {
@@ -1982,6 +2081,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         .environmentObject(sessionStore)
         .environmentObject(themeStore)
         .environmentObject(workspaceAppearanceStore)
+        .environment(\.workbenchHasBottomTabBar, hasBottomTabBar)
         .environment(\.colorScheme, colorScheme)
         .environment(\.dynamicTypeSize, dynamicTypeSize)
         .frame(width: width, height: height)
@@ -2088,7 +2188,10 @@ final class PendingApprovalCardSnapshotTests: SimplifiedChineseSnapshotTestCase 
 
         assertSnapshot(
             of: view,
-            as: .image(precision: 0.98, layout: .fixed(width: 390, height: 500))
+            as: .image(
+                precision: 0.98, layout: .fixed(width: 390, height: 500),
+                traits: UITraitCollection(userInterfaceStyle: .light)
+            )
         )
     }
 

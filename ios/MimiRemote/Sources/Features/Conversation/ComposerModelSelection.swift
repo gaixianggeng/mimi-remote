@@ -143,7 +143,7 @@ extension ComposerView {
     }
 
     /// iPhone 展开输入卡内、文字输入区上方的小药丸模型选择器；点开后以半屏 Sheet 展示。
-    /// 与顶部内嵌状态胶囊共用 28pt 视觉高度与轻透色板，同排并列时不出现高低差或实色灰块。
+    /// 与顶部内嵌状态胶囊共用 32pt 最小视觉高度与轻透色板，同排并列时不出现高低差或实色灰块。
     func phoneModelPillControl(tokens: ThemeTokens) -> some View {
         let pillShape = Capsule(style: .continuous)
         let increasedContrast = colorSchemeContrast == .increased
@@ -152,7 +152,7 @@ extension ComposerView {
         } label: {
             HStack(spacing: 5) {
                 Text(modelPickerTriggerTitle)
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .semibold))
                     .foregroundStyle(tokens.primaryText.opacity(0.86))
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -167,7 +167,7 @@ extension ComposerView {
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
-            .frame(minHeight: 28)
+            .frame(minHeight: ConversationMetrics.pillHeight)
             .background(
                 ComposerEmbeddedPillPalette.fill(
                     tokens: tokens,
@@ -186,7 +186,8 @@ extension ComposerView {
                     lineWidth: 0.5
                 )
             }
-            .contentShape(pillShape)
+            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
+            .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text("ui.switch_model_and_inference_strength"))
@@ -223,7 +224,7 @@ extension ComposerView {
             .foregroundStyle(tokens.secondaryText)
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
-            .frame(minHeight: 28)
+            .frame(minHeight: ConversationMetrics.pillHeight)
             .background(
                 ComposerEmbeddedPillPalette.fill(
                     tokens: tokens,
@@ -242,7 +243,8 @@ extension ComposerView {
                     lineWidth: 0.5
                 )
             }
-            .contentShape(pillShape)
+            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
+            .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text("ui.model"))

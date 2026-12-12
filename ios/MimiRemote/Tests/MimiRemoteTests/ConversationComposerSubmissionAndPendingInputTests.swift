@@ -208,6 +208,15 @@ extension ConversationDataFlowTests {
         )
     }
 
+    func testPhoneComposerKeepsMinimumHeightAndExpandsForWarnings() {
+        XCTAssertEqual(PhoneComposerPresentation.collapsedHeight(lineHeight: 22), 56)
+        XCTAssertGreaterThan(PhoneComposerPresentation.collapsedHeight(lineHeight: 48), 56)
+        XCTAssertFalse(PhoneComposerPresentation.showsSingleLine(
+            keyboardVisible: false, isEditing: false, isComposing: false,
+            draft: ComposerState(), requiresAttention: true
+        ))
+    }
+
     func testPhoneComposerShowsSingleLineOnlyWhenIdleAndKeyboardIsHidden() {
         let draft = ComposerState()
         XCTAssertTrue(PhoneComposerPresentation.showsSingleLine(
@@ -398,6 +407,68 @@ extension ConversationDataFlowTests {
             ),
             .collapsedToSheetSummary
         )
+    }
+
+    func testPhoneComposerKeepsEditorDraftAndSelectionWhileChangingScaleAndKeyboard() throws {
+        let suite = "PhoneComposerScale.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let session = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+
+        func root(keyboard: Bool) -> some View {
+            ComposerView(availableWidth: 374)
+                .environmentObject(session)
+                .environmentObject(theme)
+                .environment(\.phoneConversationKeyboardVisible, keyboard)
+                .environment(\.horizontalSizeClass, .compact)
+                .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
+                .defaultAppStorage(defaults)
+                .frame(width: 374, height: 360)
+        }
+        func editor(in view: UIView) -> CommandSubmitTextView? {
+            if let input = view as? CommandSubmitTextView { return input }
+            for child in view.subviews {
+                if let input = editor(in: child) { return input }
+            }
+            return nil
+        }
+
+        theme.setFontScale(1)
+        let host = UIHostingController(rootView: root(keyboard: false))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 374, height: 360)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        host.view.frame = window.bounds
+        host.view.layoutIfNeeded()
+        let input = try XCTUnwrap(editor(in: host.view))
+        XCTAssertEqual(try XCTUnwrap(input.font).pointSize, 18, accuracy: 0.01)
+        host.rootView = root(keyboard: true)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        XCTAssertTrue(editor(in: host.view) === input)
+
+        let draft = "继续🧩修复中文草稿"
+        let selection = (draft as NSString).range(of: "修复中文")
+        input.text = draft
+        input.delegate?.textViewDidChange?(input)
+        input.selectedRange = selection
+        for (scale, keyboard) in [(1.35, true), (1.0, false)] {
+            theme.setFontScale(scale)
+            host.rootView = root(keyboard: keyboard)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            let current = try XCTUnwrap(editor(in: host.view))
+            XCTAssertTrue(current === input)
+            XCTAssertEqual(try XCTUnwrap(current.font).pointSize, 18 * CGFloat(scale), accuracy: 0.01)
+            XCTAssertEqual(current.text, draft)
+            XCTAssertEqual(current.selectedRange, selection)
+        }
     }
 
     func testCompactComposerToolbarRendersWithoutGenericMetadataStackOverflow() throws {
@@ -1416,46 +1487,45 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         )
     }
 
-    /// iPhone 收起态「正在电脑上运行」与模型锁小组件合并为单排；展开或缺失目录横幅时回落到下方。
-    func testEmbeddedStatusTrayMergesInlineAccessoryOnlyInCollapsedChipRow() {
+    func testPhoneStatusSummaryKeepsReadOnlyQuotaAndBlockedGoalVisible() {
+        let usage = CodexUsageDisplaySummary(
+            title: "Daily", primaryText: "90%", secondaryText: "Soon",
+            progress: 0.9, resetDate: nil, isNearLimit: true, isExhausted: false
+        )
+        let goal = ThreadGoal(threadID: "summary", objective: "Check input", status: .blocked)
+        let model = AnyView(Text("Model"))
+        for expanded in [false, true] {
+            let tray = makeTray(
+                sessionControlNotice: L10n.text("ui.read_only"),
+                usage: usage,
+                goal: goal,
+                inlineAccessory: model,
+                isGoalExpanded: expanded
+            )
+            XCTAssertEqual(
+                tray.phoneSummaryTitle,
+                [L10n.text("ui.read_only"), L10n.text("ui.quota"), L10n.text("ui.blocked")].joined(separator: " · ")
+            )
+            XCTAssertTrue(tray.hasExpandableDetail)
+        }
+    }
+
+    func testPhoneStatusMissingDirectoryKeepsItsOwnBannerBesideOtherNotices() {
+        let model = AnyView(Text("Model"))
+        let notice = "原工作目录已移动或删除，当前会话仅可查看历史记录。"
+        let directory = makeTray(missingDirectoryNotice: notice, inlineAccessory: model)
+        XCTAssertTrue(directory.phoneSummaryTitle.isEmpty)
+        XCTAssertFalse(directory.hasExpandableDetail)
+
         let owner = ClaudeSessionOwner(entrypoint: "claude-desktop", kind: "interactive", status: "running", pid: 4242)
-        let ownershipNotice = SessionOwnershipNotice(sessionID: "held", owner: owner, canTakeOver: true)
-        let lockPill = AnyView(
-            HStack(spacing: 4) {
-                Image(systemName: "cpu")
-                Image(systemName: "lock.fill")
-            }
-            .padding(.horizontal, 9)
-            .frame(minHeight: 28)
-        )
-
-        let collapsedMerged = makeTray(
-            ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
-            isGoalExpanded: false
-        )
-        XCTAssertTrue(collapsedMerged.mergesInlineAccessoryInCollapsedRow)
-
-        let expanded = makeTray(
-            ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
-            isGoalExpanded: true
-        )
-        XCTAssertFalse(expanded.mergesInlineAccessoryInCollapsedRow)
-
-        let missingDirOnly = makeTray(
-            missingDirectoryNotice: "原工作目录已移动或删除，当前会话仅可查看历史记录。",
-            inlineAccessory: lockPill,
-            isGoalExpanded: false
-        )
-        XCTAssertFalse(missingDirOnly.mergesInlineAccessoryInCollapsedRow)
-
-        let withoutAccessory = makeTray(
-            ownershipNotice: ownershipNotice,
-            inlineAccessory: nil,
-            isGoalExpanded: false
-        )
-        XCTAssertFalse(withoutAccessory.mergesInlineAccessoryInCollapsedRow)
+        let ownership = SessionOwnershipNotice(sessionID: "held", owner: owner, canTakeOver: true)
+        let combined = makeTray(missingDirectoryNotice: notice, ownershipNotice: ownership, inlineAccessory: model)
+        XCTAssertEqual(combined.phoneSummaryTitle, ownership.title)
+        XCTAssertTrue(combined.hasExpandableDetail)
+        let size = UIHostingController(rootView: combined.environmentObject(ThemeStore()))
+            .sizeThatFits(in: CGSize(width: 320, height: 240))
+        XCTAssertGreaterThanOrEqual(size.height, ConversationMetrics.hitTarget + ConversationMetrics.pillHeight)
+        XCTAssertLessThanOrEqual(size.width, 320)
     }
 
     /// 实测内嵌状态条合并模型锁药丸后的单排高度，避免退回两排堆叠拉高输入框。
@@ -1472,7 +1542,9 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 4)
-            .frame(minHeight: 28)
+            .frame(minHeight: ConversationMetrics.pillHeight)
+            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
+            .contentShape(Rectangle())
         )
 
         let collapsedTray = makeTray(
@@ -1489,8 +1561,8 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
 
         XCTAssertEqual(
             collapsedSize.height,
-            ComposerStatusTrayPlacement.embedded.visualHeight,
-            accuracy: 4,
+            ConversationMetrics.hitTarget,
+            accuracy: 0.5,
             "「正在电脑上运行」与模型锁同排展示后，收起态应保持单排高度"
         )
 
@@ -1509,7 +1581,7 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         XCTAssertGreaterThan(
             expandedSize.height,
             collapsedSize.height + 24,
-            "展开态应展示完整持有说明并将模型锁排在下方"
+            "展开态应在模型锁与摘要下方展示完整持有说明"
         )
     }
 

@@ -324,14 +324,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let resolvedBottomContentMargin = WorkspaceBottomContentMarginPolicy.resolvedMargin(
-            explicitMargin: bottomContentMargin,
-            hasCompactTabBar: hasCompactTabBar,
-            hasBottomTabBar: hasBottomTabBar,
-            environmentClearance: bottomChromeClearance,
-            includesFloatingActionButtonAllowance: true
-        )
-
         // 与会话页使用同一条可用宽度规则；工作区不能再按页面身份选择另一套行密度。
         // 阈值由 SessionIndexRowDensity 单独持有，并通过 `.onGeometryChange` 仅在跨阈值时更新，
         // 移除外层冗余 `GeometryReader` 避免分页容器引入额外布局通道。
@@ -339,6 +331,17 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             measuredPrefersTable: measuredPrefersTableDensity,
             hasCompactTabBar: hasCompactTabBar,
             dynamicTypeSize: dynamicTypeSize
+        )
+
+        let fabClearance = WorkspaceSessionFabMetrics.viewportInset(
+            isFloating: !hasBottomTabBar, density: rowDensity, insets: fabInsets
+        )
+        let resolvedBottomContentMargin = WorkspaceBottomContentMarginPolicy.resolvedMargin(
+            explicitMargin: bottomContentMargin,
+            hasCompactTabBar: hasCompactTabBar,
+            hasBottomTabBar: hasBottomTabBar,
+            environmentClearance: bottomChromeClearance,
+            includesFloatingActionButtonAllowance: fabClearance == 0
         )
 
         ScrollView {
@@ -368,6 +371,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         // iPhone 底部 Tab 栏按 bottomContentMargin 预留；宽屏与 iPadOS 26 顶部 Tab 仅在浮起 FAB 时让位。
         .contentMargins(.bottom, resolvedBottomContentMargin, for: .scrollContent)
         .scrollIndicators(.hidden)
+        .padding(.bottom, fabClearance)
         .background(tokens.workbenchCanvasBackground.ignoresSafeArea())
         // 底部浮起的按钮和 Tab 栏自己就是玻璃，只该虚化各自盖住的那一块；
         // 全宽的柔化边缘反而会在它们两侧糊出一条雾带。会话页用的也是同一个 helper。
@@ -693,9 +697,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             Button {
                 onOpenSession(session)
             } label: {
-                // 与会话 tab 同一种单行（#563）：标题 + 时间，宽屏 iPad 多一行摘要；需要处理或
-                // 仍在运行时，状态文字占据时间的位置。单运行时筛选时每行来源相同不重复画来源图标；
-                // 「全部」汇总视图下左侧恢复运行时品牌标记，明确每条会话归属。
+                // 单运行时筛选时隐藏重复的来源图标，「全部」视图保留每条会话的来源。
                 SessionIndexRow(
                     session: session,
                     foregroundActivity: foregroundActivity,
@@ -988,11 +990,12 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 HStack {
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(tokens.elevatedSurface)
-                        .frame(width: 210, height: 12)
+                        .frame(maxWidth: 210)
+                        .frame(height: ConversationMetrics.bodySize)
                     Spacer(minLength: 8)
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(tokens.elevatedSurface)
-                        .frame(width: 36, height: 9)
+                        .frame(width: 36, height: ConversationMetrics.metadataSize)
                 }
                 .padding(.horizontal, rowDensity.horizontalPadding)
                 .frame(minHeight: SessionIndexRow.libraryRowMinimumHeight)

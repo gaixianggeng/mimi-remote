@@ -2004,12 +2004,12 @@ final class SessionListPresentationTests: XCTestCase {
         }
 
         let compactWidth: CGFloat = 375
-        let missingHeight = try cwdMissingBadgeRowHeight(
+        let missingHeight = try libraryRowHeight(
             cwdMissing: true,
             width: compactWidth,
             dynamicTypeSize: .xxxLarge
         )
-        let presentHeight = try cwdMissingBadgeRowHeight(
+        let presentHeight = try libraryRowHeight(
             cwdMissing: false,
             width: compactWidth,
             dynamicTypeSize: .xxxLarge
@@ -2023,10 +2023,39 @@ final class SessionListPresentationTests: XCTestCase {
     }
 
     @MainActor
-    private func cwdMissingBadgeRowHeight(
+    func testLibraryRowsMoveApprovalStatusBelowLongTitleOnNarrowScreens() throws {
+        XCTAssertEqual(WorkspaceSessionRowMetrics.sectionBoundarySpacing, 20)
+        let ordinary = try libraryRowHeight(cwdMissing: false, width: 390, dynamicTypeSize: .large, source: "codex")
+        XCTAssertEqual(ordinary, 64, accuracy: 0.5)
+        XCTAssertEqual(floor(520 / ordinary), 8)
+
+        for slot in [SessionIndexRowLeadingSlot.runtimeIcon, .none] {
+            let history = try libraryRowHeight(
+                cwdMissing: false,
+                width: 300,
+                dynamicTypeSize: .xxxLarge,
+                leadingSlot: slot
+            )
+            let awaitingApproval = try libraryRowHeight(
+                cwdMissing: false,
+                width: 300,
+                dynamicTypeSize: .xxxLarge,
+                leadingSlot: slot,
+                status: .waitingForApproval
+            )
+            XCTAssertGreaterThanOrEqual(history, ordinary)
+            XCTAssertGreaterThan(awaitingApproval, history)
+        }
+    }
+
+    @MainActor
+    private func libraryRowHeight(
         cwdMissing: Bool,
         width: CGFloat,
-        dynamicTypeSize: DynamicTypeSize
+        dynamicTypeSize: DynamicTypeSize,
+        leadingSlot: SessionIndexRowLeadingSlot = .runtimeIcon,
+        status: SessionStatus = .history,
+        source: String = "agy"
     ) throws -> CGFloat {
         let suiteName = "SessionListPresentationTests.CwdMissingBadge.\(UUID().uuidString)"
         let themeDefaults = UserDefaults(suiteName: suiteName)!
@@ -2040,14 +2069,14 @@ final class SessionListPresentationTests: XCTestCase {
             project: "sample-workspace",
             dir: "/Users/me/worktrees/sample-workspace/feature-one",
             title: "Round 2 fixes for sample request review entry",
-            status: SessionStatus.history.rawValue,
-            source: "agy",
-            runtimeProvider: "agy",
+            status: status.rawValue,
+            source: source,
+            runtimeProvider: source,
             resumeID: nil,
             createdAt: timestamp,
             updatedAt: timestamp,
             recencyAt: timestamp,
-            sessionOrigin: "cli",
+            sessionOrigin: source == "agy" ? "cli" : nil,
             cwdMissing: cwdMissing
         )
 
@@ -2060,7 +2089,7 @@ final class SessionListPresentationTests: XCTestCase {
             reminder: nil,
             isObserving: false,
             density: .compact,
-            leadingSlot: .runtimeIcon,
+            leadingSlot: leadingSlot,
             currentDate: { timestamp }
         )
         .environmentObject(themeStore)
@@ -2073,6 +2102,7 @@ final class SessionListPresentationTests: XCTestCase {
             UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
         )
         let host = UIHostingController(rootView: row)
+        host.safeAreaRegions = []
         host.overrideUserInterfaceStyle = .light
         let window = UIWindow(windowScene: windowScene)
         window.frame = CGRect(x: 0, y: 0, width: width, height: 600)

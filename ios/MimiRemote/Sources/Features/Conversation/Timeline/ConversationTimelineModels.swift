@@ -42,6 +42,24 @@ enum ConversationTimelineItem: Identifiable, Equatable {
         }
     }
 
+    private var turnID: TurnID? {
+        switch self {
+        case .message(let message), .activity(let message), .processMessage(let message): message.turnID
+        case .processGroup(let group): group.turnID
+        case .fileChanges: nil
+        }
+    }
+
+    func startsNewTurn(after previous: Self) -> Bool {
+        if let turnID, !turnID.isEmpty, let previousID = previous.turnID, !previousID.isEmpty {
+            return turnID != previousID
+        }
+        // 旧记录或本地发送中的消息可能没有轮次 ID。引导、插入和问答仍属于当前轮。
+        guard case .message(let message) = self else { return false }
+        return message.role == .user && message.kind == .message
+            && message.userDelivery != .guided && message.userDelivery != .injected
+    }
+
     var isProcessStep: Bool {
         switch self {
         case .processMessage, .activity: true

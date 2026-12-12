@@ -6,16 +6,10 @@ import SwiftUI
 /// 也没有任何调用点显式传入，留着只会让人以为侧栏复用了这个组件（侧栏有自己的
 /// `ProjectSidebarView.SessionRow`）。
 ///
-/// 两档共用字号和基础轨道。工作区总览另外压低视觉密度，但命中高度仍超过 44pt。
+/// 两档共用字号与最小行高。
 enum SessionIndexRowDensity: Equatable {
     case compact
     case table
-
-    /// 行高。两行内容加上下留白后仍要留出呼吸量——过去 60/44 的行高把两行文字压在
-    /// 一起，配合逐行分隔线读成一张表格；列表需要的是可扫读的条目，不是表格。
-    ///
-    /// 工作区行与带摘要的 iPad 会话行保持 68pt；手机会话行另收敛到 52pt。
-    var minimumHeight: CGFloat { 68 }
 
     var horizontalPadding: CGFloat {
         switch self {
@@ -26,10 +20,6 @@ enum SessionIndexRowDensity: Equatable {
 
     /// 标题与元数据行之间的间距。比行与行之间的留白小得多，两行才会读成一个整体。
     var contentSpacing: CGFloat { 4 }
-
-    // 字号不属于密度档位：密度只回答"这么宽能不能排下一条固定的身份列"，正文多大与屏幕
-    // 宽窄无关。会话行与设置行、侧栏共用同一套字号（#563），见 `SessionIndexRow` 的
-    // `titlePointSize` 等 `@ScaledMetric`。
 
     /// 前导槽。宽度恒定预留，标题因此在所有行上落在同一条竖线上。
     ///
@@ -508,8 +498,8 @@ struct SessionIndexRowButtonStyle: ButtonStyle {
 /// 会话库与工作区共用同一种会话行：来源图标 + 标题 + 时间（宽屏 iPad 多一行摘要）。
 /// 同一个对象在两页里长得不一样，是四个 Tab 读起来像两个系统的原因之一（#563）。
 struct SessionIndexRow: View {
-    /// 会话库单行的最小高度；工作区骨架屏按同一高度占位，加载前后行距不跳。
-    static let libraryRowMinimumHeight: CGFloat = 52
+    /// 会话列表、工作区与加载骨架共用下限，换行或放大字号时允许增高。
+    static let libraryRowMinimumHeight = ConversationMetrics.libraryRowHeight
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -517,12 +507,10 @@ struct SessionIndexRow: View {
     @Environment(\.calendar) private var environmentCalendar
     @Environment(\.locale) private var environmentLocale
     @Environment(\.timeZone) private var environmentTimeZone
-    /// 行内文字与设置行走同一条字号通路：先跟随系统字号（Dynamic Type），再叠应用内比例。
-    /// 档位与设置页一致——标题 body 17、摘要 subheadline 15、时间与状态 footnote 13；
-    /// 只放大分组标题而不放大行文字时，辅助功能字号下层级会倒过来（#563）。
-    @ScaledMetric(relativeTo: .body) private var titlePointSize: CGFloat = 17
+    /// 先跟随系统 Dynamic Type，再由 ThemeStore 叠加应用内比例。
+    @ScaledMetric(relativeTo: .body) private var titlePointSize = ConversationMetrics.bodySize
     @ScaledMetric(relativeTo: .subheadline) private var previewPointSize: CGFloat = 15
-    @ScaledMetric(relativeTo: .footnote) private var metadataPointSize: CGFloat = 13
+    @ScaledMetric(relativeTo: .footnote) private var metadataPointSize = ConversationMetrics.metadataSize
     @ScaledMetric(relativeTo: .footnote) private var statusIconPointSize: CGFloat = 9
 
     let session: AgentSession
@@ -654,19 +642,7 @@ struct SessionIndexRow: View {
             leadingGutter(tokens: tokens)
 
             VStack(alignment: .leading, spacing: density.contentSpacing) {
-                if session.cwdMissing == true {
-                    // 英文完整徽标较长：放得下就跟标题同一行，放不下就换到下一行完整显示，
-                    // 避免截断把 “read-only” 藏掉，也不把标题挤没。
-                    ViewThatFits(in: .horizontal) {
-                        titleLine(tokens: tokens, showsCwdMissingBadge: true)
-                        VStack(alignment: .leading, spacing: density.contentSpacing) {
-                            titleLine(tokens: tokens, showsCwdMissingBadge: false)
-                            cwdMissingBadge(tokens: tokens, allowsWrapping: true)
-                        }
-                    }
-                } else {
-                    titleLine(tokens: tokens, showsCwdMissingBadge: false)
-                }
+                titleBlock(tokens: tokens)
                 if !isSessionLibrary || showsSessionPreview || !librarySupportingText.isEmpty || showsProjectRail {
                     metadataLine(tokens: tokens)
                 }
@@ -677,8 +653,8 @@ struct SessionIndexRow: View {
             }
         }
         .padding(.horizontal, density.horizontalPadding)
-        .padding(.vertical, isSessionLibrary && !showsSessionPreview ? 4 : 8)
-        .frame(maxWidth: .infinity, minHeight: rowMinimumHeight, alignment: .leading)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: showsSessionPreview ? 68 : Self.libraryRowMinimumHeight, alignment: .leading)
         .background {
             if isSelected && drawsSelectionBackground {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -689,7 +665,38 @@ struct SessionIndexRow: View {
         // 两者叠在一起会读成"状态变了"；选中只留背景填充。
     }
 
-    private func titleLine(tokens: ThemeTokens, showsCwdMissingBadge: Bool) -> some View {
+    @ViewBuilder
+    private func titleBlock(tokens: ThemeTokens) -> some View {
+        let hasBadge = session.cwdMissing == true
+        let canMoveMetadata = isSessionLibrary && (
+            shouldShowStatusLabel || isArchived || reminder != nil || isObserving || dynamicTypeSize.isAccessibilitySize
+        )
+        if hasBadge || canMoveMetadata {
+            // 用标题和状态的实际宽度判断，父行展开按钮和子行缩进都会改变可用空间。
+            ViewThatFits(in: .horizontal) {
+                titleLine(tokens: tokens, showsCwdMissingBadge: hasBadge)
+                VStack(alignment: .leading, spacing: density.contentSpacing) {
+                    titleLine(tokens: tokens, showsCwdMissingBadge: false, showsMetadata: !canMoveMetadata)
+                    if canMoveMetadata {
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            trailingMetadata(tokens: tokens)
+                        }
+                    }
+                    if hasBadge {
+                        cwdMissingBadge(tokens: tokens, allowsWrapping: true)
+                    }
+                }
+            }
+        } else {
+            titleLine(tokens: tokens, showsCwdMissingBadge: false)
+        }
+    }
+
+    private func titleLine(
+        tokens: ThemeTokens,
+        showsCwdMissingBadge: Bool,
+        showsMetadata: Bool = true
+    ) -> some View {
         HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .firstTextBaseline, spacing: 7) {
             if isPinned && !isSessionLibrary {
                 SessionPinnedBadge(compact: true)
@@ -720,18 +727,21 @@ struct SessionIndexRow: View {
                     .layoutPriority(2)
             }
 
-            if isSessionLibrary {
-                // 单行里没有第二行可放状态：需要处理或仍在运行时，状态文字占据时间的位置；
-                // 提醒、只看等标记跟在它前面。普通历史行照常显示时间。
-                stableStateIcons(tokens: tokens)
-                if shouldShowStatusLabel {
-                    animatedStatusLabel(tokens: tokens)
-                } else {
-                    timestamp(tokens: tokens)
-                }
-            } else {
-                timestamp(tokens: tokens)
+            if showsMetadata {
+                trailingMetadata(tokens: tokens)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func trailingMetadata(tokens: ThemeTokens) -> some View {
+        if isSessionLibrary {
+            stableStateIcons(tokens: tokens)
+        }
+        if isSessionLibrary && shouldShowStatusLabel {
+            animatedStatusLabel(tokens: tokens)
+        } else {
+            timestamp(tokens: tokens)
         }
     }
 
@@ -741,7 +751,7 @@ struct SessionIndexRow: View {
             .font(themeStore.uiFont(.caption2, weight: .medium))
             .foregroundStyle(tokens.warning)
             .multilineTextAlignment(.leading)
-            .fixedSize(horizontal: !allowsWrapping, vertical: false)
+            .fixedSize(horizontal: !allowsWrapping, vertical: allowsWrapping)
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(tokens.warning.opacity(0.12), in: Capsule())
@@ -776,7 +786,7 @@ struct SessionIndexRow: View {
                 Spacer(minLength: 12)
                 Text(projectIdentity)
                     .font(themeStore.uiFont(size: metadataPointSize, weight: .medium))
-                    .foregroundStyle(tokens.tertiaryText)
+                    .foregroundStyle(tokens.conversationTertiaryText)
                     .lineLimit(1)
                     .truncationMode(.head)
                     .frame(width: density.identityColumnWidth, alignment: .trailing)
@@ -790,7 +800,7 @@ struct SessionIndexRow: View {
     private func libraryPreviewText(tokens: ThemeTokens) -> some View {
         Text(librarySupportingText)
             .font(themeStore.uiFont(size: previewPointSize))
-            .foregroundStyle(tokens.secondaryText)
+            .foregroundStyle(tokens.conversationSecondaryText)
             .lineLimit(
                 dynamicTypeSize.isAccessibilitySize ? nil : (searchSnippet?.isEmpty == false ? 2 : 1)
             )
@@ -824,7 +834,7 @@ struct SessionIndexRow: View {
             if !preview.isEmpty {
                 Text(preview)
                     .font(themeStore.uiFont(size: previewPointSize))
-                    .foregroundStyle(tokens.secondaryText)
+                    .foregroundStyle(tokens.conversationSecondaryText)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                     // 标准省略号而不是渐隐蒙版：蒙版过去无条件施加，没溢出的短摘要
                     // 末尾也被洗淡，而且没截断时用户失去"还有更多"的提示。
@@ -859,12 +869,12 @@ struct SessionIndexRow: View {
         HStack(spacing: 5) {
             if let branch {
                 SessionBranchIcon(size: density == .table ? 11 : 10)
-                    .foregroundStyle(tokens.tertiaryText)
+                    .foregroundStyle(tokens.conversationTertiaryText)
                     .accessibilityHidden(true)
 
                 Text(branch)
                     .font(themeStore.uiFont(size: metadataPointSize))
-                    .foregroundStyle(tokens.tertiaryText)
+                    .foregroundStyle(tokens.conversationTertiaryText)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                     // 头部截断而不是中间截断。`codex/` `feature/` 这类命名空间前缀在
                     // 一页里恒定、零信息量，中间截断恰好把唯一有区分度的尾段吃掉。
@@ -878,7 +888,7 @@ struct SessionIndexRow: View {
                             weight: identityFallback == .project ? .medium : .regular
                         )
                     )
-                    .foregroundStyle(tokens.tertiaryText)
+                    .foregroundStyle(tokens.conversationTertiaryText)
                     .lineLimit(dynamicTypeSize.isAccessibilitySize ? 2 : 1)
                     .truncationMode(identityFallback == .project ? .head : .tail)
             }
@@ -920,7 +930,7 @@ struct SessionIndexRow: View {
                 } else {
                     Image(systemName: "cpu")
                         .font(.system(size: SessionIndexRowDensity.runtimeIconSize, weight: .medium))
-                        .foregroundStyle(tokens.secondaryText)
+                        .foregroundStyle(tokens.conversationSecondaryText)
                         .accessibilityHidden(true)
                 }
             }
@@ -944,7 +954,7 @@ struct SessionIndexRow: View {
         if isArchived {
             Image(systemName: "archivebox.fill")
                 .font(themeStore.uiFont(size: statusIconPointSize, weight: .semibold))
-                .foregroundStyle(tokens.tertiaryText)
+                .foregroundStyle(tokens.conversationTertiaryText)
                 .accessibilityLabel(L10n.text("ui.archived"))
         }
         if reminder != nil {
@@ -956,7 +966,7 @@ struct SessionIndexRow: View {
         if isObserving {
             Image(systemName: "eye")
                 .font(themeStore.uiFont(size: statusIconPointSize, weight: .semibold))
-                .foregroundStyle(tokens.tertiaryText)
+                .foregroundStyle(tokens.conversationTertiaryText)
                 .accessibilityLabel(L10n.text("ui.just_observe"))
         }
     }
@@ -968,7 +978,7 @@ struct SessionIndexRow: View {
     ) -> some View {
         Text(text)
             .font(themeStore.uiFont(size: metadataPointSize))
-            .foregroundStyle(tokens.secondaryText)
+            .foregroundStyle(tokens.conversationSecondaryText)
             .lineLimit(
                 Self.compactSupplementaryPreviewLineLimit(
                     hasSearchSnippet: hasSearchSnippet,
@@ -1000,8 +1010,8 @@ struct SessionIndexRow: View {
         Text(status.title)
             .font(themeStore.uiFont(size: metadataPointSize, weight: .semibold))
             .foregroundStyle(Self.statusColor(for: status, tokens: tokens))
-            .lineLimit(1)
-            .fixedSize(horizontal: true, vertical: false)
+            .lineLimit(isSessionLibrary ? nil : 1)
+            .fixedSize(horizontal: !isSessionLibrary, vertical: isSessionLibrary)
             .accessibilityLabel(status.title)
     }
 
@@ -1010,10 +1020,10 @@ struct SessionIndexRow: View {
         if !timestampText.isEmpty {
             Text(timestampText)
                 .font(themeStore.uiFont(size: metadataPointSize))
-                .foregroundStyle(tokens.tertiaryText)
+                .foregroundStyle(tokens.conversationTertiaryText)
                 .monospacedDigit()
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: dynamicTypeSize.isAccessibilitySize)
         }
     }
 
@@ -1021,14 +1031,9 @@ struct SessionIndexRow: View {
         SessionListPresentation.titleDisplayText(for: session)
     }
 
-    /// 会话 tab 与工作区共用的单行布局（有无来源标记都算）。
+    /// 会话 tab 与工作区共用的布局（有无来源标记都算）。
     private var isSessionLibrary: Bool {
         leadingSlot != .state
-    }
-
-    private var rowMinimumHeight: CGFloat {
-        if isSessionLibrary && !showsSessionPreview { return Self.libraryRowMinimumHeight }
-        return density.minimumHeight
     }
 
     private var status: AgentSessionDisplayStatus {
@@ -1053,11 +1058,13 @@ struct SessionIndexRow: View {
 
     static func statusColor(for status: AgentSessionDisplayStatus, tokens: ThemeTokens) -> Color {
         switch status.tone {
-        case .active: return tokens.secondaryText
+        case .active: return tokens.conversationSecondaryText
         case .warning: return tokens.warning
-        case .danger: return .red
+        case .danger:
+            return tokens.preset == .codex && tokens.resolvedScheme == .light
+                ? Color(red: 0.72, green: 0.13, blue: 0.12) : .red
         case .neutral where status.staysVisibleInList: return tokens.primaryText
-        case .complete, .neutral: return tokens.tertiaryText
+        case .complete, .neutral: return tokens.conversationTertiaryText
         }
     }
 

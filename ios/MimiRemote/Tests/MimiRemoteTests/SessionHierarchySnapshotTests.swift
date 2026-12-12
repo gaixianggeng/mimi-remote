@@ -70,7 +70,7 @@ final class SessionHierarchySnapshotTests: SimplifiedChineseSnapshotTestCase {
             Spacer(minLength: 0)
         }
         .padding(.vertical, 12)
-        .frame(width: width, height: dynamicTypeSize.isAccessibilitySize ? 560 : 240)
+        .frame(width: width, height: dynamicTypeSize.isAccessibilitySize ? 660 : (collapsed ? 240 : 300))
         .background(tokens.background)
         .environmentObject(theme)
         .environment(\.colorScheme, colorScheme)

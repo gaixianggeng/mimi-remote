@@ -225,11 +225,11 @@ enum WorkspaceSessionPresentation {
     }
 }
 
-/// 工作区只保留自己的分组节奏；会话行几何直接使用 `SessionIndexRowDensity`。
+/// 工作区与会话列表共用分组间距，保留工作区标题下方的留白。
 enum WorkspaceSessionRowMetrics {
     /// 小节标题与上一段最后一行之间的留白。它必须明显大于行内间距，
     /// 因为扁平列表里分组边界完全由这段留白表达，没有卡片边缘可依。
-    static let sectionBoundarySpacing: CGFloat = 18
+    static let sectionBoundarySpacing = ConversationMetrics.sectionSpacing
     /// 小节标题到它所辖第一行之间的留白，明显小于 `sectionBoundarySpacing`，
     /// 标题才会被读成"属于下面这段"而不是浮在两段中间。
     static let sectionHeaderBottomSpacing: CGFloat = 6
@@ -251,6 +251,12 @@ enum WorkspaceSessionFabMetrics {
     /// 列表底部要额外让出的高度，保证最后一行能滚到浮起按钮**之上**被读到，
     /// 而不是永远压在按钮底下。柔化边缘只负责让它淡出，让不让得开是另一回事。
     static var contentBottomAllowance: CGFloat { diameter + edgeInset * 2 }
+
+    /// 分屏窄列和辅助字号下把按钮放在滚动视口之外，避免遮盖状态和摘要。
+    static func viewportInset(isFloating: Bool, density: SessionIndexRowDensity, insets: EdgeInsets) -> CGFloat {
+        guard isFloating, density == .compact else { return 0 }
+        return max(0, diameter + insets.bottom + 8)
+    }
 }
 
 extension EnvironmentValues {

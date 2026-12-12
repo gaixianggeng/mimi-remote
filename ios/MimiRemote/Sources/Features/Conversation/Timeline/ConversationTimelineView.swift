@@ -75,6 +75,7 @@ struct ConversationTimelineView: View {
             isActive: isDetailActive
         )
         let timelineItems = timelineSnapshot.rows
+        let indexedItems = timelineItems.indices.lazy.map { (index: $0, item: timelineItems[$0]) }
         let timestampSeparators = timelineSnapshot.timestampSeparators
         let timelineListIdentity = ConversationTimelineListIdentity(
             scope: renderedScope,
@@ -173,14 +174,16 @@ struct ConversationTimelineView: View {
                                     .listRowInsets(layout.messageRowInsets)
                                     .listRowBackground(Color.clear)
                             }
-                            ForEach(timelineItems) { item in
+                            ForEach(indexedItems, id: \.item.id) { index, item in
+                                let timestamp = timestampSeparators[item.id]
                                 timelineListRow(
                                     item,
+                                    insets: layout.timelineRowInsets(at: index, in: timelineItems, hasTimestamp: timestamp != nil),
                                     provider: rowContext.provider,
                                     activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
                                     crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
                                     skills: rowContext.skills,
-                                    timestampSeparator: timestampSeparators[item.id],
+                                    timestampSeparator: timestamp,
                                     tokens: tokens
                                 )
                             }
@@ -231,7 +234,7 @@ struct ConversationTimelineView: View {
                 }
                 .listStyle(.plain)
                 // 过程步骤按自身高度紧凑排列；其余行各自用系统原值兜底（见
-                // systemMinimumRowContentHeight），间距与改动前一致。
+                // systemMinimumRowContentHeight）。
                 .environment(\.defaultMinListRowHeight, 0)
                 // 支持该语义的系统会在 List 首次提交前计算底部 offset；其余系统由下方
                 // 的稳定遮罩兜住首次布局，不能让尚未贴底的正文成为可读画面。
@@ -328,6 +331,7 @@ struct ConversationTimelineView: View {
     @ViewBuilder
     private func timelineListRow(
         _ item: ConversationTimelineItem,
+        insets: EdgeInsets,
         provider: ConversationTimelineProvider,
         activeUserDeliveryMessageID: UUID?,
         crossSessionOriginMessageID: UUID?,
@@ -337,14 +341,12 @@ struct ConversationTimelineView: View {
     ) -> some View {
         Group {
             if let timestampSeparator {
-                VStack(spacing: 12) {
+                VStack(spacing: ConversationMetrics.turnSpacing / 2) {
                     Text(timestampSeparator)
-                        .font(themeStore.uiFont(.caption2, weight: .medium))
-                        .foregroundStyle(tokens.tertiaryText)
+                        .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
+                        .foregroundStyle(tokens.conversationTertiaryText)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
-                        .padding(.top, 4)
-                        .padding(.bottom, 2)
                         .accessibilityIdentifier("conversation.timeline.timestampSeparator")
                     timelineRow(
                         item,
@@ -372,11 +374,11 @@ struct ConversationTimelineView: View {
             action: anchorFrameRecorder(),
             bindView: anchorViewBinder()
         ))
-        .frame(minHeight: item.isActivityStep ? 0 : systemMinimumRowContentHeight(insets: layout.messageRowInsets))
+        .frame(minHeight: item.isActivityStep ? 0 : systemMinimumRowContentHeight(insets: insets))
         .id(item.id)
         // List 行属性必须位于自定义 modifier 外层，否则 SwiftUI 会恢复默认分隔线和 inset。
         .listRowSeparator(.hidden)
-        .listRowInsets(item.isActivityStep ? layout.processStepRowInsets : layout.messageRowInsets)
+        .listRowInsets(insets)
         .listRowBackground(Color.clear)
     }
 

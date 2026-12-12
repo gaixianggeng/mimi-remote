@@ -1,9 +1,31 @@
 import SwiftUI
 
+/// 未缩放的排版基准。字体按渲染路径交给 ThemeStore 或 MarkdownStyle 缩放一次。
+enum ConversationMetrics {
+    static let bodySize: CGFloat = 18
+    static let commentarySize: CGFloat = 16
+    static let metadataSize: CGFloat = 14
+
+    static let libraryRowHeight: CGFloat = 64
+    static let sectionSpacing: CGFloat = 20
+    static let phoneInset: CGFloat = 20
+    static let textLineSpacing: CGFloat = 6
+    static let paragraphSpacing: CGFloat = 16
+    static let turnSpacing: CGFloat = 24
+    static let bubbleHorizontalPadding: CGFloat = 16
+    static let bubbleVerticalPadding: CGFloat = 12
+
+    static let collapsedComposerHeight: CGFloat = 56
+    static let composerSpacing: CGFloat = 8
+    static let pillHeight: CGFloat = 32
+    static let hitTarget: CGFloat = 44
+}
+
 struct ConversationLayout: Equatable {
     let horizontalInset: CGFloat
     let composerHorizontalInset: CGFloat
     let messageSideSpacer: CGFloat
+    let assistantSideSpacer: CGFloat
     let composerAvailableWidth: CGFloat
     let composerMaxWidth: CGFloat
     let composerTopPadding: CGFloat
@@ -15,7 +37,37 @@ struct ConversationLayout: Equatable {
     let emptyStateMaxWidth: CGFloat
 
     var messageRowInsets: EdgeInsets {
-        EdgeInsets(top: 10, leading: horizontalInset, bottom: 10, trailing: horizontalInset)
+        let halfGap = ConversationMetrics.paragraphSpacing / 2
+        return EdgeInsets(top: halfGap, leading: horizontalInset, bottom: halfGap, trailing: horizontalInset)
+    }
+
+    func timelineRowInsets(
+        at index: Int,
+        in rows: [ConversationTimelineItem],
+        hasTimestamp: Bool
+    ) -> EdgeInsets {
+        let item = rows[index]
+        guard !item.isActivityStep else { return processStepRowInsets }
+        var insets = messageRowInsets
+        guard index > 0 else { return insets }
+        let previous = rows[index - 1]
+        let previousBottom = previous.isActivityStep ? processStepRowInsets.bottom : messageRowInsets.bottom
+        if hasTimestamp {
+            // 时间分隔上下平分轮次间距，分隔下方的一半由 VStack 提供。
+            insets.top = ConversationMetrics.turnSpacing / 2 - previousBottom
+        } else {
+            // 文件入口跟随所属回合，不为布局改变投影模型或行 ID。
+            let priorTurn: ConversationTimelineItem
+            if case .fileChanges = previous, index >= 2 {
+                priorTurn = rows[index - 2]
+            } else {
+                priorTurn = previous
+            }
+            if item.startsNewTurn(after: priorTurn) {
+                insets.top = ConversationMetrics.turnSpacing - previousBottom
+            }
+        }
+        return insets
     }
 
     /// 展开后的过程步骤连成一张紧凑列表：不叠加消息级间距，行距由步骤行自身决定。
@@ -71,11 +123,15 @@ struct ConversationLayout: Equatable {
         let isTightPadWidth = visibleContainerWidth < 820
 
         // 与会话库 20pt 的卡片轨道接近，同时给 320/344pt 极窄屏保留必要内容宽度。
-        horizontalInset = isCompactWidth ? (isVeryCompactWidth ? 12 : 16) : (isTightPadWidth ? 16 : 24)
+        horizontalInset = isCompactWidth
+            ? (isVeryCompactWidth ? 12 : ConversationMetrics.phoneInset)
+            : (isTightPadWidth ? 16 : 24)
         // iPhone 的 Composer 是底部功能层，不应被正文轨道的页边距继续收窄。
         // 只放宽输入卡，不改变消息行长和左右身份感。
         composerHorizontalInset = isCompactWidth ? (isVeryCompactWidth ? 6 : 8) : horizontalInset
         messageSideSpacer = isCompactWidth ? 12 : (isTightPadWidth ? 24 : 56)
+        // 常规手机上文档用满两侧页边距之间的宽度，用户气泡仍保留左侧缩进。
+        assistantSideSpacer = isCompactWidth && !isVeryCompactWidth ? 0 : messageSideSpacer
         composerAvailableWidth = max(240, visibleContainerWidth - composerHorizontalInset * 2)
         // iPhone 横屏仍然是 compact size class，但不应该把输入卡拉满整条长边。
         // 居中的宽度上限同时缩短正文行长，并给系统返回手势留出清晰的边缘空间。
@@ -91,7 +147,8 @@ struct ConversationLayout: Equatable {
         let rowAvailableWidth = max(240, visibleContainerWidth - horizontalInset * 2 - messageSideSpacer)
         userBubbleMaxWidth = min(isCompactWidth ? 420 : 560, rowAvailableWidth)
         let assistantWidthCap: CGFloat = isWideCompact ? 660 : (isCompactWidth ? 520 : (isTightPadWidth ? 700 : 760))
-        assistantBubbleMaxWidth = min(assistantWidthCap, rowAvailableWidth)
+        let assistantWidth = max(240, visibleContainerWidth - horizontalInset * 2 - assistantSideSpacer)
+        assistantBubbleMaxWidth = min(assistantWidthCap, assistantWidth)
         systemMaxWidth = min(520, max(240, visibleContainerWidth - horizontalInset * 2))
         runtimeCardMaxWidth = min(560, max(260, visibleContainerWidth - horizontalInset * 2))
         emptyStateMaxWidth = min(420, max(260, visibleContainerWidth - horizontalInset * 2))

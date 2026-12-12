@@ -40,7 +40,7 @@ struct ConversationProcessGroupRow: View, Equatable {
         let tokens = themeStore.tokens(for: colorScheme)
         return HStack(spacing: 8) {
             Text(text)
-                .font(themeStore.uiFont(size: 14, weight: .medium))
+                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
                 .lineLimit(1)
             if group.failedCount > 0 {
                 Text(L10n.plural("ui.items_unsuccessful_count", count: group.failedCount))
@@ -54,7 +54,7 @@ struct ConversationProcessGroupRow: View, Equatable {
             }
             Spacer(minLength: 0)
         }
-        .foregroundStyle(warning ? tokens.warning : tokens.secondaryText)
+        .foregroundStyle(warning ? tokens.warning : tokens.conversationSecondaryText)
         .frame(minHeight: 44)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
@@ -66,7 +66,7 @@ struct ConversationActivityRow: View, Equatable {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @ScaledMetric(relativeTo: .body) private var activityTitleSize: CGFloat = 14
+    @ScaledMetric(relativeTo: .body) private var activityTitleSize: CGFloat = ConversationMetrics.metadataSize
     @ScaledMetric(relativeTo: .footnote) private var activityDetailSize: CGFloat = 12
     @ScaledMetric(relativeTo: .caption) private var activityMarkerSize: CGFloat = 11
     @State private var historyOutputPreviewURL: URL?

@@ -86,8 +86,8 @@ struct ConversationMessageContent: View {
                 // 纯文本用户消息只把正文放进气泡；时间单独落在下方，避免正文右下角
                 // 被时间占位挤出不必要的空白。context menu 仍锚定真实气泡边界。
                 .foregroundStyle(foreground)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
+                .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
                 .background(background, in: shape)
                 .contentShape(.interaction, shape)
                 .contentShape(.contextMenuPreview, shape)
@@ -125,8 +125,8 @@ struct ConversationMessageContent: View {
                 renderContent
             }
             .foregroundStyle(foreground)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
+            .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
             .background(background, in: shape)
             .contentShape(.interaction, shape)
             .contentShape(.contextMenuPreview, shape)
@@ -179,8 +179,8 @@ struct ConversationMessageContent: View {
         let shape = RoundedRectangle(cornerRadius: 18, style: .continuous)
         return contentWithTimestamp
             .foregroundStyle(foreground)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.horizontal, message.role == .user ? ConversationMetrics.bubbleHorizontalPadding : 14)
+            .padding(.vertical, message.role == .user ? ConversationMetrics.bubbleVerticalPadding : 10)
             .background(background, in: shape)
             .overlay {
                 shape.strokeBorder(message.role == .user ? .clear : bubbleBorder, lineWidth: 1)
@@ -188,9 +188,8 @@ struct ConversationMessageContent: View {
     }
 
     private var contentWithTimestamp: some View {
-        ZStack(alignment: .bottomTrailing) {
+        VStack(alignment: .trailing, spacing: 3) {
             renderContent
-                .padding(.bottom, 16)
             MessageTimestampCaption(text: message.timestampCaptionText, isFallback: message.isTimestampFallback, foreground: timestampForeground)
         }
     }
@@ -266,8 +265,8 @@ struct ConversationMessageContent: View {
             if !text.isEmpty {
                 userTextContent(text, plan: plan, style: style, context: context)
                     .fixedSize(horizontal: false, vertical: true)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                    .padding(.horizontal, ConversationMetrics.bubbleHorizontalPadding)
+                    .padding(.vertical, ConversationMetrics.bubbleVerticalPadding)
                     .background(tokens.userBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
 

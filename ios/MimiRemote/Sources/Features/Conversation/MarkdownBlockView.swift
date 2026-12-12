@@ -9,11 +9,9 @@ struct MarkdownBlockView: View {
     var blockPath: [Int] = []
 
     private enum ListMetrics {
-        // 缩短 marker 占位和 marker 到正文的间距，减少多层列表的 leading；
-        // 有序列表和 task list 保留原有 marker 宽度，避免多位序号或复选框被挤压。
+        // 有序列表另按最大序号测量宽度，与可选正文共用悬挂缩进。
         static let markerContentSpacing: CGFloat = 6
         static let bulletMarkerWidth: CGFloat = 16
-        static let orderedMarkerWidth: CGFloat = 30
         static let taskMarkerWidth: CGFloat = 20
     }
 
@@ -41,15 +39,20 @@ struct MarkdownBlockView: View {
                 }
             }
         case let .orderedList(start, items, tight):
+            // 序号使用等宽数字，最长的末项即可决定整列宽度。
+            let last = start + max(0, items.count - 1)
+            let markerWidth = textStyle.resolvedListMarkerWidth(markers: ["\(last)."], ordered: true)
+                - ListMetrics.markerContentSpacing
             listStack(items: items, tight: tight) { index, item in
                 if let checked = item.checkbox {
-                    taskCheckbox(checked, width: ListMetrics.orderedMarkerWidth)
+                    taskCheckbox(checked, width: markerWidth)
                 } else {
                     Text("\(start + index).")
                         .font(style.bodyFont)
                         .foregroundStyle(style.secondaryColor)
                         .monospacedDigit()
-                        .frame(width: ListMetrics.orderedMarkerWidth, alignment: .trailing)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: markerWidth, alignment: .trailing)
                 }
             }
         case let .taskList(items):
@@ -128,7 +131,7 @@ struct MarkdownBlockView: View {
         tight: Bool,
         @ViewBuilder marker: @escaping (Int, MarkdownListItem) -> Marker
     ) -> some View {
-        VStack(alignment: .leading, spacing: tight ? 4 : 8) {
+        VStack(alignment: .leading, spacing: tight ? style.textLineSpacing : style.blockSpacing) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 HStack(alignment: .top, spacing: ListMetrics.markerContentSpacing) {
                     marker(index, item)
@@ -148,7 +151,7 @@ struct MarkdownBlockView: View {
     }
 
     private func taskList(_ items: [MarkdownTaskListItem]) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: style.textLineSpacing) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 HStack(alignment: .top, spacing: ListMetrics.markerContentSpacing) {
                     taskCheckbox(item.checked, width: ListMetrics.taskMarkerWidth)

@@ -70,7 +70,10 @@ extension ComposerView {
                     usage: usage,
                     tint: usage.isLow ? tokens.warning : tokens.conversationSecondaryText
                 )
-                .frame(width: usesNarrowComposerLayout ? 32 : 44, height: 44)
+                .frame(
+                    width: usesNarrowComposerLayout && phoneKeyboardVisible == nil ? 32 : ConversationMetrics.hitTarget,
+                    height: ConversationMetrics.hitTarget
+                )
                 .contentShape(Rectangle())
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))

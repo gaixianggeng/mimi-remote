@@ -225,8 +225,8 @@ final class ThemeStoreTests: XCTestCase {
         assertRGB(lightInputBackground, red: 255, green: 255, blue: 255)
         assertRGB(lightConversationCanvasBackground, red: 250, green: 248, blue: 246)
         assertRGB(lightConversationPrimaryText, red: 46, green: 44, blue: 42)
-        assertRGB(lightConversationSecondaryText, red: 120, green: 119, blue: 116)
-        assertRGB(lightConversationTertiaryText, red: 155, green: 154, blue: 151)
+        assertRGB(lightConversationSecondaryText, red: 92, green: 91, blue: 88)
+        assertRGB(lightConversationTertiaryText, red: 104, green: 103, blue: 100)
         assertRGB(lightComposerControlSurface, red: 240, green: 238, blue: 237)
         assertRGB(lightComposerInactiveActionSurface, red: 236, green: 234, blue: 232)
         assertRGB(lightPlanCardBackground, red: 255, green: 255, blue: 255)
@@ -701,7 +701,12 @@ final class ThemeStoreTests: XCTestCase {
                     XCTAssertGreaterThanOrEqual(contrastRatio(foreground, background), 4.5, context)
                     XCTAssertGreaterThanOrEqual(contrastRatio(foreground, selected), 4.5, context)
                 }
-                XCTAssertEqual(SessionIndexRow.statusColor(for: historical, tokens: tokens), tokens.tertiaryText)
+                let timestamp = SessionIndexRow.statusColor(for: historical, tokens: tokens)
+                XCTAssertEqual(timestamp, tokens.conversationTertiaryText)
+                if preset == .codex && scheme == .light {
+                    XCTAssertGreaterThanOrEqual(contrastRatio(timestamp, tokens.background), 4.5)
+                    XCTAssertGreaterThanOrEqual(contrastRatio(timestamp, flatten(tokens.selectionFill, over: tokens.background)), 4.5)
+                }
             }
         }
     }
@@ -1165,7 +1170,7 @@ final class ResponsiveLayoutTests: XCTestCase {
     func testConversationLayoutFitsPhonePortraitWidth() {
         let layout = ConversationLayout(containerWidth: 390, horizontalSizeClass: .compact)
 
-        XCTAssertEqual(layout.horizontalInset, 16)
+        XCTAssertEqual(layout.horizontalInset, 20)
         XCTAssertEqual(layout.composerHorizontalInset, 8)
         XCTAssertEqual(layout.composerAvailableWidth, 374)
         XCTAssertEqual(layout.composerMaxWidth, .infinity)

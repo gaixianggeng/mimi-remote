@@ -214,7 +214,7 @@ struct ComposerView: View {
     func composerPresentedContent(tokens: ThemeTokens) -> some View {
         // 外层保持透明，由底部输入面板承担唯一主表面；面板内部依靠实色和间距分组，
         // 不再叠加玻璃材质、键帽高光或投影。
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: usesIntegratedPhoneComposer ? ConversationMetrics.composerSpacing : 10) {
             queuedTurnTray
             pendingApprovalAction
             pendingUserInputAction
@@ -235,7 +235,7 @@ struct ComposerView: View {
             composerInputRow(tokens: tokens)
         }
         // 零尺寸键盘快捷键不能作为 VStack 的 arranged child：即使自身是 0×0，
-        // 它仍会吃掉一段 spacing，让 iPhone 输入卡无故悬高 10pt。
+        // 它仍会吃掉一段 spacing，让 iPhone 输入卡无故悬高。
         .background(alignment: .topLeading) {
             voiceKeyboardShortcutButton
                 .overlay {
@@ -1135,7 +1135,7 @@ struct ComposerView: View {
     func phoneComposerCard(tokens: ThemeTokens) -> some View {
         let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
 
-        return VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
             // 状态是输入上下文的一部分，不再单独绘制第二张材质卡。展开时整个
             // Composer 向上生长，编辑器和主工具栏仍保持同一外轮廓与阅读顺序。
             composerStatusTray
@@ -1151,12 +1151,12 @@ struct ComposerView: View {
     }
 
     func expandedPhoneComposerContent(tokens: ThemeTokens, singleLine: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: composerCardSpacing) {
+        let spacing = phoneKeyboardVisible == nil ? composerCardSpacing : ConversationMetrics.composerSpacing
+        return VStack(alignment: .leading, spacing: spacing) {
             composerTextArea(tokens: tokens, singleLine: singleLine)
             voiceReviewNotice
         }
-        // 水平保留 10pt 阅读边距，与参考输入光标位置对齐；竖向由外层 8pt 统一控制，避免单行态
-        // 在编辑器与工具栏之间多出一档空白。
+        // 展开时文字与卡片左侧间距合计 10pt，竖向留白由外层统一控制。
         .padding(.horizontal, 2)
     }
 
@@ -1268,7 +1268,7 @@ struct ComposerView: View {
             if composerState.draft.isEmpty && !isComposerTextComposing {
                 // 占位文案复用 TextKit 的手机上内边距，确保首行文字与真实输入基线一致。
                 Text(resolvedComposerPlaceholderText)
-                    .font(themeStore.uiFont(.body))
+                    .font(themeStore.uiFont(size: ConversationMetrics.bodySize))
                     .foregroundStyle(tokens.conversationTertiaryText)
                     .lineLimit(singleLine ? 1 : nil)
                     .truncationMode(.tail)
@@ -1787,10 +1787,12 @@ struct ComposerView: View {
                 Text(L10n.text("ui.voice_draft_to_be_confirmed"))
                     .lineLimit(1)
             }
-            .font(themeStore.uiFont(.caption, weight: .medium))
+            .font(usesIntegratedPhoneComposer
+                ? themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium)
+                : themeStore.uiFont(.caption, weight: .medium))
             .foregroundStyle(themeStore.tokens(for: colorScheme).accent)
             .padding(.horizontal, 9)
-            .frame(height: 28)
+            .frame(minHeight: usesIntegratedPhoneComposer ? ConversationMetrics.pillHeight : 28)
             .background(themeStore.tokens(for: colorScheme).accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
