@@ -269,8 +269,9 @@ final class SessionsStoreTests: XCTestCase {
         await store.continueInTerminal(session, command: { _, id, cwd in
             commandAttempts += 1
             return TerminalHandoffCommand(cwd: cwd, argv: ["codex", "resume", id])
-        }, launch: { _ in })
+        }, launch: { _ in throw TerminalLaunchError.commandRejected("Herdr") })
         XCTAssertEqual(commandAttempts, 2, "失败后应能再次生成交接命令")
+        XCTAssertEqual(store.actionError, "Herdr 没有接受继续会话的命令。请重试。")
         XCTAssertNil(store.workingSessionID)
     }
 
@@ -401,13 +402,27 @@ final class DesktopSessionActionsTests: XCTestCase {
 
     func testTerminalLaunchFailureCopyDoesNotExposeSystemOrTerminalOutput() {
         XCTAssertEqual(
-            TerminalLauncher.openFailureMessage(appTitle: "终端"),
+            TerminalLauncher.userFacingError(
+                NSError(domain: NSCocoaErrorDomain, code: 4, userInfo: [NSLocalizedDescriptionKey: "private path"]),
+                appTitle: "终端"
+            ).localizedDescription,
             "没能在终端里打开。请确认终端可以正常启动后重试。"
         )
         XCTAssertEqual(
-            TerminalLauncher.commandRejectedMessage(appTitle: "Herdr"),
+            TerminalLauncher.userFacingError(TerminalLaunchError.commandRejected("Herdr"), appTitle: "Herdr")
+                .localizedDescription,
             "Herdr 没有接受继续会话的命令。请重试。"
         )
+        XCTAssertEqual(
+            TerminalLauncher.userFacingError(TerminalLaunchError.appNotReady("Herdr"), appTitle: "Herdr")
+                .localizedDescription,
+            "Herdr 的窗口没有就绪。请打开 Herdr 后重试。"
+        )
+        XCTAssertEqual(
+            TerminalLaunchError.scriptPreparationFailed.localizedDescription,
+            "没能准备继续会话的终端命令。请重试。"
+        )
+        XCTAssertFalse(TerminalLaunchError.appUnavailable("终端").localizedDescription.contains("private path"))
     }
 }
 
