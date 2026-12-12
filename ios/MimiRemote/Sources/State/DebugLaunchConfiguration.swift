@@ -90,7 +90,14 @@ struct DebugLaunchConfiguration {
     }
 
     static func current(processInfo: ProcessInfo = .processInfo) -> DebugLaunchConfiguration {
-        parse(arguments: processInfo.arguments, environment: processInfo.environment)
+        // The simulator may still export demo launch variables from a visual
+        // run. Unit tests build their own isolated stores and credentials.
+        // The separately launched UI-test app still receives its launch flags.
+        let environment = processInfo.environment
+        if (environment["XCTestBundlePath"] as NSString?)?.lastPathComponent == "MimiRemoteTests.xctest" {
+            return parse(arguments: [], environment: [:])
+        }
+        return parse(arguments: processInfo.arguments, environment: environment)
     }
 
     /// 启动参数显式指定了落点页（打开种子会话的 `--debug-open-conversation` 除外）。
