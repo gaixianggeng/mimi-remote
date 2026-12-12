@@ -50,6 +50,14 @@ jobs:
           --result-dir "$RUNNER_TEMP/ios-full-suite"
           --record-failed-snapshots
 
+      # Full 已核对按类统计、隔离和重录情况。PR 另按方法核对核心的首轮结果。
+      - name: Require first-pass PR core results
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/ios-full-suite"
+          python3 scripts/ios-test-inventory.py verify-pr core "$dir/tests.json" --from-full | tee -a "$dir/summary.md"
+
       - name: Record incomplete test run
         timeout-minutes: 2
         if: always() && steps.suite.outcome != 'success'
@@ -60,8 +68,13 @@ jobs:
           dir="$RUNNER_TEMP/ios-full-suite"
           mkdir -p "$dir"
           echo "Full MimiRemoteTests step: $OUTCOME" >> "$dir/summary.md"
-          if [[ ! -s "$dir/tests.json" && -d "$dir/full.xcresult" ]]; then
-            xcrun xcresulttool get test-results tests --path "$dir/full.xcresult" > "$dir/tests.json"
+          if [[ ! -s "$dir/tests.json" ]]; then
+            if [[ -s "$dir/full.xcresult/Info.plist" ]] && \
+               xcrun xcresulttool get test-results tests --path "$dir/full.xcresult" > "$dir/recovered.json"; then
+              mv "$dir/recovered.json" "$dir/tests.json"
+            else
+              echo "No complete xcresult available. Test completion is unconfirmed." >> "$dir/summary.md"
+            fi
           fi
 
       - name: Upload results
@@ -76,13 +89,3 @@ jobs:
             ${{ runner.temp }}/ios-full-suite/rerecorded-snapshots/
           if-no-files-found: ignore
           retention-days: 14
-
-      - name: Prune DerivedData before cache save
-        if: steps.ios-derived-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          rm -rf \
-            "$IOS_DERIVED_DATA_PATH/Logs" \
-            "$IOS_DERIVED_DATA_PATH/Index.noindex" \
-            "$IOS_DERIVED_DATA_PATH/MimiBuildEvidence" \
-            "$IOS_DERIVED_DATA_PATH"/*.xcresult

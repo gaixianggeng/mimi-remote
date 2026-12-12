@@ -38,6 +38,7 @@ done
 bash ./scripts/test-verify-change.sh
 bash ./scripts/test-ios-test-inventory.sh
 python3 ./scripts/test-conversation-results.py
+python3 -B ./scripts/test-pr-ci.py
 bash ./scripts/check-critical-regressions.sh
 bash ./scripts/check-nightly-release.sh
 bash ./scripts/check-release-source.sh --self-test
@@ -770,6 +771,11 @@ Dir.mktmpdir("mimi-pr-gate-eval.") do |summary_dir|
     end
   end
 
+  _, _, status = run_gate_step.call("IOS_REQUIRED" => "false", "IOS_RESULT" => "skipped")
+  check_fail("不能有 Full 却漏掉 iOS UI 和前置检查。") if status.success?
+  _, _, status = run_gate_step.call("IOS_FULL_REQUIRED" => "false", "IOS_FULL_RESULT" => "skipped")
+  check_fail("普通 PR 不应要求全量。") unless status.success?
+
   stdout, _stderr, status = run_gate_step.call("DARWIN_GO_RESULT" => "failure")
   if status.success? || !stdout.include?("Darwin Go")
     abort("PR Gate 自检失败：Darwin 后端检查失败时必须阻止合并并指出 Darwin Go。")
@@ -821,9 +827,16 @@ unless macos_workflow.to_s.include?("MACOS_EMBED_CACHE_DIR")
   abort("PR Gate 自检失败：Mac App CI 没有显式配置内嵌构建缓存目录。")
 end
 
-tailcat = load_workflow(".github/workflows/tailcat-desktop.yml").fetch("jobs").fetch("native")
-unless tailcat.dig("strategy", "matrix", "os").sort == %w[macos-26 ubuntu-latest windows-latest]
-  check_fail("Tailcat 桌面门禁必须覆盖三个原生平台。")
+tailcat_path = ".github/workflows/tailcat-desktop.yml"
+desktop = load_workflow(tailcat_path)
+tailcat = desktop.fetch("jobs").fetch("native")
+desktop_input = triggers(desktop, tailcat_path).dig("workflow_call", "inputs", "macos_in_ios")
+matrix = %q!${{ fromJSON(inputs.macos_in_ios && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","macos-26","windows-latest"]') }}!
+unless desktop_input == {"type" => "boolean", "default" => false} &&
+       jobs.dig("tailcat", "with", "macos_in_ios") == "${{ needs.scope.outputs.ios == 'true' }}" &&
+       jobs.dig("ios", "with", "tailcat_desktop") == "${{ needs.scope.outputs.tailcat == 'true' }}" &&
+       tailcat.dig("strategy", "matrix", "os") == matrix
+  check_fail("仅在 iOS 前置执行原生 Mac 验证时，桌面矩阵才可复用该结果。")
 end
 pairing = tailcat.fetch("steps").find { |step| step["name"] == "Smoke test local pairing" }
 unless pairing && pairing["shell"] == "bash" && pairing["if"] == "runner.os == 'Linux'" &&
@@ -878,13 +891,60 @@ end
 
 ios_workflow = load_workflow(".github/workflows/ios-ci.yml")
 full_path = ".github/workflows/ios-full-tests.yml"
-full_events = triggers(load_workflow(full_path), full_path)
+full = load_workflow(full_path)
+full_events = triggers(full, full_path)
+preflight = ios_workflow.dig("jobs", "ios-preflight")
+native = preflight.fetch("steps").find { |step| step["name"] == "Verify native macOS Tailcat sidecar" }
+unless preflight["runs-on"] == "macos-26" && !preflight["if"] && !preflight["continue-on-error"] &&
+       native && native["if"] == "inputs.tailcat_desktop" && !native["continue-on-error"] &&
+       native["working-directory"] == "experiments/tailcat" && native["shell"] == "bash" &&
+       native["run"].lines.map(&:strip) == ["go test -count=1 ./internal/privatefile",
+                                            "CGO_ENABLED=0 go build -trimpath ./cmd/mimi-tailcat-experiment"]
+  check_fail("复用的 Mac 前置必须实际执行 Tailcat 权限测试和原生编译。")
+end
+full_job = full.dig("jobs", "full-xctest")
+full_steps = full_job.fetch("steps")
+suite = full_steps.find { |step| step["id"] == "suite" }
+projection = full_steps.find { |step| step["name"] == "Require first-pass PR core results" }
+unless jobs.dig("ios", "with", "core_in_full") == "${{ github.event_name == 'pull_request' && needs.scope.outputs.ios_full == 'true' }}" &&
+       ios_workflow.dig("jobs", "conversation-regressions", "if") == "github.event_name != 'pull_request' || !inputs.core_in_full" &&
+       !full_job["if"] && !full_job["continue-on-error"] && suite && !suite["if"] && !suite["continue-on-error"] &&
+       suite["run"].include?("--record-failed-snapshots") && projection &&
+       full_steps.index(projection) > full_steps.index(suite) && projection["if"] == "github.event_name == 'pull_request'" &&
+       projection["shell"] == "bash" && !projection["continue-on-error"] &&
+       projection["run"].include?('verify-pr core "$dir/tests.json" --from-full')
+  check_fail("只有同时核对全量和核心首轮结果的 PR 才能省去重复核心运行。")
+end
 check_fail("全量测试必须由 PR Gate 唯一调用，保留计划和手动执行。") unless
   full_events.keys.sort == %w[schedule workflow_call workflow_dispatch]
 setup = load_workflow(".github/actions/setup-ios-simulator/action.yml")
 setup.dig("runs", "steps").each do |item|
   next unless item.key?("uses")
   check_fail("iOS 初始化 Action 必须固定完整 SHA。") unless item["uses"].match?(/@[0-9a-f]{40}\z/)
+end
+restores = setup.dig("runs", "steps").select { |s| s.key?("uses") }
+unless restores.size == 2 && restores.all? { |s| s["uses"].start_with?("actions/cache/restore@") }
+  check_fail("模拟器准备阶段只能恢复 Tailcat 和 Xcode 缓存。")
+end
+tailcat_restore = restores.find { |s| s["id"] == "tailcat" }
+unless tailcat_restore && tailcat_restore.dig("with", "restore-keys").include?("tailcat-mobile-v1-")
+  check_fail("需兼容已有的 main 框架缓存。")
+end
+writers = []
+[ios_workflow, full].each do |workflow|
+  workflow.fetch("jobs").each do |job_name, job|
+    Array(job["steps"]).each do |step|
+      next unless step["uses"].to_s.match?(%r{\Aactions/cache(/save)?@})
+      unless job_name == "conversation-regressions" && step["uses"].start_with?("actions/cache/save@") &&
+             step["if"].to_s.start_with?("github.event_name == 'push' && github.ref == 'refs/heads/main' && ")
+        check_fail("仅 main push 的核心回归可写入模拟器缓存。")
+      end
+      writers << step.dig("with", "key")
+    end
+  end
+end
+unless writers.sort == %w[derived-key tailcat-key].map { |k| "${{ steps.ios-derived-cache.outputs.#{k} }}" }
+  check_fail("必须按原始缓存键分别预热 Tailcat、Xcode。")
 end
 delay = ios_workflow.dig("jobs", "ios-static", "steps").find { |step| step["run"] == "sleep 300" }
 check_fail("只有 main push 可等待连续提交。") unless

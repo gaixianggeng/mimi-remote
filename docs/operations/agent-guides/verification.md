@@ -18,6 +18,7 @@
 - 真机验证仍只用于相机、通知、Keychain、Tailscale/弱网、性能、发布前专项或 Issue 明确要求。普通 UI、文案、局部状态和单 package 修复不得默认启动真机。
 - 设备排队沿用现有租约等待预算。默认预算为 0：quick 的 iOS 编译项在证据不可复用且 M5 被占用时立即以 75 阻塞，并输出占用者的 Task、已占用时长和命令。需要排队时运行 `IOS_DEVICE_LEASE_WAIT_SECONDS=<秒> bash ./scripts/verify-change.sh`，占用结束后自动继续，期间按 `IOS_DEVICE_LEASE_PROGRESS_SECONDS`（默认 30 秒）输出进度。租约超时是阻塞，不能据此豁免检查或切换到其他设备。环境故障必须按日志和运行环境证据判断；`main` 有相同失败或重跑变绿都不能单独证明改动无关。
 - 等待长时间本地命令或 CI 时，使用宿主已有的阻塞或挂起工具。没有状态变化时，不反复运行 `tail`、`ps` 或派另一个 Agent 监视。
+- 等待 PR Gate 使用 `python3 scripts/pr-ci.py watch "$PR_NUMBER" --head "$EXPECTED_HEAD"`。断线时沿用原 SHA 和 `--run-id "$RUN_ID"`。推送或合并请求超时后先用同一脚本的 `confirm-push "$BRANCH"` 或 `confirm-merge "$PR_NUMBER"` 加 `--head "$EXPECTED_HEAD"` 回查，不自动重写。记录触发至汇总、汇总至结果读回的时间，交付时区分提交至推送和检查通过至合并的操作间隔。
 - PR 合并前先只读核对远端 `headRefOid`、`mergeable`、`mergeStateStatus` 和当前 PR 的 required checks。当前 HEAD 已验证且 GitHub 允许合并时，不为追平 `main` 主动 merge、rebase、推空提交或重跑已成功门禁。编辑 PR 正文补充证据无需改提交。发生冲突、保护规则要求同步或上游变化确实影响本次验收时，才更新分支并验证新 HEAD。合并时用 `--match-head-commit` 绑定已核实的提交。合并后的 main 检查单独跟踪，不再触发 PR 验证。
 - 必需检查必须对最新受检提交实际返回成功。使用不同 Xcode 或 SDK 的本地结果与 CI 结果分别记录，不能互相替代。
 - 如果宿主没有完成事件可继续唤醒当前任务，把 Issue 保持在 `Verify`，并交接 Commit、PR、CI 链接、已执行检查、未验证范围和恢复原任务的入口。负责人在 CI 成功或失败后回到原任务继续处理。开发结束本身不满足 `Done`。

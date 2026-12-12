@@ -3,6 +3,14 @@ name: iOS CI
 on:
   workflow_call:
     inputs:
+      core_in_full:
+        description: "PR 全量任务从同一份测试结果逐项核验核心集合"
+        type: boolean
+        default: false
+      tailcat_desktop:
+        description: "同时核验 Tailcat 原生 macOS 权限和构建"
+        type: boolean
+        default: false
       source_ref:
         description: "要验证的 immutable commit；为空时使用触发事件 SHA"
         required: false
@@ -170,16 +178,6 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Prune DerivedData before cache save
-        if: steps.ios-derived-cache.outputs.cache-hit != 'true'
-        shell: bash
-        run: |
-          rm -rf \
-            "$IOS_DERIVED_DATA_PATH/Logs" \
-            "$IOS_DERIVED_DATA_PATH/Index.noindex" \
-            "$IOS_DERIVED_DATA_PATH/MimiBuildEvidence" \
-            "$IOS_DERIVED_DATA_PATH"/*.xcresult
-
   tailcat-integration:
     needs: ios-static
     name: Tailcat integration (Linux)
@@ -207,12 +205,10 @@ jobs:
         working-directory: experiments/tailcat
         run: go test ./... -count=1
 
-  conversation-regressions:
+  ios-preflight:
     needs: ios-static
-    # 使用稳定版 Xcode 26 / iOS 26 Simulator 运行回归；工程仍以 iOS 18 为 deployment target，
-    # 因此编译阶段会检查所有 iOS 26+ API 是否具备有效 availability fallback。
     runs-on: macos-26
-    timeout-minutes: 35
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -225,10 +221,6 @@ jobs:
         with:
           go-version-file: experiments/tailcat/go.mod
           cache-dependency-path: experiments/tailcat/go.sum
-
-      - name: Prepare fixed iOS simulator
-        id: ios-derived-cache
-        uses: ./.github/actions/setup-ios-simulator
 
       - name: Run iOS preflight checks in parallel
         # 全部独立的前置脚本自检、deployment target 校验和静态策略按 3 核并行执行，
@@ -312,8 +304,41 @@ jobs:
       - name: Check iOS localization
         run: bash ./scripts/check-ios-localization.sh
 
+      - name: Verify native macOS Tailcat sidecar
+        if: inputs.tailcat_desktop
+        working-directory: experiments/tailcat
+        shell: bash
+        run: |
+          go test -count=1 ./internal/privatefile
+          CGO_ENABLED=0 go build -trimpath ./cmd/mimi-tailcat-experiment
+
+  conversation-regressions:
+    needs: ios-static
+    # 仅 PR Gate 可将核心清单交给同一次全量执行，签名流程始终独立跑核心。
+    if: github.event_name != 'pull_request' || !inputs.core_in_full
+    # 使用稳定版 Xcode 26 / iOS 26 Simulator 运行回归；工程仍以 iOS 18 为 deployment target，
+    # 因此编译阶段会检查所有 iOS 26+ API 是否具备有效 availability fallback。
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          clean: true
+
+      - name: Setup Go for Tailcat
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: experiments/tailcat/go.mod
+          cache-dependency-path: experiments/tailcat/go.sum
+
+      - name: Prepare fixed iOS simulator
+        id: ios-derived-cache
+        uses: ./.github/actions/setup-ios-simulator
+
       - name: Run core regressions
-        # 根模块 Go 与共享契约由独立 Go CI 覆盖；这里已单独验证 Tailcat module。
+        # 根模块 Go 与共享契约由独立 Go CI 覆盖；Tailcat module 由独立前置检查验证。
         id: core
         timeout-minutes: 24
         shell: bash
@@ -350,8 +375,18 @@ jobs:
           (github.event_name == 'workflow_dispatch' && inputs.publish_app_store)
         run: bash ./scripts/test-ios-localization-smoke.sh
 
+      # 只在受信 main 的核心回归成功后预热。PR、全量、UI 和签名任务只读取这两类缓存。
+      - name: Warm Tailcat framework
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ios-derived-cache.outputs.tailcat-hit != 'true' && steps.ios-derived-cache.outputs.tailcat-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ios/MimiRemote/Generated
+            ${{ runner.temp }}/tailcat-mobile-tools
+          key: ${{ steps.ios-derived-cache.outputs.tailcat-key }}
+
       - name: Prune DerivedData before cache save
-        if: steps.ios-derived-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ios-derived-cache.outputs.cache-hit != 'true' && steps.ios-derived-cache.outputs.derived-key != ''
         shell: bash
         run: |
           rm -rf \
@@ -360,8 +395,16 @@ jobs:
             "$IOS_DERIVED_DATA_PATH/MimiBuildEvidence" \
             "$IOS_DERIVED_DATA_PATH"/*.xcresult
 
+      - name: Warm Xcode dependencies and build products
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.ios-derived-cache.outputs.cache-hit != 'true' && steps.ios-derived-cache.outputs.derived-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/ios-derived-data
+          key: ${{ steps.ios-derived-cache.outputs.derived-key }}
+
   app-store-release:
     needs:
+      - ios-preflight
       - conversation-regressions
       - image-recovery-ui-regressions
     if: >-
@@ -467,10 +510,11 @@ jobs:
           tailcat_key="$(printf '%s\n%s\n%s\n' "$go_version" "$iphoneos_sdk" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
           bash ./scripts/ci-ios-cache-keys.sh
           echo "tailcat_key=$tailcat_key" >> "$GITHUB_OUTPUT"
+          echo "TAILCAT_MOBILE_GO_BIN=$(command -v go)" >> "$GITHUB_ENV"
           echo "TAILCAT_MOBILE_TOOL_DIR=$RUNNER_TEMP/tailcat-mobile-tools" >> "$GITHUB_ENV"
 
       - name: Cache Tailcat XCFramework and tools
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ios/MimiRemote/Generated
@@ -478,6 +522,7 @@ jobs:
           key: tailcat-mobile-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.release-toolchain.outputs.tailcat_key }}-${{ steps.release-toolchain.outputs.tailcat_source }}
           restore-keys: |
             tailcat-mobile-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.release-toolchain.outputs.tailcat_key }}-
+            tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.release-toolchain.outputs.tailcat_key }}-
 
       - name: Prepare pinned asc CLI shadow tool
         shell: bash

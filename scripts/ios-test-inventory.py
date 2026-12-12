@@ -565,6 +565,9 @@ def validate_test_results_tree(test_nodes: list[object]) -> str | None:
             elif not is_valid_utf8_text(result):
                 return f"结果树节点 {path}.result 包含无法编码为 UTF-8 的字符"
 
+        if node_type == "Test Case" and node.get("result") not in EXECUTED_CASE_RESULTS | {"Skipped"}:
+            return f"结果树节点 {path}.result 缺失或不是已知的执行结果"
+
         if "children" in node and node["children"] is not None:
             children = node["children"]
             if not isinstance(children, list):
@@ -833,7 +836,11 @@ PR_ENVIRONMENT_SKIPS = frozenset({
 def command_verify_pr(args: argparse.Namespace) -> int:
     """按方法核验 PR 集合。只输出清单中的方法名，不复制断言或设备信息。"""
     root = Path(args.root).resolve()
+    other_methods: set[str] = set()
     if args.suite == "ui":
+        if args.from_full:
+            print("UI 用例不得从 MimiRemoteTests 全量结果核验。")
+            return 1
         expected = set()
         for name, count in (("ConversationImageRecoveryUITests", 5), ("WriterConflictSharedGuideUITests", 2)):
             source = root / TEST_DIR.parent / "MimiRemoteUITests" / f"{name}.swift"
@@ -850,7 +857,11 @@ def command_verify_pr(args: argparse.Namespace) -> int:
         runnable = plan.inventory.runnable_classes()
         expected = {f"{name}/{method}" for name in plan.pr_whole for method in runnable[name]}
         expected.update(f"{name}/{method}" for name, methods in plan.pr_methods.items() for method in methods)
-        expected.difference_update(entry.selector for entry in plan.quarantine)
+        excluded = {entry.selector for entry in plan.quarantine}
+        expected.difference_update(excluded)
+        if args.from_full:
+            all_methods = {f"{name}/{method}" for name, methods in runnable.items() for method in methods}
+            other_methods = all_methods - expected - excluded
 
     try:
         payload = json.loads(Path(args.tests_json).read_text(encoding="utf-8"))
@@ -873,6 +884,11 @@ def command_verify_pr(args: argparse.Namespace) -> int:
             stack.extend(node.get("children") or [])
             continue
         case = "/".join(parse_test_case_identifier(node["nodeIdentifier"]))
+        if case in other_methods:
+            # 非核心方法的结果、重试和快照由原 verify-results 检查。
+            # 每个只允许出现一次，不能用重复执行替代其他方法。
+            other_methods.remove(case)
+            continue
         if case not in expected or case in seen:
             unexpected += 1
             continue
@@ -890,7 +906,9 @@ def command_verify_pr(args: argparse.Namespace) -> int:
     for label, cases in (("缺少", missing), ("失败", failed), ("跳过", skipped)):
         for case in sorted(cases)[:25]:
             print(f"{label} {case}")
-    return int(bool(missing or unexpected or failed or skipped == expected))
+    if other_methods:
+        print(f"全量结果缺少 {len(other_methods)} 个非核心方法。")
+    return int(bool(missing or unexpected or failed or skipped == expected or other_methods))
 
 
 def command_verify_results(args: argparse.Namespace) -> int:
@@ -1139,6 +1157,7 @@ def main() -> int:
     pr_parser = subcommands.add_parser("verify-pr", help="核对 PR 核心或 UI 测试是否完整执行")
     pr_parser.add_argument("suite", choices=("core", "ui"))
     pr_parser.add_argument("tests_json")
+    pr_parser.add_argument("--from-full", action="store_true", help="在已通过全量校验的结果中核对核心首轮执行")
     verify_parser = subcommands.add_parser("verify-results", help="按类核对 xcresult 实际执行数")
     verify_parser.add_argument("tests_json", help="xcresulttool get test-results tests 的 JSON 输出")
     verify_parser.add_argument("--markdown", help="把按类统计表写入该文件")

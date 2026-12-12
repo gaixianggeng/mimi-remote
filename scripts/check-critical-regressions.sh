@@ -97,15 +97,16 @@ grep -Fq 'go-version-file: experiments/tailcat/go.mod' <<<"$tailcat_job" \
   || fail "Tailcat 集成测试 job 没有使用 Tailcat go.mod 固定 Go 版本。"
 grep -Fxq '        run: go test ./... -count=1' <<<"$tailcat_job" \
   || fail "Tailcat 集成测试 job 没有完整运行 Tailcat module 测试。"
+preflight_job="$(sed -n '/^  ios-preflight:/,/^  conversation-regressions:/p' .github/workflows/ios-ci.yml)"
 conversation_job="$(sed -n '/^  conversation-regressions:/,/^  app-store-release:/p' .github/workflows/ios-ci.yml)"
 release_job="$(sed -n '/^  app-store-release:/,$p' .github/workflows/ios-ci.yml)"
 [[ "$(grep -Fc 'actions/setup-go@' <<<"$conversation_job")" == "1" ]] \
   || fail "iOS 回归 job 必须且只能初始化一次 Tailcat Go 工具链。"
 grep -Fq 'go-version-file: experiments/tailcat/go.mod' <<<"$conversation_job" \
   || fail "iOS 回归 job 没有使用 Tailcat go.mod 固定 Go 版本。"
-grep -Fq "cd experiments/tailcat && go test ./... -run '^$' -count=1" <<<"$conversation_job" \
+grep -Fq "cd experiments/tailcat && go test ./... -run '^$' -count=1" <<<"$preflight_job" \
   || fail "iOS 回归 job 没有编译 Tailcat Go module 测试。"
-grep -Fq 'bash ./scripts/test-tailcat-mobile-build.sh' <<<"$conversation_job" \
+grep -Fq 'bash ./scripts/test-tailcat-mobile-build.sh' <<<"$preflight_job" \
   || fail "iOS 回归 job 没有验证 Tailcat XCFramework 缓存链路。"
 grep -Fq 'Build Tailcat iOS framework' ios/MimiRemote/project.yml \
   || fail "MimiRemote project.yml 没有接入 Tailcat iOS 构建阶段。"

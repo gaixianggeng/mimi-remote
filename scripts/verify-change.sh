@@ -426,7 +426,7 @@ for path in "${changed_paths[@]:-}"; do
       ;;
   esac
   case "$path" in
-    .github/workflows/*|.github/actions/*|scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh|scripts/test-darwin-go.py|scripts/ci-ios-cache-keys.sh)
+    .github/workflows/*|.github/actions/*|scripts/ci-pr-scope.sh|scripts/check-pr-gate.sh|scripts/test-darwin-go.py|scripts/ci-ios-cache-keys.sh|scripts/pr-ci.py|scripts/test-pr-ci.py)
       has_gate_control=true
       ;;
   esac

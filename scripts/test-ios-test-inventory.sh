@@ -238,6 +238,26 @@ sed 's/AlphaTests\/testTwo()/AlphaTests\/testOne()/' "$work_root/pr.json" > "$wo
 if python3 "$inventory" --root "$root" verify-pr core "$work_root/duplicate.json" >/dev/null; then
   fail "重复方法不能代替漏跑的方法。"
 fi
+sed 's/"Skipped"/"Passed"/' "$work_root/pass.json" > "$work_root/full-pr.json"
+sed 's/"Skipped"/"Passed"/' "$work_root/flaky.json" > "$work_root/core-retry.json"
+sed 's/AlphaTests\/testTwo()/AlphaTests\/testOne()/' "$work_root/full-pr.json" > "$work_root/full-duplicate.json"
+sed 's/GammaSnapshotTests\/testShot()/GammaSnapshotTests\/testUnknown()/' "$work_root/full-pr.json" > "$work_root/unknown.json"
+verify_full_pr() {
+  python3 "$inventory" --root "$root" verify-pr core "$work_root/$1.json" --from-full
+}
+verify_full_pr full-pr || fail "完整全量结果必须覆盖核心。"
+sed '/GammaSnapshotTests/s/,"result":"Passed"//' "$work_root/full-pr.json" > "$work_root/missing-result.json"
+sed '/GammaSnapshotTests/s/"result":"Passed"/"result":"Unknown"/' "$work_root/full-pr.json" > "$work_root/bad-result.json"
+for invalid in pr pass core-retry full-duplicate unknown missing-result bad-result; do
+  if verify_full_pr "$invalid" >/dev/null; then
+    fail "全量结果不应掩盖核心失败或方法集合变化 $invalid。"
+  fi
+done
+printf 'AlphaTests/testTwo\t原因\t@owner\t#1\n' >> "$root/config/ios-tests/quarantine.tsv"
+if verify_full_pr full-pr >/dev/null; then
+  fail "隔离方法不得进入全量结果。"
+fi
+new_fixture
 ui_dir="$root/ios/MimiRemote/Tests/MimiRemoteUITests"
 mkdir -p "$ui_dir"
 python3 - "$ui_dir" <<'PY'
@@ -256,6 +276,9 @@ cases[-1]["result"] = "Skipped"
 cases[-1].update(result="Passed", nodeIdentifier="ConversationImageRecoveryUITests/testExtra()")
 (root / "wrong-class.json").write_text(json.dumps(dict(testNodes=cases)))
 PY
+if python3 "$inventory" --root "$root" verify-pr ui "$ui_dir/valid.json" --from-full >/dev/null; then
+  fail "UI 回归必须单独执行。"
+fi
 python3 "$inventory" --root "$root" verify-pr ui "$ui_dir/valid.json" || fail "两组 UI 完整执行应通过。"
 for invalid in skipped wrong-class; do
   if python3 "$inventory" --root "$root" verify-pr ui "$ui_dir/$invalid.json" >/dev/null; then

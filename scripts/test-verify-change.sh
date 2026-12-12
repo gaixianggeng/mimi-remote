@@ -352,6 +352,10 @@ if bash ./scripts/verify-change.sh --paths-file "$unknown_paths_file" >/dev/null
   fail "未映射路径在执行模式下必须 fail-closed。"
 fi
 
+for script in scripts/pr-ci.py scripts/test-pr-ci.py; do
+  assert_contains "$(assert_plan pr_ci "$script")" "bash ./scripts/check-pr-gate.sh"
+done
+
 gate_output="$(assert_plan gate_dedup scripts/check-pr-gate.sh scripts/verify-change.sh)"
 assert_contains "$gate_output" "bash ./scripts/check-pr-gate.sh"
 assert_not_contains "$gate_output" "分层验证入口或说明变化必须通过无设备自测"

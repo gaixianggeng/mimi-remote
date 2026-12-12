@@ -2,6 +2,10 @@ name: Tailcat desktop
 
 on:
   workflow_call:
+    inputs:
+      macos_in_ios:
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -24,7 +28,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-26, windows-latest]
+        # iOS 前置检查复用同一套原生 Go 工具链。独立运行仍覆盖三平台。
+        os: ${{ fromJSON(inputs.macos_in_ios && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest","macos-26","windows-latest"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:

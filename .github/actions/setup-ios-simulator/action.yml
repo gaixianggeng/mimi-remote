@@ -1,6 +1,15 @@
 name: Prepare iOS simulator
 description: Resolve the fixed M5 runtime, boot it and restore build inputs
 outputs:
+  tailcat-hit:
+    description: Exact framework cache match
+    value: ${{ steps.tailcat.outputs.cache-hit }}
+  tailcat-key:
+    description: Framework cache key for trusted main pushes
+    value: ${{ steps.tailcat.outputs.cache-primary-key }}
+  derived-key:
+    description: Xcode cache key for trusted main pushes
+    value: ${{ steps.ios-derived-cache.outputs.cache-primary-key }}
   cache-hit:
     description: Exact DerivedData cache match
     value: ${{ steps.ios-derived-cache.outputs.cache-hit }}
@@ -38,13 +47,15 @@ runs:
         {
           echo "IOS_TEST_DESTINATION=$destination"
           echo "IOS_DERIVED_DATA_PATH=$RUNNER_TEMP/ios-derived-data"
+          echo "TAILCAT_MOBILE_GO_BIN=$(command -v go)"
           echo "TAILCAT_MOBILE_TOOL_DIR=$RUNNER_TEMP/tailcat-mobile-tools"
         } >> "$GITHUB_ENV"
         # 在缓存恢复、前置静态检查与编译期间提前冷启动 Simulator，缩短测试启动等待。
         xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
 
-    - name: Cache Tailcat XCFramework and tools
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+    - name: Restore Tailcat XCFramework and tools
+      id: tailcat
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           ios/MimiRemote/Generated
@@ -52,10 +63,19 @@ runs:
         key: tailcat-mobile-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-${{ steps.toolchain.outputs.tailcat_source }}
         restore-keys: |
           tailcat-mobile-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-
+          tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-
 
-    - name: Cache Xcode SPM and DerivedData
+    - name: Restore Xcode SPM and DerivedData
       id: ios-derived-cache
-      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/ios-derived-data
         key: ios-spm-derived-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode_key }}-${{ steps.toolchain.outputs.spm }}
+
+    - name: Summarize simulator cache restores
+      shell: bash
+      env:
+        FRAMEWORK: ${{ steps.tailcat.outputs.cache-hit == 'true' && 'exact' || steps.tailcat.outputs.cache-matched-key && 'fallback' || 'miss' }}
+        XCODE: ${{ steps.ios-derived-cache.outputs.cache-hit == 'true' && 'exact' || 'miss' }}
+      run: |
+        echo "Simulator inputs — Tailcat $FRAMEWORK, Xcode $XCODE" >> "$GITHUB_STEP_SUMMARY"
