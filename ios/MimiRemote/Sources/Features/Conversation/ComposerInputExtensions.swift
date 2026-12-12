@@ -1656,8 +1656,27 @@ extension ComposerView {
             default:
                 break
             }
+        } else if case AgentAPIError.server(_, let serverMessage) = error,
+                  let readable = Self.readableVoiceTranscriptionServerMessage(serverMessage) {
+            message = readable
+        } else {
+            // 协议包装、HTTP 状态和解码细节只留给诊断；输入框复用统一的错误分类文案。
+            message = UserFacingError(error).message
         }
         return L10n.format("ui.speech_transcription_failed", message)
+    }
+
+    nonisolated static func readableVoiceTranscriptionServerMessage(_ rawMessage: String) -> String? {
+        let message = rawMessage.trimmingCharacters(in: .whitespacesAndNewlines)
+        if message == "Codex 在 Mimi 中已关闭，语音转写不可用" {
+            return message
+        }
+        if message.hasPrefix("未找到 Codex 登录态，"),
+           let detailSeparator = message.lastIndex(of: "：") {
+            let guidance = String(message[..<detailSeparator])
+            return UserFacingError.presentableComputerReason(guidance)
+        }
+        return nil
     }
 
     nonisolated static func isRetryableVoiceTranscriptionError(_ error: Error) -> Bool {

@@ -69,6 +69,11 @@ final class UserFacingErrorTests: XCTestCase {
         let loginMessage = "Please run codex login"
         let disabled = AgentAPIError.server(status: 503, message: disabledMessage)
         let login = AgentAPIError.server(status: 503, message: loginMessage)
+        let missingLoginGuidance = "未找到 Codex 登录态，请在 Mimi Remote Mac 的 Codex 详情中复制登录命令，并在终端为共享目录重新登录"
+        let missingLogin = AgentAPIError.server(
+            status: 503,
+            message: missingLoginGuidance + "：open /private/example/auth.json: no such file"
+        )
 
         XCTAssertEqual(
             composer.userFacingVoiceTranscriptionError(noSpeech),
@@ -82,9 +87,54 @@ final class UserFacingErrorTests: XCTestCase {
             composer.userFacingVoiceTranscriptionError(timeout),
             L10n.text("ui.the_speech_transcription_request_timed_out_please_try")
         )
-        XCTAssertTrue(composer.userFacingVoiceTranscriptionError(disabled).contains(disabledMessage))
+        XCTAssertEqual(
+            composer.userFacingVoiceTranscriptionError(disabled),
+            L10n.format("ui.speech_transcription_failed", disabledMessage)
+        )
         XCTAssertTrue(composer.userFacingVoiceTranscriptionError(login).contains(loginMessage))
+        let missingLoginMessage = composer.userFacingVoiceTranscriptionError(missingLogin)
+        let expectedMissingLoginReason = UserFacingError.presentableComputerReason(missingLoginGuidance)
+            ?? UserFacingError(missingLogin).message
+        XCTAssertEqual(
+            missingLoginMessage,
+            L10n.format("ui.speech_transcription_failed", expectedMissingLoginReason)
+        )
+        XCTAssertFalse(missingLoginMessage.contains("/private/example"))
         XCTAssertFalse(ComposerView.isRetryableVoiceTranscriptionError(login))
+    }
+
+    @MainActor
+    func testVoiceTranscriptionHidesServerAndDecodingDetails() {
+        let composer = ComposerView()
+        let serverDetail = "Codex 登录态语音转写返回 HTTP 500：upstream internal response"
+        let serverError = AgentAPIError.server(status: 502, message: serverDetail)
+        let opaqueServerError = AgentAPIError.server(status: 502, message: "internal error")
+        let decodingDetail = "voice response field was malformed"
+        let decodingError = AgentAPIError.decoding(
+            DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: decodingDetail))
+        )
+
+        let serverMessage = composer.userFacingVoiceTranscriptionError(serverError)
+        XCTAssertEqual(
+            serverMessage,
+            L10n.format("ui.speech_transcription_failed", L10n.text("ui.error_host_error"))
+        )
+        XCTAssertFalse(serverMessage.contains("HTTP"))
+        XCTAssertFalse(serverMessage.contains(serverDetail))
+        XCTAssertEqual(
+            composer.userFacingVoiceTranscriptionError(opaqueServerError),
+            L10n.format("ui.speech_transcription_failed", L10n.text("ui.error_host_error"))
+        )
+
+        let decodingMessage = composer.userFacingVoiceTranscriptionError(decodingError)
+        XCTAssertEqual(
+            decodingMessage,
+            L10n.format("ui.speech_transcription_failed", L10n.text("ui.error_invalid_response"))
+        )
+        XCTAssertFalse(decodingMessage.contains("JSON"))
+        XCTAssertFalse(decodingMessage.contains(decodingDetail))
+        XCTAssertTrue(ComposerView.isRetryableVoiceTranscriptionError(serverError))
+        XCTAssertFalse(ComposerView.isRetryableVoiceTranscriptionError(decodingError))
     }
 
     func testHTTPStatusIsTranslatedAndOnlyKeptInDetails() {
