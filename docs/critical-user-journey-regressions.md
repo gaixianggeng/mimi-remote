@@ -113,12 +113,13 @@ xcodebuild 对不存在的 `-only-testing` 类名或方法会静默执行 0 个�
   Actions 上生成 warning 注解。抖动不能放着不管：要么按条件等待修正测试，要么登记隔离清单和 Issue。
 - 快照不享受重试：重录模式下首次比对失败就已写入新图，重试必然通过，所以只要有快照被重录，
   任务就判失败。
-- PR Gate 的 iOS 回归不重试。
+- PR Gate 的核心和 UI 回归不重试。CI 在核心任务使用 `--ios-only --core-only`，并行 UI 任务一次启动验证图片恢复和写入冲突两组用例。本地 `--ios-only` 仍运行写入冲突 UI。
+- `verify-pr` 逐方法核对 xcresult，核心允许四个需要真实宿主的用例按环境跳过。UI 必须全部通过。核心失败摘要只记录计数、退出状态和用例名称。
 
 每晚任务是 `.github/workflows/ios-full-tests.yml`：每天北京时间 03:40 在 GitHub 托管的
 `macos-26` 上运行该入口，Simulator 与 PR Gate 的 iOS 回归相同（iOS 26.2 的 M5），
 `check-critical-regressions.sh` 校验两边 runtime 一致。修改该工作流、全量入口、测试归属或隔离
-清单，以及 `__Snapshots__` 下基线的 PR，也会在同一环境完整跑一次。
+清单、共享模拟器准备步骤、缓存键脚本，以及 `__Snapshots__` 下基线的 PR，由 PR Gate 调用同一工作流一次。需要全量时，取消、失败或缺少结果都会阻止合并。
 
 快照基线以这个环境为准。当前基线的录制环境是 GitHub 托管 `macos-26-arm64` 镜像
 （20261012）、Xcode 26.6（17F113）、iOS 26.2（23C54）的 iPad Pro 13-inch (M5)。PR Gate 与

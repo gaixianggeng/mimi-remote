@@ -1,0 +1,61 @@
+name: Prepare iOS simulator
+description: Resolve the fixed M5 runtime, boot it and restore build inputs
+outputs:
+  cache-hit:
+    description: Exact DerivedData cache match
+    value: ${{ steps.ios-derived-cache.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Show toolchain and resolve fixed CI simulator
+      id: toolchain
+      shell: bash
+      run: |
+        set -euo pipefail
+        xcode_version="$(xcodebuild -version)"
+        printf '%s\n' "$xcode_version"
+        xcrun simctl list devices available
+
+        iphoneos_sdk="$(xcrun --sdk iphoneos --show-sdk-build-version)"
+        simulator_sdk="$(xcrun --sdk iphonesimulator --show-sdk-build-version)"
+        go_version="$(cd experiments/tailcat && go version && go env GOVERSION GOHOSTOS GOHOSTARCH)"
+        tailcat_key="$(printf '%s\n%s\n%s\n' "$go_version" "$iphoneos_sdk" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
+        xcode_key="$(printf '%s\n%s\n' "$xcode_version" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
+        bash ./scripts/ci-ios-cache-keys.sh
+        echo "tailcat_key=$tailcat_key" >> "$GITHUB_OUTPUT"
+        echo "xcode_key=$xcode_key" >> "$GITHUB_OUTPUT"
+
+        # iOS 26.5 的 StoreKitTest 配置同步失效（FB22500243），会误走 Apple 登录。
+        # 使用 runner 已安装的 26.2；保留稳定 Xcode 编译和全部购买/退款断言。
+        simulator_id="$(xcrun simctl list devices available -j | ruby -rjson -e '
+          devices = JSON.parse(STDIN.read).fetch("devices").fetch("com.apple.CoreSimulator.SimRuntime.iOS-26-2", [])
+          device = devices.find { |item| item["isAvailable"] && item["name"] == "iPad Pro 13-inch (M5)" }
+          abort "Missing iPad Pro 13-inch (M5) on iOS 26.2" unless device
+          puts device.fetch("udid")
+        ')"
+        destination="$(IOS_TEST_DESTINATION="platform=iOS Simulator,id=$simulator_id" bash ./scripts/ios-dev.sh test-destination)"
+        echo "Resolved exact test target: $destination"
+        {
+          echo "IOS_TEST_DESTINATION=$destination"
+          echo "IOS_DERIVED_DATA_PATH=$RUNNER_TEMP/ios-derived-data"
+          echo "TAILCAT_MOBILE_TOOL_DIR=$RUNNER_TEMP/tailcat-mobile-tools"
+        } >> "$GITHUB_ENV"
+        # 在缓存恢复、前置静态检查与编译期间提前冷启动 Simulator，缩短测试启动等待。
+        xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
+
+    - name: Cache Tailcat XCFramework and tools
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ios/MimiRemote/Generated
+          ${{ runner.temp }}/tailcat-mobile-tools
+        key: tailcat-mobile-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-${{ steps.toolchain.outputs.tailcat_source }}
+        restore-keys: |
+          tailcat-mobile-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-
+
+    - name: Cache Xcode SPM and DerivedData
+      id: ios-derived-cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/ios-derived-data
+        key: ios-spm-derived-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode_key }}-${{ steps.toolchain.outputs.spm }}

@@ -226,6 +226,42 @@ grep -Fq '| AlphaTests | 3 | 0 | 3 | 3 | 2 | 1 | 0 | 1 |' "$work_root/flaky.md" 
 grep -Fq -- "- AlphaTests/testThree" "$work_root/flaky.md" || fail "抖动用例没有列在摘要里。"
 
 write_results "$work_root/zero.json" "" "Passed"
+if python3 "$inventory" --root "$root" verify-pr core "$work_root/zero.json" >/dev/null; then
+  fail "普通方法意外跳过必须使 PR 失败。"
+fi
+sed 's/"Skipped"/"Passed"/' "$work_root/zero.json" > "$work_root/pr.json"
+python3 "$inventory" --root "$root" verify-pr core "$work_root/pr.json" || fail "PR 核心集合不能要求每晚集合。"
+if python3 "$inventory" --root "$root" verify-pr core "$work_root/flaky.json" >/dev/null; then
+  fail "含额外集合或重试的 PR 结果不应通过。"
+fi
+sed 's/AlphaTests\/testTwo()/AlphaTests\/testOne()/' "$work_root/pr.json" > "$work_root/duplicate.json"
+if python3 "$inventory" --root "$root" verify-pr core "$work_root/duplicate.json" >/dev/null; then
+  fail "重复方法不能代替漏跑的方法。"
+fi
+ui_dir="$root/ios/MimiRemote/Tests/MimiRemoteUITests"
+mkdir -p "$ui_dir"
+python3 - "$ui_dir" <<'PY'
+import json, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+cases = []
+for name, count in (("ConversationImageRecoveryUITests", 5), ("WriterConflictSharedGuideUITests", 2)):
+    methods = [f"testItem{i}()" for i in range(count)]
+    (root / f"{name}.swift").write_text("".join(f"func {method} {{}}\n" for method in methods))
+    for method in methods:
+        cases.append(dict(nodeType="Test Case", name=method, nodeIdentifier=f"{name}/{method}", result="Passed"))
+(root / "valid.json").write_text(json.dumps(dict(testNodes=cases)))
+cases[-1]["result"] = "Skipped"
+(root / "skipped.json").write_text(json.dumps(dict(testNodes=cases)))
+cases[-1].update(result="Passed", nodeIdentifier="ConversationImageRecoveryUITests/testExtra()")
+(root / "wrong-class.json").write_text(json.dumps(dict(testNodes=cases)))
+PY
+python3 "$inventory" --root "$root" verify-pr ui "$ui_dir/valid.json" || fail "两组 UI 完整执行应通过。"
+for invalid in skipped wrong-class; do
+  if python3 "$inventory" --root "$root" verify-pr ui "$ui_dir/$invalid.json" >/dev/null; then
+    fail "UI 结果含跳过或错误归属时应失败。"
+  fi
+done
 if python3 "$inventory" --root "$root" verify-results "$work_root/zero.json" > "$work_root/out.txt" 2>&1; then
   fail "某个类执行 0 个时应失败。"
 fi

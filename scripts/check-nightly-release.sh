@@ -238,8 +238,8 @@ fail_check("Nightly 必须支持 force_publish bool dispatch") unless
 fail_check("Nightly 权限必须只有 contents:read 和 actions:read") unless
   nightly["permissions"] == { "contents" => "read", "actions" => "read" }
 concurrency = nightly.fetch("concurrency")
-fail_check("Nightly concurrency group 必须是固定值") unless
-  concurrency["group"].is_a?(String) && !concurrency["group"].include?("${{")
+fail_check("Nightly 必须在计划前取得手动 main 发布使用的固定锁") unless
+  concurrency["group"] == "ios-ci-release-refs/heads/main"
 fail_check("Nightly 必须保留 cancel-in-progress:false") unless concurrency["cancel-in-progress"] == false
 
 nightly_jobs = nightly.fetch("jobs")
@@ -392,13 +392,13 @@ fail_check("ios-ci workflow_dispatch.inputs.publish_app_store 默认值必须显
 fail_check("ios-ci workflow_call 不得声明必填发布 secrets") if
   call["secrets"].is_a?(Hash) && call["secrets"].values.any? { |cfg| cfg.is_a?(Hash) && cfg["required"] == true }
 ios_jobs = ios.fetch("jobs")
-%w[conversation-regressions image-recovery-ui-regressions].each do |regression_job_id|
+%w[ios-static conversation-regressions image-recovery-ui-regressions].each do |regression_job_id|
   regression_job = ios_jobs.fetch(regression_job_id)
   checkout = steps(regression_job).find { |item| item["uses"].to_s.start_with?("actions/checkout@") }
   fail_check("#{regression_job_id} 必须 checkout immutable source_ref") unless checkout && checkout.dig("with", "ref").to_s.include?("inputs.source_ref")
 end
 %w[conversation-regressions image-recovery-ui-regressions tailcat-integration].each do |regression_job_id|
-  ios_jobs.fetch(regression_job_id)
+  fail_check("#{regression_job_id} 必须等待 iOS 静态门禁") unless ios_jobs.fetch(regression_job_id)["needs"] == "ios-static"
 end
 assert_only_allowed_environment_jobs("iOS CI", ios_jobs, ["app-store-release"])
 app = ios_jobs.fetch("app-store-release")
@@ -434,7 +434,7 @@ ios_concurrency = ios.fetch("concurrency")
 concurrency_group = ios_concurrency.fetch("group").to_s.gsub(/\s+/, "")
 cancel_expression = ios_concurrency.fetch("cancel-in-progress").to_s.gsub(/\s+/, "")
 expected_release_predicate = "(inputs.publish_internal_testflight||(github.event_name=='workflow_dispatch'&&inputs.publish_app_store))"
-expected_group = 'ios-ci-${{' + expected_release_predicate + "&&'release'||'regression'" + '}}-${{github.ref}}'
+expected_group = "ios-ci-${{inputs.publish_internal_testflight&&'nightly-run'||(github.event_name=='workflow_dispatch'&&inputs.publish_app_store)&&'release'||'regression'}}-${{github.ref}}"
 expected_cancel_expression = '${{!' + expected_release_predicate + '}}'
 fail_check("iOS CI 必须把 TestFlight release 与普通 regression concurrency group 分开") unless
   concurrency_group == expected_group
@@ -911,6 +911,7 @@ RUBY
     expect_failure "$expected_error"
     cp "$ROOT_DIR/.github/workflows/nightly.yml" "$test_root/.github/workflows/nightly.yml"
   }
+  mutate_nightly 'group: ios-ci-release-refs/heads/main' 'group: nightly-without-manual-lock'
   mutate_nightly 'artifact["name"] == "nightly-testflight-#{sha}"' 'artifact["name"]'
   mutate_nightly 'if [[ "$should_publish" == "true" ]]; then' 'if true; then'
   mutate_nightly 'run["head_sha"] == ENV.fetch("SOURCE_SHA")' 'true'
@@ -969,7 +970,7 @@ RUBY
   mutate_ios '    environment: ios-testflight-release' $'    environment:\n      name: 123' 'app-store-release 必须精确绑定 ios-testflight-release Environment'
   mutate_ios '    timeout-minutes: 35' $'    timeout-minutes: 35\n    environment: ios-testflight-release' 'iOS CI conversation-regressions 不得绑定 ios-testflight-release 或其他 Environment'
   mutate_ios '    timeout-minutes: 35' $'    timeout-minutes: 35\n    environment:\n      name: "${{ \'ios-testflight-release\' }}"' 'iOS CI conversation-regressions 不得绑定 ios-testflight-release 或其他 Environment'
-  mutate_ios '    name: Image recovery UI regressions' $'    name: Image recovery UI regressions\n    environment: ios-testflight-release' 'iOS CI image-recovery-ui-regressions 不得绑定 ios-testflight-release 或其他 Environment'
+  mutate_ios '    name: Image recovery UI regressions and writer conflict' $'    name: Image recovery UI regressions and writer conflict\n    environment: ios-testflight-release' 'iOS CI image-recovery-ui-regressions 不得绑定 ios-testflight-release 或其他 Environment'
   mutate_ios '    name: Tailcat integration (Linux)' $'    name: Tailcat integration (Linux)\n    environment: ios-testflight-release' 'iOS CI tailcat-integration 不得绑定 ios-testflight-release 或其他 Environment'
   mutate_ios '    name: Tailcat integration (Linux)' $'    name: Tailcat integration (Linux)\n    environment: IOS-TESTFLIGHT-RELEASE' 'iOS CI tailcat-integration 不得绑定 ios-testflight-release 或其他 Environment'
   mutate_ios $'\n  app-store-release:\n' $'\n  rogue-release-job:\n    runs-on: ubuntu-latest\n    environment:\n      name: IOS-TESTFLIGHT-RELEASE\n    steps:\n      - run: echo leak\n\n  app-store-release:\n' 'iOS CI rogue-release-job 不得绑定 ios-testflight-release 或其他 Environment'

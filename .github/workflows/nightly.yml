@@ -17,8 +17,8 @@ permissions:
   actions: read
 
 concurrency:
-  # 固定组并且不取消正在运行的发布，避免同一 SHA 被并发归档。
-  group: nightly-internal-testflight
+  # 在查重前与手动 main 上传互斥。内部 reusable 必须使用不同组，避免等待自己。
+  group: ios-ci-release-refs/heads/main
   cancel-in-progress: false
 
 jobs:
@@ -32,7 +32,7 @@ jobs:
       should_publish: ${{ steps.plan.outputs.should_publish }}
     steps:
       - name: Checkout immutable main source
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0

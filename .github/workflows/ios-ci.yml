@@ -23,6 +23,11 @@ on:
       - main
     paths:
       - "contracts/host-cli/**"
+      - "contracts/file-references/**"
+      - "contracts/harness-native/**"
+      - ".github/actions/setup-ios-simulator/**"
+      - "scripts/ci-ios-cache-keys.sh"
+      - "scripts/test-conversation-results.py"
       - "ios/MimiRemote/**"
       - "experiments/tailcat/**"
       - "contracts/mimi-protocol/**"
@@ -83,77 +88,64 @@ concurrency:
   # 普通回归与签名发布使用不同组：新提交可以取消过时的 Simulator 回归，
   # 但不能取消或排队阻塞同一 main 上正在执行的 TestFlight 上传。
   group: >-
-    ios-ci-${{ (inputs.publish_internal_testflight || (github.event_name == 'workflow_dispatch' && inputs.publish_app_store)) && 'release' || 'regression' }}-${{ github.ref }}
+    ios-ci-${{ inputs.publish_internal_testflight && 'nightly-run' || (github.event_name == 'workflow_dispatch' && inputs.publish_app_store) && 'release' || 'regression' }}-${{ github.ref }}
   cancel-in-progress: >-
     ${{ !(inputs.publish_internal_testflight || (github.event_name == 'workflow_dispatch' && inputs.publish_app_store)) }}
 
 jobs:
-  image-recovery-ui-regressions:
-    name: Image recovery UI regressions
-    # 与 conversation-regressions 并行执行，避免 2 项真实图片卡点击 UI 回归串行拉长关键路径。
-    runs-on: macos-26
-    timeout-minutes: 25
+  ios-static:
+    name: iOS static checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          clean: true
+
+      - name: Check localization fixtures and App Store metadata
+        run: |
+          bash ./scripts/test-check-ios-localization.sh
+          bash ./scripts/check-app-store-metadata.sh
+
+      # PR 已由 scope 核对行数，Repository safety 的 check-pr-gate.sh 执行清单与 selector 自测。
+      - name: Check source size and test inventory outside PR Gate
+        if: github.event_name != 'pull_request'
+        run: |
+          bash ./scripts/check-source-size.sh
+          bash ./scripts/test-ios-test-inventory.sh
+          bash ./scripts/check-ios-test-selectors.sh
+
+      # 连续 main 更新取消旧运行，昂贵的模拟器只为最后保留的提交启动。
+      - name: Coalesce main pushes before allocating macOS runners
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: sleep 300
+
+  image-recovery-ui-regressions:
+    needs: ios-static
+    name: Image recovery UI regressions and writer conflict
+    # 两组使用同一 UI scheme，一次启动，按类核对实际用例。
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           clean: true
 
       - name: Setup Go for Tailcat
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: experiments/tailcat/go.mod
           cache-dependency-path: experiments/tailcat/go.sum
 
-      - name: Resolve toolchain and pre-boot fixed CI simulator
-        id: toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          xcode_version="$(xcodebuild -version)"
-          iphoneos_sdk="$(xcrun --sdk iphoneos --show-sdk-build-version)"
-          simulator_sdk="$(xcrun --sdk iphonesimulator --show-sdk-build-version)"
-          go_version="$(cd experiments/tailcat && go version && go env GOVERSION GOHOSTOS GOHOSTARCH)"
-          tailcat_key="$(printf '%s\n%s\n%s\n' "$go_version" "$iphoneos_sdk" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
-          xcode_key="$(printf '%s\n%s\n' "$xcode_version" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
-          echo "tailcat_key=$tailcat_key" >> "$GITHUB_OUTPUT"
-          echo "xcode_key=$xcode_key" >> "$GITHUB_OUTPUT"
-
-          simulator_id="$(xcrun simctl list devices available -j | ruby -rjson -e '
-            devices = JSON.parse(STDIN.read).fetch("devices").fetch("com.apple.CoreSimulator.SimRuntime.iOS-26-2", [])
-            device = devices.find { |item| item["isAvailable"] && item["name"] == "iPad Pro 13-inch (M5)" }
-            abort "Missing iPad Pro 13-inch (M5) on iOS 26.2" unless device
-            puts device.fetch("udid")
-          ')"
-          destination="$(IOS_TEST_DESTINATION="platform=iOS Simulator,id=$simulator_id" bash ./scripts/ios-dev.sh test-destination)"
-          echo "Resolved exact test target: $destination"
-          {
-            echo "IOS_TEST_DESTINATION=$destination"
-            echo "IOS_DERIVED_DATA_PATH=$RUNNER_TEMP/ios-derived-data"
-            echo "TAILCAT_MOBILE_TOOL_DIR=$RUNNER_TEMP/tailcat-mobile-tools"
-          } >> "$GITHUB_ENV"
-          # 在缓存恢复与编译期间提前冷启动 Simulator，缩短测试启动等待。
-          xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
-
-      - name: Cache Tailcat XCFramework and tools
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ios/MimiRemote/Generated
-            ${{ runner.temp }}/tailcat-mobile-tools
-          key: tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-${{ hashFiles('experiments/tailcat/go.mod', 'experiments/tailcat/go.sum', 'experiments/tailcat/**/*.go', 'experiments/tailcat/**/*.c', 'experiments/tailcat/**/*.h', 'experiments/tailcat/**/*.m', 'scripts/build-tailcat-mobile.sh') }}
-          restore-keys: |
-            tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-
-
-      - name: Cache Xcode SPM and DerivedData
+      - name: Prepare fixed iOS simulator
         id: ios-derived-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}/ios-derived-data
-          key: ios-spm-derived-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode_key }}-${{ hashFiles('ios/MimiRemote/MimiRemote.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+        uses: ./.github/actions/setup-ios-simulator
 
-      - name: Run image recovery UI regressions
+      - name: Run image recovery and writer conflict UI regressions
         # 普通 XCTest 宿主没有可操作的 SwiftUI 元素树；图片回归需要真实点击图片卡。
         # 仍通过统一入口持有固定 M5 租约，不连接真实 agentd 或读取用户文件。
         env:
@@ -162,21 +154,18 @@ jobs:
           bash ./scripts/ios-dev.sh test -quiet \
             -resultBundlePath "$RUNNER_TEMP/conversation-image-recovery.xcresult" \
             -collect-test-diagnostics never -testLanguage zh-Hans -testRegion CN \
-            -only-testing:MimiRemoteUITests/ConversationImageRecoveryUITests
-          xcrun xcresulttool get test-results summary \
+            -only-testing:MimiRemoteUITests/ConversationImageRecoveryUITests \
+            -only-testing:MimiRemoteUITests/WriterConflictSharedGuideUITests
+          xcrun xcresulttool get test-results tests \
             --path "$RUNNER_TEMP/conversation-image-recovery.xcresult" \
             > "$RUNNER_TEMP/conversation-image-recovery.json"
-          python3 - "$RUNNER_TEMP/conversation-image-recovery.json" <<'PY'
-          import json, sys
-          result = json.load(open(sys.argv[1]))
-          assert result["totalTestCount"] == result["passedTests"] == 5, result
-          PY
+          python3 scripts/ios-test-inventory.py verify-pr ui "$RUNNER_TEMP/conversation-image-recovery.json"
 
       - name: Preserve image recovery UI evidence
         if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: conversation-image-recovery
+          name: conversation-image-recovery-${{ github.run_attempt }}
           path: ${{ runner.temp }}/conversation-image-recovery.*
           if-no-files-found: ignore
           retention-days: 7
@@ -192,6 +181,7 @@ jobs:
             "$IOS_DERIVED_DATA_PATH"/*.xcresult
 
   tailcat-integration:
+    needs: ios-static
     name: Tailcat integration (Linux)
     # Tailcat 集成测试只依赖 127.0.0.1 上的 DERP/STUN fixture。hosted macOS 偶尔
     # 回连超时，所以完整运行放在 Linux，macOS job 只编译。发布路径上传的是已过
@@ -203,12 +193,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source_ref || github.sha }}
 
       - name: Setup Go for Tailcat
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: experiments/tailcat/go.mod
           cache-dependency-path: experiments/tailcat/go.sum
@@ -218,74 +208,27 @@ jobs:
         run: go test ./... -count=1
 
   conversation-regressions:
+    needs: ios-static
     # 使用稳定版 Xcode 26 / iOS 26 Simulator 运行回归；工程仍以 iOS 18 为 deployment target，
     # 因此编译阶段会检查所有 iOS 26+ API 是否具备有效 availability fallback。
     runs-on: macos-26
     timeout-minutes: 35
     steps:
       - name: Checkout
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           clean: true
 
       - name: Setup Go for Tailcat
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: experiments/tailcat/go.mod
           cache-dependency-path: experiments/tailcat/go.sum
 
-      - name: Show toolchain and resolve fixed CI simulator
-        id: toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          xcode_version="$(xcodebuild -version)"
-          printf '%s\n' "$xcode_version"
-          xcrun simctl list devices available
-
-          iphoneos_sdk="$(xcrun --sdk iphoneos --show-sdk-build-version)"
-          simulator_sdk="$(xcrun --sdk iphonesimulator --show-sdk-build-version)"
-          go_version="$(cd experiments/tailcat && go version && go env GOVERSION GOHOSTOS GOHOSTARCH)"
-          tailcat_key="$(printf '%s\n%s\n%s\n' "$go_version" "$iphoneos_sdk" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
-          xcode_key="$(printf '%s\n%s\n' "$xcode_version" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
-          echo "tailcat_key=$tailcat_key" >> "$GITHUB_OUTPUT"
-          echo "xcode_key=$xcode_key" >> "$GITHUB_OUTPUT"
-
-          # iOS 26.5 的 StoreKitTest 配置同步失效（FB22500243），会误走 Apple 登录。
-          # 使用 runner 已安装的 26.2；保留稳定 Xcode 编译和全部购买/退款断言。
-          simulator_id="$(xcrun simctl list devices available -j | ruby -rjson -e '
-            devices = JSON.parse(STDIN.read).fetch("devices").fetch("com.apple.CoreSimulator.SimRuntime.iOS-26-2", [])
-            device = devices.find { |item| item["isAvailable"] && item["name"] == "iPad Pro 13-inch (M5)" }
-            abort "Missing iPad Pro 13-inch (M5) on iOS 26.2" unless device
-            puts device.fetch("udid")
-          ')"
-          destination="$(IOS_TEST_DESTINATION="platform=iOS Simulator,id=$simulator_id" bash ./scripts/ios-dev.sh test-destination)"
-          echo "Resolved exact test target: $destination"
-          {
-            echo "IOS_TEST_DESTINATION=$destination"
-            echo "IOS_DERIVED_DATA_PATH=$RUNNER_TEMP/ios-derived-data"
-            echo "TAILCAT_MOBILE_TOOL_DIR=$RUNNER_TEMP/tailcat-mobile-tools"
-          } >> "$GITHUB_ENV"
-          # 在缓存恢复、前置静态检查与编译期间提前冷启动 Simulator，缩短测试启动等待。
-          xcrun simctl boot "$simulator_id" >/dev/null 2>&1 || true
-
-      - name: Cache Tailcat XCFramework and tools
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: |
-            ios/MimiRemote/Generated
-            ${{ runner.temp }}/tailcat-mobile-tools
-          key: tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-${{ hashFiles('experiments/tailcat/go.mod', 'experiments/tailcat/go.sum', 'experiments/tailcat/**/*.go', 'experiments/tailcat/**/*.c', 'experiments/tailcat/**/*.h', 'experiments/tailcat/**/*.m', 'scripts/build-tailcat-mobile.sh') }}
-          restore-keys: |
-            tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-
-
-      - name: Cache Xcode SPM and DerivedData
+      - name: Prepare fixed iOS simulator
         id: ios-derived-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
-        with:
-          path: ${{ runner.temp }}/ios-derived-data
-          key: ios-spm-derived-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.xcode_key }}-${{ hashFiles('ios/MimiRemote/MimiRemote.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+        uses: ./.github/actions/setup-ios-simulator
 
       - name: Run iOS preflight checks in parallel
         # 全部独立的前置脚本自检、deployment target 校验和静态策略按 3 核并行执行，
@@ -344,19 +287,8 @@ jobs:
             bash ./scripts/check-ios-network-security.sh
             echo "==> Check privacy manifest"
             bash ./scripts/check-ios-privacy-manifest.sh
-            echo "==> Test iOS localization check"
-            bash ./scripts/test-check-ios-localization.sh
-            echo "==> Check App Store metadata"
-            bash ./scripts/check-app-store-metadata.sh
             echo "==> Check pinned asc CLI integration"
             bash ./scripts/test-ios-asc-cli.sh
-            echo "==> Check source size"
-            bash ./scripts/check-source-size.sh
-            echo "==> Check iOS test selectors"
-            # xcodebuild 对失效的类名或方法 selector 静默执行 0 个；先静态拦住，
-            # 并要求每个测试类归属 PR 集合或每晚集合（#741）。
-            bash ./scripts/test-ios-test-inventory.sh
-            bash ./scripts/check-ios-test-selectors.sh
           }
 
           lane_evidence > "$log_dir/evidence.log" 2>&1 &
@@ -382,7 +314,33 @@ jobs:
 
       - name: Run core regressions
         # 根模块 Go 与共享契约由独立 Go CI 覆盖；这里已单独验证 Tailcat module。
-        run: bash ./scripts/test-conversation-regressions.sh --ios-only
+        id: core
+        timeout-minutes: 24
+        shell: bash
+        run: |
+          dir="$RUNNER_TEMP/pr-core"
+          mkdir -p "$dir"
+          echo "Core regression started at $(date -u +%FT%TZ)" > "$dir/summary.txt"
+          status=0
+          bash ./scripts/test-conversation-regressions.sh --ios-only --core-only --result-dir "$dir" || status=$?
+          echo "Core regression exit code: $status" >> "$dir/summary.txt"
+          if xcrun xcresulttool get test-results tests --path "$dir/core.xcresult" > "$dir/tests.json"; then
+            python3 scripts/ios-test-inventory.py verify-pr core "$dir/tests.json" | tee -a "$dir/summary.txt" || {
+              if [[ "$status" == 0 ]]; then status=1; fi
+            }
+          else
+            echo "Missing or incomplete xcresult." >> "$dir/summary.txt"
+            if [[ "$status" == 0 ]]; then status=1; fi
+          fi
+          exit "$status"
+
+      - name: Preserve core failure summary
+        if: always() && (steps.core.outcome == 'failure' || steps.core.outcome == 'cancelled')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-core-summary-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pr-core/summary.txt
+          retention-days: 7
 
       # 日常核心回归已经覆盖 LocalizationTests；只有真正发布 TestFlight 时
       # 才额外启动一次英文系统环境，避免每个 PR/main 都承担第二次 Simulator 启动。
@@ -432,14 +390,14 @@ jobs:
       TESTFLIGHT_WHATS_NEW: ${{ inputs.what_to_test }}
     steps:
       - name: Checkout clean release source
-        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           fetch-depth: 0
           clean: true
 
       - name: Setup Go for Tailcat
-        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: experiments/tailcat/go.mod
           cache-dependency-path: experiments/tailcat/go.sum
@@ -507,18 +465,19 @@ jobs:
           simulator_sdk="$(xcrun --sdk iphonesimulator --show-sdk-build-version)"
           go_version="$(cd experiments/tailcat && go version && go env GOVERSION GOHOSTOS GOHOSTARCH)"
           tailcat_key="$(printf '%s\n%s\n%s\n' "$go_version" "$iphoneos_sdk" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
+          bash ./scripts/ci-ios-cache-keys.sh
           echo "tailcat_key=$tailcat_key" >> "$GITHUB_OUTPUT"
           echo "TAILCAT_MOBILE_TOOL_DIR=$RUNNER_TEMP/tailcat-mobile-tools" >> "$GITHUB_ENV"
 
       - name: Cache Tailcat XCFramework and tools
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ios/MimiRemote/Generated
             ${{ runner.temp }}/tailcat-mobile-tools
-          key: tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.release-toolchain.outputs.tailcat_key }}-${{ hashFiles('experiments/tailcat/go.mod', 'experiments/tailcat/go.sum', 'experiments/tailcat/**/*.go', 'experiments/tailcat/**/*.c', 'experiments/tailcat/**/*.h', 'experiments/tailcat/**/*.m', 'scripts/build-tailcat-mobile.sh') }}
+          key: tailcat-mobile-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.release-toolchain.outputs.tailcat_key }}-${{ steps.release-toolchain.outputs.tailcat_source }}
           restore-keys: |
-            tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.release-toolchain.outputs.tailcat_key }}-
+            tailcat-mobile-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.release-toolchain.outputs.tailcat_key }}-
 
       - name: Prepare pinned asc CLI shadow tool
         shell: bash
@@ -706,7 +665,7 @@ jobs:
 
       - name: Upload Nightly TestFlight evidence
         if: inputs.publish_internal_testflight
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nightly-testflight-${{ inputs.source_ref || github.sha }}
           path: ${{ runner.temp }}/mimi-testflight-evidence/evidence.json

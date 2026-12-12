@@ -7,22 +7,28 @@ cd "$ROOT_DIR"
 usage() {
   cat <<'EOF'
 用法：
-  bash ./scripts/test-conversation-regressions.sh [--ios-only] [--result-dir <目录>]
+  bash ./scripts/test-conversation-regressions.sh [--ios-only [--core-only]] [--result-dir <目录>]
 
 默认执行 Go 与 iOS 关键链路回归。--ios-only 供已经由独立 Go 验证覆盖的
 iOS CI / full 验证使用，只跳过 Go 阶段，不改变任何 XCTest selector。
 
+--core-only 仅与 --ios-only 配合，CI 将写入冲突回归交给并行的 UI 任务。
 默认成功后仅清理本次自动创建的临时结果目录；失败或取消时保留并输出位置。
 --result-dir 将 core.xcresult 保存到指定目录，无论结果如何都保留，不覆盖已有结果包。
 EOF
 }
 
 ios_only=false
+core_only=false
 result_dir=""
 while [[ "$#" -gt 0 ]]; do
   case "$1" in
     --ios-only)
       ios_only=true
+      shift
+      ;;
+    --core-only)
+      core_only=true
       shift
       ;;
     --result-dir)
@@ -41,6 +47,11 @@ while [[ "$#" -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ "$core_only" == true && "$ios_only" != true ]]; then
+  echo "--core-only 需要 --ios-only。" >&2
+  exit 2
+fi
 
 if [[ "$ios_only" == false ]]; then
   echo "==> Go unit and gateway integration regressions"
@@ -399,7 +410,7 @@ if [[ "$test_status" -ne 0 && -d "$test_result_bundle" ]]; then
   xcrun xcresulttool get test-results summary --path "$test_result_bundle" || true
 fi
 
-if [[ "$test_status" -eq 0 ]]; then
+if [[ "$test_status" -eq 0 && "$core_only" == false ]]; then
   echo "==> iOS writer conflict shared guide UI regressions"
   SCHEME=MimiRemotePhysicalUITests bash "$ROOT_DIR/scripts/ios-dev.sh" test \
     -quiet \
