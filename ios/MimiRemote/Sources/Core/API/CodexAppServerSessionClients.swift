@@ -933,6 +933,7 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
 }
 
 final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
+    var onWillReplayEvents: (@MainActor () -> Void)?
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?
     var onSendAccepted: ((ClientMessageID?) -> Void)?
@@ -1063,6 +1064,10 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
     }
 
     private func wireHandlers(to client: any SessionWebSocketClient, generation: UInt64) {
+        client.onWillReplayEvents = { [weak self] in
+            guard let self, self.observationGeneration == generation else { return }
+            self.onWillReplayEvents?()
+        }
         client.onStatus = { [weak self] status in
             guard let self, self.observationGeneration == generation else { return }
             self.onStatus?(status)
@@ -1109,6 +1114,7 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
 }
 
 final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
+    var onWillReplayEvents: (@MainActor () -> Void)?
     private(set) var turnDeliveryMode: TurnDeliveryMode = .direct
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?
@@ -1141,6 +1147,7 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
         onStatus?(.connecting)
         eventPumpTask?.cancel()
         let statusHandler = onStatus
+        let willReplay = onWillReplayEvents
         let eventHandler = onEvent
         let replayPolicy: CodexAppServerBufferedEventReplayPolicy = replayBufferedEvents ? .all : .stateOnly
         eventPumpTask = Task { [runtime] in
@@ -1174,8 +1181,16 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
                 guard !Task.isCancelled else {
                     return
                 }
+                // 切回会话时，把积压和 resume 期间的事件放入同一批。逐条跨 MainActor
+                // 会让一次恢复跨过多个 UI 刷新周期，已结束的中间步骤会被当成实时进展。
+                let openingEvents = events.takeOpeningEvents()
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     statusHandler?(.connected)
+                    if openingEvents.count > 1 { willReplay?() }
+                    for event in openingEvents {
+                        eventHandler?(event)
+                    }
                 }
                 for await event in events {
                     guard !Task.isCancelled else {

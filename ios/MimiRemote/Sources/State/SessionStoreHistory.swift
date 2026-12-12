@@ -810,7 +810,7 @@ extension SessionStore {
             historyHasMoreBeforeBySessionID.removeValue(forKey: sessionID)
             historySeenPreviousCursorsBySessionID.removeValue(forKey: sessionID)
         }
-        applyHistoryFirstPage(result.page, sessionID: sessionID)
+        applyHistoryFirstPage(result.page, sessionID: sessionID, isRecovery: job.recoveryGeneration != nil)
         updateHistoryPageState(sessionID: sessionID, page: result.page, preserveExistingCursorOnEmptyPage: true)
         historyLoadedSignatureBySessionID[sessionID] = job.sessionSignature
         // full 页自带 notice 只有一种成因：本页 Turn 需要补 Item，而当前 runtime 没有
@@ -1481,14 +1481,16 @@ extension SessionStore {
         }
     }
 
-    func applyHistoryFirstPage(_ page: HistoryMessagesPage, sessionID: SessionID) {
+    func applyHistoryFirstPage(_ page: HistoryMessagesPage, sessionID: SessionID, isRecovery: Bool = false) {
         // 只记录真正被页面采用的读取；取消、过期及仅校准状态的读取不能推进回放边界。
         historyReplayBoundaryBySessionID[sessionID] = page.replayBoundary
         ingestHistoryContext(page.context, fallbackSessionID: sessionID)
         conversationStore.replaceHistorySnapshot(
             page.messages,
             sessionID: sessionID,
-            authoritativeCompletedTurnItems: page.authoritativeCompletedTurnItems
+            authoritativeCompletedTurnItems: page.authoritativeCompletedTurnItems,
+            resumesStreamingItems: isRecovery && connectedSessionID != sessionID
+                && page.replayBoundary?.sessionID == sessionID && page.loadMode == .full && page.notice == nil
         )
         conversationStore.reconcileUncertainGuidedMessages(
             sessionID: sessionID,

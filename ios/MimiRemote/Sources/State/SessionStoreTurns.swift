@@ -927,6 +927,9 @@ extension SessionStore {
             _ = await loadHistoryIfNeeded(for: session)
             guard isSelectionLeaseCurrent(selectionLease) else { return false }
             disconnectWebSocket()
+        } else if reason == .userOpen, session.isRunning, canControlSession(session),
+                  connectedSessionID == nil, hasCachedRunningTurn(session) {
+            resumeCachedTurn(session, selection: selectionLease)
         } else if session.isRunning && canControlSession(session) {
             // 运行中的会话优先恢复实时订阅，不能让历史首屏网络耗时挡住 turn 状态和新输出。
             // 先带 replay 接入保证历史加载期间产生的事件不会丢；随后权威历史快照负责去重/
@@ -1776,6 +1779,7 @@ extension SessionStore {
 
         let reconnectSessionID = connectedSessionID
             ?? (webSocketReconnectTask == nil ? nil : selectedSessionID)
+            ?? resumingTurnSelection.flatMap { isSelectionLeaseCurrent($0) ? $0.sessionID : nil }
             ?? networkSuspendedSessionID
         if let reconnectSessionID, sessionsByID[reconnectSessionID] != nil {
             if isNetworkUnavailable {

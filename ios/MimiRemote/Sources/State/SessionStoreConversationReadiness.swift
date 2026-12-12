@@ -1,10 +1,19 @@
 import Foundation
 
+struct ConversationTimelineFrame {
+    let selection: SessionSelectionLease
+    let connectionGeneration: Int
+    let source: ConversationTimelineSourceSnapshot
+    let session: AgentSession
+    let status: ConversationLiveStatus?
+}
+
 /// 页面可用阶段由发送、历史任务和当前会话订阅共同决定；未建立页面订阅不等于网络断开。
 enum ConversationReadiness: Equatable {
     case sending
     case loadingHistory
     case connecting
+    case resumingTurn
     case live
     case observing
     case observingComputerRunning
@@ -18,14 +27,14 @@ enum ConversationReadiness: Equatable {
         switch self {
         case .observingComputerWaiting, .reconnecting, .disconnected, .failed, .unavailable:
             return true
-        case .sending, .loadingHistory, .connecting, .live, .observing, .observingComputerRunning:
+        case .sending, .loadingHistory, .connecting, .resumingTurn, .live, .observing, .observingComputerRunning:
             return false
         }
     }
 
     var animates: Bool {
         switch self {
-        case .sending, .loadingHistory, .connecting, .live, .observingComputerRunning:
+        case .sending, .loadingHistory, .connecting, .resumingTurn, .live, .observingComputerRunning:
             return true
         case .observing, .observingComputerWaiting, .reconnecting, .disconnected, .failed, .unavailable:
             return false
@@ -37,7 +46,7 @@ enum ConversationReadiness: Equatable {
         case .sending: return L10n.text("ui.sending")
         case .loadingHistory: return L10n.text("ui.live_status_restoring_history")
         case .connecting: return L10n.text("ui.connecting")
-        case .live: return nil
+        case .resumingTurn, .live: return nil
         case .observing: return L10n.text("ui.read_only")
         case .observingComputerRunning: return nil
         case .observingComputerWaiting(let reason): return reason.title
@@ -50,6 +59,54 @@ enum ConversationReadiness: Equatable {
 }
 
 extension SessionStore {
+    /// 在首批积压入队前固定画面。空队列不触发回调，之后真正的实时事件无需等待。
+    func observeOpeningEvents(on socket: any SessionWebSocketClient, lease: HostSessionLease, generation: Int) {
+        socket.onWillReplayEvents = { [weak self] in
+            guard let self, self.isCurrentWebSocketConnection(
+                sessionID: lease.sessionID, generation: generation, hostScope: lease.hostScope
+            ), let session = self.selectedSession, session.id == lease.sessionID, session.isRunning else { return }
+            self.openingTimeline = self.timelineFrame(
+                for: session.id, source: self.conversationStore.timelineSource(for: session.id)
+            )
+        }
+    }
+
+    /// 业务事件仍逐条处理，保留日志、审批、正文及游标的原有顺序。旧连接的排空任务
+    /// 不能提前释放新订阅的画面。
+    func applyRuntimeEventBatch(_ events: [AgentEvent], lease: HostSessionLease) async {
+        let generation = openingTimeline?.session.id == lease.sessionID ? openingTimeline?.connectionGeneration : nil
+        defer {
+            if let generation, openingTimeline?.connectionGeneration == generation {
+                // 最后一段正文通常还在等待合并计时器，与过程项一起发布。
+                conversationStore.flushPendingAssistantDelta(sessionID: lease.sessionID)
+                openingTimeline = nil
+            }
+        }
+        for event in events {
+            guard appStore.activeHostScope == lease.hostScope else { return }
+            await applyRuntimeEvent(event, lease: lease)
+        }
+    }
+
+    func timelineFrame(for sessionID: SessionID?, source: ConversationTimelineSourceSnapshot) -> ConversationTimelineFrame? {
+        if let openingTimeline, openingTimeline.session.id == sessionID,
+           isSelectionLeaseCurrent(openingTimeline.selection) {
+            return openingTimeline
+        }
+        guard let sessionID, let session = sessionsByID[sessionID] else { return nil }
+        let status = ConversationLiveStatus.make(
+            session: session, messages: source.messages,
+            foregroundActivity: foregroundActivity(for: session.id),
+            runtimeActivity: runtimeActivitySnapshot(for: session.id),
+            tokenCounter: turnOutputTokensBySessionID[session.id],
+            readiness: conversationReadiness(for: session)
+        )
+        return ConversationTimelineFrame(
+            selection: currentSelectionLease(), connectionGeneration: webSocketConnectionGeneration,
+            source: source, session: session, status: status
+        )
+    }
+
     func isLoadingEarlierHistory(sessionID: SessionID?) -> Bool {
         guard let sessionID else {
             return false
@@ -118,6 +175,14 @@ extension SessionStore {
            lease.sessionID == session.id, isSelectionLeaseCurrent(lease) {
             return .sending
         }
+        // 列表重开和前台恢复都沿用已显示的本轮进度，
+        // 但尚未接入实时流，不能用旧的最后活动时间触发停滞警示。
+        if !hasLiveSocket, selectedSessionID == session.id, session.isRunning,
+           appLifecycleSuspendedSessionID == session.id || (ownsSocket && webSocketStatus == .connecting)
+            || resumingTurnSelection.map(isSelectionLeaseCurrent) == true,
+           hasCachedRunningTurn(session) {
+            return .resumingTurn
+        }
         // 缓存先可读，首次历史补齐期间尚未订阅；加载更早的历史不改变实时运行状态。
         if historyLoadJobsBySessionID[session.id] != nil,
            !ownsSocket || webSocketStatus != .connected {
@@ -133,6 +198,37 @@ extension SessionStore {
         case .disconnected: return .disconnected
         case .failed: return .failed
         case .terminated(let reason): return .unavailable(reason)
+        }
+    }
+
+    func hasCachedRunningTurn(_ session: AgentSession) -> Bool {
+        let messages = conversationStore.messages(for: session.id)
+        guard let latest = messages.last(where: { $0.turnID != nil || $0.role == .user }),
+              latest.turnLifecycle?.isTerminal != true else { return false }
+        if let turnID = session.activeTurnID {
+            return latest.turnID == turnID
+        }
+        return latest.turnLifecycle == .inProgress
+    }
+
+    /// 退出详情会取消订阅，列表的时间戳和版本可能仍与离开时相同。立即显示缓存，
+    /// 后台沿用前台恢复的读取边界，避免把快照已包含的正文再当作增量追加。
+    func resumeCachedTurn(_ session: AgentSession, selection: SessionSelectionLease) {
+        resumingTurnSelection = selection
+        let generation = beginRecoveryHistoryGeneration()
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.resumingTurnSelection == selection { self.resumingTurnSelection = nil }
+            }
+            guard self.isSelectionLeaseCurrent(selection) else { return }
+            let refreshed = await self.reconcileHistoryForRecovery(
+                sessionID: session.id, generation: generation, reconcilesSessionState: false
+            )
+            guard self.isSelectionLeaseCurrent(selection), self.recoveryHistoryGeneration == generation,
+                  self.connectedSessionID == nil, let current = self.selectedSession,
+                  !current.isRunning || self.canControlSession(current) || current.isHeldOnComputer else { return }
+            self.connectWebSocket(current, replayBufferedEvents: !refreshed, allowNonRunning: true)
         }
     }
 }

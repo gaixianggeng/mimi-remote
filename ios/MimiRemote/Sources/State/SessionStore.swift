@@ -423,7 +423,11 @@ final class SessionStore: ObservableObject {
         didSet { clearSessionCreationLoading() }
     }
     @Published var asyncQuestionSubmissions: Set<AsyncQuestionSubmissionKey> = []
-    var webSocketConnectionGeneration = 0
+    var webSocketConnectionGeneration = 0 {
+        didSet {
+            if openingTimeline != nil { openingTimeline = nil }
+        }
+    }
     /// 单调递增的重连租约。attempt 会在 reset 后从 1 重新开始，不能单独作为异步任务身份。
     var webSocketReconnectGeneration: UInt64 = 0
     var webSocketReconnectTask: Task<Void, Never>?
@@ -477,6 +481,8 @@ final class SessionStore: ObservableObject {
     var historySnapshotSeqBySessionID: [SessionID: EventSequence] = [:]
     var historyReplayBoundaryBySessionID: [SessionID: HistoryReplayBoundary] = [:]
     var runtimeEventFlushTasks: [HostSessionLease: Task<Void, Never>] = [:]
+    var resumingTurnSelection: SessionSelectionLease?
+    @Published var openingTimeline: ConversationTimelineFrame?
     // flush 跨 await 时 MainActor 可以重入；单独记录真正持有消费权的 lease，避免后续批次并发落地。
     var runtimeEventDrainingLeases: Set<HostSessionLease> = []
     var foregroundActivityClearTasks: [SessionID: Task<Void, Never>] = [:]

@@ -6,6 +6,93 @@ import XCTest
 final class CodexAppServerHistoryFeedbackTests: XCTestCase {
     private let sessionID = "thread-history-feedback"
 
+    func testReentryShowsCompletedStepsOnceAndContinuesLiveTurn() async throws {
+        for fullReplay in [true, false] {
+            let turnID = "live-reentry"
+            let (runtime, page, transport) = try await readActiveHistorySnapshot(turnID: turnID, prefix: "")
+            let socket = CodexAppServerSessionWebSocketClient(runtime: runtime)
+            let fixture = makeFixture(socket: socket)
+            let store = fixture.store
+            defer { store.disconnectWebSocket() }
+            store.updateSession(sessionID) {
+                $0.status = "running"
+                $0.activeTurnID = turnID
+            }
+            store.applyHistoryFirstPage(page, sessionID: sessionID)
+            let session = try XCTUnwrap(store.selectedSession)
+            var observedPhases: [ConversationLiveStatus.Phase] = []
+            var observedCommands: [String] = []
+            let observe = {
+                let source = fixture.conversationStore.timelineSource(for: self.sessionID)
+                let frame = store.timelineFrame(for: self.sessionID, source: source)
+                if let phase = frame?.status?.phase { observedPhases.append(phase) }
+                if let command = frame?.source.messages.first(where: { $0.kind == .commandSummary }) {
+                    observedCommands.append(command.activityPayload?.status ?? "")
+                }
+            }
+            let observer = fixture.conversationStore.objectWillChange.sink { observe() }
+            let sessionObserver = store.objectWillChange.sink { observe() }
+            defer {
+                observer.cancel()
+                sessionObserver.cancel()
+            }
+
+            if fullReplay {
+                // 列表重开但历史读取失败时，仍需接收离开期间的全部积压。
+                await emitCommand(turnID, status: "inProgress", into: runtime)
+                await emitCommand(turnID, status: "completed", output: "任务完成", into: runtime)
+            }
+            store.connectWebSocket(session, replayBufferedEvents: fullReplay)
+            let resume = try await waitForFakeAppServerRequest(transport, method: "thread/resume")
+            if !fullReplay {
+                // 前台恢复已读历史，步骤发生在该快照和订阅就绪之间。
+                await emitCommand(turnID, status: "inProgress", into: runtime)
+                await emitCommand(turnID, status: "completed", output: "任务完成", into: runtime)
+            }
+            await emitDelta(turnID, text: "当前进展", into: runtime)
+            transportResponse(transport, id: resume.id, result: #"""
+            {"thread":{"id":"\#(sessionID)","cwd":"/tmp/history-feedback","source":"appServer",
+                       "status":{"type":"active"},"turns":[{"id":"\#(turnID)","status":"inProgress","items":[]}]}}
+            """#)
+            let messages = try await waitForConversationMessages(in: fixture.conversationStore, sessionID: sessionID) {
+                store.openingTimeline == nil && $0.last?.content == "当前进展"
+            }
+            observe()
+            XCTAssertFalse(observedPhases.contains(.runningCommand), "fullReplay=\(fullReplay), \(observedPhases)")
+            XCTAssertEqual(observedPhases.last, .replying)
+            XCTAssertEqual(Set(observedCommands), ["completed"])
+            XCTAssertEqual(messages.compactMap(\.activityPayload).map(\.status), ["completed"])
+
+            await emitDelta(turnID, text: "继续", into: runtime)
+            _ = try await waitForConversationMessages(in: fixture.conversationStore, sessionID: sessionID) {
+                $0.filter { $0.role == .assistant }.map(\.content) == ["当前进展继续"]
+            }
+        }
+    }
+
+    func testHistoryCanFinishCommandThatWasRunningWhenLeaving() async throws {
+        let fixture = makeFixture()
+        let runtime = makeRuntime()
+        let turnID = "live-missed-completion"
+        await seedThread(in: runtime)
+        await runtime.handle(turnStarted(turnID))
+        await emitCommand(turnID, status: "inProgress", into: runtime)
+        for event in await runtime.bufferedEvents(sessionID: sessionID, replayPolicy: .all) {
+            await fixture.store.applyRuntimeEvent(event, lease: fixture.lease, sendsNotification: false)
+        }
+        let running = try XCTUnwrap(fixture.conversationStore.messages(for: sessionID).last)
+        XCTAssertTrue(running.activityPayload?.isInProgress == true)
+        let completed = CodexHistoryMessage(
+            id: try XCTUnwrap(running.stableID), role: "system", kind: .commandSummary, content: running.content,
+            activityPayload: ConversationActivityPayload(category: .runCommand, displayTitle: "命令", status: "completed"),
+            createdAt: running.createdAt, turnID: turnID, itemID: running.itemID, turnLifecycle: .inProgress
+        )
+        fixture.store.applyHistoryFirstPage(HistoryMessagesPage(messages: [completed]), sessionID: sessionID)
+        let updated = fixture.conversationStore.messages(for: sessionID)
+        XCTAssertEqual(updated.map(\.id), [running.id])
+        XCTAssertEqual(updated.first?.activityPayload?.status, "completed")
+    }
+
     func testOpeningCompletedHistoryStaysSilentAndNextLiveTurnCompletesOnce() async throws {
         let fixture = makeFixture()
         defer { fixture.store.disconnectWebSocket() }
@@ -370,7 +457,7 @@ final class CodexAppServerHistoryFeedbackTests: XCTestCase {
             transportFactory: { transport },
             configProvider: {
                 makeDirectAppServerConfig(project: project,
-                                          allowedMethods: ["initialize", "initialized", "thread/turns/list"],
+                                          allowedMethods: ["initialize", "initialized", "thread/turns/list", "thread/resume"],
                                           channels: [makeClaudeChannelMetadata()])
             }
         )
@@ -394,7 +481,7 @@ final class CodexAppServerHistoryFeedbackTests: XCTestCase {
         let lease: HostSessionLease
     }
 
-    private func makeFixture(socket: MockWebSocketClient? = nil) -> Fixture {
+    private func makeFixture(socket: (any SessionWebSocketClient)? = nil) -> Fixture {
         let appStore = makeIsolatedAppStore()
         if socket != nil { appStore.token = "test-token" }
         let conversationStore = ConversationStore()

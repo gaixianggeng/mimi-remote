@@ -55,10 +55,12 @@ struct ConversationTimelineView: View {
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        let source = conversationStore.timelineSource(for: displayedSessionID ?? "__none__")
-        let scope = source.scope
         let isDetailActive = isPhoneDetailActive
-        let displayedSession = isDetailActive ? displayedSessionID.flatMap { sessionStore.sessionsByID[$0] } : nil
+        let currentSource = conversationStore.timelineSource(for: displayedSessionID ?? "__none__")
+        let frame = isDetailActive ? sessionStore.timelineFrame(for: displayedSessionID, source: currentSource) : nil
+        let source = frame?.source ?? currentSource
+        let scope = source.scope
+        let displayedSession = frame?.session
         let timelineProvider = ConversationTimelineProvider(
             runtimeProvider: displayedSession?.runtimeProvider ?? displayedSession?.source
         )
@@ -93,17 +95,7 @@ struct ConversationTimelineView: View {
                 messages: source.messages
             )
             let isHistoryLoading = sessionStore.isShowingHistoryLoading(sessionID: displayedSessionID)
-            let liveStatus = displayedSessionID.flatMap { sessionID -> ConversationLiveStatus? in
-                guard let session = displayedSession else { return nil }
-                return ConversationLiveStatus.make(
-                    session: session,
-                    messages: source.messages,
-                    foregroundActivity: sessionStore.foregroundActivity(for: sessionID),
-                    runtimeActivity: sessionStore.runtimeActivitySnapshot(for: sessionID),
-                    tokenCounter: sessionStore.turnOutputTokensBySessionID[sessionID],
-                    readiness: sessionStore.conversationReadiness(for: session)
-                )
-            }
+            let liveStatus = frame?.status
             activeTurn = liveStatus.map { _ in ConversationTimelineActiveTurn(id: displayedSession?.activeTurnID) }
             let effectiveTimestampLocale = ConversationTimestampSeparatorPolicy.effectiveLocale(
                 appLocale: locale

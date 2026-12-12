@@ -33,7 +33,8 @@ struct ConversationTimelineReducer {
         snapshot rawSnapshot: [ConversationMessage],
         current rawCurrent: [ConversationMessage],
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
-        snapshotOrdering: SnapshotOrdering = .authoritative
+        snapshotOrdering: SnapshotOrdering = .authoritative,
+        resumesStreamingItems: Bool = false
     ) -> RebaseResult {
         let snapshot = deduplicatedSnapshot(rawSnapshot)
         let current = reconcilingLocalUserEchoes(rawCurrent, with: snapshot)
@@ -187,7 +188,9 @@ struct ConversationTimelineReducer {
         for currentIndex in current.indices {
             let existing = current[currentIndex]
             if let snapshotIndex = snapshotIndexByCurrentIndex[currentIndex] {
-                let authoritative = mergedMessage(snapshot: snapshot[snapshotIndex], existing: existing)
+                let authoritative = mergedMessage(
+                    snapshot: snapshot[snapshotIndex], existing: existing, resumesStreamingItems: resumesStreamingItems
+                )
                 let nodeIndex = nodes.count
                 nodes.append(Node(message: authoritative, currentIndex: currentIndex, snapshotIndex: snapshotIndex))
                 nodeIndexByCurrentIndex[currentIndex] = nodeIndex
@@ -434,9 +437,11 @@ struct ConversationTimelineReducer {
         }
     }
 
-    private func mergedMessage(snapshot: ConversationMessage, existing: ConversationMessage) -> ConversationMessage {
+    private func mergedMessage(
+        snapshot: ConversationMessage, existing: ConversationMessage, resumesStreamingItems: Bool = false
+    ) -> ConversationMessage {
         let shouldUseExistingTime = snapshot.isTimestampFallback && !existing.isTimestampFallback
-        let snapshotIsOlder = isSnapshotOlder(snapshot, than: existing)
+        let snapshotIsOlder = isSnapshotOlder(snapshot, than: existing, resumesStreamingItems: resumesStreamingItems)
         return ConversationMessage(
             id: existing.id,
             stableID: snapshot.stableID ?? existing.stableID,
@@ -461,7 +466,9 @@ struct ConversationTimelineReducer {
         )
     }
 
-    private func isSnapshotOlder(_ snapshot: ConversationMessage, than existing: ConversationMessage) -> Bool {
+    private func isSnapshotOlder(
+        _ snapshot: ConversationMessage, than existing: ConversationMessage, resumesStreamingItems: Bool
+    ) -> Bool {
         // 手机的「已送达」时间可能晚于服务器记录时间。已经匹配的本地占位
         // 以首次权威 user item 为准，才能取得确认状态和回合身份。
         if snapshot.role == .user, snapshot.sendStatus == .confirmed, snapshot.itemID != nil,
@@ -477,6 +484,23 @@ struct ConversationTimelineReducer {
             || isTerminalActivity(snapshot.activityPayload)
         if existingIsTerminal, !snapshotIsTerminal {
             return true
+        }
+        // 离开页面时只收到 item/started，重开后的历史可能是唯一带回完成结果的来源。
+        // 本地事件序号不能挡住同一过程项的终态，其他快照仍按版本和时间比较。
+        if !existingIsTerminal, snapshot.revision == nil,
+           let turnID = existing.turnID, !turnID.isEmpty, turnID == snapshot.turnID,
+           let itemID = existing.itemID, !itemID.isEmpty, itemID == snapshot.itemID {
+            if existing.activityPayload?.isInProgress == true, isTerminalActivity(snapshot.activityPayload) {
+                return false
+            }
+            // 只有恢复首屏有明确的后续回放边界。在线刷新、分页和无边界快照不能
+            // 按正文相似性吞掉或重复计算仍在路上的增量。
+            if resumesStreamingItems, existing.role == .assistant, snapshot.role == .assistant,
+               existing.kind == .message, snapshot.kind == .message,
+               existing.sendStatus == .sending, snapshot.sendStatus == .sending,
+               snapshot.contentByteCount > existing.contentByteCount, snapshot.content.hasPrefix(existing.content) {
+                return false
+            }
         }
         // 历史没有本地事件 revision。已经结束的正文仍能收敛尚在 streaming 的气泡，
         // 但不能覆盖已由实时终态确认的内容与失败/取消状态。
