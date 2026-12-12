@@ -37,4 +37,28 @@
     <xhtml:link rel="alternate" hreflang="zh-Hans" href="https://remote.code89757.com/privacy/?lang=zh" />
     <xhtml:link rel="alternate" hreflang="x-default" href="https://remote.code89757.com/privacy/" />
   </url>
+  <url>
+    <loc>https://remote.code89757.com/start/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://remote.code89757.com/start/" />
+    <xhtml:link rel="alternate" hreflang="zh-Hans" href="https://remote.code89757.com/start/?lang=zh" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://remote.code89757.com/start/" />
+  </url>
+  <url>
+    <loc>https://remote.code89757.com/start/?lang=zh</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://remote.code89757.com/start/" />
+    <xhtml:link rel="alternate" hreflang="zh-Hans" href="https://remote.code89757.com/start/?lang=zh" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://remote.code89757.com/start/" />
+  </url>
+  <url>
+    <loc>https://remote.code89757.com/updates/</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://remote.code89757.com/updates/" />
+    <xhtml:link rel="alternate" hreflang="zh-Hans" href="https://remote.code89757.com/updates/?lang=zh" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://remote.code89757.com/updates/" />
+  </url>
+  <url>
+    <loc>https://remote.code89757.com/updates/?lang=zh</loc>
+    <xhtml:link rel="alternate" hreflang="en" href="https://remote.code89757.com/updates/" />
+    <xhtml:link rel="alternate" hreflang="zh-Hans" href="https://remote.code89757.com/updates/?lang=zh" />
+    <xhtml:link rel="alternate" hreflang="x-default" href="https://remote.code89757.com/updates/" />
+  </url>
 </urlset>

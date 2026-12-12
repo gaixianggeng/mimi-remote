@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# 采集官网（web/）使用的 App 截图：简体中文 / 英文 × 浅色 / 深色。
+# 采集旧版 web/assets/shots 截图。新版首页使用 assets/demo，见 docs/operations/website.md。
 # 画面全部来自 Debug 种子数据（Demo Mac Studio、/Users/demo、占位 Token），
 # 不连接真实主机，不会出现维护者的项目、路径或凭据。
 #
@@ -21,7 +21,6 @@
 # 设备原本没有状态栏覆盖时才临时固定 09:41，结束后清掉。
 #
 # 产物：web/assets/shots/{iphone|ipad}-{场景}-{zh|en}-{light|dark}.webp
-# 页面用 [data-shot] 加当前语言与深浅色拼出文件名，见 web/site.js。
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
