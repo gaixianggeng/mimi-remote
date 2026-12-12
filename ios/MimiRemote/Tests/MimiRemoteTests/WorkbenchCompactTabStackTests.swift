@@ -566,7 +566,13 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
                 let bars = visibleTabBars(in: host.view)
                 let systemTabs = tabControllers(in: host)
                 if systemTabs.allSatisfy(\.isTabBarHidden),
-                   systemTabs.contains(where: { $0.selectedIndex == index }),
+                   systemTabs.contains(where: { controller in
+                       guard controller.selectedIndex == index,
+                             let page = controller.selectedViewController,
+                             page.viewIfLoaded?.window === window else { return false }
+                       // 等离开的页面完成切换，避免立即反向切换打断上一次转场。
+                       return controller.transitionCoordinator == nil && page.transitionCoordinator == nil
+                   }),
                    bars.count == 1,
                    let bar = bars.first,
                    bar.accessibilityIdentifier == "compactTabletTabBar",
@@ -601,27 +607,34 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             CompactWorkbenchTab.allCases.map { Optional($0.accessibilityIdentifier) }
         )
 
-        let probe = SessionTabMotionProbe(window: window)
-        let display = CADisplayLink(target: probe, selector: #selector(SessionTabMotionProbe.tick))
+        let sessionsIndex = try XCTUnwrap(CompactWorkbenchTab.allCases.firstIndex(of: .sessions))
+        let probe = SessionTabMotionProbe(window: window) {
+            // 转场中可能同时存在两个列表，只在已选中的会话页查找搜索框和首行。
+            tabControllers(in: host).first {
+                $0.selectedIndex == sessionsIndex && $0.selectedViewController?.viewIfLoaded?.window === window
+            }?.selectedViewController?.viewIfLoaded
+        }
+        let display = CADisplayLink(target: probe, selector: #selector(SessionTabMotionProbe.tick(_:)))
         display.add(to: .main, forMode: .common)
         defer { display.invalidate() }
         var previous: CompactWorkbenchTab = .sessions
         for tab in [CompactWorkbenchTab.devices, .sessions, .me, .sessions, .workspaces, .sessions] {
-            if tab == .sessions {
-                probe.samples.removeAll()
-                display.isPaused = false
-            } else {
-                display.isPaused = true
-            }
+            if tab == .sessions { probe.start() }
             let item = try XCTUnwrap(bar.items?.first { $0.accessibilityIdentifier == tab.accessibilityIdentifier })
             bar.delegate?.tabBar?(bar, didSelect: item)
             bar = try waitForSelection(tab)
             if tab == .sessions {
-                // 覆盖实际的标签切换动画，不能只检查最终静止的画面。
-                RunLoop.main.run(until: Date().addingTimeInterval(0.55))
-                display.isPaused = true
+                // 从点击前开始保留每一帧，按首个有效呈现帧计算覆盖时长，避免慢速 CI 空采。
+                let deadline = CACurrentMediaTime() + 4
+                while !probe.hasCoverage && CACurrentMediaTime() < deadline {
+                    RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+                }
+                probe.stop()
                 let frames = probe.samples
-                XCTAssertGreaterThanOrEqual(frames.count, 2, "未采到从 \(previous) 返回会话的可见帧")
+                guard probe.hasCoverage else {
+                    XCTFail("从 \(previous) 返回会话的可见帧不足：\(probe.diagnostics)")
+                    return
+                }
                 let minClearance = try XCTUnwrap(frames.map(\.clearance).min())
                 XCTAssertGreaterThanOrEqual(minClearance, -1, "切回会话时列表视口不能延伸到搜索框后面")
                 let first = try XCTUnwrap(frames.first)
@@ -1722,14 +1735,38 @@ private struct ReadOnlySubagentTabBarHost: View {
 @MainActor
 private final class SessionTabMotionProbe: NSObject {
     private let window: UIWindow
-    var samples: [(clearance: CGFloat, rowTop: CGFloat)] = []
+    private let sessionPage: () -> UIView?
+    private var recording = false
+    private var ticks = 0
+    private(set) var samples: [(timestamp: CFTimeInterval, clearance: CGFloat, rowTop: CGFloat)] = []
 
-    init(window: UIWindow) {
+    init(window: UIWindow, sessionPage: @escaping () -> UIView?) {
         self.window = window
+        self.sessionPage = sessionPage
     }
 
-    @objc func tick() {
-        guard let target = window.layer.presentation() else { return }
+    private var duration: CFTimeInterval {
+        guard let first = samples.first, let last = samples.last else { return 0 }
+        return last.timestamp - first.timestamp
+    }
+
+    var hasCoverage: Bool { samples.count >= 2 && duration >= 0.55 }
+    var diagnostics: String { "回调 \(ticks) 次，可见 \(samples.count) 帧，覆盖 \(duration) 秒" }
+
+    func start() {
+        samples.removeAll(keepingCapacity: true)
+        ticks = 0
+        recording = true
+    }
+
+    func stop() {
+        recording = false
+    }
+
+    @objc func tick(_ display: CADisplayLink) {
+        guard recording else { return }
+        ticks += 1
+        guard let page = sessionPage(), let target = window.layer.presentation() else { return }
         var search: UITextField?
         var list: UICollectionView?
         func visit(_ view: UIView) {
@@ -1741,12 +1778,14 @@ private final class SessionTabMotionProbe: NSObject {
             }
             for child in view.subviews { visit(child) }
         }
-        visit(window)
+        visit(page)
         guard let search = search?.layer.presentation(), let list,
               let viewport = list.layer.presentation(),
-              let row = list.cellForItem(at: IndexPath(item: 0, section: 0))?.layer.presentation() else { return }
+              let section = (0..<list.numberOfSections).first(where: { list.numberOfItems(inSection: $0) > 0 }),
+              let row = list.cellForItem(at: IndexPath(item: 0, section: section))?.layer.presentation() else { return }
         let bottom = search.convert(search.bounds, to: target).maxY
         samples.append((
+            timestamp: display.timestamp,
             clearance: viewport.convert(viewport.bounds, to: target).minY - bottom,
             rowTop: row.convert(row.bounds, to: target).minY
         ))
