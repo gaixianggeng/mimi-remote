@@ -9,6 +9,7 @@ export interface ApprovalContext {
   itemId?: string;
   /** Swarm 成员展示名（如 `@worker-1`），用于审批卡与主会话审批区分。 */
   swarmMemberLabel?: string;
+  swarmMemberId?: string;
 }
 
 export interface ServerApprovalSpec {
@@ -173,6 +174,7 @@ export function serverApprovalFor(
     ...(context.swarmMemberLabel
       ? {
           swarmMember: context.swarmMemberLabel,
+          swarmMemberId: context.swarmMemberId,
           agentNickname: context.swarmMemberLabel,
           sourceKind: "swarm_member",
         }
@@ -220,7 +222,6 @@ export function serverApprovalFor(
   const rawCommand =
     (typeof tool.rawInput?.CommandLine === "string" && tool.rawInput.CommandLine)
     || (typeof tool.rawInput?.command === "string" && tool.rawInput.command)
-    || attributedTitle
     || tool.title
     || `${kind} ${summarizeInput(tool.rawInput)}`;
 
@@ -231,7 +232,7 @@ export function serverApprovalFor(
       kind: "command",
       approvalId: null,
       environmentId: null,
-      command: withSwarmApprovalAttribution(rawCommand, context.swarmMemberLabel) ?? rawCommand,
+      command: rawCommand,
       cwd: context.cwd,
       availableDecisions,
       path: tool.locations?.[0]?.path ?? null,

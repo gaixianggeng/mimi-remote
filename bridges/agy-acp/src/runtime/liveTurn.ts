@@ -1,18 +1,10 @@
-import type { CollabAgentStatus } from "@mimi/appserver-kit/protocol/codex/v2/CollabAgentStatus.ts";
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import type { AcpPromptResult, AcpSessionUpdate } from "../acp/types.ts";
-import {
-  buildSwarmCollabItem,
-  collabStatusForTool,
-  identifyAgySwarmTool,
-  parseAgyChildToolCallId,
-  swarmAddChildSessionIds,
-  swarmMemberActivityMessage,
-  swarmWorkerLabel,
-} from "../agy/swarm.ts";
+import { identifyAgySwarmTool, isAgySubagentLaunchTool, type AgySwarmMember } from "../agy/swarm.ts";
+import { SwarmTracker, type TrackingEnd } from "../agy/swarmTracker.ts";
 import {
   acpToolToThreadItem,
   formatPlanMarkdown,
@@ -53,150 +45,87 @@ export class LiveTurn {
   private readonly toolItemIds = new Map<string, string>();
   private readonly rawIdByItemId = new Map<string, string>();
   private readonly toolStates = new Map<string, AcpToolState>();
-  /** worker 前缀工具单独存放，绝不能进入父会话 snapshot/时间线。 */
-  private readonly childToolStates = new Map<string, AcpToolState>();
+  // launch 完成前到达的前缀工具先等身份确认。没有确认时只保留普通工具行为。
+  private readonly pendingPrefixedTools = new Map<string, AcpToolState>();
+  private readonly pendingLaunches = new Set<string>();
+  private readonly completedSwarmCalls = new Set<string>();
+  private awaitingRoster = false;
   private readonly toolInvocationIndex = new Map<string, number>();
   private readonly overlappedToolItemIds = new Set<string>();
   private nextToolInvocationIndex = 0;
   private readonly completedItems: ThreadItem[] = [];
   private contextWindow: number | null = null;
   private contextUsed: number | null = null;
-  /** 已知 swarm / 子代理成员会话 ID，用于 demux `childId:callId`。 */
-  private readonly knownChildSessionIds = new Set<string>();
-  private readonly memberLabels = new Map<string, string>();
-  private readonly memberActivity = new Map<string, { status: CollabAgentStatus; message: string | null }>();
-  private readonly openChildToolIds = new Set<string>();
-  private readonly awaitingApprovalChildIds = new Set<string>();
-  private swarmRosterItemId: string | null = null;
-  private swarmRosterFingerprint: string | null = null;
-  private swarmWaitOpen = false;
-  private swarmActive = false;
+  private readonly swarm: SwarmTracker;
+  private rosterIndex?: number;
 
   constructor(
     readonly id: string,
     private readonly threadId: string,
     private readonly cwd: string,
     private readonly emit: Emit,
-  ) {}
+  ) {
+    this.swarm = new SwarmTracker(threadId, id);
+  }
 
   knownSwarmChildIds(): ReadonlySet<string> {
-    return this.knownChildSessionIds;
+    return this.swarm.ids;
   }
 
   memberLabel(childSessionId: string): string | undefined {
-    return this.memberLabels.get(childSessionId);
+    return this.swarm.label(childSessionId);
   }
 
-  noteMemberApproval(childSessionId: string, pending: boolean): void {
-    if (!this.knownChildSessionIds.has(childSessionId)) return;
-    if (pending) this.awaitingApprovalChildIds.add(childSessionId);
-    else this.awaitingApprovalChildIds.delete(childSessionId);
-    const label = this.memberLabels.get(childSessionId) ?? `@${childSessionId.slice(0, 8)}`;
-    this.memberActivity.set(childSessionId, {
-      status: pending ? "running" : (this.memberActivity.get(childSessionId)?.status ?? "running"),
-      message: pending ? `${label} awaiting approval` : (this.memberActivity.get(childSessionId)?.message ?? label),
-    });
+  noteMemberApproval(childSessionId: string, key: string, pending: boolean): void {
+    if (this.finished) return;
+    this.swarm.noteApproval(childSessionId, key, pending);
     this.publishSwarmRoster();
   }
 
-  registerKnownChildren(members: ReadonlyArray<{ conversationId: string; name: string; status: CollabAgentStatus; statusMessage: string }>): void {
-    for (const member of members) {
-      this.knownChildSessionIds.add(member.conversationId);
-      this.memberLabels.set(member.conversationId, member.name.startsWith("@") ? member.name : `@${member.name}`);
-      this.memberActivity.set(member.conversationId, {
-        status: member.status,
-        message: member.statusMessage,
-      });
-    }
-    if (members.length > 0) this.publishSwarmRoster();
+  registerKnownChildren(members: readonly AgySwarmMember[]): void {
+    if (this.finished) return;
+    if (members.some((row) => !this.swarm.ids.has(row.conversationId))) this.awaitingRoster = false;
+    this.swarm.applyRoster(members);
+    this.flushPrefixedTools();
+    this.publishSwarmRoster();
   }
 
-  /** coordinator prompt 已返回但 swarm worker / swarm_wait 仍在进行时保持后台活跃。 */
   hasBackgroundWork(): boolean {
-    if (this.swarmWaitOpen) return true;
-    if (this.openChildToolIds.size > 0) return true;
-    if (this.awaitingApprovalChildIds.size > 0) return true;
-    for (const activity of this.memberActivity.values()) {
-      if (activity.status === "running" || activity.status === "pendingInit") return true;
+    return this.awaitingRoster || this.swarm.hasWork();
+  }
+
+  needsRosterConfirmation(members: readonly AgySwarmMember[]): boolean {
+    return this.awaitingRoster || this.swarm.needsRosterConfirmation(members);
+  }
+
+  endTracking(reason: TrackingEnd, confirmed?: ReadonlySet<string>): void {
+    this.awaitingRoster = false;
+    this.swarm.end(reason, confirmed);
+    this.publishSwarmRoster();
+  }
+
+  private flushPrefixedTools(final = false): void {
+    for (const [id, state] of this.pendingPrefixedTools) {
+      if (this.swarm.observeChild(id, state)) {
+        this.pendingPrefixedTools.delete(id);
+      } else if (final) {
+        this.emitCompleted(acpToolToThreadItem(state, this.cwd, false, this.threadId));
+        this.pendingPrefixedTools.delete(id);
+      }
     }
-    return false;
   }
 
   private publishSwarmRoster(): void {
-    const childIds = [...this.knownChildSessionIds].filter((id) => !id.startsWith("swarm-pending:"));
-    if (childIds.length === 0) return;
-    const labels = Object.fromEntries(
-      childIds.map((id) => [id, this.memberLabels.get(id) ?? `@${id.slice(0, 8)}`]),
-    );
-    const activityByChild = Object.fromEntries(
-      childIds.map((id) => [
-        id,
-        this.memberActivity.get(id) ?? { status: "running" as const, message: labels[id] ?? null },
-      ]),
-    );
-    const anyRunning = childIds.some((id) => {
-      const status = activityByChild[id]?.status;
-      return status === "running" || status === "pendingInit" || this.awaitingApprovalChildIds.has(id);
-    });
-    const fingerprint = JSON.stringify({
-      childIds,
-      labels,
-      activityByChild,
-      status: anyRunning ? "inProgress" : "completed",
-    });
-    if (fingerprint === this.swarmRosterFingerprint) return;
-    this.swarmRosterFingerprint = fingerprint;
-    const itemId = this.swarmRosterItemId ?? `${this.id}:swarm-roster`;
-    const isNew = this.swarmRosterItemId === null;
-    this.swarmRosterItemId = itemId;
-    const item = buildSwarmCollabItem({
-      itemId,
-      senderThreadId: this.threadId,
-      childIds,
-      labels,
-      status: anyRunning ? "inProgress" : "completed",
-      activityByChild,
-    });
-    if (isNew) {
-      this.emitStarted(item);
+    const item = this.swarm.snapshot(true);
+    if (!item) return;
+    if (this.rosterIndex === undefined) {
+      this.rosterIndex = this.completedItems.length;
       this.completedItems.push(item);
-      return;
+      this.emitStarted(item);
+    } else {
+      this.completedItems[this.rosterIndex] = item;
+      this.emit("item/completed", this.scoped({ item }));
     }
-    this.upsertCompleted(item);
-  }
-
-  private upsertCompleted(item: ThreadItem): void {
-    const existingIndex = this.completedItems.findIndex((entry) => entry.id === item.id);
-    if (existingIndex >= 0) this.completedItems[existingIndex] = item;
-    else this.completedItems.push(item);
-    this.emit("item/completed", this.scoped({ item }));
-  }
-
-  private rememberChildrenFromItem(item: ThreadItem, state: AcpToolState): void {
-    if (item.type !== "collabAgentToolCall") return;
-    item.receiverThreadIds.forEach((childId, index) => {
-      if (childId.startsWith("swarm-pending:")) return;
-      this.knownChildSessionIds.add(childId);
-      const label = swarmWorkerLabel(state, childId, index);
-      this.memberLabels.set(childId, label);
-      const agentState = item.agentsStates[childId];
-      this.memberActivity.set(childId, {
-        status: agentState?.status ?? "running",
-        message: agentState?.message ?? label,
-      });
-    });
-  }
-
-  private updateChildActivityFromTool(childSessionId: string, state: AcpToolState, terminal: boolean): void {
-    const label = this.memberLabels.get(childSessionId) ?? `@${childSessionId.slice(0, 8)}`;
-    const message = `${label}: ${swarmMemberActivityMessage(state)}`;
-    this.memberActivity.set(childSessionId, {
-      status: collabStatusForTool(state, !terminal),
-      message,
-    });
-    if (terminal) this.openChildToolIds.delete(`${childSessionId}:${state.toolCallId}`);
-    else this.openChildToolIds.add(`${childSessionId}:${state.toolCallId}`);
-    this.publishSwarmRoster();
   }
 
   private nextUserItemId(): string {
@@ -312,9 +241,13 @@ export class LiveTurn {
           questions: null,
         });
       }
-      // 只投影父会话工具；childToolStates 已 demux，不得出现在 coordinator 快照。
+      // 已分流的成员工具不会写入父会话工具表。
       for (const state of this.toolStates.values()) {
         liveItems.push(acpToolToThreadItem(state, this.cwd, !done, this.threadId));
+      }
+      // 逆序历史投影先读到最新花名册，不被更晚落盘的派发回执覆盖。
+      if (this.rosterIndex !== undefined && this.rosterIndex !== liveItems.length - 1) {
+        liveItems.push(...liveItems.splice(this.rosterIndex, 1));
       }
     }
     return {
@@ -343,6 +276,7 @@ export class LiveTurn {
   }
 
   onUpdate(update: AcpSessionUpdate): void {
+    if (this.finished || this.explicitlyInterrupted) return;
     switch (update.sessionUpdate) {
       case "agent_thought_chunk": {
         const delta = update.content?.type === "text" ? (update.content.text ?? "") : "";
@@ -383,43 +317,11 @@ export class LiveTurn {
       case "tool_call":
       case "tool_call_update": {
         const rawToolCallId = typeof update.toolCallId === "string" ? update.toolCallId : "";
-        if (!rawToolCallId) return;
-        this.closeOpenText();
-
-        // Worker 工具复用 coordinator sessionId，且以 `childId:bareId` 前缀复用；
-        // 不得泄漏到主时间线，只更新对应成员状态。
-        const childCall = parseAgyChildToolCallId(rawToolCallId, this.knownChildSessionIds, {
-          rootSessionId: this.threadId,
-          swarmActive: this.swarmActive,
-        });
-        if (childCall) {
-          this.swarmActive = true;
-          this.knownChildSessionIds.add(childCall.childSessionId);
-          if (!this.memberLabels.has(childCall.childSessionId)) {
-            this.memberLabels.set(childCall.childSessionId, `@${childCall.childSessionId.slice(0, 8)}`);
-          }
-          const childRawId = `${childCall.childSessionId}:${childCall.bareToolCallId}`;
-          const itemId = this.itemIdForToolCall(childRawId);
-          const merged = mergeToolState(this.childToolStates.get(childRawId), {
-            toolCallId: itemId,
-            title: typeof update.title === "string" ? update.title : undefined,
-            kind: typeof update.kind === "string" ? update.kind : undefined,
-            status: typeof update.status === "string" ? update.status : undefined,
-            content: Array.isArray(update.content) ? update.content : undefined,
-            locations: Array.isArray(update.locations) ? update.locations : undefined,
-            rawInput: update.rawInput && typeof update.rawInput === "object" ? (update.rawInput as Record<string, unknown>) : undefined,
-            rawOutput: update.rawOutput,
-          });
-          const terminal = merged.status === "completed" || merged.status === "failed";
-          if (terminal) this.childToolStates.delete(childRawId);
-          else this.childToolStates.set(childRawId, merged);
-          this.updateChildActivityFromTool(childCall.childSessionId, merged, terminal);
-          return;
-        }
+        if (!rawToolCallId || this.completedSwarmCalls.has(rawToolCallId)) return;
 
         const itemId = this.itemIdForToolCall(rawToolCallId);
         const isFirst = !this.toolStates.has(rawToolCallId);
-        const merged = mergeToolState(this.toolStates.get(rawToolCallId), {
+        const merged = mergeToolState(this.toolStates.get(rawToolCallId) ?? this.pendingPrefixedTools.get(rawToolCallId), {
           toolCallId: itemId,
           title: typeof update.title === "string" ? update.title : undefined,
           kind: typeof update.kind === "string" ? update.kind : undefined,
@@ -429,13 +331,21 @@ export class LiveTurn {
           rawInput: update.rawInput && typeof update.rawInput === "object" ? (update.rawInput as Record<string, unknown>) : undefined,
           rawOutput: update.rawOutput,
         });
-        const terminal = merged.status === "completed" || merged.status === "failed";
-        const item = acpToolToThreadItem(merged, this.cwd, !terminal, this.threadId);
-        const swarm = identifyAgySwarmTool(merged);
-        if (swarm) this.swarmActive = true;
-        if (swarm?.tool === "swarm_wait") {
-          this.swarmWaitOpen = !terminal;
+        if (this.swarm.observeChild(rawToolCallId, merged)) {
+          this.publishSwarmRoster();
+          return;
         }
+        if (this.pendingPrefixedTools.has(rawToolCallId)
+          || ((this.pendingLaunches.size || this.awaitingRoster) && rawToolCallId.includes(":")
+            && !this.pendingLaunches.has(rawToolCallId) && !this.toolStates.has(rawToolCallId))) {
+          this.pendingPrefixedTools.set(rawToolCallId, merged);
+          return;
+        }
+        this.closeOpenText();
+        const terminal = merged.status === "completed" || merged.status === "failed";
+        if (!terminal && isAgySubagentLaunchTool(merged)) this.pendingLaunches.add(rawToolCallId);
+        if (terminal) this.pendingLaunches.delete(rawToolCallId);
+        const item = acpToolToThreadItem(merged, this.cwd, !terminal, this.threadId);
         if (isFirst) {
           if (!this.toolInvocationIndex.has(itemId)) {
             this.toolInvocationIndex.set(itemId, this.nextToolInvocationIndex++);
@@ -448,21 +358,23 @@ export class LiveTurn {
           }
           this.toolStates.set(rawToolCallId, merged);
           const started = acpToolToThreadItem({ ...merged, status: "in_progress" }, this.cwd, true, this.threadId);
-          this.rememberChildrenFromItem(started, merged);
           this.emitStarted(started);
         } else {
           this.toolStates.set(rawToolCallId, merged);
         }
         if (terminal) {
           this.toolStates.delete(rawToolCallId);
-          this.rememberChildrenFromItem(item, merged);
-          // swarm add 完成后用真实 conversation_id 刷新花名册。
-          for (const childId of swarmAddChildSessionIds(merged)) {
-            this.knownChildSessionIds.add(childId);
+          const identity = identifyAgySwarmTool(merged);
+          if (identity && !identity.mcp) this.completedSwarmCalls.add(rawToolCallId);
+          if (merged.status === "completed" && identity?.tool === "swarm" && isAgySubagentLaunchTool(merged)
+            && merged.rawOutput == null) {
+            this.awaitingRoster = true;
           }
-          if (item.type === "collabAgentToolCall") this.publishSwarmRoster();
           this.emitCompleted(item);
         }
+        this.swarm.observeParent(merged);
+        this.flushPrefixedTools();
+        this.publishSwarmRoster();
         return;
       }
 
@@ -518,30 +430,15 @@ export class LiveTurn {
       this.emitCompleted(acpToolToThreadItem(state, this.cwd, false, this.threadId));
     }
     this.toolStates.clear();
-    for (const [rawId, state] of this.childToolStates.entries()) {
-      const childCall = parseAgyChildToolCallId(rawId, this.knownChildSessionIds, {
-        rootSessionId: this.threadId,
-        swarmActive: this.swarmActive,
-      });
-      if (childCall) this.updateChildActivityFromTool(childCall.childSessionId, state, true);
-    }
-    this.childToolStates.clear();
-    this.swarmWaitOpen = false;
-    this.openChildToolIds.clear();
+    this.flushPrefixedTools(true);
 
     const stopReason = result?.stopReason;
-    if (this.explicitlyInterrupted) {
+    if (this.explicitlyInterrupted || (!errorMessage && stopReason === "cancelled")) {
       this.status = "interrupted";
-      for (const [childId, activity] of this.memberActivity) {
-        if (activity.status === "running" || activity.status === "pendingInit") {
-          this.memberActivity.set(childId, { status: "interrupted", message: activity.message });
-        }
-      }
-      if (this.knownChildSessionIds.size > 0) this.publishSwarmRoster();
+      this.endTracking("interrupt");
     } else if (errorMessage) {
       this.status = "failed";
-    } else if (stopReason === "cancelled") {
-      this.status = "interrupted";
+      if (this.hasBackgroundWork()) this.endTracking("failure");
     } else {
       this.status = "completed";
     }

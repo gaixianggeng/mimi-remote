@@ -1,8 +1,7 @@
-import { readFile } from "node:fs/promises";
+import { open } from "node:fs/promises";
 import path from "node:path";
 import type { CollabAgentStatus } from "@mimi/appserver-kit/protocol/codex/v2/CollabAgentStatus.ts";
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
-import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { AgySessionOrigin } from "./env.ts";
 import { isSafeSessionId, resolveAgyDataPaths } from "./env.ts";
 import type { AcpToolState } from "./tools.ts";
@@ -14,6 +13,10 @@ export const AGY_SWARM_TOOLS = new Set(["swarm", "post_message", "read_board", "
 export type AgySwarmToolName = "swarm" | "post_message" | "read_board" | "swarm_wait";
 
 const LEGACY_SWARM_TITLE_TO_TOOL = new Map<string, AgySwarmToolName>([
+  ["swarm", "swarm"],
+  ["read_board", "read_board"],
+  ["post_message", "post_message"],
+  ["swarm_wait", "swarm_wait"],
   ["Running swarm", "swarm"],
   ["Run swarm?", "swarm"],
   ["Run swarm", "swarm"],
@@ -29,6 +32,9 @@ const LEGACY_SWARM_TITLE_TO_TOOL = new Map<string, AgySwarmToolName>([
 ]);
 
 const SUBAGENT_TITLES = new Set([
+  "start_subagent",
+  "invoke_subagent",
+  "Run start_subagent",
   "Running start_subagent",
   "Run start_subagent?",
   "Running invoke_subagent",
@@ -42,20 +48,43 @@ export type AgySwarmIdentity = {
   mcp: boolean;
 };
 
-export type AgySwarmMember = {
+export type MemberStatus = "dispatched" | "running" | "parked" | "stopped" | "completed" | "failed" | "cancelled" | "unknown";
+
+export interface MemberFacts {
+  nickname?: string;
+  role?: string;
+  task?: string;
+  activity?: string;
+  activityStatus?: string;
+  result?: string;
+  resultSourceItemId?: string;
+  selected?: boolean;
+  memberStatus: MemberStatus;
+  statusSource: "dispatch" | "roster" | "tool" | "interrupt" | "timeout" | "processExit" | "rosterUnavailable" | "failure";
+  dispatchItemId?: string;
+}
+
+export interface AgySwarmMember {
   conversationId: string;
   name: string;
-  role: string;
-  status: CollabAgentStatus;
-  statusMessage: string;
-  killed: boolean;
-  parked: boolean;
-  stopped: boolean;
-  working: boolean;
-  awaitingApproval: boolean;
+  role?: string;
+  task?: string;
+  result?: string;
+  memberStatus: MemberStatus;
+}
+
+export type SwarmSnapshot = {
+  availability: "available" | "missing" | "unreadable";
+  members: AgySwarmMember[];
 };
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function preview(value: unknown, limit = 256): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const text = value.trim();
+  return text.length > limit ? text.slice(0, limit) + "…" : text || undefined;
+}
+
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
@@ -212,234 +241,148 @@ export function normalizeAgySwarmToolState(state: AcpToolState): AcpToolState {
   };
 }
 
-export function swarmAddChildSessionId(state: AcpToolState): string | undefined {
+// 只有上游确认的目标才可作为 receiver。请求中的 tasks 只是分工说明。
+export function swarmAddChildSessionIds(state: AcpToolState, sender?: string): string[] {
+  if (!isAgySubagentLaunchTool(state) || state.status === "failed") return [];
   const output = state.rawOutput;
-  if (!isRecord(output) || typeof output.conversation_id !== "string") return undefined;
-  const id = output.conversation_id.trim();
-  return NATIVE_ID.test(id) ? id : undefined;
+  if (!isRecord(output)) return [];
+  const ids = new Set<string>();
+  const multiple = Array.isArray(output.conversation_ids) ? output.conversation_ids : [];
+  for (const id of [output.conversation_id, ...multiple]) {
+    if (typeof id === "string" && NATIVE_ID.test(id) && id !== sender) ids.add(id);
+  }
+  return [...ids];
 }
 
-export function swarmAddChildSessionIds(state: AcpToolState): string[] {
-  const single = swarmAddChildSessionId(state);
-  const output = state.rawOutput;
-  const ids: string[] = [];
-  if (single) ids.push(single);
-  if (isRecord(output) && Array.isArray(output.conversation_ids)) {
-    for (const entry of output.conversation_ids) {
-      if (typeof entry !== "string") continue;
-      const id = entry.trim();
-      if (NATIVE_ID.test(id) && !ids.includes(id)) ids.push(id);
-    }
-  }
-  if (Array.isArray(state.rawInput?.tasks)) {
-    for (const task of state.rawInput.tasks) {
-      if (!isRecord(task)) continue;
-      const id =
-        typeof task.conversation_id === "string"
-          ? task.conversation_id.trim()
-          : typeof task.child_session_id === "string"
-            ? task.child_session_id.trim()
-            : "";
-      if (NATIVE_ID.test(id) && !ids.includes(id)) ids.push(id);
-    }
-  }
-  return ids;
+export function dispatchFacts(state: AcpToolState, childId: string, single: boolean): MemberFacts {
+  const input = state.rawInput;
+  const task = Array.isArray(input?.tasks) ? input.tasks.find((entry) => isRecord(entry)
+    && (entry.conversation_id === childId || entry.child_session_id === childId)) : undefined;
+  const assignment = isRecord(task) ? task : single ? input : undefined;
+  const handle = cleanHandle(assignment?.name);
+  return {
+    memberStatus: "dispatched",
+    statusSource: "dispatch",
+    dispatchItemId: state.toolCallId,
+    nickname: handle ? "@" + preview(handle, 80) : undefined,
+    task: preview(assignment?.task ?? assignment?.prompt ?? assignment?.Prompt),
+    role: preview(assignment?.role, 80),
+  };
 }
 
-export function swarmWorkerLabel(state: AcpToolState, childId: string, index = 0): string {
-  const name = cleanHandle(state.rawInput?.name);
-  if (name) {
-    const count = swarmAddChildSessionIds(state).length;
-    return count > 1 ? `@${name}-${index + 1}` : `@${name}`;
-  }
-  return `@${childId.slice(0, 8)}`;
-}
-
-/**
- * 解析 agy 1.5.x 复用到 coordinator 的 worker 前缀 toolCallId：`<childSessionId>:<bareId>`。
- * 优先命中已知成员集合；swarm 已激活时，对「不同于根会话且符合 NATIVE_ID」的前缀也接受，
- * 以便 worker 工具早于 members.json / add 完成到达时仍能 demux。
- */
+// 单凭字符串前缀（例如普通工具的命名空间）不授予子会话身份。
 export function parseAgyChildToolCallId(
   rawToolCallId: string,
   knownChildSessionIds: ReadonlySet<string>,
-  options?: { rootSessionId?: string; swarmActive?: boolean },
+  rootSessionId: string,
 ): { childSessionId: string; bareToolCallId: string } | undefined {
-  const trimmed = rawToolCallId.trim();
-  const splitAt = trimmed.indexOf(":");
-  if (splitAt <= 0 || splitAt >= trimmed.length - 1) return undefined;
-  const childSessionId = trimmed.slice(0, splitAt);
-  const bareToolCallId = trimmed.slice(splitAt + 1);
-  if (!NATIVE_ID.test(childSessionId) || !bareToolCallId.trim()) return undefined;
-  if (options?.rootSessionId && childSessionId === options.rootSessionId) return undefined;
-  if (knownChildSessionIds.has(childSessionId)) {
-    return { childSessionId, bareToolCallId };
+  const splitAt = rawToolCallId.indexOf(":");
+  if (splitAt <= 0) return undefined;
+  const childSessionId = rawToolCallId.slice(0, splitAt);
+  const bareToolCallId = rawToolCallId.slice(splitAt + 1);
+  if (!bareToolCallId.trim() || rootSessionId === childSessionId || !knownChildSessionIds.has(childSessionId)) {
+    return undefined;
   }
-  if (options?.swarmActive) {
-    return { childSessionId, bareToolCallId };
-  }
-  return undefined;
+  return { childSessionId, bareToolCallId };
 }
 
-export function swarmMemberActivityMessage(state: AcpToolState): string {
-  const title = state.title?.trim();
-  if (title) return title;
-  const kind = state.kind?.trim();
-  if (kind) return kind;
-  return "Working";
-}
+const legacyStatus: Record<MemberStatus, CollabAgentStatus> = {
+  running: "running", dispatched: "pendingInit", parked: "pendingInit", stopped: "shutdown",
+  completed: "completed", failed: "errored", cancelled: "interrupted", unknown: "notFound",
+};
 
-export function collabStatusForTool(state: AcpToolState, stillRunning: boolean): CollabAgentStatus {
-  if (state.status === "failed") return "errored";
-  if (state.status === "completed") return "completed";
-  if (!stillRunning) return "completed";
-  return "running";
+export function memberProjection(id: string, facts: MemberFacts, pendingApprovalCount = 0) {
+  const label = facts.nickname || "@" + id.slice(0, 8);
+  const detail = pendingApprovalCount ? "awaiting approval"
+    : facts.memberStatus === "running" && facts.activity ? facts.activity : facts.memberStatus;
+  return {
+    ...facts,
+    pendingApprovalCount,
+    status: legacyStatus[facts.memberStatus],
+    message: label + " " + detail,
+  };
 }
 
 export function buildSwarmCollabItem(params: {
   itemId: string;
   senderThreadId: string;
-  childIds: string[];
-  labels: Record<string, string>;
   status: "inProgress" | "completed" | "failed" | "interrupted";
   prompt?: string | null;
   model?: string | null;
-  activityByChild?: Record<string, { status: CollabAgentStatus; message: string | null }>;
+  agentsStates: Record<string, ReturnType<typeof memberProjection>>;
 }): ThreadItem {
-  const agentsStates: { [key: string]: { status: CollabAgentStatus; message: string | null } } = {};
-  for (const childId of params.childIds) {
-    const activity = params.activityByChild?.[childId];
-    agentsStates[childId] = {
-      status: activity?.status ?? (params.status === "failed" ? "errored" : params.status === "completed" ? "completed" : "running"),
-      message: activity?.message ?? params.labels[childId] ?? null,
-    };
-  }
   return {
     type: "collabAgentToolCall",
     id: params.itemId,
     tool: "spawnAgent",
     status: params.status,
     senderThreadId: params.senderThreadId,
-    receiverThreadIds: params.childIds,
+    receiverThreadIds: Object.keys(params.agentsStates),
     prompt: params.prompt ?? null,
     model: params.model ?? null,
     reasoningEffort: null,
-    agentsStates,
+    agentsStates: params.agentsStates,
   };
 }
 
-function brainRoot(origin: AgySessionOrigin, env: NodeJS.ProcessEnv): string {
-  const paths = resolveAgyDataPaths(env);
-  return path.join(origin === "other" ? paths.otherAppDataRoot : paths.appDataRoot, "brain");
+function memberStatus(entry: Record<string, unknown>): MemberStatus {
+  const phase = entry.phase;
+  if (entry.killed === true || entry.desired_state === "KILLED" || phase === "KILLED"
+    || phase === "CANCELLED" || phase === "CANCELED") return "cancelled";
+  if (phase === "FAILED" || phase === "ERROR") return "failed";
+  if (phase === "COMPLETED" || phase === "DONE") return "completed";
+  if (entry.desired_state === "STOPPED" || phase === "STOPPED") return "stopped";
+  if (entry.wake_mode === "mentions" || entry.wake_mode === "anything") return "parked";
+  if (entry.wake_mode === "working" && (entry.desired_state === undefined || entry.desired_state === "RUNNING")
+    && (phase === undefined || phase === "RUNNING")) return "running";
+  return "unknown";
 }
 
-function memberStatus(member: {
-  killed: boolean;
-  parked: boolean;
-  stopped: boolean;
-  working: boolean;
-}): CollabAgentStatus {
-  if (member.killed || member.stopped) return "errored";
-  if (member.working) return "running";
-  if (member.parked) return "completed";
-  return "completed";
-}
-
-function memberMessage(member: {
-  name: string;
-  role: string;
-  killed: boolean;
-  parked: boolean;
-  stopped: boolean;
-  working: boolean;
-}): string {
-  const handle = member.name.startsWith("@") ? member.name : `@${member.name}`;
-  if (member.killed) return `${handle} cancelled`;
-  if (member.stopped) return `${handle} stopped`;
-  if (member.working) return `${handle} running`;
-  if (member.parked) return `${handle} waiting`;
-  return `${handle} completed`;
-}
-
-export async function readAgySwarmMembers(params: {
+export async function readAgySwarmRoster(params: {
   rootSessionId: string;
   origin: AgySessionOrigin;
   env?: NodeJS.ProcessEnv;
-}): Promise<AgySwarmMember[]> {
+}): Promise<SwarmSnapshot> {
   const { rootSessionId, origin, env = process.env } = params;
-  if (!isSafeSessionId(rootSessionId) || !NATIVE_ID.test(rootSessionId)) return [];
-  const filePath = path.join(
-    brainRoot(origin, env),
-    rootSessionId,
-    ".system_generated",
-    "swarm",
-    "members.json",
-  );
-  let raw: string;
-  try {
-    const handle = Bun.file(filePath);
-    if (!(await handle.exists())) return [];
-    if (handle.size > MAX_MEMBERS_FILE_BYTES) return [];
-    raw = await handle.text();
-  } catch {
-    try {
-      raw = await readFile(filePath, "utf8");
-    } catch {
-      return [];
-    }
-  }
-
+  const unavailable: SwarmSnapshot = { availability: "unreadable", members: [] };
+  if (!isSafeSessionId(rootSessionId) || !NATIVE_ID.test(rootSessionId)) return unavailable;
+  const paths = resolveAgyDataPaths(env);
+  const root = origin === "other" ? paths.otherAppDataRoot : paths.appDataRoot;
+  const filePath = path.join(root, "brain", rootSessionId, ".system_generated", "swarm", "members.json");
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return [];
+    const file = await open(filePath, "r");
+    try {
+      const stat = await file.stat();
+      if (!stat.isFile() || stat.size > MAX_MEMBERS_FILE_BYTES) return unavailable;
+      const raw = Buffer.alloc(stat.size + 1);
+      const { bytesRead } = await file.read(raw, 0, raw.length, 0);
+      if (bytesRead !== stat.size) return unavailable;
+      parsed = JSON.parse(raw.toString("utf8", 0, bytesRead));
+    } finally {
+      await file.close();
+    }
+  } catch (error) {
+    return isRecord(error) && error.code === "ENOENT" ? { availability: "missing", members: [] } : unavailable;
   }
-  if (!isRecord(parsed) || !isRecord(parsed.members)) return [];
-
-  const out: AgySwarmMember[] = [];
+  if (!isRecord(parsed) || !isRecord(parsed.members)) return unavailable;
+  const members = new Map<string, AgySwarmMember>();
   for (const [name, entry] of Object.entries(parsed.members)) {
     if (!isRecord(entry)) continue;
-    const conversationId =
-      typeof entry.conversation_id === "string" ? entry.conversation_id.trim() : "";
-    if (!NATIVE_ID.test(conversationId) || conversationId === rootSessionId) continue;
-    const role = typeof entry.role === "string" && entry.role.trim() ? entry.role.trim() : "worker";
-    if (role === "coordinator") continue;
-    const killed =
-      entry.killed === true || entry.desired_state === "KILLED" || entry.phase === "KILLED";
-    const stopped = entry.desired_state === "STOPPED" || entry.phase === "STOPPED";
-    const parked = entry.wake_mode === "mentions" || entry.wake_mode === "anything";
-    const working =
-      !killed
-      && entry.wake_mode === "working"
-      && (entry.desired_state === undefined || entry.desired_state === "RUNNING")
-      && (entry.phase === undefined || entry.phase === "RUNNING");
-    const member = {
+    const conversationId = entry.conversation_id;
+    if (typeof conversationId !== "string" || !NATIVE_ID.test(conversationId) || conversationId === rootSessionId) continue;
+    const role = preview(entry.role, 80);
+    if (role?.toLowerCase() === "coordinator") continue;
+    members.set(conversationId, {
       conversationId,
-      name: name.trim() || conversationId.slice(0, 8),
+      name: preview(cleanHandle(name), 80) ?? conversationId.slice(0, 8),
       role,
-      killed,
-      parked,
-      stopped,
-      working,
-      awaitingApproval: false,
-    };
-    out.push({
-      ...member,
-      status: memberStatus(member),
-      statusMessage: memberMessage(member),
+      memberStatus: memberStatus(entry),
+      task: preview(entry.task),
+      result: preview(entry.result, 512),
     });
   }
-  return out;
-}
-
-export function swarmMembersHaveBackgroundWork(members: readonly AgySwarmMember[]): boolean {
-  return members.some((member) => member.working || member.awaitingApproval);
-}
-
-export function attributionPrefix(memberLabel: string): string {
-  const handle = memberLabel.startsWith("@") ? memberLabel : `@${memberLabel}`;
-  return `[Swarm ${handle}]`;
+  return { availability: "available", members: [...members.values()] };
 }
 
 export function withSwarmApprovalAttribution(
@@ -447,53 +390,8 @@ export function withSwarmApprovalAttribution(
   memberLabel: string | undefined,
 ): string | undefined {
   if (!memberLabel) return title;
-  const prefix = attributionPrefix(memberLabel);
+  const prefix = "[Swarm " + (memberLabel.startsWith("@") ? memberLabel : "@" + memberLabel) + "]";
   const base = title?.trim() || "Request approval";
   if (base.startsWith(prefix)) return base;
-  return `${prefix} ${base}`;
-}
-
-/** 把磁盘花名册投影为最后一回合的 collabAgentToolCall，供重连/冷读恢复成员状态。 */
-export async function appendSwarmRosterToTurns(params: {
-  rootSessionId: string;
-  origin: AgySessionOrigin;
-  turns: Turn[];
-  env?: NodeJS.ProcessEnv;
-}): Promise<Turn[]> {
-  const members = await readAgySwarmMembers({
-    rootSessionId: params.rootSessionId,
-    origin: params.origin,
-    env: params.env,
-  });
-  if (members.length === 0 || params.turns.length === 0) return params.turns;
-  const childIds = members.map((member) => member.conversationId);
-  const labels = Object.fromEntries(
-    members.map((member) => [
-      member.conversationId,
-      member.name.startsWith("@") ? member.name : `@${member.name}`,
-    ]),
-  );
-  const activityByChild = Object.fromEntries(
-    members.map((member) => [
-      member.conversationId,
-      { status: member.status, message: member.statusMessage },
-    ]),
-  );
-  const anyRunning = members.some((member) => member.working || member.awaitingApproval);
-  const last = params.turns[params.turns.length - 1]!;
-  const rosterItem = buildSwarmCollabItem({
-    itemId: `${params.rootSessionId}:swarm-roster`,
-    senderThreadId: params.rootSessionId,
-    childIds,
-    labels,
-    status: anyRunning ? "inProgress" : "completed",
-    activityByChild,
-  });
-  const withoutOldRoster = last.items.filter((item) => item.id !== rosterItem.id);
-  const nextLast: Turn = {
-    ...last,
-    items: [...withoutOldRoster, rosterItem],
-    status: anyRunning && last.status === "completed" ? "inProgress" : last.status,
-  };
-  return [...params.turns.slice(0, -1), nextLast];
+  return prefix + " " + base;
 }

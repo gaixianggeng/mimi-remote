@@ -1,18 +1,18 @@
-import { expect, test } from "bun:test";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { expect, test, afterEach } from "bun:test";
+import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
-  appendSwarmRosterToTurns,
   identifyAgySwarmTool,
   isAgySubagentLaunchTool,
   normalizeAgySwarmToolState,
   parseAgyChildToolCallId,
-  readAgySwarmMembers,
+  readAgySwarmRoster,
   withSwarmApprovalAttribution,
 } from "../src/agy/swarm.ts";
 import { acpToolToThreadItem, type AcpToolState } from "../src/agy/tools.ts";
 import { serverApprovalFor } from "../src/runtime/approvals.ts";
+import { updatesToTurns } from "../src/agy/history.ts";
 import { LiveTurn } from "../src/runtime/liveTurn.ts";
 
 function tool(partial: Partial<AcpToolState> & { toolCallId: string }): AcpToolState {
@@ -72,8 +72,7 @@ test("child tool states stay out of parent snapshots and roster upserts in place
     {
       conversationId: "worker-1",
       name: "explorer",
-      status: "running",
-      statusMessage: "@explorer running",
+      memberStatus: "running",
     },
   ]);
 
@@ -115,8 +114,7 @@ test("demuxes child-prefixed tool calls onto swarm roster instead of parent time
     {
       conversationId: "worker-1",
       name: "explorer",
-      status: "running",
-      statusMessage: "@explorer running",
+      memberStatus: "running",
     },
   ]);
 
@@ -140,18 +138,14 @@ test("demuxes child-prefixed tool calls onto swarm roster instead of parent time
   expect(turn.hasBackgroundWork()).toBe(true);
 });
 
-test("parseAgyChildToolCallId only accepts known or swarm-active child prefixes", () => {
-  expect(parseAgyChildToolCallId("worker-1:call", new Set(["worker-1"]))).toEqual({
+test("a prefix needs confirmed membership and cannot refer to the root", () => {
+  const ids = new Set(["root", "worker-1"]);
+  expect(parseAgyChildToolCallId("worker-1:call", ids, "root")).toEqual({
     childSessionId: "worker-1",
     bareToolCallId: "call",
   });
-  expect(parseAgyChildToolCallId("unknown:call", new Set())).toBeUndefined();
-  expect(
-    parseAgyChildToolCallId("unknown:call", new Set(), { rootSessionId: "root", swarmActive: true }),
-  ).toEqual({ childSessionId: "unknown", bareToolCallId: "call" });
-  expect(
-    parseAgyChildToolCallId("root:call", new Set(), { rootSessionId: "root", swarmActive: true }),
-  ).toBeUndefined();
+  expect(parseAgyChildToolCallId("unknown:call", ids, "root")).toBeUndefined();
+  expect(parseAgyChildToolCallId("root:call", ids, "root")).toBeUndefined();
 });
 
 test("approval params attribute swarm member and keep command readable", () => {
@@ -171,12 +165,15 @@ test("approval params attribute swarm member and keep command readable", () => {
       turnId: "root:turn:1",
       cwd: "/workspace",
       swarmMemberLabel: "@explorer",
+      swarmMemberId: "worker-1",
     },
   );
   expect(approval.params.swarmMember).toBe("@explorer");
   expect(approval.params.agentNickname).toBe("@explorer");
   expect(approval.params.sourceKind).toBe("swarm_member");
-  expect(String(approval.params.command)).toContain("[Swarm @explorer]");
+  expect(approval.params.command).toBe("pwd");
+  expect(approval.params.swarmMemberId).toBe("worker-1");
+  expect(approval.params.threadId).toBe("root");
   expect(String(approval.params.toolName)).toContain("[Swarm @explorer]");
 });
 
@@ -185,8 +182,15 @@ test("withSwarmApprovalAttribution is idempotent", () => {
   expect(withSwarmApprovalAttribution("[Swarm @w1] Run pwd", "@w1")).toBe("[Swarm @w1] Run pwd");
 });
 
-test("readAgySwarmMembers and appendSwarmRosterToTurns restore disk roster", async () => {
+let temporaryHome: string | undefined;
+afterEach(async () => {
+  if (temporaryHome) await rm(temporaryHome, { recursive: true, force: true });
+  temporaryHome = undefined;
+});
+
+test("cold replay restores running and parked members without reopening a finished coordinator", async () => {
   const home = await mkdtemp(path.join(os.tmpdir(), "agy-swarm-"));
+  temporaryHome = home;
   const sessionId = "sess-swarm-1";
   const swarmDir = path.join(home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "swarm");
   await mkdir(swarmDir, { recursive: true });
@@ -216,32 +220,18 @@ test("readAgySwarmMembers and appendSwarmRosterToTurns restore disk roster", asy
     }),
   );
 
-  const env = { ...process.env, HOME: home };
-  const members = await readAgySwarmMembers({ rootSessionId: sessionId, origin: "cli", env });
+  const env = { HOME: home };
+  const { members } = await readAgySwarmRoster({ rootSessionId: sessionId, origin: "cli", env });
   expect(members.map((member) => member.conversationId).sort()).toEqual(["child-1", "child-2"]);
-  expect(members.find((member) => member.conversationId === "child-1")?.working).toBe(true);
-
-  const turns = await appendSwarmRosterToTurns({
-    rootSessionId: sessionId,
-    origin: "cli",
-    env,
-    turns: [
-      {
-        id: `${sessionId}:turn:1`,
-        rootTurnId: null,
-        items: [{ type: "userMessage", id: "u1", clientId: null, content: [{ type: "text", text: "/swarm", text_elements: [] }] }],
-        itemsView: "full",
-        status: "completed",
-        error: null,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
-      },
-    ],
-  });
+  expect(members.find((member) => member.conversationId === "child-1")?.memberStatus).toBe("running");
+  expect(members.find((member) => member.conversationId === "child-2")?.memberStatus).toBe("parked");
+  const turns = updatesToTurns(sessionId, "/workspace", [
+    { sessionUpdate: "user_message_chunk", content: { type: "text", text: "/swarm" } },
+  ], false, members);
   const roster = turns[0]?.items.find((item) => item.type === "collabAgentToolCall");
   expect(roster?.type).toBe("collabAgentToolCall");
   if (roster?.type !== "collabAgentToolCall") return;
   expect(roster.receiverThreadIds).toEqual(["child-1", "child-2"]);
-  expect(turns[0]?.status).toBe("inProgress");
+  expect(roster.status).toBe("inProgress");
+  expect(turns[0]?.status).toBe("completed");
 });

@@ -6,12 +6,12 @@ import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadIte
 import type { AcpPlanEntry, AcpToolCallContent, AcpToolCallLocation, AcpToolCallStatus } from "../acp/types.ts";
 import {
   buildSwarmCollabItem,
-  collabStatusForTool,
+  dispatchFacts,
+  memberProjection,
   identifyAgySwarmTool,
   isAgySubagentLaunchTool,
   normalizeAgySwarmToolState,
   swarmAddChildSessionIds,
-  swarmWorkerLabel,
 } from "./swarm.ts";
 
 const SAFE_TOOL_CALL_ID = /^[A-Za-z0-9._-]{1,80}$/;
@@ -81,6 +81,7 @@ export function toolItemOutputFingerprint(item: ThreadItem): string | undefined 
 }
 
 export interface AcpToolState {
+  nativeToolCallId?: string;
   toolCallId: string;
   title?: string;
   kind?: string;
@@ -237,19 +238,16 @@ export function acpToolToThreadItem(
 ): ThreadItem {
   const normalized = normalizeAgySwarmToolState(state);
   if (isAgySubagentLaunchTool(normalized)) {
-    const childIds = swarmAddChildSessionIds(normalized);
+    const childIds = swarmAddChildSessionIds(normalized, senderThreadId);
     const terminal = normalized.status === "completed" || normalized.status === "failed";
     // 尚无真实 conversation_id 时不写入可导航 receiver，避免留下 swarm-pending 幽灵成员。
     if (childIds.length > 0) {
-      const labels: Record<string, string> = {};
-      childIds.forEach((childId, index) => {
-        labels[childId] = swarmWorkerLabel(normalized, childId, index);
-      });
       return buildSwarmCollabItem({
         itemId: normalized.toolCallId,
         senderThreadId: senderThreadId ?? "",
-        childIds,
-        labels,
+        agentsStates: Object.fromEntries(childIds.map((id) => [
+          id, memberProjection(id, dispatchFacts(normalized, id, childIds.length === 1)),
+        ])),
         status: !stillRunning && !terminal
           ? "interrupted"
           : normalized.status === "failed"
@@ -264,15 +262,6 @@ export function acpToolToThreadItem(
             : undefined) ?? normalized.rawInput,
           "model",
         ) ?? null,
-        activityByChild: Object.fromEntries(
-          childIds.map((childId, index) => [
-            childId,
-            {
-              status: collabStatusForTool(normalized, stillRunning && !terminal),
-              message: labels[childId] ?? swarmWorkerLabel(normalized, childId, index),
-            },
-          ]),
-        ),
       });
     }
   }

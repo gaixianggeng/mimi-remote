@@ -1,3 +1,5 @@
+import { projectSwarmHistory } from "./swarmTracker.ts";
+import type { AgySwarmMember } from "./swarm.ts";
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
@@ -40,6 +42,7 @@ export function updatesToTurns(
   cwd: string,
   updates: readonly AcpSessionUpdate[],
   running = false,
+  members: readonly AgySwarmMember[] = [],
 ): Turn[] {
   const turns: TurnBuilder[] = [];
   let current: TurnBuilder | undefined;
@@ -170,6 +173,7 @@ export function updatesToTurns(
           rawInput: update.rawInput && typeof update.rawInput === "object" ? (update.rawInput as Record<string, unknown>) : undefined,
           rawOutput: update.rawOutput,
         });
+        merged.nativeToolCallId = rawToolCallId;
         turn.toolStates.set(itemId, merged);
         const existingIndex = turn.toolIndices.get(itemId);
         const item = acpToolToThreadItem(merged, cwd, true, sessionId);
@@ -200,6 +204,7 @@ export function updatesToTurns(
   }
 
   const lastTurn = turns[turns.length - 1];
+  const known = new Set(members.map((row) => row.conversationId));
   return turns.map((draft) => {
     const isActiveTurn = running && draft === lastTurn;
     const finalizedItems = draft.items.map((item) => {
@@ -211,7 +216,8 @@ export function updatesToTurns(
     return {
       id: draft.id,
       rootTurnId: null,
-      items: finalizedItems,
+      items: projectSwarmHistory(sessionId, draft.id, finalizedItems, draft.toolStates, known,
+        draft === lastTurn ? members : [], isActiveTurn),
       itemsView: "full",
       status,
       error: null,
