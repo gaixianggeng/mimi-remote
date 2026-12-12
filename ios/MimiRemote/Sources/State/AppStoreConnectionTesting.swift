@@ -34,7 +34,9 @@ extension AppStore {
             token: token,
             timeout: timeout,
             config: config,
-            transportFactory: transportFactory
+            transportFactory: transportFactory,
+            // 预检只握手，不提交业务请求。保留明确取消，避免把它误报为请求结果未知。
+            preservesInitializeCancellation: true
         )
     }
 
