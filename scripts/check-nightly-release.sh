@@ -424,7 +424,9 @@ trust_run = trust.fetch("run")
   'gaixianggeng/mimi-remote', 'refs/heads/main',
   'GITHUB_SHA', 'CANDIDATE_SOURCE_REF', '^[0-9a-f]{40}$',
   'git rev-parse HEAD', '+refs/heads/main:refs/remotes/origin/main',
-  'head_sha', 'main_sha', '"$GITHUB_SHA" == "$CANDIDATE_SOURCE_REF"'
+  '"$head_sha" == "$GITHUB_SHA"', '"$GITHUB_SHA" == "$CANDIDATE_SOURCE_REF"',
+  'git rev-parse refs/remotes/origin/main',
+  'git merge-base --is-ancestor "$CANDIDATE_SOURCE_REF" "$main_sha"'
 ].each { |needle| fail_check("iOS trust gate 缺少 #{needle}") unless trust_run.include?(needle) }
 upload = app.dig("env", "IOS_TESTFLIGHT_UPLOAD").to_s
 fail_check("iOS upload 必须严格使用 1/0 二选一") unless upload.include?("'1'") && upload.include?("'0'") && app.dig("env", "IOS_TESTFLIGHT_VALIDATE").to_s == "0"
@@ -704,6 +706,62 @@ self_test() {
   cp "$ROOT_DIR/scripts/generate-nightly-what-to-test.rb" "$test_root/scripts/"
   MIMI_NIGHTLY_RELEASE_ROOT="$test_root" "$0" --check >/dev/null
   ruby "$test_root/scripts/generate-nightly-what-to-test.rb" --self-test >/dev/null
+
+  # 在临时 Git 仓库执行真实签名前守卫，无需签名或上传。
+  ruby - "$test_root/.github/workflows/ios-ci.yml" "$test_root" <<'RUBY'
+require "open3"
+require "yaml"
+
+workflow_path, test_root = ARGV
+release = YAML.safe_load(File.read(workflow_path), aliases: true).fetch("jobs").fetch("app-store-release")
+guard = release.fetch("steps").find { |item| item["name"] == "Trust gate before App Store signing" }.fetch("run")
+origin = File.join(test_root, "source-origin")
+checkout = File.join(test_root, "source-checkout")
+
+git = lambda do |directory, *args|
+  output, status = Open3.capture2e(
+    "git", "-C", directory, "-c", "user.name=Release Fixture", "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *args
+  )
+  abort "iOS trust gate fixture: git #{args.first} failed" unless status.success?
+  output.strip
+end
+
+git.call(test_root, "init", "-q", "-b", "main", origin)
+git.call(origin, "commit", "-qm", "base", "--allow-empty")
+base = git.call(origin, "rev-parse", "HEAD")
+git.call(origin, "commit", "-qm", "candidate", "--allow-empty")
+candidate = git.call(origin, "rev-parse", "HEAD")
+git.call(test_root, "clone", "-q", origin, checkout)
+git.call(checkout, "checkout", "--detach", candidate)
+
+event = {
+  "GITHUB_REPOSITORY" => "gaixianggeng/mimi-remote", "GITHUB_REF" => "refs/heads/main",
+  "GITHUB_SHA" => candidate, "CANDIDATE_SOURCE_REF" => candidate
+}
+check_guard = lambda do |name, expected_error = nil, overrides = {}|
+  output, status = Open3.capture2e(event.merge(overrides), "bash", "-c", guard, chdir: checkout)
+  passed = expected_error ? !status.success? && output.include?(expected_error) : status.success?
+  abort "iOS trust gate 行为回归失败：#{name}" unless passed
+end
+
+check_guard.call("候选是 main 尖端")
+git.call(origin, "commit", "-qm", "advance main", "--allow-empty")
+check_guard.call("main 快进后仍接受原候选")
+check_guard.call("其他仓库", "只允许在官方仓库", "GITHUB_REPOSITORY" => "example/fork")
+check_guard.call("其他分支", "只允许从 refs/heads/main", "GITHUB_REF" => "refs/heads/topic")
+check_guard.call("无效事件 SHA", "需要 40 位 immutable event SHA", "GITHUB_SHA" => "main")
+check_guard.call("无效候选 SHA", "source_ref 必须是 40 位", "CANDIDATE_SOURCE_REF" => "main")
+check_guard.call("候选与事件不符", "必须与事件提交一致", "CANDIDATE_SOURCE_REF" => base)
+check_guard.call("checkout 与事件不符", "必须与事件提交一致", "GITHUB_SHA" => base, "CANDIDATE_SOURCE_REF" => base)
+
+# checkout 仍缓存包含候选的 origin/main。守卫必须 fetch 后发现候选已不可达。
+git.call(origin, "checkout", "--detach", base)
+git.call(origin, "commit", "-qm", "replace main", "--allow-empty")
+git.call(origin, "branch", "-f", "main", "HEAD")
+check_guard.call("候选已不在 main 历史中", "不在当前 origin/main 历史中")
+puts "iOS trust gate 行为回归通过：main 快进、来源绑定和不可达提交。"
+RUBY
 
   # 执行真实 plan shell 并替换 Actions API，验证去重结果而不触发签名或上传。
   ruby - "$ROOT_DIR/.github/workflows/nightly.yml" "$test_root" <<'RUBY'
