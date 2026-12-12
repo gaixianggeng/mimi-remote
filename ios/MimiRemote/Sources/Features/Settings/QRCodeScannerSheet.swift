@@ -23,6 +23,11 @@ enum QRCodeScannerFailure: Equatable {
     case managedConnectionRequired(String)
     case onboardingError(MappedPairingError)
 
+    static func cameraInputCreationFailed(_: Error) -> QRCodeScannerFailure {
+        // 相机框架的错误只适合诊断，扫码页应给出用户能执行的替代方式。
+        .configurationFailed(L10n.text("ui.unable_to_access_camera_input_please_use_manual"))
+    }
+
     var message: String {
         switch self {
         case .permissionDenied:
@@ -693,7 +698,7 @@ private final class QRCodeScannerViewController: UIViewController, AVCaptureMeta
             }
             captureSession.addInput(input)
         } catch {
-            reportFailure(.configurationFailed(L10n.format("ui.failed_to_open_camera_value", error.localizedDescription)))
+            reportFailure(.cameraInputCreationFailed(error))
             return
         }
 
