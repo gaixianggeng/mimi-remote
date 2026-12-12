@@ -258,7 +258,7 @@ extension SessionStore {
                         abandonMimiSelection(profileID: context.profile.id, controller: controller)
                     }
                     // 接口回执异常使用可操作的提示，配对和中转的业务拒绝保留具体原因。
-                    let reason = error is AgentAPIError ? UserFacingError(error).message : error.localizedDescription
+                    let reason = Self.mimiRelayActivationFailureReason(error)
                     mimiRelayNotice = L10n.format("ui.relay_activation_failed", reason)
                     // 免费节点身份没有改变；启用失败时重新验证原连接，不要求用户重新扫码。
                     if context.profile.connectionRoute == .customTailcat {
@@ -268,6 +268,16 @@ extension SessionStore {
                 }
             }
         } catch { mimiRelayNotice = error.localizedDescription }
+    }
+
+    static func mimiRelayActivationFailureReason(_ error: Error) -> String {
+        if error is URLError {
+            return L10n.text("ui.managed_devices_pairing_network_error")
+        }
+        if error is AgentAPIError {
+            return UserFacingError(error).message
+        }
+        return error.localizedDescription
     }
 
     private func useFreeConnectionAfterRelayFailure() {

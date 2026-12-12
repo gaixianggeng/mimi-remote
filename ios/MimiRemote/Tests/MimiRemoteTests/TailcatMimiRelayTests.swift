@@ -336,6 +336,13 @@ extension TailcatExperimentRoutingTests {
         )
         sessions.activateMimiRelay()
         await sessions.mimiRelay.task?.value
+        XCTAssertEqual(
+            sessions.mimiRelayNotice,
+            L10n.format(
+                "ui.relay_activation_failed",
+                L10n.text("ui.managed_devices_pairing_network_error")
+            )
+        )
         sessions.activateMimiRelay()
         await sessions.mimiRelay.task?.value
 
@@ -349,6 +356,13 @@ extension TailcatExperimentRoutingTests {
         XCTAssertEqual(ids.count, 2)
         XCTAssertEqual(Set(ids).count, 2, "传输失败后已回滚的请求不能再次用于启用")
         XCTAssertEqual(requests.filter { $0.url?.lastPathComponent == "rollback" }.count, 2)
+    }
+
+    func testRelayActivationTimeoutUsesNetworkRecoveryMessage() {
+        XCTAssertEqual(
+            SessionStore.mimiRelayActivationFailureReason(URLError(.timedOut)),
+            L10n.text("ui.managed_devices_pairing_network_error")
+        )
     }
 
     func testCancelledActivationClearsRequestWithoutDeletingNextAttempt() async throws {
