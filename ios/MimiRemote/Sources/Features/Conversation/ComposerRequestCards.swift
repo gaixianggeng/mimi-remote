@@ -881,7 +881,7 @@ struct PendingApprovalActionCard: View {
                 HStack(spacing: 10) {
                     if approval.kind == "command", !isDetailsExpanded {
                         Text(verbatim: text)
-                            .font(themeStore.codeFont(size: commandSize))
+                            .font(themeStore.codeFont(scaledMetric: commandSize))
                             .foregroundStyle(tokens.codeText)
                             .lineSpacing(3)
                             .lineLimit(horizontalSizeClass == .compact ? 3 : 4)
@@ -932,7 +932,7 @@ struct PendingApprovalActionCard: View {
 
     private func approvalDetailsText(_ text: String, tokens: ThemeTokens) -> some View {
         Text(verbatim: text)
-            .font(themeStore.codeFont(size: commandSize))
+            .font(themeStore.codeFont(scaledMetric: commandSize))
             .foregroundStyle(tokens.codeText)
             .lineSpacing(3)
             .textSelection(.enabled)

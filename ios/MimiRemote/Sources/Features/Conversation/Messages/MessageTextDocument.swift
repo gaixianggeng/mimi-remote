@@ -29,6 +29,10 @@ enum MessageTextContent: Equatable {
 
 struct MessageTextDocument {
     struct CodeBlock {
+        static let inset: CGFloat = 12
+        let headerHeight: CGFloat
+
+        let indent: CGFloat
         let range: NSRange
         let text: String
         let language: String?
@@ -129,7 +133,6 @@ struct MessageTextStyle: Equatable {
     /// 避免三位序号（如 `100.`）或大字号下超出 tabStop 把正文挤到下一行。
     func resolvedListMarkerWidth(markers: [String], ordered: Bool) -> CGFloat {
         let baseWidth: CGFloat = ordered ? 30 : 22
-        let markerGap: CGFloat = max(6, ceil(markdown.scaled(6)))
         let numberFont = listMarkerFont(ordered: true)
         let symbolFont = listMarkerFont(ordered: false)
         let maxGlyphWidth = markers.reduce(CGFloat(0)) { currentMax, marker in
@@ -138,6 +141,15 @@ struct MessageTextStyle: Equatable {
             return max(currentMax, width)
         }
         return max(baseWidth, ceil(maxGlyphWidth) + markerGap)
+    }
+
+    private var markerGap: CGFloat { max(6, ceil(markdown.scaled(6))) }
+
+    // 保持正文与续行的位置，数字按句点右对齐，圆点和复选框共用一条中线。
+    func listMarkerOffset(_ marker: String, font: UIFont, columnWidth: CGFloat) -> CGFloat {
+        let glyphWidth = (marker as NSString).size(withAttributes: [.font: font]).width
+        let spare = max(0, columnWidth - markerGap - ceil(glyphWidth))
+        return marker.last == "." ? spare : spare / 2
     }
 
     func font(size: CGFloat? = nil, weight: UIFont.Weight = .regular, code: Bool = false) -> UIFont {
@@ -160,9 +172,11 @@ struct MessageTextStyle: Equatable {
         foreground: UIColor? = nil,
         indent: CGFloat = 0,
         spacingBefore: CGFloat = 0,
-        spacingAfter: CGFloat? = nil
+        spacingAfter: CGFloat? = nil,
+        alignment: NSTextAlignment = .natural
     ) -> [NSAttributedString.Key: Any] {
         let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = alignment
         paragraph.lineSpacing = markdown.textLineSpacing
         paragraph.paragraphSpacingBefore = spacingBefore
         paragraph.paragraphSpacing = spacingAfter ?? markdown.blockSpacing
@@ -176,7 +190,8 @@ struct MessageTextStyle: Equatable {
         font: UIFont? = nil,
         indent: CGFloat = 0,
         spacingBefore: CGFloat = 0,
-        spacingAfter: CGFloat? = nil
+        spacingAfter: CGFloat? = nil,
+        alignment: NSTextAlignment = .natural
     ) -> NSAttributedString {
         let result = NSMutableAttributedString(string: "")
         for run in inline.attributed.runs {
@@ -185,12 +200,14 @@ struct MessageTextStyle: Equatable {
                 font: runFont,
                 indent: indent,
                 spacingBefore: spacingBefore,
-                spacingAfter: spacingAfter
+                spacingAfter: spacingAfter,
+                alignment: alignment
             )
             let intent = run.inlinePresentationIntent
             if intent?.contains(.code) == true {
                 runFont = self.font(size: 15, code: true)
-                attributes[.mimiInlineCodeBackground] = UIColor(markdown.codeBackground)
+                // 行内代码沿用正文前景。部分浅色主题的围栏代码底色很深，不能直接挪给行内文字。
+                attributes[.mimiInlineCodeBackground] = foreground.withAlphaComponent(0.075)
             }
             var traits = runFont.fontDescriptor.symbolicTraits
             if intent?.contains(.stronglyEmphasized) == true { traits.insert(.traitBold) }
@@ -301,8 +318,9 @@ private struct MessageTextDocumentBuilder {
     ) {
         let isOrdered = marker.last == "."
         let markerColor: UIColor = marker == "☑" ? style.linkColor : style.secondaryForeground
+        let markerFont = style.listMarkerFont(ordered: isOrdered)
         let markerAttributes = style.attributes(
-            font: style.listMarkerFont(ordered: isOrdered),
+            font: markerFont,
             foreground: markerColor,
             indent: indent
         )
@@ -310,7 +328,7 @@ private struct MessageTextDocumentBuilder {
             let item = NSMutableAttributedString(string: marker + "\t", attributes: markerAttributes)
             item.append(style.inline(inline))
             let paragraph = NSMutableParagraphStyle()
-            paragraph.firstLineHeadIndent = indent
+            paragraph.firstLineHeadIndent = indent + style.listMarkerOffset(marker, font: markerFont, columnWidth: markerWidth)
             paragraph.headIndent = indent + markerWidth
             paragraph.tabStops = [NSTextTab(textAlignment: .left, location: indent + markerWidth)]
             paragraph.lineSpacing = style.markdown.textLineSpacing
@@ -327,12 +345,15 @@ private struct MessageTextDocumentBuilder {
     mutating func appendCode(_ code: String, language: String?, copyText: String? = nil, indent: CGFloat) {
         // 代码仍是同一份可选文字。页眉用无文字附件留位，复制时不混入语言标签和按钮。
         let header = NSTextAttachment()
-        header.bounds = CGRect(x: 0, y: 0, width: 1, height: 38)
+        let labelHeight = style.font(size: 13, weight: .medium, code: true).lineHeight
+        let headerHeight = max(ConversationMetrics.hitTarget, ceil(labelHeight) + 8)
+        header.bounds = CGRect(x: 0, y: 0, width: 1, height: headerHeight)
         let content = NSMutableAttributedString(attachment: header)
         let paragraph = NSMutableParagraphStyle()
-        paragraph.firstLineHeadIndent = indent + 10
-        paragraph.headIndent = indent + 10
-        paragraph.tailIndent = -10
+        let inset = MessageTextDocument.CodeBlock.inset
+        paragraph.firstLineHeadIndent = indent + inset
+        paragraph.headIndent = indent + inset
+        paragraph.tailIndent = -inset
         paragraph.lineSpacing = 1.5
         paragraph.paragraphSpacing = 0
         let attributes: [NSAttributedString.Key: Any] = [
@@ -348,6 +369,8 @@ private struct MessageTextDocumentBuilder {
         content.addAttribute(.paragraphStyle, value: lastParagraph, range: lastLine)
         appendParagraph(content)
         codeBlocks.append(.init(
+            headerHeight: headerHeight,
+            indent: indent,
             range: NSRange(location: text.length - content.length, length: content.length),
             text: copyText ?? code,
             language: language

@@ -482,11 +482,8 @@ struct ConversationTimelineView: View {
             Button {
                 showFileChanges(changes)
             } label: {
-                Label(L10n.text("ui.view_file_changes"), systemImage: "doc.text.magnifyingglass")
-                    .font(themeStore.uiFont(.footnote, weight: .medium))
-                    .foregroundStyle(workbenchSecondaryText)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
+                ConversationTranscriptLabel(title: L10n.text("ui.view_file_changes"))
+                    .frame(maxWidth: layout.assistantBubbleMaxWidth, alignment: .leading)
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("conversation.fileChanges.\(changes.id)")
@@ -674,59 +671,44 @@ struct ConversationTimelineView: View {
 
     private var emptyState: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        return VStack(spacing: 14) {
+        return VStack(spacing: 18) {
             Image(systemName: "bubble.left.and.bubble.right.fill")
-                .font(themeStore.uiFont(size: 24, weight: .semibold))
+                .font(themeStore.uiFont(size: 32, weight: .regular))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(tokens.accentText)
-                .frame(width: 52, height: 52)
-                .background(tokens.accentSoft, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .accessibilityHidden(true)
 
-            VStack(spacing: 6) {
+            VStack(spacing: 10) {
                 Text(L10n.text("ui.start_this_conversation"))
-                    .font(themeStore.uiFont(.headline, weight: .semibold))
+                    .font(themeStore.uiFont(size: 22, weight: .semibold))
                     .foregroundStyle(workbenchPrimaryText)
+                    .accessibilityAddTraits(.isHeader)
                 Text(L10n.text("ui.enter_your_tasks_below_and_mimi_remote_retains"))
-                    .font(themeStore.uiFont(.callout))
-                    .foregroundStyle(workbenchSecondaryText)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: layout.emptyStateMaxWidth)
+                    .font(themeStore.uiFont(size: 16))
+                    .lineSpacing(4)
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                    .frame(maxWidth: 320)
             }
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
 
             if let directoryPath = emptyStateDirectoryPath {
-                HStack(spacing: 8) {
+                HStack(spacing: 7) {
                     Image(systemName: "folder")
-                        .font(themeStore.uiFont(.caption, weight: .semibold))
-                        .foregroundStyle(tokens.accentText)
-
                     Text(directoryPath)
-                        .font(themeStore.uiFont(.caption))
-                        .foregroundStyle(workbenchSecondaryText)
                         .lineLimit(1)
-                        // 中间截断同时保留根路径和末级目录名，长路径也不会撑破空状态卡。
                         .truncationMode(.middle)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(tokens.elevatedSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(tokens.border.opacity(0.45), lineWidth: 1)
-                }
+                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
+                .foregroundStyle(tokens.conversationSecondaryText)
+                .padding(.vertical, 4)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(L10n.format("ui.directory_value", directoryPath))
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 26)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 28)
         .frame(maxWidth: layout.emptyStateMaxWidth)
-        .background(tokens.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .strokeBorder(tokens.border.opacity(0.58), lineWidth: 1)
-        }
-        .shadow(color: Color.black.opacity(tokens.resolvedScheme == .light ? 0.045 : 0.16), radius: 12, y: 5)
         .frame(maxWidth: .infinity)
     }
 

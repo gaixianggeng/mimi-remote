@@ -5,6 +5,9 @@ private struct WorkspaceOpenAllSessionsKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
+    /// 紧凑导航没有侧栏，首帧可直接借用工作台已知的容器宽度。
+    @Entry var compactWorkspaceWidth: CGFloat? = nil
+
     var workspaceOpenAllSessions: (() -> Void)? {
         get { self[WorkspaceOpenAllSessionsKey.self] }
         set { self[WorkspaceOpenAllSessionsKey.self] = newValue }
@@ -31,11 +34,13 @@ enum WorkspaceDetailRowDensityPolicy {
 
     static func resolved(
         measuredPrefersTable: Bool?,
+        initialWidth: CGFloat? = nil,
         hasCompactTabBar: Bool,
         dynamicTypeSize: DynamicTypeSize
     ) -> SessionIndexRowDensity {
-        SessionIndexRowDensity.resolved(
-            prefersTable: measuredPrefersTable ?? !hasCompactTabBar,
+        let initialTable = initialWidth.flatMap { Self.measuredPrefersTable(forContainerWidth: $0) }
+        return SessionIndexRowDensity.resolved(
+            prefersTable: measuredPrefersTable ?? initialTable ?? !hasCompactTabBar,
             dynamicTypeSize: dynamicTypeSize
         )
     }
@@ -286,6 +291,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @Environment(\.timeZone) private var timeZone
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.compactWorkspaceWidth) private var compactWorkspaceWidth
     @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @Environment(\.workspaceOpenAllSessions) private var openAllSessions
@@ -294,7 +300,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @ScaledMetric(relativeTo: .footnote) private var compactActionFontSize: CGFloat = 13
     @State private var isLoadingMoreSessions = false
     @StateObject private var sessionActionPresenter = SessionActionSheetPresenter()
-    /// 容器实测宽表档位；首帧未测到前按 `hasCompactTabBar` 种子回退，跨过 600pt 阈值才更新。
+    /// 容器有实测值后优先使用，跨过 600pt 阈值才更新。
     @State private var measuredPrefersTableDensity: Bool?
     @State private var groupingCache = WorkspaceDetailGroupingCache()
 
@@ -329,6 +335,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         // 移除外层冗余 `GeometryReader` 避免分页容器引入额外布局通道。
         let rowDensity = WorkspaceDetailRowDensityPolicy.resolved(
             measuredPrefersTable: measuredPrefersTableDensity,
+            initialWidth: measuredPrefersTableDensity == nil ? compactWorkspaceWidth : nil,
             hasCompactTabBar: hasCompactTabBar,
             dynamicTypeSize: dynamicTypeSize
         )
@@ -434,6 +441,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         return VStack(alignment: .leading, spacing: 8) {
             if !showsInlineRuntimePicker {
                 recentSessionsHeader(tokens: tokens)
+                    .padding(.leading, rowDensity.horizontalPadding - SessionIndexRowDensity.compact.horizontalPadding)
             }
 
             // 工作区状态紧贴第一条会话行，与列表共用左右内边距：
@@ -608,8 +616,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         Text(group.title)
             .pageSectionHeaderStyle()
             .frame(maxWidth: .infinity, alignment: .leading)
-            // 小节标题对齐前导图标左缘。
-            .padding(.horizontal, rowDensity.horizontalPadding)
+            .padding(.leading, rowDensity.titleInset(showsRuntime: browseScope.isAll))
+            .padding(.trailing, rowDensity.horizontalPadding)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(sessionCountAccessibilityLabel(for: group, count: count))
             .accessibilityAddTraits(.isHeader)
@@ -711,6 +719,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     identityFallback: identityFallback,
                     leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
                     showsSessionPreview: UIDevice.current.userInterfaceIdiom == .pad && rowDensity == .table,
+                    showsWorkspacePin: true,
                     currentDate: currentDate,
                     calendar: calendar,
                     locale: locale,
@@ -739,7 +748,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 row,
                 expansion: sessionStore.sessionHierarchyExpansion,
                 guideX: hierarchyGuideX,
-                contentInset: hierarchyContentInset
+                contentInset: hierarchyContentInset - (isUnread && !browseScope.isAll ? SessionIndexRowDensity.unreadInset : 0)
             )
         }
 
@@ -971,7 +980,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     ) -> some View {
         Text(L10n.text("ui.twelve_hours_ago"))
             .pageSectionHeaderStyle()
-            .padding(.horizontal, rowDensity.horizontalPadding)
+            .padding(.leading, rowDensity.titleInset(showsRuntime: browseScope.isAll))
+            .padding(.trailing, rowDensity.horizontalPadding)
             .padding(.top, WorkspaceSessionRowMetrics.sectionBoundarySpacing)
             .padding(.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
             .frame(maxWidth: .infinity, alignment: .leading)

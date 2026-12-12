@@ -43,8 +43,15 @@ enum SessionIndexRowDensity: Equatable {
         }
     }
 
-    /// 第二行末端身份槽的宽度（分支或项目名）。定宽让它成为一条右轨，
-    /// 而不是跟着文字长度在每行漂移。
+    /// 分组标题与会话标题对齐；工作区按单运行时筛选时没有前导图标。
+    func titleInset(showsRuntime: Bool) -> CGFloat {
+        horizontalPadding + (showsRuntime ? stateGutterWidth + stateGutterSpacing : 0)
+    }
+
+    /// 无来源图标时，6pt 未读点占用标题前的内边距，派生会话的连接线停在点前。
+    static let unreadInset: CGFloat = 9
+
+    /// 第二行末端的分支列宽度，也是工作区名称的宽度上限。
     ///
     /// 分支只是丰富信息、不是判断依据，因此紧凑宽度刻意压到可用宽度的四分之一上下：
     /// 116pt 在 iPhone 上会把分支图标顶到行的正中间，读起来像是一列主要信息。
@@ -504,7 +511,7 @@ struct SessionIndexRowButtonStyle: ButtonStyle {
 /// 会话库与工作区共用同一种会话行：来源图标 + 标题 + 时间（宽屏 iPad 多一行摘要）。
 /// 同一个对象在两页里长得不一样，是四个 Tab 读起来像两个系统的原因之一（#563）。
 struct SessionIndexRow: View {
-    /// 来源标记跟随标题中心。摘要、状态换行和目录提示都不参与这条对齐线。
+    /// 来源标记与标题首行居中对齐。摘要、状态换行和目录提示都不参与这条对齐线。
     private enum TitleCenter: AlignmentID {
         static func defaultValue(in dimensions: ViewDimensions) -> CGFloat {
             dimensions[VerticalAlignment.center]
@@ -549,6 +556,8 @@ struct SessionIndexRow: View {
     var showsSessionPreview = false
     /// `.state` 槽在无状态时是否画灰环兜底；工作区总览关闭它来降低重复噪声。
     var showsIdleStateGlyph = false
+    /// 会话库有置顶分组，工作区则在每条置顶记录的尾部标注。
+    var showsWorkspacePin = false
     var drawsSelectionBackground = true
     var showsNeutralHistoryStatus = false
     /// 默认读取系统时钟；工作区和确定性快照可注入固定时间，避免行内时间漂移。
@@ -658,8 +667,10 @@ struct SessionIndexRow: View {
 
             VStack(alignment: .leading, spacing: density.contentSpacing) {
                 titleBlock(tokens: tokens)
-                if !isSessionLibrary || showsSessionPreview || !librarySupportingText.isEmpty || showsProjectRail {
-                    metadataLine(tokens: tokens)
+                if isSessionLibrary {
+                    sessionLibraryPreviewLine(librarySupportingText, tokens: tokens)
+                } else {
+                    standardMetadataLine(tokens: tokens)
                 }
 
                 if !isSessionLibrary, let searchSnippet, !searchSnippet.isEmpty {
@@ -685,7 +696,8 @@ struct SessionIndexRow: View {
     private func titleBlock(tokens: ThemeTokens) -> some View {
         let hasBadge = session.cwdMissing == true
         let canMoveMetadata = isSessionLibrary && (
-            shouldShowStatusLabel || isArchived || reminder != nil || isObserving || dynamicTypeSize.isAccessibilitySize
+            shouldShowStatusLabel || isArchived || reminder != nil || isObserving ||
+                (showsWorkspacePin && isPinned) || dynamicTypeSize.isAccessibilitySize
         )
         if hasBadge || canMoveMetadata {
             // 用标题和状态的实际宽度判断，父行展开按钮和子行缩进都会改变可用空间。
@@ -725,15 +737,20 @@ struct SessionIndexRow: View {
                 .truncationMode(.tail)
                 .layoutPriority(1)
                 .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
-                .alignmentGuide(VerticalAlignment(TitleCenter.self)) { $0[VerticalAlignment.center] }
+                .alignmentGuide(VerticalAlignment(TitleCenter.self)) { dimensions in
+                    let baselineSpan = dimensions[VerticalAlignment.lastTextBaseline]
+                        - dimensions[VerticalAlignment.firstTextBaseline]
+                    return (dimensions.height - baselineSpan) / 2
+                }
+                .overlay(alignment: Alignment(horizontal: .leading, vertical: VerticalAlignment(TitleCenter.self))) {
+                    if leadingSlot == .none, isUnread {
+                        unreadIndicator(tokens: tokens)
+                            .offset(x: -SessionIndexRowDensity.unreadInset)
+                    }
+                }
 
-            if leadingSlot == .none, isUnread {
-                // 单运行时工作区没有来源栏，未读点仍跟随标题。
-                unreadTitleIndicator(tokens: tokens)
-                    .layoutPriority(2)
-            }
-
-            Spacer(minLength: 12)
+            // 两侧各有 7pt 栈间距，窄屏无需额外预留 12pt。
+            Spacer(minLength: isSessionLibrary && density == .compact ? 0 : 12)
 
             if showsCwdMissingBadge {
                 cwdMissingBadge(tokens: tokens, allowsWrapping: false)
@@ -777,15 +794,6 @@ struct SessionIndexRow: View {
             .layoutPriority(2)
     }
 
-    @ViewBuilder
-    private func metadataLine(tokens: ThemeTokens) -> some View {
-        if isSessionLibrary {
-            sessionLibraryPreviewLine(tokens: tokens)
-        } else {
-            standardMetadataLine(tokens: tokens)
-        }
-    }
-
     /// 只有会话库 iPad 宽列才画项目右轨；密度再兜一次底，防止调用方传错。
     private var showsProjectRail: Bool {
         guard isSessionLibrary, density == .table, !dynamicTypeSize.isAccessibilitySize,
@@ -794,28 +802,29 @@ struct SessionIndexRow: View {
     }
 
     @ViewBuilder
-    private func sessionLibraryPreviewLine(tokens: ThemeTokens) -> some View {
+    private func sessionLibraryPreviewLine(_ preview: String, tokens: ThemeTokens) -> some View {
         if showsProjectRail, let projectIdentity {
             HStack(alignment: .firstTextBaseline, spacing: 0) {
-                if !librarySupportingText.isEmpty {
-                    libraryPreviewText(tokens: tokens)
+                if !preview.isEmpty {
+                    libraryPreviewText(preview, tokens: tokens)
                 }
                 Spacer(minLength: 12)
                 Text(projectIdentity)
-                    .font(themeStore.uiFont(size: metadataPointSize, weight: .medium))
+                    .font(themeStore.uiFont(size: timestampPointSize))
                     .foregroundStyle(tokens.conversationTertiaryText)
                     .lineLimit(1)
                     .truncationMode(.head)
-                    .frame(width: density.identityColumnWidth, alignment: .trailing)
+                    .frame(maxWidth: density.identityColumnWidth, alignment: .trailing)
+                    .fixedSize(horizontal: true, vertical: false)
                     .accessibilityHidden(true)
             }
-        } else if !librarySupportingText.isEmpty {
-            libraryPreviewText(tokens: tokens)
+        } else if !preview.isEmpty {
+            libraryPreviewText(preview, tokens: tokens)
         }
     }
 
-    private func libraryPreviewText(tokens: ThemeTokens) -> some View {
-        Text(librarySupportingText)
+    private func libraryPreviewText(_ preview: String, tokens: ThemeTokens) -> some View {
+        Text(preview)
             .font(themeStore.uiFont(size: previewPointSize))
             .foregroundStyle(tokens.conversationSecondaryText)
             .lineLimit(
@@ -954,10 +963,7 @@ struct SessionIndexRow: View {
             .frame(width: density.stateGutterWidth, height: density.stateGutterWidth)
             .overlay(alignment: .topTrailing) {
                 if isUnread {
-                    Circle()
-                        .fill(tokens.sessionUnreadAccent)
-                        .frame(width: 6, height: 6)
-                        .accessibilityHidden(true)
+                    unreadIndicator(tokens: tokens)
                 }
             }
         case .none:
@@ -966,16 +972,21 @@ struct SessionIndexRow: View {
         }
     }
 
-    private func unreadTitleIndicator(tokens: ThemeTokens) -> some View {
+    private func unreadIndicator(tokens: ThemeTokens) -> some View {
         Circle()
             .fill(tokens.sessionUnreadAccent)
             .frame(width: 6, height: 6)
-            .frame(width: 12, height: 12)
             .accessibilityHidden(true)
     }
 
     @ViewBuilder
     private func stableStateIcons(tokens: ThemeTokens) -> some View {
+        if showsWorkspacePin && isPinned {
+            Image(systemName: "pin.fill")
+                .font(themeStore.uiFont(size: statusIconPointSize))
+                .foregroundStyle(tokens.conversationSecondaryText)
+                .accessibilityLabel(L10n.text("ui.pinned"))
+        }
         if isArchived {
             Image(systemName: "archivebox.fill")
                 .font(themeStore.uiFont(size: statusIconPointSize, weight: .semibold))

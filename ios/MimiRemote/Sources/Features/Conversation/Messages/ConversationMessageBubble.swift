@@ -2,6 +2,7 @@ import QuickLook
 import SwiftUI
 
 struct ConversationMessageContent: View {
+    var typography = ConversationTypography()
     @Environment(\.conversationRepeatedTimestamp) private var repeatsTimestamp
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
@@ -54,7 +55,7 @@ struct ConversationMessageContent: View {
         let style = MarkdownStyle.make(
             role: message.role,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale,
+            fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
         return userImageContent(style: style)
@@ -209,7 +210,7 @@ struct ConversationMessageContent: View {
         let style = MarkdownStyle.make(
             role: message.role,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale,
+            fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
         let presentationContent = message.role == .user
@@ -305,7 +306,7 @@ struct ConversationMessageContent: View {
         let statusStyle = MarkdownStyle.make(
             role: .assistant,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale,
+            fontScale: typography.scale(preference: themeStore.fontScale),
             tokens: tokens
         )
         if sources.count > 1 {

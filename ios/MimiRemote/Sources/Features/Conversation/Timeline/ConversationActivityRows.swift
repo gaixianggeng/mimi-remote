@@ -4,9 +4,6 @@ import SwiftUI
 /// 结果层只保留一个轻量入口；状态刷新不比较隐藏的完整工具输出。
 /// 实时计时与阶段只在时间线尾部的状态行出现，分组头保持静态（#537）。
 struct ConversationProcessGroupRow: View, Equatable {
-    @ScaledMetric(relativeTo: .subheadline) private var titleSize: CGFloat = ConversationMetrics.metadataSize
-    @EnvironmentObject private var themeStore: ThemeStore
-    @Environment(\.colorScheme) private var colorScheme
     let group: ConversationProcessGroup
     let layout: ConversationLayout
     let showsDetailedTranscript: Bool
@@ -27,11 +24,15 @@ struct ConversationProcessGroupRow: View, Equatable {
             Group {
                 if showsDetailedTranscript {
                     let title = warning || group.lifecycle == .interrupted ? group.title : L10n.text("ui.detailed_transcript")
-                    header(text: title, warning: warning)
-                        .accessibilityAddTraits(.isHeader)
+                    ConversationTranscriptLabel(
+                        title: title, showsChevron: false, warning: warning, failedCount: group.failedCount
+                    )
+                    .accessibilityAddTraits(.isHeader)
                 } else {
                     Button(action: toggle) {
-                        header(text: group.title, warning: warning)
+                        ConversationTranscriptLabel(
+                            title: group.title, isExpanded: group.isExpanded, warning: warning, failedCount: group.failedCount
+                        )
                     }
                     .buttonStyle(.plain)
                     .accessibilityValue(group.isExpanded ? L10n.text("ui.expanded") : L10n.text("ui.collected"))
@@ -44,27 +45,41 @@ struct ConversationProcessGroupRow: View, Equatable {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    private func header(text: String, warning: Bool) -> some View {
+/// 过程和文件入口对齐正文起点，详细模式下的静态标题不显示展开图标。
+struct ConversationTranscriptLabel: View {
+    @ScaledMetric(relativeTo: .subheadline) private var titleSize: CGFloat = ConversationMetrics.metadataSize
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    let title: String
+    var showsChevron = true
+    var isExpanded = false
+    var warning = false
+    var failedCount = 0
+
+    var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
-        return HStack(spacing: 8) {
-            Text(text)
+        HStack(spacing: 8) {
+            Text(title)
                 .font(themeStore.uiFont(size: titleSize, weight: .medium))
                 .fixedSize(horizontal: false, vertical: true)
-            if group.failedCount > 0 {
-                Text(L10n.plural("ui.items_unsuccessful_count", count: group.failedCount))
-                    .font(themeStore.uiFont(.caption))
-                    .lineLimit(1)
+            if failedCount > 0 {
+                Text(L10n.plural("ui.items_unsuccessful_count", count: failedCount))
+                    .font(themeStore.uiFont(size: titleSize * 0.88))
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if !showsDetailedTranscript {
+            if showsChevron {
                 Image(systemName: "chevron.right")
-                    .font(themeStore.uiFont(.caption2, weight: .semibold))
-                    .rotationEffect(.degrees(group.isExpanded ? 90 : 0))
+                    .font(themeStore.uiFont(size: titleSize * 0.8, weight: .semibold))
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .accessibilityHidden(true)
             }
             Spacer(minLength: 0)
         }
+        .multilineTextAlignment(.leading)
         .foregroundStyle(warning ? tokens.warning : tokens.conversationSecondaryText)
-        .frame(minHeight: showsDetailedTranscript ? 28 : 44)
+        .frame(minHeight: showsChevron ? ConversationMetrics.hitTarget : 28)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
@@ -135,13 +150,13 @@ struct ConversationActivityRow: View, Equatable {
                 ) {
                     isReasoningDetailExpanded.toggle()
                 }
-                .padding(.leading, 22)
+                .padding(.leading, markerWidth + 8)
                 .padding(.bottom, 4)
             }
 
             if isExpanded, hasExpandableDetails, !isReasoning {
                 expandedDetails
-                    .padding(.leading, 22)
+                    .padding(.leading, markerWidth + 8)
                     .padding(.bottom, 6)
             }
         }
@@ -161,7 +176,7 @@ struct ConversationActivityRow: View, Equatable {
                 Text(reasoningText)
                     .font(themeStore.uiFont(size: activityTitleSize))
                     .italic()
-                    .foregroundStyle(tokens.secondaryText)
+                    .foregroundStyle(tokens.conversationSecondaryText)
                     .lineLimit(isExpanded ? nil : (dynamicTypeSize.isAccessibilitySize ? 3 : 1))
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -176,7 +191,7 @@ struct ConversationActivityRow: View, Equatable {
                     if let detail = activityDetail {
                         Text(detail)
                             .font(themeStore.uiFont(size: activityDetailSize))
-                            .foregroundStyle(tokens.secondaryText.opacity(0.84))
+                            .foregroundStyle(tokens.conversationTertiaryText)
                             .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
                             .truncationMode(.middle)
                     }
@@ -187,8 +202,8 @@ struct ConversationActivityRow: View, Equatable {
             if hasExpandableDetails, !showsDetailedTranscript {
                 Image(systemName: "chevron.right")
                     .font(themeStore.uiFont(.caption2, weight: .semibold))
-                    .foregroundStyle(tokens.secondaryText.opacity(0.75))
-                    .frame(width: 12, height: 16)
+                    .foregroundStyle(tokens.conversationTertiaryText)
+                    .frame(minWidth: 12, minHeight: 16)
                     .rotationEffect(.degrees(isExpanded ? 90 : 0))
             }
         }
@@ -226,8 +241,8 @@ struct ConversationActivityRow: View, Equatable {
                     ConversationFoldableOutputView(
                         text: detailText,
                         kind: ConversationOutputFoldingPolicy.kind(for: message, text: detailText),
-                        font: themeStore.codeFont(size: activityDetailSize),
-                        foreground: tokens.secondaryText,
+                        font: themeStore.codeFont(scaledMetric: activityDetailSize),
+                        foreground: tokens.conversationSecondaryText,
                         selectable: true,
                         accessibilityIDPrefix: "conversation.activity.detail"
                     )
@@ -296,16 +311,23 @@ struct ConversationActivityRow: View, Equatable {
     }
 
     private func activityDetailLine(_ label: String, value: String, monospaced: Bool = false) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
+        return layout {
             Text(label)
                 .font(themeStore.uiFont(size: activityDetailSize, weight: .medium))
                 .foregroundStyle(tokens.conversationTertiaryText)
-                .fixedSize(horizontal: true, vertical: false)
+                .fixedSize(horizontal: !dynamicTypeSize.isAccessibilitySize, vertical: true)
             Text(value)
-                .font(monospaced ? themeStore.codeFont(size: activityDetailSize) : themeStore.uiFont(size: activityDetailSize))
-                .foregroundStyle(tokens.secondaryText)
+                .font(monospaced ? themeStore.codeFont(scaledMetric: activityDetailSize) : themeStore.uiFont(size: activityDetailSize))
+                .foregroundStyle(tokens.conversationSecondaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private var markerWidth: CGFloat {
+        max(14, ceil(activityMarkerSize * 1.25))
     }
 
     @ViewBuilder
@@ -315,7 +337,7 @@ struct ConversationActivityRow: View, Equatable {
             Text(verbatim: "\u{2007}")
                 .font(themeStore.uiFont(size: activityTitleSize, weight: .medium))
                 .hidden()
-                .frame(width: 14)
+                .frame(width: markerWidth)
                 .overlay {
                     ProgressView()
                         .controlSize(.mini)
@@ -328,7 +350,7 @@ struct ConversationActivityRow: View, Equatable {
                     weight: .semibold
                 ))
                 .foregroundStyle(activityTint)
-                .frame(width: 14, height: 16)
+                .frame(width: markerWidth, height: max(16, markerWidth))
         }
     }
 
@@ -424,7 +446,13 @@ struct ConversationActivityRow: View, Equatable {
     }
 
     private var compactOutputPreview: String? {
-        ConversationActivityPresentationText.compactPreview(for: message)
+        guard let preview = ConversationActivityPresentationText.compactPreview(for: message) else { return nil }
+        // 展开后，预览已经出现在输出开头时只留正文。不同的摘要仍独立保留。
+        if isExpanded, message.content.prefix(256).contains(preview)
+            || (message.content.isEmpty && message.activityPayload?.outputPreview == preview) {
+            return nil
+        }
+        return preview
     }
 
     private var fullDetailText: String? {
@@ -519,7 +547,7 @@ struct ConversationActivityRow: View, Equatable {
         if message.activityPayload?.category == .editFile {
             return tokens.accent
         }
-        return tokens.secondaryText
+        return tokens.conversationSecondaryText
     }
 
     private var isApprovedInteraction: Bool {

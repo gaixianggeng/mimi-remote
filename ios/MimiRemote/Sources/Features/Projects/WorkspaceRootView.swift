@@ -294,6 +294,7 @@ struct WorkspaceRootView: View {
     @Environment(\.workbenchBottomChromeClearance) private var bottomChromeClearance
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
     @Environment(\.workbenchHasCompactTabBar) private var hasCompactTabBar
+    @Environment(\.compactWorkspaceWidth) private var compactWorkspaceWidth
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
@@ -749,11 +750,17 @@ struct WorkspaceRootView: View {
         UIDevice.current.userInterfaceIdiom == .pad && manageConnections != nil
     }
 
+    private var stripLayoutWidth: CGFloat {
+        workspaceStripContainerWidth > 0
+            ? workspaceStripContainerWidth
+            : min(compactWorkspaceWidth ?? 0, WorkspaceStripLayout.maxContentWidth)
+    }
+
     private var stripContentPadding: CGFloat {
         let pagePadding = hasCompactTabBar
             ? WorkbenchPageLayout.compactPadding : WorkbenchPageLayout.regularPadding
         let rowPadding = SessionIndexRowDensity.resolved(
-            availableWidth: workspaceStripContainerWidth,
+            availableWidth: stripLayoutWidth,
             dynamicTypeSize: dynamicTypeSize
         ).horizontalPadding
         return pagePadding + rowPadding
@@ -776,7 +783,7 @@ struct WorkspaceRootView: View {
     /// 判定统一由 `WorkspaceStripLayout` 处理，保证底部 Tab 栏始终保留行内新建入口。
     private var usesInlineRuntimePicker: Bool {
         WorkspaceStripLayout.usesInlineRuntimePicker(
-            viewportWidth: workspaceStripContainerWidth,
+            viewportWidth: stripLayoutWidth,
             showsHostSwitcherInStrip: showsHostSwitcherInStrip,
             hasBottomTabBar: hasBottomTabBar,
             contentPadding: stripContentPadding,
@@ -1130,7 +1137,7 @@ struct WorkspaceRootView: View {
     }
 
     private func workspaceStrip(tokens: ThemeTokens) -> some View {
-        HStack(spacing: hasCompactTabBar ? 4 : 8) {
+        HStack(spacing: hasCompactTabBar ? WorkspaceStripLayout.compactControlSpacing : 8) {
             if !usesTabletTopBarHostSwitcher, let manageConnections {
                 // iPhone 保留原有工作区布局：设备入口与工作区文件夹胶囊共用这一行。
                 HostSwitcherMenu(
@@ -1247,12 +1254,13 @@ struct WorkspaceRootView: View {
     }
 
     private func compactProjectNameLimit(count: Int) -> CGFloat? {
-        guard hasCompactTabBar, count > 1 else { return nil }
-        guard workspaceStripViewportWidth > 0 else { return showsHostSwitcherInStrip ? 80 : 112 }
-        // 至多为相邻两个头像留位，更多项目继续横向滚动。选中项两侧各比普通项多 4pt。
-        let avatar = WorkspaceStripLayout.chipHeight
-        let neighbor = avatar + WorkspaceStripLayout.chipSpacing
-        return max(80, workspaceStripViewportWidth - avatar - 8 - CGFloat(min(count - 1, 2)) * neighbor)
+        guard hasCompactTabBar else { return nil }
+        return WorkspaceStripLayout.compactNameWidthLimit(
+            projectCount: count,
+            viewportWidth: workspaceStripViewportWidth,
+            contentWidth: stripLayoutWidth - stripContentPadding - WorkbenchPageLayout.compactPadding,
+            showsHostSwitcher: showsHostSwitcherInStrip
+        )
     }
 
     /// 所有项目始终保留同一份 View 身份；横滑期间通过逐胶囊 `@Observable` 过渡槽 1:1 裁切宽度，
@@ -1267,6 +1275,7 @@ struct WorkspaceRootView: View {
         let projectIDs = projects.map(\.id)
         let selectedTarget = workspaceStripTarget
         let activeSelectedID = selectedTarget?.workspaceID
+        let nameWidthLimit = compactProjectNameLimit(count: projects.count)
         let iconStyle = appearanceStore.style(profileID: profileID)
         let characterAssignments: [String: WorkspaceCharacterIcon] = iconStyle.usesCharacters
             ? appearanceStore.characterAssignments(
@@ -1354,7 +1363,7 @@ struct WorkspaceRootView: View {
                             isUnavailable: sessionStore.isWorkspaceUnavailable(project.id),
                             isSelected: activeSelectedID == project.id,
                             restingNameDisclosure: restingNameDisclosure,
-                            nameWidthLimit: compactProjectNameLimit(count: projects.count),
+                            nameWidthLimit: nameWidthLimit,
                             transitionSlot: pagerTransitionState.slot(for: projectIndex),
                             allowsCustomization: true,
                             tokens: tokens

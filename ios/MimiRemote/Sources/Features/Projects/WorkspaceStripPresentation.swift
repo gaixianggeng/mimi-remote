@@ -9,6 +9,7 @@ enum WorkspaceStripLayout {
     /// 其余收缩成头像圆，因此一行就能放下全部工作区，不再需要 138pt 的卡片。
     static let chipHeight: CGFloat = 44
     static let chipSpacing: CGFloat = 8
+    static let compactControlSpacing: CGFloat = 4
     /// 胶囊行 + 上下呼吸；工作区身份和状态改由下方状态行承担。
     /// 顶部只收紧上下留白，保留 44pt 胶囊命中区。
     static let stripHeight: CGFloat = 56
@@ -76,6 +77,26 @@ enum WorkspaceStripLayout {
             dynamicTypeSize: dynamicTypeSize
         )
         return availableContentWidth - hostSwitcherBudget >= minimumWidth
+    }
+
+    /// 首帧先扣除固定的目录与设备按钮，之后使用已扣除全部控件的滚动区实测宽度。
+    /// 窄屏优先保留一至两个完整的相邻头像，更多项目可横滑查看。
+    static func compactNameWidthLimit(
+        projectCount: Int,
+        viewportWidth: CGFloat,
+        contentWidth: CGFloat,
+        showsHostSwitcher: Bool
+    ) -> CGFloat? {
+        guard projectCount > 1 else { return nil }
+        let control = WorkbenchChromeIconMetrics.minimumHitTarget + compactControlSpacing
+        let width = viewportWidth > 0 ? viewportWidth : contentWidth - control * (showsHostSwitcher ? 2 : 1)
+        guard width > 0 else { return showsHostSwitcher ? 80 : 112 }
+
+        // 选中项两侧各比普通项多 4pt。
+        let nameBudget = width - chipHeight - 8
+        let neighbor = chipHeight + chipSpacing
+        let visibleNeighbors = min(projectCount - 1, nameBudget >= restingNameWidth + 2 * neighbor ? 2 : 1)
+        return max(restingNameWidth, nameBudget - CGFloat(visibleNeighbors) * neighbor)
     }
 
     /// 使用胶囊滚动区的真实宽度，而不是设备宽度。浮动侧栏会持续改变详情区宽度，

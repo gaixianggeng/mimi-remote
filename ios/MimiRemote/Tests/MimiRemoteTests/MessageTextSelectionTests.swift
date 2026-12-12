@@ -745,6 +745,131 @@ final class MessageTextSelectionTests: XCTestCase {
         XCTAssertEqual(UIPasteboard.general.string, "开头正文。\n•\t列表内容\nlet value = 1")
     }
 
+    func testTwoLineUserPromptAvoidsOrphanAndRespectsExplicitBreak() throws {
+        let user = MessageTextStyle(markdown: .make(role: .user, colorScheme: .light))
+        let prompt = String(repeating: "山", count: 18)
+        let firstLine = String(prompt.prefix(16))
+        let width = ceil((firstLine as NSString).size(withAttributes: [.font: user.font()]).width) + 1
+        let view = MessageTextView()
+
+        func lineWidths() -> [CGFloat] {
+            var widths: [CGFloat] = []
+            let glyphs = view.layoutManager.glyphRange(for: view.textContainer)
+            view.layoutManager.enumerateLineFragments(forGlyphRange: glyphs) { _, used, _, _, _ in
+                widths.append(used.width)
+            }
+            return widths
+        }
+
+        view.apply(content: .plain(prompt), style: user)
+        let original = view.measuredSize(width: width, fillsWidth: true)
+        let size = view.measuredSize(width: width, fillsWidth: false)
+        let lines = lineWidths()
+        XCTAssertEqual(lines.count, 2)
+        XCTAssertEqual(size.height, original.height, accuracy: 1)
+        XCTAssertLessThan(size.width, width)
+        let first = try XCTUnwrap(lines.first)
+        let last = try XCTUnwrap(lines.last)
+        XCTAssertGreaterThan(last, first / 2, "自动折行不应把最后两个字单独留在下一行")
+        XCTAssertEqual(view.textStorage.string, prompt)
+        XCTAssertEqual(view.measuredSize(width: width, fillsWidth: false), size)
+
+        let explicit = firstLine + "\n" + String(prompt.suffix(2))
+        view.apply(content: .plain(explicit), style: user)
+        let manual = view.measuredSize(width: width, fillsWidth: false)
+        XCTAssertEqual(lineWidths().count, 2)
+        XCTAssertGreaterThan(manual.width, size.width)
+        XCTAssertEqual(view.textStorage.string, explicit)
+    }
+
+    func testSelectableTableHonorsMarkdownColumnAlignment() throws {
+        let blocks = MarkdownParser.shared.parse("""
+        | 名称 | 数值 | 状态 |
+        | :--- | ---: | :---: |
+        | A | 42 | ok |
+        | B | 1280 | warn |
+        """).blocks
+        let suite = "MessageTableTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = MessageMarkdownBody(blocks: blocks, style: style.markdown)
+            .environmentObject(ThemeStore(defaults: defaults))
+            .environment(\.layoutDirection, .leftToRight)
+            .frame(width: 308)
+        let controller = UIHostingController(rootView: root)
+        controller.safeAreaRegions = []
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 344, height: 480))
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        controller.view.layoutIfNeeded()
+
+        // 从真实表格取单元格，不能只验证解析器或外层 SwiftUI 的对齐方式。
+        func cell(_ value: String, in view: UIView) -> MessageTextView? {
+            if let text = view as? MessageTextView, text.textStorage.string == value { return text }
+            for child in view.subviews {
+                if let found = cell(value, in: child) { return found }
+            }
+            return nil
+        }
+        let expectedColumns: [(String, NSTextAlignment)] = [
+            ("名称", .left), ("数值", .right), ("状态", .center),
+            ("A", .left), ("42", .right), ("ok", .center)
+        ]
+        for (value, expected) in expectedColumns {
+            let text = try XCTUnwrap(cell(value, in: controller.view), value)
+            let paragraph = try XCTUnwrap(text.textStorage.attribute(
+                .paragraphStyle, at: 0, effectiveRange: nil
+            ) as? NSParagraphStyle)
+            XCTAssertEqual(paragraph.alignment, expected, value)
+        }
+        let number = try XCTUnwrap(cell("1280", in: controller.view))
+        number.beginSelection()
+        defer { _ = number.resignFirstResponder() }
+        number.selectedRange = NSRange(location: 0, length: 2)
+        XCTAssertTrue(number.isSelectingMessageText)
+        XCTAssertEqual(number.selectedRange, NSRange(location: 0, length: 2))
+    }
+
+    func testNestedCodeHeaderTracksListIndentAndPreservesSource() throws {
+        let document = markdown("""
+        - 示例
+
+          ```swift
+          let answer = 42
+          ```
+        """)
+        let view = MessageTextView()
+        view.apply(document, style: style)
+        let size = view.measuredSize(width: 320, fillsWidth: true)
+        view.frame = CGRect(origin: .zero, size: size)
+        let window = host(view)
+        defer { window.isHidden = true }
+        view.layoutIfNeeded()
+
+        let block = try XCTUnwrap(document.codeBlocks.first)
+        let list = try XCTUnwrap(document.text.attribute(
+            .paragraphStyle, at: 0, effectiveRange: nil
+        ) as? NSParagraphStyle)
+        let code = try XCTUnwrap(document.text.attribute(
+            .paragraphStyle, at: block.range.location, effectiveRange: nil
+        ) as? NSParagraphStyle)
+        let label = try XCTUnwrap(view.subviews.compactMap { $0 as? UILabel }.first { $0.text == "swift" })
+        let copy = try XCTUnwrap(view.subviews.compactMap { $0 as? UIButton }.first {
+            $0.accessibilityLabel == L10n.text("ui.copy_code")
+        })
+        XCTAssertGreaterThan(list.headIndent, 0)
+        XCTAssertEqual(block.indent, list.headIndent, accuracy: 1)
+        XCTAssertGreaterThan(code.headIndent, list.headIndent)
+        XCTAssertEqual(label.frame.minX, code.headIndent, accuracy: 1)
+        XCTAssertEqual(label.frame.midY, copy.frame.midY, accuracy: 1)
+        XCTAssertLessThanOrEqual(label.frame.maxX, copy.frame.minX + 1)
+        XCTAssertGreaterThanOrEqual(copy.bounds.height, ConversationMetrics.hitTarget)
+        XCTAssertEqual(block.text.trimmingCharacters(in: .newlines), "let answer = 42")
+        let selected = (document.text.string as NSString).substring(with: block.range)
+        XCTAssertEqual(MessageTextSelectionPolicy.copyText(selected), "let answer = 42")
+    }
+
     func testShortUserTextKeepsContentSizedBubble() {
         let view = MessageTextView()
         view.apply(.plain("好的", style: style), style: style)

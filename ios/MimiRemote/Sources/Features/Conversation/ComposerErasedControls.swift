@@ -52,10 +52,7 @@ extension ComposerView {
 
     @inline(never)
     func phoneComposerCardBox(tokens: ThemeTokens) -> AnyView {
-        if phoneKeyboardVisible != nil {
-            return AnyView(integratedPhoneComposerCard(tokens: tokens))
-        }
-        return AnyView(phoneComposerCard(tokens: tokens))
+        AnyView(integratedPhoneComposerCard(tokens: tokens))
     }
 
     @inline(never)
@@ -74,8 +71,11 @@ extension ComposerView {
     }
 
     // MARK: 工具栏
-    // 宽档与紧凑档两条分支都在 `primaryComposerToolbar` 的组合类型里，
-    // 所以两边都只经下面的方法放控件。
+    // 每个分组独立擦除，重排时不把多个 Menu 的完整类型带回输入卡。
+    @inline(never)
+    func contextControlsBox() -> AnyView {
+        AnyView(composerContextControlsRow)
+    }
 
     @inline(never)
     func compactLeadingControlsBox(
@@ -99,7 +99,7 @@ extension ComposerView {
     }
 
     @inline(never)
-    func phoneComposerHeaderBox() -> AnyView {
+    func composerStatusHeaderBox() -> AnyView {
         AnyView(composerStatusTray)
     }
 

@@ -71,7 +71,7 @@ extension ComposerView {
                     tint: usage.isLow ? tokens.warning : tokens.conversationSecondaryText
                 )
                 .frame(
-                    width: usesNarrowComposerLayout && phoneKeyboardVisible == nil ? 32 : ConversationMetrics.hitTarget,
+                    width: ConversationMetrics.hitTarget,
                     height: ConversationMetrics.hitTarget
                 )
                 .contentShape(Rectangle())

@@ -883,6 +883,11 @@ final class ThemeStore: ObservableObject {
         return codeFontPreset.font(size: scaled, weight: weight)
     }
 
+    /// 传入已应用 Dynamic Type 的值时，仅叠加 App 字号偏好，避免 Menlo 再按正文缩放。
+    func codeFont(scaledMetric size: CGFloat) -> Font {
+        Font(codeFontPreset.uiFont(size: scaledFontSize(size)))
+    }
+
     func codeFont(_ textStyle: Font.TextStyle, weight: Font.Weight = .regular) -> Font {
         codeFont(size: Self.baseSize(for: textStyle), weight: weight)
     }

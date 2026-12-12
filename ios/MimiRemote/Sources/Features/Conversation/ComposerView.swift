@@ -34,6 +34,8 @@ struct ComposerView: View {
     @Environment(\.phoneConversationKeyboardVisible) var phoneKeyboardVisible
     @Environment(\.phoneConversationDetailIsActive) var isPhoneDetailActive
     @Environment(\.phoneConversationAvailableHeight) var phoneConversationAvailableHeight
+    var typography = ConversationTypography()
+    @ScaledMetric(relativeTo: .subheadline) var modelLabelSize: CGFloat = ConversationMetrics.metadataSize
     @State var composerState = ComposerState()
     @State var activeComposerDraftScope = ComposerDraftScopeKey.none
     @State var composerTextExternalRevision = 0
@@ -228,8 +230,8 @@ struct ComposerView: View {
             attachmentStrip
             composerStatusRow
             nativePromptSuggestionNotice
-            // 宽布局把独立状态条放在提示和附件下方，窄布局在输入卡内显示状态。
-            if !usesNarrowComposerLayout {
+            // 手动收起编辑器也保留任务入口。编辑时状态与工具栏共用一个外轮廓。
+            if usesCollapsedIPadComposer {
                 composerStatusTray
             }
             composerInputRow(tokens: tokens)
@@ -1109,7 +1111,7 @@ struct ComposerView: View {
 
     func composerInputRow(tokens: ThemeTokens) -> some View {
         Group {
-            if usesNarrowComposerLayout {
+            if usesIntegratedPhoneComposer {
                 phoneComposerCardBox(tokens: tokens)
             } else if usesCollapsedIPadComposer {
                 collapsedIPadComposerCardBox(tokens: tokens)
@@ -1126,29 +1128,8 @@ struct ComposerView: View {
         )
     }
 
-    /// iPhone 始终保留同一个编辑器和工具栏：空草稿是一行，正文增加时按 TextKit
-    /// 实际高度自然向上生长。这样不再需要向上箭头，也避免切换 View 树打断输入法。
-    func phoneComposerCard(tokens: ThemeTokens) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
-
-        return VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
-            // 状态是输入上下文的一部分，不再单独绘制第二张材质卡。展开时整个
-            // Composer 向上生长，编辑器和主工具栏仍保持同一外轮廓与阅读顺序。
-            composerStatusTray
-            expandedPhoneComposerContent(tokens: tokens)
-
-            // 工具栏身份稳定，输入区增高时只向上生长，不重新插入或缩放按钮。
-            compactPrimaryComposerToolbar(showsModelTitle: compactToolbarShowsModelTitle)
-        }
-        .padding(8)
-        .frame(maxWidth: .infinity)
-        .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
-        .tint(tokens.accent)
-    }
-
     func expandedPhoneComposerContent(tokens: ThemeTokens, singleLine: Bool = false) -> some View {
-        let spacing = phoneKeyboardVisible == nil ? composerCardSpacing : ConversationMetrics.composerSpacing
-        return VStack(alignment: .leading, spacing: spacing) {
+        VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
             composerTextArea(tokens: tokens, singleLine: singleLine)
             voiceReviewNotice
         }
@@ -1159,21 +1140,31 @@ struct ComposerView: View {
     func composerCard(tokens: ThemeTokens) -> some View {
         let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
         return VStack(alignment: .leading, spacing: composerCardSpacing) {
-            // iPad、iPad mini 与 Catalyst 有稳定的横向空间，直接展示发送上下文；
-            // iPhone 则统一收进底部「+」，不再保留需要二次展开的“快捷”状态。
-            if !usesNarrowComposerLayout {
-                composerContextControlsRow
-            }
-            composerTextArea(tokens: tokens)
-                .padding(.horizontal, 6)
-            voiceReviewNotice
-            primaryComposerToolbar
+            composerStatusHeaderBox()
+            expandedComposerFields(tokens: tokens)
         }
-        .padding(.horizontal, composerCardPadding)
+        .padding(.horizontal, usesNarrowComposerLayout ? 8 : composerCardPadding)
         .padding(.vertical, ConversationMetrics.composerSpacing)
         .frame(maxWidth: .infinity)
         .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
         .tint(tokens.accent)
+    }
+
+    /// 分屏跨过窄档阈值时只调整周边控件。编辑器、选区与输入法上下文不换树。
+    func expandedComposerFields(tokens: ThemeTokens) -> some View {
+        ExpandedComposerLayout {
+            VStack(alignment: .leading, spacing: composerCardSpacing) {
+                composerTextArea(tokens: tokens)
+                    .padding(.horizontal, usesNarrowComposerLayout ? 10 : 8)
+                voiceReviewNotice
+            }
+            HStack(spacing: 0) { collapseComposerButton }
+            compactLeadingControlsBox(showsModelTitle: compactToolbarShowsModelTitle, includesAddContent: true)
+            HStack(spacing: 0) {
+                if !usesNarrowComposerLayout { contextControlsBox() }
+            }
+            primaryComposerToolbar
+        }
     }
 
     /// iPhone 与 iPad 的输入卡共用这一层表面。玻璃是否落地由 `ComposerCardResolvedSurface`
@@ -1211,7 +1202,7 @@ struct ComposerView: View {
     func composerTextArea(tokens: ThemeTokens, singleLine: Bool = false) -> some View {
         let topInset = singleLine
             ? (singleLinePhoneEditorHeight - composerUIFont.lineHeight) / 2
-            : (usesNarrowComposerLayout ? 8 : 0)
+            : (usesNarrowComposerLayout ? 8 : max(0, (ConversationMetrics.hitTarget - composerUIFont.lineHeight) / 2))
         return ZStack(alignment: .topLeading) {
             ComposerTextView(
                 text: composerDraftBinding,
@@ -1264,9 +1255,9 @@ struct ComposerView: View {
             .frame(height: singleLine ? singleLinePhoneEditorHeight : composerTextHeight)
 
             if composerState.draft.isEmpty && !isComposerTextComposing {
-                // 占位文案复用 TextKit 的手机上内边距，确保首行文字与真实输入基线一致。
+                // 占位文案和 TextKit 使用相同的上边距，保持首行基线。
                 Text(resolvedComposerPlaceholderText)
-                    .font(themeStore.uiFont(size: ConversationMetrics.bodySize))
+                    .font(themeStore.uiFont(size: typography.bodySize))
                     .foregroundStyle(tokens.conversationTertiaryText)
                     .lineLimit(singleLine ? 1 : nil)
                     .truncationMode(.tail)
@@ -1343,25 +1334,11 @@ struct ComposerView: View {
         return colorScheme == .light && !usesNarrowComposerLayout ? 1 : 0.75
     }
 
-    @ViewBuilder
+    /// 发送、语音等主要动作固定在末端。模型和上下文由 ExpandedComposerLayout 独立测量。
     var primaryComposerToolbar: some View {
-        if usesCompactComposerMetrics {
-            compactPrimaryComposerToolbar(showsModelTitle: compactToolbarShowsModelTitle)
-        } else {
-            // 宽档与紧凑档共用同一组擦除边界：两条分支都在 `primaryComposerToolbar`
-            // 的组合类型里，任一分支直接平铺复杂控件，都会让真机解析元数据时栈溢出（#852）。
-            HStack(spacing: 10) {
-                addContentControlBox()
-                // 模型永不收起：不能改设置时也留锁定图标，与窄、中档一致（#835）。
-                modelControlBox(showsTitle: true)
-                deliveryControlBox()
-                Spacer(minLength: 0)
-                contextWindowControlBox()
-                optionsControlBox()
-                microphoneControlBox()
-                submitControlBox()
-            }
-            .frame(maxWidth: .infinity)
+        HStack(spacing: 8) {
+            compactToolControlsBox()
+            submitControlBox()
         }
     }
 
@@ -1685,6 +1662,7 @@ struct ComposerView: View {
         tint: Color? = nil,
         titleMaxWidth: CGFloat? = nil,
         usesCondensedTitle: Bool = false,
+        fallbackTitle: String? = nil,
         accessibilityLabel: String
     ) -> some View {
         ComposerToolbarControlLabel(
@@ -1696,7 +1674,8 @@ struct ComposerView: View {
             titleMaxWidth: titleMaxWidth,
             accessibilityLabel: accessibilityLabel,
             usesPhoneStyle: usesNarrowComposerLayout,
-            usesCondensedTitle: usesCondensedTitle
+            usesCondensedTitle: usesCondensedTitle,
+            fallbackTitle: fallbackTitle
         )
     }
 

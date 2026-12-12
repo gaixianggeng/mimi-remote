@@ -21,6 +21,15 @@ enum ConversationMetrics {
     static let hitTarget: CGFloat = 44
 }
 
+/// SwiftUI 与 TextKit 都按当前窗口的动态字体计算正文。App 内的字体偏好在最终渲染时应用一次。
+struct ConversationTypography: DynamicProperty {
+    @ScaledMetric(relativeTo: .body) var bodySize = ConversationMetrics.bodySize
+
+    func scale(preference: Double) -> Double {
+        preference * Double(bodySize / ConversationMetrics.bodySize)
+    }
+}
+
 struct ConversationLayout: Equatable {
     let horizontalInset: CGFloat
     let composerHorizontalInset: CGFloat

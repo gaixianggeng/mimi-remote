@@ -86,8 +86,8 @@ extension ComposerView {
             }
         } label: {
             composerToolbarControlLabel(
-                title: usesIntegratedPhoneComposer ? L10n.text("ui.model") : nil,
-                systemImage: usesIntegratedPhoneComposer ? nil : "cpu",
+                title: usesIntegratedPhoneComposer || !usesNarrowComposerLayout ? L10n.text("ui.model") : nil,
+                systemImage: usesNarrowComposerLayout && !usesIntegratedPhoneComposer ? "cpu" : nil,
                 trailingSystemImage: "lock.fill",
                 usesCondensedTitle: usesIntegratedPhoneComposer,
                 accessibilityLabel: L10n.text("ui.model")
@@ -111,24 +111,26 @@ extension ComposerView {
         Button {
             showsModelGridPicker.toggle()
         } label: {
-            if usesIntegratedPhoneComposer {
-                phoneModelLabel
+            if usesIntegratedPhoneComposer || (usesCompactTitle && showsTitle) {
+                compactModelLabel
             } else {
                 composerToolbarControlLabel(
                     // 分屏使用紧凑标题，完整名称通过 accessibilityValue 提供。
                     title: showsTitle ? visibleTitle : nil,
-                    // 窄档短标签不带图标；名称放不下时至少保留图标（#835）。
-                    systemImage: usesCompactTitle && showsTitle ? nil : "cpu",
+                    // 有名称时用展开箭头提示可选，只在名称放不下时退回图标。
+                    systemImage: showsTitle ? nil : "cpu",
                     trailingSystemImage: ConversationLayout.compactComposerShowsFastModeIndicator(
                         usesCompactMetrics: usesCompactComposerMetrics,
                         isFastModeSelected: hasAcceleratedServiceTierSelected
-                    ) ? "bolt.fill" : nil,
+                    ) ? "bolt.fill" : (showsTitle && !usesCompactTitle ? "chevron.down" : nil),
                     titleMaxWidth: ConversationLayout.composerModelTitleMaxWidth(
                         tier: composerTier,
                         availableWidth: availableWidth,
-                        showsInlineDelivery: compactToolbarShowsInlineDeliveryControl
+                        showsInlineDelivery: compactToolbarShowsInlineDeliveryControl,
+                        fontScale: themeStore.fontScale
                     ),
                     usesCondensedTitle: usesCompactTitle,
+                    fallbackTitle: showsTitle ? compactModelPickerTitle : nil,
                     accessibilityLabel: L10n.text("ui.switch_model_and_inference_strength")
                 )
                 .contentTransition(.opacity)
@@ -147,22 +149,32 @@ extension ComposerView {
         }
     }
 
-    /// 输入框底部只显示模型名称，强度、提供商等完整设置仍在选择器和 VoiceOver 中。
-    private var phoneModelLabel: some View {
+    /// 手机优先完整名称，窄分屏优先带推理档位的短名。两者都按实测空间退到短名或图标，
+    /// 保留同一个入口、完整的辅助功能值和独立的操作命中区。
+    private var compactModelLabel: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let title = usesIntegratedPhoneComposer
+            ? (selectedModelOption?.title ?? selectedModelSummaryTitle)
+            : compactModelPickerTitle
+        let shortName = effectiveModelID.flatMap {
+            ModelReasoningGridCatalog.compactTriggerTitle(for: $0, layout: modelReasoningGridLayout)
+        } ?? selectedModelSummaryTitle
         return HStack(spacing: 5) {
-            Text(selectedModelOption?.title ?? selectedModelSummaryTitle)
-                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
-                .foregroundStyle(tokens.conversationSecondaryText)
-                .lineLimit(1)
+            ViewThatFits(in: .horizontal) {
+                Text(title).fixedSize()
+                Text(shortName).fixedSize()
+                Image(systemName: "cpu")
+                    .font(themeStore.uiFont(size: 17, weight: .medium))
+            }
+            .font(themeStore.uiFont(size: modelLabelSize, weight: .medium))
             if hasAcceleratedServiceTierSelected {
                 Image(systemName: "bolt.fill")
                     .foregroundStyle(tokens.accent)
             }
             Image(systemName: "chevron.down")
-                .foregroundStyle(tokens.conversationSecondaryText)
         }
         .font(themeStore.uiFont(size: 11, weight: .semibold))
+        .foregroundStyle(tokens.conversationSecondaryText)
         .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
         .contentShape(Rectangle())
     }

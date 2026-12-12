@@ -319,6 +319,29 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         XCTAssertTrue(repeats(3, hasSeparator: true))
     }
 
+    func testShortStreamingReplyKeepsTheSameTimestampLayoutAtCompletion() {
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let user = ConversationMessage(role: .user, content: "问题", createdAt: time)
+        var reply = ConversationMessage(
+            role: .assistant, content: "回答", createdAt: time.addingTimeInterval(1), sendStatus: .sending
+        )
+        func repeats(_ message: ConversationMessage) -> Bool {
+            ConversationTimestampSeparatorPolicy.repeatsCaption(
+                at: 1, in: [.message(user), .message(message)], hasSeparator: false, calendar: .current
+            )
+        }
+        XCTAssertTrue(repeats(reply))
+        reply.sendStatus = .confirmed
+        XCTAssertTrue(repeats(reply))
+        reply.sendStatus = .sending
+        reply.updatedAt = time.addingTimeInterval(61)
+        XCTAssertFalse(repeats(reply))
+        reply.updatedAt = nil
+        reply.isTimestampFallback = true
+        XCTAssertFalse(repeats(reply))
+        XCTAssertFalse(repeats(ConversationMessage(role: .user, content: "追加", createdAt: time, sendStatus: .sending)))
+    }
+
     func testTimestampSeparatorAppearsAcrossDayAndLongGapOnly() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!

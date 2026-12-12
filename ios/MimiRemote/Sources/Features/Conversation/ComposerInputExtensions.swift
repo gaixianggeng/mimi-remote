@@ -266,6 +266,7 @@ struct ComposerToolbarControlLabel: View {
     let accessibilityLabel: String
     var usesPhoneStyle = false
     var usesCondensedTitle = false
+    var fallbackTitle: String?
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -282,31 +283,33 @@ struct ComposerToolbarControlLabel: View {
                         themeStore.uiFont(size: 17, weight: .medium)
                     )
             }
-            if let title {
-                Text(title)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: titleMaxWidth, alignment: .leading)
-            }
-            if let trailingSystemImage {
-                Image(systemName: trailingSystemImage)
-                    .font(themeStore.uiFont(size: 13, weight: .bold))
-                    .accessibilityHidden(true)
+            if let title, let fallbackTitle {
+                // 让箭头始终贴着文字。短名被选中时，多余宽度留在按钮外侧。
+                ViewThatFits(in: .horizontal) {
+                    labelWithIndicator(title).fixedSize()
+                    labelWithIndicator(fallbackTitle)
+                }
+                .frame(maxWidth: titleMaxWidth.map { $0 + 20 }, alignment: .leading)
+            } else {
+                if let title {
+                    Text(title)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: titleMaxWidth, alignment: .leading)
+                }
+                indicator
             }
         }
         .font(
-            usesPhoneStyle && usesCondensedTitle
-                ? themeStore.uiFont(size: 15, weight: .medium)
-                : themeStore.uiFont(
-                    usesPhoneStyle ? .body : .caption,
-                    weight: usesPhoneStyle ? .medium : .semibold
-                )
+            usesPhoneStyle && !usesCondensedTitle
+                ? themeStore.uiFont(.body, weight: .medium)
+                : themeStore.uiFont(size: usesPhoneStyle ? 15 : ConversationMetrics.metadataSize, weight: .medium)
         )
         .foregroundStyle(foreground)
         .frame(height: 44)
         .padding(
             .horizontal,
-            title == nil ? 0 : (usesPhoneStyle ? (usesCondensedTitle ? 12 : 14) : 12)
+            title == nil ? 0 : (usesPhoneStyle ? (usesCondensedTitle ? 12 : 14) : 8)
         )
         .frame(minWidth: 44)
         .background {
@@ -319,6 +322,22 @@ struct ComposerToolbarControlLabel: View {
         .accessibilityLabel(accessibilityLabel)
     }
 
+    private func labelWithIndicator(_ text: String) -> some View {
+        HStack(spacing: 6) {
+            Text(text).lineLimit(1)
+            indicator
+        }
+    }
+
+    @ViewBuilder
+    private var indicator: some View {
+        if let trailingSystemImage {
+            Image(systemName: trailingSystemImage)
+                .font(themeStore.uiFont(size: 12, weight: .semibold))
+                .accessibilityHidden(true)
+        }
+    }
+
     /// 品牌紫只表达选中/运行状态；普通输入控件保持中性，降低底部工具区的视觉噪声。
     ///
     /// 键帽底色去掉之后，iPhone 上唯一的纯文字控件（模型标签）如果继续用正文墨色，
@@ -326,7 +345,7 @@ struct ComposerToolbarControlLabel: View {
     /// 模型名表达的是"当前用什么"这一上下文，不是与发送并列的动作，压到次级灰；
     /// 图标按钮本身是动作，保持正文墨色。
     private func restingForeground(tokens: ThemeTokens) -> Color {
-        guard usesPhoneStyle else { return tokens.primaryText }
+        guard usesPhoneStyle else { return title == nil ? tokens.primaryText : tokens.conversationSecondaryText }
         return usesCondensedTitle ? tokens.conversationSecondaryText : tokens.conversationPrimaryText
     }
 }
@@ -511,7 +530,7 @@ extension ComposerView {
         return VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
             if !singleLine {
                 // 没有任务状态时不占行。模型与加号并排，编辑器始终位于同一个 HStack。
-                phoneComposerHeaderBox()
+                composerStatusHeaderBox()
                     .transition(.opacity)
             }
             HStack(spacing: 2) {
@@ -664,37 +683,34 @@ extension ComposerView {
         WorkbenchChromeMaterial(shape: Capsule(style: .continuous), tokens: tokens)
     }
 
-    // 宽屏设备直接平铺发送上下文。横向滚动只为大字号与极窄分屏兜底，
-    // 不改变“无需先点开开关即可操作”的默认形态。
     var composerContextControlsRow: some View {
-        HStack(spacing: 8) {
-            // 放得下就不套 ScrollView。UIScrollView 默认 delaysContentTouches，会把
-            // 权限菜单与 Skill 的触摸按下推迟约 150ms，而系统菜单又要等抬手才呈现，
-            // 于是权限入口每次点击都比同排的模型、选项按钮慢一拍（gh-408）。
-            // 只有内容确实溢出（辅助功能字号、极窄分屏）时才退回横向滚动。
-            ViewThatFits(in: .horizontal) {
+        // 先用真实内容宽度参与工具栏排版。只有独占一行也放不下时才滚动，
+        // 正常手势不经过 UIScrollView 的 delaysContentTouches（gh-408）。
+        ViewThatFits(in: .horizontal) {
+            composerContextControls.fixedSize()
+            ScrollView(.horizontal) {
                 composerContextControls
-                ScrollView(.horizontal) {
-                    composerContextControls
-                }
-                .scrollIndicators(.hidden)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            if canCollapseIPadComposer {
-                Button(action: collapseIPadComposer) {
-                    Image(systemName: "chevron.down")
-                        .font(themeStore.uiFont(.caption, weight: .bold))
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                        .accessibilityHidden(true)
-                }
-                .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-                .accessibilityLabel(L10n.text("ui.collapse_input_box"))
-                .accessibilityIdentifier("composer.collapse")
-            }
+            .scrollIndicators(.hidden)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    var collapseComposerButton: some View {
+        if canCollapseIPadComposer {
+            Button(action: collapseIPadComposer) {
+                Image(systemName: "chevron.compact.down")
+                    .font(themeStore.uiFont(size: 20, weight: .medium))
+                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                    .accessibilityHidden(true)
+            }
+            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+            .accessibilityLabel(L10n.text("ui.collapse_input_box"))
+            .accessibilityIdentifier("composer.collapse")
+        }
     }
 
     private var composerContextControls: some View {
@@ -716,7 +732,7 @@ extension ComposerView {
         return Button(action: expandIPadComposer) {
             HStack(spacing: 8) {
                 Text(collapsedComposerText)
-                    .font(themeStore.uiFont(size: ConversationMetrics.bodySize))
+                    .font(themeStore.uiFont(size: typography.bodySize))
                     .foregroundStyle(composerState.draft.isEmpty ? tokens.tertiaryText : tokens.primaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -1252,7 +1268,9 @@ extension ComposerView {
 
     var permissionTint: Color {
         if composerState.turnOptions.preservesThreadPermissionSettings {
-            guard let activeProfileID = activePermissionProfile?.id else { return .secondary }
+            guard let activeProfileID = activePermissionProfile?.id else {
+                return themeStore.tokens(for: colorScheme).conversationSecondaryText
+            }
             guard let mode = ComposerPermissionMode(builtInPermissionProfileID: activeProfileID) else {
                 return themeStore.tokens(for: colorScheme).accent
             }
@@ -1326,7 +1344,7 @@ extension ComposerView {
     }
 
     var composerUIFont: UIFont {
-        let size = themeStore.scaledFontSize(ConversationMetrics.bodySize)
+        let size = themeStore.scaledFontSize(typography.bodySize)
         let base = UIFont.systemFont(ofSize: size)
         let design: UIFontDescriptor.SystemDesign
         switch themeStore.uiFontPreset {

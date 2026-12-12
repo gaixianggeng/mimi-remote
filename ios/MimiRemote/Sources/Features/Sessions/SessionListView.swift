@@ -490,9 +490,9 @@ struct SessionListView: View {
             insets: fabInsets
         )
         let showsToolbarSearchField = showsSessionChrome && !usesCompactNavigation && !dynamicTypeSize.isAccessibilitySize
-        // 紧凑 iPad 把设备、搜索和筛选放在一起，保留独立的新建悬浮按钮。
+        // 紧凑 iPad 在独立设备 Tab 管理连接。即便不传设备入口，搜索和筛选也能共用一行。
         let usesTabletHeader = showsSessionChrome && usesCompactNavigation && !hasBottomTabBar
-            && manageConnections != nil && !dynamicTypeSize.isAccessibilitySize
+            && !dynamicTypeSize.isAccessibilitySize
         let usesPhoneSingleRowHeader = showsSessionChrome && SessionListTopChromeLayout.usesPhoneSingleRowHeader(
             usesCompactNavigation: usesCompactNavigation,
             hasBottomTabBar: hasBottomTabBar,
@@ -512,6 +512,7 @@ struct SessionListView: View {
                 List {
                     if hasActiveFilters {
                         activeFilterChip(tokens: tokens)
+                            .sessionListReadingWidth()
                             .listRowInsets(.init(top: 4, leading: 20, bottom: 8, trailing: 20))
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
@@ -815,13 +816,14 @@ struct SessionListView: View {
             sessionSearchField(
                 tokens: tokens,
                 fillsWidth: true,
-                minimumHeight: SessionListTopChromeLayout.phoneSearchFieldHeight
+                minimumHeight: SessionListTopChromeLayout.phoneSearchFieldHeight,
+                includesFilters: hasBottomTabBar
             )
 
             if hasBottomTabBar {
                 phoneInlineNewSessionButton(tokens: tokens)
             } else {
-                filterMenu(tokens: tokens)
+                filterMenu(tokens: tokens, placement: .besideSearch)
                     .simultaneousGesture(TapGesture().onEnded { dismissSessionSearchKeyboard() })
             }
         }
@@ -871,7 +873,8 @@ struct SessionListView: View {
     private func sessionSearchField(
         tokens: ThemeTokens,
         fillsWidth: Bool = false,
-        minimumHeight: CGFloat? = nil
+        minimumHeight: CGFloat? = nil,
+        includesFilters: Bool = false
     ) -> some View {
         let resolvedMinHeight = minimumHeight ?? (interfaceStyle == .glass ? 38 : 36)
         return HStack(spacing: 8) {
@@ -893,21 +896,30 @@ struct SessionListView: View {
                 .lineLimit(1)
                 .accessibilityIdentifier("sessions.search")
 
-            if sessionStore.isSessionSearchActive {
-                Button {
-                    sessionStore.sessionSearchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(themeStore.uiFont(size: searchFieldGlyphSize, weight: .semibold))
-                        .symbolRenderingMode(.hierarchical)
-                        .frame(width: 28, height: 28)
+            // 搜索时仍能改变工作区与状态筛选。清除键出现在筛选键内侧，入口保持原位。
+            HStack(spacing: 0) {
+                if sessionStore.isSessionSearchActive {
+                    Button {
+                        sessionStore.sessionSearchQuery = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(themeStore.uiFont(size: searchFieldGlyphSize, weight: .semibold))
+                            .symbolRenderingMode(.hierarchical)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                    .accessibilityLabel(L10n.text("ui.clear_search"))
                 }
-                .buttonStyle(.plain)
-                .foregroundStyle(tokens.tertiaryText)
-                .accessibilityLabel(L10n.text("ui.clear_search"))
+                if includesFilters {
+                    filterMenu(tokens: tokens, placement: .inSearch)
+                        .simultaneousGesture(TapGesture().onEnded { dismissSessionSearchKeyboard() })
+                }
             }
         }
-        .padding(.horizontal, interfaceStyle == .glass ? 14 : 12)
+        .padding(.leading, interfaceStyle == .glass ? 14 : 12)
+        .padding(.trailing, includesFilters || sessionStore.isSessionSearchActive ? 2 : 12)
         .frame(minHeight: resolvedMinHeight)
         .frame(
             minWidth: fillsWidth ? nil : 260,
@@ -1314,12 +1326,12 @@ struct SessionListView: View {
             Text(title)
                 .pageSectionHeaderStyle()
                 .accessibilityAddTraits(.isHeader)
-                // 与工作区同一条规则：小节标题对齐前导列的左缘。
-                // 会话 tab 的前导列是来源图标，本来就每行都有，不需要兜底字形。
+                .padding(.leading, rowDensity.titleInset(showsRuntime: true))
+                .sessionListReadingWidth()
                 .listRowInsets(
                     .init(
                         top: 0,
-                        leading: 20 + rowDensity.horizontalPadding,
+                        leading: 20,
                         bottom: 0,
                         trailing: 20
                     )
@@ -1333,8 +1345,14 @@ struct SessionListView: View {
         tokens: ThemeTokens,
         projectLabels: [String: String]
     ) -> some View {
-        SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, _ in
+        let isSearching = sessionStore.isSessionSearchActive
+        SessionHierarchyForEach(families: families, expansion: sessionStore.sessionHierarchyExpansion) { row, previous in
             let session = row.session
+            let isSelected = session.id == highlightedSessionID
+            let projectLabel = projectLabels[session.projectID]
+            // 每节从首行重新标注项目，折叠后按可见顺序判断。选中行和搜索命中始终保留身份。
+            let showsProject = isSelected || isSearching
+                || SessionListPresentation.startsSidebarProjectGroup(for: session, previousSession: previous)
             let foregroundActivity = sessionStore.foregroundActivity(for: session.id)
             let actionState = SessionRowActionState(session: session, sessionStore: sessionStore)
             let isUnread = actionState.isUnread
@@ -1347,7 +1365,7 @@ struct SessionListView: View {
                 SessionIndexRow(
                     session: session,
                     foregroundActivity: foregroundActivity,
-                    isSelected: session.id == highlightedSessionID,
+                    isSelected: isSelected,
                     isPinned: actionState.isPinned,
                     isArchived: actionState.isArchived,
                     reminder: actionState.reminder,
@@ -1355,7 +1373,7 @@ struct SessionListView: View {
                     isUnread: isUnread,
                     density: rowDensity,
                     searchSnippet: sessionStore.sessionSearchSnippet(for: session.id),
-                    projectIdentity: projectLabels[session.projectID],
+                    projectIdentity: showsProject ? projectLabel : nil,
                     leadingSlot: .runtimeIcon,
                     // iPad 宽列保留普通摘要；窄屏只在搜索命中时显示第二行。
                     showsSessionPreview: usesWideIPadRow
@@ -1372,7 +1390,7 @@ struct SessionListView: View {
                     isUnread: isUnread,
                     showsNeutralHistoryStatus: false,
                     runtime: SessionRuntimePresentation.listAccessibilityTitle(for: session),
-                    identity: "\(L10n.text("ui.project")) \(session.project)"
+                    identity: "\(L10n.text("ui.project")) \(projectLabel ?? session.project)"
                 )
             )
             .accessibilityIdentifier("sessions.row.\(session.id)")
@@ -1387,6 +1405,7 @@ struct SessionListView: View {
                 guideX: rowDensity.horizontalPadding + rowDensity.stateGutterWidth / 2,
                 contentInset: rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
             )
+            .sessionListReadingWidth()
             .sessionRowSwipeActions(
                 state: actionState,
                 tokens: tokens,
@@ -1518,7 +1537,11 @@ struct SessionListView: View {
         }
     }
 
-    private func filterMenu(tokens: ThemeTokens) -> some View {
+    private enum FilterPlacement {
+        case toolbar, besideSearch, inSearch
+    }
+
+    private func filterMenu(tokens: ThemeTokens, placement: FilterPlacement = .toolbar) -> some View {
         Menu {
             Button {
                 guard !appStore.hasNoConfiguredHost else { return }
@@ -1556,9 +1579,20 @@ struct SessionListView: View {
                 }
             }
         } label: {
-            WorkbenchChromeIcon(systemName: "ellipsis")
-                .foregroundStyle(tokens.secondaryText)
-                .workbenchToolbarChromeCircle(tokens: tokens)
+            let icon = WorkbenchChromeIcon(systemName: hasActiveFilters ? "line.3.horizontal.decrease.circle.fill" : "ellipsis")
+                .foregroundStyle(hasActiveFilters ? tokens.accentText : tokens.secondaryText)
+            switch placement {
+            case .toolbar:
+                icon.workbenchToolbarChromeCircle(tokens: tokens)
+            case .besideSearch:
+                icon.workbenchChromeCircle(tokens: tokens)
+            case .inSearch:
+                Image(systemName: hasActiveFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
+                    .font(themeStore.uiFont(size: 16, weight: .medium))
+                    .foregroundStyle(hasActiveFilters ? tokens.accentText : tokens.conversationSecondaryText)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
         }
         .accessibilityLabel(
             hasActiveFilters
@@ -1892,5 +1926,13 @@ private struct SessionSearchFieldChromeModifier: ViewModifier {
                         .stroke(tokens.border.opacity(0.52), lineWidth: 1)
                 }
         }
+    }
+}
+
+private extension View {
+    /// 标题和行都按自己的可用宽度排版。List 仍铺满窗口，左右留白也能起手滚动。
+    func sessionListReadingWidth() -> some View {
+        frame(maxWidth: WorkspaceStripLayout.maxContentWidth - 40, alignment: .leading)
+            .frame(maxWidth: .infinity)
     }
 }

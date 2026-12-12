@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct MessageRow: View, Equatable {
+    @ScaledMetric(relativeTo: .footnote) var captionSize: CGFloat = ConversationMetrics.metadataSize
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let message: ConversationMessage
@@ -65,13 +66,15 @@ struct MessageRow: View, Equatable {
                     previewFile: previewFile
                 )
                 statusCaption
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
     private var crossSessionOriginBadge: some View {
         Label(L10n.text("ui.created_from_another_conversation"), systemImage: "arrow.triangle.branch")
-            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .semibold))
+            .font(themeStore.uiFont(size: captionSize, weight: .semibold))
             .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
@@ -128,7 +131,7 @@ struct MessageRow: View, Equatable {
         switch message.sendStatus {
         case .failed:
             Text(L10n.text("ui.sending_failed"))
-                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
+                .font(themeStore.uiFont(size: captionSize))
                 .foregroundStyle(.red)
         case .sending:
             deliveryCaption(sendingDeliveryCaption)
@@ -162,7 +165,7 @@ struct MessageRow: View, Equatable {
 
     private func deliveryCaption(_ text: String) -> some View {
         Text(text)
-            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
+            .font(themeStore.uiFont(size: captionSize))
             .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
     }
 

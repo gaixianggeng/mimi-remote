@@ -292,7 +292,7 @@ enum ComposerStatusTrayPlacement: Equatable {
     /// 收起态和展开态才会是同一个位置。
     ///
     /// 内嵌时 44pt 的命中框比 36pt 的状态条高，上下各溢出 4pt——这 4pt 是真的能点中的：
-    /// `ComposerView.phoneComposerCard` 里状态条上方是输入卡自己的 8pt 内距，
+    /// `ComposerView.composerCard` 里状态条上方是输入卡自己的 8pt 内距，
     /// 下方是 VStack 的 8pt spacing，溢出落在空白里，没有兄弟视图会先接走点击。
     /// 曾经这里把命中框缩到 36pt 去迁就"渲染事实"，等于白白丢掉这 8pt。
     var disclosureVerticalOffset: CGFloat {
@@ -428,21 +428,21 @@ struct ComposerStatusTray: View {
         let surfaceStyle = surfaceStyle(tokens: tokens)
         let shape = RoundedRectangle(cornerRadius: showsExpandedLayout ? 20 : 16, style: .continuous)
 
-        let spacing = usesPhoneLayout || showsExpandedLayout ? ConversationMetrics.composerSpacing : 0
+        let spacing: CGFloat = usesPhoneLayout || showsExpandedLayout ? ConversationMetrics.composerSpacing : 0
         VStack(alignment: .leading, spacing: spacing) {
             if usesPhoneLayout {
                 phoneHeader(tokens: tokens)
             } else if showsExpandedLayout {
                 expandedTrayContent(tokens: tokens)
-            } else {
+            } else if hasStatusModules || goal != nil {
                 collapsedHeader(tokens: tokens)
             }
 
-            if !usesPhoneLayout && showsExpandedLayout {
+            if !usesPhoneLayout {
                 goalErrorLabel(tokens: tokens)
             }
         }
-        .padding(!usesPhoneLayout && isGoalExpanded ? placement.expandedContentPadding : 0)
+        .padding(!usesPhoneLayout && showsExpandedLayout ? placement.expandedContentPadding : 0)
         // 状态栏和输入卡共用同一条 composer 轨道；展开后也不要另设宽度上限，
         // 否则 iPad 宽屏下会出现上窄下宽、左右边界不一致的视觉断层。
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -538,16 +538,18 @@ struct ComposerStatusTray: View {
     @ViewBuilder
     private func goalErrorLabel(tokens: ThemeTokens) -> some View {
         if let trimmedGoalError {
-            HStack(spacing: 6) {
+            let standalone = placement.usesIndependentSurface && !showsExpandedLayout
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "exclamationmark.triangle")
                 Text(trimmedGoalError)
-                    .lineLimit(usesPhoneLayout && showsExpandedLayout ? nil : 2)
+                    .lineLimit(showsExpandedLayout ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .font(!usesPhoneLayout
-                ? themeStore.uiFont(.caption2, weight: .medium)
-                : themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
+            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
             .foregroundStyle(tokens.warning)
+            .padding(.horizontal, showsExpandedLayout ? 0 : placement.collapsedLeadingPadding)
+            .padding(.top, standalone && !hasStatusModules && goal == nil ? placement.expandedContentPadding : 0)
+            .padding(.bottom, standalone ? placement.expandedContentPadding : 0)
         }
     }
 
@@ -616,8 +618,11 @@ struct ComposerStatusTray: View {
                 missingDirectoryBanner(missingDirectoryNotice, tokens: tokens)
                     .layoutPriority(1)
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    collapsedChipRow(tokens: tokens)
+                ViewThatFits(in: .horizontal) {
+                    collapsedChipRow(tokens: tokens).fixedSize(horizontal: true, vertical: false)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        collapsedChipRow(tokens: tokens)
+                    }
                 }
                 .layoutPriority(1)
             }
@@ -764,10 +769,10 @@ struct ComposerStatusTray: View {
         let motion = MimiMotion.stateTransition.resolve(reduceMotion: reduceMotion)
 
         return Button(action: onToggleGoalExpanded) {
-            Image(systemName: "chevron.down")
-                .font(themeStore.uiFont(size: 13, weight: .semibold))
+            Image(systemName: "chevron.right")
+                .font(themeStore.uiFont(size: 12, weight: .semibold))
                 .foregroundStyle(tint)
-                .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 .animation(motion.animation, value: isExpanded)
                 .frame(
                     width: placement.disclosureHitSize.width,
@@ -814,9 +819,7 @@ struct ComposerStatusTray: View {
                 .font(themeStore.uiFont(size: 13, weight: .semibold))
                 .foregroundStyle(tokens.warning)
             Text(notice)
-                .font(!usesPhoneLayout
-                    ? themeStore.uiFont(.caption2, weight: .semibold)
-                    : themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .semibold))
+                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
                 .foregroundStyle(tokens.primaryText)
                 .lineLimit(usesPhoneLayout && showsExpandedLayout ? nil : 2)
                 .fixedSize(horizontal: false, vertical: true)
@@ -839,7 +842,7 @@ struct ComposerStatusTray: View {
     }
 
     private func missingDirectorySegment(_ notice: String, tokens: ThemeTokens) -> some View {
-        traySegment(tokens: tokens, minWidth: 160, layoutPriority: 1) {
+        traySegment(tokens: tokens, layoutPriority: 1) {
             HStack(spacing: 7) {
                 segmentIcon("folder.badge.questionmark", tint: tokens.warning)
                 Text(notice)
@@ -854,11 +857,11 @@ struct ComposerStatusTray: View {
     }
 
     private func observingSegment(_ notice: String, tokens: ThemeTokens) -> some View {
-        traySegment(tokens: tokens, minWidth: 132) {
+        traySegment(tokens: tokens) {
             HStack(spacing: 7) {
                 segmentIcon("eye", tint: tokens.secondaryText)
                 Text(L10n.text("ui.just_observe"))
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
                     .foregroundStyle(tokens.primaryText)
                     .lineLimit(1)
                     .accessibilityHint(notice)
@@ -870,7 +873,7 @@ struct ComposerStatusTray: View {
                     }
                     .buttonStyle(.borderless)
                     .controlSize(.small)
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
                     .foregroundStyle(tokens.accent)
                     .accessibilityHint(notice)
                 }
@@ -881,23 +884,23 @@ struct ComposerStatusTray: View {
     /// 与 `observingSegment` 同一套结构和「接管」按钮；多出的一行说明谁持有、为什么只读，
     /// 主机不支持接管时这行就是展开后的全部下文。
     private func ownershipSegment(_ notice: SessionOwnershipNotice, tokens: ThemeTokens) -> some View {
-        traySegment(tokens: tokens, minWidth: 132, layoutPriority: 1) {
+        traySegment(tokens: tokens, layoutPriority: 1) {
             HStack(spacing: 7) {
                 segmentIcon("desktopcomputer", tint: tokens.secondaryText)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(notice.title)
-                            .font(themeStore.uiFont(.caption, weight: .semibold))
+                            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
                             .foregroundStyle(tokens.primaryText)
                         if notice.isBusy {
                             Text(L10n.text("ui.session_owned_elsewhere_busy"))
-                                .font(themeStore.uiFont(.caption2, weight: .medium))
+                                .font(themeStore.uiFont(size: 13))
                                 .foregroundStyle(tokens.accent)
                         }
                     }
                     .lineLimit(1)
                     Text(notice.message)
-                        .font(themeStore.uiFont(.caption2, weight: .medium))
+                        .font(themeStore.uiFont(size: 13))
                         .foregroundStyle(tokens.secondaryText)
                         .lineLimit(notice.failureMessage == nil ? 3 : nil)
                         .fixedSize(horizontal: false, vertical: true)
@@ -917,7 +920,7 @@ struct ComposerStatusTray: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
                     .foregroundStyle(tokens.accent)
                     .disabled(notice.isTakingOver)
                     .accessibilityHint(notice.message)
@@ -927,15 +930,15 @@ struct ComposerStatusTray: View {
     }
 
     private func quotaSegment(_ notice: CodexQuotaNotice, tokens: ThemeTokens) -> some View {
-        traySegment(tokens: tokens, minWidth: 230, layoutPriority: 1) {
+        traySegment(tokens: tokens, layoutPriority: 1) {
             HStack(spacing: 8) {
                 segmentIcon("speedometer", tint: tokens.warning)
                 Text(notice.title)
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
                     .foregroundStyle(tokens.warning)
                     .lineLimit(1)
                 Text(notice.message)
-                    .font(themeStore.uiFont(.caption2, weight: .medium))
+                    .font(themeStore.uiFont(size: 13))
                     .foregroundStyle(tokens.secondaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.86)
@@ -947,7 +950,7 @@ struct ComposerStatusTray: View {
     }
 
     private func usageSegment(_ usage: CodexUsageDisplaySummary, tokens: ThemeTokens) -> some View {
-        traySegment(tokens: tokens, minWidth: 250, layoutPriority: 1) {
+        traySegment(tokens: tokens, layoutPriority: 1) {
             HStack(spacing: 8) {
                 segmentIcon("speedometer", tint: tokens.warning)
                 ViewThatFits(in: .horizontal) {
@@ -963,11 +966,11 @@ struct ComposerStatusTray: View {
     @ViewBuilder
     private func usageLabels(_ usage: CodexUsageDisplaySummary, tokens: ThemeTokens) -> some View {
         Text(usage.nearLimitTitle)
-            .font(themeStore.uiFont(.footnote, weight: .semibold))
-            .foregroundStyle(tokens.warning)
+            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
+            .foregroundStyle(tokens.conversationPrimaryText)
             .fixedSize(horizontal: false, vertical: true)
         Text(usage.secondaryText)
-            .font(themeStore.uiFont(.caption, weight: .medium))
+            .font(themeStore.uiFont(size: 13))
             .foregroundStyle(tokens.conversationSecondaryText)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -976,16 +979,13 @@ struct ComposerStatusTray: View {
         let tint = goalStatusTint(goal, tokens: tokens)
         return VStack(alignment: .leading, spacing: 8) {
             Text(goal.objective)
-                .font(themeStore.uiFont(.caption, weight: .semibold))
+                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
                 .foregroundStyle(tokens.primaryText)
                 .lineLimit(3)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 7)
+                .lineSpacing(3)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    tokens.background,
-                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                )
 
             if let progress = goal.budgetProgressFraction {
                 ProgressView(value: progress)
@@ -1041,17 +1041,17 @@ struct ComposerStatusTray: View {
 
     private func traySegment<Content: View>(
         tokens: ThemeTokens,
-        minWidth: CGFloat? = nil,
         layoutPriority: Double = 0,
         @ViewBuilder _ content: () -> Content
     ) -> some View {
         content()
             .padding(.horizontal, 8)
-            .frame(minWidth: minWidth, minHeight: 44)
-            .background(
-                tokens.background,
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
+            .frame(minHeight: ConversationMetrics.hitTarget)
+            .background {
+                if placement.usesIndependentSurface {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(tokens.background)
+                }
+            }
             .layoutPriority(layoutPriority)
     }
 
@@ -1102,9 +1102,10 @@ struct ComposerStatusTray: View {
 
     private func goalDetailText(_ text: String, symbol: String, tokens: ThemeTokens) -> some View {
         Label(text, systemImage: symbol)
-            .font(themeStore.uiFont(.caption2, weight: .medium))
-            .foregroundStyle(tokens.secondaryText)
-            .lineLimit(1)
+            .font(themeStore.uiFont(size: 13))
+            .monospacedDigit()
+            .foregroundStyle(tokens.conversationSecondaryText)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var trimmedGoalError: String? {
@@ -1494,7 +1495,7 @@ extension ComposerView {
             ? sessionStore.selectedSessionControlNotice
             : nil
         let hasGoalError = sessionStore.threadGoalErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-        if (usesIntegratedPhoneComposer && hasGoalError) ||
+        if hasGoalError ||
             missingDirectoryNotice != nil ||
             ownershipNotice != nil ||
             sessionControlNotice != nil ||
@@ -1508,7 +1509,7 @@ extension ComposerView {
                 quotaNotice: nil,
                 usage: usageNotice,
                 goal: visibleGoal,
-                placement: usesNarrowComposerLayout ? .embedded : .standalone,
+                placement: usesCollapsedIPadComposer ? .standalone : .embedded,
                 usesPhoneLayout: usesIntegratedPhoneComposer,
                 phoneDetailHeightLimit: usesIntegratedPhoneComposer ? phoneStatusDetailHeightLimit : nil,
                 isGoalExpanded: isGoalStatusExpanded,
@@ -1574,7 +1575,7 @@ extension ComposerView {
                 Text(notice.takeOverConfirmationMessage)
             }
             .transition(
-                reduceMotion || usesNarrowComposerLayout
+                reduceMotion || !usesCollapsedIPadComposer
                     ? .opacity
                     : .move(edge: .top).combined(with: .opacity)
             )

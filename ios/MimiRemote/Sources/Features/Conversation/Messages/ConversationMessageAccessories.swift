@@ -161,6 +161,7 @@ struct FileReferencePreviewStrip: View {
 }
 
 struct SystemNotice: View {
+    @ScaledMetric(relativeTo: .footnote) private var noticeSize: CGFloat = 14
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let message: ConversationMessage
@@ -168,8 +169,8 @@ struct SystemNotice: View {
 
     var body: some View {
         noticeSurface
-            .contentShape(.interaction, Capsule())
-            .contentShape(.contextMenuPreview, Capsule())
+            .contentShape(.interaction, RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 16, style: .continuous))
             .messageContextMenu(for: message)
             .frame(maxWidth: layout.systemMaxWidth)
     }
@@ -177,22 +178,22 @@ struct SystemNotice: View {
     private var noticeSurface: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        return ZStack(alignment: .bottomTrailing) {
+        return VStack(alignment: .trailing, spacing: 3) {
             Text(message.content)
-                .font(themeStore.uiFont(.caption))
-                .foregroundStyle(tokens.secondaryText)
+                .font(themeStore.uiFont(size: noticeSize))
+                .foregroundStyle(tokens.conversationSecondaryText)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.bottom, 14)
             MessageTimestampCaption(text: message.timestampCaptionText, isFallback: message.isTimestampFallback)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(tokens.systemBubble, in: Capsule())
+        .background(tokens.systemBubble, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 }
 
 struct RuntimeSummaryCard: View {
+    var typography = ConversationTypography()
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -404,7 +405,7 @@ struct RuntimeSummaryCard: View {
         let style = MarkdownStyle.make(
             role: .assistant,
             colorScheme: colorScheme,
-            fontScale: themeStore.fontScale * 0.94,
+            fontScale: typography.scale(preference: themeStore.fontScale) * 0.94,
             tokens: tokens
         )
         let plan = MessageRenderPlanCache.shared.plan(for: message)

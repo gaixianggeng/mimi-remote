@@ -1288,12 +1288,15 @@ private struct ModelReasoningPickerHeader: View {
             Group {
                 if isCompact {
                     ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 3) {
+                        HStack(spacing: 4) {
                             Text(L10n.text("ui.all_models"))
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(themeStore.uiFont(size: 8, weight: .bold))
+                            Image(systemName: "chevron.down")
+                                .font(themeStore.uiFont(size: 10, weight: .semibold))
                         }
+                        .fixedSize()
+                        Text(L10n.text("ui.all_models")).fixedSize()
                         Image(systemName: "square.grid.2x2")
+                            .font(themeStore.uiFont(size: 17, weight: .medium))
                     }
                 } else {
                     HStack(spacing: 4) {
@@ -1304,16 +1307,20 @@ private struct ModelReasoningPickerHeader: View {
                 }
             }
             .lineLimit(1)
-            .font(themeStore.uiFont(.caption, weight: .semibold))
+            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
             .foregroundStyle(palette.accentForeground)
-            .padding(.horizontal, isCompact ? 0 : 10)
+            .padding(.horizontal, isCompact ? 0 : 12)
             .frame(width: isCompact ? (showsServiceTierControl ? 64 : 96) : nil)
-            .frame(minHeight: 44)
-            .background(palette.controlFill, in: Capsule())
-            .overlay {
-                Capsule()
-                    .strokeBorder(palette.controlBorder, lineWidth: palette.controlBorderWidth)
+            .frame(minHeight: ModelReasoningGridMetrics.fastModeVisualDiameter)
+            .background {
+                // 网格交点留出空间给文字，独立菜单才有胶囊底色。
+                if !isCompact {
+                    Capsule()
+                        .fill(palette.controlFill)
+                        .strokeBorder(palette.controlBorder, lineWidth: palette.controlBorderWidth)
+                }
             }
+            .frame(minHeight: ConversationMetrics.hitTarget)
             .contentShape(Rectangle())
         }
         .menuStyle(.button)
@@ -1526,7 +1533,7 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
                         .flatMap { layout.effort(for: $0, column: column) }
                         ?? effort
                     Text(ModelReasoningGridCatalog.effortTitle(effort, kind: layout.kind))
-                        .font(themeStore.uiFont(.caption, weight: .semibold))
+                        .font(themeStore.uiFont(size: 13, weight: activeSelection.effort == selectedColumnEffort ? .semibold : .medium))
                         .foregroundStyle(
                             activeSelection.effort == selectedColumnEffort
                                 ? palette.accentForeground
@@ -1549,7 +1556,7 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
         VStack(spacing: 0) {
             ForEach(layout.models) { option in
                 Text(ModelReasoningGridCatalog.shortTitle(for: option, kind: layout.kind))
-                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .font(themeStore.uiFont(size: 13, weight: activeSelection.modelID == option.model ? .semibold : .medium))
                     .foregroundStyle(
                         activeSelection.modelID == option.model
                             ? palette.accentForeground
@@ -1676,6 +1683,7 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .disabled(!isAvailable)
+        .accessibilityAddTraits(selected ? .isSelected : [])
         .hoverEffect(.highlight)
         .accessibilityLabel(
             "\(ModelReasoningGridCatalog.shortTitle(for: option, kind: layout.kind)), "
@@ -1716,27 +1724,21 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
         let haloDiameter = avoidsInlineLabel
             ? ModelReasoningGridMetrics.inlineLabelSelectionLensHaloDiameter
             : ModelReasoningGridMetrics.selectionLensHaloDiameter
-        let highlightSize: CGFloat = avoidsInlineLabel ? 2.5 : 4
-        let highlightOffset: CGFloat = avoidsInlineLabel ? -2.5 : -5
-        let haloBlur: CGFloat = avoidsInlineLabel ? 2 : 4
-
+        // 静止时勾选直接表意。拖动时加大光圈便于跟随，保留原来的吸附和触觉反馈。
         return ZStack {
+            if isDragging {
+                Circle()
+                    .fill(tokens.accent.opacity(0.14))
+                    .frame(width: haloDiameter, height: haloDiameter)
+            }
             Circle()
-                .fill(tokens.accent.opacity(0.13))
-                .frame(width: haloDiameter, height: haloDiameter)
-                .blur(radius: haloBlur)
-            Circle()
-                .fill(tokens.accent.gradient)
+                .fill(tokens.accent)
                 .frame(width: lensDiameter, height: lensDiameter)
-                .overlay {
-                    Circle().strokeBorder(Color.white.opacity(0.58), lineWidth: 1)
-                }
-                .shadow(color: tokens.accent.opacity(0.28), radius: avoidsInlineLabel ? 3 : 5, y: avoidsInlineLabel ? 1 : 2)
-            Circle()
-                .fill(Color.white.opacity(0.48))
-                .frame(width: highlightSize, height: highlightSize)
-                .offset(x: highlightOffset, y: highlightOffset)
+            Image(systemName: "checkmark")
+                .font(.system(size: lensDiameter * 0.51, weight: .bold))
+                .foregroundStyle(tokens.primaryActionForeground)
         }
+        .accessibilityHidden(true)
         .scaleEffect(!isDragging || reduceMotion ? 1 : 1.06)
         .animation(
             reduceMotion ? .easeOut(duration: 0.12) : .spring(response: 0.22, dampingFraction: 1),
