@@ -1,3 +1,4 @@
+import type { AcpPlanEntry } from "../acp/types.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
@@ -99,6 +100,7 @@ export interface RuntimeHost {
         startedAtMs?: number;
         completedAtMs?: number;
         syntheticTurn?: Turn;
+        planEntries?: AcpPlanEntry[];
       };
       toolMappings?: { turnId: string; entries: PersistedToolMapping[] };
       ownTurnWatermark?: OwnTurnTranscriptWatermark | null;
@@ -669,6 +671,8 @@ export class ThreadRuntime {
         this.host.onOwnTurnWatermark?.(this.threadId, settledWatermark);
       }
       const toolEntries = turn.toolMappings();
+      const planEntries = attemptStatus === "completed" && !finalExternalWriteConflict
+        && nativeUserStepIndex !== undefined && attemptMeta.promptHash ? turn.planEntries() : undefined;
       this.host.onTurnPersisted?.(this.threadId, {
         updatedAt: this.updatedAt,
         turnAttemptUpdate: {
@@ -685,6 +689,7 @@ export class ThreadRuntime {
           ...(nativeUserStepIndex !== undefined ? { nativeUserStepIndex } : {}),
           startedAtMs: attemptMeta.startedAtMs,
           completedAtMs,
+          ...(planEntries ? { planEntries } : {}),
           ...(attemptStatus !== "completed" && finishedTurn ? { syntheticTurn: finishedTurn } : {}),
         },
         ...(toolEntries.length > 0 ? { toolMappings: { turnId: finishedTurn?.id ?? attemptMeta.turnId, entries: toolEntries } } : {}),

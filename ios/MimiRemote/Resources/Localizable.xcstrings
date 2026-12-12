@@ -39928,6 +39928,54 @@
         }
       }
     },
+    "ui.turn_progress_priority_high": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "High priority"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "高优先级"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_priority_medium": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Medium priority"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中优先级"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_priority_low": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Low priority"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "低优先级"
+          }
+        }
+      }
+    },
     "ui.sub_agent_group_count": {
       "comment": "Collapsible inspector label for many Codex sub-agents. Arg0 is the count.",
       "localizations": {

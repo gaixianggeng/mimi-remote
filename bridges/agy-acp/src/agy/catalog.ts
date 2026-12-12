@@ -19,7 +19,7 @@ import { cursorOrigin, registerOrigins, type CursorOrigins } from "./cursorOrigi
 import { parseTurnOrdinal, type AgyOverlay, type PersistedToolMapping, type TurnAttemptRecord, type TurnOutcomeRecord } from "./overlay.ts";
 import { readAgySwarmRoster, type AgySwarmMember, type SwarmSnapshot } from "./swarm.ts";
 import { refreshHistoryRoster, remapSwarmReferences } from "./swarmTracker.ts";
-import { toolItemFingerprint, toolItemOutputFingerprint } from "./tools.ts";
+import { agyPlanSnapshot, toolItemFingerprint, toolItemOutputFingerprint } from "./tools.ts";
 import {
   areNativeToolsProvablySerial,
   copyNativeToolStepLifecycle,
@@ -1249,6 +1249,10 @@ function mergeSameIdVisibleItem(
     return nativeItem;
   }
   if (nativeItem.type === "plan" && synthItem.type === "plan") {
+    // ACP replaces whole plans, including an empty or shorter one. Never mix
+    // the native structured snapshot with an older synthetic Markdown prefix.
+    if ("agyPlan" in nativeItem) return nativeItem;
+    if ("agyPlan" in synthItem && synthItem.text === nativeItem.text) return synthItem;
     const fuller = preferFullerStreamedText(nativeItem.text, synthItem.text);
     if (fuller !== undefined) {
       return { ...nativeItem, text: fuller };
@@ -1369,6 +1373,19 @@ function applyAttemptOutcome(turn: Turn, attempt: TurnAttemptRecord): Turn {
   }
 
   if (attempt.status === "completed") {
+    // The native transcript omits ACP plans. Only restore on a verified prompt
+    // hash + original user step, and never supersede a newer native snapshot.
+    if (attempt.planEntries && attempt.promptHash && attempt.nativeUserStepIndex !== undefined
+      && attempt.nativeUserStepIndex === getNativeTranscriptTurnMeta(turn)?.userStepIndex
+      && !mergedBase.items.some(item => item.type === "plan")) {
+      const snapshot = agyPlanSnapshot(attempt.planEntries);
+      if (snapshot) {
+        const item = { ...snapshot, id: mergedBase.id + ":plan" };
+        const restored = { ...mergedBase, items: [...mergedBase.items, item] };
+        copyNativeTranscriptTurnMeta(mergedBase, restored);
+        return restored;
+      }
+    }
     return mergedBase;
   }
   if (attempt.status === "failed") {
@@ -1447,6 +1464,11 @@ function isCandidateVisiblePrefixOfAttempt(candidate: Turn, attempt: TurnAttempt
       if (!normNative || !normSynth.startsWith(normNative)) return false;
       matchedAnyTextPrefix = true;
     } else if (item.type === "plan" && synthItem.type === "plan") {
+      if ("agyPlan" in item || "agyPlan" in synthItem) {
+        if (!("agyPlan" in item && "agyPlan" in synthItem)
+          || JSON.stringify(item.agyPlan) !== JSON.stringify(synthItem.agyPlan)) return false;
+        continue;
+      }
       const normNative = normalizeComparableText(item.text);
       const normSynth = normalizeComparableText(synthItem.text);
       if (!normNative || !normSynth.startsWith(normNative)) return false;

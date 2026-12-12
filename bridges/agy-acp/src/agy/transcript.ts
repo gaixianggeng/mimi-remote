@@ -1066,6 +1066,7 @@ function parseIsoMs(iso: string | undefined): number | null {
 }
 
 interface PendingToolSlot {
+  nativeName: string;
   turnIndex: number;
   itemIndex: number;
   state: AcpToolState;
@@ -1111,6 +1112,7 @@ export async function readTranscriptTurns(
   const turns: TurnDraft[] = [];
   let current: TurnDraft | undefined;
   const pendingTools: PendingToolSlot[] = [];
+  let ambiguousGeneric = false;
 
   const nextTurn = (startedAtMs: number | null): TurnDraft => {
     const index = turns.length + 1;
@@ -1136,6 +1138,7 @@ export async function readTranscriptTurns(
     const stepMs = parseIsoMs(step.created_at);
     if (step.type === "USER_INPUT") {
       pendingTools.length = 0;
+      ambiguousGeneric = false;
       const draft = nextTurn(stepMs);
       if (typeof step.step_index === "number") {
         draft.userStepIndex = step.step_index;
@@ -1237,7 +1240,7 @@ export async function readTranscriptTurns(
           };
           draft.toolLifecyclesByItemIndex.set(itemIndex, lifecycle);
           draft.items.push(acpToolToThreadItem(state, cwd, true));
-          pendingTools.push({ turnIndex, itemIndex, state, lifecycle });
+          pendingTools.push({ nativeName: name, turnIndex, itemIndex, state, lifecycle });
         }
       }
       continue;
@@ -1245,6 +1248,10 @@ export async function readTranscriptTurns(
 
     if (step.type === "GENERIC") {
       if (current && stepMs !== null) current.completedAtMs = stepMs;
+      const succeeded = step.status === "DONE" || step.status === "COMPLETED";
+      if (!succeeded && !["ERROR", "FAILED", "CANCELLED", "INTERRUPTED"].includes(step.status ?? "")) {
+        ambiguousGeneric = true;
+      }
       const slot = pendingTools.shift();
       if (!slot) continue;
       const draft = turns[slot.turnIndex];
@@ -1258,7 +1265,13 @@ export async function readTranscriptTurns(
         status,
         rawOutput: typeof step.content === "string" ? step.content : slot.state.rawOutput,
       };
-      if (typeof updated.rawOutput === "string" && ["swarm", "read_board", "start_subagent", "invoke_subagent"].includes(updated.title ?? "")) {
+      // GENERIC lacks a call ID. FIFO may preserve the legacy text, but cannot
+      // establish a receiver or attribute a board result when calls overlapped.
+      const serial = !ambiguousGeneric && slot.lifecycle.callBatchSize === 1
+        && !slot.lifecycle.hadInFlightAtCall && !pendingTools.length;
+      const delegate = ["swarm", "read_board", "start_subagent", "invoke_subagent"].includes(slot.nativeName);
+      if (delegate && ["FAILED", "CANCELLED", "INTERRUPTED"].includes(step.status ?? "")) updated.status = "failed";
+      if (serial && succeeded && delegate && typeof updated.rawOutput === "string") {
         try {
           updated.rawOutput = JSON.parse(updated.rawOutput);
         } catch {

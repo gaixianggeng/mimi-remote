@@ -292,7 +292,7 @@ final class SessionContextStore: ObservableObject {
     func resetMemberHistory(parent: SessionID, retiringConnection: Bool = false) {
         let key = scopedSessionID(for: parent)
         turnProgress.resetHistory(
-            for: key, retiringConnection: retiringConnection, restoresChecklist: providers[key] == "claude"
+            for: key, retiringConnection: retiringConnection, restoresChecklist: providers[key] == "claude" || providers[key] == "agy"
         )
         guard var context = contextsBySessionID[key] else { return }
         var changed = false

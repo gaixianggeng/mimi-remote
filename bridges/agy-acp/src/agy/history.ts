@@ -5,7 +5,7 @@ import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import type { AcpSessionUpdate } from "../acp/types.ts";
-import { acpToolToThreadItem, formatPlanMarkdown, mergeToolState, stableToolItemId, type AcpToolState } from "./tools.ts";
+import { acpToolToThreadItem, agyPlanSnapshot, mergeToolState, stableToolItemId, type AcpToolState } from "./tools.ts";
 
 interface TurnBuilder {
   id: string;
@@ -18,6 +18,7 @@ interface TurnBuilder {
   openThoughtIndex: number | null;
   openMessageIndex: number | null;
   planIndex: number | null;
+  planSignature?: string;
   toolItemIds: Map<string, string>;
   toolIndices: Map<string, number>;
   toolStates: Map<string, AcpToolState>;
@@ -187,17 +188,16 @@ export function updatesToTurns(
       }
 
       case "plan": {
-        const entries = Array.isArray(update.entries) ? update.entries : [];
-        const markdown = formatPlanMarkdown(entries);
-        if (!markdown) break;
+        const snapshot = agyPlanSnapshot(update.entries);
+        if (!snapshot) break;
         const turn = current ?? nextTurn();
-        if (turn.planIndex !== null) {
-          const existing = turn.items[turn.planIndex]!;
-          if (existing.type === "plan") existing.text = markdown;
-        } else {
-          turn.planIndex = turn.items.length;
-          turn.items.push({ type: "plan", id: `${turn.id}:plan`, text: markdown });
-        }
+        const signature = JSON.stringify(snapshot.agyPlan);
+        if (signature === turn.planSignature) break;
+        turn.planSignature = signature;
+        turn.openMessageIndex = turn.openThoughtIndex = null;
+        turn.planIndex ??= turn.items.length;
+        const item = { ...snapshot, id: turn.id + ":plan" };
+        turn.items[turn.planIndex] = item;
         break;
       }
     }

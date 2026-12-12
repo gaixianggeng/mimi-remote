@@ -261,6 +261,11 @@ extension TurnProgressTests {
             .init(title: "回顾变化并整理结果", status: "pending")
         ])
         let samples: [(String, TurnPlanSnapshot?, [String])] = [
+            ("agy", .init(steps: [
+                .init(title: "整理需求", status: "completed", priority: "medium"),
+                .init(title: "并行核对结果", status: "inProgress", priority: "high"),
+                .init(title: "复核待定项", status: "unknown", priority: "low", rawStatus: "deferred")
+            ]), ["running", "dispatched"]),
             ("plan", plan, []), ("parallel", nil, ["running", "running"]),
             ("approval", plan, ["running", "completed", "running", "waiting_for_approval"]),
             ("failure", nil, ["failed", "cancelled"]), ("complete", nil, ["completed"]),
@@ -497,6 +502,79 @@ extension TurnProgressTests {
         XCTAssertNil(slot.content.plan)
         XCTAssertEqual(slot.content.members.first?.status, .completed)
         XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.status, "completed")
+    }
+
+    private func agyItem(_ count: Int) -> [String: CodexAppServerJSONValue] {
+        let rows: [CodexAppServerJSONValue] = (0..<count).map { i in
+            .object(["step": .string("Step \(i)"), "status": .string(i == 1 ? "unknown" : "inProgress"),
+                     "priority": .string("high"), "rawStatus": .string("waiting"), "memberThreadId": .string("fake")])
+        }
+        return ["type": .string("plan"), "id": .string("t:plan"), "text": .string("- [ ] old"),
+                "agyPlan": .array(rows)]
+    }
+
+    func testAgyReplacesPlanLiveAndAfterReconnectWithoutRevivingClearedSteps() async throws {
+        let store = store()
+        store.upsert(.init(sessionID: scope.sessionID, environment: .init(runtimeProvider: "agy")), fallbackSessionID: nil)
+        var projector = CodexAppServerEventProjector()
+        let reducer = EventReducer()
+        func send(_ n: Int) async throws {
+            let notification = CodexAppServerNotification(method: "item/completed", params: .object([
+                "threadId": .string(scope.sessionID), "turnId": .string("t"), "item": .object(agyItem(n))
+            ]))
+            let event = try XCTUnwrap(projector.project(notification, runtimeProvider: "agy"))
+            let output = await reducer.reduce(event, fallbackSessionID: scope.sessionID, outputIdleClearDelay: 0)
+            XCTAssertTrue(output.messageMutations.isEmpty)
+            for (delta, fallback) in output.contextUpdates { store.upsert(delta, fallbackSessionID: fallback) }
+        }
+        try await send(100)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        let rows = try XCTUnwrap(slot.content.plan?.steps)
+        XCTAssertEqual(rows.count, 100)
+        XCTAssertEqual(rows[0].priority, "high")
+        XCTAssertNil(rows[0].memberID)
+        XCTAssertNil(rows[0].rawStatus)
+        XCTAssertEqual(rows[1].rawStatus, "waiting")
+        try await send(0)
+        let old = try XCTUnwrap(TurnPlanSnapshot.agyItem(agyItem(9)))
+        apply(.init(turnID: "t", plan: old, isHistory: true), to: store)
+        XCTAssertTrue(slot.content.isEmpty)
+        store.resetMemberHistory(parent: scope.sessionID, retiringConnection: true)
+        apply(.init(turnID: "t", plan: old, isHistory: true), to: store)
+        XCTAssertEqual(slot.content.plan?.steps.count, 9)
+        apply(.init(turnID: "t", plan: .init(steps: []), isHistory: true), to: store)
+        apply(.init(turnID: "t", plan: old, isHistory: true, isSupplementalPlan: true), to: store)
+        XCTAssertTrue(slot.content.isEmpty)
+        try await send(1)
+        apply(.init(turnID: "t", plan: old, isHistory: true), to: store)
+        XCTAssertEqual(slot.content.plan?.steps.count, 1)
+        apply(.init(turnID: "other", plan: old, isHistory: true, isSupplementalPlan: true), to: store)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "other")?.content.plan, old)
+    }
+
+    func testAgySummaryUsesOneStructuredPlanAndKeepsOldBridgeMarkdown() async throws {
+        for provider in ["agy", "codex"] {
+            let runtime = CodexAppServerSessionRuntime(endpoint: "http://localhost", token: "test", runtimeProvider: provider)
+            for shape in ["full", "summary", "legacy", "malformed"] {
+                var item = agyItem(9)
+                if shape == "legacy" { item["agyPlan"] = nil }
+                if shape == "malformed" { item["agyPlan"] = .array([.null]) }
+                let thread: [String: CodexAppServerJSONValue] = [
+                    "id": .string(scope.sessionID), "turns": .array([.object([
+                        "id": .string("t"), "items": .array([.object(item)]), "itemsView": .string(shape)
+                    ])])
+                ]
+                let context = await runtime.sessionContext(
+                    from: thread, sessionID: scope.sessionID, cwd: "/project", status: "history",
+                    statusValue: nil, project: nil, goal: nil, createdAt: nil, parentThreadID: nil, isSubagent: false
+                )
+                let messages = await runtime.historyMessages(from: thread, sessionID: scope.sessionID, snapshotReadAt: Date())
+                let structured = provider == "agy" && ["full", "summary"].contains(shape)
+                XCTAssertEqual(messages.count, structured ? 0 : 1)
+                XCTAssertEqual(context.progressChanges.first?.plan?.steps.count, structured ? 9 : nil)
+                XCTAssertTrue(context.subagents.isEmpty)
+            }
+        }
     }
 
     func testClaudeSummaryPageRestoresChecklistWithoutToolItemsAndRespectsProvider() async throws {

@@ -218,7 +218,10 @@ export function mergeToolState(prev: AcpToolState | undefined, next: Partial<Acp
   if (!prev) {
     return { ...next };
   }
-  return {
+  // A launch can send receivers in several updates. Once terminal it cannot be
+  // reopened by a replayed delta with the same native call ID.
+  if ((prev.status === "completed" || prev.status === "failed") && isAgySubagentLaunchTool(prev)) return prev;
+  const merged: AcpToolState = {
     toolCallId: next.toolCallId,
     title: next.title ?? prev.title,
     kind: next.kind ?? prev.kind,
@@ -228,6 +231,15 @@ export function mergeToolState(prev: AcpToolState | undefined, next: Partial<Acp
     rawInput: next.rawInput ?? prev.rawInput,
     rawOutput: next.rawOutput ?? prev.rawOutput,
   };
+  if (next.rawOutput != null && isAgySubagentLaunchTool(merged)) {
+    const prior = swarmAddChildSessionIds(prev);
+    if (prior.length && merged.status !== "failed") {
+      const output = typeof next.rawOutput === "object" ? next.rawOutput : {};
+      const ids = new Set([...prior, ...swarmAddChildSessionIds(merged)]);
+      merged.rawOutput = { ...output, conversation_id: undefined, conversation_ids: [...ids] };
+    }
+  }
+  return merged;
 }
 
 export function acpToolToThreadItem(
@@ -255,7 +267,7 @@ export function acpToolToThreadItem(
             : terminal
               ? "completed"
               : "inProgress",
-        prompt: strField(normalized.rawInput, "prompt", "Prompt", "task") ?? null,
+        prompt: childIds.length === 1 ? dispatchFacts(normalized, childIds[0]!, true).task ?? null : null,
         model: strField(
           (normalized.rawOutput && typeof normalized.rawOutput === "object"
             ? (normalized.rawOutput as Record<string, unknown>)
@@ -331,6 +343,34 @@ export function acpToolToThreadItem(
     success: status === "completed" ? true : status === "failed" ? false : null,
     durationMs: null,
   };
+}
+
+interface AgyPlanStep {
+  step: string;
+  status: "completed" | "inProgress" | "pending" | "unknown";
+  priority?: string;
+  rawStatus?: string;
+}
+
+// Only an explicit [] clears the current snapshot. Keep text for older clients.
+export function agyPlanSnapshot(entries: readonly AcpPlanEntry[] | undefined) {
+  if (!Array.isArray(entries)) return;
+  const agyPlan: AgyPlanStep[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry.content !== "string" || !entry.content.trim()
+      || (entry.status !== undefined && typeof entry.status !== "string")
+      || (entry.priority !== undefined && typeof entry.priority !== "string")) return;
+    const raw = entry.status?.trim();
+    const status = raw === "in_progress" ? "inProgress"
+      : raw === "pending" || raw === "completed" ? raw : "unknown";
+    const priority = entry.priority?.trim();
+    agyPlan.push({
+      step: entry.content.trim(), status,
+      ...(priority ? { priority } : {}),
+      ...(status === "unknown" && raw ? { rawStatus: raw } : {}),
+    });
+  }
+  return { type: "plan" as const, text: formatPlanMarkdown(entries), agyPlan };
 }
 
 export function formatPlanMarkdown(entries: readonly AcpPlanEntry[]): string {

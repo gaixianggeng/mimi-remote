@@ -5,6 +5,7 @@ import {
   dispatchFacts,
   identifyAgySwarmTool,
   isRecord,
+  isAgySubagentLaunchTool,
   memberProjection,
   parseAgyChildToolCallId,
   preview,
@@ -20,6 +21,8 @@ interface Member {
   approvals: Set<string>;
   activeTools: Map<string, Activity>;
   lastTool?: Activity;
+  launchOrder?: number;
+  ordinary?: boolean;
 }
 
 function terminal(status: MemberStatus): boolean {
@@ -33,7 +36,8 @@ export type TrackingEnd = "interrupt" | "timeout" | "processExit" | "rosterUnava
 export class SwarmTracker {
   private readonly members = new Map<string, Member>();
   private readonly endedTools = new Set<string>();
-  private readonly launches = new Set<string>();
+  private readonly launches = new Map<string, number>();
+  private readonly rosterIDs = new Set<string>();
   private readonly waits = new Set<string>();
   private dirty = false;
 
@@ -76,6 +80,11 @@ export class SwarmTracker {
     for (const row of members) {
       if (row.conversationId === this.root) continue;
       const entry = this.member(row.conversationId);
+      this.rosterIDs.add(row.conversationId);
+      if (entry.ordinary) {
+        entry.ordinary = false;
+        this.dirty = true;
+      }
       const facts = entry.facts;
       const nickname = row.name.startsWith("@") ? row.name : "@" + row.name;
       const role = row.role ?? facts.role;
@@ -111,19 +120,30 @@ export class SwarmTracker {
       else this.waits.add(state.toolCallId);
       this.dirty ||= previous !== this.waits.size;
     }
-    const ids = swarmAddChildSessionIds(state, this.root);
-    if (ids.length > 0 && !this.launches.has(state.toolCallId)) {
-      this.launches.add(state.toolCallId);
-      this.dirty = true;
+    if (isAgySubagentLaunchTool(state)) {
+      const ids = swarmAddChildSessionIds(state, this.root);
+      const order = this.launches.get(state.toolCallId) ?? this.launches.size;
+      this.launches.set(state.toolCallId, order);
       for (const id of ids) {
         const entry = this.member(id);
+        if (entry.launchOrder !== undefined && entry.launchOrder > order) {
+          // A late dispatch receipt must be followed by the authoritative roster.
+          this.dirty = true;
+          continue;
+        }
+        entry.launchOrder = order;
+        entry.ordinary = !identity && !this.rosterIDs.has(id);
         const dispatch = dispatchFacts(state, id, ids.length === 1);
         if (entry.facts.dispatchItemId && entry.facts.dispatchItemId !== state.toolCallId) {
-          entry.activeTools.clear();
+          // A second invoke can overlap the previous operation. Only its own
+          // terminal tool event (or confirmed roster end) releases that work.
           entry.lastTool = undefined;
           entry.facts = dispatch;
+          this.dirty = true;
         } else {
           const facts = entry.facts;
+          if (facts.dispatchItemId !== state.toolCallId || (!facts.nickname && dispatch.nickname)
+            || (!facts.task && dispatch.task) || (!facts.role && dispatch.role)) this.dirty = true;
           facts.dispatchItemId = state.toolCallId;
           facts.nickname ??= dispatch.nickname;
           facts.task ??= dispatch.task;
@@ -184,16 +204,29 @@ export class SwarmTracker {
 
   hasWork(): boolean {
     if (this.waits.size > 0) return true;
-    for (const { facts, approvals, activeTools } of this.members.values()) {
-      if (approvals.size || activeTools.size || facts.memberStatus === "running" || facts.memberStatus === "dispatched") return true;
+    for (const { facts, approvals, activeTools, ordinary } of this.members.values()) {
+      if (approvals.size || activeTools.size) return true;
+      if (!ordinary && (facts.memberStatus === "running" || facts.memberStatus === "dispatched")) return true;
     }
     return false;
+  }
+
+  // A plain start/invoke is not a promise that a swarm roster will appear.
+  // Preserve the last action but never infer the member outcome from the parent.
+  finishUnconfirmedDelegates(): void {
+    for (const entry of this.members.values()) {
+      if (!entry.ordinary || entry.approvals.size || entry.activeTools.size) continue;
+      if (entry.facts.memberStatus !== "dispatched" && entry.facts.memberStatus !== "running") continue;
+      entry.facts.memberStatus = "unknown";
+      entry.facts.statusSource = "rosterUnavailable";
+      this.dirty = true;
+    }
   }
 
   needsRosterConfirmation(members: readonly AgySwarmMember[]): boolean {
     const confirmed = new Set(members.filter((m) => m.memberStatus !== "unknown").map((m) => m.conversationId));
     for (const [id, entry] of this.members) {
-      if (entry.approvals.size || entry.activeTools.size || confirmed.has(id)) continue;
+      if (entry.ordinary || entry.approvals.size || entry.activeTools.size || confirmed.has(id)) continue;
       if (entry.facts.memberStatus === "running" || entry.facts.memberStatus === "dispatched") return true;
     }
     return false;

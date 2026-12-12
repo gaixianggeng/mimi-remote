@@ -121,7 +121,7 @@ struct ConversationTurnProgressCard: View {
                         .font(themeStore.uiFont(.callout))
                         .foregroundStyle(tokens.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text([step.statusText, owner].compactMap { $0 }.joined(separator: " · "))
+                    Text([step.statusText, step.rawStatus, step.priorityText, owner].compactMap { $0 }.joined(separator: " · "))
                         .font(themeStore.uiFont(.caption))
                         .foregroundStyle(tokens.secondaryText)
                     if !step.dependencies.isEmpty {
@@ -259,6 +259,15 @@ extension TurnProgressContent.Member {
 }
 
 extension TurnPlanSnapshot.Step {
+    var priorityText: String? {
+        switch priority {
+        case "high": return L10n.text("ui.turn_progress_priority_high")
+        case "medium": return L10n.text("ui.turn_progress_priority_medium")
+        case "low": return L10n.text("ui.turn_progress_priority_low")
+        default: return priority
+        }
+    }
+
     var statusText: String {
         switch status {
         case "pending": return L10n.text("ui.not_started")

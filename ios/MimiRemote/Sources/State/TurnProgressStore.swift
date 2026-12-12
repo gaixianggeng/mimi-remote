@@ -9,6 +9,8 @@ struct TurnPlanSnapshot: Hashable {
         var memberID: String?
         var ownerLabel: String?
         var dependencies: [String] = []
+        var priority: String?
+        var rawStatus: String?
 
         var marker: String {
             switch status {
@@ -44,6 +46,26 @@ struct TurnPlanSnapshot: Hashable {
         return Self(steps: steps, explanation: explanation)
     }
 
+    // ACP sends whole lists with no stable task IDs, owners or dependencies.
+    static func agyItem(_ item: [String: CodexAppServerJSONValue]) -> Self? {
+        guard item["type"]?.stringValue == "plan", let values = item["agyPlan"]?.arrayValue else { return nil }
+        var steps: [Step] = []
+        for value in values {
+            guard let record = value.objectValue,
+                  let title = record["step"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !title.isEmpty, let status = record["status"]?.stringValue, !status.isEmpty else { return nil }
+            let known = ["completed", "inProgress", "pending"].contains(status)
+            steps.append(Step(
+                title: title, status: known ? status : "unknown",
+                priority: CodexSubagentItemProjection.preview(record["priority"]?.stringValue),
+                rawStatus: known ? nil : CodexSubagentItemProjection.preview(
+                    status == "unknown" ? record["rawStatus"]?.stringValue : status
+                )
+            ))
+        }
+        return Self(steps: steps)
+    }
+
     var plainText: String {
         ([explanation].compactMap { $0 } + steps.map { "\($0.marker) \($0.title)" }).joined(separator: "\n")
     }
@@ -65,6 +87,7 @@ struct TurnProgressUpdate: Hashable {
     var sequence: EventSequence?
     var timestamp: Date?
     var isHistory = false
+    var isSupplementalPlan = false
     // Buffered native events keep the shared projector clock but cannot
     // make a previously finished turn active when revisiting a session.
     var detached = false
@@ -150,6 +173,7 @@ final class TurnProgressSlot: ObservableObject {
     private var memberIndex: [SessionID: Int] = [:]
     private var lastPlanRevision: ModelRevision?
     private var lastPlanSequence: EventSequence?
+    private var receivedPlan = false
     private var hasLivePlan = false
     private var acceptsRestoredPlan = false
     private var latestMemberSequence: [SessionID: EventSequence] = [:]
@@ -163,6 +187,7 @@ final class TurnProgressSlot: ObservableObject {
 
     func retireConnection(restoresChecklist: Bool) {
         acceptsRestoredPlan = restoresChecklist
+        if restoresChecklist { receivedPlan = false }
         // Projector sequence numbers survive a transport replacement.
         var next = content
         for index in next.members.indices {
@@ -183,6 +208,7 @@ final class TurnProgressSlot: ObservableObject {
     ) {
         var next = content
         if let plan = update.plan, acceptsPlan(update) {
+            receivedPlan = true
             if !update.isHistory { acceptsRestoredPlan = false }
             if !update.isHistory && !hasLivePlan {
                 hasLivePlan = true
@@ -224,6 +250,8 @@ final class TurnProgressSlot: ObservableObject {
     }
 
     private func acceptsPlan(_ update: TurnProgressUpdate) -> Bool {
+        // A continuation can fill a gap but never supersedes a summary, even an explicit clear.
+        if update.isSupplementalPlan && receivedPlan { return false }
         // History and live events use independent version spaces.
         if update.isHistory && hasLivePlan { return acceptsRestoredPlan }
         if !update.isHistory && !hasLivePlan { return true }

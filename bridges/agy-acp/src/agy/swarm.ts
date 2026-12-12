@@ -258,7 +258,8 @@ export function dispatchFacts(state: AcpToolState, childId: string, single: bool
   const input = state.rawInput;
   const task = Array.isArray(input?.tasks) ? input.tasks.find((entry) => isRecord(entry)
     && (entry.conversation_id === childId || entry.child_session_id === childId)) : undefined;
-  const assignment = isRecord(task) ? task : single ? input : undefined;
+  const singleAssignment = single && !Array.isArray(input?.tasks) && state.status === "completed";
+  const assignment = isRecord(task) ? task : singleAssignment ? input : undefined;
   const handle = cleanHandle(assignment?.name);
   return {
     memberStatus: "dispatched",

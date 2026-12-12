@@ -7,7 +7,7 @@ import { identifyAgySwarmTool, isAgySubagentLaunchTool, type AgySwarmMember } fr
 import { SwarmTracker, type TrackingEnd } from "../agy/swarmTracker.ts";
 import {
   acpToolToThreadItem,
-  formatPlanMarkdown,
+  agyPlanSnapshot,
   mergeToolState,
   stableToolItemId,
   toolItemFingerprint,
@@ -41,7 +41,17 @@ export class LiveTurn {
   private toolSeq = 0;
   private openThought: { id: string; text: string } | null = null;
   private openMessage: { id: string; text: string } | null = null;
-  private planItem: { id: string; text: string } | null = null;
+  private planIndex?: number;
+  private lastPlan?: ReturnType<typeof agyPlanSnapshot>;
+
+  // Persist only ACP plan entries, not the turn's messages or tools.
+  planEntries() {
+    return this.lastPlan?.agyPlan.map(({ step, status, priority, rawStatus }) => ({
+      content: step, priority,
+      status: status === "inProgress" ? "in_progress" : status === "unknown" ? rawStatus : status,
+    }));
+  }
+  private planSignature?: string;
   private readonly toolItemIds = new Map<string, string>();
   private readonly rawIdByItemId = new Map<string, string>();
   private readonly toolStates = new Map<string, AcpToolState>();
@@ -357,7 +367,10 @@ export class LiveTurn {
             }
           }
           this.toolStates.set(rawToolCallId, merged);
-          const started = acpToolToThreadItem({ ...merged, status: "in_progress" }, this.cwd, true, this.threadId);
+          // A synthetic started frame must never turn a failed receipt into a receiver.
+          const start = { ...merged, status: "in_progress" };
+          if (terminal && isAgySubagentLaunchTool(merged)) start.rawOutput = undefined;
+          const started = acpToolToThreadItem(start, this.cwd, true, this.threadId);
           this.emitStarted(started);
         } else {
           this.toolStates.set(rawToolCallId, merged);
@@ -365,7 +378,9 @@ export class LiveTurn {
         if (terminal) {
           this.toolStates.delete(rawToolCallId);
           const identity = identifyAgySwarmTool(merged);
-          if (identity && !identity.mcp) this.completedSwarmCalls.add(rawToolCallId);
+          if ((identity && !identity.mcp) || isAgySubagentLaunchTool(merged)) {
+            this.completedSwarmCalls.add(rawToolCallId);
+          }
           if (merged.status === "completed" && identity?.tool === "swarm" && isAgySubagentLaunchTool(merged)
             && merged.rawOutput == null) {
             this.awaitingRoster = true;
@@ -379,16 +394,20 @@ export class LiveTurn {
       }
 
       case "plan": {
-        const entries = Array.isArray(update.entries) ? update.entries : [];
-        const markdown = formatPlanMarkdown(entries);
-        if (!markdown) return;
+        const snapshot = agyPlanSnapshot(update.entries);
+        if (!snapshot) return;
+        const signature = JSON.stringify(snapshot.agyPlan);
+        if (this.planSignature === signature) return;
+        this.planSignature = signature;
+        this.lastPlan = snapshot;
         this.closeOpenText();
-        const id = this.planItem?.id ?? `${this.id}:plan`;
-        const isNew = !this.planItem;
-        this.planItem = { id, text: markdown };
-        const item: ThreadItem = { type: "plan", id, text: markdown };
-        if (isNew) this.emitStarted(item);
-        this.emitCompleted(item);
+        const item = { ...snapshot, id: this.id + ":plan" };
+        if (this.planIndex === undefined) {
+          this.planIndex = this.completedItems.length;
+          this.emitStarted(item);
+        }
+        this.completedItems[this.planIndex] = item;
+        this.emit("item/completed", this.scoped({ item }));
         return;
       }
 
@@ -439,8 +458,12 @@ export class LiveTurn {
     } else if (errorMessage) {
       this.status = "failed";
       if (this.hasBackgroundWork()) this.endTracking("failure");
+      else this.swarm.finishUnconfirmedDelegates();
+      this.publishSwarmRoster();
     } else {
       this.status = "completed";
+      this.swarm.finishUnconfirmedDelegates();
+      this.publishSwarmRoster();
     }
 
     let lastUsage: TurnUsage | undefined;
