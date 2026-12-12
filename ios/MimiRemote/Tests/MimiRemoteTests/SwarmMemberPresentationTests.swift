@@ -125,10 +125,17 @@ extension ConversationDataFlowTests {
     func testSwarmApprovalsKeepOriginalCoordinatorAndIndependentQueues() async throws {
         let project = AgentProject(id: "project", name: "Project", path: "/workspace")
         let transport = FakeCodexAppServerTransport()
+        let channel = CodexAppServerChannelMetadata(
+            id: "agy", runtimeID: "agy", title: "Antigravity", provider: "google", type: "agy_acp",
+            protocolName: "app_server_jsonrpc_stdio_v1",
+            gatewayWSURL: "ws://127.0.0.1:7777/api/app-server/ws?runtime=agy",
+            gatewayAvailable: true, managed: false, experimental: true, lifecycle: "resident", bridge: nil,
+            methods: ["initialize", "initialized"], capabilities: ["history": true]
+        )
         let runtime = CodexAppServerSessionRuntime(
             endpoint: "http://127.0.0.1", token: "test", runtimeProvider: "agy",
             transportFactory: { transport },
-            configProvider: { makeDirectAppServerConfig(project: project, allowedMethods: ["initialize", "initialized"]) }
+            configProvider: { makeDirectAppServerConfig(project: project, allowedMethods: ["initialize", "initialized"], channels: [channel]) }
         )
         let opening = Task { try await runtime.ensureConnection() }
         let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
@@ -195,8 +202,8 @@ extension ConversationDataFlowTests {
 
     func testSwarmMemberCannotFallThroughToAnUnrelatedRuntime() async throws {
         let project = makeProject(id: "project")
-        var parent = makeSession(id: "main", projectID: project.id, title: "Main", status: "running", source: "agy")
-        parent.runtimeProvider = "agy"
+        let parent = makeSession(id: "main", projectID: project.id, title: "Main", status: "running",
+                                 source: "agy", runtimeProvider: "agy")
         let client = MockSessionStoreClient(projects: [project], sessions: [parent], messagesResult: [])
         let app = makeIsolatedAppStore()
         app.token = "test-token"

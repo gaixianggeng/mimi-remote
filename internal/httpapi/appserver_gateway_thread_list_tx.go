@@ -942,7 +942,7 @@ func (p *appServerGatewayPolicy) prepareScopedThreadListStageA(
 			notLoadedIDs = append(notLoadedIDs, threadID)
 		}
 		related := relatedThreadsForParent(
-			receiverThreadIDsFromWireTurns(wire.Turns),
+			receiverThreadIDsFromWireTurns(wire.Turns, threadID),
 			threadID,
 			normalizeAppServerRuntimeID(p.runtimeID),
 			scope.realPath,
