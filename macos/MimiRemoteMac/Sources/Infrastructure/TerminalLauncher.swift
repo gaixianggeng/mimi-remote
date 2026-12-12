@@ -46,6 +46,14 @@ enum TerminalLauncher {
         return ["do", "tab.new", String(decoding: data, as: UTF8.self)]
     }
 
+    static func openFailureMessage(appTitle: String) -> String {
+        "没能在\(appTitle)里打开。请确认\(appTitle)可以正常启动后重试。"
+    }
+
+    static func commandRejectedMessage(appTitle: String) -> String {
+        "\(appTitle) 没有接受继续会话的命令。请重试。"
+    }
+
     @MainActor
     static func launch(_ command: TerminalHandoffCommand, in app: TerminalApp, title: String) async throws {
         guard !command.argv.isEmpty else { throw AgentClientError.commandFailed("没有可以在终端运行的命令。") }
@@ -66,7 +74,7 @@ enum TerminalLauncher {
             }
         } catch {
             try? FileManager.default.removeItem(at: url)
-            throw AgentClientError.commandFailed("没能在 \(app.title) 里打开：\(error.localizedDescription)")
+            throw AgentClientError.commandFailed(openFailureMessage(appTitle: app.title))
         }
     }
 
@@ -88,8 +96,7 @@ enum TerminalLauncher {
             timeout: .seconds(10)
         )
         guard result.status == 0 else {
-            let detail = result.stderrText.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw AgentClientError.commandFailed(detail.isEmpty ? "Herdr 没有接受命令。" : String(detail.prefix(200)))
+            throw AgentClientError.commandFailed(commandRejectedMessage(appTitle: TerminalApp.herdr.title))
         }
     }
 }

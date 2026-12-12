@@ -102,7 +102,12 @@ final class SessionsStore {
         do {
             try await launch(try await command(session.runtime, session.threadID, session.cwd))
         } catch {
-            actionError = error.localizedDescription
+            if case .invalidResponse = error as? AgentClientError {
+                // 用户需要知道应刷新哪一端，不能把 JSON 字段名放进错误弹窗。
+                actionError = "电脑返回的继续会话信息无法识别。请重新启动 Mimi Remote Mac 后再试。"
+            } else {
+                actionError = error.localizedDescription
+            }
         }
     }
 
