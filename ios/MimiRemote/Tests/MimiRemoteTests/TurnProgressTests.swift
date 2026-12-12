@@ -1004,6 +1004,49 @@ extension TurnProgressTests {
         XCTAssertNil(index.slot(for: root))
     }
 
+    func testDisconnectedApprovalHasOnlyARefreshHintUntilNewEvidence() async throws {
+        let session = attentionSession()
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        let (events, sink) = AsyncStream<MemberIndexUpdate>.makeStream()
+        await runtime.setMemberIndexObserver { sink.yield($0) }
+        await runtime.recordSubagentOwner(child: "worker", parent: "parent")
+        await runtime.handle(CodexAppServerServerRequest(
+            id: .int(21), method: "item/commandExecution/requestApproval",
+            params: .object(["threadId": .string("worker"), "itemId": .string("check"), "command": .string("sample")])
+        ))
+        _ = await runtime.clearAllPendingServerRequests()
+        sink.finish()
+        let index = MemberAttentionIndex()
+        index.receive(.reset("codex"))
+        XCTAssertNil(index.presentationSlot(for: session))
+        for await update in events { index.receive(update) }
+        index.receive(.queues("codex", [:]))
+        XCTAssertNil(index.slot(for: session))
+        XCTAssertTrue(index.groups.values.isEmpty)
+        let hint = try XCTUnwrap(index.presentationSlot(for: session))
+        XCTAssertEqual(hint.value, .init(needsRefresh: true))
+        XCTAssertNil(index.presentationSlot(for: attentionSession("claude")))
+        index.receive(.activity(.init(session), ["worker": .init(status: .completed)]))
+        XCTAssertNil(index.presentationSlot(for: session))
+        XCTAssertFalse(hint.value.needsRefresh)
+        XCTAssertTrue(index.groups.values.isEmpty)
+        index.receive(.queues("codex", ["parent": .init(questions: 1)]))
+        index.didRefreshMembers(in: session)
+        XCTAssertEqual(index.slot(for: session)?.value.queue.questions, 1)
+        index.receive(.reset("codex"))
+        index.didRefreshMembers(in: attentionSession("claude"))
+        XCTAssertTrue(index.presentationSlot(for: session)?.value.needsRefresh == true)
+        index.didRefreshMembers(in: session)
+        XCTAssertNil(index.presentationSlot(for: session))
+        index.receive(.queues("codex", ["parent": .init(questions: 1)]))
+        index.receive(.reset("codex"))
+        index.clear()
+        XCTAssertNil(index.presentationSlot(for: session))
+        index.receive(.queues("deepseek", ["parent": .init(approvals: 1)]))
+        index.receive(.reset("deepseek"))
+        XCTAssertNil(index.presentationSlot(for: attentionSession("deepseek")))
+    }
+
     func testMemberQueueWithoutPageDeduplicatesRequestsAndReconcilesDesktopResolution() async throws {
         let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
         let (events, sink) = AsyncStream<MemberIndexUpdate>.makeStream()
@@ -1207,11 +1250,14 @@ extension TurnProgressTests {
         let index = MemberAttentionIndex()
         index.receive(.activity(.init(session), ["member": .init(status: .running)]))
         index.receive(.queues("codex", ["parent": .init(approvals: 2, questions: 1)]))
-        for appearance in [ColorScheme.light, .dark] {
+        for (label, appearance) in ["attention", "refresh"].flatMap({ name in
+            [ColorScheme.light, .dark].map { (name, $0) }
+        }) {
+            if label == "refresh" { index.receive(.reset("codex")) }
             let row = SessionIndexRow(
                 session: session, foregroundActivity: nil, isSelected: false, isPinned: false, isArchived: false,
                 reminder: nil, isObserving: false, density: .compact, leadingSlot: .runtimeIcon,
-                currentDate: { Date(timeIntervalSince1970: 60) }, memberSlot: index.slot(for: session)
+                currentDate: { Date(timeIntervalSince1970: 60) }, memberSlot: index.presentationSlot(for: session)
             )
             .padding(12)
             .frame(width: 390)
@@ -1223,7 +1269,7 @@ extension TurnProgressTests {
             let image = try XCTUnwrap(renderer.uiImage)
             XCTAssertGreaterThan(image.size.height, 60)
             let sample = XCTAttachment(image: image)
-            sample.name = "progress-attention-\(appearance == .dark ? "dark" : "light")"
+            sample.name = "progress-\(label)-\(appearance == .dark ? "dark" : "light")"
             sample.lifetime = .keepAlways
             add(sample)
         }

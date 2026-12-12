@@ -187,10 +187,11 @@ extension CodexAppServerSessionRuntime {
         }
         pendingUserInputRequestsByID.removeAll(keepingCapacity: false)
         activeApprovalTickets.removeAll()
+        // Publish the reset before the empty queue projection drops approval-only rows.
+        memberIndexObserver?(.reset(runtimeProvider))
         for queue in queues { publishSubagentApprovals(child: queue.child, parent: queue.parent) }
         for child in userInputSessionIDs { publishSubagentApprovals(child: child) }
         subagentParentByID.removeAll()
-        memberIndexObserver?(.reset(runtimeProvider))
         resolvedServerRequestTombstonesByKey.removeAll()
         pendingApprovalRequestsByID.removeAll(keepingCapacity: false)
         return CodexAppServerResolvedServerRequests(approvalSessionIDs: approvalSessionIDs, userInputSessionIDs: userInputSessionIDs)

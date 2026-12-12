@@ -36,6 +36,7 @@ struct MemberQueueSummary: Equatable, Sendable {
 struct MemberActivitySummary: Equatable {
     var queue = MemberQueueSummary()
     var running = 0
+    var needsRefresh = false
 
     var group: MemberActivityGroup? {
         if queue.hasRequests { return .attention }
@@ -117,6 +118,20 @@ final class MemberAttentionIndex {
         return slots[MemberIndexKey(session)]
     }
 
+    // Hints are presentation only. A disconnected row cannot alter grouping
+    // or supply a ticket to the composer. Rows observe their individual slot.
+    func presentationSlot(for session: AgentSession) -> MemberActivitySlot? {
+        guard !session.isSubagentThread else { return nil }
+        if let live = slot(for: session) { return live }
+        return slots[MemberIndexKey(session)]
+    }
+
+    func didRefreshMembers(in session: AgentSession) {
+        let key = MemberIndexKey(session)
+        guard slots[key]?.value.needsRefresh == true else { return }
+        publish(key)
+    }
+
     func clear() {
         for slot in slots.values { slot.value = .init() }
         slots.removeAll()
@@ -148,7 +163,8 @@ final class MemberAttentionIndex {
         case .reset(let runtime):
             for key in Array(slots.keys) where key.runtime == runtime {
                 active[key] = nil
-                publish(key, queue: .init())
+                // A Harness reset can revoke access. Retain no hint in that case.
+                publish(key, queue: .init(), needsRefresh: runtime != "deepseek")
             }
             clocks = clocks.filter { $0.key.runtime != runtime }
             waiting[runtime] = nil
@@ -190,15 +206,16 @@ final class MemberAttentionIndex {
         receive(.queues("deepseek", queues))
     }
 
-    private func publish(_ key: MemberIndexKey, queue: MemberQueueSummary? = nil) {
+    private func publish(_ key: MemberIndexKey, queue: MemberQueueSummary? = nil, needsRefresh: Bool = false) {
         let slot = slots[key]
         let next = MemberActivitySummary(
-            queue: queue ?? slot?.value.queue ?? .init(), running: active[key]?.count ?? 0
+            queue: queue ?? slot?.value.queue ?? .init(), running: active[key]?.count ?? 0,
+            needsRefresh: needsRefresh
         )
         guard next != (slot?.value ?? .init()) else { return }
         let destination = slot ?? MemberActivitySlot()
         destination.value = next
-        slots[key] = next.group == nil ? nil : destination
+        slots[key] = next.group == nil && !needsRefresh ? nil : destination
         if groups.values[key] != next.group { groups.values[key] = next.group }
     }
 }
@@ -208,7 +225,13 @@ struct MemberActivityLabel: View {
 
     var body: some View {
         let value = slot.value
-        if value.group != nil {
+        if value.needsRefresh {
+            Label(L10n.text("ui.turn_progress_queue_refresh"), systemImage: "arrow.triangle.2.circlepath")
+                .font(.caption)
+                .foregroundStyle(Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("session.memberRefresh")
+        } else if value.group != nil {
             Label(value.text, systemImage: value.queue.hasRequests ? "person.2.fill" : "person.2")
                 .font(.caption)
                 .foregroundStyle(value.queue.hasRequests ? Color.accentColor : Color.secondary)

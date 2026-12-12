@@ -40248,6 +40248,22 @@
         }
       }
     },
+    "ui.turn_progress_queue_refresh": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reopen this session to refresh member progress."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新打开会话可刷新成员进度。"
+          }
+        }
+      }
+    },
     "ui.turn_progress_queue_hint": {
       "localizations": {
         "en": {
