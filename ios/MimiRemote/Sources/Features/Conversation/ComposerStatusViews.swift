@@ -270,7 +270,7 @@ enum ComposerStatusTrayPlacement: Equatable {
     }
 
     var collapsedLeadingPadding: CGFloat {
-        self == .embedded ? 0 : 10
+        self == .embedded ? 10 : 16
     }
 
     var usesEmbeddedStatusChip: Bool {
@@ -405,9 +405,8 @@ struct ComposerStatusTray: View {
     let usage: CodexUsageDisplaySummary?
     let goal: ThreadGoal?
     let placement: ComposerStatusTrayPlacement
-    /// iPhone 内嵌态同排附带的小组件（如模型选择器 / 模型锁药丸）。
-    /// 模型始终在摘要左侧，展开详情和缺失目录横幅排在它们下方。
-    var inlineAccessory: AnyView? = nil
+    /// 手机状态行独立于模型选择器，允许在短屏上单独滚动展开的详情。
+    var usesPhoneLayout: Bool = false
     var phoneDetailHeightLimit: CGFloat? = nil
     let isGoalExpanded: Bool
     let isGoalUpdating: Bool
@@ -429,21 +428,21 @@ struct ComposerStatusTray: View {
         let surfaceStyle = surfaceStyle(tokens: tokens)
         let shape = RoundedRectangle(cornerRadius: showsExpandedLayout ? 20 : 16, style: .continuous)
 
-        let spacing = inlineAccessory != nil || showsExpandedLayout ? ConversationMetrics.composerSpacing : 0
+        let spacing = usesPhoneLayout || showsExpandedLayout ? ConversationMetrics.composerSpacing : 0
         VStack(alignment: .leading, spacing: spacing) {
-            if let inlineAccessory {
-                phoneHeader(model: inlineAccessory, tokens: tokens)
+            if usesPhoneLayout {
+                phoneHeader(tokens: tokens)
             } else if showsExpandedLayout {
                 expandedTrayContent(tokens: tokens)
             } else {
                 collapsedHeader(tokens: tokens)
             }
 
-            if inlineAccessory == nil && showsExpandedLayout {
+            if !usesPhoneLayout && showsExpandedLayout {
                 goalErrorLabel(tokens: tokens)
             }
         }
-        .padding(inlineAccessory == nil && isGoalExpanded ? placement.expandedContentPadding : 0)
+        .padding(!usesPhoneLayout && isGoalExpanded ? placement.expandedContentPadding : 0)
         // 状态栏和输入卡共用同一条 composer 轨道；展开后也不要另设宽度上限，
         // 否则 iPad 宽屏下会出现上窄下宽、左右边界不一致的视觉断层。
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -466,7 +465,7 @@ struct ComposerStatusTray: View {
         // 箭头都停在同一个点。必须排在描边 overlay 之后，否则卡片边缘那圈 stroke
         // 会先于按钮接住靠边的点击。
         .overlay(alignment: .topTrailing) {
-            if inlineAccessory == nil && hasExpandableDetail {
+            if !usesPhoneLayout && hasExpandableDetail {
                 disclosureButton(isExpanded: showsExpandedLayout, tint: tokens.secondaryText)
                     .padding(.trailing, placement.disclosureTrailingInset)
                     // offset 只挪渲染和命中，不参与布局：44pt 命中框仍然居中压在首行上，
@@ -499,31 +498,27 @@ struct ComposerStatusTray: View {
     }
 
     @ViewBuilder
-    private func phoneHeader(model: AnyView, tokens: ThemeTokens) -> some View {
+    private func phoneHeader(tokens: ThemeTokens) -> some View {
         let title = phoneSummaryTitle
-        HStack(spacing: ConversationMetrics.composerSpacing) {
-            model
-            Spacer(minLength: 0)
-            if hasExpandableDetail {
-                Button(action: onToggleGoalExpanded) {
-                    phoneSummaryLabel(title, tokens: tokens)
-                        .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-                .accessibilityLabel(title)
-                .accessibilityHint(showsExpandedLayout ? L10n.text("ui.collapse_state") : L10n.text("ui.expanded_state"))
-                .accessibilityIdentifier("composer.statusSummary")
-            } else if !title.isEmpty {
+        if hasExpandableDetail {
+            Button(action: onToggleGoalExpanded) {
                 phoneSummaryLabel(title, tokens: tokens)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityHint(sessionControlNotice ?? "")
+                    .frame(maxWidth: .infinity, minHeight: ConversationMetrics.hitTarget, alignment: .leading)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
+            .accessibilityLabel(title)
+            .accessibilityValue(usage?.primaryText ?? "")
+            .accessibilityHint(showsExpandedLayout ? L10n.text("ui.collapse_state") : L10n.text("ui.expanded_state"))
+            .accessibilityIdentifier("composer.statusSummary")
+        } else if !title.isEmpty {
+            phoneSummaryLabel(title, tokens: tokens)
+                .accessibilityElement(children: .combine)
+                .accessibilityHint(sessionControlNotice ?? "")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
 
         if showsExpandedLayout {
-            // 键盘上方空间紧张时只滚动详情，模型、收起按钮、编辑器和操作栏保持可见。
+            // 键盘上方空间紧张时只滚动详情，收起按钮、编辑器和操作栏保持可见。
             ViewThatFits(in: .vertical) {
                 phoneDetails(tokens: tokens).fixedSize(horizontal: false, vertical: true)
                 ScrollView {
@@ -546,10 +541,10 @@ struct ComposerStatusTray: View {
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle")
                 Text(trimmedGoalError)
-                    .lineLimit(inlineAccessory != nil && showsExpandedLayout ? nil : 2)
+                    .lineLimit(usesPhoneLayout && showsExpandedLayout ? nil : 2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .font(inlineAccessory == nil
+            .font(!usesPhoneLayout
                 ? themeStore.uiFont(.caption2, weight: .medium)
                 : themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
             .foregroundStyle(tokens.warning)
@@ -586,39 +581,30 @@ struct ComposerStatusTray: View {
     }
 
     private func phoneSummaryLabel(_ title: String, tokens: ThemeTokens) -> some View {
-        let warning = usage != nil || quotaNotice != nil || goal?.status.sessionStatusTone == .warning
-        let icon: String
-        if warning {
-            icon = "exclamationmark.triangle"
-        } else if ownershipNotice != nil {
-            icon = "desktopcomputer"
-        } else if sessionControlNotice != nil {
-            icon = "eye"
-        } else {
-            icon = "target"
-        }
-        let shape = RoundedRectangle(cornerRadius: ConversationMetrics.pillHeight / 2, style: .continuous)
-        return HStack(spacing: 5) {
-            Image(systemName: icon)
-                .foregroundStyle(warning ? tokens.warning : tokens.secondaryText)
-                .accessibilityHidden(true)
-            Text(title)
-                .foregroundStyle(tokens.primaryText)
-                .fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 8) {
+            ViewThatFits(in: .horizontal) {
+                // 优先展示实际用量。窄屏活动目标保留图标，阻塞原因与辅助字号始终可读。
+                collapsedChipRow(tokens: tokens)
+                    .fixedSize(horizontal: true, vertical: false)
+                collapsedChipRow(tokens: tokens, compact: true)
+                    .fixedSize(horizontal: true, vertical: false)
+                Text(title)
+                    .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+            }
             if hasExpandableDetail {
+                Spacer(minLength: 0)
                 Image(systemName: "chevron.down")
-                    .font(themeStore.uiFont(size: 11, weight: .semibold))
-                    .foregroundStyle(tokens.secondaryText)
+                    .font(themeStore.uiFont(size: 12, weight: .medium))
+                    .foregroundStyle(tokens.conversationSecondaryText)
                     .rotationEffect(.degrees(showsExpandedLayout ? 180 : 0))
                     .accessibilityHidden(true)
             }
         }
-        .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .semibold))
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 10)
         .frame(minHeight: ConversationMetrics.pillHeight)
-        .background(embeddedStatusChipFill(tokens: tokens), in: shape)
-        .overlay { shape.strokeBorder(embeddedStatusChipBorder(tokens: tokens), lineWidth: 0.5) }
     }
 
     private func collapsedHeader(tokens: ThemeTokens) -> some View {
@@ -648,22 +634,39 @@ struct ComposerStatusTray: View {
         .frame(minHeight: placement.visualHeight)
     }
 
-    private func collapsedChipRow(tokens: ThemeTokens) -> some View {
-        HStack(spacing: 10) {
-            if let missingDirectoryNotice {
+    private func collapsedChipRow(tokens: ThemeTokens, compact: Bool = false) -> some View {
+        HStack(spacing: compact ? 9 : 14) {
+            if !usesPhoneLayout, let missingDirectoryNotice {
                 missingDirectoryBanner(missingDirectoryNotice, tokens: tokens)
             } else if let ownershipNotice {
                 collapsedChip(title: ownershipNotice.title, systemImage: "desktopcomputer", tint: tokens.secondaryText, tokens: tokens)
             } else if sessionControlNotice != nil {
-                collapsedChip(title: L10n.text("ui.observe"), systemImage: "eye", tint: tokens.secondaryText, tokens: tokens)
+                let title = allowsTakeOver ? L10n.text("ui.observe") : L10n.text("ui.read_only")
+                collapsedChip(title: title, systemImage: "eye", tint: tokens.conversationSecondaryText, tokens: tokens)
             }
             if quotaNotice != nil {
                 collapsedChip(title: L10n.text("ui.quota"), systemImage: "speedometer", tint: tokens.warning, tokens: tokens)
-            } else if usage != nil {
-                collapsedChip(title: L10n.text("ui.quota"), systemImage: "speedometer", tint: tokens.warning, tokens: tokens)
+            } else if let usage {
+                collapsedChip(
+                    title: usage.primaryText,
+                    systemImage: "speedometer",
+                    tint: tokens.warning,
+                    tokens: tokens
+                )
+                    .accessibilityLabel(usage.nearLimitTitle)
             }
             if let goal {
-                collapsedChip(title: collapsedGoalChipTitle(for: goal.status), systemImage: "target", tint: goalStatusTint(goal, tokens: tokens), tokens: tokens)
+                if compact, goal.status == .active {
+                    Image(systemName: "target")
+                        .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
+                        .foregroundStyle(tokens.accentText)
+                        .accessibilityLabel(collapsedGoalChipTitle(for: goal.status))
+                } else {
+                    collapsedChip(
+                        title: collapsedGoalChipTitle(for: goal.status),
+                        systemImage: "target", tint: goalStatusTint(goal, tokens: tokens), tokens: tokens
+                    )
+                }
             }
         }
     }
@@ -708,7 +711,7 @@ struct ComposerStatusTray: View {
     /// Claude 持有态即使主机不支持接管也有下文：谁持有、对方退出后可在此继续。
     var hasExpandableDetail: Bool {
         goal != nil || quotaNotice != nil || usage != nil || ownershipNotice != nil ||
-            (sessionControlNotice != nil && allowsTakeOver) || (inlineAccessory != nil && trimmedGoalError != nil)
+            (sessionControlNotice != nil && allowsTakeOver) || (usesPhoneLayout && trimmedGoalError != nil)
     }
 
     /// 没有可展开内容时忽略外部的展开状态，避免目标被清空后停在一个收不回去的展开态。
@@ -723,27 +726,14 @@ struct ComposerStatusTray: View {
     private func collapsedChip(title: String, systemImage: String, tint: Color, tokens: ThemeTokens) -> some View {
         HStack(spacing: 5) {
             Image(systemName: systemImage)
-                .font(themeStore.uiFont(size: 13, weight: .semibold))
+                .font(themeStore.uiFont(size: 13, weight: .medium))
                 .foregroundStyle(tint)
             Text(title)
-                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .semibold))
-                .foregroundStyle(tokens.primaryText)
+                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize))
+                .foregroundStyle(tokens.conversationSecondaryText)
                 .lineLimit(1)
         }
         .frame(minHeight: ConversationMetrics.pillHeight)
-        .padding(.horizontal, placement.usesEmbeddedStatusChip ? 8 : 2)
-        .background {
-            if placement.usesEmbeddedStatusChip {
-                // 内嵌状态用一枚轻量 tonal chip 提供身份，不使用 Material 或阴影，
-                // 避免重新长成一张悬浮卡片，也不再用横线切断整个 Composer。
-                Capsule(style: .continuous)
-                    .fill(embeddedStatusChipFill(tokens: tokens))
-                    .overlay {
-                        Capsule(style: .continuous)
-                            .strokeBorder(embeddedStatusChipBorder(tokens: tokens), lineWidth: 0.5)
-                    }
-            }
-        }
         .accessibilityElement(children: .combine)
     }
 
@@ -824,15 +814,15 @@ struct ComposerStatusTray: View {
                 .font(themeStore.uiFont(size: 13, weight: .semibold))
                 .foregroundStyle(tokens.warning)
             Text(notice)
-                .font(inlineAccessory == nil
+                .font(!usesPhoneLayout
                     ? themeStore.uiFont(.caption2, weight: .semibold)
                     : themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .semibold))
                 .foregroundStyle(tokens.primaryText)
-                .lineLimit(inlineAccessory != nil && showsExpandedLayout ? nil : 2)
+                .lineLimit(usesPhoneLayout && showsExpandedLayout ? nil : 2)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 5)
-        .frame(minHeight: inlineAccessory == nil ? nil : ConversationMetrics.pillHeight)
+        .frame(minHeight: !usesPhoneLayout ? nil : ConversationMetrics.pillHeight)
         .padding(.horizontal, placement.usesEmbeddedStatusChip ? 8 : 4)
         .background {
             if placement.usesEmbeddedStatusChip {
@@ -1484,13 +1474,13 @@ extension ComposerView {
 
     private var phoneStatusDetailHeightLimit: CGFloat? {
         guard let available = phoneConversationAvailableHeight else { return nil }
-        // 模型、操作栏各占一行，上下内距和三处行距另计。预留一部分时间线便于查看最近消息。
+        // 状态、操作栏各占一行，上下内距和三处行距另计。预留一部分时间线便于查看最近消息。
         let controls = 2 * ConversationMetrics.hitTarget + 5 * ConversationMetrics.composerSpacing
         return max(ConversationMetrics.hitTarget, min(available * 0.42, available - controls - composerTextHeight - 48))
     }
 
     @ViewBuilder
-    func composerStatusTray(inlineAccessory: AnyView?) -> some View {
+    var composerStatusTray: some View {
         let sessionID = sessionStore.selectedSessionID
         let hostScope = sessionStore.appStore.activeHostScope
         let visibleGoal = selectedVisibleThreadGoal
@@ -1503,7 +1493,8 @@ extension ComposerView {
         let sessionControlNotice = (ownershipNotice == nil && missingDirectoryNotice == nil)
             ? sessionStore.selectedSessionControlNotice
             : nil
-        if inlineAccessory != nil ||
+        let hasGoalError = sessionStore.threadGoalErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        if (usesIntegratedPhoneComposer && hasGoalError) ||
             missingDirectoryNotice != nil ||
             ownershipNotice != nil ||
             sessionControlNotice != nil ||
@@ -1518,8 +1509,8 @@ extension ComposerView {
                 usage: usageNotice,
                 goal: visibleGoal,
                 placement: usesNarrowComposerLayout ? .embedded : .standalone,
-                inlineAccessory: inlineAccessory,
-                phoneDetailHeightLimit: inlineAccessory == nil ? nil : phoneStatusDetailHeightLimit,
+                usesPhoneLayout: usesIntegratedPhoneComposer,
+                phoneDetailHeightLimit: usesIntegratedPhoneComposer ? phoneStatusDetailHeightLimit : nil,
                 isGoalExpanded: isGoalStatusExpanded,
                 isGoalUpdating: sessionStore.isUpdatingThreadGoal,
                 goalErrorMessage: sessionStore.threadGoalErrorMessage,

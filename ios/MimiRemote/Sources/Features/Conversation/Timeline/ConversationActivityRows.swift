@@ -4,6 +4,7 @@ import SwiftUI
 /// 结果层只保留一个轻量入口；状态刷新不比较隐藏的完整工具输出。
 /// 实时计时与阶段只在时间线尾部的状态行出现，分组头保持静态（#537）。
 struct ConversationProcessGroupRow: View, Equatable {
+    @ScaledMetric(relativeTo: .subheadline) private var titleSize: CGFloat = ConversationMetrics.metadataSize
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let group: ConversationProcessGroup
@@ -22,13 +23,21 @@ struct ConversationProcessGroupRow: View, Equatable {
 
     var body: some View {
         HStack(spacing: 0) {
-            Button(action: toggle) {
-                header(text: group.title, warning: group.lifecycle == .failed || group.failedCount > 0)
+            let warning = group.lifecycle == .failed || group.failedCount > 0
+            Group {
+                if showsDetailedTranscript {
+                    let title = warning || group.lifecycle == .interrupted ? group.title : L10n.text("ui.detailed_transcript")
+                    header(text: title, warning: warning)
+                        .accessibilityAddTraits(.isHeader)
+                } else {
+                    Button(action: toggle) {
+                        header(text: group.title, warning: warning)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(group.isExpanded ? L10n.text("ui.expanded") : L10n.text("ui.collected"))
+                    .accessibilityHint(L10n.text("ui.process_disclosure_hint"))
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(showsDetailedTranscript)
-            .accessibilityValue(group.isExpanded ? L10n.text("ui.expanded") : L10n.text("ui.collected"))
-            .accessibilityHint(L10n.text("ui.process_disclosure_hint"))
             .accessibilityIdentifier("conversation.process.\(group.id)")
             .frame(maxWidth: layout.assistantBubbleMaxWidth, alignment: .leading)
             Spacer(minLength: layout.messageSideSpacer)
@@ -40,8 +49,8 @@ struct ConversationProcessGroupRow: View, Equatable {
         let tokens = themeStore.tokens(for: colorScheme)
         return HStack(spacing: 8) {
             Text(text)
-                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
-                .lineLimit(1)
+                .font(themeStore.uiFont(size: titleSize, weight: .medium))
+                .fixedSize(horizontal: false, vertical: true)
             if group.failedCount > 0 {
                 Text(L10n.plural("ui.items_unsuccessful_count", count: group.failedCount))
                     .font(themeStore.uiFont(.caption))
@@ -55,7 +64,7 @@ struct ConversationProcessGroupRow: View, Equatable {
             Spacer(minLength: 0)
         }
         .foregroundStyle(warning ? tokens.warning : tokens.conversationSecondaryText)
-        .frame(minHeight: 44)
+        .frame(minHeight: showsDetailedTranscript ? 28 : 44)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
@@ -161,7 +170,7 @@ struct ConversationActivityRow: View, Equatable {
                     Text(activityTitle)
                         .font(themeStore.uiFont(size: activityTitleSize, weight: .medium))
                         .foregroundStyle(activityTint)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
+                        .lineLimit(isExpanded && titleIncludesOnlyPath ? nil : (dynamicTypeSize.isAccessibilitySize ? 3 : 1))
                         // 命令开头最能说明在做什么；路径和工具名保留首尾。
                         .truncationMode(isRawCommandTitle ? .tail : .middle)
                     if let detail = activityDetail {
@@ -201,7 +210,7 @@ struct ConversationActivityRow: View, Equatable {
                 if let cwd = payload.cwd?.conversationActivityTrimmedNonEmpty {
                     activityDetailLine(L10n.text("ui.directory"), value: cwd, monospaced: true)
                 }
-                if !payload.filePaths.isEmpty {
+                if !payload.filePaths.isEmpty, !titleIncludesOnlyPath {
                     activityDetailLine(L10n.text("ui.file"), value: payload.filePaths.joined(separator: "\n"), monospaced: true)
                 }
                 let status = [
@@ -217,7 +226,7 @@ struct ConversationActivityRow: View, Equatable {
                     ConversationFoldableOutputView(
                         text: detailText,
                         kind: ConversationOutputFoldingPolicy.kind(for: message, text: detailText),
-                        font: themeStore.uiFont(.caption2).monospaced(),
+                        font: themeStore.codeFont(size: activityDetailSize),
                         foreground: tokens.secondaryText,
                         selectable: true,
                         accessibilityIDPrefix: "conversation.activity.detail"
@@ -289,11 +298,11 @@ struct ConversationActivityRow: View, Equatable {
     private func activityDetailLine(_ label: String, value: String, monospaced: Bool = false) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(label)
-                .font(themeStore.uiFont(.caption2, weight: .semibold))
-                .foregroundStyle(tokens.secondaryText.opacity(0.76))
-                .frame(width: 30, alignment: .leading)
+                .font(themeStore.uiFont(size: activityDetailSize, weight: .medium))
+                .foregroundStyle(tokens.conversationTertiaryText)
+                .fixedSize(horizontal: true, vertical: false)
             Text(value)
-                .font(monospaced ? themeStore.uiFont(.caption2).monospaced() : themeStore.uiFont(.caption2))
+                .font(monospaced ? themeStore.codeFont(size: activityDetailSize) : themeStore.uiFont(size: activityDetailSize))
                 .foregroundStyle(tokens.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
@@ -372,13 +381,22 @@ struct ConversationActivityRow: View, Equatable {
         }
     }
 
+    // 唯一路径已完整出现在标题中时，让展开的标题换行，省去重复的文件行。
+    private var titleIncludesOnlyPath: Bool {
+        guard let payload = message.activityPayload, payload.category == .editFile,
+              payload.filePaths.count == 1, let path = payload.filePaths.first, !path.isEmpty else { return false }
+        return payload.displayTitle == path || payload.displayTitle.hasSuffix(" " + path)
+    }
+
     private var activityDetail: String? {
         guard let payload = message.activityPayload else {
             return interactionDetail
         }
         switch payload.category {
         case .editFile:
-            return payload.filePaths.isEmpty ? payload.displayStatusText : payload.filePaths.prefix(4).joined(separator: ", ")
+            if isExpanded { return nil }
+            if payload.filePaths.isEmpty { return payload.displayStatusText }
+            return titleIncludesOnlyPath ? nil : payload.filePaths.prefix(4).joined(separator: ", ")
         case .runCommand:
             // 工作目录几乎每行相同，只在展开详情里显示。
             return compactActivityDetail(

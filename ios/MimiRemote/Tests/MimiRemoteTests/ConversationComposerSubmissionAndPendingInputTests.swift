@@ -204,8 +204,14 @@ extension ConversationDataFlowTests {
                 usesCompactMetrics: true,
                 fontLineHeight: 20
             ),
-            72
+            56
         )
+        XCTAssertEqual(ComposerTextLayoutPolicy.minimumHeight(
+            isPhone: false, usesCompactMetrics: false, fontLineHeight: 22
+        ), 64)
+        XCTAssertGreaterThan(ComposerTextLayoutPolicy.minimumHeight(
+            isPhone: false, usesCompactMetrics: false, fontLineHeight: 70
+        ), 70)
     }
 
     func testPhoneComposerKeepsMinimumHeightAndExpandsForWarnings() {
@@ -1277,13 +1283,13 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         XCTAssertFalse(ComposerStatusTrayPlacement.embedded.usesIndependentSurface)
         XCTAssertTrue(ComposerStatusTrayPlacement.embedded.usesEmbeddedStatusChip)
         XCTAssertEqual(ComposerStatusTrayPlacement.embedded.expandedContentPadding, 2)
-        XCTAssertEqual(ComposerStatusTrayPlacement.embedded.collapsedLeadingPadding, 0)
+        XCTAssertEqual(ComposerStatusTrayPlacement.embedded.collapsedLeadingPadding, 10)
         XCTAssertEqual(ComposerStatusTrayPlacement.embedded.visualHeight, 36)
 
         XCTAssertTrue(ComposerStatusTrayPlacement.standalone.usesIndependentSurface)
         XCTAssertFalse(ComposerStatusTrayPlacement.standalone.usesEmbeddedStatusChip)
         XCTAssertEqual(ComposerStatusTrayPlacement.standalone.expandedContentPadding, 10)
-        XCTAssertEqual(ComposerStatusTrayPlacement.standalone.collapsedLeadingPadding, 10)
+        XCTAssertEqual(ComposerStatusTrayPlacement.standalone.collapsedLeadingPadding, 16)
         XCTAssertEqual(ComposerStatusTrayPlacement.standalone.visualHeight, 44)
     }
 
@@ -1493,13 +1499,12 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
             progress: 0.9, resetDate: nil, isNearLimit: true, isExhausted: false
         )
         let goal = ThreadGoal(threadID: "summary", objective: "Check input", status: .blocked)
-        let model = AnyView(Text("Model"))
         for expanded in [false, true] {
             let tray = makeTray(
                 sessionControlNotice: L10n.text("ui.read_only"),
                 usage: usage,
                 goal: goal,
-                inlineAccessory: model,
+                usesPhoneLayout: true,
                 isGoalExpanded: expanded
             )
             XCTAssertEqual(
@@ -1511,15 +1516,14 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
     }
 
     func testPhoneStatusMissingDirectoryKeepsItsOwnBannerBesideOtherNotices() {
-        let model = AnyView(Text("Model"))
         let notice = "原工作目录已移动或删除，当前会话仅可查看历史记录。"
-        let directory = makeTray(missingDirectoryNotice: notice, inlineAccessory: model)
+        let directory = makeTray(missingDirectoryNotice: notice, usesPhoneLayout: true)
         XCTAssertTrue(directory.phoneSummaryTitle.isEmpty)
         XCTAssertFalse(directory.hasExpandableDetail)
 
         let owner = ClaudeSessionOwner(entrypoint: "claude-desktop", kind: "interactive", status: "running", pid: 4242)
         let ownership = SessionOwnershipNotice(sessionID: "held", owner: owner, canTakeOver: true)
-        let combined = makeTray(missingDirectoryNotice: notice, ownershipNotice: ownership, inlineAccessory: model)
+        let combined = makeTray(missingDirectoryNotice: notice, ownershipNotice: ownership, usesPhoneLayout: true)
         XCTAssertEqual(combined.phoneSummaryTitle, ownership.title)
         XCTAssertTrue(combined.hasExpandableDetail)
         let size = UIHostingController(rootView: combined.environmentObject(ThemeStore()))
@@ -1528,28 +1532,31 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         XCTAssertLessThanOrEqual(size.width, 320)
     }
 
-    /// 实测内嵌状态条合并模型锁药丸后的单排高度，避免退回两排堆叠拉高输入框。
-    func testEmbeddedStatusTrayWithInlineAccessoryStaysSingleRowHeightWhenCollapsed() {
+    func testNarrowPhoneSummaryFitsOneRowWithUsageAndGoal() {
+        let tray = makeTray(
+            sessionControlNotice: L10n.text("ui.read_only"),
+            usage: CodexUsageDisplaySummary(
+                title: "Daily", primaryText: "Used 85%", secondaryText: "Soon",
+                progress: 0.85, resetDate: nil, isNearLimit: true, isExhausted: false
+            ),
+            goal: ThreadGoal(threadID: "summary", objective: "Check input", status: .active),
+            usesPhoneLayout: true,
+            allowsTakeOver: true
+        )
+        .environmentObject(ThemeStore())
+        .environment(\.locale, Locale(identifier: "en"))
+        let size = UIHostingController(rootView: tray).sizeThatFits(in: CGSize(width: 292, height: 200))
+        XCTAssertLessThanOrEqual(size.width, 292)
+        XCTAssertEqual(size.height, ConversationMetrics.hitTarget, accuracy: 0.5)
+    }
+
+    func testPhoneStatusRowLeavesTheModelInTheToolbar() {
         let themeStore = ThemeStore()
         let owner = ClaudeSessionOwner(entrypoint: "claude-desktop", kind: "interactive", status: "running", pid: 4242)
         let ownershipNotice = SessionOwnershipNotice(sessionID: "held", owner: owner, canTakeOver: true)
-        let lockPill = AnyView(
-            HStack(spacing: 4) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 11, weight: .medium))
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 10, weight: .semibold))
-            }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .frame(minHeight: ConversationMetrics.pillHeight)
-            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
-            .contentShape(Rectangle())
-        )
-
         let collapsedTray = makeTray(
             ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
+            usesPhoneLayout: true,
             isGoalExpanded: false
         )
         .environmentObject(themeStore)
@@ -1563,12 +1570,12 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
             collapsedSize.height,
             ConversationMetrics.hitTarget,
             accuracy: 0.5,
-            "「正在电脑上运行」与模型锁同排展示后，收起态应保持单排高度"
+            "收起态应保持单排高度"
         )
 
         let expandedTray = makeTray(
             ownershipNotice: ownershipNotice,
-            inlineAccessory: lockPill,
+            usesPhoneLayout: true,
             isGoalExpanded: true
         )
         .environmentObject(themeStore)
@@ -1581,7 +1588,7 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         XCTAssertGreaterThan(
             expandedSize.height,
             collapsedSize.height + 24,
-            "展开态应在模型锁与摘要下方展示完整持有说明"
+            "展开态应在摘要下方展示完整持有说明"
         )
     }
 
@@ -1592,7 +1599,7 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         quotaNotice: CodexQuotaNotice? = nil,
         usage: CodexUsageDisplaySummary? = nil,
         goal: ThreadGoal? = nil,
-        inlineAccessory: AnyView? = nil,
+        usesPhoneLayout: Bool = false,
         isGoalExpanded: Bool = false,
         allowsTakeOver: Bool = false
     ) -> ComposerStatusTray {
@@ -1604,7 +1611,7 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
             usage: usage,
             goal: goal,
             placement: .embedded,
-            inlineAccessory: inlineAccessory,
+            usesPhoneLayout: usesPhoneLayout,
             isGoalExpanded: isGoalExpanded,
             isGoalUpdating: false,
             goalErrorMessage: nil,

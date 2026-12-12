@@ -28,7 +28,7 @@ enum SessionIndexRowDensity: Equatable {
     var stateGutterWidth: CGFloat { 24 }
 
     /// 来源图标的绘制尺寸，在前导槽里居中。
-    static let runtimeIconSize: CGFloat = 11
+    static let runtimeIconSize: CGFloat = 14
 
     /// 前导槽左缘到来源图标的距离；派生会话的连接线停在图标之前。
     static var runtimeIconInset: CGFloat { (compact.stateGutterWidth - runtimeIconSize) / 2 }
@@ -208,7 +208,7 @@ enum SessionRowState: Equatable {
 
 /// 会话行前导槽放什么。
 ///
-/// - 会话 tab 汇集两种来源，槽里放来源标记；未读小点跟在标题后面，不占用正文起点。
+/// - 会话 tab 汇集多种来源，未读小点固定在来源图标的外侧。
 /// - 工作区顶部已经按 Codex / Claude 筛选，每行来源都一样，不画前导槽（`.none`），
 ///   标题直接与分组标题对齐。
 /// - `.state` 是旧式详细行，槽里放会话状态字形。
@@ -490,7 +490,13 @@ struct SessionIndexRowButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .background(configuration.isPressed ? pressedFill.opacity(0.72) : .clear)
+            .background {
+                if configuration.isPressed {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(pressedFill.opacity(0.72))
+                        .padding(.vertical, 3)
+                }
+            }
             .opacity(configuration.isPressed ? 0.82 : 1)
     }
 }
@@ -498,6 +504,13 @@ struct SessionIndexRowButtonStyle: ButtonStyle {
 /// 会话库与工作区共用同一种会话行：来源图标 + 标题 + 时间（宽屏 iPad 多一行摘要）。
 /// 同一个对象在两页里长得不一样，是四个 Tab 读起来像两个系统的原因之一（#563）。
 struct SessionIndexRow: View {
+    /// 来源标记跟随标题中心。摘要、状态换行和目录提示都不参与这条对齐线。
+    private enum TitleCenter: AlignmentID {
+        static func defaultValue(in dimensions: ViewDimensions) -> CGFloat {
+            dimensions[VerticalAlignment.center]
+        }
+    }
+
     /// 会话列表、工作区与加载骨架共用下限，换行或放大字号时允许增高。
     static let libraryRowMinimumHeight = ConversationMetrics.libraryRowHeight
     @EnvironmentObject private var themeStore: ThemeStore
@@ -511,7 +524,8 @@ struct SessionIndexRow: View {
     @ScaledMetric(relativeTo: .body) private var titlePointSize = ConversationMetrics.bodySize
     @ScaledMetric(relativeTo: .subheadline) private var previewPointSize: CGFloat = 15
     @ScaledMetric(relativeTo: .footnote) private var metadataPointSize = ConversationMetrics.metadataSize
-    @ScaledMetric(relativeTo: .footnote) private var statusIconPointSize: CGFloat = 9
+    @ScaledMetric(relativeTo: .footnote) private var timestampPointSize: CGFloat = 13
+    @ScaledMetric(relativeTo: .footnote) private var statusIconPointSize: CGFloat = 10
 
     let session: AgentSession
     let foregroundActivity: SessionForegroundActivity?
@@ -529,7 +543,7 @@ struct SessionIndexRow: View {
     var branch: String? = nil
     /// 会话库默认回退项目名；目录身份仍可用于辅助技术说明 worktree。
     var identityFallback: SessionIndexRowIdentityFallback = .project
-    /// 前导槽承载什么。会话 tab 与工作区都传 `.runtimeIcon`；`.state` 留给旧式详细行。
+    /// 前导槽承载什么。会话 tab 与工作区「全部」传 `.runtimeIcon`；`.state` 留给旧式详细行。
     var leadingSlot: SessionIndexRowLeadingSlot = .state
     /// 会话 tab 只在 iPad 宽列保留普通摘要；窄屏仅为搜索命中增加第二行。
     var showsSessionPreview = false
@@ -638,7 +652,8 @@ struct SessionIndexRow: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        HStack(alignment: .center, spacing: density.stateGutterSpacing) {
+        let titleAlignment = leadingSlot == .runtimeIcon ? VerticalAlignment(TitleCenter.self) : .center
+        HStack(alignment: titleAlignment, spacing: density.stateGutterSpacing) {
             leadingGutter(tokens: tokens)
 
             VStack(alignment: .leading, spacing: density.contentSpacing) {
@@ -657,8 +672,9 @@ struct SessionIndexRow: View {
         .frame(maxWidth: .infinity, minHeight: showsSessionPreview ? 68 : Self.libraryRowMinimumHeight, alignment: .leading)
         .background {
             if isSelected && drawsSelectionBackground {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(tokens.selectionFill)
+                    .padding(.vertical, 3)
             }
         }
         // 选中态过去还在最左画一条 3pt 胶囊。前导状态槽占的正是同一个位置，
@@ -703,15 +719,16 @@ struct SessionIndexRow: View {
             }
 
             Text(visibleTitle)
-                .font(themeStore.uiFont(size: titlePointSize, weight: isSelected && !isSessionLibrary ? .semibold : .regular))
-                .foregroundStyle(isSelected && !isSessionLibrary ? tokens.primaryText : tokens.listTitleText)
+                .font(themeStore.uiFont(size: titlePointSize, weight: isSelected ? (isSessionLibrary ? .medium : .semibold) : .regular))
+                .foregroundStyle(isSelected ? tokens.primaryText : tokens.listTitleText)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
                 .truncationMode(.tail)
                 .layoutPriority(1)
                 .fixedSize(horizontal: false, vertical: dynamicTypeSize.isAccessibilitySize)
+                .alignmentGuide(VerticalAlignment(TitleCenter.self)) { $0[VerticalAlignment.center] }
 
-            if isSessionLibrary, isUnread {
-                // 单行布局的未读小点跟在标题后面，不占用正文起点。
+            if leadingSlot == .none, isUnread {
+                // 单运行时工作区没有来源栏，未读点仍跟随标题。
                 unreadTitleIndicator(tokens: tokens)
                     .layoutPriority(2)
             }
@@ -935,6 +952,14 @@ struct SessionIndexRow: View {
                 }
             }
             .frame(width: density.stateGutterWidth, height: density.stateGutterWidth)
+            .overlay(alignment: .topTrailing) {
+                if isUnread {
+                    Circle()
+                        .fill(tokens.sessionUnreadAccent)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
+            }
         case .none:
             // 不占位：HStack 不会为空视图留间距，标题从行内边距处开始。
             EmptyView()
@@ -1008,7 +1033,10 @@ struct SessionIndexRow: View {
     /// 在同一行里重复一遍既占横向空间又是两份需要同步的真相。
     private func statusLabel(tokens: ThemeTokens) -> some View {
         Text(status.title)
-            .font(themeStore.uiFont(size: metadataPointSize, weight: .semibold))
+            .font(themeStore.uiFont(
+                size: metadataPointSize,
+                weight: status.tone == .danger || status.tone == .warning ? .semibold : .medium
+            ))
             .foregroundStyle(Self.statusColor(for: status, tokens: tokens))
             .lineLimit(isSessionLibrary ? nil : 1)
             .fixedSize(horizontal: !isSessionLibrary, vertical: isSessionLibrary)
@@ -1019,7 +1047,7 @@ struct SessionIndexRow: View {
     private func timestamp(tokens: ThemeTokens) -> some View {
         if !timestampText.isEmpty {
             Text(timestampText)
-                .font(themeStore.uiFont(size: metadataPointSize))
+                .font(themeStore.uiFont(size: timestampPointSize))
                 .foregroundStyle(tokens.conversationTertiaryText)
                 .monospacedDigit()
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)

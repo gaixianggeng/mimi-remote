@@ -86,9 +86,10 @@ extension ComposerView {
             }
         } label: {
             composerToolbarControlLabel(
-                title: nil,
-                systemImage: "cpu",
+                title: usesIntegratedPhoneComposer ? L10n.text("ui.model") : nil,
+                systemImage: usesIntegratedPhoneComposer ? nil : "cpu",
                 trailingSystemImage: "lock.fill",
+                usesCondensedTitle: usesIntegratedPhoneComposer,
                 accessibilityLabel: L10n.text("ui.model")
             )
         }
@@ -110,24 +111,28 @@ extension ComposerView {
         Button {
             showsModelGridPicker.toggle()
         } label: {
-            composerToolbarControlLabel(
-                // iPhone 用短标签外显模型与推理档位；完整名称仍通过 accessibilityValue 提供。
-                title: showsTitle ? visibleTitle : nil,
-                // 窄档短标签不带图标；名称放不下时至少保留图标（#835）。
-                systemImage: usesCompactTitle && showsTitle ? nil : "cpu",
-                trailingSystemImage: ConversationLayout.compactComposerShowsFastModeIndicator(
-                    usesCompactMetrics: usesCompactComposerMetrics,
-                    isFastModeSelected: hasAcceleratedServiceTierSelected
-                ) ? "bolt.fill" : nil,
-                titleMaxWidth: ConversationLayout.composerModelTitleMaxWidth(
-                    tier: composerTier,
-                    availableWidth: availableWidth,
-                    showsInlineDelivery: compactToolbarShowsInlineDeliveryControl
-                ),
-                usesCondensedTitle: usesCompactTitle,
-                accessibilityLabel: L10n.text("ui.switch_model_and_inference_strength")
-            )
-            .contentTransition(.opacity)
+            if usesIntegratedPhoneComposer {
+                phoneModelLabel
+            } else {
+                composerToolbarControlLabel(
+                    // 分屏使用紧凑标题，完整名称通过 accessibilityValue 提供。
+                    title: showsTitle ? visibleTitle : nil,
+                    // 窄档短标签不带图标；名称放不下时至少保留图标（#835）。
+                    systemImage: usesCompactTitle && showsTitle ? nil : "cpu",
+                    trailingSystemImage: ConversationLayout.compactComposerShowsFastModeIndicator(
+                        usesCompactMetrics: usesCompactComposerMetrics,
+                        isFastModeSelected: hasAcceleratedServiceTierSelected
+                    ) ? "bolt.fill" : nil,
+                    titleMaxWidth: ConversationLayout.composerModelTitleMaxWidth(
+                        tier: composerTier,
+                        availableWidth: availableWidth,
+                        showsInlineDelivery: compactToolbarShowsInlineDeliveryControl
+                    ),
+                    usesCondensedTitle: usesCompactTitle,
+                    accessibilityLabel: L10n.text("ui.switch_model_and_inference_strength")
+                )
+                .contentTransition(.opacity)
+            }
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .accessibilityLabel(L10n.text("ui.switch_model_and_inference_strength"))
@@ -142,115 +147,24 @@ extension ComposerView {
         }
     }
 
-    /// iPhone 展开输入卡内、文字输入区上方的小药丸模型选择器；点开后以半屏 Sheet 展示。
-    /// 与顶部内嵌状态胶囊共用 32pt 最小视觉高度与轻透色板，同排并列时不出现高低差或实色灰块。
-    func phoneModelPillControl(tokens: ThemeTokens) -> some View {
-        let pillShape = Capsule(style: .continuous)
-        let increasedContrast = colorSchemeContrast == .increased
-        return Button {
-            showsModelGridPicker.toggle()
-        } label: {
-            HStack(spacing: 5) {
-                Text(modelPickerTriggerTitle)
-                    .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .semibold))
-                    .foregroundStyle(tokens.primaryText.opacity(0.86))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                if hasAcceleratedServiceTierSelected {
-                    Image(systemName: "bolt.fill")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(tokens.accent)
-                }
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(tokens.secondaryText)
+    /// 输入框底部只显示模型名称，强度、提供商等完整设置仍在选择器和 VoiceOver 中。
+    private var phoneModelLabel: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        return HStack(spacing: 5) {
+            Text(selectedModelOption?.title ?? selectedModelSummaryTitle)
+                .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
+                .foregroundStyle(tokens.conversationSecondaryText)
+                .lineLimit(1)
+            if hasAcceleratedServiceTierSelected {
+                Image(systemName: "bolt.fill")
+                    .foregroundStyle(tokens.accent)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .frame(minHeight: ConversationMetrics.pillHeight)
-            .background(
-                ComposerEmbeddedPillPalette.fill(
-                    tokens: tokens,
-                    reduceTransparency: reduceTransparency,
-                    increasedContrast: increasedContrast
-                ),
-                in: pillShape
-            )
-            .overlay {
-                pillShape.strokeBorder(
-                    ComposerEmbeddedPillPalette.border(
-                        tokens: tokens,
-                        reduceTransparency: reduceTransparency,
-                        increasedContrast: increasedContrast
-                    ),
-                    lineWidth: 0.5
-                )
-            }
-            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
-            .contentShape(Rectangle())
+            Image(systemName: "chevron.down")
+                .foregroundStyle(tokens.conversationSecondaryText)
         }
-        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .accessibilityLabel(L10n.text("ui.switch_model_and_inference_strength"))
-        .accessibilityValue(modelShortcutAccessibilityValue(for: modelPickerTriggerTitle))
-        .accessibilityHint(L10n.text("ui.select_the_model_to_use_in_the_next"))
-        .accessibilityIdentifier("composer.model")
-        #if DEBUG
-        .modifier(ComposerModelEntryTriggerRegistration(action: { showsModelGridPicker.toggle() }))
-        #endif
-        .popover(isPresented: $showsModelGridPicker, arrowEdge: .bottom) {
-            modelGridPickerPopoverContent
-        }
-    }
-
-    func unavailablePhoneModelPill(tokens: ThemeTokens) -> some View {
-        let pillShape = Capsule(style: .continuous)
-        let increasedContrast = colorSchemeContrast == .increased
-        return Menu {
-            Section {
-                Button(action: {}) {
-                    Label(L10n.text("ui.model"), systemImage: "cpu")
-                }
-                .disabled(true)
-
-                Text(ComposerTurnSettingsPolicy.unavailableMenuNotice)
-            }
-        } label: {
-            HStack(spacing: 4) {
-                Image(systemName: "cpu")
-                    .font(.system(size: 11, weight: .medium))
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 10, weight: .semibold))
-            }
-            .foregroundStyle(tokens.secondaryText)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .frame(minHeight: ConversationMetrics.pillHeight)
-            .background(
-                ComposerEmbeddedPillPalette.fill(
-                    tokens: tokens,
-                    reduceTransparency: reduceTransparency,
-                    increasedContrast: increasedContrast
-                ),
-                in: pillShape
-            )
-            .overlay {
-                pillShape.strokeBorder(
-                    ComposerEmbeddedPillPalette.border(
-                        tokens: tokens,
-                        reduceTransparency: reduceTransparency,
-                        increasedContrast: increasedContrast
-                    ),
-                    lineWidth: 0.5
-                )
-            }
-            .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .accessibilityLabel(L10n.text("ui.model"))
-        .accessibilityValue(ComposerTurnSettingsPolicy.unavailableMenuNotice)
-        .accessibilityIdentifier("composer.model.unavailable")
-        .help(ComposerTurnSettingsPolicy.unavailableMenuNotice)
+        .font(themeStore.uiFont(size: 11, weight: .semibold))
+        .frame(minWidth: ConversationMetrics.hitTarget, minHeight: ConversationMetrics.hitTarget)
+        .contentShape(Rectangle())
     }
 
     /// 会话输入卡、待发送预览、模型九宫格和「+」面板请求同一套悬浮玻璃。
@@ -709,6 +623,53 @@ extension ModelReasoningGridSelection {
     }
 }
 
+/// 模型切换面板的展示容器形态：
+/// - iPhone 标准字号竖屏与常规宽档保持悬浮 Popover（无全屏压暗遮罩，与输入框和「+」面板视觉统一）；
+/// - 横屏、辅助功能大字号与 iPad 分屏窄档退化为 Sheet。
+enum ModelReasoningGridPresentationContainer: Equatable {
+    case compactSheet
+    case compactPopover
+    case regularPopover
+
+    static func resolve(
+        horizontalSizeClass: UserInterfaceSizeClass?,
+        verticalSizeClass: UserInterfaceSizeClass?,
+        usesFloatingGlass: Bool = false,
+        isAccessibilitySize: Bool = false
+    ) -> Self {
+        if verticalSizeClass == .compact {
+            return .compactSheet
+        }
+        if horizontalSizeClass == .compact {
+            if usesFloatingGlass && !isAccessibilitySize {
+                return .compactPopover
+            }
+            return .compactSheet
+        }
+        return .regularPopover
+    }
+
+    var isSheet: Bool {
+        self == .compactSheet
+    }
+}
+
+/// 模型切换面板的表面呈现模式。
+enum ModelReasoningGridSurfaceMode: Equatable {
+    /// 独立嵌入或既有快照基线使用的实色底板（`tokens.surface`）。
+    case standaloneOpaque
+    /// 展示态：按实际输入卡形态（悬浮玻璃或实色输入卡）与容器形态（Popover 或 Sheet）选择表面与承载路径。
+    case presentation(
+        container: ModelReasoningGridPresentationContainer,
+        usesFloatingGlass: Bool
+    )
+
+    /// 紧凑玻璃 Popover 简写。
+    static var presentationChrome: Self {
+        .presentation(container: .compactPopover, usesFloatingGlass: true)
+    }
+}
+
 /// 模型切换面板的展示容器：按呈现时的尺寸档位和当前输入卡形态，分别为紧凑 Sheet 和常规 iPad Popover
 /// 配置共享表面与背景承载路径，避免常规 Popover 清除自身底色后依赖宿主决定材质。
 struct ModelReasoningGridPopoverHost: View {
@@ -733,6 +694,18 @@ struct ModelReasoningGridPopoverHost: View {
     let onServiceTierChange: (String?) -> Void
     let onRefresh: () -> Void
     let onAppearEnsureCatalog: () async -> Void
+
+    @State private var pickerWidth: CGFloat?
+
+    private var pickerDetents: Set<PresentationDetent> {
+        if !dynamicTypeSize.isAccessibilitySize, let pickerWidth, pickerWidth < layout.minimumGridWidth {
+            return [.height(layout.listContentHeight(for: selection, options: options))]
+        }
+        return ModelReasoningGridPresentationChrome.presentationDetents(
+            layout: layout,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+        )
+    }
 
     private var presentationContainer: ModelReasoningGridPresentationContainer {
         ModelReasoningGridPresentationContainer.resolve(
@@ -779,14 +752,9 @@ struct ModelReasoningGridPopoverHost: View {
             horizontal: usesCompactPopover ? .popover : .sheet,
             vertical: .sheet
         )
-        // compact popover 退化为 sheet（横屏、辅助功能大字号或 iPad 分屏）时，
-        // 标准字号贴合实际模型行数，辅助功能大字号使用 large detent 避免裁切。
-        .presentationDetents(
-            ModelReasoningGridPresentationChrome.presentationDetents(
-                layout: layout,
-                isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
-            )
-        )
+        // 以弹出面板实际宽度匹配列表或矩阵的高度，分屏缩放时同步更新。
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { pickerWidth = $0 }
+        .presentationDetents(pickerDetents)
         .presentationDragIndicator(usesCompactPopover ? .hidden : .visible)
 
         picker.modifier(

@@ -53,6 +53,7 @@ struct AgentQuestionStepPager: View {
 
     @Binding var stepIndex: Int
     let totalSteps: Int
+    var numberedHeader: String? = nil
     var onStepWillChange: (() -> Void)?
 
     var body: some View {
@@ -69,15 +70,16 @@ struct AgentQuestionStepPager: View {
                     Image(systemName: "chevron.left")
                         .font(themeStore.uiFont(.caption2, weight: .bold))
                         .foregroundStyle(clamped > 0 ? tokens.secondaryText : tokens.tertiaryText.opacity(0.45))
-                        .frame(width: 26, height: 26)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .disabled(clamped <= 0)
                 .accessibilityIdentifier("conversation.questionPager.previous")
 
-                Text("\(clamped + 1) / \(totalSteps)")
-                    .font(themeStore.uiFont(.caption2, weight: .semibold).monospacedDigit())
+                let current = numberedHeader ?? String(clamped + 1)
+                Text("\(current) / \(totalSteps)")
+                    .font(themeStore.uiFont(.caption, weight: .semibold).monospacedDigit())
                     .foregroundStyle(tokens.secondaryText)
                     .padding(.horizontal, 2)
 
@@ -89,7 +91,7 @@ struct AgentQuestionStepPager: View {
                     Image(systemName: "chevron.right")
                         .font(themeStore.uiFont(.caption2, weight: .bold))
                         .foregroundStyle(clamped < totalSteps - 1 ? tokens.secondaryText : tokens.tertiaryText.opacity(0.45))
-                        .frame(width: 26, height: 26)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -97,7 +99,7 @@ struct AgentQuestionStepPager: View {
                 .accessibilityIdentifier("conversation.questionPager.next")
             }
             .padding(.horizontal, 4)
-            .frame(height: 26)
+            .frame(minHeight: 44)
             .background(tokens.elevatedSurface, in: Capsule())
             .overlay {
                 Capsule()
@@ -113,6 +115,7 @@ struct AgentQuestionOptionRow: View {
     @Environment(\.colorScheme) private var colorScheme
 
     let index: Int
+    var allowsMultipleSelection: Bool? = nil
     let label: String
     let description: String?
     let isSelected: Bool
@@ -124,7 +127,14 @@ struct AgentQuestionOptionRow: View {
 
         Button(action: action) {
             HStack(alignment: description == nil ? .center : .top, spacing: 10) {
-                if isSelected {
+                if let allowsMultipleSelection {
+                    let symbol = allowsMultipleSelection ? "square" : "circle"
+                    Image(systemName: isSelected ? "checkmark.\(symbol).fill" : symbol)
+                        .font(themeStore.uiFont(.title3, weight: .regular))
+                        .foregroundStyle(isSelected ? tokens.accent : tokens.secondaryText)
+                        .frame(minWidth: 24, minHeight: 24)
+                        .accessibilityHidden(true)
+                } else if isSelected {
                     Image(systemName: "checkmark.circle.fill")
                         .font(themeStore.uiFont(.callout, weight: .semibold))
                         .foregroundStyle(tokens.accent)
@@ -160,22 +170,25 @@ struct AgentQuestionOptionRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .frame(maxWidth: .infinity, minHeight: 42, alignment: .leading)
+            .padding(.vertical, allowsMultipleSelection == nil ? 9 : 12)
+            .frame(maxWidth: .infinity, minHeight: allowsMultipleSelection == nil ? 42 : 44, alignment: .leading)
             .background(
                 isSelected ? tokens.selectionFill : tokens.inputBackground,
-                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                in: RoundedRectangle(cornerRadius: allowsMultipleSelection == nil ? 10 : 0, style: .continuous)
             )
             .overlay {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? tokens.accent.opacity(0.55) : tokens.border.opacity(0.75),
-                        lineWidth: 1
-                    )
+                if allowsMultipleSelection == nil {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isSelected ? tokens.accent.opacity(0.55) : tokens.border.opacity(0.75),
+                            lineWidth: 1
+                        )
+                }
             }
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .disabled(isDisabled)
     }
 }
@@ -292,6 +305,7 @@ struct AgentQuestionStepBody: View {
     let isDisabled: Bool
     @Binding var draft: PendingUserInputDraft
     let focusedQuestionID: FocusState<String?>.Binding?
+    var numberedHeader: String? = nil
     var onPrimaryStepAction: (() -> Void)?
 
     var body: some View {
@@ -303,7 +317,7 @@ struct AgentQuestionStepBody: View {
             let titles = resolvedTitles(for: question)
 
             VStack(alignment: .leading, spacing: 10) {
-                if let badge = titles.badge {
+                if let badge = titles.badge, numberedHeader == nil {
                     Text(badge)
                         .font(themeStore.uiFont(.caption, weight: .semibold))
                         .foregroundStyle(tokens.secondaryText)
@@ -320,10 +334,14 @@ struct AgentQuestionStepBody: View {
                             .font(themeStore.uiFont(.caption2))
                             .foregroundStyle(tokens.secondaryText)
                     }
-                    VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 0) {
                         ForEach(Array(question.options.enumerated()), id: \.element.id) { index, option in
+                            if index > 0 {
+                                Divider().padding(.leading, 46)
+                            }
                             AgentQuestionOptionRow(
                                 index: index,
+                                allowsMultipleSelection: question.allowsMultipleSelection,
                                 label: option.label,
                                 description: option.description,
                                 isSelected: draft.isSelected(option.label, for: question.id),
@@ -335,6 +353,12 @@ struct AgentQuestionStepBody: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(tokens.inputBackground)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .strokeBorder(tokens.border.opacity(0.7), lineWidth: 0.75)
+                    }
                 }
                 if question.isOther || question.options.isEmpty {
                     AgentQuestionOtherField(
@@ -558,6 +582,7 @@ enum PhoneApprovalCardLayout {
 }
 
 struct PendingApprovalActionCard: View {
+    @ScaledMetric(relativeTo: .footnote) private var commandSize: CGFloat = 13
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -809,13 +834,12 @@ struct PendingApprovalActionCard: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
 
-            Text(kindLabel)
-                .font(themeStore.uiFont(.caption2, weight: .semibold))
-                .foregroundStyle(tokens.secondaryText)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(tokens.elevatedSurface, in: Capsule())
-                .fixedSize(horizontal: true, vertical: false)
+            if approval.kind != "command" {
+                Text(kindLabel)
+                    .font(themeStore.uiFont(.caption2, weight: .medium))
+                    .foregroundStyle(tokens.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             if let riskLabel {
                 Text(riskLabel)
@@ -824,10 +848,6 @@ struct PendingApprovalActionCard: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(riskTone(tokens: tokens).opacity(0.10), in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(riskTone(tokens: tokens).opacity(0.24), lineWidth: 1)
-                    }
                     .fixedSize(horizontal: true, vertical: false)
             }
 
@@ -859,21 +879,22 @@ struct PendingApprovalActionCard: View {
                 }
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "terminal")
-                        .font(themeStore.uiFont(.caption, weight: .semibold))
-                        .foregroundStyle(tokens.secondaryText)
-                        .frame(width: 24, height: 24)
-                        .background(
-                            tokens.elevatedSurface,
-                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        )
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .strokeBorder(tokens.border.opacity(0.8), lineWidth: 1)
-                        }
-                    Text(L10n.text("ui.approval_details"))
-                        .font(themeStore.uiFont(.subheadline, weight: .medium))
-                    Spacer(minLength: 8)
+                    if approval.kind == "command", !isDetailsExpanded {
+                        Text(verbatim: text)
+                            .font(themeStore.codeFont(size: commandSize))
+                            .foregroundStyle(tokens.codeText)
+                            .lineSpacing(3)
+                            .lineLimit(horizontalSizeClass == .compact ? 3 : 4)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityLabel(L10n.text("ui.approval_details"))
+                            .accessibilityValue(text)
+                    } else {
+                        Text(L10n.text("ui.approval_details"))
+                            .font(themeStore.uiFont(.subheadline, weight: .medium))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     Image(systemName: "chevron.down")
                         .font(themeStore.uiFont(.caption, weight: .bold))
                         .foregroundStyle(tokens.secondaryText)
@@ -905,17 +926,13 @@ struct PendingApprovalActionCard: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .background(tokens.inputBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(tokens.border.opacity(0.75), lineWidth: 1)
-        }
+        .background(approval.kind == "command" ? tokens.codeBlock : tokens.elevatedSurface)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func approvalDetailsText(_ text: String, tokens: ThemeTokens) -> some View {
-        Text(text)
-            .font(themeStore.codeFont(.footnote))
+        Text(verbatim: text)
+            .font(themeStore.codeFont(size: commandSize))
             .foregroundStyle(tokens.codeText)
             .lineSpacing(3)
             .textSelection(.enabled)
@@ -1126,17 +1143,13 @@ struct PendingApprovalActionCard: View {
         Button(role: .destructive) {
             onDecision("decline")
         } label: {
-            Label(L10n.text("ui.reject"), systemImage: "xmark.circle")
-                .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                .foregroundStyle(Color.red)
+            Text(L10n.text("ui.reject"))
+                .font(themeStore.uiFont(.subheadline, weight: .medium))
+                .foregroundStyle(tokens.primaryText)
                 .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, minHeight: 44)
-                .background(Color.red.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color.red.opacity(0.34), lineWidth: 1)
-                }
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(tokens.selectionFill, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .disabled(isSendingDecision)
@@ -1153,16 +1166,16 @@ struct PendingApprovalActionCard: View {
         return Button {
             onDecision("accept")
         } label: {
-            Label(title, systemImage: "checkmark.circle.fill")
-                .font(themeStore.uiFont(.subheadline, weight: .semibold))
-                .foregroundStyle(isEnabled ? tokens.primaryActionForeground : tokens.tertiaryText)
+            Text(title)
+                .font(themeStore.uiFont(.subheadline, weight: .medium))
+                .foregroundStyle(isEnabled ? tokens.accentText : tokens.tertiaryText)
                 .padding(.horizontal, 16)
                 .frame(maxWidth: .infinity, minHeight: 44)
                 .background(
-                    isEnabled ? tokens.primaryAction : tokens.selectionFill,
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    isEnabled ? tokens.accent.opacity(0.10) : tokens.selectionFill,
+                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
         .disabled(!isEnabled)
@@ -1399,6 +1412,21 @@ struct PendingUserInputSelectionIdentity: Equatable {
     let requestPresentationID: String?
 }
 
+private extension AgentUserInputRequest {
+    // 仅将同一前缀、逐题连续编号的短题头并入进度，保留每道题的完整正文。
+    func numberedHeader(at index: Int) -> String? {
+        guard questions.count > 1, questions.indices.contains(index) else { return nil }
+        let header = questions[index].header.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = header.dropLast(String(index + 1).count)
+        guard prefix.count <= 10, questions.enumerated().allSatisfy({ offset, question in
+            let title = question.header.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prompt = question.question.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !prompt.isEmpty && title != prompt && title == "\(prefix)\(offset + 1)"
+        }) else { return nil }
+        return header
+    }
+}
+
 struct PendingUserInputActionCard: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -1432,6 +1460,7 @@ struct PendingUserInputActionCard: View {
                 isDisabled: isSubmitting,
                 draft: $draft,
                 focusedQuestionID: $focusedQuestionID,
+                numberedHeader: request.numberedHeader(at: clampedStep),
                 onPrimaryStepAction: {
                     if clampedStep >= totalSteps - 1 {
                         _ = onSubmit(draft.answerPayload(for: request))
@@ -1556,7 +1585,7 @@ struct PendingUserInputSheet: View {
                         request: request,
                         runtimePresentation: presentation.runtimePresentation,
                         isSubmitting: isSubmitting,
-                        showsSectionLabel: true,
+                        showsSectionLabel: false,
                         stepIndex: $stepIndex,
                         onStepWillChange: { focusedQuestionID = nil }
                     )
@@ -1566,6 +1595,7 @@ struct PendingUserInputSheet: View {
                         isDisabled: isSubmitting,
                         draft: $draft,
                         focusedQuestionID: $focusedQuestionID,
+                        numberedHeader: request.numberedHeader(at: clampedStep),
                         onPrimaryStepAction: {
                             if clampedStep >= totalSteps - 1 {
                                 _ = submitAndDismiss(draft.answerPayload(for: request))
@@ -1577,15 +1607,8 @@ struct PendingUserInputSheet: View {
                         }
                     )
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .modifier(
-                    AgentRequestCardSurface(
-                        tokens: tokens,
-                        borderColor: tokens.border
-                    )
-                )
-                .padding(.horizontal, 16)
+                .frame(maxWidth: 640, alignment: .leading)
+                .padding(.horizontal, 20)
                 .padding(.top, 12)
                 .padding(.bottom, 16)
             }
@@ -1600,7 +1623,9 @@ struct PendingUserInputSheet: View {
                     onPrepareAction: { focusedQuestionID = nil },
                     onSubmit: submitAndDismiss
                 )
-                .padding(.horizontal, 16)
+                .frame(maxWidth: 640)
+                .padding(.horizontal, 20)
+                .frame(maxWidth: .infinity)
                 .padding(.vertical, 12)
                 .background {
                     if reduceTransparency {
@@ -1656,12 +1681,13 @@ private struct PendingUserInputHeader: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         HStack(alignment: .center, spacing: 8) {
-            Label(
-                showsSectionLabel ? L10n.text("ui.supplementary_information") : request.title,
-                systemImage: "questionmark.bubble"
-            )
-            .font(themeStore.uiFont(.caption, weight: .semibold))
-            .foregroundStyle(tokens.secondaryText)
+            if showsSectionLabel {
+                Label(L10n.text("ui.supplementary_information"), systemImage: "questionmark.bubble")
+                    .font(themeStore.uiFont(.caption, weight: .semibold))
+                    .foregroundStyle(tokens.secondaryText)
+            } else {
+                AgentRequestRuntimeIcon(presentation: runtimePresentation, size: 26)
+            }
 
             if isSubmitting {
                 Label(L10n.text("ui.answer_sent"), systemImage: "hourglass")
@@ -1674,10 +1700,13 @@ private struct PendingUserInputHeader: View {
             AgentQuestionStepPager(
                 stepIndex: $stepIndex,
                 totalSteps: request.questions.count,
+                numberedHeader: request.numberedHeader(at: stepIndex),
                 onStepWillChange: onStepWillChange
             )
 
-            AgentRequestRuntimeIcon(presentation: runtimePresentation, size: 26)
+            if showsSectionLabel {
+                AgentRequestRuntimeIcon(presentation: runtimePresentation, size: 26)
+            }
         }
     }
 }

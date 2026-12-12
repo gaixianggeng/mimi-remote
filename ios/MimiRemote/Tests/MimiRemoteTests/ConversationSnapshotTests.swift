@@ -2195,6 +2195,23 @@ final class PendingApprovalCardSnapshotTests: SimplifiedChineseSnapshotTestCase 
         )
     }
 
+    func testApprovalPreviewInConstrainedPhoneComposer() {
+        let view = makeCard(horizontalSizeClass: .compact)
+            .environment(\.phoneApprovalMaximumHeight, 216)
+            .environment(\.phoneConversationKeyboardVisible, false)
+            .padding(.horizontal, 8)
+            .frame(width: 320, height: 240)
+            .background(Color(uiColor: .systemGroupedBackground))
+
+        assertSnapshot(
+            of: view,
+            as: .image(
+                precision: 0.98, layout: .fixed(width: 320, height: 240),
+                traits: UITraitCollection(userInterfaceStyle: .light)
+            )
+        )
+    }
+
     func testPendingApprovalCardUsesWiderIPadPreview() {
         let view = makeCard(horizontalSizeClass: .regular)
             .padding(20)
@@ -2203,7 +2220,10 @@ final class PendingApprovalCardSnapshotTests: SimplifiedChineseSnapshotTestCase 
 
         assertSnapshot(
             of: view,
-            as: .image(precision: 0.98, layout: .fixed(width: 760, height: 500))
+            as: .image(
+                precision: 0.98, layout: .fixed(width: 760, height: 500),
+                traits: UITraitCollection(userInterfaceStyle: .light)
+            )
         )
     }
 
@@ -2283,7 +2303,10 @@ final class PendingUserInputSheetSnapshotTests: SimplifiedChineseSnapshotTestCas
 
         assertSnapshot(
             of: view,
-            as: .image(precision: 0.98, layout: .fixed(width: 760, height: 360))
+            as: .image(
+                precision: 0.98, layout: .fixed(width: 760, height: 360),
+                traits: UITraitCollection(userInterfaceStyle: .light)
+            )
         )
     }
 

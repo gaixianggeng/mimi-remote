@@ -80,8 +80,7 @@ extension ComposerView {
     @inline(never)
     func compactLeadingControlsBox(
         showsModelTitle: Bool,
-        includesAddContent: Bool,
-        includesModel: Bool = true
+        includesAddContent: Bool
     ) -> AnyView {
         // iPhone 运行态把投递方式收进设置菜单，避免第六个控件挤破 320–390pt 工具栏。
         // iPad 保留原有平铺入口。
@@ -93,24 +92,15 @@ extension ComposerView {
                 addControl: includesAddContent
                     ? addContentControlBox()
                     : AnyView(Color.clear.frame(width: 44, height: 44)),
-                modelControl: includesModel ? modelControlBox(showsTitle: showsModelTitle) : nil,
+                modelControl: modelControlBox(showsTitle: showsModelTitle),
                 deliveryControl: deliveryControl
             )
         )
     }
 
     @inline(never)
-    func phoneModelPillBox(tokens: ThemeTokens) -> AnyView {
-        guard composerTurnSettingsPolicy.allowsTurnSettingsEditing else {
-            return AnyView(unavailablePhoneModelPill(tokens: tokens))
-        }
-        return AnyView(phoneModelPillControl(tokens: tokens))
-    }
-
-    @inline(never)
-    func phoneComposerHeaderBox(tokens: ThemeTokens) -> AnyView {
-        // 状态增减时模型按钮留在同一位置，保持弹出面板的锚点。
-        AnyView(composerStatusTray(inlineAccessory: phoneModelPillBox(tokens: tokens)))
+    func phoneComposerHeaderBox() -> AnyView {
+        AnyView(composerStatusTray)
     }
 
     @inline(never)

@@ -485,11 +485,14 @@ struct SessionListView: View {
         let presentationState = makePresentationState(hasVisibleSessions: !visibleSessions.isEmpty)
         let showsSessionChrome = presentationState != .noHostConfigured
         let fabClearance = WorkspaceSessionFabMetrics.viewportInset(
-            isFloating: showsSessionChrome && !hasBottomTabBar, density: rowDensity, insets: fabInsets
+            isFloating: showsSessionChrome && !hasBottomTabBar,
+            density: usesCompactNavigation ? .compact : rowDensity,
+            insets: fabInsets
         )
-        // 宽屏把搜索放进顶栏；iPhone 常规字号将顶栏与搜索合并为单行极简三件式（设备 + 搜索胶囊 + 新建），
-        // 移除空导航栏与右上角筛选按钮；AX 超大字号与紧凑 iPad 保留独立搜索行避免挤压输入空间。
         let showsToolbarSearchField = showsSessionChrome && !usesCompactNavigation && !dynamicTypeSize.isAccessibilitySize
+        // 紧凑 iPad 把设备、搜索和筛选放在一起，保留独立的新建悬浮按钮。
+        let usesTabletHeader = showsSessionChrome && usesCompactNavigation && !hasBottomTabBar
+            && manageConnections != nil && !dynamicTypeSize.isAccessibilitySize
         let usesPhoneSingleRowHeader = showsSessionChrome && SessionListTopChromeLayout.usesPhoneSingleRowHeader(
             usesCompactNavigation: usesCompactNavigation,
             hasBottomTabBar: hasBottomTabBar,
@@ -497,6 +500,7 @@ struct SessionListView: View {
             isAccessibilityTextSize: dynamicTypeSize.isAccessibilitySize
         )
 
+        let usesSingleRowHeader = usesPhoneSingleRowHeader || usesTabletHeader
         Group {
             if presentationState == .noHostConfigured {
                 UnpairedHostEmptyStateView(
@@ -644,18 +648,18 @@ struct SessionListView: View {
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(usesPhoneSingleRowHeader ? .hidden : .automatic, for: .navigationBar)
+        .toolbar(usesSingleRowHeader ? .hidden : .automatic, for: .navigationBar)
         // iPhone 常规字号合为单行三件式悬浮栏（设备 + 搜索胶囊 + 新建），与工作区页、详情页同高对齐；
         // 其余紧凑/大字号场景保留独立搜索行。iOS 26 玻璃态下外层保持透明，让滚过的会话自然折射。
         .safeAreaInset(edge: .top, spacing: 0) {
-            if usesPhoneSingleRowHeader {
+            if usesSingleRowHeader {
                 let usesLiquidGlassInset = WorkbenchGlassChromeStyle.resolve(
                     interfaceStyle: interfaceStyle,
                     reduceTransparency: reduceTransparency,
                     increasedContrast: colorSchemeContrast == .increased,
                     supportsLiquidGlass: WorkbenchGlassChromeStyle.supportsSystemLiquidGlass
                 ) == .liquidGlass
-                phoneSingleRowHeader(
+                sessionSingleRowHeader(
                     tokens: tokens,
                     presentationState: presentationState
                 )
@@ -679,7 +683,7 @@ struct SessionListView: View {
             sessionListCenteredLoading(state: presentationState)
         }
         .toolbar {
-            if !usesPhoneSingleRowHeader {
+            if !usesSingleRowHeader {
                 if showsToolbarSearchField {
                     if #available(iOS 26.0, *) {
                         ToolbarItem(placement: .topBarLeading) {
@@ -790,8 +794,8 @@ struct SessionListView: View {
         }
     }
 
-    /// iPhone 极简单行三件式悬浮顶栏：左设备切换 + 中搜索胶囊 + 右新建会话（右上角不再保留筛选/更多按钮）。
-    private func phoneSingleRowHeader(
+    /// 单行顶栏共用设备切换和搜索。右侧按平台保留新建或筛选。
+    private func sessionSingleRowHeader(
         tokens: ThemeTokens,
         presentationState: SessionListPresentationState
     ) -> some View {
@@ -814,7 +818,12 @@ struct SessionListView: View {
                 minimumHeight: SessionListTopChromeLayout.phoneSearchFieldHeight
             )
 
-            phoneInlineNewSessionButton(tokens: tokens)
+            if hasBottomTabBar {
+                phoneInlineNewSessionButton(tokens: tokens)
+            } else {
+                filterMenu(tokens: tokens)
+                    .simultaneousGesture(TapGesture().onEnded { dismissSessionSearchKeyboard() })
+            }
         }
         .padding(.horizontal, SessionListTopChromeLayout.phoneHeaderHorizontalPadding)
         .frame(height: SessionListTopChromeLayout.phoneHeaderHeight)
@@ -867,10 +876,14 @@ struct SessionListView: View {
         let resolvedMinHeight = minimumHeight ?? (interfaceStyle == .glass ? 38 : 36)
         return HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
-                .font(themeStore.uiFont(size: searchFieldGlyphSize, weight: .semibold))
-                .foregroundStyle(tokens.tertiaryText)
+                .font(themeStore.uiFont(size: searchFieldGlyphSize, weight: .medium))
+                .foregroundStyle(tokens.secondaryText)
 
-            TextField(L10n.text("ui.search_session"), text: $sessionStore.sessionSearchQuery)
+            TextField(
+                L10n.text("ui.search_session"),
+                text: $sessionStore.sessionSearchQuery,
+                prompt: Text(L10n.text("ui.search_session")).foregroundColor(tokens.secondaryText)
+            )
                 .font(themeStore.uiFont(size: searchFieldTextSize))
                 .foregroundStyle(tokens.primaryText)
                 .textInputAutocapitalization(.never)
@@ -1865,11 +1878,12 @@ private struct SessionSearchFieldChromeModifier: ViewModifier {
 
     func body(content: Content) -> some View {
         if interfaceStyle == .glass {
-            content.workbenchGlassSurface(
-                shape: Capsule(style: .continuous),
-                tokens: tokens,
-                interactive: false
-            )
+            content.background(tokens.selectionFill.opacity(0.55), in: Capsule())
+                .workbenchGlassSurface(
+                    shape: Capsule(style: .continuous),
+                    tokens: tokens,
+                    interactive: false
+                )
         } else {
             content
                 .background(tokens.surface.opacity(0.74), in: RoundedRectangle(cornerRadius: 10, style: .continuous))

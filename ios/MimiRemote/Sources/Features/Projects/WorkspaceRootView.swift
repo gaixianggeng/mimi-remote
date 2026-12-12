@@ -826,30 +826,14 @@ struct WorkspaceRootView: View {
         }
     }
 
-    /// 「打开目录」不再是钉在行尾的工具栏圆钮，而是胶囊行末尾的虚线胶囊：
-    /// 与项目胶囊同高同形，待在它所添加的那个列表里面，读作「在这一排后面再加一个」。
-    /// 它仍然是个加号，但形状、材质和所处层次都与右下角浮起的新建会话按钮不同，
-    /// 因此两个加号不会互相冒充——一个添工作区，一个建会话。
+    /// 目录操作固定在滚动区外，用文件夹区别于下方的新建会话。
     private func addWorkspaceChip(tokens: ThemeTokens) -> some View {
         Button {
             presentOpenWorkspaceSheet()
         } label: {
-            Image(systemName: "plus")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(tokens.secondaryText)
-                .frame(
-                    width: WorkspaceStripLayout.addChipVisualSize,
-                    height: WorkspaceStripLayout.addChipVisualSize
-                )
-                .background {
-                    Capsule()
-                        .strokeBorder(
-                            tokens.border,
-                            style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])
-                        )
-                }
-                // 视觉比项目胶囊小一圈——它是次级动作，不该和工作区身份等重；
-                // 但外层仍撑满 44pt 行高，命中区不跟着缩。
+            Image(systemName: "folder.badge.plus")
+                .font(.system(size: 20, weight: .regular))
+                .foregroundStyle(tokens.conversationSecondaryText)
                 .frame(
                     width: WorkspaceStripLayout.chipHeight,
                     height: WorkspaceStripLayout.chipHeight
@@ -1146,7 +1130,7 @@ struct WorkspaceRootView: View {
     }
 
     private func workspaceStrip(tokens: ThemeTokens) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: hasCompactTabBar ? 4 : 8) {
             if !usesTabletTopBarHostSwitcher, let manageConnections {
                 // iPhone 保留原有工作区布局：设备入口与工作区文件夹胶囊共用这一行。
                 HostSwitcherMenu(
@@ -1202,6 +1186,12 @@ struct WorkspaceRootView: View {
                 }
             }
 
+            if !sessionStore.sidebarProjects.isEmpty
+                || (catalogLoadState != .loading && !sessionStore.isEstablishingConnection) {
+                addWorkspaceChip(tokens: tokens)
+                    .fixedSize()
+            }
+
             // 宽屏把 Runtime 筛选器收进这一行，整条内容头部因此可以整体消失。
             // 分隔线和间距是刻意的：让这一行读成「左导航／右工具」的工具条，
             // 而不是一排并列的同级选择器——项目、添加目录和 Runtime 筛选并不同级。
@@ -1219,7 +1209,8 @@ struct WorkspaceRootView: View {
                 )
             }
         }
-        .padding(.horizontal, stripContentPadding)
+        .padding(.leading, stripContentPadding)
+        .padding(.trailing, hasCompactTabBar ? WorkbenchPageLayout.compactPadding : stripContentPadding)
         .frame(height: WorkspaceStripLayout.stripHeight)
         .frame(maxWidth: WorkspaceStripLayout.maxContentWidth, alignment: .leading)
         // 只观测已经排好的整行宽度，不参与布局协商；插不插筛选器都读到同一个值。
@@ -1230,6 +1221,8 @@ struct WorkspaceRootView: View {
             workspaceStripContainerWidth = width
         }
         .frame(maxWidth: .infinity, alignment: .center)
+        // 项目与固定的目录按钮是独立操作，分组名称不能覆盖子控件的无障碍标识。
+        .accessibilityElement(children: .contain)
         .accessibilityLabel(L10n.text("ui.workspace_list"))
     }
 
@@ -1251,6 +1244,15 @@ struct WorkspaceRootView: View {
         } else {
             content()
         }
+    }
+
+    private func compactProjectNameLimit(count: Int) -> CGFloat? {
+        guard hasCompactTabBar, count > 1 else { return nil }
+        guard workspaceStripViewportWidth > 0 else { return showsHostSwitcherInStrip ? 80 : 112 }
+        // 至多为相邻两个头像留位，更多项目继续横向滚动。选中项两侧各比普通项多 4pt。
+        let avatar = WorkspaceStripLayout.chipHeight
+        let neighbor = avatar + WorkspaceStripLayout.chipSpacing
+        return max(80, workspaceStripViewportWidth - avatar - 8 - CGFloat(min(count - 1, 2)) * neighbor)
     }
 
     /// 所有项目始终保留同一份 View 身份；横滑期间通过逐胶囊 `@Observable` 过渡槽 1:1 裁切宽度，
@@ -1352,6 +1354,7 @@ struct WorkspaceRootView: View {
                             isUnavailable: sessionStore.isWorkspaceUnavailable(project.id),
                             isSelected: activeSelectedID == project.id,
                             restingNameDisclosure: restingNameDisclosure,
+                            nameWidthLimit: compactProjectNameLimit(count: projects.count),
                             transitionSlot: pagerTransitionState.slot(for: projectIndex),
                             allowsCustomization: true,
                             tokens: tokens
@@ -1374,10 +1377,6 @@ struct WorkspaceRootView: View {
                         }
                         .id(project.id)
                     }
-
-                    // 「添加工作区」跟着胶囊一起横滚，而不是钉在行尾：
-                    // 它必须待在它所添加的那个列表里面，「在这一排后面再加一个」才成立。
-                    addWorkspaceChip(tokens: tokens)
                 }
             }
         }

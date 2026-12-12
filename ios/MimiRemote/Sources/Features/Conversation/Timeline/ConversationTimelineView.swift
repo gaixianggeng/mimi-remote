@@ -11,6 +11,7 @@ struct ConversationTimelineView: View {
     @Environment(\.phoneConversationKeyboardVisible) private var phoneKeyboardVisible
     @Environment(\.phoneConversationDetailIsActive) private var isPhoneDetailActive
     @Environment(\.locale) private var locale
+    @ScaledMetric(relativeTo: .caption) private var separatorSize: CGFloat = 12
     @Environment(\.calendar) private var calendar
     let layout: ConversationLayout
     let explicitSessionID: SessionID?
@@ -135,8 +136,17 @@ struct ConversationTimelineView: View {
                 hasHistorySavingsNotice: explicitSessionID == nil && sessionStore.selectedHistorySavingsNotice != nil,
                 liveStatusReadiness: liveStatus?.readiness
             )
-            tailStatus = liveStatus.map { .live($0) }
-                ?? (shouldShowInlineHistoryLoading ? .historyLoading : nil)
+            // 主会话的输入区已有只读提示，阅读侧栏和没有输入框的页面仍需保留尾部状态。
+            let repeatsObservation = liveStatus?.readiness == .observing
+                && explicitSessionID == nil
+                && !sessionStore.selectedSessionShowsWriterConflictCard
+                && sessionStore.selectedSessionControlNotice != nil
+            if repeatsObservation {
+                tailStatus = nil
+            } else {
+                tailStatus = liveStatus.map { .live($0) }
+                    ?? (shouldShowInlineHistoryLoading ? .historyLoading : nil)
+            }
             rowContext = ConversationTimelineFrozenRowContext(
                 provider: timelineProvider,
                 activeUserDeliveryMessageID: activeUserDeliveryMessageID,
@@ -184,6 +194,9 @@ struct ConversationTimelineView: View {
                                     crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
                                     skills: rowContext.skills,
                                     timestampSeparator: timestamp,
+                                    repeatsTimestamp: ConversationTimestampSeparatorPolicy.repeatsCaption(
+                                        at: index, in: timelineItems, hasSeparator: timestamp != nil, calendar: calendar
+                                    ),
                                     tokens: tokens
                                 )
                             }
@@ -337,13 +350,15 @@ struct ConversationTimelineView: View {
         crossSessionOriginMessageID: UUID?,
         skills: [SkillCapability],
         timestampSeparator: String?,
+        repeatsTimestamp: Bool,
         tokens: ThemeTokens
     ) -> some View {
         Group {
             if let timestampSeparator {
                 VStack(spacing: ConversationMetrics.turnSpacing / 2) {
                     Text(timestampSeparator)
-                        .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
+                        .font(themeStore.uiFont(size: separatorSize, weight: .medium))
+                        .monospacedDigit()
                         .foregroundStyle(tokens.conversationTertiaryText)
                         .lineLimit(1)
                         .frame(maxWidth: .infinity)
@@ -366,6 +381,7 @@ struct ConversationTimelineView: View {
                 )
             }
         }
+        .environment(\.conversationRepeatedTimestamp, repeatsTimestamp)
         .modifier(ConversationHistoryAnchorGeometryModifier(
             // List 只实例化视口附近的少量 cell。持续量这些真实行，才能在派生行 ID
             // 重建时仍按 raw message UUID 选中锚点。

@@ -18,9 +18,6 @@ enum WorkspaceStripLayout {
     static let maxContentWidth: CGFloat = 920
     /// 非选中项在宽屏下最多露出 64pt 名称。它只增加信息密度，不参与选中态材质高亮。
     static let restingNameWidth: CGFloat = 64
-    /// 行末「添加工作区」虚线胶囊的可见尺寸。刻意比 `chipHeight` 小一圈：
-    /// 它是次级动作，不该和承载工作区身份的项目胶囊等重。命中区仍由外层撑满 44pt。
-    static let addChipVisualSize: CGFloat = 34
     /// Runtime 筛选器并入胶囊行所需的宽度，单位是扣掉两侧 `horizontalPadding`
     /// 和设备入口预算后的实际内容宽。
     ///
@@ -90,9 +87,9 @@ enum WorkspaceStripLayout {
         guard viewportWidth > 0, projectCount > 1 else { return 0 }
 
         let widthProgress = min(max((viewportWidth - 760) / 240, 0), 1)
-        // 行末的「添加工作区」虚线胶囊和项目胶囊同宽同间距，一起占用滚动区预算。
-        let collapsedWidth = CGFloat(projectCount + 1) * chipHeight
-            + CGFloat(projectCount) * chipSpacing
+        // 滚动区实测宽度已扣除固定的目录按钮，内部只计算项目和它们之间的间距。
+        let collapsedWidth = CGFloat(projectCount) * chipHeight
+            + CGFloat(projectCount - 1) * chipSpacing
         let selectedNameAllowance: CGFloat = 112
         let remainingWidth = max(
             0,

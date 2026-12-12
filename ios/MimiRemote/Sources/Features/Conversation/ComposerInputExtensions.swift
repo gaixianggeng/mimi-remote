@@ -226,7 +226,8 @@ enum ComposerTextLayoutPolicy {
         fontLineHeight: CGFloat
     ) -> CGFloat {
         guard isPhone else {
-            return usesCompactMetrics ? 72 : 92
+            // 平板先为两到三行文字留出空间，长草稿继续跟随 TextKit 增高。
+            return max(usesCompactMetrics ? 56 : 64, ceil(fontLineHeight) + 8)
         }
         // 36pt 只承载一行正文；外围卡片 padding 继续提供可点击余量。
         // 大字号按真实行高增长，避免 Dynamic Type 首行被裁切。
@@ -370,20 +371,18 @@ struct CompactComposerToolControlsShell: View {
 /// 再传入这里组合，防止真机在收集泛型元数据时触发 __chkstk_darwin。
 struct CompactComposerLeadingControlsShell: View {
     let addControl: AnyView
-    let modelControl: AnyView?
+    let modelControl: AnyView
     let deliveryControl: AnyView?
 
     var body: some View {
+        // 窄屏只允许模型名让位，两端的操作保持完整命中区。
         HStack(spacing: 6) {
             addControl
-            if let modelControl {
-                modelControl
-            }
+            modelControl
             if let deliveryControl {
                 deliveryControl
             }
         }
-        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -511,8 +510,8 @@ extension ComposerView {
 
         return VStack(alignment: .leading, spacing: ConversationMetrics.composerSpacing) {
             if !singleLine {
-                // 状态条与模型/模型锁小组件在收起态合并排布为同一排；无状态时仅保留模型药丸。
-                phoneComposerHeaderBox(tokens: tokens)
+                // 没有任务状态时不占行。模型与加号并排，编辑器始终位于同一个 HStack。
+                phoneComposerHeaderBox()
                     .transition(.opacity)
             }
             HStack(spacing: 2) {
@@ -712,7 +711,7 @@ extension ComposerView {
     /// iPad 收起态是独立的一行卡片，不保留 iPad 完整 Composer 的工具栏。
     /// 附件条位于外层 `body`，因此这里仅替换输入卡本身，不会清理附件状态。
     func collapsedIPadComposerCard(tokens: ThemeTokens) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 30, style: .continuous)
 
         return Button(action: expandIPadComposer) {
             HStack(spacing: 8) {
@@ -1323,7 +1322,7 @@ extension ComposerView {
     }
 
     var composerCardSpacing: CGFloat {
-        12
+        ConversationMetrics.composerSpacing
     }
 
     var composerUIFont: UIFont {

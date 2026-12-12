@@ -1029,10 +1029,6 @@ struct ComposerView: View {
     }
 
 
-    var composerStatusTray: some View {
-        composerStatusTray(inlineAccessory: nil)
-    }
-
     var selectedComposerUsageNotice: CodexUsageDisplaySummary? {
         guard sessionStore.selectedQuotaNotice == nil,
               let usage = sessionStore.selectedCodexUsageDisplay,
@@ -1156,12 +1152,12 @@ struct ComposerView: View {
             composerTextArea(tokens: tokens, singleLine: singleLine)
             voiceReviewNotice
         }
-        // 展开时文字与卡片左侧间距合计 10pt，竖向留白由外层统一控制。
-        .padding(.horizontal, 2)
+        // 展开时让编辑正文与上方状态对齐。单行态的两侧已由按钮留白。
+        .padding(.horizontal, singleLine ? 2 : 10)
     }
 
     func composerCard(tokens: ThemeTokens) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
         return VStack(alignment: .leading, spacing: composerCardSpacing) {
             // iPad、iPad mini 与 Catalyst 有稳定的横向空间，直接展示发送上下文；
             // iPhone 则统一收进底部「+」，不再保留需要二次展开的“快捷”状态。
@@ -1169,10 +1165,12 @@ struct ComposerView: View {
                 composerContextControlsRow
             }
             composerTextArea(tokens: tokens)
+                .padding(.horizontal, 6)
             voiceReviewNotice
             primaryComposerToolbar
         }
-        .padding(composerCardPadding)
+        .padding(.horizontal, composerCardPadding)
+        .padding(.vertical, ConversationMetrics.composerSpacing)
         .frame(maxWidth: .infinity)
         .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
         .tint(tokens.accent)
@@ -1392,8 +1390,7 @@ struct ComposerView: View {
         CompactComposerToolbarShell(
             leadingControls: compactLeadingControlsBox(
                 showsModelTitle: showsModelTitle,
-                includesAddContent: includesAddContent,
-                includesModel: !usesIntegratedPhoneLayout
+                includesAddContent: includesAddContent
             ),
             toolControls: compactToolControlsBox(includesMicrophone: !usesIntegratedPhoneLayout),
             submitControl: usesIntegratedPhoneLayout ? phoneTrailingActionBox() : submitControlBox(),

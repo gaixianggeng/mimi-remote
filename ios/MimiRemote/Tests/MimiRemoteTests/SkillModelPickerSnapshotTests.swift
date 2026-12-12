@@ -286,6 +286,20 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         XCTAssertEqual(ModelReasoningGridCatalog.effortTitle(.ultra), "Ultra")
     }
 
+    func testNarrowListTracksSelectedModelOutsideFirstThreeRows() {
+        let fourth = CodexAppServerModelOption(
+            id: "other", title: "Other", supportedReasoningEfforts: ["medium", "high"]
+        )
+        let catalog = codex56SnapshotModels + [fourth]
+        let grid = ModelReasoningGridCatalog.layout(runtimeProvider: "codex", options: catalog)
+        let selection = ModelReasoningGridSelection(option: fourth, effort: .medium)
+        XCTAssertFalse(grid.models.contains { $0.id == fourth.id })
+        XCTAssertEqual(grid.listModel(for: selection, options: catalog)?.id, fourth.id)
+        XCTAssertNil(grid.listModel(for: selection, options: codex56SnapshotModels))
+        XCTAssertGreaterThan(grid.minimumGridWidth, 320)
+        XCTAssertLessThanOrEqual(grid.minimumGridWidth, 390)
+    }
+
     func testModelPickerContentHeightTracksVisibleModelRows() {
         let oneModel = [
             CodexAppServerModelOption(id: "model-1", title: "Model 1")

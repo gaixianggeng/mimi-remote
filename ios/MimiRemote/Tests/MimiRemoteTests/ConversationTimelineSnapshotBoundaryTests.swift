@@ -299,6 +299,26 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         XCTAssertEqual(unchanged.revision, switched.revision)
     }
 
+    func testAdjacentMessageTimestampsUseOneCaptionPerMinute() {
+        let time = Date(timeIntervalSince1970: 1_800_000_000)
+        let messages: [ConversationTimelineItem] = [
+            .message(ConversationMessage(role: .user, content: "提问", createdAt: time)),
+            .message(ConversationMessage(role: .assistant, content: "回复", createdAt: time.addingTimeInterval(2))),
+            .message(ConversationMessage(role: .user, content: "追问", createdAt: time.addingTimeInterval(3))),
+            .message(ConversationMessage(role: .assistant, content: "第二条", createdAt: time.addingTimeInterval(60)))
+        ]
+        func repeats(_ index: Int, hasSeparator: Bool = false) -> Bool {
+            ConversationTimestampSeparatorPolicy.repeatsCaption(
+                at: index, in: messages, hasSeparator: hasSeparator, calendar: Calendar(identifier: .gregorian)
+            )
+        }
+        XCTAssertFalse(repeats(0))
+        XCTAssertTrue(repeats(1))
+        XCTAssertTrue(repeats(2))
+        XCTAssertFalse(repeats(3))
+        XCTAssertTrue(repeats(3, hasSeparator: true))
+    }
+
     func testTimestampSeparatorAppearsAcrossDayAndLongGapOnly() {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!

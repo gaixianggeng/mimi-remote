@@ -774,7 +774,19 @@ extension View {
     }
 }
 
+private struct ConversationRepeatedTimestampKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var conversationRepeatedTimestamp: Bool {
+        get { self[ConversationRepeatedTimestampKey.self] }
+        set { self[ConversationRepeatedTimestampKey.self] = newValue }
+    }
+}
+
 struct MessageTimestampCaption: View {
+    @ScaledMetric(relativeTo: .caption) private var timestampSize: CGFloat = 12
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let text: String
@@ -787,7 +799,8 @@ struct MessageTimestampCaption: View {
         // 估算时间不使用 warning 色，改用 tertiaryText，并在可见文字前加“~ ”；
         // VoiceOver 仍通过完整本地化文案明确朗读“估算”，不依赖颜色或符号猜测。
         Text(isFallback ? "~ \(text)" : text)
-            .font(themeStore.uiFont(size: ConversationMetrics.metadataSize, weight: .medium))
+            .font(themeStore.uiFont(size: timestampSize))
+            .monospacedDigit()
             .foregroundStyle(isFallback ? tokens.conversationTertiaryText : (foreground ?? tokens.conversationTertiaryText))
             .lineLimit(1)
             .minimumScaleFactor(0.88)
@@ -798,8 +811,12 @@ struct MessageTimestampCaption: View {
 }
 
 extension ConversationMessage {
+    var displayTimestamp: Date {
+        role == .assistant && sendStatus != .sending ? (updatedAt ?? createdAt) : createdAt
+    }
+
     var displayTimestampText: String {
-        Self.compactTime(role == .assistant && sendStatus != .sending ? (updatedAt ?? createdAt) : createdAt)
+        Self.compactTime(displayTimestamp)
     }
 
     var timestampCaptionText: String {

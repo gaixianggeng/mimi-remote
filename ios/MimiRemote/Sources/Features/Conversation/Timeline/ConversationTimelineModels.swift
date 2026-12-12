@@ -190,6 +190,27 @@ struct ConversationTimestampFormatContext: Equatable {
 enum ConversationTimestampSeparatorPolicy {
     static let minimumGap: TimeInterval = 10 * 60
 
+    // 相邻正文的时间精度为分钟。跳过中间的工具行，保留流式、估算和跨分钟的时间。
+    static func repeatsCaption(
+        at index: Int,
+        in rows: [ConversationTimelineItem],
+        hasSeparator: Bool,
+        calendar: Calendar
+    ) -> Bool {
+        guard case .message(let message) = rows[index],
+              message.kind == .message, !message.isTimestampFallback else { return false }
+        if hasSeparator {
+            return calendar.isDate(message.displayTimestamp, equalTo: message.createdAt, toGranularity: .minute)
+        }
+        guard message.sendStatus != .sending else { return false }
+        for row in rows[..<index].reversed() {
+            guard case .message(let previous) = row, previous.kind != .commentary else { continue }
+            return previous.kind == .message && !previous.isTimestampFallback
+                && calendar.isDate(message.displayTimestamp, equalTo: previous.displayTimestamp, toGranularity: .minute)
+        }
+        return false
+    }
+
     static func separatorLabels(
         for items: [ConversationTimelineItem],
         now: Date = Date(),

@@ -2,6 +2,13 @@ import QuickLook
 import SwiftUI
 
 struct ConversationMessageContent: View {
+    @Environment(\.conversationRepeatedTimestamp) private var repeatsTimestamp
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+
+    private var showsTimestamp: Bool {
+        !repeatsTimestamp || voiceOverEnabled
+    }
+
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
@@ -99,12 +106,14 @@ struct ConversationMessageContent: View {
                     stop: stop
                 )
 
-            MessageTimestampCaption(
-                text: message.displayTimestampText,
-                isFallback: message.isTimestampFallback,
-                foreground: timestampForeground,
-                details: message.timestampCaptionText
-            )
+            if showsTimestamp {
+                MessageTimestampCaption(
+                    text: message.displayTimestampText,
+                    isFallback: message.isTimestampFallback,
+                    foreground: timestampForeground,
+                    details: message.timestampCaptionText
+                )
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -153,13 +162,13 @@ struct ConversationMessageContent: View {
             // 内容仍走原有 MessageRenderPlanCache，流式增量解析和稳定块复用保持不变。
             renderContent
 
-            HStack(spacing: 0) {
-                Spacer(minLength: 0)
+            if showsTimestamp {
                 MessageTimestampCaption(
                     text: message.displayTimestampText,
                     isFallback: message.isTimestampFallback,
                     details: message.timestampCaptionText
                 )
+                .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
         .foregroundStyle(tokens.conversationPrimaryText)
@@ -274,12 +283,14 @@ struct ConversationMessageContent: View {
 
             userPayloadAccessories(style: style)
 
-            MessageTimestampCaption(
-                text: message.displayTimestampText,
-                isFallback: message.isTimestampFallback,
-                foreground: tokens.secondaryText,
-                details: message.timestampCaptionText
-            )
+            if showsTimestamp {
+                MessageTimestampCaption(
+                    text: message.displayTimestampText,
+                    isFallback: message.isTimestampFallback,
+                    foreground: tokens.secondaryText,
+                    details: message.timestampCaptionText
+                )
+            }
         }
         .fixedSize(horizontal: false, vertical: true)
     }
