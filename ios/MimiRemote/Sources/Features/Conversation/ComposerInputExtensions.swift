@@ -1006,9 +1006,7 @@ extension ComposerView {
 
     @ViewBuilder
     var pendingApprovalAction: some View {
-        if !sessionStore.isSelectedSessionObserving,
-           let session = sessionStore.selectedSession,
-           let approval = session.pendingApproval {
+        if let session = sessionStore.selectedSession {
             let approvalMaximumHeight = phoneConversationAvailableHeight.map { availableHeight in
                 PhoneApprovalCardLayout.maximumCardHeight(
                     availableDetailHeight: availableHeight,
@@ -1018,15 +1016,26 @@ extension ComposerView {
                     keyboardVisible: phoneKeyboardVisible == true
                 )
             }
-            PendingApprovalActionCard(
-                approval: approval,
-                runtimePresentation: SessionRuntimePresentation(session: session),
-                isSendingDecision: sessionStore.isApprovalDecisionPending(approval),
-                onDecision: { decision in
-                    sessionStore.decideApproval(approval, decision: decision)
+            let mainApproval = session.pendingApproval.flatMap { approval -> ApprovalSummary? in
+                let owner = approval.owningSessionID ?? session.id
+                return owner == session.id ? approval : nil
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                if !sessionStore.isSelectedSessionObserving, let approval = mainApproval {
+                    PendingApprovalActionCard(
+                        approval: approval,
+                        runtimePresentation: SessionRuntimePresentation(session: session),
+                        isSendingDecision: sessionStore.isApprovalDecisionPending(approval),
+                        onDecision: { decision in
+                            sessionStore.decideApproval(approval, decision: decision)
+                        }
+                    )
+                    .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
+                    .accessibilityIdentifier("approval.mainSessionCard")
                 }
-            )
-            .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
+                SubagentApprovalCards(parent: session.id, contextStore: sessionStore.contextStore)
+                    .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
+            }
         }
     }
 
@@ -1841,5 +1850,81 @@ extension ComposerView {
         }
         pendingAddContentAction = .files(targetScope: targetScope)
         showsAddContentPanel = false
+    }
+}
+
+/// Observe the parent directory directly. A child need not have a loaded page.
+struct SubagentApprovalCards: View {
+    let parent: SessionID
+    var child: SessionID? = nil
+    @ObservedObject var contextStore: SessionContextStore
+    @EnvironmentObject private var sessionStore: SessionStore
+
+    @State private var selectedTicketID: UUID?
+
+    private struct Entry: Identifiable {
+        let ticket: SubagentApproval
+        let member: SessionContextSubagent
+        let position: Int
+        var id: UUID { ticket.id }
+        var name: String {
+            member.nickname ?? ticket.approval.sourceSubagentNickname ?? member.agentPath ?? member.role ?? "#\(position)"
+        }
+    }
+
+    private var entries: [Entry] {
+        let members = contextStore.context(for: parent)?.subagents ?? []
+        var result: [Entry] = []
+        for (index, member) in members.enumerated() where member.parentThreadID == parent && (child == nil || member.id == child) {
+            for ticket in member.liveApprovals ?? [] {
+                result.append(Entry(ticket: ticket, member: member, position: index + 1))
+            }
+        }
+        return result.sorted { $0.ticket.order < $1.ticket.order }
+    }
+
+    var body: some View {
+        if let session = sessionStore.selectedSession, session.id == parent {
+            let options = entries
+            if let current = options.first(where: { $0.id == selectedTicketID }) ?? options.first {
+                VStack(alignment: .leading, spacing: 4) {
+                    if options.count > 1 {
+                        Menu {
+                            ForEach(options) { entry in
+                                Button {
+                                    selectedTicketID = entry.id
+                                } label: {
+                                    let label = "\(entry.name) · \(entry.ticket.approval.title)"
+                                    if entry.id == current.id {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("\(L10n.text("ui.pending_approval")) \(options.count)", systemImage: "chevron.up.chevron.down")
+                                .frame(minHeight: 44)
+                        }
+                        .accessibilityIdentifier("approval.subagentQueue")
+                    }
+                    let ticket = current.ticket
+                    PendingApprovalActionCard(
+                        approval: ticket.approval.attributed(
+                            owningSessionID: ticket.approval.owningSessionID, parentSessionID: parent,
+                            nickname: current.name, role: current.member.role
+                        ),
+                        runtimePresentation: SessionRuntimePresentation(session: session),
+                        isSendingDecision: sessionStore.isSubagentApprovalPending(ticket),
+                        onDecision: { sessionStore.decideSubagentApproval(ticket, decision: $0) }
+                    )
+                    .id(current.id)
+                    .disabled(!sessionStore.canSubmitSubagentApproval(parent: parent))
+                    .accessibilityIdentifier(child == nil
+                        ? "approval.subagentCard." + current.member.id
+                        : "approval.relatedSubagentCard." + current.member.id)
+                }
+            }
+        }
     }
 }

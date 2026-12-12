@@ -47,6 +47,7 @@ struct HistoryItemEnrichmentState {
 extension SessionStore {
     func replaceHistoryItemEnrichment(page: HistoryMessagesPage, sessionID: SessionID) {
         cancelHistoryItemEnrichment(sessionID: sessionID)
+        contextStore.resetMemberHistory(parent: sessionID)
         appendHistoryItemEnrichment(page: page, sessionID: sessionID)
     }
 
@@ -224,6 +225,20 @@ extension SessionStore {
             state.didFail = true
             historyItemEnrichmentBySessionID[sessionID] = state
             return
+        }
+        if !page.subagents.isEmpty, state.hostScope == appStore.activeHostScope {
+            let position = MemberHistoryPosition(
+                page: work.historyPageOrdinal, turn: work.continuation.turnIndex, offset: work.continuation.itemOffset
+            )
+            var members = page.subagents
+            for index in members.indices {
+                members[index].historyPosition = position
+                members[index].isHistory = true
+            }
+            contextStore.upsert(
+                SessionContextSnapshot(sessionID: sessionID, threadID: sessionID, subagents: members),
+                fallbackSessionID: sessionID
+            )
         }
         let turnID = work.continuation.turnID
         state.loadedItemIDsByTurnID[turnID, default: []].formUnion(page.itemIDs)

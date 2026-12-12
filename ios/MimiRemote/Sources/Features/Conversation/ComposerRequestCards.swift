@@ -723,11 +723,7 @@ struct PendingApprovalActionCard: View {
         } label: {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Label(
-                        swarmMemberLabel.map { "\(L10n.text("ui.waiting_for_approval")) · \(kindLabel) · \($0)" }
-                            ?? "\(L10n.text("ui.waiting_for_approval")) · \(kindLabel)",
-                        systemImage: "exclamationmark.shield"
-                    )
+                    Label("\(approvalHeaderTitle) · \(kindLabel)", systemImage: "exclamationmark.shield")
                         .font(themeStore.uiFont(.subheadline, weight: .semibold))
                         .foregroundStyle(tokens.primaryText)
                         .lineLimit(2)
@@ -784,26 +780,17 @@ struct PendingApprovalActionCard: View {
         return title == summaryTitle ? nil : title
     }
 
-    private var swarmMemberLabel: String? {
-        SwarmMemberPresentation.memberLabel(from: approval.title, approval.body)
-    }
-
     private var summaryTitle: String {
-        let base: String
         switch approval.kind {
         case "command":
-            base = L10n.text("ui.agent_requests_to_execute_a_command")
+            return L10n.text("ui.agent_requests_to_execute_a_command")
         case "file_change":
-            base = L10n.text("ui.agent_requests_to_modify_a_file")
+            return L10n.text("ui.agent_requests_to_modify_a_file")
         case "permission":
-            base = L10n.text("ui.agent_requests_elevated_privileges")
+            return L10n.text("ui.agent_requests_elevated_privileges")
         default:
-            base = approval.title
+            return approval.title
         }
-        if let swarmMemberLabel {
-            return "\(swarmMemberLabel) · \(base)"
-        }
-        return base
     }
 
     private var kindLabel: String {
@@ -839,35 +826,33 @@ struct PendingApprovalActionCard: View {
         }
     }
 
+    private var approvalHeaderTitle: String {
+        if let name = approval.sourceSubagentDisplayName {
+            return L10n.format("ui.sub_agent_approval_from", name)
+        }
+        if runtimePresentation.kind == .antigravity,
+           let name = SwarmMemberPresentation.memberLabel(from: approval.title, approval.body) {
+            return L10n.format("ui.sub_agent_approval_from", name)
+        }
+        return L10n.text("ui.waiting_for_approval")
+    }
+
     private func approvalHeader(tokens: ThemeTokens) -> some View {
         HStack(alignment: .center, spacing: 8) {
-            Label(L10n.text("ui.waiting_for_approval"), systemImage: "exclamationmark.shield")
+            Label(approvalHeaderTitle, systemImage: "exclamationmark.shield")
                 .font(themeStore.uiFont(.caption, weight: .semibold))
                 .foregroundStyle(tokens.secondaryText)
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
+                .accessibilityIdentifier(
+                    approval.isFromSubagent ? "approval.subagentHeader" : "approval.sessionHeader"
+                )
 
             if approval.kind != "command" {
                 Text(kindLabel)
                     .font(themeStore.uiFont(.caption2, weight: .medium))
                     .foregroundStyle(tokens.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let swarmMemberLabel {
-                Text(swarmMemberLabel)
-                    .font(themeStore.uiFont(.caption2, weight: .semibold))
-                    .foregroundStyle(tokens.warning)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(tokens.warning.opacity(0.12), in: Capsule())
-                    .overlay {
-                        Capsule()
-                            .strokeBorder(tokens.warning.opacity(0.28), lineWidth: 1)
-                    }
-                    .fixedSize(horizontal: true, vertical: false)
-                    .accessibilityIdentifier("approval.swarmMember")
-                    .accessibilityLabel("\(L10n.text("ui.sub_agent")) \(swarmMemberLabel)")
             }
 
             if let riskLabel {

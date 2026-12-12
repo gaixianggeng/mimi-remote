@@ -1379,6 +1379,7 @@ struct CodexAppServerEventProjector {
                 "mcpToolCall",
                 "dynamicToolCall",
                 "collabAgentToolCall",
+                "subAgentActivity",
                 "webSearch",
               ].contains(type)
         else {
@@ -1438,42 +1439,7 @@ struct CodexAppServerEventProjector {
         from item: [String: CodexAppServerJSONValue],
         parentThreadID: SessionID?
     ) -> [SessionContextSubagent] {
-        guard firstString(in: item, keys: ["type"]) == "collabAgentToolCall",
-              let parentThreadID,
-              !parentThreadID.isEmpty
-        else {
-            return []
-        }
-        let receiverThreadIDs = item["receiverThreadIds"]?.arrayValue?
-            .compactMap(\.stringValue)
-            .filter { rawID in
-                !rawID.isEmpty
-                    && rawID == rawID.trimmingCharacters(in: .whitespacesAndNewlines)
-                    && !SwarmMemberPresentation.isProvisionalReceiverID(rawID)
-            }
-            ?? []
-        let agentStates = item["agentsStates"]?.objectValue ?? [:]
-        return Array(Set(receiverThreadIDs)).sorted().map { childThreadID in
-            let state = agentStates[childThreadID]?.objectValue
-            let statusMessage = firstString(in: state ?? [:], keys: ["message"])
-            return SessionContextSubagent(
-                id: childThreadID,
-                parentThreadID: parentThreadID,
-                sessionID: firstString(in: state ?? [:], keys: ["sessionId"]),
-                nickname: SwarmMemberPresentation.preferredNickname(
-                    agentNickname: firstString(in: item, keys: ["agentNickname"]),
-                    nickname: firstString(in: item, keys: ["nickname"]),
-                    tool: firstString(in: item, keys: ["tool"]),
-                    statusMessage: statusMessage
-                ),
-                role: firstString(in: item, keys: ["agentRole", "role"]),
-                status: firstString(in: state ?? [:], keys: ["status"])
-                    ?? agentStates[childThreadID]?.stringValue
-                    ?? firstString(in: item, keys: ["status"]),
-                statusMessage: statusMessage,
-                canAcceptDirectInput: state?["canAcceptDirectInput"]?.boolValue
-            )
-        }
+        CodexSubagentItemProjection.contextSubagents(from: item, parentThreadID: parentThreadID)
     }
 
     private func contextTask(

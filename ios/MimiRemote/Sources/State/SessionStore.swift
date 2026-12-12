@@ -253,6 +253,7 @@ final class SessionStore: ObservableObject {
     @Published var queuedCommandActionIDsByPath: [String: [String]] = [:]
     @Published var runningCommandActionPath: String?
     @Published var runningCommandActionID: String?
+    @Published var pendingSubagentDecisions: [UUID: SessionID] = [:]
     @Published var pendingApprovalDecisionIDsBySessionID: [SessionID: Set<String>] = [:]
     @Published var pendingUserInputResponseIDsBySessionID: [SessionID: Set<String>] = [:]
     var pendingUserInputRequestsBySessionID: [SessionID: [String: AgentUserInputRequest]] = [:]
