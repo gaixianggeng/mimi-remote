@@ -27980,6 +27980,23 @@
         }
       }
     },
+    "ui.photo_picker_select_again": {
+      "comment": "Recovery advice after the image reading failure prefix in the composer.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select the image again or try another one."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请重新选择图片，或换一张再试。"
+          }
+        }
+      }
+    },
     "ui.picture_loading": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
