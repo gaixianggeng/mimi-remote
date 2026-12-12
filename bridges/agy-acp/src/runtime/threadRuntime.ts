@@ -110,6 +110,7 @@ export interface RuntimeHost {
       startedAtMs?: number;
     },
   ): Promise<{ turnId: string; attemptId: string }>;
+  projectReplay?(threadId: string, nativeTurns: Turn[]): { turns: Turn[]; origins: CursorOrigins };
   existingTurnCount?(threadId: string, cwd: string, appDataDirName?: string): Promise<number>;
   existingTurnInfo?(threadId: string, cwd: string, appDataDirName?: string): Promise<{ nativeTurnCount: number; maxTurnOrdinal: number }>;
   recordTurnClientId?(turnId: string, clientId: string): void;
@@ -170,6 +171,8 @@ export class ThreadRuntime {
   private approvalRequestSeq = 0;
   private historyTurns: Turn[] | undefined;
   private liveOrigins: CursorOrigins = new Map();
+  // ACP 回放中的原生数量加随后成功的回合，不受合成失败项或终态回填影响。
+  private historyNativeCount = 0;
   private availableCommands: AcpAvailableCommand[] | undefined;
   readonly createdAt: number;
   updatedAt: number;
@@ -293,9 +296,12 @@ export class ThreadRuntime {
       if (client !== this.client) {
         this.detachSessionHandlers();
         const { result, updates } = await client.sessionLoadWithReplay(this.threadId, this.cwd);
+        const nativeTurns = updatesToTurns(this.threadId, this.cwd, updates, false);
+        const projected = this.host.projectReplay?.(this.threadId, nativeTurns);
         this.attachClient(client, this.threadId);
-        this.historyTurns = updatesToTurns(this.threadId, this.cwd, updates, false);
-        this.liveOrigins = new Map();
+        this.historyTurns = projected?.turns ?? nativeTurns;
+        this.liveOrigins = projected?.origins ?? new Map();
+        this.historyNativeCount = nativeTurns.length;
         this.recordSessionMeta(result, false);
       }
 
@@ -335,8 +341,7 @@ export class ThreadRuntime {
             maxTurnOrdinal: 0,
           }
         : { nativeTurnCount: 0, maxTurnOrdinal: 0 };
-      const historyCompletedCount = this.historyTurns?.filter((t) => t.status === "completed").length ?? 0;
-      const persistedBefore = Math.max(historyCompletedCount, diskInfo.nativeTurnCount);
+      const persistedBefore = Math.max(this.historyNativeCount, diskInfo.nativeTurnCount);
       const nextTurnIndex = Math.max(this.historyTurns?.length ?? 0, diskInfo.nativeTurnCount, diskInfo.maxTurnOrdinal) + 1;
       const startedAtMs = Date.now();
       const clientId = req.clientUserMessageId?.trim() ? req.clientUserMessageId : undefined;
@@ -532,6 +537,7 @@ export class ThreadRuntime {
       this.host.releaseClient?.(client, this.appDataDirName);
       // close() 已结算的回合不再写入转写水位和回合终态。
       if (!finishedTurn) return;
+      if (finishedTurn.status === "completed") this.historyNativeCount++;
       const isCurrentTurn = this.currentTurn === turn;
       const hadConflict = isCurrentTurn && Boolean(this.externalWriteConflict);
       const savedBaseline = isCurrentTurn ? this.externalWriteBaseline : undefined;

@@ -901,10 +901,7 @@ export class AgyHistoryStore {
       nativeTurns = updatesToTurns(sessionId, record.cwd, updates, running || holderActive);
     }
     const nativeTurnCount = nativeTurns.length;
-    const origins: CursorOrigins = new Map();
-    let turns = this.applyKnownTurnOutcomes(sessionId, nativeTurns, origins);
-    turns = this.applyKnownToolMappings(sessionId, turns);
-    turns = this.attachKnownClientIds(turns);
+    const { turns, origins } = this.projectHistory(sessionId, nativeTurns);
     registerOrigins(turns, origins);
 
     let maxTurnOrdinal = nativeTurnCount;
@@ -920,6 +917,14 @@ export class AgyHistoryStore {
       this.cache.delete(first);
     }
     return turns;
+  }
+
+  /** 磁盘读取与新 ACP 的回放使用同一套身份、终态与工具映射，不额外请求历史。 */
+  projectHistory(sessionId: string, nativeTurns: Turn[]): { turns: Turn[]; origins: CursorOrigins } {
+    const origins: CursorOrigins = new Map();
+    let turns = this.applyKnownTurnOutcomes(sessionId, nativeTurns, origins);
+    turns = this.applyKnownToolMappings(sessionId, turns);
+    return { turns: this.attachKnownClientIds(turns), origins };
   }
 
   private attachKnownClientIds(turns: Turn[]): Turn[] {
