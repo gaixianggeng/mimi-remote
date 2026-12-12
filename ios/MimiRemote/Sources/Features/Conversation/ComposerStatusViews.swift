@@ -1243,6 +1243,7 @@ struct ComposerCardSurfaceModifier<CardShape: InsettableShape>: ViewModifier {
     var presentsInGlassContainer: Bool = false
 
     @Environment(\.themeInterfaceStyle) private var interfaceStyle
+    @Environment(\.pixelLength) private var pixelLength
 
     private var solidFillColor: Color {
         colorScheme == .light ? tokens.inputBackground : tokens.elevatedSurface
@@ -1299,11 +1300,15 @@ struct ComposerCardSurfaceModifier<CardShape: InsettableShape>: ViewModifier {
     @ViewBuilder
     private func liquidGlassSurface(_ content: Content) -> some View {
         if #available(iOS 26.0, *) {
+            let glassColors = tokens.glassChromeColors
             let glass = content
-                .glassEffect(.regular, in: shape)
+                .glassEffect(.regular.tint(glassColors?.tint), in: shape)
                 .overlay {
                     if let voiceAccentBorderColor {
                         shape.strokeBorder(voiceAccentBorderColor, lineWidth: borderWidth)
+                    } else if let glassColors {
+                        shape.strokeBorder(glassColors.border, lineWidth: pixelLength)
+                            .allowsHitTesting(false)
                     }
                 }
             // safeAreaInset 里单独的 glassEffect 采不到列表，只会铺成一块均匀灰底。
@@ -1319,13 +1324,19 @@ struct ComposerCardSurfaceModifier<CardShape: InsettableShape>: ViewModifier {
     }
 
     private func ultraThinMaterialSurface(_ content: Content) -> some View {
-        content
+        let glassColors = tokens.glassChromeColors
+        return content
+            .background {
+                if let glassColors {
+                    shape.fill(glassColors.tint)
+                }
+            }
             .background(.ultraThinMaterial, in: shape)
             .overlay {
                 shape
                     .strokeBorder(
-                        voiceAccentBorderColor ?? defaultMaterialBorderColor,
-                        lineWidth: voiceAccentBorderColor != nil ? borderWidth : 0.75
+                        voiceAccentBorderColor ?? glassColors?.border ?? defaultMaterialBorderColor,
+                        lineWidth: voiceAccentBorderColor != nil ? borderWidth : (glassColors == nil ? 0.75 : pixelLength)
                     )
             }
             .shadow(
@@ -1353,7 +1364,7 @@ extension ComposerView {
             selectedVisibleThreadGoal != nil
     }
 
-    /// 透明玻璃输入卡在常态下由系统 Liquid Glass 提供边缘高光，只在语音准备/录音/转写态叠回状态色描边。
+    /// 语音准备、录音和转写期间，用状态色替换常态玻璃描边。
     func composerActiveVoiceBorderColor(_ tokens: ThemeTokens) -> Color? {
         guard voiceInput.isRecording || voiceInput.isPreparing || isVoicePressActive || isVoiceTranscribing else {
             return nil

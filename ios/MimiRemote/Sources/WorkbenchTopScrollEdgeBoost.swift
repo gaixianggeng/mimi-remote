@@ -271,12 +271,14 @@ struct WorkbenchGlassSurfaceModifier<ChromeShape: InsettableShape>: ViewModifier
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.themeInterfaceStyle) private var interfaceStyle
+    @Environment(\.pixelLength) private var pixelLength
 
     private var increasedContrast: Bool {
         colorSchemeContrast == .increased
     }
 
     func body(content: Content) -> some View {
+        let glassColors = tokens.glassChromeColors
         if reduceTransparency || increasedContrast {
             let borderOpacity: Double = colorScheme == .light
                 ? (increasedContrast ? 0.24 : 0.14)
@@ -352,14 +354,23 @@ struct WorkbenchGlassSurfaceModifier<ChromeShape: InsettableShape>: ViewModifier
                     )
                 }
                 .glassEffect(
-                    interactive ? .regular.interactive() : .regular,
+                    .regular.tint(glassColors?.tint).interactive(interactive),
                     in: shape
                 )
+                .overlay {
+                    if let glassColors {
+                        shape.strokeBorder(glassColors.border, lineWidth: pixelLength)
+                            .allowsHitTesting(false)
+                    }
+                }
         } else {
             content
                 .background {
                     ZStack {
                         shape.fill(.ultraThinMaterial)
+                        if let glassColors {
+                            shape.fill(glassColors.tint)
+                        }
                         shape.fill(
                             WorkbenchChromeMaterial<ChromeShape>.selectionTint(
                                 tokens: tokens,
@@ -371,10 +382,10 @@ struct WorkbenchGlassSurfaceModifier<ChromeShape: InsettableShape>: ViewModifier
                 }
                 .overlay {
                     shape.strokeBorder(
-                        colorScheme == .light
+                        glassColors?.border ?? (colorScheme == .light
                             ? Color.black.opacity(0.08)
-                            : Color.white.opacity(0.16),
-                        lineWidth: 0.75
+                            : Color.white.opacity(0.16)),
+                        lineWidth: glassColors == nil ? 0.75 : pixelLength
                     )
                 }
                 .shadow(

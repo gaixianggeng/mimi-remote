@@ -359,6 +359,7 @@ struct PhoneFloatingGlassChromeModifier<ChromeShape: InsettableShape>: ViewModif
     var opaqueBorderWidth: CGFloat = 0.75
 
     @Environment(\.themeInterfaceStyle) private var interfaceStyle
+    @Environment(\.pixelLength) private var pixelLength
 
     private var defaultOpaqueBorderColor: Color {
         colorScheme == .light
@@ -373,6 +374,7 @@ struct PhoneFloatingGlassChromeModifier<ChromeShape: InsettableShape>: ViewModif
     }
 
     func body(content: Content) -> some View {
+        let glassColors = tokens.glassChromeColors
         if reduceTransparency || increasedContrast {
             let shadowOpacity: Double = increasedContrast
                 ? 0.05
@@ -411,22 +413,30 @@ struct PhoneFloatingGlassChromeModifier<ChromeShape: InsettableShape>: ViewModif
         } else if #available(iOS 26.0, *) {
             content
                 .glassEffect(
-                    interactive ? .regular.interactive() : .regular,
+                    .regular.tint(glassColors?.tint).interactive(interactive),
                     in: shape
                 )
                 .overlay {
                     if let accentBorderColor {
                         shape.strokeBorder(accentBorderColor, lineWidth: accentBorderWidth)
+                    } else if let glassColors {
+                        shape.strokeBorder(glassColors.border, lineWidth: pixelLength)
+                            .allowsHitTesting(false)
                     }
                 }
         } else {
             content
+                .background {
+                    if let glassColors {
+                        shape.fill(glassColors.tint)
+                    }
+                }
                 .background(.ultraThinMaterial, in: shape)
                 .overlay {
                     shape
                         .strokeBorder(
-                            accentBorderColor ?? defaultMaterialBorderColor,
-                            lineWidth: accentBorderColor != nil ? accentBorderWidth : 0.75
+                            accentBorderColor ?? glassColors?.border ?? defaultMaterialBorderColor,
+                            lineWidth: accentBorderColor != nil ? accentBorderWidth : (glassColors == nil ? 0.75 : pixelLength)
                         )
                 }
                 .shadow(
