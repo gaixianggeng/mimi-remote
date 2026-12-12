@@ -1182,6 +1182,39 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         )
     }
 
+    func testMiniUsageAndInputShareOneSurface() async throws {
+        let appStore = makeSnapshotAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: makeSnapshotConversationStore(appStore: appStore), logStore: LogStore()
+        )
+        let theme = makeThemeStore()
+        theme.applyDeviceDefaultFontScale(isPad: true, screenSize: CGSize(width: 744, height: 1_133))
+        let session = makeSnapshotSession(
+            id: "usage", project: AgentProject(id: "design", name: "Design", path: "/demo"),
+            title: "输入区", status: SessionStatus.completed.rawValue, preview: "",
+            rateLimit: RateLimitSummary(limitName: "Codex", primaryUsedPercent: 87, primaryResetsAt: 1_782_883_260)
+        )
+        store.sessionsByID[session.id] = session
+        store.selectedSessionID = session.id
+        store.sessionControlStateByID[session.id] = .takenOver
+        for (label, collapsed, details) in [("editing", false, false), ("collapsed", true, false), ("details", true, true)] {
+            let view = ZStack(alignment: .bottom) {
+                theme.tokens(for: .dark).conversationCanvasBackground
+                ComposerView(availableWidth: 712, initialGoalStatusExpanded: details, initialComposerCollapsed: collapsed)
+                    .padding(16)
+            }
+            .environmentObject(store)
+            .environmentObject(theme)
+            .environment(\.colorScheme, .dark)
+            .environment(\.horizontalSizeClass, .regular)
+            .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
+            try await assertStabilizedConversationSnapshot(
+                of: view, size: CGSize(width: 744, height: 252), precision: 0.995,
+                scheme: .dark, named: label, warmUpRenderer: true
+            )
+        }
+    }
+
     func testComposerStatusTrayCollapsedBlockedObserveDark() async throws {
         let themeStore = makeThemeStore()
         let goal = ThreadGoal(

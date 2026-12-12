@@ -230,10 +230,6 @@ struct ComposerView: View {
             attachmentStrip
             composerStatusRow
             nativePromptSuggestionNotice
-            // 手动收起编辑器也保留任务入口。编辑时状态与工具栏共用一个外轮廓。
-            if usesCollapsedIPadComposer {
-                composerStatusTray
-            }
             composerInputRow(tokens: tokens)
         }
         // 零尺寸键盘快捷键不能作为 VStack 的 arranged child：即使自身是 0×0，
@@ -1113,8 +1109,6 @@ struct ComposerView: View {
         Group {
             if usesIntegratedPhoneComposer {
                 phoneComposerCardBox(tokens: tokens)
-            } else if usesCollapsedIPadComposer {
-                collapsedIPadComposerCardBox(tokens: tokens)
             } else {
                 composerCardBox(tokens: tokens)
             }
@@ -1140,8 +1134,13 @@ struct ComposerView: View {
     func composerCard(tokens: ThemeTokens) -> some View {
         let shape = RoundedRectangle(cornerRadius: 26, style: .continuous)
         return VStack(alignment: .leading, spacing: composerCardSpacing) {
+            // 收起只替换输入行，状态和材质留在原来的层级，两个展开操作各自响应。
             composerStatusHeaderBox()
-            expandedComposerFields(tokens: tokens)
+            if usesCollapsedIPadComposer {
+                collapsedIPadComposerCardBox(tokens: tokens)
+            } else {
+                expandedComposerFields(tokens: tokens)
+            }
         }
         .padding(.horizontal, usesNarrowComposerLayout ? 8 : composerCardPadding)
         .padding(.vertical, ConversationMetrics.composerSpacing)

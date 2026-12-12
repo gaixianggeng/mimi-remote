@@ -696,16 +696,20 @@ extension ComposerView {
         }
     }
 
+    private func composerDisclosure(expanded: Bool) -> some View {
+        Image(systemName: expanded ? "chevron.compact.down" : "chevron.compact.up")
+            .font(themeStore.uiFont(size: 20, weight: .medium))
+            .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
+            .frame(width: ConversationMetrics.hitTarget, height: ConversationMetrics.hitTarget)
+            .contentShape(Rectangle())
+            .accessibilityHidden(true)
+    }
+
     @ViewBuilder
     var collapseComposerButton: some View {
         if canCollapseIPadComposer {
             Button(action: collapseIPadComposer) {
-                Image(systemName: "chevron.compact.down")
-                    .font(themeStore.uiFont(size: 20, weight: .medium))
-                    .foregroundStyle(themeStore.tokens(for: colorScheme).conversationSecondaryText)
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-                    .accessibilityHidden(true)
+                composerDisclosure(expanded: true)
             }
             .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
             .accessibilityLabel(L10n.text("ui.collapse_input_box"))
@@ -724,34 +728,22 @@ extension ComposerView {
         }
     }
 
-    /// iPad 收起态是独立的一行卡片，不保留 iPad 完整 Composer 的工具栏。
-    /// 附件条位于外层 `body`，因此这里仅替换输入卡本身，不会清理附件状态。
+    /// 整行均可展开。使用与展开态相同的正文起点、箭头尺寸和颜色。
     func collapsedIPadComposerCard(tokens: ThemeTokens) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 30, style: .continuous)
-
-        return Button(action: expandIPadComposer) {
-            HStack(spacing: 8) {
+        Button(action: expandIPadComposer) {
+            HStack(spacing: ConversationMetrics.composerSpacing) {
                 Text(collapsedComposerText)
                     .font(themeStore.uiFont(size: typography.bodySize))
-                    .foregroundStyle(composerState.draft.isEmpty ? tokens.tertiaryText : tokens.primaryText)
+                    .foregroundStyle(composerState.draft.isEmpty ? tokens.conversationTertiaryText : tokens.conversationPrimaryText)
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: .infinity, alignment: .leading)
-
-                Image(systemName: "chevron.up")
-                    .font(themeStore.uiFont(.caption2, weight: .bold))
-                    .foregroundStyle(tokens.tertiaryText)
-                    .accessibilityHidden(true)
+                    .padding(.leading, 8)
+                composerDisclosure(expanded: false)
             }
-            .padding(.horizontal, 12)
-            .frame(maxWidth: .infinity, minHeight: 44)
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(Rectangle())
         }
         .buttonStyle(MimiPressButtonStyle(reduceMotion: reduceMotion))
-        .padding(8)
-        .frame(maxWidth: .infinity)
-        .modifier(composerCardSurfaceModifier(shape: shape, tokens: tokens))
-        .tint(tokens.accent)
         .accessibilityLabel(L10n.text("ui.expand_input_box"))
         .accessibilityValue(collapsedComposerText)
         .accessibilityIdentifier("composer.expand")

@@ -1509,7 +1509,7 @@ extension ComposerView {
                 quotaNotice: nil,
                 usage: usageNotice,
                 goal: visibleGoal,
-                placement: usesCollapsedIPadComposer ? .standalone : .embedded,
+                placement: .embedded,
                 usesPhoneLayout: usesIntegratedPhoneComposer,
                 phoneDetailHeightLimit: usesIntegratedPhoneComposer ? phoneStatusDetailHeightLimit : nil,
                 isGoalExpanded: isGoalStatusExpanded,
@@ -1574,11 +1574,7 @@ extension ComposerView {
             } message: { notice in
                 Text(notice.takeOverConfirmationMessage)
             }
-            .transition(
-                reduceMotion || !usesCollapsedIPadComposer
-                    ? .opacity
-                    : .move(edge: .top).combined(with: .opacity)
-            )
+            .transition(.opacity)
         }
     }
 }

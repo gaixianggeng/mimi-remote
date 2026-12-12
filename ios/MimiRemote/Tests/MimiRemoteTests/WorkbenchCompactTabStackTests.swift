@@ -494,6 +494,18 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             ConnectionProfile(id: "test", displayName: "Demo", endpoint: "https://example.invalid", lastSuccessfulAt: nil)
         ])
         sessionStore.applyDebugWorkbenchUISeedIfNeeded()
+        let projectID = try XCTUnwrap(sessionStore.sessions.first?.projectID)
+        sessionStore.sessions += (0..<48).map { index in
+            makeSession(
+                id: "scroll-\(index)", projectID: projectID, title: "回到会话列表查看位置 \(index)",
+                status: SessionStatus.history.rawValue, source: "codex", preview: "列表长于一屏",
+                recencyAt: Date().addingTimeInterval(-Double(index + 1) * 180)
+            )
+        }
+        sessionStore.lastSessionLibraryIndexRefreshAt = sessionStore.sessionListNow()
+        sessionStore.settleInitialSessionLibrary(profileID: appStore.activeHostScope.profileID)
+        let theme = ThemeStore(defaults: defaults)
+        theme.applyDeviceDefaultFontScale(isPad: true, screenSize: CGSize(width: 744, height: 1_133))
         let settingsNavigation = SettingsNavigationState()
         let root = UnifiedWorkbenchShell(
             showingInspector: .constant(false),
@@ -508,7 +520,7 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         .environmentObject(conversationStore)
         .environmentObject(logStore)
         .environmentObject(SessionContextStore())
-        .environmentObject(ThemeStore(defaults: defaults))
+        .environmentObject(theme)
         .environmentObject(WorkspaceAppearanceStore(defaults: defaults))
         .environmentObject(SessionNotificationResponseAdapter())
         .environmentObject(HostStatusStore())
@@ -526,6 +538,7 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let previousKeyWindow = scene.keyWindow
         let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 744, height: 1_133)
         let host = UIHostingController(rootView: root)
         window.rootViewController = host
         window.makeKeyAndVisible()
@@ -588,10 +601,34 @@ final class WorkbenchCompactTabStackTests: XCTestCase {
             CompactWorkbenchTab.allCases.map { Optional($0.accessibilityIdentifier) }
         )
 
-        for tab in [CompactWorkbenchTab.devices, .me, .workspaces, .sessions] {
+        let probe = SessionTabMotionProbe(window: window)
+        let display = CADisplayLink(target: probe, selector: #selector(SessionTabMotionProbe.tick))
+        display.add(to: .main, forMode: .common)
+        defer { display.invalidate() }
+        var previous: CompactWorkbenchTab = .sessions
+        for tab in [CompactWorkbenchTab.devices, .sessions, .me, .sessions, .workspaces, .sessions] {
+            if tab == .sessions {
+                probe.samples.removeAll()
+                display.isPaused = false
+            } else {
+                display.isPaused = true
+            }
             let item = try XCTUnwrap(bar.items?.first { $0.accessibilityIdentifier == tab.accessibilityIdentifier })
             bar.delegate?.tabBar?(bar, didSelect: item)
             bar = try waitForSelection(tab)
+            if tab == .sessions {
+                // 覆盖实际的标签切换动画，不能只检查最终静止的画面。
+                RunLoop.main.run(until: Date().addingTimeInterval(0.55))
+                display.isPaused = true
+                let frames = probe.samples
+                XCTAssertGreaterThanOrEqual(frames.count, 2, "未采到从 \(previous) 返回会话的可见帧")
+                let minClearance = try XCTUnwrap(frames.map(\.clearance).min())
+                XCTAssertGreaterThanOrEqual(minClearance, -1, "切回会话时列表视口不能延伸到搜索框后面")
+                let first = try XCTUnwrap(frames.first)
+                XCTAssertTrue(frames.allSatisfy { abs($0.rowTop - first.rowTop) <= 1 },
+                              "从 \(previous) 返回时首行出现位移：\(frames.map(\.rowTop))")
+            }
+            previous = tab
             if tab == .me {
                 settingsNavigation.mePath = [.language]
                 let deadline = Date().addingTimeInterval(3)
@@ -1678,5 +1715,40 @@ private struct ReadOnlySubagentTabBarHost: View {
                 onClose: {}
             )
         }
+    }
+}
+
+/// 测量已呈现的视图层。选中 Tab 后控制器和 cell 都可能被替换，每帧重新寻找同一行。
+@MainActor
+private final class SessionTabMotionProbe: NSObject {
+    private let window: UIWindow
+    var samples: [(clearance: CGFloat, rowTop: CGFloat)] = []
+
+    init(window: UIWindow) {
+        self.window = window
+    }
+
+    @objc func tick() {
+        guard let target = window.layer.presentation() else { return }
+        var search: UITextField?
+        var list: UICollectionView?
+        func visit(_ view: UIView) {
+            guard !view.isHidden, view.alpha > 0.01, search == nil || list == nil else { return }
+            if let field = view as? UITextField { search = field }
+            if let collection = view as? UICollectionView, collection.bounds.height > window.bounds.height / 2 {
+                list = collection
+                return
+            }
+            for child in view.subviews { visit(child) }
+        }
+        visit(window)
+        guard let search = search?.layer.presentation(), let list,
+              let viewport = list.layer.presentation(),
+              let row = list.cellForItem(at: IndexPath(item: 0, section: 0))?.layer.presentation() else { return }
+        let bottom = search.convert(search.bounds, to: target).maxY
+        samples.append((
+            clearance: viewport.convert(viewport.bounds, to: target).minY - bottom,
+            rowTop: row.convert(row.bounds, to: target).minY
+        ))
     }
 }

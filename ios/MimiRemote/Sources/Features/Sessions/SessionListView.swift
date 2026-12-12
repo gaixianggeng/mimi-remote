@@ -196,6 +196,7 @@ struct SessionListProjectionSnapshot {
     let visibleSessions: [AgentSession]
     let projectLabels: [String: String]
     let familyPartition: SessionListFamilyPartition
+    let displayedMembership: SessionListMembership
     let lifecycleInput: SessionListLifecycleInput
     /// 仅在 `lifecycleInput` 真实发生变化时单调递增，避免 `.onChange(of:)` 逐帧整数组 `Equatable` 比对。
     let lifecycleRevision: UInt64
@@ -339,7 +340,8 @@ final class SessionListProjectionCache {
             usesWideIPadRow: usesWideIPadRow
         )
 
-        let membership = coordinatorMembership ?? SessionListMembership(sessions: visibleSessions)
+        let latestMembership = SessionListMembership(sessions: visibleSessions)
+        let membership = coordinatorMembership ?? latestMembership
         var latestByID: [SessionID: AgentSession] = [:]
         latestByID.reserveCapacity(visibleSessions.count)
         for session in visibleSessions {
@@ -359,7 +361,7 @@ final class SessionListProjectionCache {
         )
 
         let lifecycleInput = SessionListLifecycleInput(
-            membership: SessionListMembership(sessions: visibleSessions),
+            membership: latestMembership,
             // Haptic 不跟随搜索和筛选结果裁剪，否则切换筛选会把同一终态误当成新事件。
             feedbackObservations: sessionStore.sessions.map { session in
                 SessionLifecycleObservation(
@@ -384,6 +386,7 @@ final class SessionListProjectionCache {
             visibleSessions: visibleSessions,
             projectLabels: projectLabels,
             familyPartition: familyPartition,
+            displayedMembership: membership,
             lifecycleInput: lifecycleInput,
             lifecycleRevision: lifecycleRevision
         )
@@ -501,7 +504,12 @@ struct SessionListView: View {
         )
 
         let usesSingleRowHeader = usesPhoneSingleRowHeader || usesTabletHeader
-        Group {
+        VStack(spacing: 0) {
+            // 紧凑 iPad 与工作区一样让顶栏参与首帧排版。列表从搜索栏下方开始，
+            // 切回 Tab 时无需先从窗口顶端绘制，再靠滚动视图补齐顶部 inset。
+            if usesTabletHeader {
+                sessionSingleRowHeader(tokens: tokens, presentationState: presentationState)
+            }
             if presentationState == .noHostConfigured {
                 UnpairedHostEmptyStateView(
                     context: .sessions,
@@ -621,7 +629,8 @@ struct SessionListView: View {
                         latestMembership: lifecycleInput.membership
                     )
                 }
-                .animation(sessionRegroupAnimation, value: lifecycleCoordinator.membership)
+                // 首次 observe 只登记已显示的分组，不让初始布局跟着空分组到真实分组的动画移动。
+                .animation(sessionRegroupAnimation, value: projection.displayedMembership)
                 .sessionActionSheets(
                     presentation: $sessionActionPresenter.presentation,
                     appStore: sessionStore.appStore
@@ -653,7 +662,7 @@ struct SessionListView: View {
         // iPhone 常规字号合为单行三件式悬浮栏（设备 + 搜索胶囊 + 新建），与工作区页、详情页同高对齐；
         // 其余紧凑/大字号场景保留独立搜索行。iOS 26 玻璃态下外层保持透明，让滚过的会话自然折射。
         .safeAreaInset(edge: .top, spacing: 0) {
-            if usesSingleRowHeader {
+            if usesPhoneSingleRowHeader {
                 let usesLiquidGlassInset = WorkbenchGlassChromeStyle.resolve(
                     interfaceStyle: interfaceStyle,
                     reduceTransparency: reduceTransparency,
@@ -665,7 +674,7 @@ struct SessionListView: View {
                     presentationState: presentationState
                 )
                 .background(usesLiquidGlassInset ? Color.clear : tokens.workbenchCanvasBackground)
-            } else if showsSessionChrome && !showsToolbarSearchField {
+            } else if showsSessionChrome && !usesTabletHeader && !showsToolbarSearchField {
                 let usesLiquidGlassInset = WorkbenchGlassChromeStyle.resolve(
                     interfaceStyle: interfaceStyle,
                     reduceTransparency: reduceTransparency,
