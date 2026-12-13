@@ -82,6 +82,7 @@ export function toolItemOutputFingerprint(item: ThreadItem): string | undefined 
 
 export interface AcpToolState {
   nativeToolCallId?: string;
+  confirmedReceivers?: string[];
   toolCallId: string;
   title?: string;
   kind?: string;
@@ -218,7 +219,11 @@ export function mergeToolState(prev: AcpToolState | undefined, next: Partial<Acp
   if (!prev) {
     return { ...next };
   }
-  return {
+  // A launch can send receivers in several updates. Once terminal it cannot be
+  // reopened by a replayed delta with the same native call ID.
+  if ((prev.status === "completed" || prev.status === "failed" || prev.status === "cancelled")
+      && isAgySubagentLaunchTool(prev)) return prev;
+  const merged: AcpToolState = {
     toolCallId: next.toolCallId,
     title: next.title ?? prev.title,
     kind: next.kind ?? prev.kind,
@@ -228,6 +233,19 @@ export function mergeToolState(prev: AcpToolState | undefined, next: Partial<Acp
     rawInput: next.rawInput ?? prev.rawInput,
     rawOutput: next.rawOutput ?? prev.rawOutput,
   };
+  if (isAgySubagentLaunchTool(merged)) {
+    const prior = swarmAddChildSessionIds(prev);
+    if (merged.status === "failed" || merged.status === "cancelled") {
+      // A later failure cannot retract receivers confirmed by an earlier
+      // update. It also cannot establish new ones.
+      merged.confirmedReceivers = prior;
+    } else if (prior.length && next.rawOutput != null) {
+      const output = typeof next.rawOutput === "object" ? next.rawOutput : {};
+      const ids = new Set([...prior, ...swarmAddChildSessionIds(merged)]);
+      merged.rawOutput = { ...output, conversation_id: undefined, conversation_ids: [...ids] };
+    }
+  }
+  return merged;
 }
 
 export function acpToolToThreadItem(
@@ -239,7 +257,7 @@ export function acpToolToThreadItem(
   const normalized = normalizeAgySwarmToolState(state);
   if (isAgySubagentLaunchTool(normalized)) {
     const childIds = swarmAddChildSessionIds(normalized, senderThreadId);
-    const terminal = normalized.status === "completed" || normalized.status === "failed";
+    const terminal = normalized.status === "completed" || normalized.status === "failed" || normalized.status === "cancelled";
     // 尚无真实 conversation_id 时不写入可导航 receiver，避免留下 swarm-pending 幽灵成员。
     if (childIds.length > 0) {
       return buildSwarmCollabItem({
@@ -248,14 +266,14 @@ export function acpToolToThreadItem(
         agentsStates: Object.fromEntries(childIds.map((id) => [
           id, memberProjection(id, dispatchFacts(normalized, id, childIds.length === 1)),
         ])),
-        status: !stillRunning && !terminal
+        status: normalized.status === "cancelled" || (!stillRunning && !terminal)
           ? "interrupted"
           : normalized.status === "failed"
             ? "failed"
             : terminal
               ? "completed"
               : "inProgress",
-        prompt: strField(normalized.rawInput, "prompt", "Prompt", "task") ?? null,
+        prompt: childIds.length === 1 ? dispatchFacts(normalized, childIds[0]!, true).task ?? null : null,
         model: strField(
           (normalized.rawOutput && typeof normalized.rawOutput === "object"
             ? (normalized.rawOutput as Record<string, unknown>)
@@ -331,6 +349,34 @@ export function acpToolToThreadItem(
     success: status === "completed" ? true : status === "failed" ? false : null,
     durationMs: null,
   };
+}
+
+interface AgyPlanStep {
+  step: string;
+  status: "completed" | "inProgress" | "pending" | "unknown";
+  priority?: string;
+  rawStatus?: string;
+}
+
+// Only an explicit [] clears the current snapshot. Keep text for older clients.
+export function agyPlanSnapshot(entries: readonly AcpPlanEntry[] | undefined) {
+  if (!Array.isArray(entries)) return;
+  const agyPlan: AgyPlanStep[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry.content !== "string" || !entry.content.trim()
+      || (entry.status !== undefined && typeof entry.status !== "string")
+      || (entry.priority !== undefined && typeof entry.priority !== "string")) return;
+    const raw = entry.status?.trim();
+    const status = raw === "in_progress" ? "inProgress"
+      : raw === "pending" || raw === "completed" ? raw : "unknown";
+    const priority = entry.priority?.trim();
+    agyPlan.push({
+      step: entry.content.trim(), status,
+      ...(priority ? { priority } : {}),
+      ...(status === "unknown" && raw ? { rawStatus: raw } : {}),
+    });
+  }
+  return { type: "plan" as const, text: formatPlanMarkdown(entries), agyPlan };
 }
 
 export function formatPlanMarkdown(entries: readonly AcpPlanEntry[]): string {

@@ -670,7 +670,7 @@ struct CodexAppServerEventProjector {
         self.sequenceClock = sequenceClock
     }
 
-    mutating func project(_ notification: CodexAppServerNotification) -> AgentEvent? {
+    mutating func project(_ notification: CodexAppServerNotification, runtimeProvider: String? = nil) -> AgentEvent? {
         let params = notification.params?.objectValue ?? [:]
         let metadata = makeMetadata(from: params)
 
@@ -763,6 +763,11 @@ struct CodexAppServerEventProjector {
                 ?? startedProcessItemEvent(params: params, metadata: metadata)
                 ?? itemContextEvent(params: params, metadata: metadata)
         case "item/completed":
+            if runtimeProvider == "agy", CodexSubagentItemProjection.validID(metadata.turnID) != nil,
+               let item = params["item"]?.objectValue, let plan = TurnPlanSnapshot.agyItem(item) {
+                return systemNoticeEvent(text: plan.plainText, itemID: "turn-plan", kind: .plan,
+                                         metadata: metadata, turnPlan: plan)
+            }
             let event = completedUserMessageEvent(params: params, metadata: metadata)
                 ?? completedAgentMessageEvent(params: params, metadata: metadata)
                 ?? completedImageItemEvent(params: params, metadata: metadata)

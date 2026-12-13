@@ -1445,6 +1445,7 @@ extension CodexAppServerSessionRuntime {
                 rows = snapshots + rows.filter { !seen.contains($0.id) }
             }
             let plan = progress.flatMap(ClaudeProgressProjection.plan)
+                ?? agyHistoryPlan(items.lazy.compactMap(\.objectValue))
             guard !rows.isEmpty || plan != nil else { continue }
             for position in rows.indices {
                 rows[position].historyPosition = MemberHistoryPosition(page: 0, turn: index, offset: 0)

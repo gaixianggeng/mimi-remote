@@ -231,7 +231,7 @@ extension SessionStore {
             historyItemEnrichmentBySessionID[sessionID] = state
             return
         }
-        if !page.subagents.isEmpty, state.hostScope == appStore.activeHostScope {
+        if !page.subagents.isEmpty || page.plan != nil, state.hostScope == appStore.activeHostScope {
             let position = MemberHistoryPosition(
                 page: work.historyPageOrdinal, turn: work.continuation.turnIndex, offset: work.continuation.itemOffset
             )
@@ -242,7 +242,8 @@ extension SessionStore {
             }
             var delta = SessionContextSnapshot(sessionID: sessionID, threadID: sessionID, subagents: members)
             delta.progressChanges = [
-                TurnProgressUpdate(turnID: work.continuation.turnID, members: members, isHistory: true)
+                TurnProgressUpdate(turnID: work.continuation.turnID, plan: page.plan, members: members,
+                                   isHistory: true, isSupplementalPlan: true)
             ]
             contextStore.upsert(delta, fallbackSessionID: sessionID)
         }
