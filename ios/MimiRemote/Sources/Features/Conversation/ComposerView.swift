@@ -271,12 +271,13 @@ struct ComposerView: View {
             PendingUserInputSheet(
                 presentation: presentation,
                 isSubmitting: sessionStore.isUserInputResponsePending(presentation.request),
-                draft: pendingUserInputDraftBinding,
+                draft: pendingUserInputDraftBinding(for: presentation.request),
                 onSubmit: { answers in
                     sessionStore.respondToUserInput(presentation.request, answers: answers)
                 }
             )
             .environmentObject(themeStore)
+            .environmentObject(sessionStore.contextStore)
         }
         .sheet(item: $editingQueuedTurn) { draft in
             QueuedTurnEditorSheet(draft: draft) { payload in
@@ -411,6 +412,12 @@ struct ComposerView: View {
         }
         .onChange(of: pendingUserInputSelectionIdentity) { previous, current in
             synchronizePendingUserInputPresentation(previous: previous, current: current)
+        }
+        .onReceive(sessionStore.memberQuestionPresentations) { id in
+            guard isPhoneDetailActive, !sessionStore.isSelectedSessionObserving,
+                  let request = sessionStore.selectedSession?.pendingUserInput,
+                  request.sourceMemberID != nil, PendingUserInputPresentation.id(for: request) == id else { return }
+            presentPendingUserInputSheet(request)
         }
     }
 

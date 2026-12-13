@@ -101,6 +101,8 @@ private struct RelatedSessionContent: View {
     }
 
     private var title: String {
+        if !priorRun, let label = contextStore.memberNames(parent: parentSessionID)[relation.id],
+           label != relation.displayName { return label }
         let nickname = relation.nickname?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let nickname, !nickname.isEmpty {
             return nickname
@@ -254,6 +256,12 @@ private struct RelatedSessionContent: View {
             if !isLoading && !didFailToLoad && !priorRun && !relation.harnessMember && ancestors.isEmpty && !relation.id.isEmpty {
                 SubagentApprovalCards(parent: parentSessionID, child: relation.id, contextStore: contextStore)
                     .padding(.horizontal, 12)
+                if (relation.liveInputCount ?? 0) > 0 && sessionStore.selectedSession?.pendingUserInput == nil {
+                    Text(L10n.text("ui.turn_progress_question_desktop"))
+                        .font(.caption)
+                        .foregroundStyle(tokens.secondaryText)
+                        .padding(.horizontal, 12)
+                }
             }
 
             Label(

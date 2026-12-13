@@ -361,6 +361,7 @@ final class SessionStore: ObservableObject {
     var composerPermissionSelectionCache = ComposerPermissionSelectionCache()
     // 外部追加草稿后通知 Composer。用订阅而不是 @Published：被遮住的输入框也能收到，且不刷新整个工作台。
     let composerDraftAppends = PassthroughSubject<ComposerDraftAppendEvent, Never>()
+    let memberQuestionPresentations = PassthroughSubject<String, Never>()
     @Published var nativePromptSuggestionState = NativePromptSuggestionState()
 
     func storeCompletedFileUpload(_ attachment: UploadedFileAttachment, for scope: ComposerDraftScopeKey) {

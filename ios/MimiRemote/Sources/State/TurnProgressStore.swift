@@ -114,6 +114,36 @@ struct TurnProgressLayout: Equatable {
     var latestLiveTurn: TurnID?
 }
 
+// A request menu contains only a subset of members. Number duplicate names
+// once in the parent directory, never by menu position or by ticket order.
+@MainActor
+@Observable
+final class MemberDirectoryNames {
+    private(set) var labels: [SessionID: String] = [:]
+
+    func update(_ rows: [SessionContextSubagent]) {
+        let next = Self.makeLabels(rows)
+        if labels != next { labels = next }
+    }
+
+    static func makeLabels(_ rows: [SessionContextSubagent]) -> [SessionID: String] {
+        let names = rows.map(\.displayName)
+        var taken = Set<String>()
+        var repeated = Set<String>()
+        for name in names where !taken.insert(name).inserted { repeated.insert(name) }
+        var result: [SessionID: String] = [:]
+        for (offset, row) in rows.enumerated() {
+            let name = names[offset]
+            var label = name
+            if repeated.contains(name) {
+                repeat { label += " #\(offset + 1)" } while !taken.insert(label).inserted
+            }
+            result[row.id] = label
+        }
+        return result
+    }
+}
+
 struct TurnProgressContent: Equatable {
     struct Member: Identifiable, Equatable {
         var relation: SessionContextSubagent
@@ -181,6 +211,12 @@ struct TurnProgressContent: Equatable {
 /// member changes. Tickets and private question data stay in the live runtime.
 @MainActor
 final class TurnProgressSlot: ObservableObject {
+    let directory: MemberDirectoryNames
+
+    init(directory: MemberDirectoryNames? = nil) {
+        self.directory = directory ?? MemberDirectoryNames()
+    }
+
     @Published private(set) var content = TurnProgressContent()
     var expansionOverride: Bool?
     private var memberIndex: [SessionID: Int] = [:]
@@ -331,6 +367,15 @@ final class TurnProgressSlot: ObservableObject {
 @MainActor
 @Observable
 final class TurnProgressStore {
+    @ObservationIgnored private var directories: [ScopedSessionID: MemberDirectoryNames] = [:]
+
+    func directory(for scope: ScopedSessionID) -> MemberDirectoryNames {
+        if let directory = directories[scope] { return directory }
+        let directory = MemberDirectoryNames()
+        directories[scope] = directory
+        return directory
+    }
+
     private var layouts: [ScopedSessionID: TurnProgressLayout] = [:]
     @ObservationIgnored private var slots: [ScopedSessionID: [TurnID: TurnProgressSlot]] = [:]
     @ObservationIgnored private var owners: [ScopedSessionID: [SessionID: Owner]] = [:]
@@ -374,6 +419,7 @@ final class TurnProgressStore {
     }
 
     func remove(scope: ScopedSessionID) {
+        directories.removeValue(forKey: scope)?.update([])
         latestSequence[scope] = nil
         slots[scope] = nil
         owners[scope] = nil
@@ -382,6 +428,9 @@ final class TurnProgressStore {
     }
 
     func remove(profileID: String) {
+        for key in Array(directories.keys) where key.profileID == profileID {
+            directories.removeValue(forKey: key)?.update([])
+        }
         latestSequence = latestSequence.filter { $0.key.profileID != profileID }
         slots = slots.filter { $0.key.profileID != profileID }
         owners = owners.filter { $0.key.profileID != profileID }
@@ -414,7 +463,7 @@ final class TurnProgressStore {
                 if layouts[scope]?.latestLiveTurn == turn { layouts[scope]?.latestLiveTurn = nil }
                 continue
             }
-            let slot = slots[scope]?[turn] ?? TurnProgressSlot()
+            let slot = slots[scope]?[turn] ?? TurnProgressSlot(directory: directory(for: scope))
             let wasEmpty = slot.content.isEmpty
             // Native Harness interactions are scoped to the root channel. No child RPC owners.
             for member in change.members where !change.harnessReplacement && member.parentThreadID == scope.sessionID && member.id != scope.sessionID {
