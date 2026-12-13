@@ -705,6 +705,36 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(limit(180), 180 - expanded - neighbor)
     }
 
+    func testPhoneWorkspaceSectionHeadersAlignWithFirstVisibleRowContent() {
+        let density = SessionIndexRowDensity.compact
+        let all = WorkspaceSessionRowMetrics.sectionHeaderInsets(
+            rowDensity: density, showsRuntime: true, isPhone: true, isFirst: false
+        )
+        let iconLeading = density.horizontalPadding + (density.stateGutterWidth - SessionIndexRowDensity.runtimeIconSize) / 2
+        XCTAssertEqual(all.leading, iconLeading)
+        XCTAssertLessThan(all.top, WorkspaceSessionRowMetrics.sectionBoundarySpacing)
+        XCTAssertLessThan(all.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
+        XCTAssertGreaterThan(all.top, all.bottom)
+
+        let filtered = WorkspaceSessionRowMetrics.sectionHeaderInsets(
+            rowDensity: density, showsRuntime: false, isPhone: true, isFirst: true
+        )
+        XCTAssertEqual(filtered.leading, density.horizontalPadding)
+        XCTAssertEqual(filtered.top, 0)
+        XCTAssertEqual(filtered.bottom, all.bottom)
+    }
+
+    func testTabletWorkspaceSectionHeadersKeepTitleAlignmentEvenInSplitView() {
+        for density in [SessionIndexRowDensity.compact, .table] {
+            let insets = WorkspaceSessionRowMetrics.sectionHeaderInsets(
+                rowDensity: density, showsRuntime: true, isPhone: false, isFirst: false
+            )
+            XCTAssertEqual(insets.leading, density.titleInset(showsRuntime: true))
+            XCTAssertEqual(insets.top, WorkspaceSessionRowMetrics.sectionBoundarySpacing)
+            XCTAssertEqual(insets.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
+        }
+    }
+
     func testWorkspaceDetailUsesCompactContainerWidthUntilPageReportsItsOwnWidth() {
         func density(_ width: CGFloat, measured: Bool? = nil, type: DynamicTypeSize = .large) -> SessionIndexRowDensity {
             WorkspaceDetailRowDensityPolicy.resolved(
