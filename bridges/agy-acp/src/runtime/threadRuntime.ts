@@ -393,7 +393,7 @@ export class ThreadRuntime {
         status: { type: "active", activeFlags: [] },
       });
       turn.begin(req.clientUserMessageId, req.input);
-      if (roster?.members.length) turn.registerKnownChildren(roster.members);
+      if (roster?.members.length) turn.seedKnownChildren(roster.members);
       this.updatedAt = Math.floor(Date.now() / 1000);
       this.host.onTurnPersisted?.(this.threadId, {
         ...(preview ? { preview } : {}),
@@ -849,7 +849,7 @@ export class ThreadRuntime {
       if (signal.aborted || this.currentTurn !== boundTurn || boundTurn.finished || boundTurn.explicitlyInterrupted) {
         return { outcome: { outcome: "cancelled" } };
       }
-      boundTurn.registerKnownChildren(roster.members);
+      boundTurn.registerKnownChildren(roster.members, "refresh");
       childCall = parseAgyChildToolCallId(approvalId, boundTurn.knownSwarmChildIds(), this.threadId);
     }
     const requestKey = `${approvalId || "approval"}:${++this.approvalRequestSeq}`;
@@ -1182,7 +1182,7 @@ export class ThreadRuntime {
     while (!signal.aborted && !turn.explicitlyInterrupted && !this.externalWriteConflict && !turn.finished) {
       const roster = await this.readRoster();
       if (turn.finished || signal.aborted || turn.explicitlyInterrupted || this.externalWriteConflict) return;
-      turn.registerKnownChildren(roster.members);
+      turn.registerKnownChildren(roster.members, "refresh");
       if (!turn.hasBackgroundWork()) return;
       if (client.isClosed) {
         turn.endTracking("processExit");

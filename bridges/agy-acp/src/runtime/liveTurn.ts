@@ -92,12 +92,18 @@ export class LiveTurn {
     this.publishSwarmRoster();
   }
 
-  registerKnownChildren(members: readonly AgySwarmMember[]): void {
+  registerKnownChildren(members: readonly AgySwarmMember[], mode: "attach" | "refresh" = "attach"): void {
     if (this.finished) return;
-    if (members.some((row) => !this.swarm.ids.has(row.conversationId))) this.awaitingRoster = false;
-    this.swarm.applyRoster(members);
+    const launch = this.awaitingRoster && members.some(row => !this.swarm.ids.has(row.conversationId));
+    if (launch) this.awaitingRoster = false;
+    this.swarm.learnReceivers(members);
     this.flushPrefixedTools();
+    this.swarm.applyRoster(members, launch ? "launch" : mode);
     this.publishSwarmRoster();
+  }
+
+  seedKnownChildren(members: readonly AgySwarmMember[]): void {
+    this.swarm.seedRoster(members);
   }
 
   hasBackgroundWork(): boolean {
@@ -352,7 +358,7 @@ export class LiveTurn {
           return;
         }
         this.closeOpenText();
-        const terminal = merged.status === "completed" || merged.status === "failed";
+        const terminal = merged.status === "completed" || merged.status === "failed" || merged.status === "cancelled";
         if (!terminal && isAgySubagentLaunchTool(merged)) this.pendingLaunches.add(rawToolCallId);
         if (terminal) this.pendingLaunches.delete(rawToolCallId);
         const item = acpToolToThreadItem(merged, this.cwd, !terminal, this.threadId);

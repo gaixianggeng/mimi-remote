@@ -82,6 +82,7 @@ export function toolItemOutputFingerprint(item: ThreadItem): string | undefined 
 
 export interface AcpToolState {
   nativeToolCallId?: string;
+  confirmedReceivers?: string[];
   toolCallId: string;
   title?: string;
   kind?: string;
@@ -220,7 +221,8 @@ export function mergeToolState(prev: AcpToolState | undefined, next: Partial<Acp
   }
   // A launch can send receivers in several updates. Once terminal it cannot be
   // reopened by a replayed delta with the same native call ID.
-  if ((prev.status === "completed" || prev.status === "failed") && isAgySubagentLaunchTool(prev)) return prev;
+  if ((prev.status === "completed" || prev.status === "failed" || prev.status === "cancelled")
+      && isAgySubagentLaunchTool(prev)) return prev;
   const merged: AcpToolState = {
     toolCallId: next.toolCallId,
     title: next.title ?? prev.title,
@@ -231,9 +233,13 @@ export function mergeToolState(prev: AcpToolState | undefined, next: Partial<Acp
     rawInput: next.rawInput ?? prev.rawInput,
     rawOutput: next.rawOutput ?? prev.rawOutput,
   };
-  if (next.rawOutput != null && isAgySubagentLaunchTool(merged)) {
+  if (isAgySubagentLaunchTool(merged)) {
     const prior = swarmAddChildSessionIds(prev);
-    if (prior.length && merged.status !== "failed") {
+    if (merged.status === "failed" || merged.status === "cancelled") {
+      // A later failure cannot retract receivers confirmed by an earlier
+      // update. It also cannot establish new ones.
+      merged.confirmedReceivers = prior;
+    } else if (prior.length && next.rawOutput != null) {
       const output = typeof next.rawOutput === "object" ? next.rawOutput : {};
       const ids = new Set([...prior, ...swarmAddChildSessionIds(merged)]);
       merged.rawOutput = { ...output, conversation_id: undefined, conversation_ids: [...ids] };
@@ -251,7 +257,7 @@ export function acpToolToThreadItem(
   const normalized = normalizeAgySwarmToolState(state);
   if (isAgySubagentLaunchTool(normalized)) {
     const childIds = swarmAddChildSessionIds(normalized, senderThreadId);
-    const terminal = normalized.status === "completed" || normalized.status === "failed";
+    const terminal = normalized.status === "completed" || normalized.status === "failed" || normalized.status === "cancelled";
     // 尚无真实 conversation_id 时不写入可导航 receiver，避免留下 swarm-pending 幽灵成员。
     if (childIds.length > 0) {
       return buildSwarmCollabItem({
@@ -260,7 +266,7 @@ export function acpToolToThreadItem(
         agentsStates: Object.fromEntries(childIds.map((id) => [
           id, memberProjection(id, dispatchFacts(normalized, id, childIds.length === 1)),
         ])),
-        status: !stillRunning && !terminal
+        status: normalized.status === "cancelled" || (!stillRunning && !terminal)
           ? "interrupted"
           : normalized.status === "failed"
             ? "failed"

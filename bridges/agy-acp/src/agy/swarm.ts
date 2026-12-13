@@ -243,7 +243,10 @@ export function normalizeAgySwarmToolState(state: AcpToolState): AcpToolState {
 
 // 只有上游确认的目标才可作为 receiver。请求中的 tasks 只是分工说明。
 export function swarmAddChildSessionIds(state: AcpToolState, sender?: string): string[] {
-  if (!isAgySubagentLaunchTool(state) || state.status === "failed") return [];
+  if (!isAgySubagentLaunchTool(state)) return [];
+  if (state.status === "failed" || state.status === "cancelled") {
+    return state.confirmedReceivers?.filter(id => id !== sender && NATIVE_ID.test(id)) ?? [];
+  }
   const output = state.rawOutput;
   if (!isRecord(output)) return [];
   const ids = new Set<string>();

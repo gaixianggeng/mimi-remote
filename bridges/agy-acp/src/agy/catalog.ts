@@ -18,7 +18,7 @@ import { updatesToTurns } from "./history.ts";
 import { cursorOrigin, registerOrigins, type CursorOrigins } from "./cursorOrigins.ts";
 import { parseTurnOrdinal, type AgyOverlay, type PersistedToolMapping, type TurnAttemptRecord, type TurnOutcomeRecord } from "./overlay.ts";
 import { readAgySwarmRoster, type AgySwarmMember, type SwarmSnapshot } from "./swarm.ts";
-import { refreshHistoryRoster, remapSwarmReferences } from "./swarmTracker.ts";
+import { refreshHistoryRosters, remapSwarmReferences, restoreInterruptedMembers } from "./swarmTracker.ts";
 import { agyPlanSnapshot, toolItemFingerprint, toolItemOutputFingerprint } from "./tools.ts";
 import {
   areNativeToolsProvablySerial,
@@ -920,11 +920,8 @@ export class AgyHistoryStore {
 
     let nativeTurns: Turn[];
     const previous = sameHistory && membership === cached.membership ? cached.swarmHistory : undefined;
-    const last = previous?.at(-1);
-    if (previous && last) {
-      const updated = { ...last, items: refreshHistoryRoster(sessionId, last.id, last.items, members, unavailable) };
-      copyNativeTranscriptTurnMeta(last, updated);
-      nativeTurns = [...previous.slice(0, -1), updated];
+    if (previous?.length) {
+      nativeTurns = refreshHistoryRosters(sessionId, previous, members, unavailable, copyNativeTranscriptTurnMeta);
     } else if (disk?.transcriptPath && this.backend.loadTranscriptTurns) {
       nativeTurns = await this.backend.loadTranscriptTurns(sessionId, record.cwd, disk.transcriptPath, running, holderActive, members);
     } else {
@@ -1234,6 +1231,7 @@ function mergeSameIdVisibleItem(
   nativeItem: Turn["items"][number],
   synthItem: Turn["items"][number],
 ): Turn["items"][number] {
+  if (nativeItem.type === "collabAgentToolCall") return restoreInterruptedMembers(nativeItem, synthItem);
   if (nativeItem.type === "agentMessage" && synthItem.type === "agentMessage") {
     const fuller = preferFullerStreamedText(nativeItem.text, synthItem.text);
     if (fuller !== undefined) {

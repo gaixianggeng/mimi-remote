@@ -100,6 +100,24 @@ test("a confirmed timeout or exit survives finalization", () => {
   }
 });
 
+test("partial receivers survive failed and cancelled launches without exposing child commands on reload", () => {
+  for (const status of ["failed", "cancelled"]) {
+    const turn = live();
+    const events = [launch, { sessionUpdate: "tool_call", toolCallId: "alpha:check", kind: "execute",
+      status: "completed", title: "Check", rawInput: { CommandLine: "private child command" } },
+      { ...result, status, rawOutput: { conversation_id: "not-confirmed" } }] as const;
+    for (const event of events) turn.onUpdate(event);
+    const done = turn.finish({ stopReason: "end_turn" }).turn;
+    const [cold] = updatesToTurns("root", "/workspace", events);
+    for (const replay of [done, cold!]) {
+      expect(projection(replay)[0]?.receiverThreadIds).toEqual(["alpha"]);
+      expect(projection(replay)[1]?.agentsStates.alpha).toMatchObject({ memberStatus: "unknown", activity: "Check" });
+      expect(JSON.stringify(replay)).not.toContain("private child command");
+      expect(JSON.stringify(replay)).not.toContain("not-confirmed");
+    }
+  }
+});
+
 test("overlapping transcript results with no call ID cannot identify members by FIFO", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "ordinary-"));
   const file = path.join(dir, "example.jsonl");

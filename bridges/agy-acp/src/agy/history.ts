@@ -1,4 +1,4 @@
-import { projectSwarmHistory } from "./swarmTracker.ts";
+import { projectSwarmHistory, refreshHistoryRosters } from "./swarmTracker.ts";
 import type { AgySwarmMember } from "./swarm.ts";
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
@@ -205,7 +205,7 @@ export function updatesToTurns(
 
   const lastTurn = turns[turns.length - 1];
   const known = new Set(members.map((row) => row.conversationId));
-  return turns.map((draft) => {
+  const projected = turns.map((draft): Turn => {
     const isActiveTurn = running && draft === lastTurn;
     const finalizedItems = draft.items.map((item) => {
       const state = draft.toolStates.get(item.id);
@@ -216,8 +216,7 @@ export function updatesToTurns(
     return {
       id: draft.id,
       rootTurnId: null,
-      items: projectSwarmHistory(sessionId, draft.id, finalizedItems, draft.toolStates, known,
-        draft === lastTurn ? members : [], isActiveTurn),
+      items: projectSwarmHistory(sessionId, draft.id, finalizedItems, draft.toolStates, known, isActiveTurn),
       itemsView: "full",
       status,
       error: null,
@@ -226,6 +225,7 @@ export function updatesToTurns(
       durationMs: null,
     };
   });
+  return refreshHistoryRosters(sessionId, projected, members);
 }
 
 export function summarizeTurn(turn: Turn): Turn {

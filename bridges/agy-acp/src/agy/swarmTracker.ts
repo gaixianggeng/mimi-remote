@@ -1,4 +1,5 @@
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
+import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { AcpToolState } from "./tools.ts";
 import {
   buildSwarmCollabItem,
@@ -23,10 +24,19 @@ interface Member {
   lastTool?: Activity;
   launchOrder?: number;
   ordinary?: boolean;
+  baseline?: AgySwarmMember;
+  reused?: boolean;
+  confirmed?: boolean;
 }
 
 function terminal(status: MemberStatus): boolean {
   return status === "completed" || status === "failed" || status === "cancelled" || status === "stopped";
+}
+
+function matchesAssignment(facts: MemberFacts, row: AgySwarmMember, reused: boolean): boolean {
+  if (!facts.dispatchItemId) return true;
+  if (facts.task && row.task) return facts.task === row.task;
+  return !reused;
 }
 
 export type TrackingEnd = "interrupt" | "timeout" | "processExit" | "rosterUnavailable" | "failure";
@@ -37,7 +47,8 @@ export class SwarmTracker {
   private readonly members = new Map<string, Member>();
   private readonly endedTools = new Set<string>();
   private readonly launches = new Map<string, number>();
-  private readonly rosterIDs = new Set<string>();
+  private readonly directory = new Map<string, AgySwarmMember>();
+  private readonly boardSources = new Map<string, { sender: string; dispatch?: string }>();
   private readonly waits = new Set<string>();
   private dirty = false;
 
@@ -47,11 +58,29 @@ export class SwarmTracker {
     return this.known;
   }
 
+  // A session directory authorizes demultiplexing. Its presence alone does
+  // not mean an old worker has joined this turn or is still doing work.
+  seedRoster(rows: readonly AgySwarmMember[]): void {
+    for (const row of rows) {
+      if (row.conversationId === this.root) continue;
+      this.known.add(row.conversationId);
+      this.directory.set(row.conversationId, { ...row });
+    }
+  }
+
+  learnReceivers(rows: readonly AgySwarmMember[]): void {
+    for (const row of rows) {
+      if (row.conversationId !== this.root) this.known.add(row.conversationId);
+    }
+  }
+
   private member(id: string): Member {
     let entry = this.members.get(id);
     if (!entry) {
+      const baseline = this.directory.get(id);
       entry = {
-        facts: { memberStatus: "unknown", statusSource: "roster" },
+        facts: { memberStatus: "unknown", statusSource: "roster", role: baseline?.role, nickname: this.label(id) },
+        baseline,
         approvals: new Set(),
         activeTools: new Map(),
       };
@@ -63,7 +92,8 @@ export class SwarmTracker {
   }
 
   label(id: string): string | undefined {
-    return this.members.get(id)?.facts.nickname;
+    const name = this.directory.get(id)?.name;
+    return this.members.get(id)?.facts.nickname ?? (name && !name.startsWith("@") ? "@" + name : name);
   }
 
   restore(item: Extract<ThreadItem, { type: "collabAgentToolCall" }>): void {
@@ -76,20 +106,36 @@ export class SwarmTracker {
     }
   }
 
-  applyRoster(members: readonly AgySwarmMember[]): void {
+  applyRoster(members: readonly AgySwarmMember[], discovery: "attach" | "refresh" | "launch" = "attach"): void {
     for (const row of members) {
       if (row.conversationId === this.root) continue;
-      const entry = this.member(row.conversationId);
-      this.rosterIDs.add(row.conversationId);
+      const id = row.conversationId;
+      const prior = this.directory.get(id);
+      if (!this.members.has(id) && (prior || discovery === "refresh" || (discovery === "attach" && terminal(row.memberStatus)))) {
+        this.known.add(id);
+        this.directory.set(id, { ...row });
+        continue;
+      }
+      const entry = this.member(id);
+      this.directory.set(id, { ...row });
+      const baseline = entry.baseline;
+      const facts = entry.facts;
+      entry.confirmed = false;
+      if (!matchesAssignment(facts, row, entry.reused === true)) continue;
+      if (baseline) {
+        if (baseline.memberStatus === row.memberStatus && (!row.task || row.task === baseline.task)
+          && (!row.result || row.result === baseline.result)) continue;
+        if (row.memberStatus === "unknown") continue;
+      }
+      entry.confirmed = row.memberStatus !== "unknown";
       if (entry.ordinary) {
         entry.ordinary = false;
         this.dirty = true;
       }
-      const facts = entry.facts;
       const nickname = row.name.startsWith("@") ? row.name : "@" + row.name;
       const role = row.role ?? facts.role;
-      const task = row.task ?? facts.task;
-      const result = facts.resultSourceItemId ? facts.result : row.result ?? facts.result;
+      const task = row.task && row.task !== baseline?.task ? row.task : facts.task;
+      const result = !facts.resultSourceItemId && row.result && row.result !== baseline?.result ? row.result : facts.result;
       if (nickname !== facts.nickname || role !== facts.role || task !== facts.task || result !== facts.result) {
         Object.assign(facts, { nickname, role, task, result });
         this.dirty = true;
@@ -116,7 +162,7 @@ export class SwarmTracker {
     if (identity?.mcp) return;
     if (identity?.tool === "swarm_wait") {
       const previous = this.waits.size;
-      if (state.status === "completed" || state.status === "failed") this.waits.delete(state.toolCallId);
+      if (state.status === "completed" || state.status === "failed" || state.status === "cancelled") this.waits.delete(state.toolCallId);
       else this.waits.add(state.toolCallId);
       this.dirty ||= previous !== this.waits.size;
     }
@@ -132,12 +178,20 @@ export class SwarmTracker {
           continue;
         }
         entry.launchOrder = order;
-        entry.ordinary = !identity && !this.rosterIDs.has(id);
         const dispatch = dispatchFacts(state, id, ids.length === 1);
-        if (entry.facts.dispatchItemId && entry.facts.dispatchItemId !== state.toolCallId) {
+        if (entry.facts.dispatchItemId !== state.toolCallId) {
+          entry.ordinary = !identity;
+          entry.baseline = this.directory.get(id);
+          entry.reused = !!entry.baseline || !!entry.facts.dispatchItemId;
+          entry.confirmed = false;
+        }
+        if (entry.facts.dispatchItemId !== state.toolCallId &&
+            (entry.facts.dispatchItemId || entry.facts.statusSource === "roster")) {
           // A second invoke can overlap the previous operation. Only its own
           // terminal tool event (or confirmed roster end) releases that work.
           entry.lastTool = undefined;
+          dispatch.nickname ??= entry.facts.nickname;
+          dispatch.role ??= entry.facts.role;
           entry.facts = dispatch;
           this.dirty = true;
         } else {
@@ -162,13 +216,26 @@ export class SwarmTracker {
     // 仅采用结构化结果和精确的发送者 ID。普通文本、@提及、同名成员都不建立关联。
     const output = state.rawOutput;
     if (!isRecord(output) || !Array.isArray(output.messages)) return;
+    const seen = new Set<string>();
+    const ambiguous = new Set<string>();
+    for (const message of output.messages) {
+      if (!isRecord(message) || typeof message.id !== "string" || !message.id) continue;
+      if (seen.has(message.id)) ambiguous.add(message.id);
+      seen.add(message.id);
+    }
     for (const message of output.messages) {
       if (!isRecord(message) || typeof message.sender_conversation_id !== "string") continue;
       const id = message.sender_conversation_id;
       const result = preview(message.result, 512);
       if (!result || !this.known.has(id)) continue;
+      const messageID = typeof message.id === "string" ? message.id : "";
+      if (!messageID || ambiguous.has(messageID)) continue;
+      const dispatch = this.members.get(id)?.facts.dispatchItemId;
+      const source = this.boardSources.get(messageID);
+      if (source && (source.sender !== id || source.dispatch !== dispatch)) continue;
+      if (!source) this.boardSources.set(messageID, { sender: id, dispatch });
       const facts = this.member(id).facts;
-      const selected = typeof message.id === "string" && message.id.length > 0 && message.id === output.selected_message_id;
+      const selected = messageID === output.selected_message_id;
       if (facts.selected && !selected) continue;
       if (facts.result === result && facts.resultSourceItemId === state.toolCallId && !!facts.selected === selected) continue;
       this.dirty = true;
@@ -190,7 +257,8 @@ export class SwarmTracker {
     };
     if (existing?.title === activity.title && existing.status === activity.status) return true;
     this.dirty = true;
-    if (activity.status === "completed" || activity.status === "failed" || activity.status === "cancelled") {
+    if (activity.status === "completed" || activity.status === "failed" || activity.status === "cancelled"
+        || activity.status === "unknown") {
       entry.activeTools.delete(rawId);
       this.endedTools.add(rawId);
       entry.lastTool = activity;
@@ -226,7 +294,8 @@ export class SwarmTracker {
   needsRosterConfirmation(members: readonly AgySwarmMember[]): boolean {
     const confirmed = new Set(members.filter((m) => m.memberStatus !== "unknown").map((m) => m.conversationId));
     for (const [id, entry] of this.members) {
-      if (entry.ordinary || entry.approvals.size || entry.activeTools.size || confirmed.has(id)) continue;
+      if (entry.ordinary || entry.approvals.size || entry.activeTools.size) continue;
+      if (confirmed.has(id) && entry.confirmed) continue;
       if (entry.facts.memberStatus === "running" || entry.facts.memberStatus === "dispatched") return true;
     }
     return false;
@@ -236,10 +305,11 @@ export class SwarmTracker {
     if (!confirmedIds || cold) this.waits.clear();
     for (const [id, entry] of this.members) {
       const facts = entry.facts;
-      if (confirmedIds?.has(id)) continue;
+      if (confirmedIds?.has(id) && entry.confirmed) continue;
       if (!cold && confirmedIds && (entry.approvals.size || entry.activeTools.size)) continue;
       this.dirty ||= entry.approvals.size > 0 || entry.activeTools.size > 0;
       entry.approvals.clear();
+      if (cold && entry.activeTools.size) entry.lastTool = entry.activeTools.values().next().value;
       entry.activeTools.clear();
       if (terminal(facts.memberStatus) || facts.memberStatus === "parked") continue;
       this.dirty = true;
@@ -272,10 +342,10 @@ export class SwarmTracker {
 }
 
 // ACP session/load 与 transcript 先确定 receiver，再用原生调用 ID 分流。
-// 只有最新回合可以读取当前花名册，不能用它覆盖旧回合的终态。
+// 先还原有本轮证据的活动，再按各成员的最后归属轮次补名单。
 export function projectSwarmHistory(
   root: string, turnId: string, items: ThreadItem[], tools: ReadonlyMap<string, AcpToolState>,
-  known: Set<string>, rows: readonly AgySwarmMember[], active: boolean,
+  known: Set<string>, active: boolean,
 ): ThreadItem[] {
   for (const item of items) {
     if (item.type === "collabAgentToolCall") {
@@ -284,7 +354,7 @@ export function projectSwarmHistory(
       for (const receiver of item.receiverThreadIds) known.add(receiver);
     }
   }
-  if (!known.size && !rows.length) return items;
+  if (!known.size) return items;
   const tracker = new SwarmTracker(root, turnId, known);
   const result = items.filter((item) => {
     const state = tools.get(item.id);
@@ -293,32 +363,65 @@ export function projectSwarmHistory(
     tracker.observeParent(state);
     return true;
   });
-  tracker.applyRoster(rows);
-  if (!active) {
-    const confirmed = new Set(rows.filter((row) => row.memberStatus !== "unknown").map((row) => row.conversationId));
-    tracker.end("rosterUnavailable", confirmed, true);
-  }
+  if (!active) tracker.end("rosterUnavailable", undefined, true);
   const roster = tracker.snapshot();
   if (roster) result.push(roster);
   return result;
 }
 
 // 同一原生历史版本、同一组 receiver，成员状态变化无需重新读取全部 transcript 或发起 ACP session/load。
-export function refreshHistoryRoster(
-  root: string, turnId: string, items: ThreadItem[], rows: readonly AgySwarmMember[], unavailable: boolean,
-): ThreadItem[] {
-  const index = items.findIndex((item) => item.type === "collabAgentToolCall" && item.id === turnId + ":swarm-roster");
-  const previous = items[index];
-  if (previous?.type !== "collabAgentToolCall") return items;
-  const tracker = new SwarmTracker(root, turnId);
-  tracker.restore(previous);
-  if (unavailable) tracker.end("rosterUnavailable");
-  else tracker.applyRoster(rows);
-  const updated = tracker.snapshot();
-  if (!updated) return items;
-  const result = items.slice();
-  result[index] = updated;
-  return result;
+export function refreshHistoryRosters(
+  root: string, turns: Turn[], rows: readonly AgySwarmMember[], unavailable = false,
+  copyMeta?: (previous: Turn, updated: Turn) => void,
+): Turn[] {
+  if (!turns.length || (!unavailable && !rows.length)) return turns;
+  const owner = new Map<string, number>();
+  const dispatched = new Set<string>();
+  const reused = new Set<string>();
+  // The synthetic roster is always appended last by projectSwarmHistory.
+  const rosters = turns.map((turn, index) => {
+    const last = turn.items.at(-1);
+    if (last?.type !== "collabAgentToolCall" || last.id !== turn.id + ":swarm-roster") return;
+    for (const item of turn.items) {
+      if (item === last || item.type !== "collabAgentToolCall") continue;
+      for (const id of item.receiverThreadIds) {
+        if (dispatched.has(id) || owner.has(id)) reused.add(id);
+        dispatched.add(id);
+      }
+    }
+    for (const id of last.receiverThreadIds) owner.set(id, index);
+    return last;
+  });
+  const groups = new Map<number, AgySwarmMember[]>();
+  for (const row of rows) {
+    const position = owner.get(row.conversationId);
+    // With only one turn the existing roster-only recovery is unambiguous.
+    if (position == null && (turns.length !== 1 || !["running", "parked"].includes(row.memberStatus))) continue;
+    const index = position ?? 0;
+    const facts = rosters[index]?.agentsStates[row.conversationId] as MemberFacts | undefined;
+    // An old snapshot can outlive a new dispatch of the same receiver.
+    if (facts && !matchesAssignment(facts, row, reused.has(row.conversationId))) continue;
+    const group = groups.get(index) ?? [];
+    group.push(row);
+    groups.set(index, group);
+  }
+  if (unavailable) for (const index of owner.values()) groups.set(index, []);
+  const next = turns.slice();
+  for (const [index, members] of groups) {
+    const turn = turns[index]!;
+    const previous = rosters[index];
+    const tracker = new SwarmTracker(root, turn.id);
+    if (previous) tracker.restore(previous);
+    if (unavailable) tracker.end("rosterUnavailable");
+    else tracker.applyRoster(members);
+    const updated = tracker.snapshot();
+    if (!updated) continue;
+    const items = previous ? turn.items.slice(0, -1) : turn.items.slice();
+    items.push(updated);
+    next[index] = { ...turn, items };
+    copyMeta?.(turn, next[index]!);
+  }
+  return next;
 }
 
 export function remapSwarmReferences(item: ThreadItem, oldPrefix: string, newPrefix: string): void {
@@ -331,4 +434,23 @@ export function remapSwarmReferences(item: ThreadItem, oldPrefix: string, newPre
     }
     return [id, remapped];
   }));
+}
+
+// Interrupted turns have a local terminal observation that ACP session/load
+// may omit. Only the same dispatch on the same parent can supply that fact.
+export function restoreInterruptedMembers(native: ThreadItem, recorded: ThreadItem): ThreadItem {
+  if (native.type !== "collabAgentToolCall" || recorded.type !== "collabAgentToolCall"
+      || native.id !== recorded.id || !native.id.endsWith(":swarm-roster")
+      || native.senderThreadId !== recorded.senderThreadId) return native;
+  const states = { ...native.agentsStates };
+  let changed = false;
+  for (const id of native.receiverThreadIds) {
+    const current = native.agentsStates[id] as ReturnType<typeof memberProjection> | undefined;
+    const prior = recorded.agentsStates[id] as ReturnType<typeof memberProjection> | undefined;
+    if (current?.memberStatus !== "unknown" || !current.dispatchItemId || prior?.memberStatus !== "cancelled"
+        || prior.statusSource !== "interrupt" || current.dispatchItemId !== prior.dispatchItemId) continue;
+    states[id] = memberProjection(id, { ...current, memberStatus: "cancelled", statusSource: "interrupt" });
+    changed = true;
+  }
+  return changed ? { ...native, agentsStates: states } : native;
 }

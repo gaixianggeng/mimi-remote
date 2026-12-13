@@ -1,5 +1,5 @@
-import { projectSwarmHistory } from "./swarmTracker.ts";
-import type { AgySwarmMember } from "./swarm.ts";
+import { projectSwarmHistory, refreshHistoryRosters } from "./swarmTracker.ts";
+import { parseAgyChildToolCallId, swarmAddChildSessionIds, type AgySwarmMember } from "./swarm.ts";
 import { execFile } from "node:child_process";
 import { open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -1065,6 +1065,16 @@ function parseIsoMs(iso: string | undefined): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+function genericStatus(step: TranscriptStep): string {
+  switch (typeof step.status === "string" ? step.status.toUpperCase() : "") {
+    case "DONE": case "COMPLETED": return "completed";
+    case "ERROR": case "FAILED": return "failed";
+    case "INTERRUPTED": case "CANCELLED": case "CANCELED": return "cancelled";
+    case "RUNNING": return "in_progress";
+    default: return "unknown";
+  }
+}
+
 interface PendingToolSlot {
   nativeName: string;
   turnIndex: number;
@@ -1104,6 +1114,7 @@ export async function readTranscriptTurns(
     completedAtMs: number | null;
     userStepIndex?: number;
     toolStates: Map<string, AcpToolState>;
+    overlapping: string[][];
     toolLifecyclesByItemIndex: Map<number, NativeToolStepLifecycle>;
     terminalStatus?: "failed" | "interrupted";
     errorMessage?: string;
@@ -1112,6 +1123,7 @@ export async function readTranscriptTurns(
   const turns: TurnDraft[] = [];
   let current: TurnDraft | undefined;
   const pendingTools: PendingToolSlot[] = [];
+  let batch: string[] = [];
   let ambiguousGeneric = false;
 
   const nextTurn = (startedAtMs: number | null): TurnDraft => {
@@ -1126,6 +1138,7 @@ export async function readTranscriptTurns(
       startedAtMs,
       completedAtMs: startedAtMs,
       toolStates: new Map(),
+      overlapping: [],
       toolLifecyclesByItemIndex: new Map(),
     };
     turns.push(draft);
@@ -1240,6 +1253,9 @@ export async function readTranscriptTurns(
           };
           draft.toolLifecyclesByItemIndex.set(itemIndex, lifecycle);
           draft.items.push(acpToolToThreadItem(state, cwd, true));
+          if (!pendingTools.length) batch = [];
+          batch.push(toolCallId);
+          if (batch.length === 2) draft.overlapping.push(batch);
           pendingTools.push({ nativeName: name, turnIndex, itemIndex, state, lifecycle });
         }
       }
@@ -1248,16 +1264,14 @@ export async function readTranscriptTurns(
 
     if (step.type === "GENERIC") {
       if (current && stepMs !== null) current.completedAtMs = stepMs;
-      const succeeded = step.status === "DONE" || step.status === "COMPLETED";
-      if (!succeeded && !["ERROR", "FAILED", "CANCELLED", "INTERRUPTED"].includes(step.status ?? "")) {
-        ambiguousGeneric = true;
-      }
-      const slot = pendingTools.shift();
+      const status = genericStatus(step);
+      const terminal = status !== "unknown" && status !== "in_progress";
+      if (!terminal) ambiguousGeneric = true;
+      const slot = terminal ? pendingTools.shift() : pendingTools[0];
       if (!slot) continue;
       const draft = turns[slot.turnIndex];
       if (!draft) continue;
-      const status = step.status === "ERROR" ? "failed" : step.status === "RUNNING" ? "in_progress" : "completed";
-      if (status === "completed" || status === "failed") {
+      if (terminal) {
         slot.lifecycle.endStepOrder = stepOrder;
       }
       const updated: AcpToolState = {
@@ -1270,8 +1284,7 @@ export async function readTranscriptTurns(
       const serial = !ambiguousGeneric && slot.lifecycle.callBatchSize === 1
         && !slot.lifecycle.hadInFlightAtCall && !pendingTools.length;
       const delegate = ["swarm", "read_board", "start_subagent", "invoke_subagent"].includes(slot.nativeName);
-      if (delegate && ["FAILED", "CANCELLED", "INTERRUPTED"].includes(step.status ?? "")) updated.status = "failed";
-      if (serial && succeeded && delegate && typeof updated.rawOutput === "string") {
+      if (serial && status === "completed" && delegate && typeof updated.rawOutput === "string") {
         try {
           updated.rawOutput = JSON.parse(updated.rawOutput);
         } catch {
@@ -1306,7 +1319,24 @@ export async function readTranscriptTurns(
 
   const lastTurn = turns[turns.length - 1];
   const known = new Set(members.map((row) => row.conversationId));
-  return turns.map((draft) => {
+  const projected = turns.map((draft) => {
+    // GENERIC responses have no call ID. Decide ownership only after every
+    // receipt in this turn is available, including delayed member discovery.
+    if (draft.overlapping.length) {
+      const receivers = new Set(known);
+      for (const state of draft.toolStates.values()) {
+        for (const id of swarmAddChildSessionIds(state, sessionId)) receivers.add(id);
+      }
+      for (const group of draft.overlapping) {
+        const calls = group.map(id => draft.toolStates.get(id)!);
+        if (!calls.some(call => parseAgyChildToolCallId(call.nativeToolCallId ?? "", receivers, sessionId))) continue;
+        const sameStatus = calls.every(call => call.status === calls[0]!.status);
+        for (const call of calls) {
+          call.rawOutput = undefined;
+          if (!sameStatus) call.status = "unknown";
+        }
+      }
+    }
     const isLastTurn = draft === lastTurn;
     const isActiveTurn = isLastTurn && (running || holderActive);
     const toolsPending = isActiveTurn;
@@ -1338,8 +1368,7 @@ export async function readTranscriptTurns(
     const turn: Turn = {
       id: draft.id,
       rootTurnId: null,
-      items: projectSwarmHistory(sessionId, draft.id, finalizedItems, draft.toolStates, known,
-        draft === lastTurn ? members : [], isActiveTurn),
+      items: projectSwarmHistory(sessionId, draft.id, finalizedItems, draft.toolStates, known, isActiveTurn),
       itemsView: "full",
       status,
       error,
@@ -1354,4 +1383,5 @@ export async function readTranscriptTurns(
     nativeTurnMetaMap.set(turn, meta);
     return turn;
   });
+  return refreshHistoryRosters(sessionId, projected, members, false, copyNativeTranscriptTurnMeta);
 }
