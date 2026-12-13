@@ -20,7 +20,7 @@
 | --- | --- |
 | Codex | 安装受支持的 Codex CLI 或带兼容 CLI 的 ChatGPT 桌面版，在电脑上登录。打开 Mimi Remote 检查 Codex 的可用状态。[Codex 指南](https://learn.chatgpt.com/docs/codex/cli) |
 | Claude Code | 安装并登录 Claude Code，启用 Claude 助手。桌面端提示缺少适配器时，先检查是否使用了适合本平台的完整软件包。[Claude Code 入门](https://code.claude.com/docs/en/quickstart) |
-| Antigravity | 安装支持的 Antigravity 命令行工具（`agy`），完成该工具的账号登录，再检查 Antigravity 行。[Antigravity](https://antigravity.google/) |
+| Antigravity | 安装并登录 [Antigravity](https://antigravity.google/) 命令行工具（`agy`）。Linux 发布包未附带适配器，请先[安装可选适配器并启用通道](../bridges/agy-acp/README.md#linux)，再检查 Antigravity 行。 |
 | DeepSeek | 在电脑上启动自己的 DeepSeek Harness，将它提供的私有连接地址交给 Mimi Remote 的 DeepSeek 连接入口。连接成功并读到至少一个模型后可以配对。地址含凭据，请仅在本机输入。[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) |
 
 ## 3. 选一种手机能到达的连接方式

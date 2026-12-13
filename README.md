@@ -54,6 +54,7 @@ To add another computer, repeat these steps on it. To let Codex install, upgrade
 | --- | --- | --- |
 | **Codex** | Main runtime: sessions, live progress, approvals, task controls, and project tools. | Install and sign in to Codex CLI. |
 | **Claude Code** (experimental) | Sessions and approvals, with fewer controls than Codex. No goals, archive, or fork. | Install and sign in to Claude Code. Mimi Remote Mac and the Windows installer include the Claude adapter; the Mac app turns it on once Claude Code is signed in, and other hosts turn it on manually. Linux and Homebrew hosts install the legacy bridge separately ([Skill steps](packaging/skill/install-mimi-remote/SKILL.md)). |
+| **Antigravity** (experimental) | Choose Antigravity in New Session and follow progress from your phone. | Sign in to the Antigravity CLI (`agy`). On Linux, [install the optional adapter and enable the channel](bridges/agy-acp/README.md#linux). |
 | **DeepSeek Harness** | Text sessions and live progress. No attachments, Skills, plans, goals, or archive. | Run Harness on the host, then connect it from Mimi Remote Mac. Harness manages its own execution permissions. |
 
 Technical details: [Claude adapter](bridges/claude-sdk/README.md) · [legacy Claude bridge](docs/claude-bridge-architecture.md) · [DeepSeek Harness protocol](docs/deepseek-harness-protocol.md).

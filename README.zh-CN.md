@@ -54,6 +54,7 @@ Mimi Remote 只遥控 Agent 会话。要在手机上操作整台电脑或任意�
 | --- | --- | --- |
 | **Codex** | 主运行时：会话、实时进度、审批、任务控制和项目工具。 | 安装并登录 Codex CLI。 |
 | **Claude Code**（实验） | 会话与审批，控制项少于 Codex；不支持目标、归档和 fork。 | 安装并登录 Claude Code。Mimi Remote Mac 与 Windows 安装包已内置 Claude 适配器：Mac App 检测到 Claude Code 已登录后自动开启，其他宿主需手动开启；Linux 和 Homebrew 宿主需单独安装旧 bridge（[Skill 步骤](packaging/skill/install-mimi-remote/SKILL.md)）。 |
+| **Antigravity**（实验） | 在手机上选择 Antigravity 新建会话并查看进度。 | 登录 Antigravity CLI（`agy`）。Linux 用户需[安装可选适配器并启用通道](bridges/agy-acp/README.md#linux)。 |
 | **DeepSeek Harness** | 文本会话与实时进度；不支持附件、Skills、计划、目标和归档。 | 在宿主上运行 Harness，再从 Mimi Remote Mac 连接。执行权限由 Harness 自己管理。 |
 
 技术细节：[Claude 适配器](bridges/claude-sdk/README.md) · [旧 Claude bridge](docs/claude-bridge-architecture.md) · [DeepSeek Harness 接入协议](docs/deepseek-harness-protocol.md)。
