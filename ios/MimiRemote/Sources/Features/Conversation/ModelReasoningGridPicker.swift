@@ -1148,18 +1148,20 @@ struct ModelReasoningGridPicker: View {
             } else {
                 GeometryReader { proxy in
                     let scrollsHorizontally = proxy.size.width < layout.minimumGridWidth
+                    let needsScrolling = scrollsHorizontally || proxy.size.height < layout.standardContentHeight
                     ScrollView(scrollsHorizontally ? [.horizontal, .vertical] : .vertical) {
                         ModelReasoningStandardGrid(
                             layout: layout,
                             selection: selection,
                             palette: palette,
-                            allowsDragSelection: !scrollsHorizontally,
+                            allowsDragSelection: !needsScrolling,
                             onSelect: { option, effort in onSelectModel(option, effort) },
                             cornerContent: pickerHeader(isInGridCorner: true, palette: palette)
                         )
                         .padding(ModelReasoningGridMetrics.contentPadding)
                         .frame(width: max(proxy.size.width, layout.minimumGridWidth))
                     }
+                    .scrollDisabled(!needsScrolling)
                 }
                 .frame(idealHeight: layout.standardContentHeight, maxHeight: layout.standardContentHeight)
             }
@@ -1486,13 +1488,15 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
     let onSelect: (CodexAppServerModelOption, CodexAppServerReasoningEffort) -> Void
     let cornerContent: CornerContent
 
-    @State private var dragPoint: CGPoint?
-    @State private var previewSelection: ModelReasoningGridSelection?
-    @State private var lastHapticSelection: ModelReasoningGridSelection?
-    @State private var isDragging = false
-    @State private var gestureRevision = 0
+    private struct DragPreview {
+        let point: CGPoint
+        let selection: ModelReasoningGridSelection?
+    }
 
-    private let dragCancellationMargin: CGFloat = 12
+    @GestureState private var drag: DragPreview?
+
+    private var isDragging: Bool { drag != nil }
+    private var activeSelection: ModelReasoningGridSelection { drag?.selection ?? selection }
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -1503,9 +1507,10 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
                 grid(tokens: tokens)
             }
         }
-        .onChange(of: selection) { _, _ in
-            guard dragPoint == nil else { return }
-            previewSelection = nil
+        .onChange(of: drag?.selection) { _, candidate in
+            if candidate != nil {
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
         }
     }
 
@@ -1594,10 +1599,11 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
                 }
 
                 let settledLens = layout.selectionLensGeometry(for: activeSelection, size: size)
-                if let lensPosition = dragPoint ?? settledLens?.center {
+                if let lensPosition = drag?.point ?? settledLens?.center {
                     let avoidsInlineLabel = !isDragging && (settledLens?.avoidsInlineLabel == true)
                     selectionLens(tokens: tokens, avoidsInlineLabel: avoidsInlineLabel)
                         .position(lensPosition)
+                        .animation(isDragging ? nil : dragSettleAnimation, value: lensPosition)
                         .allowsHitTesting(false)
                 }
             }
@@ -1607,8 +1613,8 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            // 横向滚动时仅用点按选格，避免滑动浏览档位时误切模型。
-            .simultaneousGesture(dragGesture(size: size), isEnabled: allowsDragSelection)
+            // 拖动一旦识别就接管本次触摸，避免松手时起点按钮再次提交。需要滚动时只点按选格。
+            .highPriorityGesture(dragGesture(size: size), isEnabled: allowsDragSelection)
         }
         .frame(height: CGFloat(layout.modelRowCount) * ModelReasoningGridMetrics.modelRowHeight)
     }
@@ -1630,7 +1636,9 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
         let selected = isAvailable && activeSelection == candidate
 
         return Button {
-            commit(candidate, option: option)
+            guard let effort else { return }
+            UISelectionFeedbackGenerator().selectionChanged()
+            onSelect(option, effort)
         } label: {
             ZStack {
                 if selected {
@@ -1739,104 +1747,25 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
 
     private func dragGesture(size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 8)
-            .onChanged { value in
-                if !isDragging {
-                    isDragging = true
-                    gestureRevision += 1
-                }
-                dragPoint = rubberBanded(value.location, size: size)
-                guard let candidate = candidate(at: value.location, size: size) else {
-                    previewSelection = nil
-                    lastHapticSelection = nil
-                    return
-                }
-                guard candidate != previewSelection else { return }
-                previewSelection = candidate
-                if candidate != lastHapticSelection {
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    lastHapticSelection = candidate
-                }
+            .updating($drag) { value, preview, _ in
+                preview = DragPreview(
+                    point: rubberBanded(value.location, size: size),
+                    selection: layout.dragCandidate(at: value.location, size: size)
+                )
             }
             .onEnded { value in
-                isDragging = false
-                guard let candidate = candidate(at: value.location, size: size),
+                guard let candidate = layout.dragCandidate(at: value.location, size: size),
+                      let effort = candidate.effort,
                       let option = layout.models.first(where: candidate.matches)
-                else {
-                    withAnimation(dragSettleAnimation) {
-                        dragPoint = nil
-                        previewSelection = nil
-                    }
-                    lastHapticSelection = nil
-                    return
-                }
-                withAnimation(dragSettleAnimation) {
-                    previewSelection = candidate
-                    dragPoint = center(for: candidate, size: size)
-                }
-                guard let effort = candidate.effort else { return }
+                else { return }
                 onSelect(option, effort)
-                let completedRevision = gestureRevision
-                DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0.13 : 0.32)) {
-                    guard completedRevision == gestureRevision, !isDragging else { return }
-                    dragPoint = nil
-                    previewSelection = nil
-                    lastHapticSelection = nil
-                }
             }
-    }
-
-    private var activeSelection: ModelReasoningGridSelection {
-        previewSelection ?? selection
-    }
-
-    private var tapSelectionAnimation: Animation {
-        reduceMotion
-            ? .easeOut(duration: 0.1)
-            : .spring(response: 0.24, dampingFraction: 1)
     }
 
     private var dragSettleAnimation: Animation {
         reduceMotion
             ? .easeOut(duration: 0.12)
             : .spring(response: 0.3, dampingFraction: 1)
-    }
-
-    private func candidate(
-        at point: CGPoint,
-        size: CGSize
-    ) -> ModelReasoningGridSelection? {
-        layout.dragCandidate(
-            at: point,
-            size: size,
-            cancellationMargin: dragCancellationMargin
-        )
-    }
-
-    private func center(
-        for selection: ModelReasoningGridSelection,
-        size: CGSize
-    ) -> CGPoint? {
-        layout.selectionLensGeometry(for: selection, size: size)?.center
-    }
-
-    private func commit(
-        _ candidate: ModelReasoningGridSelection,
-        option: CodexAppServerModelOption
-    ) {
-        gestureRevision += 1
-        UISelectionFeedbackGenerator().selectionChanged()
-        withAnimation(tapSelectionAnimation) {
-            previewSelection = candidate
-            dragPoint = nil
-        }
-        guard let effort = candidate.effort else { return }
-        onSelect(option, effort)
-        let completedRevision = gestureRevision
-        DispatchQueue.main.asyncAfter(deadline: .now() + (reduceMotion ? 0.11 : 0.24)) {
-            guard completedRevision == gestureRevision, !isDragging else { return }
-            previewSelection = nil
-            lastHapticSelection = nil
-        }
     }
 
     private func rubberBanded(_ point: CGPoint, size: CGSize) -> CGPoint {

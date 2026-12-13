@@ -38,6 +38,9 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
                 "--debug-seed-ui"
             ]
         }
+        if name.contains("testModelGridKeepsDragDestination") {
+            app.launchArguments += ["--debug-open-conversation", "--debug-seed-store-ui"]
+        }
         if name.contains("testMCPToolApprovalShowsScopedTrustActions") {
             app.launchArguments.append("--debug-seed-mcp-approval-ui")
         }
@@ -832,6 +835,44 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         )
         XCTAssertTrue(app.buttons["Tailscale"].exists, "连接测速应支持 Tailscale")
         XCTAssertTrue(app.buttons["Tailcat"].exists, "连接测速应支持 Tailcat")
+    }
+
+    func testModelGridKeepsDragDestination() throws {
+        let model = app.descendant(identifier: "composer.model")
+        XCTAssertTrue(model.waitForExistence(timeout: 10))
+        model.tap()
+
+        func cells(_ effort: String) -> XCUIElementQuery {
+            app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", ", " + effort))
+        }
+        let first = cells("Medium").firstMatch
+        let neighbor = cells("High").firstMatch
+        let diagonal = cells("Extra High").element(boundBy: 1)
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        first.tap()
+        XCTAssertTrue(first.isSelected)
+
+        func drag(_ from: XCUIElement, to target: XCUIElement, startX: CGFloat = 0.5, endX: CGFloat = 0.5) {
+            from.coordinate(withNormalizedOffset: CGVector(dx: startX, dy: 0.5)).press(
+                forDuration: 0.1,
+                thenDragTo: target.coordinate(withNormalizedOffset: CGVector(dx: endX, dy: 0.5)),
+                withVelocity: .fast, thenHoldForDuration: 0
+            )
+            XCTAssertTrue(target.isSelected, "拖选松手后应保留落点：\(target.label)")
+        }
+        // 刚越过分界线就松手，仍在起点按钮的触摸容错范围内。
+        drag(first, to: neighbor, startX: 0.75, endX: 0.15)
+        drag(neighbor, to: first)
+        drag(first, to: diagonal)
+        first.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(
+            forDuration: 0.1,
+            thenDragTo: first.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: -0.6))
+        )
+        XCTAssertTrue(diagonal.isSelected, "拖出宫格取消时应保留上一次选择")
+        dismissPresentedMenuOrPopover()
+        model.tap()
+        XCTAssertTrue(diagonal.waitForExistence(timeout: 5))
+        XCTAssertTrue(diagonal.isSelected, "重开后仍应显示实际提交的模型与强度")
     }
 
     func testComposerPlanGoalAndModelMenusSurviveRotationWithoutCrash() throws {
