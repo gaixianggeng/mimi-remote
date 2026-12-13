@@ -585,6 +585,60 @@ final class HarnessSnapshotReplayTests: XCTestCase {
         ]))
     }
 
+    func testOnlyFreshConfirmedMemberDeliveryRequestsDirectoryWithoutAnotherAck() async throws {
+        func call(_ seq: Int, name: String = "send_message") -> HarnessDurableEvent {
+            .init(type: "tool/call", seq: seq, time: nil, data: .object([
+                "turn": .number(3), "step": .number(1), "name": .string(name), "callId": .string("call")
+            ]))
+        }
+        func result(_ seq: Int, id: String = "call", failed: Bool = false, turn: Int = 3) -> HarnessDurableEvent {
+            .init(type: "tool/result", seq: seq, time: nil, data: .object([
+                "turn": .number(Double(turn)), "step": .number(1), "message": .object([
+                    "role": .string("tool"), "toolCallId": .string(id), "isError": .bool(failed),
+                    "source": .object(["kind": .string("tool"), "callId": .string("call")])
+                ])
+            ]))
+        }
+        var acknowledged: [Int] = []
+        let opening = snapshot(cursor: 4, events: [call(1), result(2), call(3), result(4)])
+        let client = makeClient(snapshot: opening, coveredSequence: { _ in nil },
+            reportCoveredSequence: { _, seq in acknowledged.append(seq) }, reconcile: { _, _ in .init() })
+        var events: [AgentEvent] = []
+        client.onEvent = { events.append($0) }
+        client.connect(sessionID: sessionID, replayBufferedEvents: false)
+        defer { client.disconnect() }
+        await waitFor { client.journal?.hasOpenedSnapshot == true }
+        func hints() -> [SessionContextSnapshot] {
+            events.compactMap {
+                guard case .processItemCompleted(_, let context?, _) = $0, context.refreshHarnessDirectory else {
+                    return nil
+                }
+                return context
+            }
+        }
+        XCTAssertTrue(hints().isEmpty)
+        for event in events { client.acknowledgeAppliedEvent(event) }
+        for event in [call(5, name: "other"), result(6), call(7), result(8, failed: true),
+                      call(9), result(10, id: "mismatch"), call(11), result(12, turn: 4),
+                      call(13), result(15), call(16), turnEvent(type: "step/end", seq: 17, turn: 3),
+                      result(18), call(19)] {
+            XCTAssertTrue(client.apply(durableEvent: event))
+        }
+        XCTAssertTrue(hints().isEmpty)
+        for event in events { client.acknowledgeAppliedEvent(event) }
+        events.removeAll()
+        XCTAssertTrue(client.apply(durableEvent: result(20)))
+        XCTAssertFalse(client.apply(durableEvent: result(20)))
+        XCTAssertEqual(events.count, 1)
+        let hint = try XCTUnwrap(hints().first)
+        XCTAssertEqual(hint.sessionID, sessionID)
+        XCTAssertFalse(try JSONDecoder().decode(SessionContextSnapshot.self, from: JSONEncoder().encode(hint))
+            .refreshHarnessDirectory)
+        XCTAssertFalse(acknowledged.contains(20))
+        client.acknowledgeAppliedEvent(try XCTUnwrap(events.first))
+        XCTAssertEqual(acknowledged.filter { $0 == 20 }, [20])
+    }
+
     func testHarnessProgressUsesTheOriginalTurnAndAcknowledgesAfterApplication() async throws {
         let start = turnEvent(type: "turn/start", seq: 6, turn: 3)
         let user = messageEvent(type: "user/message", seq: 7, text: "Scope")

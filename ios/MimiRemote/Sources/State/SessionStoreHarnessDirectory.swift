@@ -206,6 +206,11 @@ extension SessionStore {
 
     func applyLiveContext(_ context: SessionContextSnapshot, fallbackSessionID: SessionID?) {
         let id = context.sessionID ?? fallbackSessionID
+        if context.refreshHarnessDirectory {
+            guard let id, !isNetworkUnavailable else { return }
+            recheckHarnessParent(id, refreshHistory: false)
+            return
+        }
         let checkTeam = context.harnessFacts.contains { fact in
             switch fact.payload {
             case .teamChange, .teamSnapshot: return true

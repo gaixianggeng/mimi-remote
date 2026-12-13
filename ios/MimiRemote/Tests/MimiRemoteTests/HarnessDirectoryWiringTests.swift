@@ -90,6 +90,31 @@ final class HarnessDirectoryWiringTests: XCTestCase {
         )
     }
 
+    func testMemberDeliveryChecksSelectedParentEvenWithListHiddenWithoutPollingHistory() async throws {
+        let parent = session(id: "parent")
+        let fixture = try makeFixture(enabled: true, workspacePages: ["h05-project": page([parent])])
+        let store = fixture.store
+        store.updateNativeHarnessDirectoryVisibility(isListVisible: false, isForeground: true)
+        await store.refreshNativeHarnessDirectory(workspace: fixture.workspace, hostScope: fixture.appStore.activeHostScope)
+        let directory = try XCTUnwrap(store.nativeHarnessDirectory)
+        defer { store.stopNativeHarnessDirectory() }
+        let initial = fixture.client.requestedWorkspaceIDs.count
+        var hint = SessionContextSnapshot(sessionID: parent.id)
+        hint.refreshHarnessDirectory = true
+        store.selectedSessionID = nil
+        store.applyLiveContext(hint, fallbackSessionID: nil)
+        store.selectedSessionID = parent.id
+        store.isAppInBackground = true
+        store.applyLiveContext(hint, fallbackSessionID: nil)
+        await directory.waitForInFlightRequest()
+        XCTAssertEqual(fixture.client.requestedWorkspaceIDs.count, initial)
+        store.isAppInBackground = false
+        store.applyLiveContext(hint, fallbackSessionID: nil)
+        await directory.waitForInFlightRequest()
+        XCTAssertEqual(fixture.client.requestedWorkspaceIDs.count, initial + 1)
+        XCTAssertTrue(store.historyLoadJobsBySessionID.isEmpty)
+    }
+
     /// 打开后：真实走 client，结果经既有归并写进 sessions。
     func testAvailableNativeChannelRefreshesAndMergesIntoSessions() async throws {
         let fixture = try makeFixture(

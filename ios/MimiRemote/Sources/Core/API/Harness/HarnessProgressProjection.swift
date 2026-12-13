@@ -265,10 +265,44 @@ struct HarnessProgressScan {
     private var liveChecklistTurn: Int?
     private var liveTeamTurn: Int?
     private var conflictingStep = false
+    private var memberMessages: [String: (turn: Int, step: Int?)] = [:]
+    private(set) var deliveredMemberMessage = false
+
+    // Sending to an idle continuable worker starts another run without a
+    // catalog change. Delivery warrants a directory check, never a status.
+    // Retain only tool call IDs for the current step, not recipients or text.
+    private mutating func observeMemberDelivery(_ record: HarnessDurableEvent) -> Bool {
+        switch record.type {
+        case HarnessWireEventType.turnStart, HarnessWireEventType.turnEnd,
+             HarnessWireEventType.stepStart, HarnessWireEventType.stepEnd:
+            if !memberMessages.isEmpty { memberMessages.removeAll() }
+        case HarnessWireEventType.toolCall:
+            guard let id = record.data?["callId"]?.stringValue, !id.isEmpty else { break }
+            if record.data?["name"]?.stringValue == "send_message",
+               let turn = HarnessProgressFact.number(record.data?["turn"]) {
+                memberMessages[id] = (turn, HarnessProgressFact.number(record.data?["step"]))
+            } else if !memberMessages.isEmpty {
+                memberMessages[id] = nil
+            }
+        case HarnessWireEventType.toolResult:
+            guard !memberMessages.isEmpty, let message = record.data?["message"],
+                  let id = message["source"]?["callId"]?.stringValue,
+                  let call = memberMessages.removeValue(forKey: id) else { break }
+            return call.turn == HarnessProgressFact.number(record.data?["turn"])
+                && call.step == HarnessProgressFact.number(record.data?["step"])
+                && message["source"]?["kind"]?.stringValue == "tool"
+                && message["toolCallId"]?.stringValue == id
+                && message["isError"]?.boolValue == false
+                && HarnessPresentationProjector.toolEntry(from: record)?.status == "completed"
+        default: break
+        }
+        return false
+    }
 
     mutating func restoreActive(_ turn: Int?, through cursor: Int? = nil) {
         if let cursor, cursor > (high ?? -1) {
             high = cursor
+            memberMessages.removeAll()
             liveChecklistTurn = nil
             liveTeamTurn = nil
         }
@@ -331,13 +365,16 @@ struct HarnessProgressScan {
     }
 
     mutating func accept(_ record: HarnessDurableEvent, progressTurns: [Int: Int]? = nil) -> HarnessDurableEvent {
+        deliveredMemberMessage = false
         guard let seq = record.seq, seq >= 0, high.map({ seq > $0 }) ?? true else { return record }
         if let high, seq - high > 1 {
             liveChecklistTurn = nil
             liveTeamTurn = nil
             conflictingStep = false
+            memberMessages.removeAll()
         }
         high = seq
+        deliveredMemberMessage = observeMemberDelivery(record)
         if record.type == HarnessWireEventType.turnStart {
             active = HarnessProgressFact.number(record.data?["turn"])
             liveTeamTurn = active

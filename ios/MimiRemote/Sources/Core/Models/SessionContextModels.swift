@@ -21,6 +21,8 @@ struct SessionContextSnapshot: Codable, Hashable {
     var progressChanges: [TurnProgressUpdate] = []
     var harnessFacts: [HarnessProgressFact] = []
     var harnessTeam: TurnPlanSnapshot?
+    // Transient hint on a live tool result. Never cache or serialize it.
+    var refreshHarnessDirectory = false
 
     enum CodingKeys: String, CodingKey {
         case sessionID = "session_id"
