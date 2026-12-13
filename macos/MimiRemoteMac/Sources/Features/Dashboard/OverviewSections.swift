@@ -134,20 +134,34 @@ struct RecentSessionsView: View {
             .padding(.bottom, 6)
             switch sessions.phase {
             case .idle, .loading:
-                ProgressView("正在读取会话…").controlSize(.small).padding(.vertical)
-            case .failed:
+                ProgressView(sessions.progressTitle).controlSize(.small).padding(.vertical)
+            case .failed(let message):
                 HStack {
                     if store.sessionScope.available.isEmpty {
                         Text(store.sessionScope.emptyMessage).foregroundStyle(.secondary)
                         Button("管理助手") { store.workspace.navigate(.assistants) }
                     } else {
-                        Text("无法读取最近会话").foregroundStyle(.secondary)
-                        Button("重试") { Task { await sessions.loadForDisplay(store, recentOnly: true, force: true) } }
+                        Text(message).foregroundStyle(.secondary)
+                        Button(sessions.needsAssistantCheck ? "重新检查助手" : "重试") {
+                            Task { await sessions.loadForDisplay(store, recentOnly: true, force: true) }
+                        }
                     }
                 }
                 .padding(.vertical)
             case .loaded:
-                if !sessions.notices.isEmpty {
+                if let notice = sessions.refreshNotice {
+                    HStack {
+                        Label(notice, systemImage: "clock.arrow.circlepath")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("重试") {
+                            Task { await sessions.loadForDisplay(store, recentOnly: true, force: true) }
+                        }
+                        .disabled(sessions.isRefreshing)
+                    }
+                    .font(.callout)
+                    .padding(.vertical, 6)
+                } else if !sessions.notices.isEmpty {
                     Label("部分会话暂时无法读取，可在会话页查看原因。", systemImage: "exclamationmark.triangle")
                         .font(.callout).foregroundStyle(.secondary).padding(.vertical, 6)
                 }

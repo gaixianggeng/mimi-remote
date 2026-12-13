@@ -1613,10 +1613,11 @@ final class HostStore {
         return true
     }
 
-    func fetchAndApplyLatestStatus() async throws -> AgentStatus? {
+    func fetchAndApplyLatestStatus(refreshRuntimes: Bool = false) async throws -> AgentStatus? {
         let generation = stateGeneration
         let sequence = nextStatusRequestSequence()
-        let current = try await agent.status()
+        let request = refreshRuntimes ? agent.refreshRuntimeStatus ?? agent.status : agent.status
+        let current = try await request()
         guard generation == stateGeneration else { return nil }
         return applyStatusResponse(current, sequence: sequence) ? current : nil
     }

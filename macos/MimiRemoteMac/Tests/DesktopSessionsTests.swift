@@ -157,8 +157,10 @@ final class SessionsStoreTests: XCTestCase {
     private struct FakeSource: DesktopSessionSource {
         var results: [SessionRuntime: Result<DesktopSessionListing, LocalGatewayError>]
 
-        func listSessions(runtime: SessionRuntime, port: Int, pageBudget: Int) async throws -> DesktopSessionListing {
-            try results[runtime, default: .failure(.invalidResponse)].get()
+        func prepareList(port: Int) async throws -> DesktopSessionReader {
+            { runtime, _ in
+                try self.results[runtime, default: .failure(.invalidResponse)].get()
+            }
         }
     }
 
@@ -528,13 +530,15 @@ final class SessionRuntimeSelectionTests: XCTestCase {
 @MainActor
 final class SessionsStoreOutcomeTests: XCTestCase {
     private struct SlowClaudeSource: DesktopSessionSource {
-        func listSessions(runtime: SessionRuntime, port: Int, pageBudget: Int) async throws -> DesktopSessionListing {
-            // 后到的一路也必须进入结果（#991：Release 构建里 Claude 后返回时被丢掉）。
-            if runtime == .claude { try await Task.sleep(for: .milliseconds(80)) }
-            return DesktopSessionListing(sessions: [DesktopSession(
-                threadID: runtime.rawValue, runtime: runtime, title: runtime.rawValue, projectName: "p", cwd: "/p",
-                updatedAt: Date(), activity: .idle, holder: nil
-            )], hasMore: false)
+        func prepareList(port: Int) async throws -> DesktopSessionReader {
+            { runtime, _ in
+                // 后到的一路也必须进入结果（#991：Release 构建里 Claude 后返回时被丢掉）。
+                if runtime == .claude { try await Task.sleep(for: .milliseconds(80)) }
+                return DesktopSessionListing(sessions: [DesktopSession(
+                    threadID: runtime.rawValue, runtime: runtime, title: runtime.rawValue, projectName: "p", cwd: "/p",
+                    updatedAt: Date(), activity: .idle, holder: nil
+                )], hasMore: false)
+            }
         }
     }
 

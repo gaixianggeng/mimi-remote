@@ -198,7 +198,19 @@ struct SessionsWindowView: View {
     /// 读取失败的说明放在内容外面：列表为空或搜索无结果时也要看得到原因。
     @ViewBuilder
     private var noticeBar: some View {
-        if store.phase == .loaded, !store.visibleNotices.isEmpty {
+        if store.phase == .loaded, let notice = store.refreshNotice {
+            HStack {
+                Label(notice, systemImage: "clock.arrow.circlepath")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("重试") { Task { await reload() } }
+                    .disabled(store.isRefreshing)
+            }
+            .font(.callout)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .accessibilityIdentifier("sessions.stale")
+        } else if store.phase == .loaded, !store.visibleNotices.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(store.visibleNotices, id: \.self) { notice in
                     Label(notice, systemImage: "exclamationmark.triangle")
@@ -218,7 +230,7 @@ struct SessionsWindowView: View {
     private var content: some View {
         switch store.phase {
         case .idle, .loading:
-            ProgressView("正在读取会话…")
+            ProgressView(store.progressTitle)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .failed(let message):
             ContentUnavailableView {
@@ -228,6 +240,9 @@ struct SessionsWindowView: View {
             } actions: {
                 if SessionsStore.endpoint(for: host) == nil {
                     Button("查看服务状态") { host.workspace.navigate(.overview) }
+                } else if store.needsAssistantCheck {
+                    Button("重新检查助手") { Task { await reload() } }
+                    Button("管理助手") { host.workspace.navigate(.assistants) }
                 } else if enabledRuntimes.isEmpty {
                     Button("管理助手") { host.workspace.navigate(.assistants) }
                 } else {
@@ -237,7 +252,7 @@ struct SessionsWindowView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .loaded:
             if store.waitingForFilteredSource && store.visibleSections.isEmpty {
-                ProgressView("正在读取会话…")
+                ProgressView(store.progressTitle)
             } else if let emptyState = store.emptyState {
                 emptyStateView(emptyState)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

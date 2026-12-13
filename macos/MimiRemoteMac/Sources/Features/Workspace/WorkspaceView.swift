@@ -8,6 +8,7 @@ struct WorkspaceView: View {
     @State private var restart = false
     @State private var visible = true
     @State private var reading = false
+    @State private var selectionRevision = 0
 
     private var workspace: WorkspaceState { store.workspace }
 
@@ -92,16 +93,14 @@ struct WorkspaceView: View {
             visible = window.occlusionState.contains(.visible)
         }
         .task(id: polling) { await observeClients() }
-        .onChange(of: store.sessionScope, initial: true) { _, scope in
+        .onChange(of: store.sessionScope, initial: true) { old, scope in
             workspace.sessions.reconcileScope(scope)
-        }
-        // App 仅切换当前助手时先切本地列表。若缓存已过期，补一次刷新，
-        // 不打断正在读取的其他助手或“加载更早”的请求。
-        .task(id: store.sessionScope.preferred) {
-            guard let request = sessionRequest, workspace.sessions.followsApp,
-                  workspace.sessions.phase == .loaded, !workspace.sessions.isRefreshing,
-                  workspace.sessions.loadedRuntimes == Set(request.available) else { return }
-            await workspace.sessions.loadForDisplay(store, recentOnly: request.recentOnly)
+            // 选择变化时先切本地筛选，再由唯一的视图任务检查缓存。
+            // 首次出现及请求进行中不重复触发本机检查。
+            if old.preferred != scope.preferred, old.available == scope.available,
+               workspace.sessions.followsApp, !workspace.sessions.isRefreshing {
+                selectionRevision &+= 1
+            }
         }
         .task(id: sessionRequest) {
             guard let request = sessionRequest else { return }
@@ -218,6 +217,8 @@ struct WorkspaceView: View {
         let endpoint: String?
         let available: [SessionRuntime]
         let recentOnly: Bool
+        let serviceReady: Bool
+        let selectionRevision: Int
     }
 
     private var sessionRequest: SessionRequest? {
@@ -227,7 +228,9 @@ struct WorkspaceView: View {
         if polling.ready && workspace.presence.state == .loading { return nil }
         return SessionRequest(endpoint: SessionsStore.endpoint(for: store),
                               available: store.sessionScope.available,
-                              recentOnly: workspace.page == .overview)
+                              recentOnly: workspace.page == .overview,
+                              serviceReady: polling.ready,
+                              selectionRevision: selectionRevision)
     }
 
     private struct Polling: Equatable {

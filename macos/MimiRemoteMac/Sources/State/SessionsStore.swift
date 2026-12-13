@@ -50,6 +50,13 @@ final class SessionsStore {
     private(set) var runtimeFailures: [SessionRuntime: String] = [:]
     private(set) var hasMoreByRuntime: [SessionRuntime: Bool] = [:]
     private(set) var isRefreshing = false
+    private(set) var isCheckingAccess = false
+    private(set) var needsAssistantCheck = false
+    private(set) var refreshNotice: String?
+
+    var progressTitle: String {
+        isCheckingAccess ? "正在检查助手状态…" : "正在读取会话…"
+    }
     private(set) var pendingRuntimes: Set<SessionRuntime> = []
 
     var filteredHasMore: Bool {
@@ -114,6 +121,7 @@ final class SessionsStore {
             generation += 1
             pendingRuntimes = []
             isRefreshing = false
+            isCheckingAccess = false
             if phase == .loading { phase = .idle }
         }
         guard !loadedRuntimes.isSubset(of: allowed) else { return }
@@ -236,7 +244,10 @@ final class SessionsStore {
            Date().timeIntervalSince(lastLoaded) < 20, recentOnly || lastBudget >= pageBudget { return }
         if !sameSource { pageBudget = Self.initialPageBudget }
         let budget = recentOnly && (!sameSource || lastBudget <= 1) ? 1 : pageBudget
-        await load(endpoint: endpoint, runtimes: scope.available, limit: budget, emptyMessage: scope.emptyMessage)
+        await load(
+            endpoint: endpoint, runtimes: scope.available, limit: budget, emptyMessage: scope.emptyMessage,
+            recheckHost: force && needsAssistantCheck ? host : nil
+        )
     }
 
     func reloadFromHost(_ host: HostStore) async {
@@ -337,11 +348,14 @@ final class SessionsStore {
 
     private func load(
         endpoint: String?, runtimes: [SessionRuntime], limit: Int? = nil,
-        emptyMessage: String = "这台 Mac 的助手都已关闭。请在「助手」中启用至少一个。"
+        emptyMessage: String = "这台 Mac 的助手都已关闭。请在「助手」中启用至少一个。",
+        recheckHost: HostStore? = nil
     ) async {
         generation += 1
         let current = generation
         let requestedRuntimes = Set(runtimes)
+        needsAssistantCheck = false
+        refreshNotice = nil
         guard let endpoint, let port = LocalGatewayClient.port(fromEndpoint: endpoint) else {
             apply(
                 sessions: [],
@@ -367,10 +381,13 @@ final class SessionsStore {
             return
         }
         // 列表来源收窄时立即清掉不再允许的内容，迟到的上一轮请求不能重新填入。
-        if let lastEndpoint, lastEndpoint != endpoint {
+        if lastEndpoint != endpoint {
             sessions = []
-            reconcileSelection()
+        } else {
+            sessions.removeAll { !requestedRuntimes.contains($0.runtime) }
         }
+        reconcileSelection()
+        lastEndpoint = endpoint
         lastLoaded = nil
         inFlightRuntimes = requestedRuntimes
         pendingRuntimes = requestedRuntimes
@@ -385,16 +402,54 @@ final class SessionsStore {
         isRefreshing = true
 
         let initialLoad = sessions.isEmpty
-        let source = self.source
         let budget = limit ?? pageBudget
         Self.log.notice("load start gen=\(current) runtimes=\(runtimes.map(\.rawValue).joined(separator: ","), privacy: .public) budget=\(budget)")
+        isCheckingAccess = true
+        let read: DesktopSessionReader
+        do {
+            // 被动发现不得唤起助手。仅当上次明确缺少可用助手且用户主动重试时，
+            // 让宿主更新一次运行态，再由同一个本机配对接口重新检查。
+            if let host = recheckHost {
+                _ = try await host.fetchAndApplyLatestStatus(refreshRuntimes: true)
+                guard Self.endpoint(for: host) == endpoint, Set(host.sessionScope.available) == requestedRuntimes else {
+                    throw CancellationError()
+                }
+            }
+            try Task.checkCancellation()
+            guard current == generation else { return }
+            read = try await source.prepareList(port: port)
+            try Task.checkCancellation()
+        } catch {
+            guard current == generation else { return }
+            isCheckingAccess = false
+            isRefreshing = false
+            pendingRuntimes = []
+            if Task.isCancelled || error is CancellationError {
+                if phase == .loading { phase = .idle }
+                return
+            }
+            let issue = error as? LocalGatewayError
+            Self.log.error("session access failed gen=\(current) timeout=\(issue == .accessCheckTimedOut)")
+            // 只有检查超时才保留本机同一来源的可见行。明确拒绝、停服或地址变化时清空。
+            if issue == .accessCheckTimedOut, !sessions.isEmpty, loadedRuntimes == requestedRuntimes {
+                refreshNotice = "本次检查超时，正在显示上次读取的会话。"
+                return
+            }
+            needsAssistantCheck = issue == .assistantNotReady
+            let message = issue?.errorDescription ?? "无法更新助手状态，请稍后重试。"
+            apply(sessions: [], notices: [], hasMore: false, loadedRuntimes: requestedRuntimes,
+                  runtimeFailures: [:], hasMoreByRuntime: [:], phase: .failed(message))
+            return
+        }
+        guard current == generation else { return }
+        isCheckingAccess = false
         // 每一路结果自带 runtime 放进数组。原先用「元组 + 字典」收集，Release（-O）构建下
         // 后到的一路会丢失（#991 实机：Claude 恒为空），调试构建与单测都复现不了。
         let outcomes = await withTaskGroup(of: RuntimeLoadOutcome.self, returning: [RuntimeLoadOutcome].self) { group in
             for runtime in runtimes {
                 group.addTask {
                     do {
-                        let listing = try await source.listSessions(runtime: runtime, port: port, pageBudget: budget)
+                        let listing = try await read(runtime, budget)
                         return RuntimeLoadOutcome(runtime: runtime, listing: listing, errorMessage: nil)
                     } catch {
                         return RuntimeLoadOutcome(runtime: runtime, listing: nil, errorMessage: error.localizedDescription)
@@ -442,7 +497,6 @@ final class SessionsStore {
         }
 
         lastLoaded = Date()
-        lastEndpoint = endpoint
         lastBudget = budget
         warnings = [:]
         var merged: [DesktopSession] = []
@@ -501,6 +555,7 @@ final class SessionsStore {
         hasMoreByRuntime: [SessionRuntime: Bool],
         phase: Phase
     ) {
+        isCheckingAccess = false
         self.sessions = sessions
         self.notices = notices
         self.hasMore = hasMore
@@ -554,8 +609,10 @@ private struct DemoSessionSource: DesktopSessionSource {
         ]
     }
 
-    func listSessions(runtime: SessionRuntime, port: Int, pageBudget: Int) async throws -> DesktopSessionListing {
-        DesktopSessionListing(sessions: sessions.filter { $0.runtime == runtime }, hasMore: false)
+    func prepareList(port: Int) async throws -> DesktopSessionReader {
+        { runtime, _ in
+            DesktopSessionListing(sessions: self.sessions.filter { $0.runtime == runtime }, hasMore: false)
+        }
     }
 }
 #endif

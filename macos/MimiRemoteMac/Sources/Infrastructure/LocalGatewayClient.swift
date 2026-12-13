@@ -142,11 +142,16 @@ struct DesktopSessionListing: Equatable, Sendable {
     var warning: String? = nil
 }
 
+/// 每轮刷新只准备一次。并行读取共享该轮的回环端口和凭据，完成后立即释放。
+typealias DesktopSessionReader = @Sendable (SessionRuntime, Int) async throws -> DesktopSessionListing
+
 protocol DesktopSessionSource: Sendable {
-    func listSessions(runtime: SessionRuntime, port: Int, pageBudget: Int) async throws -> DesktopSessionListing
+    func prepareList(port: Int) async throws -> DesktopSessionReader
 }
 
 enum LocalGatewayError: LocalizedError, Equatable {
+    case accessCheckTimedOut
+    case assistantNotReady
     case claimRejected(String)
     case connectionFailed(String)
     case runtimeUnavailable(String)
@@ -157,6 +162,8 @@ enum LocalGatewayError: LocalizedError, Equatable {
 
     var errorDescription: String? {
         switch self {
+        case .accessCheckTimedOut: "本机会话检查超时，请稍后重试。"
+        case .assistantNotReady: "本机服务还没有确认可用的助手。请重新检查助手状态，或在「助手」中检查登录情况。"
         case .claimRejected(let message): message
         case .connectionFailed(let message): message
         case .runtimeUnavailable(let message): message
@@ -193,7 +200,17 @@ struct LocalGatewayClient: DesktopSessionSource {
     static let defaultPort = 8787
     static let pageSize = 50
 
-    var session: URLSession = .shared
+    // 本机请求和健康检查走相同的直连通道，不使用系统代理、Cookie 或磁盘缓存。
+    private static let loopbackSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        return URLSession(configuration: config, delegate: LocalRequestDelegate(), delegateQueue: nil)
+    }()
+
+    var session: URLSession = LocalGatewayClient.loopbackSession
     var requestTimeout: TimeInterval = 20
 
     /// 状态里的 endpoint 可能是局域网或 Tailscale 地址；本机一律改连 127.0.0.1 的同一端口。
@@ -217,12 +234,22 @@ struct LocalGatewayClient: DesktopSessionSource {
         return params
     }
 
-    func listSessions(runtime: SessionRuntime, port: Int, pageBudget: Int) async throws -> DesktopSessionListing {
+    func prepareList(port: Int) async throws -> DesktopSessionReader {
+        let token = try await claimToken(port: port)
+        return { runtime, budget in
+            try Task.checkCancellation()
+            return try await listSessions(runtime: runtime, port: port, token: token, pageBudget: budget)
+        }
+    }
+
+    private func listSessions(
+        runtime: SessionRuntime, port: Int, token: String, pageBudget: Int
+    ) async throws -> DesktopSessionListing {
         if runtime == .deepseek {
             // DeepSeek 只支持 Harness 原生中继，不允许降级到 app-server。
-            return try await listHarnessSessions(port: port)
+            return try await listHarnessSessions(port: port, token: token)
         }
-        let channel = try await connect(runtime: runtime, port: port)
+        let channel = try await connect(runtime: runtime, port: port, token: token)
         defer { channel.close() }
         return try await Self.readThreadList(runtime: runtime, pageBudget: pageBudget) { cursor in
             try await channel.call("thread/list", params: Self.threadListParams(cursor: cursor))
@@ -275,8 +302,7 @@ struct LocalGatewayClient: DesktopSessionSource {
         return DesktopSessionListing(sessions: sessions, hasMore: cursor != nil, warning: warning)
     }
 
-    private func listHarnessSessions(port: Int) async throws -> DesktopSessionListing {
-        let token = try await claimToken(port: port)
+    private func listHarnessSessions(port: Int, token: String) async throws -> DesktopSessionListing {
         let rpcID = UUID().uuidString
         let request = try harnessListRequest(port: port, token: token, rpcID: rpcID)
         let response: URLResponse
@@ -895,11 +921,6 @@ struct LocalGatewayClient: DesktopSessionSource {
         try writeAllSocket(encodeMaskedClientFrame(opcode: 0x1, payload: Array(initializedData)), to: fd, deadline: deadline)
     }
 
-    private func connect(runtime: SessionRuntime, port: Int) async throws -> LocalJSONRPCChannel {
-        let token = try await claimToken(port: port)
-        return try await connect(runtime: runtime, port: port, token: token)
-    }
-
     private func connect(runtime: SessionRuntime, port: Int, token: String) async throws -> LocalJSONRPCChannel {
         guard let url = URL(string: "ws://127.0.0.1:\(port)/api/app-server/ws?runtime=\(runtime.rawValue)") else {
             throw LocalGatewayError.invalidResponse
@@ -929,20 +950,45 @@ struct LocalGatewayClient: DesktopSessionSource {
         }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.timeoutInterval = 5
+        // pairingGateFor 最长 25 秒，其中助手状态过期后的刷新可用 20 秒。
+        // 不能沿用快速发现的超时，也不要延长实际会话 RPC 的等待时间。
+        request.timeoutInterval = 30
+        request.httpShouldHandleCookies = false
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/vnd.mimi.onboarding.v1+json", forHTTPHeaderField: "Accept")
         request.setValue("1", forHTTPHeaderField: "X-Mimi-Local-Pairing")
         let data: Data
         let response: URLResponse
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await session.data(for: request, delegate: LocalRequestDelegate())
         } catch {
-            throw LocalGatewayError.connectionFailed("连不上本机的 Mimi 服务。")
+            try Task.checkCancellation()
+            switch (error as? URLError)?.code {
+            case .timedOut:
+                throw LocalGatewayError.accessCheckTimedOut
+            case .cancelled:
+                throw CancellationError()
+            case .cannotConnectToHost:
+                throw LocalGatewayError.connectionFailed("本机服务没有响应，请在「概览」中检查服务状态。")
+            default:
+                throw LocalGatewayError.connectionFailed("本机会话检查中断，请重试。")
+            }
         }
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else { throw LocalGatewayError.invalidResponse }
         let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        guard (response as? HTTPURLResponse)?.statusCode == 200 else {
-            throw LocalGatewayError.claimRejected(
-                (object?["error"] as? String) ?? "Mimi 服务拒绝了本机连接。"
-            )
+        guard http.statusCode == 200 else {
+            let code = (object?["error"] as? [String: Any])?["code"] as? String
+            switch (http.statusCode, code) {
+            case (503, "probe_timeout"): throw LocalGatewayError.accessCheckTimedOut
+            case (503, "no_enabled_assistant"): throw LocalGatewayError.assistantNotReady
+            case (409, "workspace_confirmation_required"):
+                throw LocalGatewayError.claimRejected("请在设置中确认可访问的项目目录。")
+            case (401, _), (403, _):
+                throw LocalGatewayError.claimRejected("本机服务拒绝了会话访问，请在「概览」中检查服务状态。")
+            default:
+                throw LocalGatewayError.claimRejected("本机服务暂时无法完成会话检查，请稍后重试。")
+            }
         }
         guard let token = object?["token"] as? String, !token.isEmpty else {
             throw LocalGatewayError.invalidResponse

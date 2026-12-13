@@ -97,6 +97,7 @@ struct AgentCommandClient: Sendable {
         throw AgentClientError.commandFailed("当前 agentd 不支持就绪启动检查，请更新 App。")
     }
     var status: @Sendable () async throws -> AgentStatus
+    var refreshRuntimeStatus: (@Sendable () async throws -> AgentStatus)? = nil
     var readiness: @Sendable () async throws -> AgentStatus
     var statusAt: @Sendable (_ binary: URL) async throws -> AgentStatus
     var doctor: @Sendable (_ fix: Bool) async throws -> DoctorFixResults
@@ -441,6 +442,14 @@ extension AgentCommandClient {
                     binary: binary,
                     arguments: statusArguments(includeRuntime: true),
                     timeout: .seconds(8)
+                ))
+            },
+            refreshRuntimeStatus: {
+                let binary = try requireEmbeddedBinary()
+                return try decode(AgentStatus.self, from: try await execute(
+                    binary: binary,
+                    arguments: statusArguments(includeRuntime: true) + ["--runtime-refresh"],
+                    timeout: AgentCommandTimeouts.network
                 ))
             },
             readiness: {

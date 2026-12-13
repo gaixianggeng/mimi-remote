@@ -141,16 +141,18 @@ final class WorkspaceTests: XCTestCase {
     private struct GatedSource: DesktopSessionSource {
         let gate: AsyncStream<Void>
 
-        func listSessions(runtime: SessionRuntime, port: Int, pageBudget: Int) async throws -> DesktopSessionListing {
-            if runtime == .claude {
-                var iterator = gate.makeAsyncIterator()
-                _ = await iterator.next()
+        func prepareList(port: Int) async throws -> DesktopSessionReader {
+            { runtime, _ in
+                if runtime == .claude {
+                    var iterator = self.gate.makeAsyncIterator()
+                    _ = await iterator.next()
+                }
+                let row = DesktopSession(
+                    threadID: runtime.rawValue, runtime: runtime, title: runtime.title, projectName: "Project", cwd: "",
+                    updatedAt: nil, activity: .idle, holder: nil
+                )
+                return DesktopSessionListing(sessions: [row], hasMore: false)
             }
-            let row = DesktopSession(
-                threadID: runtime.rawValue, runtime: runtime, title: runtime.title, projectName: "Project", cwd: "",
-                updatedAt: nil, activity: .idle, holder: nil
-            )
-            return DesktopSessionListing(sessions: [row], hasMore: false)
         }
     }
 

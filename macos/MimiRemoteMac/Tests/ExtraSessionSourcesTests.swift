@@ -151,3 +151,171 @@ final class ExtraSessionSourcesTests: XCTestCase {
         }
     }
 }
+
+/// 只在测试的临时 URLSession 拦截请求，不接触本机正在运行的后台服务。
+private final class SessionAccessProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url, url.host == "127.0.0.1", url.path == "/api/pair/local",
+              request.httpMethod == "POST", request.timeoutInterval > 25,
+              request.value(forHTTPHeaderField: "X-Mimi-Local-Pairing") == "1",
+              request.value(forHTTPHeaderField: "Accept") == "application/vnd.mimi.onboarding.v1+json",
+              request.value(forHTTPHeaderField: "Authorization") == nil else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let status: Int
+        let data: String
+        switch url.port {
+        case 4001:
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        case 4002:
+            status = 503
+            data = #"{"error":{"code":"probe_timeout"}}"#
+        case 4003:
+            status = 503
+            data = #"{"error":{"code":"no_enabled_assistant"}}"#
+        case 4004:
+            status = 403
+            data = #"{"error":{"code":"probe_timeout"}}"#
+        case 4005:
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        default:
+            status = 200
+            data = #"{"token":"fixture"}"#
+        }
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(data.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor
+final class SessionAccessTests: XCTestCase {
+    private let endpoint = "http://127.0.0.1:8787"
+
+    private actor Source: DesktopSessionSource {
+        private(set) var preparations = 0
+        private var failure: LocalGatewayError?
+
+        func fail(with error: LocalGatewayError?) {
+            failure = error
+        }
+
+        func prepareList(port: Int) async throws -> DesktopSessionReader {
+            preparations += 1
+            if let failure { throw failure }
+            return { runtime, _ in
+                let session = DesktopSession(
+                    threadID: "row", runtime: runtime, title: runtime.title, projectName: "Project",
+                    cwd: "", updatedAt: nil, activity: .idle, holder: nil
+                )
+                return DesktopSessionListing(sessions: [session], hasMore: true)
+            }
+        }
+    }
+
+    func testCheckAllowsFullServerBudgetAndDistinguishesTimeoutRejectionAndConnectionFailure() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SessionAccessProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = LocalGatewayClient(session: session, requestTimeout: 5)
+        let token = try await client.claimToken(port: 4000)
+        XCTAssertEqual(token, "fixture")
+        for port in 4001...4005 {
+            do {
+                _ = try await client.claimToken(port: port)
+                XCTFail("不应允许读取")
+            } catch let error as LocalGatewayError {
+                switch (port, error) {
+                case (4001, .accessCheckTimedOut), (4002, .accessCheckTimedOut), (4003, .assistantNotReady),
+                     (4004, .claimRejected), (4005, .connectionFailed): break
+                default: XCTFail("错误类型不符合预期 \(port) \(error)")
+                }
+            }
+        }
+    }
+
+    func testOneCheckForAllAssistantsAndRefreshTimeoutPreservesListSelectionAndSearch() async throws {
+        let source = Source()
+        let store = SessionsStore(source: source)
+        await store.reload(endpoint: endpoint, runtimes: SessionRuntime.allCases)
+        let requests = await source.preparations
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(store.sessions.count, 4)
+        let priorRows = store.sessions
+        store.choose(.codex)
+        store.query = "Project"
+        let selection = try XCTUnwrap(priorRows.first { $0.runtime == .codex })
+        store.select(selection.id)
+        store.scrollAnchor = selection.id
+        await source.fail(with: .accessCheckTimedOut)
+        await store.reload(endpoint: endpoint, runtimes: SessionRuntime.allCases)
+        XCTAssertEqual(store.phase, .loaded)
+        XCTAssertEqual(store.sessions, priorRows)
+        XCTAssertEqual(store.selectedSession, selection)
+        XCTAssertEqual(store.scrollAnchor, selection.id)
+        XCTAssertTrue(store.isShowingDetail)
+        XCTAssertEqual(store.query, "Project")
+        XCTAssertTrue(store.filteredHasMore)
+        XCTAssertNotNil(store.refreshNotice)
+        XCTAssertFalse(store.isRefreshing)
+        XCTAssertFalse(store.isCheckingAccess)
+        await source.fail(with: nil)
+        await store.reload(endpoint: endpoint, runtimes: SessionRuntime.allCases)
+        XCTAssertNil(store.refreshNotice)
+        XCTAssertEqual(store.selectedSession, selection)
+    }
+
+    func testTimeoutNeverRestoresOtherHostOrHidesRejection() async {
+        let source = Source()
+        let store = SessionsStore(source: source)
+        await source.fail(with: .accessCheckTimedOut)
+        await store.reload(endpoint: endpoint, runtimes: [.codex])
+        guard case .failed(let message) = store.phase else { return XCTFail("首次检查超时应可重试") }
+        XCTAssertTrue(message.contains("超时"))
+        XCTAssertFalse(message.contains("连不上"))
+        for (target, error) in [
+            ("http://127.0.0.1:9000", LocalGatewayError.accessCheckTimedOut),
+            (endpoint, .claimRejected("拒绝")),
+            (endpoint, .assistantNotReady)
+        ] {
+            await source.fail(with: nil)
+            await store.reload(endpoint: endpoint, runtimes: [.codex])
+            XCTAssertEqual(store.sessions.count, 1)
+            await source.fail(with: error)
+            await store.reload(endpoint: target, runtimes: [.codex])
+            XCTAssertTrue(store.sessions.isEmpty)
+            XCTAssertNil(store.refreshNotice)
+            XCTAssertEqual(store.needsAssistantCheck, error == .assistantNotReady)
+        }
+    }
+
+    func testManualRetryRechecksAssistantOnlyWhenRequested() async {
+        let host = HostStore.preview(.ready)
+        let source = Source()
+        let store = SessionsStore(source: source)
+        let sequence = host.statusRequestSequence
+        await source.fail(with: .assistantNotReady)
+        await store.loadForDisplay(host, recentOnly: false)
+        XCTAssertTrue(store.needsAssistantCheck)
+        XCTAssertEqual(host.statusRequestSequence, sequence)
+        await source.fail(with: nil)
+        await store.reloadFromHost(host)
+        XCTAssertEqual(host.statusRequestSequence, sequence + 1)
+        XCTAssertFalse(store.needsAssistantCheck)
+        XCTAssertEqual(store.phase, .loaded)
+        await store.reloadFromHost(host)
+        XCTAssertEqual(host.statusRequestSequence, sequence + 1)
+    }
+}
