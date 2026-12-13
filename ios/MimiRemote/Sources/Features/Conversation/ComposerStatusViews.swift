@@ -388,6 +388,24 @@ enum ComposerEmbeddedPillPalette {
     }
 }
 
+/// 只限制传给详情的可用高度。直接给 ViewThatFits 加 maxHeight 会让短详情也占满上限。
+private struct PhoneStatusDetailLayout: Layout {
+    let heightLimit: CGFloat?
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let details = subviews.first else { return .zero }
+        var available = proposal
+        if let heightLimit {
+            available.height = min(proposal.height ?? heightLimit, heightLimit)
+        }
+        return details.sizeThatFits(available)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+    }
+}
+
 struct ComposerStatusTray: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -519,14 +537,15 @@ struct ComposerStatusTray: View {
 
         if showsExpandedLayout {
             // 键盘上方空间紧张时只滚动详情，收起按钮、编辑器和操作栏保持可见。
-            ViewThatFits(in: .vertical) {
-                phoneDetails(tokens: tokens).fixedSize(horizontal: false, vertical: true)
-                ScrollView {
-                    phoneDetails(tokens: tokens)
+            PhoneStatusDetailLayout(heightLimit: phoneDetailHeightLimit) {
+                ViewThatFits(in: .vertical) {
+                    phoneDetails(tokens: tokens).fixedSize(horizontal: false, vertical: true)
+                    ScrollView {
+                        phoneDetails(tokens: tokens)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
                 }
-                .scrollBounceBehavior(.basedOnSize)
             }
-            .frame(maxHeight: phoneDetailHeightLimit)
         } else {
             if let missingDirectoryNotice {
                 missingDirectoryBanner(missingDirectoryNotice, tokens: tokens)
