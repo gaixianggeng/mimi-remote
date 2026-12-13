@@ -1,4 +1,7 @@
+import AppKit
 import Foundation
+import SwiftUI
+import Vision
 import XCTest
 @testable import MimiRemoteMac
 
@@ -387,6 +390,74 @@ final class PairingWindowStoreTests: XCTestCase {
         XCTAssertFalse(store.canCopyPairingLink)
         XCTAssertNil(store.issuedPairing)
     }
+
+#if DEBUG
+    func testPairingSheetFitsSmallWorkspaceAndKeepsCodeScannable() async throws {
+        let host = HostStore.preview(.ready)
+        let clock = MutablePairingClock(Date())
+        let sample = String(repeating: "sample-", count: 85)
+        var deps = Self.makeDependencies(report: Self.makePairReport(), now: { clock.now })
+        deps.pair = { network in
+            Self.makePairing(network: network, pairURL: sample, expiresAt: Self.formatUTC(clock.now.addingTimeInterval(600)))
+        }
+        let controller = PairingWindowStore(dependencies: deps)
+        defer { controller.handleDisappear() }
+
+        func render(
+            _ name: String, dark: Bool = false, hasCode: Bool,
+            status: PairingWindowStore? = nil, switching: Bool = false
+        ) throws {
+            host.tailcatStatus = TailcatStatus(
+                enabled: true, running: true, version: nil, derpMapURL: nil, pairedDeviceCount: 0, error: nil, mode: "managed"
+            )
+            let sheet = PairingSheet(
+                store: host, pairingStore: status ?? controller, isApplyingRelay: .constant(switching)
+            )
+            .environment(\.colorScheme, dark ? .dark : .light)
+            let view = NSHostingView(rootView: sheet)
+            let size = view.fittingSize
+            // 600 × 480 的最小工作区，两侧各留 16 pt，纵向为标题栏和下缘留出 64 pt。
+            XCTAssertLessThanOrEqual(size.width, 600 - 32)
+            XCTAssertLessThanOrEqual(size.height, 480 - 64)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                                  backing: .buffered, defer: false)
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            window.contentView = view
+            defer { window.contentView = nil }
+            view.layoutSubtreeIfNeeded()
+            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            // 直接验证 SwiftUI 渲染结果，不写出图片或读取真实配对票据。
+            let request = VNDetectBarcodesRequest()
+            request.symbologies = [.qr]
+            try VNImageRequestHandler(cgImage: XCTUnwrap(bitmap.cgImage)).perform([request])
+            let codes = (request.results ?? []).compactMap(\.payloadStringValue)
+            XCTAssertEqual(codes, hasCode ? [sample] : [], name)
+        }
+
+        await controller.handleAppear()
+        for transport in PairingWindowStore.orderedTransports {
+            controller.selectTransport(transport)
+            await controller.issuePairingQR()
+            XCTAssertEqual(controller.activePairing?.network, transport.pairingNetwork)
+            try render(transport.rawValue, hasCode: true)
+        }
+        controller.selectTransport(.tailcat)
+        await controller.issuePairingQR()
+        try render("dark", dark: true, hasCode: true)
+        try render("switching", hasCode: false, switching: true)
+        clock.advance(by: 601)
+        controller.clearIssuedPairingIfExpired()
+        XCTAssertFalse(controller.canCopyPairingLink)
+        try render("expired", hasCode: false)
+        let blocked = PairingWindowStore(dependencies: Self.makeDependencies(
+            report: Self.makePairReport(assistantReady: false)
+        ))
+        defer { blocked.handleDisappear() }
+        await blocked.handleAppear(preferredTransport: .tailcat)
+        try render("blocked", hasCode: false, status: blocked)
+    }
+#endif
 
     // MARK: - Helpers
 
