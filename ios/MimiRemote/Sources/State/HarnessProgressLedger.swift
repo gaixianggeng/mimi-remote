@@ -26,13 +26,38 @@ final class HarnessProgressLedger {
     private var stepsThrough: [TurnID: Int] = [:]
     private var tasks: [String: Fact.Task] = [:]
     private var order: [String] = []
+    private var deletedTaskIDs = Set<String>()
     private var teamThrough = -1
     private var teamTurn: TurnID?
+    private var pendingMutation: (seq: Int, turn: TurnID?, task: Fact.Task)?
+    private var pendingTasks: [String: Fact.Task] = [:]
+    private var recovering = false
+    private var attemptedThrough = -1
     private var frozen = false
     private var renderedTurns = Set<TurnID>()
     private(set) var rows: [SessionContextSubagent] = []
     private(set) var team: TurnPlanSnapshot?
     private var rendered = false
+
+    // Share a single recovery per parent. A request already in flight can
+    // predate the gap, or another task can change while the first page loads.
+    enum RecoveryResult { case joined, loaded, failed }
+
+    func recoverTeam(using refresh: @escaping @MainActor () async -> RecoveryResult) {
+        guard frozen, !recovering, teamThrough > attemptedThrough else { return }
+        recovering = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.recovering = false }
+            for _ in 0..<2 {
+                guard self.frozen else { break }
+                self.attemptedThrough = self.teamThrough
+                let result = await refresh()
+                guard result != .failed,
+                      result == .joined || self.teamThrough > self.attemptedThrough else { break }
+            }
+        }
+    }
 
     func updateDirectory(_ new: [String: Bool]) {
         guard new != authorized else { return }
@@ -60,28 +85,61 @@ final class HarnessProgressLedger {
                 stepsThrough[turn] = fact.seq
                 plans[turn] = plan
             case .teamChange(let task):
-                guard fact.seq > teamThrough, !frozen else { continue }
+                guard fact.seq > teamThrough else {
+                    // A page older than an unscoped snapshot can locate the
+                    // sole task, but cannot replace it or move a newer list.
+                    if !frozen, teamTurn == nil, tasks.count == 1, tasks[task.id] == task,
+                       let turn = fact.turn {
+                        teamTurn = turn
+                        rendered = false
+                    }
+                    continue
+                }
                 teamThrough = fact.seq
-                teamTurn = fact.turn ?? teamTurn
+                pendingMutation = (fact.seq, fact.turn, task)
+                pendingTasks[task.id] = task
+                guard !frozen else { continue }
                 rendered = false
                 let prior = tasks[task.id]
-                guard prior?.status != "deleted", task.revision == (prior?.revision ?? 0) + 1,
+                guard !deletedTaskIDs.contains(task.id), task.revision == (prior?.revision ?? 0) + 1,
                       task.status != "deleted" || prior != nil else { frozen = true; continue }
                 tasks[task.id] = task
-                guard validGraph(tasks) else {
+                // An independent insertion or a status-only update cannot
+                // invalidate the graph. Check edges only when they change.
+                let graphChanged = task.status == "deleted" || task.dependencies != (prior?.dependencies ?? [])
+                guard !graphChanged || validGraph(tasks) else {
                     tasks[task.id] = prior
                     frozen = true
                     continue
                 }
                 if prior == nil { order.append(task.id) }
+                if task.status == "deleted" { deletedTaskIDs.insert(task.id) }
+                teamTurn = fact.turn
+                pendingMutation = nil
+                pendingTasks.removeValue(forKey: task.id)
             case .teamSnapshot(let list, let failed):
                 guard fact.seq >= teamThrough else { continue }
                 var next: [String: Fact.Task] = [:]
                 for task in list where task.status != "deleted" { next[task.id] = task }
-                guard next.count == list.count, validGraph(next) else { continue }
                 teamThrough = fact.seq
-                teamTurn = fact.turn ?? teamTurn
-                frozen = failed
+                guard !failed, next.count == list.count, validGraph(next),
+                      respectsRevisions(next, at: fact.seq) else {
+                    if !frozen { rendered = false }
+                    frozen = true
+                    continue
+                }
+                if let pendingMutation {
+                    // A later snapshot may include a different task's change in
+                    // an unseen turn. Only a fully accounted list can move.
+                    let expected = tasks.merging(pendingTasks) { _, change in change }
+                    teamTurn = next == expected.filter({ $0.value.status != "deleted" }) ? pendingMutation.turn : nil
+                    for task in pendingTasks.values where task.status == "deleted" { deletedTaskIDs.insert(task.id) }
+                } else if next != tasks.filter({ $0.value.status != "deleted" }) {
+                    teamTurn = nil
+                }
+                pendingMutation = nil
+                pendingTasks.removeAll()
+                frozen = false
                 tasks = next
                 order = list.map(\.id)
                 rendered = false
@@ -162,6 +220,24 @@ final class HarnessProgressLedger {
         }
         renderedTurns = turns
         return changes
+    }
+
+    private func confirms(_ task: Fact.Task, in next: [String: Fact.Task]) -> Bool {
+        task.status == "deleted" ? next[task.id] == nil : next[task.id] == task
+    }
+
+    private func respectsRevisions(_ next: [String: Fact.Task], at seq: Int) -> Bool {
+        if let pendingMutation, seq == pendingMutation.seq, !confirms(pendingMutation.task, in: next) {
+            return false
+        }
+        for (id, row) in next {
+            if deletedTaskIDs.contains(id) { return false }
+            let previous = pendingTasks[id] ?? tasks[id]
+            guard let previous else { continue }
+            if previous.status == "deleted" || row.revision < previous.revision
+                || (row.revision == previous.revision && row != previous) { return false }
+        }
+        return true
     }
 
     // Validate dependency existence and acyclicity without recursive traversal.
