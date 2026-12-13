@@ -256,9 +256,9 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
                 itemID: nil, messageID: nil, clientMessageID: nil, revision: nil, createdAt: nil)))
         }
         let ordered = fresh.orderedRecords
-        let checklistTurns = HarnessProgressScan.checklistTurns(in: ordered)
+        let progressTurns = HarnessProgressScan.progressTurns(in: ordered)
         for raw in ordered {
-            let event = progressScan.accept(raw, checklistTurns: checklistTurns)
+            let event = progressScan.accept(raw, progressTurns: progressTurns)
             // 投影会同步调用 Store；它可能在回调中切页，剩余旧 snapshot 不能继续发布。
             guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
             let reconciliation = reconcile(event)
@@ -287,7 +287,13 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         }
         guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
         progressScan.restoreActive(fresh.activeAttempt?.turn, through: fresh.snapshotCursor)
-        let baseline = HarnessProgressFact.baseline(snapshot, turn: progressScan.latest)
+        var baseline = HarnessProgressFact.baseline(snapshot, turn: progressScan.latest)
+        var teamHistory = HarnessTeamHistory(baseline: baseline)
+        if let location = teamHistory?.prepend(ordered, parent: sessionID) {
+            baseline.append(location)
+        } else if let unchangedAfter = teamHistory?.unchangedAfter {
+            baseline[baseline.count - 1].teamUnchangedAfter = unchangedAfter
+        }
         reportProgress?(sessionID, snapshotContextID, baseline)
         // A legacy, never-started session includes an empty catalog by default.
         // Deliver authoritative clears to an existing observation, not an empty first page.
