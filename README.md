@@ -15,7 +15,7 @@ Codex, Claude Code, your projects, and your sessions all stay on your own comput
 ## What you can do
 
 - **Watch it work:** follow live replies, tool steps, and task status. Pick up a session you started on your computer without re-explaining the project.
-- **Step in anytime:** answer the agent's questions, approve or reject the commands it wants to run, queue the next instruction, or interrupt a running turn. When it needs you, a notification reaches your lock screen.
+- **Step in anytime:** answer the agent's questions, approve or reject the commands it wants to run, queue the next instruction, or interrupt a running turn. Questions and approvals stay in the conversation. Enable notifications to get one alert when the turn ends.
 - **Finish the work:** with Codex, review changes and use Worktree and Git actions from the app.
 - **One phone, several computers:** pair several computers, each with its own credentials, and pick the active one in **Devices**. Sessions stay on the computer that owns them.
 - **One app, several agents:** control both Codex and Claude Code, and optionally DeepSeek Harness. See [Runtimes](#runtimes) for what each one supports.
@@ -31,7 +31,7 @@ Codex, Claude Code, your projects, and your sessions all stay on your own comput
 | --- | --- | --- | --- |
 | What you see on the phone | Your whole desktop, zoomed in to read | Terminal text | Conversation, tool steps, approvals, and changes laid out for the phone |
 | How you reply and approve | Click and type on a tiny screen | Type and press keys in a terminal | A composer and buttons |
-| When the agent needs you | No alert | Needs extra setup | A lock-screen notification |
+| When a turn ends | No alert | Needs extra setup | A lock-screen notification |
 | First connection | Install remote-control software and sign in | Enable SSH, set up keys, install tmux | Install Mimi Remote on the computer, scan a QR code |
 
 Mimi Remote controls agent sessions only. To operate the whole computer or an arbitrary shell from your phone, a remote desktop or SSH client is the better fit.
@@ -70,7 +70,7 @@ flowchart LR
 
 On Windows, the Codex App Server listens on a loopback WebSocket and is not exposed directly to the LAN. If the PC reaches the internet through an unauthenticated Windows system proxy (for example a local proxy app), Codex and Claude started by Mimi Remote use it automatically, including after the proxy app is turned on or off. Upstream proxies that require a 407 authentication challenge, including NTLM or Negotiate, are not supported by this relay; configure a directly usable proxy in `codex.env` or `claude.env` instead.
 
-`agentd` on your computer authenticates the app and routes it to the selected runtime. There is no Mimi account or session hosting. Optional Mimi Relay uses a developer-operated subscription and device authorization service and, when needed, a relay that forwards end-to-end encrypted packets without reading your work. Message notifications are on by default; they go through a small push service that receives only the APNs device token, random identifiers and anonymous short tags for the computer and session, the runtime and event type (such as an approval request or a finished task), and an expiry, never prompts, code, or session content. See the [privacy policy](docs/privacy-policy.md). Keep `agentd` on a private network; do not expose its plain HTTP port to the public Internet.
+`agentd` on your computer authenticates the app and routes it to the selected runtime. There is no Mimi account or session hosting. Optional Mimi Relay uses a developer-operated subscription and device authorization service and, when needed, a relay that forwards end-to-end encrypted packets without reading your work. You can enable turn notifications while viewing a running session. They go through a small push service that receives only the APNs device token, random identifiers and anonymous short tags for the computer and session, the runtime and event type (completed, failed, or stopped), and an expiry, never prompts, code, or session content. See the [privacy policy](docs/privacy-policy.md). Keep `agentd` on a private network; do not expose its plain HTTP port to the public Internet.
 
 Mac, Windows, and Linux hosts also offer an optional self-hosted Tailcat connection, off by default, that lets the app reach the host without the Tailscale app. On Windows it also works without LAN access and adds no firewall rule: turn it on from the notification-area control panel, then choose Tailcat when pairing. Every connection first contacts a DERP relay for discovery and its initial handshake, then moves end-to-end encrypted traffic to a direct path when available. Otherwise, the relay continues forwarding that traffic. The relay processes connection metadata even when traffic later moves to a direct path. For self-hosted Tailcat, the default relay is operated by Tailscale; you can configure your own relay on the host. Mimi Relay uses Mimi-operated relays.
 

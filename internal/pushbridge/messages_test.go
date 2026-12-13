@@ -444,3 +444,77 @@ func TestRouteStoreRetainsDirtySnapshotWhenWriteFails(t *testing.T) {
 		t.Fatal("写失败后的脏快照没有在下一次 Flush 落盘")
 	}
 }
+
+func TestTerminalOnlyDeviceSkipsApprovalsWaitingProgressAndIntermediateResults(t *testing.T) {
+	dir := t.TempDir()
+	m, p := newTestManagerInDir(t, dir, true, "current", "legacy")
+	_, pending, _ := m.PreparePending(codexApproval())
+	old := m.PrepareMessage(Message{Runtime: "codex", ThreadID: "t", MessageID: "turn:old", Event: EventTurnCompleted, Intermediate: true})
+	device, _ := m.Devices().Get("current")
+	device.TerminalOnly = true
+	device.SupportsHolderWaiting = true
+	if _, err := m.RegisterDevice(device); err != nil {
+		t.Fatal(err)
+	}
+	pending(context.Background())
+	old(context.Background())
+	if got := p.events(EventTurnCompleted); len(got) != 1 || got[0].DeviceID != "legacy" {
+		t.Fatal("upgrade must suppress prepared intermediate results")
+	}
+	if got := p.events(EventApprovalPending); len(got) != 1 || got[0].DeviceID != "legacy" {
+		t.Fatalf("unexpected approval after upgrade: %v", got)
+	}
+	m, p = newTestManagerInDir(t, dir, true)
+	if m.LiveActivities().deviceActive("current") {
+		t.Fatal("progress must stay off after restart")
+	}
+	if err := m.RetireDevice("legacy"); err != nil {
+		t.Fatal(err)
+	}
+	if _, send, created := m.PreparePending(claudeApproval()); send != nil || created {
+		t.Fatal("terminal-only devices must not get approval handles")
+	}
+	message := Message{Runtime: "claude", ThreadID: "thread", MessageID: "turn:first", Event: EventHolderWaiting}
+	if m.PrepareMessage(message) != nil {
+		t.Fatal("waiting must not notify")
+	}
+	message.Event = EventTurnCompleted
+	message.Intermediate = true
+	if m.PrepareMessage(message) != nil {
+		t.Fatal("intermediate completion must not notify")
+	}
+	message.Intermediate = false
+	if m.PrepareMessage(message) != nil {
+		t.Fatal("late replay of a skipped result")
+	}
+	message.MessageID = "turn:last"
+	send := m.PrepareMessage(message)
+	if send == nil {
+		t.Fatal("missing final notification")
+	}
+	send(context.Background())
+	if len(p.events(EventTurnCompleted)) != 1 || m.PrepareMessage(message) != nil {
+		t.Fatal("expected one result")
+	}
+}
+
+func TestRecordedTurnRespectsScopeAndExpiry(t *testing.T) {
+	manager, _ := newTestManager(t, true, "one")
+	now := time.Now()
+	manager.now = func() time.Time { return now }
+	if manager.PrepareMessage(Message{
+		Runtime: "codex", ThreadID: "thread", MessageID: "turn:first", Event: EventTurnFailed,
+	}) == nil {
+		t.Fatal("expected a terminal message")
+	}
+	if !manager.HasRecordedTurn("codex", "thread", "first") ||
+		manager.HasRecordedTurn("claude", "thread", "first") ||
+		manager.HasRecordedTurn("codex", "other", "first") ||
+		manager.HasRecordedTurn("codex", "thread", "next") {
+		t.Fatal("terminal evidence must match runtime, thread and turn")
+	}
+	now = now.Add(messageTTL)
+	if manager.HasRecordedTurn("codex", "thread", "first") {
+		t.Fatal("an expired result must not hide a later active turn")
+	}
+}

@@ -90,7 +90,15 @@ struct DebugLaunchConfiguration {
     }
 
     static func current(processInfo: ProcessInfo = .processInfo) -> DebugLaunchConfiguration {
-        parse(arguments: processInfo.arguments, environment: processInfo.environment)
+        var environment = processInfo.environment
+        // 共享模拟器可能继承截图开关。单元测试需要各自的连接档案，不能让演示
+        // 电脑替换测试绑定。UI 测试仍可用显式启动参数进入截图模式。
+        if environment["XCTestConfigurationFilePath"] != nil || environment["XCTestBundlePath"] != nil {
+            for key in ["MIMI_DEBUG_SEED_STORE_UI", "MIMI_DEBUG_SEED_UI", "MIMI_DEBUG_SKIP_PAIRING"] {
+                environment.removeValue(forKey: key)
+            }
+        }
+        return parse(arguments: processInfo.arguments, environment: environment)
     }
 
     /// 启动参数显式指定了落点页（打开种子会话的 `--debug-open-conversation` 除外）。

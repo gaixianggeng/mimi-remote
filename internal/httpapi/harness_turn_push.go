@@ -256,11 +256,20 @@ func (watchers *harnessTurnPushWatchers) observe(
 		if messageID == "" {
 			return pushbridge.Message{}, false, done
 		}
+		// 尚未收到回执的提交可能被拒，不能据此吞掉当前结果。
+		intermediate := false
+		for _, next := range watcher.pending {
+			if next.mayBeAccepted {
+				intermediate = true
+				break
+			}
+		}
 		return pushbridge.Message{
-			Runtime:   pushbridge.RuntimeDeepSeek,
-			ThreadID:  watcher.sessionID,
-			MessageID: messageID,
-			Event:     event,
+			Intermediate: intermediate,
+			Runtime:      pushbridge.RuntimeDeepSeek,
+			ThreadID:     watcher.sessionID,
+			MessageID:    messageID,
+			Event:        event,
 		}, true, done
 	}
 	return pushbridge.Message{}, false, false

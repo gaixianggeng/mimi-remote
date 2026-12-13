@@ -8,38 +8,54 @@ struct LockScreenApprovalSettingsView: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var store: LockScreenApprovalStore
-    @EnvironmentObject private var liveActivityCoordinator: LiveActivityCoordinator
     @AppStorage("agentd.developerMode") private var developerModeEnabled = false
     @State private var isBusy = false
     @State private var showsConsent = false
     @State private var showsRebindConfirmation = false
     @State private var rebindAfterConsent = false
 
+    private var needsPermission: Bool {
+        store.notificationsEnabled && (store.status == .permissionRequired || store.status == .notificationsDenied)
+    }
+
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         Form {
             Section {
-                Toggle(isOn: toggleBinding) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(L10n.text("ui.push_receive_notifications"))
-                            .font(themeStore.uiFont(.body))
-                            .foregroundStyle(tokens.primaryText)
-                        Text(store.notificationStatusDescription)
-                            .font(themeStore.uiFont(.footnote))
-                            .foregroundStyle(tokens.secondaryText)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                let label = VStack(alignment: .leading, spacing: 4) {
+                    Text(L10n.text("ui.push_receive_notifications"))
+                        .font(themeStore.uiFont(.body))
+                        .foregroundStyle(tokens.primaryText)
+                    Text(store.notificationStatusDescription)
+                        .font(themeStore.uiFont(.footnote))
+                        .foregroundStyle(tokens.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-                .disabled(isBusy)
-                .accessibilityIdentifier("settings.lockScreenApproval.toggle")
+                if needsPermission {
+                    label
+                } else {
+                    Toggle(isOn: toggleBinding) { label }
+                        .disabled(isBusy)
+                        .accessibilityIdentifier("settings.lockScreenApproval.toggle")
+                }
 
-                if case .notificationsDenied = store.status, store.notificationsEnabled {
+                if store.notificationsEnabled, case .permissionRequired = store.status {
+                    Button(L10n.text("ui.push_enable_system")) {
+                        Task { await refresh(requestPermission: true) }
+                    }
+                    .disabled(isBusy)
+                    .accessibilityIdentifier("settings.notifications.request")
+                } else if case .notificationsDenied = store.status, store.notificationsEnabled {
                     Button(L10n.text("ui.push_open_system_settings")) {
                         if let url = URL(string: UIApplication.openNotificationSettingsURLString) {
                             openURL(url)
                         }
                     }
                     .accessibilityIdentifier("settings.lockScreenApproval.systemSettings")
+                }
+                if needsPermission {
+                    Button(L10n.text("ui.push_turn_off")) { toggleBinding.wrappedValue = false }
+                        .disabled(isBusy)
                 }
                 if store.hasPendingDisable {
                     Button(L10n.text("ui.push_retry_disable")) {
@@ -58,33 +74,11 @@ struct LockScreenApprovalSettingsView: View {
                 }
             } header: {
                 SettingsGroupHeader(showsDivider: false)
+            } footer: {
+                Text(L10n.text("ui.push_lock_screen_approval_summary"))
+                    .settingsSectionFooterStyle()
             }
             .settingsGroupRowStyle()
-
-            if LiveActivityCoordinator.isSupportedPlatform {
-                Section {
-                    // 默认关闭（#1004），跟随消息通知总开关：活动票据只能挂在已登记消息提醒的设备上（#830）。
-                    Toggle(isOn: liveActivityToggleBinding) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(L10n.text("ui.live_activity_toggle"))
-                                .font(themeStore.uiFont(.body))
-                                .foregroundStyle(tokens.primaryText)
-                            Text(L10n.text(LiveActivitySettingsCopy.statusKey(
-                                notificationsEnabled: store.notificationsEnabled,
-                                availability: liveActivityCoordinator.availability
-                            )))
-                                .font(themeStore.uiFont(.footnote))
-                                .foregroundStyle(tokens.secondaryText)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .disabled(!store.notificationsEnabled)
-                    .accessibilityIdentifier("settings.lockScreenApproval.liveActivityToggle")
-                } header: {
-                    SettingsGroupHeader()
-                }
-                .settingsGroupRowStyle()
-            }
 
             if let profileID = store.registeredProfileID {
                 Section {
@@ -168,26 +162,18 @@ struct LockScreenApprovalSettingsView: View {
         }
     }
 
-    /// 消息通知关闭时显示为关、不可操作；用户自己的选择保留，重新开启通知后恢复。
-    private var liveActivityToggleBinding: Binding<Bool> {
-        Binding(
-            get: { store.notificationsEnabled && liveActivityCoordinator.isToggleOn },
-            set: { liveActivityCoordinator.setToggle($0) }
-        )
-    }
-
     private var toggleBinding: Binding<Bool> {
         Binding(get: { store.notificationsEnabled }, set: { desired in
             store.setNotificationsEnabled(desired)
             if desired {
-                Task { await refresh() }
+                Task { await refresh(requestPermission: true) }
             } else {
                 Task { await disable() }
             }
         })
     }
 
-    private func refresh() async {
+    private func refresh(requestPermission: Bool = false) async {
         guard !isBusy else { return }
         isBusy = true
         defer { isBusy = false }
@@ -198,6 +184,9 @@ struct LockScreenApprovalSettingsView: View {
         do {
             let client = profileID == activeID ? activeClient
                 : try await LockScreenApprovalRouting.client(profileID: profileID, appStore: appStore)
+            if requestPermission && store.hostSupportsPush(for: profileID) && store.hasConsented(for: profileID) {
+                await store.requestPermissionIfNeeded()
+            }
             await store.synchronize(client: client, profileID: profileID)
         } catch {
             if store.hasPendingDisable {
@@ -224,6 +213,8 @@ struct LockScreenApprovalSettingsView: View {
         guard store.notificationsEnabled else { return }
         // 只有明确换绑且旧电脑不可用时，才直接撤销旧服务凭据。
         let takeOver = rebind && (previousClient == nil || store.status == .previousHostUnavailable)
+        await store.requestPermissionIfNeeded()
+        guard store.notificationsEnabled else { return }
         await store.enable(
             client: client, profileID: profileID,
             previousClient: previousClient, previousClientProfileID: previousID,

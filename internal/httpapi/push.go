@@ -105,6 +105,7 @@ type pushDeviceRegisterRequest struct {
 	Ticket                string `json:"ticket"`
 	ExpiresAt             string `json:"expires_at"`
 	Platform              string `json:"platform,omitempty"`
+	TerminalOnly          bool   `json:"terminal_only,omitempty"`
 	SupportsHolderWaiting bool   `json:"supports_holder_waiting,omitempty"`
 	// 能解码 runtime=deepseek 回复提醒的 App 才声明；旧版 App 不会收到 DeepSeek 推送。
 	SupportsDeepSeekMessages bool `json:"supports_deepseek_messages,omitempty"`
@@ -140,6 +141,7 @@ func (r *Router) pushRegisterDevice(w http.ResponseWriter, req *http.Request) {
 		ID:                       strings.TrimSpace(body.DeviceID),
 		Ticket:                   strings.TrimSpace(body.Ticket),
 		Platform:                 strings.TrimSpace(body.Platform),
+		TerminalOnly:             body.TerminalOnly,
 		SupportsHolderWaiting:    body.SupportsHolderWaiting,
 		SupportsDeepSeekMessages: body.SupportsDeepSeekMessages,
 		ExpiresAt:                expiry,
@@ -152,6 +154,7 @@ func (r *Router) pushRegisterDevice(w http.ResponseWriter, req *http.Request) {
 		"device_id":                  device.ID,
 		"expires_at":                 device.ExpiresAt.UTC().Format(time.RFC3339),
 		"needs_refresh":              device.NeedsRefresh(time.Now()),
+		"terminal_only":              device.TerminalOnly,
 		"supports_holder_waiting":    device.SupportsHolderWaiting,
 		"supports_deepseek_messages": device.SupportsDeepSeekMessages,
 	})
@@ -192,6 +195,7 @@ func (r *Router) pushStatusHandler(w http.ResponseWriter, req *http.Request) {
 			"platform":                   device.Platform,
 			"expires_at":                 device.ExpiresAt.UTC().Format(time.RFC3339),
 			"needs_refresh":              device.NeedsRefresh(time.Now()),
+			"terminal_only":              device.TerminalOnly,
 			"supports_holder_waiting":    device.SupportsHolderWaiting,
 			"supports_deepseek_messages": device.SupportsDeepSeekMessages,
 			"live_activity_start":        liveActivityStart,
@@ -199,13 +203,14 @@ func (r *Router) pushStatusHandler(w http.ResponseWriter, req *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":             r.push.Enabled(),
-		"provider_configured": r.push.Client().Configured(),
-		"provider_url":        r.cfg.Push.ProviderURL,
-		"environment":         r.push.Environment(),
-		"profile_id":          r.push.ProfileID(),
-		"actionable_kinds":    []string{pushbridge.KindCommand, pushbridge.KindPatch},
-		"devices":             devices,
+		"enabled":                r.push.Enabled(),
+		"provider_configured":    r.push.Client().Configured(),
+		"provider_url":           r.cfg.Push.ProviderURL,
+		"environment":            r.push.Environment(),
+		"profile_id":             r.push.ProfileID(),
+		"supports_terminal_only": true,
+		"actionable_kinds":       []string{pushbridge.KindCommand, pushbridge.KindPatch},
+		"devices":                devices,
 		// 支持 /api/push/live-activities 的 agentd 才回报；旧版缺字段时 App 不登记活动票据。
 		"live_activity": true,
 		// host_tag 与活动 attributes.hostTag 一致，App 据此把活动归到正确的 Mac。
