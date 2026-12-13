@@ -714,13 +714,128 @@ final class HarnessSnapshotReplayTests: XCTestCase {
         }
     }
 
+    func testTeamLocationFollowsLastDeletionAcrossPagesAndWideOpening() async throws {
+        func row(_ type: String, _ seq: Int, _ data: HarnessJSONValue) -> HarnessJSONValue {
+            .object(["type": .string("event"), "event": .object([
+                "type": .string(type), "seq": .number(Double(seq)), "data": data
+            ])])
+        }
+        func task(_ id: String, _ status: String) -> HarnessJSONValue {
+            .object(["id": .string(id), "revision": .number(3), "subject": .string(id),
+                     "status": .string(status), "blockedBy": .array([])])
+        }
+        func change(_ seq: Int, _ task: HarnessJSONValue, root: String? = nil) -> HarnessJSONValue {
+            row("team/task", seq, .object(["version": .number(2), "teamId": .string(root ?? sessionID), "task": task]))
+        }
+        let survivor = task("Tests", "completed")
+        let completion = [
+            row("turn/start", 0, .object(["turn": .number(7)])), change(1, survivor),
+            row("turn/end", 2, .object(["turn": .number(7)]))
+        ]
+        let ordinary = [row("turn/start", 9, .object(["turn": .number(9)])),
+                        row("turn/end", 10, .object(["turn": .number(9)]))]
+        let deletion = task("Review", "deleted")
+        enum Window { case wide, narrow, gap, conflict, foreign, outside }
+        for window in [Window.wide, .narrow, .gap, .conflict, .foreign, .outside] {
+            let rpc = FakeHarnessRPCTransport()
+            let stream = FakeHarnessStreamTransport()
+            let api = HarnessSessionAPIClient(endpoint: "http://localhost", token: "fixture", rpc: rpc, stream: stream)
+            let earlier = [
+                row("turn/start", 3, .object(["turn": .number(8)])),
+                messageRecordValue(type: "assistant/message", seq: 4, text: "Cleanup"),
+                change(5, task("Summary", "deleted"))
+            ]
+            var recent = [
+                change(6, deletion, root: window == .foreign ? "other" : nil),
+                row("step/end", 7, .object(["turn": .number(window == .conflict ? 7 : 8)])),
+                row("turn/end", 8, .object(["turn": .number(8)]))
+            ]
+            if window == .gap { recent.remove(at: 1) }
+            if window == .outside {
+                recent[0] = row("turn/end", 6, .object(["turn": .number(8)]))
+                recent[1] = change(7, deletion)
+            }
+            let pages = [ordinary, recent, earlier, completion]
+            let opening = window == .wide ? pages.reversed().flatMap { $0 } : ordinary
+            var frame = try XCTUnwrap(snapshotValue(cursor: 10, records: opening).objectValue)
+            frame["hasMore"] = .bool(window != .wide)
+            frame["projections"] = .object(["asOfSeq": .number(10), "values": .object([
+                "agentTeam": .object(["tasks": .array([survivor])])
+            ])])
+            let store = SessionContextStore()
+            store.activate(profileID: "host")
+            let key = ScopedSessionID(profileID: "host", sessionID: sessionID)
+            let conversation = ConversationStore()
+            var history: [CodexHistoryMessage] = []
+            var before: String?
+            for (index, records) in pages.enumerated() {
+                rpc.handler = { _ in .success(.object([
+                    "hasMore": .bool(index < 3), "records": .array(records.reversed())
+                ])) }
+                let page: HistoryMessagesPage
+                if index == 0 {
+                    let first = Task {
+                        try await api.messagesPage(sessionID: sessionID, before: nil, limit: 2, loadMode: .full)
+                    }
+                    let id = try await waitForOpenStream(stream: stream, after: 0)
+                    stream.push(carrierValue(streamID: id, value: .object(frame)))
+                    page = try await first.value
+                } else {
+                    let cursor = try XCTUnwrap(before)
+                    if window == .narrow {
+                        // The caller abandons a page before applying its context.
+                        _ = try await api.messagesPage(sessionID: sessionID, before: cursor, limit: 3, loadMode: .full)
+                    }
+                    page = try await api.messagesPage(sessionID: sessionID, before: cursor, limit: 3, loadMode: .full)
+                }
+                before = page.previousCursor
+                if let context = page.context { store.upsert(context, fallbackSessionID: nil) }
+                XCTAssertEqual(store.context(for: sessionID)?.harnessTeam?.steps.map(\.title), ["Tests"])
+                let proven = window == .wide || (window == .narrow && index >= 2)
+                let placed = store.turnProgress.slot(for: key, turn: "h-turn-8")?.content.team
+                XCTAssertEqual(placed?.steps.map(\.title), proven ? ["Tests"] : nil, "\(window) page \(index)")
+                XCTAssertNil(store.turnProgress.slot(for: key, turn: "h-turn-7")?.content.team)
+                XCTAssertNil(store.turnProgress.slot(for: key, turn: "h-turn-9")?.content.team)
+                history.insert(contentsOf: page.messages, at: 0)
+                let messages = conversation.projectedHistoryMessages(history, sessionID: sessionID)
+                let rows = store.turnProgress.layout(for: key).insertingRows(
+                    in: messages.map(ConversationTimelineItem.message), activeTurn: nil
+                )
+                let cards = rows.filter { if case .progress = $0 { return true }; return false }
+                XCTAssertEqual(cards, proven && index >= 2 ? [.progress("h-turn-8")] : [])
+            }
+            await api.shutdownForHostSwitch()
+        }
+    }
+
+    func testTeamMutationRequiresContinuousTurnEvenInTheFirstWindow() {
+        let start = turnEvent(type: "turn/start", seq: 1, turn: 7)
+        let end = turnEvent(type: "turn/end", seq: 5, turn: 8)
+        let mutation = HarnessDurableEvent(type: "team/task", seq: 4, time: nil, data: .object([:]))
+        let step = turnEvent(type: "step/start", seq: 2, turn: 7)
+        let other = turnEvent(type: "step/end", seq: 3, turn: 8)
+        for records in [[start, mutation, end], [start, step, other, mutation, end]] {
+            var history = HarnessProgressScan()
+            var live = HarnessProgressScan()
+            let turns = HarnessProgressScan.progressTurns(in: records)
+            for raw in records {
+                let projected = history.accept(raw, progressTurns: turns)
+                let streamed = live.accept(raw)
+                if raw.type == "team/task" {
+                    XCTAssertNil(projected.data?["turn"])
+                    XCTAssertNil(streamed.data?["turn"])
+                }
+            }
+        }
+    }
+
     func testMidTurnChecklistUsesOnlyConsistentContinuousEvidence() {
         let todo = todos(11, titles: ["Check"])
         let step = turnEvent(type: "step/start", seq: 10, turn: 7)
         let end = turnEvent(type: "turn/end", seq: 12, turn: 7)
-        XCTAssertEqual(HarnessProgressScan.checklistTurns(in: [todo, end]), [11: 7])
-        XCTAssertEqual(HarnessProgressScan.checklistTurns(in: [step, todo]), [11: 7])
-        XCTAssertEqual(HarnessProgressScan.checklistTurns(in: [todo, turnEvent(type: "step/end", seq: 12, turn: 7)]), [11: 7])
+        XCTAssertEqual(HarnessProgressScan.progressTurns(in: [todo, end]), [11: 7])
+        XCTAssertEqual(HarnessProgressScan.progressTurns(in: [step, todo]), [11: 7])
+        XCTAssertEqual(HarnessProgressScan.progressTurns(in: [todo, turnEvent(type: "step/end", seq: 12, turn: 7)]), [11: 7])
         let invalid: [[HarnessDurableEvent]] = [
             [todo], [todo, turnEvent(type: "turn/start", seq: 12, turn: 8)],
             [todo, turnEvent(type: "turn/end", seq: 13, turn: 7)],
@@ -728,10 +843,10 @@ final class HarnessSnapshotReplayTests: XCTestCase {
             [step, todo, todo], [turnEvent(type: "turn/start", seq: 9, turn: 6), todo]
         ]
         for records in invalid {
-            let turns = HarnessProgressScan.checklistTurns(in: records)
+            let turns = HarnessProgressScan.progressTurns(in: records)
             XCTAssertTrue(turns.isEmpty)
             var scan = HarnessProgressScan()
-            let events = records.map { scan.accept($0, checklistTurns: turns) }
+            let events = records.map { scan.accept($0, progressTurns: turns) }
             XCTAssertTrue(events.filter { $0.type == "todo/write" }.allSatisfy { $0.data?["turn"] == nil })
         }
     }
