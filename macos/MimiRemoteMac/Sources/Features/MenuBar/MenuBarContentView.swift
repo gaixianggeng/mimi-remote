@@ -32,9 +32,9 @@ enum MenuBarPresentation {
 
     static func unconfiguredGuideMessage(isOnboardingInProgress: Bool) -> String {
         if isOnboardingInProgress {
-            return "首次设置尚未完成。回到设置向导选择代码目录并检查助手与连接方式，完成后即可在此管理全部开关。"
+            return "首次设置尚未完成。回到设置向导选择代码目录并检查代理与连接方式，完成后即可在此管理全部开关。"
         }
-        return "完成首次设置后，即可在这里管理 AI 编程助手、手机连接方式并生成配对二维码。"
+        return "完成首次设置后，即可在这里管理 AI 编程代理、手机连接方式并生成配对二维码。"
     }
 
     static func unconfiguredGuideButtonTitle(isOnboardingInProgress: Bool) -> String {

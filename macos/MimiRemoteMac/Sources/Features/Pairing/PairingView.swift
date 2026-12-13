@@ -187,7 +187,7 @@ struct PairingSheet: View {
         } else if pairingStore.isCheckingPreflight && pairingStore.report == nil {
             PairingLoadingState(
                 title: "正在检查配对条件",
-                message: "正在核对后台服务、可用助手与连接方式，不会自动开启任何通道。"
+                message: "正在核对后台服务、可用代理与连接方式，不会自动开启任何通道。"
             )
         } else if let preflightError = pairingStore.preflightError {
             PairingPreflightBlockedView(

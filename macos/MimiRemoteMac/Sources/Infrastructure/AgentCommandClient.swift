@@ -254,6 +254,9 @@ extension AgentCommandClient {
                 )
             }
             if result.status != 0 && !allowFailure {
+                if arguments.starts(with: ["codex-front", "runtime"]) || arguments.starts(with: ["codex-front", "update"]) {
+                    throw AgentClientError.commandFailed(Self.codexRuntimeFailure(result, checking: arguments[1] == "runtime"))
+                }
                 let context = errorContext ?? OnboardingValidationContext(
                     surface: .cli,
                     platform: .macos,
@@ -903,6 +906,37 @@ extension AgentCommandClient {
             arguments.append("--runtime")
         }
         return arguments
+    }
+
+    // 仅映射这两个管理命令的固定错误。其他输出可能含本机路径、参数或底层日志。
+    static func codexRuntimeFailure(_ result: CommandResult, checking: Bool) -> String {
+        let fallback = checking
+            ? "暂时无法读取 Codex 后台版本，请重新检查或查看诊断。"
+            : "未能确认 Codex 后台状态，请重新检查。若仍失败，请查看诊断。"
+        guard result.stdout.isEmpty else { return fallback }
+        switch result.stderrText.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "错误：另一项 Codex 管理操作正在进行，请稍后重试。",
+             "错误：Codex 后台正在启动或切换，请稍后重试。":
+            return "Codex 后台正在处理其他操作，请稍后重新检查。"
+        case "错误：请先启动 Mimi 的 Codex 服务，再检查版本。":
+            return "请先启动 Mimi 的 Codex 服务，再重新检查。"
+        case "错误：共享 Codex 的运行配置已改变，请先运行诊断；当前后台保持不变。",
+             "错误：无法准备 Codex 连接修复，请从已安装的 Mimi Remote Mac 运行诊断后重试；后台保持不变。":
+            return "共享连接设置无法验证，后台未更改。请先查看诊断。"
+        case "错误：未能确认 Codex 后台已安全退出，暂不启动新的后台。请重新检查或运行诊断。":
+            return "无法确认原后台已退出，已停止切换。请等任务完成后重新检查。"
+        case "错误：暂时无法安全切换 Codex。请等待任务和排队消息完成，关闭共享会话后重试；仍失败时请运行诊断。":
+            return "请等待任务和排队消息完成，关闭共享会话后重试。"
+        case "错误：Codex 后台已退出，但连接服务尚未重新加载。请重新检查或运行诊断；会话记录已保留。",
+             "错误：Codex 后台已退出，但尚未重新连接成功。请刷新状态或运行诊断；会话记录已保留。":
+            return "原后台已退出，连接尚未恢复。请重新检查，已保存的会话仍在。"
+        case "错误：Codex 连接设置尚未恢复一致。请重新检查或运行诊断；会话记录已保留。":
+            return "共享连接设置仍不一致，请查看诊断。"
+        case "错误：Codex 尚未完成版本切换。请刷新状态后重试；会话记录已保留。":
+            return "切换后的版本未通过验证，请重新检查运行版本。"
+        default:
+            return fallback
+        }
     }
 
     static func handoffCommandArguments(runtime: SessionRuntime, threadID: String, cwd: String) -> [String] {

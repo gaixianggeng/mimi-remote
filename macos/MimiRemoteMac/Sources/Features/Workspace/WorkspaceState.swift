@@ -11,7 +11,7 @@ enum WorkspacePage: Int, CaseIterable, Identifiable {
         case .overview: "概览"
         case .sessions: "会话"
         case .connections: "连接"
-        case .assistants: "助手"
+        case .assistants: "代理"
         case .diagnostics: "诊断"
         }
     }

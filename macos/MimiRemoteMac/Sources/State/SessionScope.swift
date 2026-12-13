@@ -29,10 +29,12 @@ struct SessionScope: Equatable, Sendable {
         }
     }
 
+    static let allDisabledMessage = "这台 Mac 的 AI 编程代理都已关闭。请在「代理」中启用至少一个。"
+
     var emptyMessage: String {
         hostEnabled.isEmpty
-            ? "这台 Mac 的助手都已关闭。请在「助手」中启用至少一个。"
-            : "App 勾选的助手在这台 Mac 上尚未启用。请检查两端的助手设置。"
+            ? Self.allDisabledMessage
+            : "App 勾选的代理在这台 Mac 上尚未启用。请检查两端的代理设置。"
     }
 }
 

@@ -95,7 +95,7 @@ struct SessionsWindowView: View {
             Text(store.actionError ?? "")
         }
         .confirmationDialog(
-            "启用\(runtimeToEnable?.title ?? "助手")？",
+            "启用\(runtimeToEnable?.title ?? "代理")？",
             isPresented: Binding(get: { runtimeToEnable != nil }, set: { if !$0 { runtimeToEnable = nil } }),
             titleVisibility: .visible,
             presenting: runtimeToEnable
@@ -103,7 +103,7 @@ struct SessionsWindowView: View {
             Button("启用 \(runtime.title)") { Task { await enableRuntime(runtime) } }
             Button("取消", role: .cancel) {}
         } message: { _ in
-            Text("启用助手会重新加载服务，其他设备上正在进行的会话可能短暂中断。")
+            Text("启用代理会重新加载服务，其他设备上正在进行的会话可能短暂中断。")
         }
     }
 
@@ -152,12 +152,12 @@ struct SessionsWindowView: View {
                 if store.isRefreshing, store.phase == .loaded { ProgressView().controlSize(.small) }
             }
             if host.workspace.presence.state == .unavailable {
-                Label(scope.sourceCount > 0 ? "同步暂时不可用，沿用上次的助手选择。" : "App 选择暂不可用，显示本机已启用的助手。",
+                Label(scope.sourceCount > 0 ? "同步暂时不可用，沿用上次的代理选择。" : "App 选择暂不可用，显示本机已启用的代理。",
                       systemImage: "exclamationmark.triangle")
                     .font(.callout).foregroundStyle(.secondary)
             } else if scope.sourceCount > 0 {
                 HStack {
-                    Label(scope.sourceCount > 1 ? "合并 \(scope.sourceCount) 个 App 的助手范围" : "使用 App 勾选的助手",
+                    Label(scope.sourceCount > 1 ? "合并 \(scope.sourceCount) 个 App 的代理范围" : "使用 App 勾选的代理",
                           systemImage: "ipad.and.iphone")
                         .font(.callout).foregroundStyle(.secondary)
                     Spacer(minLength: 4)
@@ -181,7 +181,7 @@ struct SessionsWindowView: View {
     }
 
     private func runtimePicker(_ choices: [SessionRuntime]) -> some View {
-        Picker("助手", selection: Binding(
+        Picker("代理", selection: Binding(
             get: { store.filter },
             set: { store.choose($0) }
         )) {
@@ -191,7 +191,7 @@ struct SessionsWindowView: View {
             }
         }
         .labelsHidden()
-        .accessibilityLabel("筛选会话助手")
+        .accessibilityLabel("按代理筛选会话")
         .accessibilityIdentifier("sessions.filter")
     }
 
@@ -241,10 +241,10 @@ struct SessionsWindowView: View {
                 if SessionsStore.endpoint(for: host) == nil {
                     Button("查看服务状态") { host.workspace.navigate(.overview) }
                 } else if store.needsAssistantCheck {
-                    Button("重新检查助手") { Task { await reload() } }
-                    Button("管理助手") { host.workspace.navigate(.assistants) }
+                    Button("重新检查代理") { Task { await reload() } }
+                    Button("管理代理") { host.workspace.navigate(.assistants) }
                 } else if enabledRuntimes.isEmpty {
-                    Button("管理助手") { host.workspace.navigate(.assistants) }
+                    Button("管理代理") { host.workspace.navigate(.assistants) }
                 } else {
                     Button("重试") { Task { await reload() } }
                 }
@@ -306,7 +306,7 @@ struct SessionsWindowView: View {
             // 空页也可能带着后续页（子任务或网关裁掉的条目占满了前几页），
             // 所以空状态里同样要能继续加载，不能把唯一的入口藏起来。
             let title = runtime.map { "还没有 \($0.title) 会话" } ?? "还没有会话"
-            let runtimeText = runtime?.title ?? "助手"
+            let runtimeText = runtime?.title ?? "代理"
             ContentUnavailableView {
                 Label(title, systemImage: "bubble.left.and.bubble.right")
             } description: {
@@ -322,7 +322,7 @@ struct SessionsWindowView: View {
             } description: {
                 Text(hasMore
                     ? "已读取的会话里没有匹配的，更早的会话还没有读取。"
-                    : "换个关键词或助手试试。")
+                    : "换个关键词或代理试试。")
             } actions: {
                 Button("清除搜索和筛选") { store.showAll() }
                 if hasMore { loadMoreButton }
@@ -731,7 +731,7 @@ struct RuntimeDisabledPresentation: Equatable {
         case .agy, .deepseek:
             return RuntimeDisabledPresentation(
                 title: "\(runtime.title) 尚未启用",
-                description: "请在「助手」中检查连接和启用状态。",
+                description: "请在「代理」中检查连接和启用状态。",
                 primaryButtonTitle: "启用 \(runtime.title)",
                 showsClaudeLoginActions: false, loginCommand: ""
             )

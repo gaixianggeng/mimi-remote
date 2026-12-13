@@ -163,7 +163,7 @@ enum LocalGatewayError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .accessCheckTimedOut: "本机会话检查超时，请稍后重试。"
-        case .assistantNotReady: "本机服务还没有确认可用的助手。请重新检查助手状态，或在「助手」中检查登录情况。"
+        case .assistantNotReady: "本机服务还没有确认可用的代理。请重新检查代理状态，或在「代理」中检查登录情况。"
         case .claimRejected(let message): message
         case .connectionFailed(let message): message
         case .runtimeUnavailable(let message): message
@@ -368,7 +368,7 @@ struct LocalGatewayClient: DesktopSessionSource {
         case 429:
             throw LocalGatewayError.runtimeUnavailable("DeepSeek 请求过多，请稍后再试。")
         default:
-            throw LocalGatewayError.runtimeUnavailable("无法读取 DeepSeek 会话，请在「助手」中检查 Harness 连接。")
+            throw LocalGatewayError.runtimeUnavailable("无法读取 DeepSeek 会话，请在「代理」中检查 Harness 连接。")
         }
         guard let response = try? JSONDecoder().decode(HarnessListResponse.self, from: data),
               response.type == "server-response", response.rpcId == rpcID else {
@@ -376,7 +376,7 @@ struct LocalGatewayClient: DesktopSessionSource {
         }
         guard response.result.ok else {
             // HTTP 200 仍可能是上游业务失败。不要将上游详情或启动凭据放进界面。
-            throw LocalGatewayError.runtimeUnavailable("Harness 未能返回会话，请在「助手」中重新检测 DeepSeek。")
+            throw LocalGatewayError.runtimeUnavailable("Harness 未能返回会话，请在「代理」中重新检测 DeepSeek。")
         }
         guard let items = response.result.value?.items else {
             throw LocalGatewayError.invalidResponse
@@ -880,7 +880,7 @@ struct LocalGatewayClient: DesktopSessionSource {
             switch statusCode {
             case 401: throw LocalGatewayError.connectionFailed("本机凭据已失效，请重新打开窗口。")
             case 429: throw LocalGatewayError.connectionFailed("连接数已满，请稍后再试。")
-            case 503: throw LocalGatewayError.runtimeUnavailable("这个助手当前不可用。")
+            case 503: throw LocalGatewayError.runtimeUnavailable("这个代理当前不可用。")
             default: throw LocalGatewayError.connectionFailed("与 Mimi 服务的连接中断了。")
             }
         }
@@ -1114,7 +1114,7 @@ final class LocalJSONRPCChannel: @unchecked Sendable {
         switch (task.response as? HTTPURLResponse)?.statusCode {
         case 401: return .connectionFailed("本机凭据已失效，请重新打开窗口。")
         case 429: return .connectionFailed("连接数已满，请稍后再试。")
-        case 503: return .runtimeUnavailable("这个助手当前不可用。")
+        case 503: return .runtimeUnavailable("这个代理当前不可用。")
         default: return .connectionFailed("与 Mimi 服务的连接中断了。")
         }
     }

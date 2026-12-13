@@ -32,10 +32,10 @@ struct OnboardingChecklistStepView: View {
             }
 
             checkCard(
-                "AI 编程助手",
+                "AI 编程代理",
                 summary: .assistantAny,
                 checks: store.assistantChecks,
-                pendingLabel: "正在检查已安装的 AI 编程助手…"
+                pendingLabel: "正在检查已安装的 AI 编程代理…"
             )
             checkCard(
                 "手机连接方式",
@@ -101,9 +101,9 @@ struct OnboardingChecklistStepView: View {
             return "请先处理配置文件问题，再继续选择代码目录。"
         }
         if store.check(for: .assistantAny)?.state != .ok {
-            return "当前还没有就绪的助手。您仍可先保存代码目录并启动后台服务，稍后再安装或登录任一助手。"
+            return "当前还没有就绪的代理。您仍可先保存代码目录并启动后台服务，稍后再安装或登录任一代理。"
         }
-        return "只要有任意一个助手就绪即可配对手机；未使用的助手可以直接跳过。"
+        return "只要有任意一个代理就绪即可配对手机；未使用的代理可以直接跳过。"
     }
 
     var displaysPendingChecks: Bool { store.isCheckingPreflight }
@@ -447,7 +447,7 @@ enum OnboardingActionLabels {
             case .fullDiskAccess: return "打开完全磁盘访问设置…"
             case .dateTime: return "打开日期与时间设置…"
             case .connections: return "前往连接手机"
-            case .assistants: return "查看助手检查"
+            case .assistants: return "查看代理检查"
             case .hostRecovery: return "查看恢复信息"
             case .windowsFirewall, .windowsNetworkProfile, .managedConnection: return "查看设置"
             }
@@ -460,7 +460,7 @@ enum OnboardingActionLabels {
             switch action {
             case .saveSetup: return "前往保存设置"
             case .enableCodex, .enableClaude, .enableAgy:
-                return isConfigured ? "启用助手" : "设为默认启用"
+                return isConfigured ? "启用代理" : "设为默认启用"
             case .enableTailscale: return "启用 Tailscale"
             case .enableTailcat: return "启用内置连接"
             case .enableLAN: return "启用同一局域网"

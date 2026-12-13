@@ -26,11 +26,11 @@ struct OverviewHeader: View {
         case .loading: return store.startingDetail ?? "正在检查后台服务和连接方式。"
         case .permissions: return "允许后台服务运行后，即可从移动设备访问。"
         case .connections: return "还没有可用的连接方式。"
-        case .checkingAssistants: return "正在检查已启用的助手…"
+        case .checkingAssistants: return "正在检查已启用的代理…"
         case .assistants:
             return HostModuleGroup.agents.modules.contains(where: { store.moduleEnabled($0) })
-                ? "暂无可用于配对的助手，请检查助手状态。"
-                : "请先启用一个助手并完成登录。"
+                ? "暂无可用于配对的代理，请检查代理状态。"
+                : "请先启用一个代理并完成登录。"
         case .pairing:
             let available = HostModuleGroup.connections.modules.filter { module in
                 guard let network = module.network else { return false }
@@ -48,7 +48,7 @@ struct OverviewHeader: View {
         case .connections:
             Button("设置连接", systemImage: "network") { store.workspace.navigate(.connections) }
         case .assistants:
-            Button("管理助手", systemImage: "sparkles") { store.workspace.navigate(.assistants) }
+            Button("管理代理", systemImage: "sparkles") { store.workspace.navigate(.assistants) }
         case .pairing:
             Button("配对设备", systemImage: "qrcode") { store.presentPairing() }
                 .accessibilityIdentifier("overview.pair")
@@ -147,10 +147,10 @@ struct RecentSessionsView: View {
                 HStack {
                     if store.sessionScope.available.isEmpty {
                         Text(store.sessionScope.emptyMessage).foregroundStyle(.secondary)
-                        Button("管理助手") { store.workspace.navigate(.assistants) }
+                        Button("管理代理") { store.workspace.navigate(.assistants) }
                     } else {
                         Text(message).foregroundStyle(.secondary)
-                        Button(sessions.needsAssistantCheck ? "重新检查助手" : "重试") {
+                        Button(sessions.needsAssistantCheck ? "重新检查代理" : "重试") {
                             Task { await sessions.loadForDisplay(store, recentOnly: true, force: true) }
                         }
                     }
@@ -176,7 +176,7 @@ struct RecentSessionsView: View {
                 if recent.isEmpty && sessions.waitingForFilteredSource {
                     ProgressView().controlSize(.small)
                 } else if recent.isEmpty {
-                    Text("暂无最近会话。在手机或电脑上使用已启用的助手后，会话会显示在这里。")
+                    Text("暂无最近会话。在手机或电脑上使用已启用的代理后，会话会显示在这里。")
                         .foregroundStyle(.secondary)
                         .padding(.vertical, 12)
                 }
@@ -218,9 +218,9 @@ struct AssistantOverview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("助手").font(.title3.weight(.semibold))
+                Text("代理").font(.title3.weight(.semibold))
                 Spacer()
-                Button("管理助手") { store.workspace.navigate(.assistants) }.buttonStyle(.link)
+                Button("管理代理") { store.workspace.navigate(.assistants) }.buttonStyle(.link)
             }
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 156), spacing: 8)], alignment: .leading) {
                 ForEach(HostModuleGroup.agents.modules) { module in

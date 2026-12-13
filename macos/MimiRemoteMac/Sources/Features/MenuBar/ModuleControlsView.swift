@@ -96,7 +96,9 @@ struct ModuleDetailView: View {
             Link("如何安装 Codex", destination: OnboardingView.codexSetupURL)
                 .font(.callout)
         } else if let runtime = store.runtime(for: module) {
-            if let version = runtime.version { Text(version).font(.callout).textSelection(.enabled) }
+            if let version = runtime.version, module != .codex || store.owner != .macApp || !store.codexEnabled {
+                Text("版本 \(version)").font(.callout).textSelection(.enabled)
+            }
             if let plan = runtime.effectivePlanType { Text(plan).font(.callout).foregroundStyle(.secondary) }
             if runtime.enabled, store.status?.runtimeStatus?.isExpired() == false,
                runtime.state == .available || runtime.state == .connected,
@@ -193,7 +195,7 @@ struct ModuleDetailView: View {
 
     private var agentDetailCaption: String {
         switch module {
-        case .codex: "使用 Mac 上的 Codex。关闭只阻止 Mimi 使用该助手，不退出 Codex Desktop。"
+        case .codex: "使用 Mac 上的 Codex。关闭只阻止 Mimi 使用该代理，不退出 Codex Desktop。"
         case .claude: "使用本机 Claude Code 与 bridge；请在 Mac 上完成安装和登录。"
         case .agy: "使用本机 Antigravity CLI (agy) 与 ACP 适配器；请在终端运行 agy 完成安装和登录。"
         default: "使用本机运行中的 DeepSeek Harness。关闭只断开 Mimi 的连接，不影响 Harness 本身。"

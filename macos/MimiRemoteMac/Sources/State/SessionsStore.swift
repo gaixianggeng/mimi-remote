@@ -55,7 +55,7 @@ final class SessionsStore {
     private(set) var refreshNotice: String?
 
     var progressTitle: String {
-        isCheckingAccess ? "正在检查助手状态…" : "正在读取会话…"
+        isCheckingAccess ? "正在检查代理状态…" : "正在读取会话…"
     }
     private(set) var pendingRuntimes: Set<SessionRuntime> = []
 
@@ -386,7 +386,7 @@ final class SessionsStore {
 
     private func load(
         endpoint: String?, runtimes: [SessionRuntime], limit: Int? = nil,
-        emptyMessage: String = "这台 Mac 的助手都已关闭。请在「助手」中启用至少一个。",
+        emptyMessage: String = SessionScope.allDisabledMessage,
         recheckHost: HostStore? = nil
     ) async {
         generation += 1
@@ -482,7 +482,7 @@ final class SessionsStore {
                 return
             }
             needsAssistantCheck = issue == .assistantNotReady
-            let message = issue?.errorDescription ?? "无法更新助手状态，请稍后重试。"
+            let message = issue?.errorDescription ?? "无法更新代理状态，请稍后重试。"
             apply(sessions: [], notices: [], hasMore: false, loadedRuntimes: requestedRuntimes,
                   runtimeFailures: [:], hasMoreByRuntime: [:], phase: .failed(message))
             return

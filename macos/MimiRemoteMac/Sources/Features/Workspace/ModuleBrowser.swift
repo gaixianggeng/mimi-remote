@@ -89,7 +89,7 @@ struct ModuleBrowser: View {
                 } else if group == .connections && store.availablePairingNetworks.isEmpty {
                     Text("暂时没有可用的连接方式，请选择一种方式查看设置。").foregroundStyle(.secondary)
                 } else if group == .agents && !group.modules.contains(where: store.moduleEnabled) {
-                    Text("所有助手均已关闭。启用至少一个助手，才能配对移动设备。").foregroundStyle(.secondary)
+                    Text("至少启用一个代理，才能配对移动设备。").foregroundStyle(.secondary)
                 }
             }
             .padding(22)
@@ -109,7 +109,7 @@ struct ModuleBrowser: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if compact {
-                    Button("返回\(group == .agents ? "助手" : "连接")", systemImage: "chevron.left") {
+                    Button("返回\(group == .agents ? "代理" : "连接")", systemImage: "chevron.left") {
                         selection.isPresented = false
                     }
                     .buttonStyle(.plain)
@@ -131,7 +131,10 @@ struct ModuleBrowser: View {
                 ModuleSwitch(store: store, module: selection.selected)
                 Divider()
                 if selection.selected == .codex {
-                    CodexRuntimeUpdateNotice(store: store, showsCurrentVersion: true)
+                    if store.owner == .macApp && store.codexEnabled {
+                        CodexRuntimeUpdateNotice(store: store)
+                        Divider()
+                    }
                     Button("连接 Codex 桌面版…") { store.workspace.sheet = .codexSetup }
                         .disabled(store.workspace.isDemo)
                 }
