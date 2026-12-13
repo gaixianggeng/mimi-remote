@@ -696,6 +696,8 @@ extension SessionStore {
         var requestToken: Int?
         var requestProjectID: String?
         var activeWorkspace: AgentWorkspace?
+        var activeRuntime: String?
+        let consistency: SessionListConsistency = autoAttach ? .fastIndexed : .authoritative
         let hostRequestStartedAt = sessionListNow()
         do {
             let fetchedProjects = try await workspaceHostClientFactory().projects()
@@ -778,7 +780,6 @@ extension SessionStore {
             }
 
             requestProjectID = projectID
-            let consistency: SessionListConsistency = autoAttach ? .fastIndexed : .authoritative
             requestToken = beginSessionFirstPageRequest(
                 projectID: projectID,
                 consistency: consistency
@@ -802,6 +803,7 @@ extension SessionStore {
                 return .cancelled
             }
             activeWorkspace = workspace
+            activeRuntime = runtimeProvider
             // refreshAll 也必须进入首屏列表 single-flight。否则它与前台轮询或手动刷新重叠时，
             // 会向 gateway 发出两个相同 thread/list，后发请求被保护策略拒绝为 -32080。
             // reuseRecent=false 只绕过短缓存，不绕过正在执行的共享请求，仍保持全量刷新的语义。
@@ -817,7 +819,7 @@ extension SessionStore {
             guard isCurrent(), isCurrentSessionPageRequest(projectID: projectID, token: requestToken ?? 0) else {
                 return .cancelled
             }
-            applyWorkspaceSessionFirstPage(
+            let applied = applyWorkspaceSessionFirstPage(
                 workspace: workspace,
                 page: page,
                 runtimeProvider: result.runtimeProvider,
@@ -825,6 +827,9 @@ extension SessionStore {
                 requestedCursor: result.requestedCursor,
                 requestLineage: result.requestLineage
             )
+            if applied, !result.isStale {
+                finishSessionListRecovery(projectID: workspace.id, runtime: result.runtimeProvider)
+            }
 
             if isSelectionLeaseCurrent(foregroundLease),
                let selectedSessionID = foregroundLease.sessionID,
@@ -869,12 +874,13 @@ extension SessionStore {
                     invalidateCarStatusHostObservation(ifNotNewerThan: hostRequestStartedAt)
                 }
             }
-            if let activeWorkspace {
+            if let activeWorkspace, let activeRuntime {
                 // 已经拿到 projects、只是这个工作区的会话加载失败：单独判定该工作区可用性，
                 // 避免把“某个 recent 失效”冒泡成整页错误，也避免冷启动退避一直重试一个已删除目录。
                 await handleWorkspaceLoadFailure(
                     workspace: activeWorkspace,
                     error: error,
+                    runtime: activeRuntime, consistency: consistency,
                     reportForeground: isSelectionLeaseCurrent(foregroundLease),
                     canApplyAfterAvailabilityCheck: isCurrent
                 )
@@ -1020,13 +1026,6 @@ extension SessionStore {
             throw WorkspaceSessionRefreshError.workspaceUnavailable
         }
 
-        if let cooldownDelay = sessionListCooldownDelayNanoseconds(for: workspace) {
-            // 用户已经明确点了刷新：尊重 gateway 的 retry-after，但窗口结束后必须真正请求一次。
-            // 旧逻辑直接返回缓存，会让按钮看似刷新成功，实际要等后台轮询才看到新运行会话。
-            await sessionListSleep(cooldownDelay)
-            try Task.checkCancellation()
-        }
-
         let requestToken = beginSessionFirstPageRequest(
             projectID: workspace.id,
             consistency: .authoritative
@@ -1049,7 +1048,7 @@ extension SessionStore {
                 return
             }
 
-            applyWorkspaceSessionFirstPage(
+            let applied = applyWorkspaceSessionFirstPage(
                 workspace: workspace,
                 page: page,
                 runtimeProvider: result.runtimeProvider,
@@ -1060,6 +1059,9 @@ extension SessionStore {
                 restartsFromFirst: restartFromFirst,
                 requestLineage: result.requestLineage
             )
+            if applied, !result.isStale {
+                finishSessionListRecovery(projectID: workspace.id, runtime: result.runtimeProvider)
+            }
             AppDiagnostics.record(
                 stage: .sessionList,
                 result: .succeeded,

@@ -523,85 +523,93 @@ struct SessionListView: View {
                     onConnectComputer: onConnectComputer ?? manageConnections
                 )
             } else {
-                List {
-                    if hasActiveFilters {
-                        activeFilterChip(tokens: tokens)
-                            .sessionListReadingWidth()
+                SessionListRenderBoundary(
+                    store: sessionStore,
+                    scope: appStore.activeHostScope,
+                    covered: usesCompactNavigation && UIDevice.current.userInterfaceIdiom == .phone
+                        && visibleSessionID != nil
+                ) {
+                    List {
+                        if hasActiveFilters {
+                            activeFilterChip(tokens: tokens)
+                                .sessionListReadingWidth()
+                                .listRowInsets(.init(top: 4, leading: 20, bottom: 8, trailing: 20))
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                        }
+
+                        if presentationState == .content {
+                            if !familyPartition.active.isEmpty {
+                                sessionSection(
+                                    title: L10n.text("ui.in_progress"),
+                                    families: familyPartition.active,
+                                    tokens: tokens,
+                                    projectLabels: projectLabels
+                                )
+                            }
+
+                            if !familyPartition.pinned.isEmpty {
+                                sessionSection(
+                                    title: L10n.text("ui.pinned"),
+                                    families: familyPartition.pinned,
+                                    tokens: tokens,
+                                    projectLabels: projectLabels
+                                )
+                            }
+
+                            ForEach(familyPartition.historyGroups) { group in
+                                sessionSection(
+                                    title: dateBucketTitle(group.bucket),
+                                    families: group.families,
+                                    tokens: tokens,
+                                    projectLabels: projectLabels
+                                )
+                            }
+                        } else if !presentationState.showsCenteredLoading {
+                            sessionListUnavailableContent(state: presentationState, tokens: tokens)
+                                .frame(maxWidth: .infinity)
+                                .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
+                        }
+
+                        if sessionStore.isSessionSearchActive, let notice = sessionStore.remoteSessionSearchNotice {
+                            Text(notice)
+                                .font(.caption)
+                                .foregroundStyle(tokens.secondaryText)
+                                .listRowSeparator(.hidden)
+                                .listRowBackground(Color.clear)
+                                .accessibilityIdentifier("sessions.search.partialFailure")
+                        }
+
+                        // Gateway 过滤后当前页可能没有可见结果但仍给出 nextCursor，入口必须独立于空态展示。
+                        if sessionStore.isSessionSearchActive && sessionStore.sessionSearchHasMore {
+                            Button {
+                                Task { await sessionStore.loadMoreSessionSearchResults() }
+                            } label: {
+                                HStack(spacing: 8) {
+                                    if sessionStore.isLoadingMoreSessionSearchResults {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "magnifyingglass")
+                                    }
+                                    Text(sessionStore.isLoadingMoreSessionSearchResults ? L10n.text("ui.searching_continues") : L10n.text("ui.continue_searching"))
+                                }
+                                .font(themeStore.uiFont(.footnote, weight: .medium))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(tokens.secondaryText)
+                            .disabled(sessionStore.isLoadingMoreSessionSearchResults)
+                            .accessibilityIdentifier("sessions.search.loadMore")
                             .listRowInsets(.init(top: 4, leading: 20, bottom: 8, trailing: 20))
                             .listRowSeparator(.hidden)
                             .listRowBackground(Color.clear)
-                    }
-
-                    if presentationState == .content {
-                        if !familyPartition.active.isEmpty {
-                            sessionSection(
-                                title: L10n.text("ui.in_progress"),
-                                families: familyPartition.active,
-                                tokens: tokens,
-                                projectLabels: projectLabels
-                            )
                         }
-
-                        if !familyPartition.pinned.isEmpty {
-                            sessionSection(
-                                title: L10n.text("ui.pinned"),
-                                families: familyPartition.pinned,
-                                tokens: tokens,
-                                projectLabels: projectLabels
-                            )
-                        }
-
-                        ForEach(familyPartition.historyGroups) { group in
-                            sessionSection(
-                                title: dateBucketTitle(group.bucket),
-                                families: group.families,
-                                tokens: tokens,
-                                projectLabels: projectLabels
-                            )
-                        }
-                    } else if !presentationState.showsCenteredLoading {
-                        sessionListUnavailableContent(state: presentationState, tokens: tokens)
-                            .frame(maxWidth: .infinity)
-                            .listRowBackground(Color.clear)
-                            .listRowSeparator(.hidden)
-                    }
-
-                    if sessionStore.isSessionSearchActive, let notice = sessionStore.remoteSessionSearchNotice {
-                        Text(notice)
-                            .font(.caption)
-                            .foregroundStyle(tokens.secondaryText)
-                            .listRowSeparator(.hidden)
-                            .listRowBackground(Color.clear)
-                            .accessibilityIdentifier("sessions.search.partialFailure")
-                    }
-
-                    // Gateway 过滤后当前页可能没有可见结果但仍给出 nextCursor，入口必须独立于空态展示。
-                    if sessionStore.isSessionSearchActive && sessionStore.sessionSearchHasMore {
-                        Button {
-                            Task { await sessionStore.loadMoreSessionSearchResults() }
-                        } label: {
-                            HStack(spacing: 8) {
-                                if sessionStore.isLoadingMoreSessionSearchResults {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                } else {
-                                    Image(systemName: "magnifyingglass")
-                                }
-                                Text(sessionStore.isLoadingMoreSessionSearchResults ? L10n.text("ui.searching_continues") : L10n.text("ui.continue_searching"))
-                            }
-                            .font(themeStore.uiFont(.footnote, weight: .medium))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 8)
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(tokens.secondaryText)
-                        .disabled(sessionStore.isLoadingMoreSessionSearchResults)
-                        .accessibilityIdentifier("sessions.search.loadMore")
-                        .listRowInsets(.init(top: 4, leading: 20, bottom: 8, trailing: 20))
-                        .listRowSeparator(.hidden)
-                        .listRowBackground(Color.clear)
                     }
                 }
+                .equatable()
                 .listStyle(.plain)
                 .listSectionSpacing(ConversationMetrics.sectionSpacing)
                 // 最新设计把日期恢复成轻量粘性标题，正文保持完全扁平；行距与分隔线由行组件统一控制。
@@ -1951,4 +1959,25 @@ private extension View {
         frame(maxWidth: WorkspaceStripLayout.maxContentWidth - 40, alignment: .leading)
             .frame(maxWidth: .infinity)
     }
+}
+
+/// 手机详情盖住目录时保留原 List 和滚动位置。事件消费、加载和触感仍由外层处理。
+struct SessionListRenderBoundary<Content: View>: View, Equatable {
+    private let storeID: ObjectIdentifier
+    private let scope: HostScope
+    private let liveRevision: UUID?
+    private let content: () -> Content
+
+    init(store: SessionStore, scope: HostScope, covered: Bool, @ViewBuilder content: @escaping () -> Content) {
+        storeID = ObjectIdentifier(store)
+        self.scope = scope
+        liveRevision = covered ? nil : UUID()
+        self.content = content
+    }
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.liveRevision == rhs.liveRevision && lhs.scope == rhs.scope && lhs.storeID == rhs.storeID
+    }
+
+    var body: some View { content() }
 }

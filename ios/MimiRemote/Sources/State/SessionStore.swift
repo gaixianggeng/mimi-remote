@@ -581,6 +581,9 @@ final class SessionStore: ObservableObject {
     /// 独立于 `@Published` completion 存储，使业务等价结果也能更新观测页数而不触发额外发布。
     var observedWorkspaceSessionFirstPageAdvancedPagesByKey: [WorkspaceSessionFirstPageKey: Int] = [:]
     var sessionListCooldownUntilByBudgetKey: [SessionListBudgetKey: Date] = [:]
+    var sessionListRecovery: (
+        id: UUID, projectID: String, runtime: String, message: String, task: Task<Void, Never>
+    )?
     var sessionListReconciliationTasksByProjectID: [String: Task<Void, Never>] = [:]
     var missingRunningSessionStateByID: [SessionID: MissingRunningSessionState] = [:]
     var missingRunningSessionReconciliationTasksByID: [SessionID: Task<Void, Never>] = [:]

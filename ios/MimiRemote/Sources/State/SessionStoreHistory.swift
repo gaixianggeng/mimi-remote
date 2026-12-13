@@ -893,6 +893,7 @@ extension SessionStore {
             return false
         }
         if let policyFailure = historyPolicyFailure(from: error) {
+            recordGlobalHistoryCooldown(error, delay: policyFailure.retryAfterNanoseconds ?? historyPolicyRetryFallbackNanoseconds)
             switch job.loadMode {
             case .full where policyFailure.isGatewayBusy
                 && job.allowPolicyRetry
@@ -1584,7 +1585,9 @@ extension SessionStore {
         reuseRecent: Bool? = nil,
         consistency: SessionListConsistency = .fastIndexed,
         activatesProject: Bool = true,
-        foregroundLease: SessionSelectionLease? = nil
+        foregroundLease: SessionSelectionLease? = nil,
+        recoveryRuntime: String? = nil,
+        remainingListRecoveryRetries: Int = 0
     ) async {
         let canReportForeground: () -> Bool = {
             foregroundLease.map(self.isSelectionLeaseCurrent) ?? true
@@ -1599,6 +1602,14 @@ extension SessionStore {
             return
         }
         projectID = workspace.id
+        if let recovery = sessionListRecovery, recovery.projectID == projectID, recoveryRuntime == nil {
+            if showLoading, consistency == .authoritative {
+                // 手动精确刷新也会等待冷却，接管到期请求，避免在解析主运行时期间抢发第二次。
+                recovery.task.cancel()
+            } else if !showLoading, consistency == .fastIndexed, !recovery.task.isCancelled {
+                return
+            }
+        }
         if activatesProject, selectedProjectID != projectID {
             setSelectedProjectID(projectID)
         }
@@ -1612,18 +1623,23 @@ extension SessionStore {
         }
         var requestToken: Int?
         let hostRequestStartedAt = sessionListNow()
+        let hostScope = appStore.activeHostScope
+        var runtime = recoveryRuntime
         do {
             requestToken = beginSessionFirstPageRequest(
                 projectID: projectID,
                 consistency: consistency
             )
             defer { finishSessionFirstPageRequest(projectID: projectID, token: requestToken ?? 0) }
+            let client = try clientFactory()
+            if runtime == nil { runtime = try await primarySessionRuntimeProvider(client: client) }
             let result = try await sessionListFirstPage(
                 workspace: workspace,
                 limit: Self.initialSessionPageLimit,
                 reuseRecent: reuseRecent ?? !showLoading,
                 consistency: consistency,
-                source: .selectedProject
+                source: .selectedProject,
+                client: client, hostScope: hostScope, runtimeProvider: runtime
             )
             let page = result.page
             guard isCurrentSessionPageRequest(projectID: projectID, token: requestToken ?? 0) else {
@@ -1632,18 +1648,22 @@ extension SessionStore {
             guard !activatesProject || selectedProjectID == projectID else {
                 return
             }
+            if result.isStale, sessionListRecovery?.projectID == projectID {
+                return
+            }
             // refreshSessions 是可见页面的周期 Host API；成功即续期在线证据，
             // 即使会话 payload 未变化，也允许 Widget 在 TTL 中点做有界 heartbeat。
             recordCarStatusHostObservation(at: sessionListNow())
             // 只替换当前项目的会话，避免一次项目点击误删其他项目已经加载好的列表。
-            applyWorkspaceSessionFirstPage(
+            guard applyWorkspaceSessionFirstPage(
                 workspace: workspace,
                 page: page,
                 runtimeProvider: result.runtimeProvider,
                 consistency: consistency,
                 requestedCursor: result.requestedCursor,
                 requestLineage: result.requestLineage
-            )
+            ) else { return }
+            finishSessionListRecovery(projectID: projectID, runtime: result.runtimeProvider)
             if updateStatusMessage, canReportForeground() {
                 setStatusMessage(L10n.plural("ui.sessions_loaded_count", count: filteredSessions.count), presentation: .silent)
             }
@@ -1663,10 +1683,21 @@ extension SessionStore {
                     invalidateCarStatusHostObservation(ifNotNewerThan: hostRequestStartedAt)
                 }
             }
+            if remainingListRecoveryRetries > 0, !Task.isCancelled,
+               let recovery = sessionListRecovery, recovery.projectID == projectID,
+               let failure = sessionListPolicyFailure(from: error) {
+                // 首次恢复若又收到新的限流响应，只按新期限再排一次，不递归追赶。
+                scheduleSessionListRecovery(
+                    workspace: workspace, runtime: recovery.runtime, consistency: consistency,
+                    message: recovery.message, failure: failure,
+                    remainingRetries: remainingListRecoveryRetries - 1
+                )
+            }
             if reportErrorOnFailure, selectedProjectID == projectID {
                 await handleWorkspaceLoadFailure(
                     workspace: workspace,
                     error: error,
+                    runtime: runtime ?? "codex", consistency: consistency,
                     reportForeground: canReportForeground()
                 )
             }
@@ -2425,75 +2456,76 @@ extension SessionStore {
                     requestLineage: largerInFlight.requestLineage
                 )
             }
-            break
-        }
-        let now = sessionListNow()
-        if reuseRecent,
-           key.cursor == nil,
-           let cached = sessionListFirstPageCacheByKey[key]
-                ?? cachedSessionListEntry(
-                    workspace: workspace,
-                    runtimeProvider: runtimeProvider,
-                    minimumLimit: limit,
-                    consistency: consistency,
-                    hostScope: hostScope
-                ),
-           now.timeIntervalSince(cached.loadedAt) < sessionListFirstPageCacheTTL {
-            SessionListDiagnostics.completed(
-                source: source,
-                consistency: consistency,
-                delivery: .cache,
-                count: cached.page.sessions.count,
-                duration: sessionListNow().timeIntervalSince(requestStartedAt)
-            )
-            WorkspaceSwipeSignpost.recordRefreshDelivery(
-                workspaceID: workspace.id,
-                runtime: key.runtimeProvider,
-                delivery: .cache
-            )
-            return SessionListFirstPageResult(
-                page: cached.page,
-                runtimeProvider: key.runtimeProvider,
-                requestedCursor: key.cursor,
-                requestLineage: requestLineage
-            )
-        }
-
-        if let cooldownDelay = sessionListCooldownDelayNanoseconds(for: workspace) {
-            // 只有弱一致性后台轮询可以复用旧页。authoritative 必须等待窗口后真的请求；
-            // 否则 fastIndexed 稀疏缓存会被调用方误记成“精确首屏已完成”。
-            if consistency == .fastIndexed,
-               let stale = cachedSessionListPage(
-                   workspace: workspace,
-                   runtimeProvider: runtimeProvider,
-                   minimumLimit: limit
-               ) {
+            let now = sessionListNow()
+            if reuseRecent,
+               key.cursor == nil,
+               let cached = sessionListFirstPageCacheByKey[key]
+                    ?? cachedSessionListEntry(
+                        workspace: workspace,
+                        runtimeProvider: runtimeProvider,
+                        minimumLimit: limit,
+                        consistency: consistency,
+                        hostScope: hostScope
+                    ),
+               now.timeIntervalSince(cached.loadedAt) < sessionListFirstPageCacheTTL {
                 SessionListDiagnostics.completed(
                     source: source,
                     consistency: consistency,
-                    delivery: .staleCache,
-                    count: stale.sessions.count,
+                    delivery: .cache,
+                    count: cached.page.sessions.count,
                     duration: sessionListNow().timeIntervalSince(requestStartedAt)
                 )
                 WorkspaceSwipeSignpost.recordRefreshDelivery(
                     workspaceID: workspace.id,
                     runtime: key.runtimeProvider,
-                    delivery: .staleCache
+                    delivery: .cache
                 )
                 return SessionListFirstPageResult(
-                    page: stale,
+                    page: cached.page,
                     runtimeProvider: key.runtimeProvider,
                     requestedCursor: key.cursor,
                     requestLineage: requestLineage
                 )
             }
-            // 冷启动或精确刷新等待窗口并继续请求，保证首屏最终自动恢复。
-            await sessionListSleep(cooldownDelay)
-            guard isCurrentWorkspaceIdentity(workspace, hostScope: hostScope),
-                  !Task.isCancelled,
-                  isRequestCurrent?() != false else {
-                throw CancellationError()
+
+            if let cooldownDelay = sessionListCooldownDelayNanoseconds(for: workspace, runtime: runtimeProvider) {
+                // 只有弱一致性后台轮询可以复用旧页。authoritative 必须等待窗口后真的请求；
+                // 否则 fastIndexed 稀疏缓存会被调用方误记成“精确首屏已完成”。
+                if consistency == .fastIndexed, reuseRecent,
+                   let stale = cachedSessionListPage(
+                       workspace: workspace,
+                       runtimeProvider: runtimeProvider,
+                       minimumLimit: limit
+                   ) {
+                    SessionListDiagnostics.completed(
+                        source: source,
+                        consistency: consistency,
+                        delivery: .staleCache,
+                        count: stale.sessions.count,
+                        duration: sessionListNow().timeIntervalSince(requestStartedAt)
+                    )
+                    WorkspaceSwipeSignpost.recordRefreshDelivery(
+                        workspaceID: workspace.id,
+                        runtime: key.runtimeProvider,
+                        delivery: .staleCache
+                    )
+                    return SessionListFirstPageResult(
+                        isStale: true,
+                        page: stale,
+                        runtimeProvider: key.runtimeProvider,
+                        requestedCursor: key.cursor,
+                        requestLineage: requestLineage
+                    )
+                }
+                // 冷启动或精确刷新等待窗口并继续请求，保证首屏最终自动恢复。
+                let before = sessionListNow()
+                await sessionListSleep(cooldownDelay)
+                try Task.checkCancellation()
+                // 等待期间可能已有同查询开始或预算延后，重新检查在途、缓存与截止时间。
+                guard sessionListNow() > before else { throw CancellationError() }
+                continue
             }
+            break
         }
 
         // 续跑只带上当前权威链真正扫描过的 ID，不能把旧缓存或已经“显示更多”的旧页
@@ -2576,7 +2608,6 @@ extension SessionStore {
                     loadedAt: sessionListNow()
                 )
             }
-            clearSessionListCooldown(for: workspace)
             SessionListDiagnostics.completed(
                 source: source,
                 consistency: consistency,
@@ -2597,9 +2628,6 @@ extension SessionStore {
             )
         } catch {
             retireSessionListFirstPageInFlight(key: key, id: requestID)
-            if let policyFailure = sessionListPolicyFailure(from: error) {
-                registerSessionListCooldown(policyFailure, for: workspace)
-            }
             throw error
         }
     }
@@ -2667,6 +2695,14 @@ extension SessionStore {
                 throw CancellationError()
             }
 
+            // 独立翻页和单运行时手动刷新也尊重网关期限，醒来后再校验主机和请求所有权。
+            if fillsPresentationWindow, source != .libraryIndex,
+               let delay = sessionListCooldownDelayNanoseconds(for: workspace, runtime: runtimeProvider) {
+                let before = sessionListNow()
+                await sessionListSleep(delay)
+                guard sessionListNow() > before else { throw CancellationError() }
+                continue
+            }
             let remainingListable = max(1, targetCount - listableSessionIDs.count)
             let rawPageLimit = sessionPresentationFillRawPageLimit(
                 remainingListable: remainingListable,
@@ -2683,14 +2719,18 @@ extension SessionStore {
                 mode: Self.resolvedObservedRPCMode(for: source),
                 pageIndex: basePageIndex + observedAdvancedPages
             )
-            let page = try await WorkspaceSwipeSignpost.$rpcContext.withValue(pageContext) {
-                try await client.sessionsPage(
-                    workspace: workspace,
-                    runtimeProvider: runtimeProvider,
-                    cursor: requestedCursor,
-                    limit: rawPageLimit,
-                    consistency: consistency
-                )
+            let page = try await requestSessionListPage(
+                scope: expectedHostScope, workspace: workspace, runtime: runtimeProvider
+            ) {
+                try await WorkspaceSwipeSignpost.$rpcContext.withValue(pageContext) {
+                    try await client.sessionsPage(
+                        workspace: workspace,
+                        runtimeProvider: runtimeProvider,
+                        cursor: requestedCursor,
+                        limit: rawPageLimit,
+                        consistency: consistency
+                    )
+                }
             }
             SessionListDiagnostics.refreshStage("page_received", startedAt: pageStartedAt, source: source)
             if Task.isCancelled {
@@ -2929,50 +2969,11 @@ extension SessionStore {
             .value
     }
 
-    func sessionListBudgetKey(for workspace: AgentWorkspace) -> SessionListBudgetKey {
-        let workspacePath = standardizedSessionListPath(workspace.path)
-        let rootPath = workspace.rootProjectPath.map(standardizedSessionListPath)
-        let cwd: String
-        if let rootPath, remoteHostPath(workspacePath, isWithin: rootPath) {
-            cwd = rootPath
-        } else {
-            cwd = workspacePath
-        }
-        return SessionListBudgetKey(
-            profileID: appStore.activeHostScope.profileID,
-            connectionGeneration: appStore.connectionGeneration,
-            cwd: cwd
-        )
-    }
-
     func standardizedSessionListPath(_ rawPath: String) -> String {
         // 这是远端宿主路径。只清理传输层空白，避免把 `C:\...` 改写成 iOS 本机路径。
         rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func sessionListCooldownDelayNanoseconds(for workspace: AgentWorkspace) -> UInt64? {
-        let key = sessionListBudgetKey(for: workspace)
-        guard let until = sessionListCooldownUntilByBudgetKey[key] else { return nil }
-        let remaining = until.timeIntervalSince(sessionListNow())
-        guard remaining > 0 else {
-            sessionListCooldownUntilByBudgetKey.removeValue(forKey: key)
-            return nil
-        }
-        return UInt64(ceil(remaining * 1_000_000_000))
-    }
-
-    func registerSessionListCooldown(_ failure: SessionListPolicyFailure, for workspace: AgentWorkspace) {
-        let key = sessionListBudgetKey(for: workspace)
-        let until = sessionListNow().addingTimeInterval(Double(failure.retryAfterNanoseconds) / 1_000_000_000)
-        if let current = sessionListCooldownUntilByBudgetKey[key], current >= until {
-            return
-        }
-        sessionListCooldownUntilByBudgetKey[key] = until
-    }
-
-    func clearSessionListCooldown(for workspace: AgentWorkspace) {
-        sessionListCooldownUntilByBudgetKey.removeValue(forKey: sessionListBudgetKey(for: workspace))
-    }
 
     func prepareSelectedSessionAfterRefresh(
         _ session: AgentSession,

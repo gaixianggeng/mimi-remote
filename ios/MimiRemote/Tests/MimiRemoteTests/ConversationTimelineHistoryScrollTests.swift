@@ -347,6 +347,55 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(reentry.layoutChanges, 0)
     }
 
+    func testFileImageReentrySharesLayoutOnlyWithinTheSameProfileAndWidth() {
+        let cache = ConversationImageLayoutCache()
+        func key(_ profile: String, _ width: CGFloat) -> ConversationImageLayoutCache.Key {
+            .init(media: .init(profileID: profile, resourceID: "thumbnail"),
+                  maximumHeight: 280, maximumWidth: width, fillsWidth: false)
+        }
+        let size = CGSize(width: 210, height: 288)
+        cache.record(size, for: key("one", 310))
+        XCTAssertEqual(cache.size(for: key("one", 310)), size)
+        XCTAssertNil(cache.size(for: key("two", 310)))
+        XCTAssertNil(cache.size(for: key("one", 470)))
+    }
+
+    func testMediaAnchorTracksParagraphInsideLongRowAndHonorsNativeCorrection() throws {
+        let viewport = ConversationTimelineViewport()
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        let window = try mountHistoryViewport(scroll)
+        defer { window.isHidden = true }
+        scroll.contentSize = CGSize(width: 390, height: 4000)
+        scroll.contentOffset.y = 900
+        viewport.bind(scroll)
+        let cell = UICollectionViewCell(frame: CGRect(x: 0, y: 300, width: 390, height: 1600))
+        scroll.addSubview(cell)
+        let marker = UIView(frame: cell.bounds)
+        let text = MessageTextView()
+        text.frame = CGRect(x: 20, y: 810, width: 350, height: 110)
+        let previous = UIView(frame: CGRect(x: 0, y: 500, width: 390, height: 420))
+        scroll.addSubview(previous)
+        let previousID = UUID()
+        viewport.bindAnchorView([previousID], previous)
+        viewport.updateAnchorFrame([previousID], previous.convert(previous.bounds, to: nil))
+        let edge = MessageTextView()
+        edge.frame = CGRect(x: 20, y: 600, width: 350, height: 105)
+        cell.contentView.addSubview(edge)
+        cell.contentView.addSubview(marker)
+        cell.contentView.addSubview(text)
+        let id = UUID()
+        viewport.bindAnchorView([id], marker)
+        viewport.updateAnchorFrame([id], marker.convert(marker.bounds, to: nil))
+        let anchor = try XCTUnwrap(viewport.captureVisibleAnchor(preferText: true))
+        XCTAssertEqual(anchor.candidates.first?.id, id)
+        text.frame.origin.y += 168
+        XCTAssertEqual(viewport.correctedOffset(for: anchor), 1068)
+        scroll.contentOffset.y += 168
+        XCTAssertEqual(viewport.correctedOffset(for: anchor), 1068, "List 已保位，不二次补偿")
+        text.removeFromSuperview()
+        XCTAssertEqual(viewport.correctedOffset(for: anchor), 1068, "原文已回收，回退到校正后的消息位置")
+    }
+
     func testHistoryAnchorIgnoresDisappearedFrameStillInsideViewport() throws {
         let viewport = ConversationTimelineViewport()
         let scrollView = UIScrollView(frame: CGRect(x: 0, y: 0, width: 400, height: 800))

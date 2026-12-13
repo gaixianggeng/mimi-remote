@@ -1424,7 +1424,7 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(try XCTUnwrap(viewport.correctedOffset(for: anchor)), 400)
     }
 
-    private func mountHistoryViewport(_ scrollView: UIScrollView) throws -> UIWindow {
+    func mountHistoryViewport(_ scrollView: UIScrollView) throws -> UIWindow {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         let host = UIViewController()

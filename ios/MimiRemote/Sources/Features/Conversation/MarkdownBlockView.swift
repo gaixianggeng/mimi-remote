@@ -520,10 +520,36 @@ struct ConversationImagePreview: View {
     }
 }
 
+// 文件预览每次仍需重新核权。仅记住已展示过的卡片尺寸，避免滑回时又从 120pt 开始布局。
+@MainActor
+final class ConversationImageLayoutCache {
+    static let shared = ConversationImageLayoutCache()
+
+    struct Key: Hashable {
+        let media: MediaRequestIdentity
+        let maximumHeight: CGFloat
+        let maximumWidth: CGFloat?
+        let fillsWidth: Bool
+    }
+
+    private var sizes: [Key: CGSize] = [:]
+
+    func size(for key: Key) -> CGSize? { sizes[key] }
+
+    func record(_ size: CGSize, for key: Key) {
+        guard size.width > 0, size.height > 0 else { return }
+        if sizes.count >= 128, sizes[key] == nil, let evicted = sizes.keys.first {
+            sizes.removeValue(forKey: evicted)
+        }
+        sizes[key] = size
+    }
+}
+
 private struct ConversationImagePreviewContent: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @Environment(\.conversationTimelineIsScrolling) private var isTimelineScrolling
     @Environment(\.conversationMediaLayoutWillChange) private var mediaLayoutWillChange
+    @Environment(\.conversationDeferredMedia) private var mediaReadyDuringScroll
     @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
     @Environment(\.conversationImageGalleryContext) private var galleryContext
     @State private var embeddedImage: UIImage?
@@ -531,11 +557,14 @@ private struct ConversationImagePreviewContent: View {
     @State private var localFileURL: URL?
     @State private var fallbackGalleryPresentation: ScopedImageGalleryPresentation?
     @State private var isLoadingLocalImage = false
+    @State private var reservedImageSize: CGSize?
+    private let layoutKey: ConversationImageLayoutCache.Key
     @State private var loadError: String?
     @State private var pendingResult: ImageLoadResult?
     @State private var retryGeneration = 0
 
     private struct ImageLoadResult {
+        let id = UUID()
         let image: UIImage?
         var fileURL: URL?
         var error: String?
@@ -580,6 +609,11 @@ private struct ConversationImagePreviewContent: View {
         self.contentSizedMaxWidth = contentSizedMaxWidth
         self.blockPath = blockPath
         self.galleryPresentationOverride = galleryPresentationOverride
+        let key = ConversationImageLayoutCache.Key(
+            media: MediaRequestIdentity(profileID: profileID, resourceID: source.id),
+            maximumHeight: maxHeight, maximumWidth: contentSizedMaxWidth, fillsWidth: fillsAvailableWidth
+        )
+        layoutKey = key
         let cachedImage: UIImage?
         switch source {
         case .dataURL:
@@ -594,7 +628,10 @@ private struct ConversationImagePreviewContent: View {
                 profileID: profileID,
                 maxPixelSize: 1_600
             )
-        case .localPath, .historyMedia, .unsupported:
+        case .localPath, .historyMedia:
+            cachedImage = nil
+            _reservedImageSize = State(initialValue: ConversationImageLayoutCache.shared.size(for: key))
+        case .unsupported:
             cachedImage = nil
         }
         _embeddedImage = State(initialValue: cachedImage)
@@ -621,8 +658,11 @@ private struct ConversationImagePreviewContent: View {
             .presentationBackground(.clear)
         }
         .task(id: ImageLoadAttempt(media: mediaRequestIdentity, retry: retryGeneration)) {
+            pendingResult = nil
             await loadSourceIfNeeded()
         }
+        // 请求可能跨越手势起止，必须在最新的视图环境里决定是否可以发布。
+        .onChange(of: pendingResult?.id) { _, _ in publishPendingImage() }
         .onChange(of: isTimelineScrolling) { _, scrolling in
             if !scrolling { publishPendingImage() }
         }
@@ -815,9 +855,7 @@ private struct ConversationImagePreviewContent: View {
                 loadingPlaceholder
             } else {
                 Button {
-                    Task {
-                        await loadFileImage()
-                    }
+                    retryGeneration += 1
                 } label: {
                     fallback(loadError == nil ? L10n.text("ui.historical_images_not_loaded") : L10n.text("ui.failed_to_load_historical_images"), detail: loadError ?? L10n.text("ui.click_to_load"))
                 }
@@ -842,6 +880,11 @@ private struct ConversationImagePreviewContent: View {
                     .strokeBorder(style.dividerColor, lineWidth: 1)
             }
             .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                if filePlaceholderHeight != nil {
+                    ConversationImageLayoutCache.shared.record(size, for: layoutKey)
+                }
+            }
     }
 
     @ViewBuilder
@@ -897,7 +940,7 @@ private struct ConversationImagePreviewContent: View {
                 .font(style.captionFont)
         }
         .foregroundStyle(resolvedStatusStyle.secondaryColor)
-        .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, minHeight: 120)
+        .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, minHeight: reservedImageSize?.height ?? 120)
         .background(resolvedStatusStyle.tableBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -923,7 +966,11 @@ private struct ConversationImagePreviewContent: View {
             }
         }
         .padding(10)
-        .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, alignment: .leading)
+        .frame(
+            maxWidth: fillsAvailableWidth ? .infinity : nil,
+            minHeight: filePlaceholderHeight,
+            alignment: .leading
+        )
         .background(resolvedStatusStyle.tableBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -932,6 +979,13 @@ private struct ConversationImagePreviewContent: View {
     }
 
     @MainActor
+    private var filePlaceholderHeight: CGFloat? {
+        switch source {
+        case .localPath, .historyMedia: 120
+        default: nil
+        }
+    }
+
     private func loadFileImage() async {
         let isHistory: Bool
         let target: String
@@ -952,11 +1006,7 @@ private struct ConversationImagePreviewContent: View {
             return
         }
         // 缩略图与画廊各自请求授权；同一路径可能在两次请求之间换成另一张图。
-        if localImage == nil {
-            mediaLayoutWillChange()
-            isLoadingLocalImage = true
-        }
-        loadError = nil
+        // 初次显示已有占位。重新校验时保留原卡片，避免错误和占位之间反复变高。
         ConversationScrollDiagnostics.shared.record("media_request", "history=\(isHistory) cached=\(localImage != nil)")
         do {
             HostSwitchSignpost.event("first_media_request")
@@ -999,18 +1049,31 @@ private struct ConversationImagePreviewContent: View {
 
     private func acceptImageResult(_ result: ImageLoadResult) {
         pendingResult = result
-        ConversationScrollDiagnostics.shared.record("media_ready", "deferred=\(isTimelineScrolling) decoded=\(result.image != nil)")
-        publishPendingImage()
+        ConversationScrollDiagnostics.shared.record("media_ready", "decoded=\(result.image != nil)")
     }
 
     private func publishPendingImage() {
-        guard !isTimelineScrolling, let result = pendingResult,
-              sessionStore.mediaProfileScope == profileID else { return }
+        guard let result = pendingResult, sessionStore.mediaProfileScope == profileID else { return }
+        if isTimelineScrolling {
+            mediaReadyDuringScroll()
+            return
+        }
         // 图片任务不受 List 投影冻结约束。将高度变化推迟到手势结束，并在改变状态前建锚。
         let previousImage = localImage ?? embeddedImage
+        if previousImage == nil, !isLoadingLocalImage, result.image == nil, loadError == result.error {
+            pendingResult = nil
+            return
+        }
         if previousImage == nil || previousImage?.size != result.image?.size {
             mediaLayoutWillChange()
         }
+        // 保位由时间线按正文位置完成，避免 SwiftUI 在同一事务再用估计行高移动视口。
+        var transaction = Transaction()
+        transaction.scrollContentOffsetAdjustmentBehavior = .disabled
+        withTransaction(transaction) { presentImage(result) }
+    }
+
+    private func presentImage(_ result: ImageLoadResult) {
         switch source {
         case .localPath, .historyMedia:
             localImage = result.image

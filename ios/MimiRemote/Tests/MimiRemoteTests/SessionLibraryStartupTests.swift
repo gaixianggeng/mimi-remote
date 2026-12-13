@@ -547,3 +547,106 @@ actor InitialLibrarySleepGate {
         sleepers.removeAll()
     }
 }
+
+
+@MainActor
+extension ConversationDataFlowTests {
+    func testSelectedListRecoversAfterFourteenSecondsWithoutManualRefresh() async throws {
+        for startsEmpty in [true, false] {
+            let project = makeProject(id: "cooldown")
+            let existing = makeSession(id: "old", projectID: project.id, title: "old", status: "history", source: "codex")
+            let fresh = makeSession(id: "new", projectID: project.id, title: "new", status: "history", source: "codex")
+            let failure = sessionListPolicyError(retryAfterMs: 13_800)
+            let client = SequencedSessionListClient(
+                projects: [project],
+                results: [.failure(failure), .success(SessionsPage(sessions: [fresh]))]
+            )
+            let gate = PreparedConnectionGate()
+            var now = Date(timeIntervalSince1970: 1_780_000_000)
+            let store = SessionStore(
+                appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                clientFactory: { client }, sessionListNow: { now },
+                sessionListSleep: { delay in
+                    XCTAssertEqual(delay, 13_800_000_000)
+                    await gate.wait()
+                }
+            )
+            store.projects = [project]
+            store.selectedProjectID = project.id
+            if !startsEmpty { store.sessions = [existing] }
+            XCTAssertFalse(store.isControlledGlobalDiscoveryUnavailable(failure))
+            await store.refreshSelectedProjectSessions(showLoading: true)
+            let recovery = try XCTUnwrap(store.sessionListRecovery)
+            await gate.waitUntilStarted()
+            store.finishSessionListRecovery(projectID: project.id, runtime: "claude")
+            XCTAssertEqual(store.sessionListRecovery?.id, recovery.id)
+            await store.refreshSelectedProjectSessions(showLoading: false)
+            XCTAssertEqual(store.statusMessage, L10n.plural("ui.session_list_retry_seconds_count", count: 14))
+            XCTAssertEqual(client.sessionsPageCallCount, 1)
+            XCTAssertEqual(store.filteredSessions.map(\.id), startsEmpty ? [] : [existing.id])
+            now = now.addingTimeInterval(14)
+            await gate.release()
+            await recovery.task.value
+            XCTAssertEqual(client.sessionsPageCallCount, 2)
+            XCTAssertEqual(store.filteredSessions.map(\.id), [fresh.id])
+            XCTAssertNil(store.sessionListRecovery)
+            XCTAssertNil(store.statusMessage)
+            XCTAssertNil(store.errorMessage)
+            XCTAssertNil(store.operationFeedback)
+        }
+    }
+
+    func testCooldownWaiterRejoinsRequestStartedDuringSleep() async throws {
+        let project = makeProject(id: "rejoin")
+        let client = BlockingSessionListRefreshClient(projects: [project], page: SessionsPage(sessions: []), blockOnCall: 1)
+        let gate = PreparedConnectionGate()
+        var now = Date(timeIntervalSince1970: 1_780_000_000)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+            clientFactory: { client }, sessionListNow: { now }, sessionListSleep: { _ in await gate.wait() }
+        )
+        store.projects = [project]
+        let workspace = try XCTUnwrap(store.ensureWorkspaceForKnownProjectID(project.id))
+        store.sessionListCooldownUntilByBudgetKey[store.sessionListBudgetKey(for: workspace)] = now.addingTimeInterval(14)
+        func page() async throws -> SessionsPage {
+            try await store.sessionListFirstPage(
+                workspace: workspace, limit: 20, reuseRecent: false,
+                consistency: .authoritative, source: .workspaceForeground, runtimeProvider: "codex"
+            ).page
+        }
+        let first = Task { try await page() }
+        await gate.waitUntilStarted()
+        now = now.addingTimeInterval(14)
+        let second = Task { try await page() }
+        await client.waitForBlockedSessionListRefresh()
+        await gate.release()
+        for _ in 0..<10 { await Task.yield() }
+        client.releaseBlockedSessionListRefresh()
+        _ = try await first.value
+        _ = try await second.value
+        XCTAssertEqual(client.sessionsPageCallCount, 1)
+    }
+
+    func testOnlyGlobalHistoryLimitBlocksOtherDirectoriesAndGatewayRuntimes() async throws {
+        let project = makeProject(id: "budget")
+        let workspace = AgentWorkspace(project: project)
+        var now = Date(timeIntervalSince1970: 1_780_000_000)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+            logStore: LogStore(), sessionListNow: { now }
+        )
+        XCTAssertFalse(store.recordGlobalHistoryCooldown(sessionListPolicyError(retryAfterMs: 1_000), delay: 1_000_000_000))
+        let error = CodexAppServerConnectionError.appServer(CodexAppServerError(
+            code: -32080, message: "global", data: .object([
+                "method": .string("thread/items/list"), "reason": .string("history_budget_limited"), "scope": .string("global")
+            ])
+        ))
+        XCTAssertTrue(store.recordGlobalHistoryCooldown(error, delay: 14_000_000_000))
+        XCTAssertEqual(store.sessionListCooldownDelayNanoseconds(for: nil), 14_000_000_000)
+        XCTAssertEqual(store.sessionListCooldownDelayNanoseconds(for: workspace, runtime: "claude"), 14_000_000_000)
+        XCTAssertEqual(store.sessionListCooldownDelayNanoseconds(for: workspace, runtime: "agy"), 14_000_000_000)
+        XCTAssertNil(store.sessionListCooldownDelayNanoseconds(for: workspace, runtime: "deepseek"))
+        now = now.addingTimeInterval(14)
+        XCTAssertNil(store.sessionListCooldownDelayNanoseconds(for: workspace))
+    }
+}

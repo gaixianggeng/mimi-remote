@@ -2526,6 +2526,8 @@ extension SessionStore {
     func handleWorkspaceLoadFailure(
         workspace: AgentWorkspace,
         error: Error,
+        runtime: String = "codex",
+        consistency: SessionListConsistency = .fastIndexed,
         reportForeground: Bool = true,
         canApplyAfterAvailabilityCheck: () -> Bool = { true }
     ) async {
@@ -2538,7 +2540,7 @@ extension SessionStore {
             return
         }
         if let policyFailure = sessionListPolicyFailure(from: error) {
-            registerSessionListCooldown(policyFailure, for: workspace)
+            // 在底层请求失败时已登记一次截止时间，合并请求的各个等待者不重复延长。
             let message = L10n.plural(
                 "ui.session_list_retry_seconds_count",
                 count: policyFailure.retryAfterSeconds
@@ -2552,6 +2554,12 @@ extension SessionStore {
                 // 已有列表时继续展示旧数据，同时给出准确等待时间；不能让旧缓存看起来像已刷新成功。
                 setStatusMessage(message)
                 setErrorMessage(nil)
+            }
+            if !isConnectionWarmUpActive || !sessions(forProjectID: workspace.id).isEmpty {
+                scheduleSessionListRecovery(
+                    workspace: workspace, runtime: runtime, consistency: consistency,
+                    message: message, failure: policyFailure
+                )
             }
             return
         }
@@ -2944,6 +2952,8 @@ extension SessionStore {
         observedWorkspaceSessionFirstPageAdvancedPagesByKey = [:]
         workspaceDirectorySessionIDsByKey = [:]
         workspaceCreatedSessionIDsByKey = [:]
+        sessionListRecovery?.task.cancel()
+        sessionListRecovery = nil
         sessionListCooldownUntilByBudgetKey = [:]
         sessionLibraryIndexRefreshJob?.task.cancel()
         sessionLibraryIndexRefreshJob = nil

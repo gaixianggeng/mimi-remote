@@ -123,6 +123,7 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
     private var pressLocation = CGPoint.zero
     private var codeBlocks: [MessageTextDocument.CodeBlock] = []
     private var messageStyle: MessageTextStyle?
+    private(set) var contentRevision: UInt = 0
     private var renderedContent: MessageTextContent?
     private var codeBackgrounds: [UIView] = []
     private var codeLabels: [UILabel] = []
@@ -178,6 +179,7 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         // SwiftUI 会为尺寸探测和状态更新多次计算 body。正文与样式不变时，
         // 沿用当前 TextKit 文档，避免重复构建整段富文本、重设代码控件和触发布局。
         guard renderedContent != content || messageStyle != style else { return }
+        contentRevision &+= 1
         if !appendProvisionalParagraph(content, style: style) {
             apply(content.document(style: style), style: style)
         }

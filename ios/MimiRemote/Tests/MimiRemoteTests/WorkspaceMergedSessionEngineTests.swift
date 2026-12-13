@@ -626,12 +626,13 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
             }
             return .failure(page2Error)
         }
+        var now = Date(timeIntervalSince1970: 1_780_000_000)
         let appStore = makeIsolatedAppStore()
         let store = SessionStore(
             appStore: appStore,
             conversationStore: ConversationStore(),
             logStore: LogStore(),
-            clientFactory: { client }
+            clientFactory: { client }, sessionListNow: { now }
         )
         store.projects = [project]
         store.availableRuntimeProviders = ["codex", "claude"]
@@ -652,6 +653,10 @@ final class WorkspaceMergedSessionEngineTests: XCTestCase {
         XCTAssertEqual(afterRateLimit.visibleSessions.map(\.id), ["x1", "c1"])
         XCTAssertNil(afterRateLimit.partialNotice)
         XCTAssertEqual(coordinator.loadState(for: key), .loaded)
+
+        await coordinator.loadMore(project: project, key: key, sessionStore: store)
+        XCTAssertEqual(client.callCount(for: "claude"), 2, "冷却中翻页不重新请求")
+        now = now.addingTimeInterval(15)
 
         // Next loadMore hits per-runtime CancellationError on page 2: must stop after 1 attempt and stay loaded.
         page2Error = CancellationError()

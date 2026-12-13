@@ -326,6 +326,7 @@ struct ConversationTimelineView: View {
                 timestampFormattingGeneration &+= 1
             }
             .environment(\.conversationMediaLayoutWillChange, scrollController.mediaLayoutWillChange)
+            .environment(\.conversationDeferredMedia, scrollController.mediaReadyDuringScroll)
             .environment(\.conversationBindAnchorView, anchorViewBinder())
             .environment(\.conversationTimelineIsScrolling, scrollController.isInteracting)
             .onDisappear {

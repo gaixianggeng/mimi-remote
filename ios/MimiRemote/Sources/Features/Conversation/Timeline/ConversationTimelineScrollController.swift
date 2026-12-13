@@ -104,6 +104,10 @@ final class ConversationTimelineScrollController {
     @ObservationIgnored private var inputGeneration = 0
     @ObservationIgnored private var anchor: ConversationTimelineViewport.Anchor?
     @ObservationIgnored private var anchorFallbackItemID: String?
+    @ObservationIgnored private var hasDeferredMedia = false
+    @ObservationIgnored private var isMediaAnchor = false
+    @ObservationIgnored private var isHistoryAnchor = false
+    @ObservationIgnored private var historyRebindCheck: ConversationTimelineScrollScheduler.Cancellation?
     @ObservationIgnored private var pending: Pending?
     @ObservationIgnored private var pendingWork: ConversationTimelineScrollScheduler.Cancellation?
     @ObservationIgnored private var anchorExpiration: ConversationTimelineScrollScheduler.Cancellation?
@@ -158,7 +162,10 @@ final class ConversationTimelineScrollController {
             && tail?.renderFingerprint != snapshot.tail?.renderFingerprint
         let visibleTailChanged = structureChanged || assistantTextChanged
         let liveTailChanged = snapshot.changes.contains(.live) && visibleTailChanged
-        beginInput()
+        let keepsReadingAnchor = (isMediaAnchor || isHistoryAnchor) && anchor != nil && mode == .readingHistory
+            && !isInteracting && !snapshot.rows.isEmpty
+            && !snapshot.changes.contains(.localSubmission) && !snapshot.changes.contains(.presentation)
+        if !keepsReadingAnchor { beginInput() }
         revision = snapshot.revision
         hasContent = !snapshot.rows.isEmpty
         tail = snapshot.tail
@@ -200,7 +207,18 @@ final class ConversationTimelineScrollController {
                 pending = .tail(animated: snapshot.changes.contains(.localSubmission), reason: .snapshot)
             }
         case .readingHistory:
-            captureAnchor(restoringRows: snapshot.changes.containsHistoryChange ? snapshot.rows : nil)
+            isHistoryAnchor = isHistoryAnchor || snapshot.changes.containsHistoryChange
+            if keepsReadingAnchor {
+                // 连续补页可能在首批行重新挂载之前到达。保留原文坐标，只更新新快照里的回退行。
+                if structureChanged {
+                    updateAnchorFallback(in: snapshot.rows)
+                    appliedCommands.removeAll(keepingCapacity: true)
+                }
+                scheduleAnchorExpiration()
+                pending = .anchor
+            } else {
+                captureAnchor(restoringRows: isHistoryAnchor ? snapshot.rows : nil)
+            }
         }
         return true
     }
@@ -272,6 +290,13 @@ final class ConversationTimelineScrollController {
             }
         }
         guard isReadable, !isInteracting, let current = viewport.metrics else { return }
+        if isMediaAnchor, !isHistoryAnchor, anchor != nil {
+            // 多个 cell 的 layout 回调可能处于同一轮中间态，等 List 完成原生保位再读正文。
+            metrics = current
+            pending = .anchor
+            schedulePending()
+            return
+        }
         if mode == .readingHistory, let anchor, viewport.correctedOffset(for: anchor) != nil {
             // 按行 ID 找回消息后，重新绑定可能只改变可见 cell、不改变总高度。
             // 此时就在原生布局内完成精校，不等待下一拍 SwiftUI 几何通知。
@@ -298,7 +323,11 @@ final class ConversationTimelineScrollController {
         case .readingHistory:
             if anchor != nil {
                 pending = .anchor
-                applyPending()
+                if isMediaAnchor, !isHistoryAnchor {
+                    schedulePending()
+                } else {
+                    applyPending()
+                }
             }
         }
     }
@@ -322,10 +351,17 @@ final class ConversationTimelineScrollController {
             expansion = nil
         } else if phase == .idle {
             let wasInteracting = isInteracting
+            let reachedTail = (viewport.metrics ?? metrics).map { abs($0.maximumOffsetY - $0.contentOffsetY) <= 4 } ?? false
+            if wasInteracting, hasDeferredMedia, !reachedTail, mode == .readingHistory, pending == nil {
+                // 改写 isInteracting 就会触发 List 重估。仅有待发布图片时，趁原文还在屏幕上先记录它。
+                beginInput()
+                isMediaAnchor = true
+                captureAnchor()
+            }
+            hasDeferredMedia = false
             isInteracting = false
             ownsAnimation = false
             interactionStartOffset = nil
-            let reachedTail = metrics.map { abs($0.maximumOffsetY - $0.contentOffsetY) <= 4 } ?? false
             if wasInteracting, reachedTail {
                 if isReadable { mode = .followingTail }
                 hasUnseenTail = false
@@ -346,10 +382,23 @@ final class ConversationTimelineScrollController {
         }
     }
 
+    func mediaReadyDuringScroll() {
+        if isInteracting { hasDeferredMedia = true }
+    }
+
     func mediaLayoutWillChange() {
-        guard isActive, hasContent, !isInteracting else { return }
+        guard isActive, hasContent, !isInteracting, !viewport.isUserScrolling else { return }
+        // 解锁后多图可能同时完成。沿用第一次的阅读位置，不使用分批展开中的临时位置。
+        if (isMediaAnchor || isHistoryAnchor), anchor != nil {
+            isMediaAnchor = true
+            scheduleAnchorExpiration()
+            pending = .anchor
+            schedulePending()
+            return
+        }
         beginInput()
         if mode == .readingHistory {
+            isMediaAnchor = true
             captureAnchor()
         } else {
             pending = .tail(animated: false, reason: .media)
@@ -460,24 +509,31 @@ final class ConversationTimelineScrollController {
     }
 
     private func captureAnchor(expires: Bool = true, restoringRows: [ConversationTimelineItem]? = nil) {
-        anchor = viewport.captureVisibleAnchor()
-        guard let anchor else { return }
-        if let restoringRows {
-            // 以旧视口的候选顺序寻找新快照中的行，不让新页顺序或总高度决定阅读位置。
-            for candidate in anchor.candidates {
-                if let row = restoringRows.first(where: { $0.anchorMessageIDs.contains(candidate.id) }) {
-                    anchorFallbackItemID = row.id
-                    break
-                }
-            }
-        }
+        anchor = viewport.captureVisibleAnchor(preferText: isMediaAnchor || isHistoryAnchor)
+        guard anchor != nil else { return }
+        if let restoringRows { updateAnchorFallback(in: restoringRows) }
         pending = .anchor
         ConversationScrollDiagnostics.shared.record("anchor_begin", "generation=\(inputGeneration)")
         guard expires else { return }
         scheduleAnchorExpiration()
     }
 
+    private func updateAnchorFallback(in rows: [ConversationTimelineItem]) {
+        historyRebindCheck?.cancel()
+        historyRebindCheck = nil
+        anchorFallbackItemID = nil
+        guard let anchor else { return }
+        // 以旧视口的候选顺序寻找新快照中的行，不让新页顺序或总高度决定阅读位置。
+        for candidate in anchor.candidates {
+            if let row = rows.first(where: { $0.anchorMessageIDs.contains(candidate.id) }) {
+                anchorFallbackItemID = row.id
+                break
+            }
+        }
+    }
+
     private func scheduleAnchorExpiration() {
+        anchorExpiration?.cancel()
         let expectedInput = inputGeneration
         // 这是本次数据提交的取消上限，不是滚动重试。没有新输入时不能永久保留旧阅读锚点。
         anchorExpiration = scheduler.after(.milliseconds(250)) { [weak self] in
@@ -488,8 +544,13 @@ final class ConversationTimelineScrollController {
     }
 
     private func releaseAnchor() {
+        hasDeferredMedia = false
         if anchor != nil { ConversationScrollDiagnostics.shared.record("anchor_end") }
         anchor = nil
+        isMediaAnchor = false
+        isHistoryAnchor = false
+        historyRebindCheck?.cancel()
+        historyRebindCheck = nil
         anchorFallbackItemID = nil
         viewport.releaseAnchor()
         anchorExpiration?.cancel()
@@ -522,10 +583,16 @@ final class ConversationTimelineScrollController {
         guard pending != nil, pendingWork == nil, !isInteracting else { return }
         let expectedEpoch = epoch
         let expectedInput = inputGeneration
-        pendingWork = scheduler.nextTurn { [weak self] in
+        let apply: @MainActor () -> Void = { [weak self] in
             guard let self, self.epoch == expectedEpoch, self.inputGeneration == expectedInput else { return }
             self.pendingWork = nil
             self.applyPending(allowProxyScroll: true)
+        }
+        if isMediaAnchor, case .anchor = pending, !isHistoryAnchor {
+            // List 先按估高临时调整 offset，再结算可见行。合并这几帧，避免追着中间值反向写入。
+            pendingWork = scheduler.after(.milliseconds(64), apply)
+        } else {
+            pendingWork = scheduler.nextTurn(apply)
         }
     }
 
@@ -568,8 +635,7 @@ final class ConversationTimelineScrollController {
                 // ScrollViewProxy 不能在 UIViewRepresentable 的更新/布局回调内使用。
                 // 仍复用本控制器的合并任务，等本轮 SwiftUI 更新结束后再找回行。
                 guard allowProxyScroll else { schedulePending(); return }
-                // 整页前插可能回收所有旧候选。只按稳定行 ID 找回一次，等消息原生
-                // 标记重新绑定后再精确保位，避免 contentSize 估算引入新的反馈循环。
+                // 整页前插可能回收所有旧候选。先按消息 ID 找回原行，再按实际坐标精校。
                 anchorFallbackItemID = nil
                 target = .anchorItem(itemID)
             } else {
@@ -614,12 +680,30 @@ final class ConversationTimelineScrollController {
             ConversationScrollDiagnostics.shared.record("scroll_anchor", "from=\(Int(viewport.metrics?.contentOffsetY ?? current.contentOffsetY)) to=\(Int(offset)) generation=\(inputGeneration)")
         case .item:
             ConversationScrollDiagnostics.shared.record("scroll_expansion")
-        case .anchorItem:
+        case let .anchorItem(itemID):
+            if reason == .historyAnchor { confirmHistoryRebind(itemID, key: key) }
             ConversationScrollDiagnostics.shared.record("scroll_anchor_item")
         }
         execute(ConversationTimelineScrollCommand(target: target, animated: animated))
         // List 本来已在尾部时 scrollTo 不一定产生新回调；已有几何也必须能完成交接。
         confirmInitialPosition()
+    }
+
+    private func confirmHistoryRebind(_ id: String, key: CommandKey) {
+        guard historyRebindCheck == nil, viewport.scrollView is UICollectionView else { return }
+        // 大页更新中 proxy 可能在旧列表上消费命令，未实例化任何旧行。只在整批候选都
+        // 未挂载时补一次；同次前插不得再次安排检查，用户输入和会话换代均会取消。
+        scheduleAnchorExpiration()
+        historyRebindCheck = scheduler.after(.milliseconds(80)) { [weak self] in
+            guard let self, let anchor = self.anchor, self.mode == .readingHistory,
+                  !self.isInteracting, !self.viewport.isUserScrolling else { return }
+            if self.viewport.correctedOffset(for: anchor) == nil {
+                self.appliedCommands.remove(key)
+                self.anchorFallbackItemID = id
+                self.pending = .anchor
+                self.applyPending(allowProxyScroll: true)
+            }
+        }
     }
 
     private func confirmInitialPosition() {

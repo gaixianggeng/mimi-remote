@@ -136,6 +136,7 @@ struct WorkspaceSessionFirstPageCompletion: Equatable {
 }
 
 struct SessionListFirstPageResult {
+    var isStale = false
     let page: SessionsPage
     let runtimeProvider: String
     let requestedCursor: String?
@@ -203,9 +204,9 @@ enum SessionListDiagnostics {
 }
 
 struct SessionListBudgetKey: Hashable {
-    let profileID: String
-    let connectionGeneration: Int
-    let cwd: String
+    let scope: HostScope
+    let runtime: String
+    let cwd: String?
 }
 
 struct SessionListFirstPageInFlight {
