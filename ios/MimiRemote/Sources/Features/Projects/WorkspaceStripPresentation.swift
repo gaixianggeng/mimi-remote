@@ -19,8 +19,7 @@ enum WorkspaceStripLayout {
     static let maxContentWidth: CGFloat = 920
     /// 非选中项在宽屏下最多露出 64pt 名称。它只增加信息密度，不参与选中态材质高亮。
     static let restingNameWidth: CGFloat = 64
-    /// Runtime 筛选器并入胶囊行所需的宽度，单位是扣掉两侧 `horizontalPadding`
-    /// 和设备入口预算后的实际内容宽。
+    /// Runtime 筛选器并入胶囊行所需的宽度，按扣除两侧内边距后的内容宽计算。
     ///
     /// 预算：筛选器 ~158 + 分隔 ~9 + 添加胶囊 52 + 选中胶囊 ~95 + 至少一屏可滑的胶囊余量 ~150。
     /// 结果：iPad mini 竖屏（744 屏宽 / 696 容器）与更宽的 iPad 进入合并态；
@@ -58,7 +57,6 @@ enum WorkspaceStripLayout {
     /// `viewportWidth` 是应用了内边距的外层容器宽，不是设备屏宽。
     static func usesInlineRuntimePicker(
         viewportWidth: CGFloat,
-        showsHostSwitcherInStrip: Bool,
         hasBottomTabBar: Bool,
         contentPadding: CGFloat = horizontalPadding,
         enabledRuntimeCount: Int = 2,
@@ -68,29 +66,25 @@ enum WorkspaceStripLayout {
         // 辅助功能字号下多段控件会挤压工作区胶囊，退回弹窗筛选行保证可读性。
         guard !hasBottomTabBar, !dynamicTypeSize.isAccessibilitySize else { return false }
 
-        let hostSwitcherBudget = showsHostSwitcherInStrip
-            ? WorkbenchChromeIconMetrics.minimumHitTarget + chipSpacing
-            : 0
         let availableContentWidth = minimumContentWidth(viewportWidth: viewportWidth, contentPadding: contentPadding)
         let minimumWidth = inlineRuntimePickerMinimumWidth(
             enabledRuntimeCount: enabledRuntimeCount,
             dynamicTypeSize: dynamicTypeSize
         )
-        return availableContentWidth - hostSwitcherBudget >= minimumWidth
+        return availableContentWidth >= minimumWidth
     }
 
-    /// 首帧先扣除固定的目录与设备按钮，之后使用已扣除全部控件的滚动区实测宽度。
+    /// 首帧只扣除固定的目录按钮和间距，之后使用已扣除全部控件的滚动区实测宽度。
     /// 窄屏优先保留一至两个完整的相邻头像，更多项目可横滑查看。
     static func compactNameWidthLimit(
         projectCount: Int,
         viewportWidth: CGFloat,
-        contentWidth: CGFloat,
-        showsHostSwitcher: Bool
+        contentWidth: CGFloat
     ) -> CGFloat? {
         guard projectCount > 1 else { return nil }
         let control = WorkbenchChromeIconMetrics.minimumHitTarget + compactControlSpacing
-        let width = viewportWidth > 0 ? viewportWidth : contentWidth - control * (showsHostSwitcher ? 2 : 1)
-        guard width > 0 else { return showsHostSwitcher ? 80 : 112 }
+        let width = viewportWidth > 0 ? viewportWidth : contentWidth - control
+        guard width > 0 else { return 112 }
 
         // 选中项两侧各比普通项多 4pt。
         let nameBudget = width - chipHeight - 8

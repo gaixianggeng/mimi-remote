@@ -687,15 +687,14 @@ extension ConversationDataFlowTests {
     }
 
     func testCompactWorkspaceStripReservesWholeNeighborsBeforeAndAfterMeasurement() {
-        // 手机首帧仅知道扣除页面边距的宽度，后续滚动区测量已扣过两枚固定按钮。
+        // 手机首帧仅知道扣除页面边距的宽度，后续滚动区测量只扣除目录按钮和间距。
         let contentWidth: CGFloat = 375 - 32 - 20
-        let viewport = contentWidth - 2 * (WorkbenchChromeIconMetrics.minimumHitTarget + WorkspaceStripLayout.compactControlSpacing)
+        let viewport = contentWidth - WorkbenchChromeIconMetrics.minimumHitTarget - WorkspaceStripLayout.compactControlSpacing
         func limit(_ measured: CGFloat) -> CGFloat? {
             WorkspaceStripLayout.compactNameWidthLimit(
                 projectCount: 3,
                 viewportWidth: measured,
-                contentWidth: contentWidth,
-                showsHostSwitcher: true
+                contentWidth: contentWidth
             )
         }
 
@@ -1058,5 +1057,71 @@ extension ConversationDataFlowTests {
             timeZone: shanghai
         )
         XCTAssertEqual(cache.missCount, 5)
+    }
+}
+
+// 工作区顶部筛选器与新建按钮的可用宽度。
+extension WorkspaceStripPresentationTests {
+    func testBottomTabBarAlwaysKeepsRuntimeMenuAndInlineNewSessionEntry() {
+        XCTAssertFalse(
+            WorkspaceStripLayout.usesInlineRuntimePicker(
+                viewportWidth: 1_200,
+                hasBottomTabBar: true
+            )
+        )
+    }
+
+    func testInlineRuntimeThresholdUsesContentWidthAfterHorizontalPadding() {
+        let thresholdViewportWidth = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth
+            + WorkspaceStripLayout.horizontalPadding * 2
+
+        XCTAssertFalse(
+            WorkspaceStripLayout.usesInlineRuntimePicker(
+                viewportWidth: thresholdViewportWidth - 1,
+                hasBottomTabBar: false
+            )
+        )
+        XCTAssertTrue(
+            WorkspaceStripLayout.usesInlineRuntimePicker(
+                viewportWidth: thresholdViewportWidth,
+                hasBottomTabBar: false
+            )
+        )
+    }
+
+    func testInlineRuntimeThresholdFollowsSharedContentPadding() {
+        let contentPadding: CGFloat = 40
+        let threshold = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth + contentPadding * 2
+
+        XCTAssertEqual(
+            WorkspaceStripLayout.minimumContentWidth(viewportWidth: threshold, contentPadding: contentPadding),
+            WorkspaceStripLayout.inlineRuntimePickerMinimumWidth
+        )
+        XCTAssertFalse(WorkspaceStripLayout.usesInlineRuntimePicker(
+            viewportWidth: threshold - 1,
+            hasBottomTabBar: false,
+            contentPadding: contentPadding
+        ))
+        XCTAssertTrue(WorkspaceStripLayout.usesInlineRuntimePicker(
+            viewportWidth: threshold,
+            hasBottomTabBar: false,
+            contentPadding: contentPadding
+        ))
+    }
+
+    func testInlineRuntimePickerUsesFullWidthWithoutReservingADeviceButton() {
+        // 额外启用一个 Runtime 后，刚好够用的宽度也能容纳筛选器。
+        let threshold = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth(enabledRuntimeCount: 3)
+            + WorkspaceStripLayout.horizontalPadding * 2
+        XCTAssertTrue(WorkspaceStripLayout.usesInlineRuntimePicker(
+            viewportWidth: threshold,
+            hasBottomTabBar: false,
+            enabledRuntimeCount: 3
+        ))
+        XCTAssertFalse(WorkspaceStripLayout.usesInlineRuntimePicker(
+            viewportWidth: threshold - 1,
+            hasBottomTabBar: false,
+            enabledRuntimeCount: 3
+        ))
     }
 }
