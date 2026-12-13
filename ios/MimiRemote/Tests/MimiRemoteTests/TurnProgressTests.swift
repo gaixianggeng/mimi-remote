@@ -962,6 +962,43 @@ extension TurnProgressTests {
         XCTAssertTrue(slot.content.members.isEmpty)
     }
 
+    func testDeepSeekTeamAssignmentsDoNotFollowAReusedMemberID() throws {
+        let store = store()
+        store.replaceHarnessDirectory(try harnessRows(siblings: true), workspace: "w")
+        let first = Fact.Child(id: "member", created: 1, label: "Review", local: true, mode: "one-shot")
+        let sibling = Fact.Child(id: "other", created: 2, label: "Review", local: true, mode: "one-shot")
+        var coordinator = task("root", 1)
+        coordinator.owner = scope.sessionID
+        let existing = task("inspect", 1)
+        send([.init(seq: 1, turn: "t", payload: .catalog(first)),
+              .init(seq: 2, turn: "t", payload: .catalog(sibling)),
+              .init(seq: 3, turn: "t", payload: .teamChange(existing)),
+              .init(seq: 4, turn: "t", payload: .teamChange(coordinator))], to: store)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        let steps = try XCTUnwrap(slot.content.team?.steps)
+        XCTAssertEqual(steps.first?.memberID, first.id)
+        XCTAssertEqual(steps.first?.memberID.flatMap { slot.directory.labels[$0] }, "Review #1")
+        XCTAssertEqual(steps.last?.ownerLabel, L10n.text("ui.turn_progress_main_agent"))
+        XCTAssertNil(steps.last?.memberID)
+        let replacement = Fact.Child(id: first.id, created: 6, label: "New", local: true, mode: first.mode)
+        send([.init(seq: 6, turn: nil, payload: .catalogSnapshot([replacement, sibling])),
+              .init(seq: 6, turn: nil, payload: .teamSnapshot([existing, coordinator], frozen: false)),
+              .init(seq: 7, turn: "t", payload: .teamChange(task("inspect", 2, "completed"))),
+              .init(seq: 8, turn: "t", payload: .teamChange(task("new", 1)))], to: store)
+        let latest = try XCTUnwrap(store.context(for: scope.sessionID)?.harnessTeam)
+        XCTAssertEqual(latest, slot.content.team)
+        XCTAssertNil(latest.steps.first?.memberID)
+        XCTAssertNil(latest.steps.first?.ownerLabel)
+        XCTAssertEqual(latest.steps.first?.status, "completed")
+        XCTAssertEqual(latest.steps.last?.ownerLabel, "New")
+        XCTAssertEqual(latest.steps.last?.memberID, replacement.id)
+        var reassigned = task("new", 2)
+        reassigned.owner = sibling.id
+        send([.init(seq: 9, turn: "t", payload: .teamChange(reassigned))], to: store)
+        XCTAssertEqual(slot.content.team?.steps.last?.ownerLabel, "Review")
+        XCTAssertEqual(slot.content.team?.steps.last?.memberID, sibling.id)
+    }
+
     func testDeepSeekTeamGraphDeletionRevisionGapAndSnapshotRecoveryAcrossTurns() throws {
         let store = store()
         func receive(_ seq: Int, _ task: Fact.Task, _ turn: String = "t") {

@@ -17,6 +17,19 @@ final class HarnessProgressLedger {
         var status: String
     }
 
+    // The task protocol identifies an owner by session ID alone. Remember
+    // the generation observed at assignment, without retaining its label.
+    private struct Assignment: Equatable {
+        let created: Int
+        let mode: String?
+
+        init?(_ child: Fact.Child?) {
+            guard let child, child.local else { return nil }
+            created = child.created
+            mode = child.mode
+        }
+    }
+
     private var catalog: [String: Member] = [:]
     private var catalogThrough = -1
     private var unavailableThrough: Int?
@@ -27,6 +40,7 @@ final class HarnessProgressLedger {
     private var removedMembers = Set<SessionID>()
     private var stepsThrough: [TurnID: Int] = [:]
     private var tasks: [String: Fact.Task] = [:]
+    private var assignments: [String: Assignment] = [:]
     private var order: [String] = []
     private var teamThrough = -1
     private var teamTurn: TurnID?
@@ -60,6 +74,12 @@ final class HarnessProgressLedger {
 
     private func isVisible(_ member: Member) -> Bool {
         unavailableThrough.map { member.seq > $0 } ?? true
+    }
+
+    private func assignment(for task: Fact.Task, replacing previous: Fact.Task?) -> Assignment? {
+        guard task.status != "deleted", let owner = task.owner else { return nil }
+        if previous?.owner == owner { return assignments[task.id] }
+        return Assignment(catalog[owner]?.child)
     }
 
     func ingest(_ facts: [Fact], parent: SessionID) -> (changes: [TurnProgressUpdate], revoked: Set<SessionID>) {
@@ -96,6 +116,7 @@ final class HarnessProgressLedger {
                     frozen = true
                     continue
                 }
+                assignments[task.id] = assignment(for: task, replacing: prior)
                 if prior == nil { order.append(task.id) }
             case .teamSnapshot(let list, let failed):
                 guard fact.seq >= teamThrough else { continue }
@@ -105,6 +126,11 @@ final class HarnessProgressLedger {
                 teamThrough = fact.seq
                 teamTurn = fact.turn ?? teamTurn
                 frozen = failed
+                var nextAssignments: [String: Assignment] = [:]
+                for task in list {
+                    nextAssignments[task.id] = assignment(for: task, replacing: tasks[task.id])
+                }
+                assignments = nextAssignments
                 tasks = next
                 order = list.map(\.id)
                 rendered = false
@@ -189,9 +215,14 @@ final class HarnessProgressLedger {
         }
         let teamSteps = order.compactMap { id -> TurnPlanSnapshot.Step? in
             guard let task = tasks[id], task.status != "deleted" else { return nil }
-            let owner = task.owner.flatMap { labels[$0] != nil ? $0 : nil }
+            let owner = task.owner.flatMap { owner -> String? in
+                guard let assigned = assignments[task.id], labels[owner] != nil,
+                      Assignment(catalog[owner]?.child) == assigned else { return nil }
+                return owner
+            }
+            let label = task.owner == parent ? L10n.text("ui.turn_progress_main_agent") : owner.flatMap { labels[$0] }
             return .init(title: task.title, status: task.status == "in_progress" ? "inProgress" : task.status,
-                         taskID: id, memberID: owner, ownerLabel: owner.flatMap { labels[$0] },
+                         taskID: id, memberID: owner, ownerLabel: label,
                          dependencies: task.dependencies)
         }
         team = teamSteps.isEmpty && !frozen ? nil : TurnPlanSnapshot(

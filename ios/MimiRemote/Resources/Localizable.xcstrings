@@ -39976,6 +39976,22 @@
         }
       }
     },
+    "ui.turn_progress_main_agent": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Main agent"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "主 Agent"
+          }
+        }
+      }
+    },
     "ui.turn_progress_team": {
       "localizations": {
         "en": {
