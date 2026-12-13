@@ -89,7 +89,11 @@ export class SwarmTracker {
       facts.memberStatus = row.memberStatus;
       facts.statusSource = "roster";
       this.dirty = true;
-      if (terminal(row.memberStatus)) entry.activeTools.clear();
+      if (terminal(row.memberStatus) && entry.activeTools.size) {
+        // Preserve the action shown just before the roster closed the member.
+        entry.lastTool = entry.activeTools.values().next().value;
+        entry.activeTools.clear();
+      }
     }
   }
 
@@ -228,6 +232,12 @@ export class SwarmTracker {
       if (entry.activeTools.size && !terminal(facts.memberStatus)) {
         facts.memberStatus = "running";
         facts.statusSource = "tool";
+      }
+      // A roster can end the member without saying how its last tool ended.
+      // Apply the same rule to tools restored from a cached snapshot.
+      if (terminal(facts.memberStatus) && facts.activityStatus !== "completed"
+        && facts.activityStatus !== "failed" && facts.activityStatus !== "cancelled") {
+        delete facts.activityStatus;
       }
       return [id, memberProjection(id, facts, entry.approvals.size)];
     }));

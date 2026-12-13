@@ -128,7 +128,8 @@ test("a late roster after an empty add receipt keeps the turn open without expos
     expect(after.items.some(item => item.type === "commandExecution")).toBe(false);
     await h.tick(roster("completed"));
     expect(await h.completed).toBe("completed");
-    expect(h.latest()).toMatchObject({ memberStatus: "completed" });
+    expect(h.latest()).toMatchObject({ memberStatus: "completed", activity: "Check snapshots" });
+    expect(h.latest().activityStatus).toBeUndefined();
   } finally {
     await h.close();
   }

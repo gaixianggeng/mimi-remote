@@ -147,6 +147,35 @@ test("member failure is sticky until a distinct dispatch, partial snapshots and 
   expect(state(turn.snapshot(true))).toMatchObject({ memberStatus: "dispatched", dispatchItemId: "root:turn:1:tool:retry" });
 });
 
+test("the last visible activity survives roster completion without claiming a tool outcome", () => {
+  for (const memberStatus of ["completed", "failed", "cancelled", "stopped"] as const) {
+    const rows = [{ conversationId: "worker", name: "tester", memberStatus }];
+    const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
+    const receipt = { ...launch, rawOutput: {} };
+    turn.onUpdate(receipt);
+    turn.onUpdate(tool);
+    turn.registerKnownChildren([{ ...rows[0]!, memberStatus: "running" }]);
+    turn.registerKnownChildren(rows);
+    const [reopened] = updatesToTurns("root", "/workspace", [receipt, tool], false, rows);
+    expect(turn.hasBackgroundWork()).toBe(false);
+    for (const snapshot of [turn.snapshot(true), reopened!]) {
+      expect(state(snapshot)).toMatchObject({ memberStatus, activity: "Check snapshots" });
+      expect(state(snapshot).activityStatus).toBeUndefined();
+    }
+  }
+});
+
+test("a terminal roster preserves a separately confirmed tool failure", () => {
+  const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
+  turn.onUpdate(launch);
+  turn.onUpdate(tool);
+  turn.onUpdate(finish);
+  turn.registerKnownChildren([{ conversationId: "worker", name: "checker", memberStatus: "completed" }]);
+  expect(state(turn.snapshot(true))).toMatchObject({
+    memberStatus: "completed", activity: "Check snapshots", activityStatus: "failed",
+  });
+});
+
 test("a failed add cannot publish a receiver through its synthetic start", () => {
   const items: ThreadItem[] = [];
   const turn = new LiveTurn("root:turn:1", "root", "/workspace", (_, params) => {
