@@ -150,6 +150,25 @@ final class DeviceTabNavigationTests: XCTestCase {
         }
     }
 
+    func testDeviceShortcutOnlyAppearsInTheLandscapePadSidebar() {
+        let phone = WorkbenchLayout(containerWidth: 932, horizontalSizeClass: .regular, isPad: false, isPhone: true)
+        let compactPad = WorkbenchLayout(containerWidth: 744, horizontalSizeClass: .regular, isPad: true)
+        let widePad = WorkbenchLayout(containerWidth: 1_032, horizontalSizeClass: .regular, isPad: true)
+        let desktop = WorkbenchLayout(containerWidth: 1_032, horizontalSizeClass: .regular, isPad: false)
+
+        for landscape in [true, false] {
+            XCTAssertFalse(phone.showsSidebarHostSwitcher(isLandscapeWindow: landscape))
+            XCTAssertFalse(compactPad.showsSidebarHostSwitcher(isLandscapeWindow: landscape))
+            XCTAssertTrue(desktop.showsSidebarHostSwitcher(isLandscapeWindow: landscape))
+        }
+        XCTAssertTrue(widePad.showsSidebarHostSwitcher(isLandscapeWindow: true))
+#if targetEnvironment(macCatalyst)
+        XCTAssertTrue(widePad.showsSidebarHostSwitcher(isLandscapeWindow: false))
+#else
+        XCTAssertFalse(widePad.showsSidebarHostSwitcher(isLandscapeWindow: false))
+#endif
+    }
+
     private func assertDevicesSurvivesCommit(
         reason: SessionSelectionCommit.Reason,
         sessionID: SessionID?,

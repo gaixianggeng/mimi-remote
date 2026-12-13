@@ -2085,7 +2085,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
         return NavigationStack {
             SessionListView(
-                manageConnections: hasBottomTabBar ? {} : nil,
+                isPhone: hasBottomTabBar,
                 prefersTableDensity: prefersTable,
                 // 与生产布局一致：iPhone / iPad mini 竖屏使用紧凑导航，宽屏才显示完整搜索框。
                 usesCompactNavigation: width < WorkbenchSidebarSurfaceMetrics.minimumContainerWidth,
