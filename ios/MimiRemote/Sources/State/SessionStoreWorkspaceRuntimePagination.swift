@@ -604,6 +604,12 @@ extension SessionStore {
         guard isCurrentWorkspaceIdentity(workspace) else { return }
         let normalizedRuntime = Self.normalizedRuntimeProvider(runtimeProvider)
         let key = workspaceDirectoryScopeKey(for: workspace, runtimeProvider: normalizedRuntime)
+        if replacing && normalizedRuntime == Self.nativeHarnessRuntimeProvider {
+            let owner = appStore.activeRuntimeBundle.map {
+                HarnessMemberOwner(host: appStore.activeHostScope, bundle: ObjectIdentifier($0))
+            }
+            contextStore.replaceHarnessDirectory(items, workspace: workspace.id, owner: owner)
+        }
         // agentd 已按 canonical scope 校验本次 cwd 查询；返回项仍可能保留 symlink 形式的上游 cwd。
         // 因此归属只认“由该查询返回的 ID”，不能再次用 item.dir 的原始拼写做路径比较。
         let pageIDs = Set(items.compactMap { item in
@@ -877,6 +883,7 @@ extension SessionStore {
     }
 
     func removeWorkspaceDirectorySessionScopes(workspaceID: String) {
+        contextStore.clearHarnessAccess(workspace: workspaceID)
         workspaceCreatedSessionIDsByKey = workspaceCreatedSessionIDsByKey.filter { $0.key.workspaceID != workspaceID }
         let next = workspaceDirectorySessionIDsByKey.filter { $0.key.workspaceID != workspaceID }
         if next != workspaceDirectorySessionIDsByKey {
@@ -886,6 +893,7 @@ extension SessionStore {
 
     func removeWorkspaceDirectorySessionIDs(_ sessionIDs: Set<SessionID>) {
         guard !sessionIDs.isEmpty else { return }
+        contextStore.clearHarnessAccess(revoking: sessionIDs)
         // 全局发现完整遍历后撤权的会话已经不存在，"本设备创建"的记忆也一起清掉。
         workspaceCreatedSessionIDsByKey = workspaceCreatedSessionIDsByKey.mapValues { $0.subtracting(sessionIDs) }
         let next = workspaceDirectorySessionIDsByKey.mapValues { $0.subtracting(sessionIDs) }

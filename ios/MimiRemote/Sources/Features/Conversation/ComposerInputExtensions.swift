@@ -1006,9 +1006,7 @@ extension ComposerView {
 
     @ViewBuilder
     var pendingApprovalAction: some View {
-        if !sessionStore.isSelectedSessionObserving,
-           let session = sessionStore.selectedSession,
-           let approval = session.pendingApproval {
+        if let session = sessionStore.selectedSession {
             let approvalMaximumHeight = phoneConversationAvailableHeight.map { availableHeight in
                 PhoneApprovalCardLayout.maximumCardHeight(
                     availableDetailHeight: availableHeight,
@@ -1018,15 +1016,26 @@ extension ComposerView {
                     keyboardVisible: phoneKeyboardVisible == true
                 )
             }
-            PendingApprovalActionCard(
-                approval: approval,
-                runtimePresentation: SessionRuntimePresentation(session: session),
-                isSendingDecision: sessionStore.isApprovalDecisionPending(approval),
-                onDecision: { decision in
-                    sessionStore.decideApproval(approval, decision: decision)
-                }
-            )
-            .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
+            let mainApproval = session.pendingApproval.flatMap { approval -> ApprovalSummary? in
+                let owner = approval.owningSessionID ?? session.id
+                return owner == session.id ? approval : nil
+            }
+            // Keep the observer mounted, but do not add an empty stack to the
+            // composer: even a zero-height row reserves inter-item spacing.
+            if !sessionStore.isSelectedSessionObserving, let approval = mainApproval {
+                PendingApprovalActionCard(
+                    approval: approval,
+                    runtimePresentation: SessionRuntimePresentation(session: session),
+                    isSendingDecision: sessionStore.isApprovalDecisionPending(approval),
+                    onDecision: { decision in
+                        sessionStore.decideApproval(approval, decision: decision)
+                    }
+                )
+                .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
+                .accessibilityIdentifier("approval.mainSessionCard")
+            }
+            SubagentApprovalCards(parent: session.id, contextStore: sessionStore.contextStore)
+                .environment(\.phoneApprovalMaximumHeight, approvalMaximumHeight)
         }
     }
 
@@ -1036,6 +1045,10 @@ extension ComposerView {
            let session = sessionStore.selectedSession,
            let request = session.pendingUserInput {
             let runtimePresentation = SessionRuntimePresentation(session: session)
+            if let member = request.sourceMemberID {
+                MemberQuestionAttribution(parent: session.id, member: member)
+                    .environmentObject(sessionStore.contextStore)
+            }
             if usesNarrowComposerLayout {
                 PendingUserInputResumeButton(
                     request: request,
@@ -1048,7 +1061,7 @@ extension ComposerView {
                     request: request,
                     runtimePresentation: runtimePresentation,
                     isSubmitting: sessionStore.isUserInputResponsePending(request),
-                    draft: pendingUserInputDraftBinding,
+                    draft: pendingUserInputDraftBinding(for: request),
                     onSubmit: { answers in
                         sessionStore.respondToUserInput(request, answers: answers)
                     }
@@ -1068,10 +1081,13 @@ extension ComposerView {
         )
     }
 
-    var pendingUserInputDraftBinding: Binding<PendingUserInputDraft> {
-        Binding(
-            get: { pendingUserInputFormState.draft },
+    func pendingUserInputDraftBinding(for request: AgentUserInputRequest) -> Binding<PendingUserInputDraft> {
+        let id = PendingUserInputPresentation.id(for: request)
+        return Binding(
+            get: { pendingUserInputFormState.activePresentationID == id ? pendingUserInputFormState.draft : .init() },
             set: { draft in
+                guard pendingUserInputFormState.activePresentationID == id,
+                      sessionStore.selectedSession?.pendingUserInput == request else { return }
                 pendingUserInputFormState.draft = draft
                 persistPendingUserInputFormState()
             }
@@ -1118,15 +1134,15 @@ extension ComposerView {
         guard presentation.id == current.requestPresentationID else {
             return
         }
-        pendingUserInputFormState.activate(presentation.id)
+        presentedPendingUserInput = pendingUserInputFormState.synchronize(
+            presentation, narrow: usesNarrowComposerLayout, presented: presentedPendingUserInput
+        )
         persistPendingUserInputFormState()
-        if usesNarrowComposerLayout {
-            presentedPendingUserInput = presentation
-        }
     }
 
     func presentPendingUserInputSheet(_ request: AgentUserInputRequest) {
-        guard let session = sessionStore.selectedSession else {
+        guard let session = sessionStore.selectedSession, session.pendingUserInput == request,
+              !sessionStore.isSelectedSessionObserving else {
             return
         }
         let presentation = PendingUserInputPresentation(
@@ -1841,5 +1857,85 @@ extension ComposerView {
         }
         pendingAddContentAction = .files(targetScope: targetScope)
         showsAddContentPanel = false
+    }
+}
+
+/// Observe the parent directory directly. A child need not have a loaded page.
+struct SubagentApprovalCards: View {
+    let parent: SessionID
+    var child: SessionID? = nil
+    @ObservedObject var contextStore: SessionContextStore
+    @EnvironmentObject private var sessionStore: SessionStore
+
+    @State private var selectedTicketID: UUID?
+
+    private struct Entry: Identifiable {
+        let ticket: SubagentApproval
+        let member: SessionContextSubagent
+        let name: String
+        var id: UUID { ticket.id }
+    }
+
+    private var entries: [Entry] {
+        let members = contextStore.context(for: parent)?.subagents ?? []
+        var result: [Entry] = []
+        let names = contextStore.memberNames(parent: parent)
+        for member in members where member.parentThreadID == parent && (child == nil || member.id == child) {
+            for ticket in member.liveApprovals ?? [] {
+                result.append(Entry(ticket: ticket, member: member, name: names[member.id] ?? member.displayName))
+            }
+        }
+        return result.sorted { $0.ticket.order < $1.ticket.order }
+    }
+
+    var body: some View {
+        if let session = sessionStore.selectedSession, session.id == parent {
+            let options = entries
+            let queue = sessionStore.appStore.memberIndex.slot(for: session)?.value.queue
+            let source = child == nil ? queue ?? MemberQueueSummary() : MemberQueueSummary()
+            let visible = source.visibleTicket(in: options.map(\.id), selected: selectedTicketID)
+            if let current = options.first(where: { $0.id == visible }) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if options.count > 1 {
+                        Menu {
+                            ForEach(options) { entry in
+                                Button {
+                                    selectedTicketID = entry.id
+                                } label: {
+                                    let label = "\(entry.name) · \(entry.ticket.approval.title)"
+                                    if entry.id == current.id {
+                                        Label(label, systemImage: "checkmark")
+                                    } else {
+                                        Text(label)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label("\(L10n.text("ui.pending_approval")) \(options.count)", systemImage: "chevron.up.chevron.down")
+                                .frame(minHeight: 44)
+                        }
+                        .accessibilityIdentifier("approval.subagentQueue")
+                    }
+                    let ticket = current.ticket
+                    PendingApprovalActionCard(
+                        approval: ticket.approval.attributed(
+                            owningSessionID: ticket.approval.owningSessionID, parentSessionID: parent,
+                            nickname: current.name, role: current.member.role
+                        ),
+                        runtimePresentation: SessionRuntimePresentation(session: session),
+                        isSendingDecision: sessionStore.isSubagentApprovalPending(ticket),
+                        onDecision: { sessionStore.decideSubagentApproval(ticket, decision: $0) }
+                    )
+                    .id(current.id)
+                    .disabled(!sessionStore.canSubmitSubagentApproval(parent: parent))
+                    .accessibilityIdentifier(child == nil
+                        ? "approval.subagentCard." + current.member.id
+                        : "approval.relatedSubagentCard." + current.member.id)
+                }
+            }
+            if child == nil, let queue, queue.hasRequests {
+                MemberRequestLocation(parent: parent, queue: queue, contextStore: contextStore)
+            }
+        }
     }
 }

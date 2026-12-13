@@ -1,3 +1,4 @@
+import type { AcpPlanEntry } from "../acp/types.ts";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
@@ -44,6 +45,7 @@ export interface TurnAttemptRecord {
   completedAtMs?: number;
   /** 仅针对未落盘的失败/中断尝试保存完整快照，以便冷读历史时保留（B10）。 */
   syntheticTurn?: Turn;
+  planEntries?: AcpPlanEntry[];
   createdAt: number;
 }
 
@@ -86,6 +88,7 @@ function compactHistoricalAttempt(attempt: TurnAttemptRecord): TurnAttemptRecord
     status: attempt.status,
     ...(attempt.persisted !== undefined ? { persisted: attempt.persisted } : {}),
     ...(attempt.nativeUserStepIndex !== undefined ? { nativeUserStepIndex: attempt.nativeUserStepIndex } : {}),
+    ...(attempt.planEntries ? { planEntries: attempt.planEntries } : {}),
     createdAt: attempt.createdAt,
   };
   if (attempt.status === "completed") {
@@ -326,6 +329,7 @@ export class AgyOverlay {
         startedAtMs?: number;
         completedAtMs?: number;
         syntheticTurn?: Turn;
+        planEntries?: AcpPlanEntry[];
       };
       toolMappings?: { turnId: string; entries: PersistedToolMapping[] };
       permissions?: PersistedSessionPermissions;
@@ -371,6 +375,7 @@ export class AgyOverlay {
           ...(update.startedAtMs !== undefined ? { startedAtMs: update.startedAtMs } : {}),
           ...(update.completedAtMs !== undefined ? { completedAtMs: update.completedAtMs } : {}),
           ...(update.syntheticTurn ? { syntheticTurn: update.syntheticTurn } : {}),
+          ...(update.planEntries ? { planEntries: update.planEntries } : {}),
         };
       } else {
         const archivedIdx = nextArchived?.findIndex((entry) => entry.attemptId === update.attemptId) ?? -1;
@@ -388,6 +393,7 @@ export class AgyOverlay {
             ...(update.startedAtMs !== undefined ? { startedAtMs: update.startedAtMs } : {}),
             ...(update.completedAtMs !== undefined ? { completedAtMs: update.completedAtMs } : {}),
             ...(update.syntheticTurn ? { syntheticTurn: update.syntheticTurn } : {}),
+            ...(update.planEntries ? { planEntries: update.planEntries } : {}),
           };
           const compacted = compactHistoricalAttempt(merged);
           if (compacted) {
@@ -409,6 +415,7 @@ export class AgyOverlay {
             ...(update.startedAtMs !== undefined ? { startedAtMs: update.startedAtMs } : {}),
             ...(update.completedAtMs !== undefined ? { completedAtMs: update.completedAtMs } : {}),
             ...(update.syntheticTurn ? { syntheticTurn: update.syntheticTurn } : {}),
+            ...(update.planEntries ? { planEntries: update.planEntries } : {}),
             createdAt: Math.floor(Date.now() / 1000),
           });
         }

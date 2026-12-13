@@ -49,6 +49,7 @@ extension CodexAppServerSessionRuntime {
             }
             mailbox.send(event)
         }
+        replaySubagentApprovals(parent: sessionID, to: mailbox)
         for event in pendingInteractionEvents(sessionID: sessionID) {
             guard let interactionID = pendingInteractionReplayID(for: event),
                   replayedInteractionIDs.insert(interactionID).inserted else {
@@ -132,7 +133,13 @@ enum CodexAppServerBufferedEventReplay {
                  .userInputRequest, .userInputResolved:
                 return nil
             case .sessionContext(let context, let metadata):
-                guard belongsToActiveTurn(metadata, currentSession: currentSession) else {
+                // During the authorized history read, a Claude worker can
+                // finish after its coordinator, even during a different turn.
+                let detachedProgress = currentSession?.runtimeProvider == "claude"
+                    && currentSession?.id == context.sessionID && metadata.sessionID == context.sessionID
+                    && metadata.turnID == nil && context.environment?.runtimeProvider == "claude"
+                    && !context.progressChanges.isEmpty && context.progressChanges.allSatisfy(\.detached)
+                guard detachedProgress || belongsToActiveTurn(metadata, currentSession: currentSession) else {
                     return nil
                 }
                 return .sessionContext(

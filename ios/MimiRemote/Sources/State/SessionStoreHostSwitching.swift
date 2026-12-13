@@ -798,7 +798,7 @@ extension SessionStore {
             // 延迟 delta/flush 自己捕获旧 ScopedSessionID，因此迟到结果不会写入新 Mac。
             conversationStore.activate(profileID: activeProfileID)
             logStore.activate(profileID: activeProfileID)
-            contextStore.activate(profileID: activeProfileID)
+            contextStore.activate(profileID: activeProfileID, installationID: appStore.activeHostScope.installationID)
             terminalStreamStore.removeAll(profileID: previousProfileID)
             Task {
                 await hostWarmSnapshotCache.store(previousWarmSnapshot)
@@ -840,7 +840,7 @@ extension SessionStore {
             }
             firstPageSessions.append(selectedSession)
         }
-        let blockingTaskCount = pendingApprovalDecisionIDsBySessionID.values.reduce(0) { $0 + $1.count }
+        let blockingTaskCount = pendingApprovalDecisionIDsBySessionID.values.reduce(pendingSubagentDecisions.count) { $0 + $1.count }
             + pendingUserInputResponseIDsBySessionID.values.reduce(0) { $0 + $1.count }
         return HostWarmSnapshot(
             profileID: profileID,

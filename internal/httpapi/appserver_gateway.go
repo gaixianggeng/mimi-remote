@@ -278,6 +278,7 @@ type appServerBridgeMetadata struct {
 }
 
 type appServerChannelCapability struct {
+	MemberRead                  bool `json:"member_read,omitempty"`
 	IdleTakeover                bool `json:"idle_takeover,omitempty"`
 	PreserveThreadPermissions   bool `json:"preserve_thread_permissions,omitempty"`
 	Streaming                   bool `json:"streaming"`
@@ -344,6 +345,7 @@ type appServerGatewayPolicy struct {
 	pendingThreads        map[string]appServerGatewayPendingThreadRequest
 	pendingClientRequests map[string]appServerGatewayPendingClientRequest
 	pendingServerRequests map[string]appServerGatewayPendingServerRequest
+	submittedOwners       map[string]gatewaySubmittedOwner
 	// activeServerTurns 让 Claude 观察者在客户端断开时继承真实运行态，避免把仍在
 	// 执行、尚未产生审批的 turn 误判为空闲并提前关闭 bridge 读端。
 	activeServerTurns                 map[string]struct{}
@@ -374,6 +376,7 @@ type appServerGatewayPendingThreadRequest struct {
 	upstreamCursor         string
 	agySearch              *agyGlobalListSearch
 	threadID               string
+	itemsTurnID            string
 	requireReadValidation  bool
 	expectedReadScopeID    string
 	expectedReadCWDMissing bool
@@ -394,6 +397,8 @@ type appServerGatewayPendingClientRequest struct {
 }
 
 type appServerGatewayPendingServerRequest struct {
+	identity             [32]byte
+	independent          bool
 	method               string
 	threadID             string
 	turnID               string
@@ -499,21 +504,15 @@ type appServerGatewayAllowedThread struct {
 }
 
 type appServerGatewayThreadWire struct {
-	ID                   string `json:"id"`
-	ThreadID             string `json:"threadId"`
-	SessionID            string `json:"sessionId"`
-	CWD                  string `json:"cwd"`
-	Path                 string `json:"path"`
-	ParentThreadID       string `json:"parentThreadId"`
-	CanAcceptDirectInput *bool  `json:"canAcceptDirectInput"`
-	CWDMissing           *bool  `json:"cwdMissing"`
-	Turns                []struct {
-		Items []struct {
-			Type              string         `json:"type"`
-			ReceiverThreadIDs []string       `json:"receiverThreadIds"`
-			AgentsStates      map[string]any `json:"agentsStates"`
-		} `json:"items"`
-	} `json:"turns"`
+	ID                   string                     `json:"id"`
+	ThreadID             string                     `json:"threadId"`
+	SessionID            string                     `json:"sessionId"`
+	CWD                  string                     `json:"cwd"`
+	Path                 string                     `json:"path"`
+	ParentThreadID       string                     `json:"parentThreadId"`
+	CanAcceptDirectInput *bool                      `json:"canAcceptDirectInput"`
+	CWDMissing           *bool                      `json:"cwdMissing"`
+	Turns                []appServerGatewayTurnWire `json:"turns"`
 }
 
 func (r *Router) appServerConfigHandler(w http.ResponseWriter, req *http.Request) {
@@ -721,6 +720,7 @@ func (r *Router) appServerChannels(req *http.Request) []appServerChannel {
 				"session/follow", "$events", "$events/result",
 			},
 			Capabilities: appServerChannelCapability{
+				MemberRead:       true,
 				Streaming:        true,
 				History:          true,
 				ApprovalRequests: true,

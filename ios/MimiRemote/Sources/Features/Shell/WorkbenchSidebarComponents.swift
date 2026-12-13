@@ -697,6 +697,7 @@ struct SessionSidebarMonitorRow: View {
     var showsStateMarker: Bool = true
     let projectIcon: WorkspaceProjectIconContent?
     let runtimeActivitySnapshot: RuntimeActivitySnapshot?
+    var memberSlot: MemberActivitySlot? = nil
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
@@ -737,12 +738,15 @@ struct SessionSidebarMonitorRow: View {
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                 : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
             layout {
-                Text(SessionListPresentation.titleDisplayText(for: session))
-                    .font(themeStore.uiFont(size: titlePointSize, weight: isSelected ? .medium : .regular))
-                    .foregroundStyle(titleColor(tokens: tokens))
-                    .lineLimit(accessibility ? nil : 1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(SessionListPresentation.titleDisplayText(for: session))
+                        .font(themeStore.uiFont(size: titlePointSize, weight: isSelected ? .medium : .regular))
+                        .foregroundStyle(titleColor(tokens: tokens))
+                        .lineLimit(accessibility ? nil : 1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let memberSlot { MemberActivityLabel(slot: memberSlot) }
+                }
 
                 detail(tokens: tokens)
             }

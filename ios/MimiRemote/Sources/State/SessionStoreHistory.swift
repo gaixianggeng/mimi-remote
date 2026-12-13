@@ -1487,7 +1487,7 @@ extension SessionStore {
     func applyHistoryFirstPage(_ page: HistoryMessagesPage, sessionID: SessionID, isRecovery: Bool = false) {
         // 只记录真正被页面采用的读取；取消、过期及仅校准状态的读取不能推进回放边界。
         historyReplayBoundaryBySessionID[sessionID] = page.replayBoundary
-        ingestHistoryContext(page.context, fallbackSessionID: sessionID)
+        ingestMemberHistory(page.context, sessionID: sessionID, earlier: false)
         conversationStore.replaceHistorySnapshot(
             page.messages,
             sessionID: sessionID,

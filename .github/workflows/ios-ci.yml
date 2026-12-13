@@ -116,8 +116,10 @@ jobs:
           simulator_sdk="$(xcrun --sdk iphonesimulator --show-sdk-build-version)"
           go_version="$(cd experiments/tailcat && go version && go env GOVERSION GOHOSTOS GOHOSTARCH)"
           tailcat_key="$(printf '%s\n%s\n%s\n' "$go_version" "$iphoneos_sdk" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
+          tailcat_src_hash="$(bash ./scripts/ios-tailcat-cache-key.sh)"
           xcode_key="$(printf '%s\n%s\n' "$xcode_version" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
           echo "tailcat_key=$tailcat_key" >> "$GITHUB_OUTPUT"
+          echo "tailcat_src_hash=$tailcat_src_hash" >> "$GITHUB_OUTPUT"
           echo "xcode_key=$xcode_key" >> "$GITHUB_OUTPUT"
 
           simulator_id="$(xcrun simctl list devices available -j | ruby -rjson -e '
@@ -142,7 +144,7 @@ jobs:
           path: |
             ios/MimiRemote/Generated
             ${{ runner.temp }}/tailcat-mobile-tools
-          key: tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-${{ hashFiles('experiments/tailcat/go.mod', 'experiments/tailcat/go.sum', 'experiments/tailcat/**/*.go', 'experiments/tailcat/**/*.c', 'experiments/tailcat/**/*.h', 'experiments/tailcat/**/*.m', 'scripts/build-tailcat-mobile.sh') }}
+          key: tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-${{ steps.toolchain.outputs.tailcat_src_hash }}
           restore-keys: |
             tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-
 
@@ -248,8 +250,10 @@ jobs:
           simulator_sdk="$(xcrun --sdk iphonesimulator --show-sdk-build-version)"
           go_version="$(cd experiments/tailcat && go version && go env GOVERSION GOHOSTOS GOHOSTARCH)"
           tailcat_key="$(printf '%s\n%s\n%s\n' "$go_version" "$iphoneos_sdk" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
+          tailcat_src_hash="$(bash ./scripts/ios-tailcat-cache-key.sh)"
           xcode_key="$(printf '%s\n%s\n' "$xcode_version" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
           echo "tailcat_key=$tailcat_key" >> "$GITHUB_OUTPUT"
+          echo "tailcat_src_hash=$tailcat_src_hash" >> "$GITHUB_OUTPUT"
           echo "xcode_key=$xcode_key" >> "$GITHUB_OUTPUT"
 
           # iOS 26.5 的 StoreKitTest 配置同步失效（FB22500243），会误走 Apple 登录。
@@ -276,7 +280,7 @@ jobs:
           path: |
             ios/MimiRemote/Generated
             ${{ runner.temp }}/tailcat-mobile-tools
-          key: tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-${{ hashFiles('experiments/tailcat/go.mod', 'experiments/tailcat/go.sum', 'experiments/tailcat/**/*.go', 'experiments/tailcat/**/*.c', 'experiments/tailcat/**/*.h', 'experiments/tailcat/**/*.m', 'scripts/build-tailcat-mobile.sh') }}
+          key: tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-${{ steps.toolchain.outputs.tailcat_src_hash }}
           restore-keys: |
             tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.toolchain.outputs.tailcat_key }}-
 
@@ -507,7 +511,9 @@ jobs:
           simulator_sdk="$(xcrun --sdk iphonesimulator --show-sdk-build-version)"
           go_version="$(cd experiments/tailcat && go version && go env GOVERSION GOHOSTOS GOHOSTARCH)"
           tailcat_key="$(printf '%s\n%s\n%s\n' "$go_version" "$iphoneos_sdk" "$simulator_sdk" | shasum -a 256 | awk '{ print substr($1, 1, 16) }')"
+          tailcat_src_hash="$(bash ./scripts/ios-tailcat-cache-key.sh)"
           echo "tailcat_key=$tailcat_key" >> "$GITHUB_OUTPUT"
+          echo "tailcat_src_hash=$tailcat_src_hash" >> "$GITHUB_OUTPUT"
           echo "TAILCAT_MOBILE_TOOL_DIR=$RUNNER_TEMP/tailcat-mobile-tools" >> "$GITHUB_ENV"
 
       - name: Cache Tailcat XCFramework and tools
@@ -516,7 +522,7 @@ jobs:
           path: |
             ios/MimiRemote/Generated
             ${{ runner.temp }}/tailcat-mobile-tools
-          key: tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.release-toolchain.outputs.tailcat_key }}-${{ hashFiles('experiments/tailcat/go.mod', 'experiments/tailcat/go.sum', 'experiments/tailcat/**/*.go', 'experiments/tailcat/**/*.c', 'experiments/tailcat/**/*.h', 'experiments/tailcat/**/*.m', 'scripts/build-tailcat-mobile.sh') }}
+          key: tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.release-toolchain.outputs.tailcat_key }}-${{ steps.release-toolchain.outputs.tailcat_src_hash }}
           restore-keys: |
             tailcat-mobile-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.release-toolchain.outputs.tailcat_key }}-
 

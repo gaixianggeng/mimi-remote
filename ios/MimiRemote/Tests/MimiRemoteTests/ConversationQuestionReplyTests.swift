@@ -338,7 +338,7 @@ final class ConversationQuestionReplyTests: XCTestCase {
                 return "\(message.role.rawValue)/\(message.kind.rawValue)/\(content)"
             case .processGroup:
                 return "process"
-            case .activity, .processMessage, .fileChanges:
+            case .activity, .processMessage, .fileChanges, .progress:
                 return nil
             }
         }

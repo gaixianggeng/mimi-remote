@@ -95,7 +95,7 @@ actor EventReducer {
                 output.foregroundClears.append(id)
             }
         case .sessionContext(let context, let metadata):
-            output.contextUpdates.append((context, metadata.sessionID))
+            output.contextUpdates.append((context.withProgress(metadata), metadata.sessionID))
             if let goal = context.goal, let id = context.sessionID ?? metadata.sessionID ?? context.threadID {
                 output.goalUpdates.append((id, goal))
             }
@@ -133,7 +133,18 @@ actor EventReducer {
             output.messageMutations.append(.assistantDelta(delta, metadata, fallbackSessionID))
         case .messageCompleted(let message, let metadata):
             setActiveTurnIfPresent(metadata, fallbackSessionID: fallbackSessionID, output: &output)
-            output.messageMutations.append(.completed(message, metadata, fallbackSessionID))
+            if let plan = message.turnPlan, let turn = metadata.turnID ?? message.turnID {
+                var delta = SessionContextSnapshot(sessionID: metadata.sessionID ?? fallbackSessionID)
+                delta.progressChanges = [.init(
+                    turnID: turn, plan: plan, revision: metadata.revision,
+                    sequence: metadata.seq,
+                    timestamp: metadata.createdAt ?? (message.isTimestampFallback ? nil : message.createdAt),
+                    detached: metadata.turnID == nil
+                )]
+                output.contextUpdates.append((delta, fallbackSessionID))
+            } else {
+                output.messageMutations.append(.completed(message, metadata, fallbackSessionID))
+            }
             if message.role == .assistant {
                 output.foregroundClears.append(metadata.sessionID ?? message.sessionID)
             }
@@ -141,7 +152,7 @@ actor EventReducer {
             setActiveTurnIfPresent(metadata, fallbackSessionID: fallbackSessionID, output: &output)
             output.messageMutations.append(.completed(message, metadata, fallbackSessionID))
             if let context {
-                output.contextUpdates.append((context, metadata.sessionID))
+                output.contextUpdates.append((context.withProgress(metadata, originalTurn: message.turnID), metadata.sessionID))
             }
         case .logDelta(let delta, let metadata):
             setActiveTurnIfPresent(metadata, fallbackSessionID: fallbackSessionID, output: &output)
@@ -183,7 +194,8 @@ actor EventReducer {
                     availableDecisions: request.availableDecisions,
                     persistentPermissionRules: request.persistentPermissionRules,
                     alwaysAllowLabel: request.alwaysAllowLabel,
-                    alwaysAllowScopeUncertain: request.alwaysAllowScopeUncertain
+                    alwaysAllowScopeUncertain: request.alwaysAllowScopeUncertain,
+                    owningSessionID: id
                 )
             ))
             output.contextUpdates.append((
@@ -246,10 +258,11 @@ actor EventReducer {
             output.statusUpdates.append((id, sessionStatus.rawValue))
             output.pendingApprovalUpdates.append((id, nil))
             output.pendingUserInputUpdates.append((id, nil))
-            output.contextUpdates.append((
-                SessionContextSnapshot(sessionID: id, status: SessionContextStatus(type: sessionStatus.rawValue), updatedAt: Date()),
-                id
-            ))
+            var completion = SessionContextSnapshot(
+                sessionID: id, status: SessionContextStatus(type: sessionStatus.rawValue), updatedAt: Date()
+            )
+            if let turn = metadata.turnID { completion.progressChanges = [.init(turnID: turn, sequence: metadata.seq, ended: true)] }
+            output.contextUpdates.append((completion, id))
             output.pendingApprovalTaskClears.append(id)
             output.messageMutations.append(.resolveLatestPendingApproval(id))
             output.messageMutations.append(.resolveLatestPendingUserInput(id, skipped: false))

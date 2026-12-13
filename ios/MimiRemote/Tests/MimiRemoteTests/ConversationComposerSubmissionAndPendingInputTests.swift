@@ -1897,6 +1897,28 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(conversationStore.messages(for: running.id).last?.content, "补充信息请求已失效，答案没有送达")
     }
 
+    func testLateMemberFailureCannotReplaceOrExpireSameItemFromAnotherMember() async throws {
+        for expired in [false, true] {
+            let (store, socket, request) = try await makeExpiredUserInputFailureFixture()
+            let current = AgentUserInputRequest(id: "next", threadID: request.threadID, turnID: request.turnID,
+                itemID: request.itemID, questions: request.questions, sourceMemberID: "subagent-b")
+            socket.emitEvent(.userInputRequest(current, userInputFailureMetadata(current)))
+            try await waitForSelectedSessionStatus("waiting_for_input", store: store)
+            let before = store.conversationStore.messages(for: request.threadID)
+            socket.onUserInputResponseFailure?(request.id, "failed", expired)
+            for _ in 0..<80 where store.isUserInputResponsePending(request) {
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            XCTAssertFalse(store.isUserInputResponsePending(request))
+            XCTAssertEqual(store.selectedSession?.pendingUserInput, current)
+            XCTAssertEqual(store.conversationStore.messages(for: request.threadID), before)
+            var stale = current
+            stale.sourceMemberID = "subagent-a"
+            XCTAssertFalse(store.respondToUserInput(stale, answers: ["scope": ["旧答案"]]))
+            XCTAssertEqual(socket.sentUserInputResponses.count, 1)
+        }
+    }
+
     func testExpiredUserInputFailurePreservesNewerRequest() async throws {
         let (store, socket, request) = try await makeExpiredUserInputFailureFixture()
         let newer = userInputFailureRequest(id: "input-newer")

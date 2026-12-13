@@ -186,14 +186,19 @@ extension CodexAppServerSessionRuntime {
             guard !Task.isCancelled else { return }
             await self?.handleNotificationStreamEnded(for: installedConnection)
         }
-        serverRequestPumpTask = Task { [weak self, serverRequests = prepared.serverRequests] in
-            for await request in serverRequests { await self?.handle(request) }
+        serverRequestPumpTask = Task { [weak self, serverRequests = prepared.serverRequests, source = prepared.connection] in
+            for await request in serverRequests { await self?.handle(request, from: source) }
         }
     }
 
+    func handle(_ request: CodexAppServerServerRequest, from source: CodexAppServerConnection) {
+        guard connection === source else { return }
+        handle(request)
+    }
+
     func handle(_ notification: CodexAppServerNotification, from source: CodexAppServerConnection) {
-        // 取消旧 pump 后仍可能有已排队的尾包；建议不能跨连接代次进入当前草稿。
-        if notification.method == "_mimi/turn/promptSuggestion", connection !== source { return }
+        // Old pumps may still deliver queued resolutions or ownership after a reconnect.
+        guard connection === source else { return }
         handle(notification)
     }
 

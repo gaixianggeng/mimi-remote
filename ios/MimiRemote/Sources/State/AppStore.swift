@@ -65,9 +65,12 @@ final class AppStore: ObservableObject {
     var isTailcatExperimentModeEnabled = false
     var tailcatExperimentEndpoint: String?
     var verifiedTailcatRoute: (generation: Int, credential: String)?
+    let memberIndex = MemberAttentionIndex()
     private(set) var activeRuntimeBundle: AppServerRuntimeBundle? {
         didSet {
+            if oldValue !== activeRuntimeBundle { memberIndex.clear() }
             if let activeRuntimeBundle, activeRuntimeBundle !== oldValue {
+                installMemberIndexObserver(on: activeRuntimeBundle)
                 installSessionIndexObserver(on: activeRuntimeBundle)
             }
         }

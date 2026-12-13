@@ -576,23 +576,8 @@ extension CodexAppServerSessionRuntime {
     }
 
     func isResolvedServerRequestTombstoned(_ request: CodexAppServerServerRequest) -> Bool {
-        let sessionID = approvalSessionID(for: request)
-        let ids = uniqueStrings([
-            approvalID(for: request),
-            userInputRequestID(for: request),
-            request.id.description
-        ].compactMap { $0 })
-        return ids.contains { id in
-            if let sessionID,
-               resolvedServerRequestTombstonesByKey[
-                   resolvedRequestTombstoneKey(sessionID: sessionID, requestID: id)
-               ] != nil {
-                return true
-            }
-            return resolvedServerRequestTombstonesByKey[
-                resolvedRequestTombstoneKey(sessionID: nil, requestID: id)
-            ] != nil
-        }
+        guard let key = pendingRequestKey(for: request) else { return false }
+        return resolvedServerRequestTombstonesByKey[key] != nil
     }
 
     func isTerminallyStaleServerRequest(_ request: CodexAppServerServerRequest) -> Bool {
@@ -633,35 +618,22 @@ extension CodexAppServerSessionRuntime {
     }
 
     func discardBufferedResolvedInteractionRequests(
-        sessionID: SessionID?,
-        requestIDs: Set<String>
+        sessionID: SessionID,
+        requestIDs: Set<String>,
+        approval: Bool
     ) {
-        guard !requestIDs.isEmpty else {
-            return
-        }
-        let sessionIDs = sessionID.map { [$0] } ?? Array(bufferedEventsBySessionID.keys)
-        for candidateSessionID in sessionIDs {
-            guard var events = bufferedEventsBySessionID[candidateSessionID] else {
-                continue
-            }
-            events.removeAll { entry in
-                switch entry.event {
-                case .approvalRequest(let request, let metadata):
-                    return requestIDs.contains(request.id)
-                        || metadata.itemID.map(requestIDs.contains) == true
-                case .userInputRequest(let request, let metadata):
-                    return requestIDs.contains(request.id)
-                        || metadata.itemID.map(requestIDs.contains) == true
-                default:
-                    return false
-                }
-            }
-            if events.isEmpty {
-                bufferedEventsBySessionID.removeValue(forKey: candidateSessionID)
-            } else {
-                bufferedEventsBySessionID[candidateSessionID] = events
+        guard var events = bufferedEventsBySessionID[sessionID] else { return }
+        events.removeAll { entry in
+            switch entry.event {
+            case .approvalRequest(let request, _) where approval:
+                return requestIDs.contains(request.id)
+            case .userInputRequest(let request, _) where !approval:
+                return requestIDs.contains(request.id)
+            default:
+                return false
             }
         }
+        bufferedEventsBySessionID[sessionID] = events.isEmpty ? nil : events
     }
 
     func isApprovalLikeServerRequest(_ request: CodexAppServerServerRequest) -> Bool {
@@ -692,10 +664,6 @@ extension CodexAppServerSessionRuntime {
             && codexMCPElicitationPresentation(
                 params: request.params?.objectValue ?? [:]
             ) == .unsupported
-    }
-
-    func resolvedRequestTombstoneKey(sessionID: SessionID?, requestID: String) -> String {
-        "\(sessionID ?? "*")#\(requestID)"
     }
 
     func terminalTurnTombstoneKey(sessionID: SessionID, turnID: TurnID) -> String {

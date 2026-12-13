@@ -81,7 +81,18 @@ try {
         if ([DateTime]::UtcNow -gt $deadline) { throw 'Agent readiness report timed out.' }
         Start-Sleep -Milliseconds 25
     }
-    $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+    # report.json 可能仍被宿主写入；短暂重试避免 Get-Content 抢锁失败。
+    $report = $null
+    $readDeadline = [DateTime]::UtcNow.AddSeconds(5)
+    while ($null -eq $report) {
+        try {
+            $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+        } catch {
+            if ($hostProcess.HasExited) { throw }
+            if ([DateTime]::UtcNow -gt $readDeadline) { throw }
+            Start-Sleep -Milliseconds 50
+        }
+    }
     if ($report.Console -ne 0) { throw 'Hosted agent has a console window handle.' }
     if (($report.Args | ConvertTo-Json -Compress) -ne (@('serve', '--managed-service', '--log-file', $logPath) | ConvertTo-Json -Compress)) {
         throw 'Agent arguments did not round-trip.'

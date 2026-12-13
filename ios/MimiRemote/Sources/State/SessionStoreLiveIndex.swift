@@ -6,6 +6,19 @@ import Foundation
 // 不碰标题、摘要和分页成员。
 extension SessionStore {
     func installSessionIndexObserver() {
+        contextStore.onHarnessRevocation = { [weak self] owner, members in
+            guard let self, let owner, owner.host == self.appStore.activeHostScope,
+                  let bundle = self.appStore.activeRuntimeBundle, owner.bundle == ObjectIdentifier(bundle) else { return }
+            bundle.harness?.revokeHostInteractions(for: members)
+            self.refreshHarnessAttention()
+        }
+        contextStore.onHarnessMembers = { [weak self] roster in
+            guard let self else { return }
+            self.appStore.memberIndex.replaceHarness(
+                roster,
+                requests: self.appStore.activeRuntimeBundle?.harness?.hostPendingInteractions() ?? []
+            )
+        }
         appStore.sessionIndexObserver = { [weak self] session in
             self?.applyLiveSessionIndexUpdate(session)
         }
@@ -16,6 +29,10 @@ extension SessionStore {
     func applyLiveSessionIndexUpdate(_ incoming: AgentSession) {
         guard let existing = sessionsByID[incoming.id], connectedSessionID != incoming.id else {
             return
+        }
+        if incoming.runtimeProvider != nil, existing.runtimeProvider != nil {
+            guard let provider = SessionRuntimePresentation.listPresentation(for: incoming)?.kind,
+                  SessionRuntimePresentation.listPresentation(for: existing)?.kind == provider else { return }
         }
         let previousSession = existing
         let wasRunning = existing.isRunning
@@ -67,6 +84,18 @@ extension SessionStore {
         if didChange {
             if clearedApproval {
                 clearPendingApprovalDecisions(sessionID: incoming.id)
+                if let parentID = incoming.parentThreadID?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !parentID.isEmpty {
+                    contextStore.setSubagentPendingApproval(
+                        parentSessionID: parentID,
+                        childSessionID: incoming.id,
+                        approval: nil,
+                        nickname: incoming.agentNickname,
+                        role: incoming.agentRole,
+                        resolvedApprovalID: previousSession.pendingApproval?.id
+                    )
+                }
             }
             if clearedUserInput {
                 clearPendingUserInputResponses(sessionID: incoming.id)
@@ -98,6 +127,18 @@ extension SessionStore {
                 updated: updated,
                 syncState: incoming.externalSyncState
             )
+        }
+    }
+}
+
+extension AppStore {
+    func installMemberIndexObserver(on bundle: AppServerRuntimeBundle) {
+        bundle.setMemberIndexObserver { [weak self, weak bundle] update in
+            // Preserve delivery order from each runtime across reset/reconnect.
+            DispatchQueue.main.async { [weak self, weak bundle] in
+                guard let self, let bundle, self.activeRuntimeBundle === bundle else { return }
+                self.memberIndex.receive(update)
+            }
         }
     }
 }

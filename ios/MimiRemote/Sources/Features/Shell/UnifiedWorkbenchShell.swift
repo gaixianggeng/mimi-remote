@@ -994,7 +994,8 @@ struct UnifiedWorkbenchShell: View {
                         projectID: session.projectID
                     )
                 : nil,
-            runtimeActivitySnapshot: sessionStore.runtimeActivitySnapshot(for: session.id)
+            runtimeActivitySnapshot: sessionStore.runtimeActivitySnapshot(for: session.id),
+            memberSlot: appStore.memberIndex.presentationSlot(for: session)
         )
     }
 
@@ -1007,7 +1008,8 @@ struct UnifiedWorkbenchShell: View {
             sessions: chronologicallySortedSessions,
             pinnedIDs: sessionStore.pinnedSessionIDs,
             completionObservedAtByID: sessionStore.historyCompletionObservedAtBySessionID,
-            now: now
+            now: now,
+            members: appStore.memberIndex.groups
         )
     }
 
@@ -1491,6 +1493,7 @@ struct UnifiedWorkbenchShell: View {
         .environment(
             \.openSubagentSession,
             OpenSubagentSessionAction { subagent in
+                if subagent.displayedTurn != nil, sessionStore.presentMemberQuestion(subagent, fromProgress: true) { return }
                 openRelatedSubagent(subagent, layout: layout)
             }
         )

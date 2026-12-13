@@ -253,6 +253,7 @@ final class SessionStore: ObservableObject {
     @Published var queuedCommandActionIDsByPath: [String: [String]] = [:]
     @Published var runningCommandActionPath: String?
     @Published var runningCommandActionID: String?
+    @Published var pendingSubagentDecisions: [UUID: SessionID] = [:]
     @Published var pendingApprovalDecisionIDsBySessionID: [SessionID: Set<String>] = [:]
     @Published var pendingUserInputResponseIDsBySessionID: [SessionID: Set<String>] = [:]
     var pendingUserInputRequestsBySessionID: [SessionID: [String: AgentUserInputRequest]] = [:]
@@ -360,6 +361,7 @@ final class SessionStore: ObservableObject {
     var composerPermissionSelectionCache = ComposerPermissionSelectionCache()
     // 外部追加草稿后通知 Composer。用订阅而不是 @Published：被遮住的输入框也能收到，且不刷新整个工作台。
     let composerDraftAppends = PassthroughSubject<ComposerDraftAppendEvent, Never>()
+    let memberQuestionPresentations = PassthroughSubject<String, Never>()
     @Published var nativePromptSuggestionState = NativePromptSuggestionState()
 
     func storeCompletedFileUpload(_ attachment: UploadedFileAttachment, for scope: ComposerDraftScopeKey) {
@@ -739,7 +741,8 @@ final class SessionStore: ObservableObject {
         // 初始化阶段完成绑定，避免首批 bootstrap 数据落入空字符串兼容命名空间。
         conversationStore.activate(profileID: initialProfileID)
         logStore.activate(profileID: initialProfileID)
-        self.contextStore.activate(profileID: initialProfileID)
+        self.contextStore.activate(profileID: initialProfileID, installationID: appStore.activeHostScope.installationID)
+        conversationStore.turnProgress = self.contextStore.turnProgress
         self.eventReducer = EventReducer()
         if let recentWorkspaceStore {
             self.recentWorkspaceStore = recentWorkspaceStore

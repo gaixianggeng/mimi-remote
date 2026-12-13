@@ -723,10 +723,10 @@ struct PendingApprovalActionCard: View {
         } label: {
             HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Label("\(L10n.text("ui.waiting_for_approval")) · \(kindLabel)", systemImage: "exclamationmark.shield")
+                    Label("\(approvalHeaderTitle) · \(kindLabel)", systemImage: "exclamationmark.shield")
                         .font(themeStore.uiFont(.subheadline, weight: .semibold))
                         .foregroundStyle(tokens.primaryText)
-                        .lineLimit(2)
+                        .lineLimit(approval.isFromSubagent ? nil : 2)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
                     if let riskLabel {
@@ -826,13 +826,28 @@ struct PendingApprovalActionCard: View {
         }
     }
 
+    private var approvalHeaderTitle: String {
+        if let name = approval.sourceSubagentDisplayName {
+            return L10n.format("ui.sub_agent_approval_from", name)
+        }
+        if runtimePresentation.kind == .antigravity,
+           let name = SwarmMemberPresentation.memberLabel(from: approval.title, approval.body) {
+            return L10n.format("ui.sub_agent_approval_from", name)
+        }
+        return L10n.text("ui.waiting_for_approval")
+    }
+
     private func approvalHeader(tokens: ThemeTokens) -> some View {
         HStack(alignment: .center, spacing: 8) {
-            Label(L10n.text("ui.waiting_for_approval"), systemImage: "exclamationmark.shield")
+            Label(approvalHeaderTitle, systemImage: "exclamationmark.shield")
                 .font(themeStore.uiFont(.caption, weight: .semibold))
                 .foregroundStyle(tokens.secondaryText)
-                .lineLimit(1)
+                .lineLimit(approval.isFromSubagent ? nil : 1)
+                .fixedSize(horizontal: false, vertical: approval.isFromSubagent)
                 .minimumScaleFactor(0.85)
+                .accessibilityIdentifier(
+                    approval.isFromSubagent ? "approval.subagentHeader" : "approval.sessionHeader"
+                )
 
             if approval.kind != "command" {
                 Text(kindLabel)
@@ -1374,7 +1389,10 @@ struct PendingUserInputPresentation: Identifiable, Equatable {
     }
 
     static func id(for request: AgentUserInputRequest) -> String {
-        "\(request.threadID):\(request.id)"
+        let parts: [String?] = [request.threadID, request.turnID, request.id, request.itemID, request.sourceMemberID]
+        return parts.map { value in
+            value.map { "\($0.utf8.count):\($0)" } ?? "-"
+        }.joined()
     }
 }
 
@@ -1399,6 +1417,14 @@ struct PendingUserInputFormState: Equatable {
         // 同一请求关闭再打开要保留答案；只有 thread/request 真正变化时才清空。
         activePresentationID = presentationID
         draft = PendingUserInputDraft()
+    }
+
+    mutating func synchronize(
+        _ next: PendingUserInputPresentation, narrow: Bool, presented: PendingUserInputPresentation?
+    ) -> PendingUserInputPresentation? {
+        activate(next.id)
+        // A progress shortcut can also open a sheet above the wide inline form.
+        return narrow || presented != nil ? next : nil
     }
 
     mutating func resetForSessionChange() {
@@ -1581,6 +1607,9 @@ struct PendingUserInputSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    if let member = request.sourceMemberID {
+                        MemberQuestionAttribution(parent: request.threadID, member: member)
+                    }
                     PendingUserInputHeader(
                         request: request,
                         runtimePresentation: presentation.runtimePresentation,

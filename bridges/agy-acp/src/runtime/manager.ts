@@ -1,3 +1,4 @@
+import type { AcpPlanEntry } from "../acp/types.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import { notificationFrame, type OutboundFrame } from "@mimi/appserver-kit/rpc/frames.ts";
 import type { Session } from "@mimi/appserver-kit/session/session.ts";
@@ -23,6 +24,7 @@ interface PendingRequest {
 }
 
 export interface ManagerOptions {
+  swarmRoster?: RuntimeHost["swarmRoster"];
   acquireClient(appDataDirName?: string, replaySessionId?: string): Promise<AcpClient>;
   releaseClient(client: AcpClient, appDataDirName?: string): void;
   retireClient(client: AcpClient, appDataDirName?: string): Promise<void>;
@@ -52,6 +54,7 @@ export interface ManagerOptions {
         startedAtMs?: number;
         completedAtMs?: number;
         syntheticTurn?: Turn;
+        planEntries?: AcpPlanEntry[];
       };
       toolMappings?: { turnId: string; entries: PersistedToolMapping[] };
       ownTurnWatermark?: OwnTurnTranscriptWatermark | null;
@@ -98,6 +101,7 @@ export class ThreadManager {
 
   constructor(private readonly options: ManagerOptions) {
     this.host = {
+      swarmRoster: options.swarmRoster,
       publish: (threadId, method, params) => this.publish(threadId, method, params),
       request: (threadId, method, params, signal) => this.request(threadId, method, params, signal),
       acquireClient: options.acquireClient,
