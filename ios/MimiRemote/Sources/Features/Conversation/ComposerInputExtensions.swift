@@ -1911,7 +1911,7 @@ struct SubagentApprovalCards: View {
                     let ticket = current.ticket
                     PendingApprovalActionCard(
                         approval: ticket.approval.attributed(
-                            owningSessionID: current.member.id, parentSessionID: parent,
+                            owningSessionID: ticket.approval.owningSessionID, parentSessionID: parent,
                             nickname: current.name, role: current.member.role
                         ),
                         runtimePresentation: SessionRuntimePresentation(session: session),

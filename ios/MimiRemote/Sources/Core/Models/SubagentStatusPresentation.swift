@@ -3,11 +3,11 @@ import SwiftUI
 /// A completed tool, an idle thread and a successful execution are distinct.
 enum SubagentProductStatus: String, Equatable {
     case unknown, dispatched, preparing, running, awaitingInput, awaitingApproval
-    case completed, failed, cancelled, closed, unavailable
+    case completed, failed, cancelled, closed, unavailable, parked, stopped, unconfirmed
 
     var isTerminal: Bool {
         switch self {
-        case .completed, .failed, .cancelled, .closed: return true
+        case .completed, .failed, .cancelled, .closed, .stopped: return true
         default: return false
         }
     }
@@ -39,7 +39,9 @@ enum SubagentProductStatus: String, Equatable {
         case "waitingforinput", "waitingonuserinput", "waitingforuserinput", "waitingoninput": return .awaitingInput
         case "completed", "complete", "success", "succeeded": return .completed
         case "errored", "failed", "failure", "systemerror": return .failed
-        case "interrupted", "cancelled", "canceled", "aborted", "stopped": return .cancelled
+        case "interrupted", "cancelled", "canceled", "aborted": return .cancelled
+        case "stopped": return .stopped
+        case "parked": return .parked
         case "shutdown", "closed": return .closed
         case "notfound", "unavailable": return .unavailable
         default: return .unknown
@@ -48,6 +50,9 @@ enum SubagentProductStatus: String, Equatable {
 
     var localizedText: String {
         switch self {
+        case .parked: return L10n.text("ui.sub_agent_parked")
+        case .stopped: return L10n.text("ui.sub_agent_stopped")
+        case .unconfirmed: return L10n.text("ui.to_be_confirmed")
         case .unknown: return L10n.text("ui.unknown")
         case .dispatched: return L10n.text("ui.sub_agent_dispatched")
         case .preparing: return L10n.text("ui.preparing")
@@ -64,7 +69,9 @@ enum SubagentProductStatus: String, Equatable {
 
     var symbolName: String {
         switch self {
-        case .unknown: return "questionmark.circle"
+        case .parked: return "pause.circle"
+        case .stopped: return "stop.circle.fill"
+        case .unconfirmed, .unknown: return "questionmark.circle"
         case .dispatched: return "paperplane"
         case .preparing: return "hourglass"
         case .running: return "circle.fill"
@@ -84,7 +91,7 @@ enum SubagentProductStatus: String, Equatable {
         case .awaitingApproval, .awaitingInput: return tokens.tint(for: .warning)
         case .completed: return .green
         case .failed: return .red
-        case .cancelled, .closed, .unavailable, .unknown: return tokens.tertiaryText
+        case .parked, .stopped, .unconfirmed, .cancelled, .closed, .unavailable, .unknown: return tokens.tertiaryText
         }
     }
 }
@@ -96,7 +103,7 @@ enum SubagentStatusPresentation {
         var counts: [SubagentProductStatus: Int] = [:]
         for member in members {
             let status = productStatus(for: member, session: sessions[member.id])
-            counts[status, default: 0] += status == .awaitingApproval ? max(1, member.liveApprovals?.count ?? 0) : 1
+            counts[status, default: 0] += status == .awaitingApproval ? max(1, member.pendingRequestCount) : 1
         }
         let visible: [SubagentProductStatus] = [.awaitingApproval, .awaitingInput, .failed, .running]
         let details = visible.compactMap { state in counts[state].map { "\(state.localizedText) \($0)" } }
@@ -107,10 +114,14 @@ enum SubagentStatusPresentation {
         for subagent: SessionContextSubagent,
         session: AgentSession? = nil
     ) -> SubagentProductStatus {
-        if subagent.pendingApproval != nil || (subagent.liveApprovals == nil && session?.pendingApproval != nil) {
+        if subagent.pendingRequestCount > 0 || (subagent.swarm == nil && subagent.liveApprovals == nil && session?.pendingApproval != nil) {
             return .awaitingApproval
         }
         if (subagent.liveInputCount ?? 0) > 0 { return .awaitingInput }
+        if let swarm = subagent.swarm {
+            let status = SubagentProductStatus.resolve(status: subagent.status)
+            return status == .unknown && swarm.isUnconfirmed ? .unconfirmed : status
+        }
         var sessionStatus = session?.status
         if subagent.liveApprovals != nil && sessionStatus == SessionStatus.waitingForApproval.rawValue {
             sessionStatus = nil

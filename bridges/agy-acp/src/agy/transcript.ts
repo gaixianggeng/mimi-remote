@@ -1,3 +1,5 @@
+import { projectSwarmHistory } from "./swarmTracker.ts";
+import type { AgySwarmMember } from "./swarm.ts";
 import { execFile } from "node:child_process";
 import { open, readFile, stat } from "node:fs/promises";
 import path from "node:path";
@@ -1076,6 +1078,7 @@ export async function readTranscriptTurns(
   transcriptPath: string,
   running = false,
   holderActive = false,
+  members: readonly AgySwarmMember[] = [],
 ): Promise<Turn[]> {
   const raw = await readFile(transcriptPath, "utf8");
   const steps: TranscriptStep[] = [];
@@ -1216,7 +1219,9 @@ export async function readTranscriptTurns(
           );
           const state: AcpToolState = {
             toolCallId,
-            title: toolTitleForCall(name, args),
+            nativeToolCallId: nativeId,
+            title: ["swarm", "start_subagent", "invoke_subagent", "read_board", "swarm_wait", "post_message"].includes(name)
+              ? name : toolTitleForCall(name, args),
             kind: toolKindForName(name),
             status: "in_progress",
             rawInput: args,
@@ -1253,6 +1258,13 @@ export async function readTranscriptTurns(
         status,
         rawOutput: typeof step.content === "string" ? step.content : slot.state.rawOutput,
       };
+      if (typeof updated.rawOutput === "string" && ["swarm", "read_board", "start_subagent", "invoke_subagent"].includes(updated.title ?? "")) {
+        try {
+          updated.rawOutput = JSON.parse(updated.rawOutput);
+        } catch {
+          // 普通输出只在原工具记录展示。
+        }
+      }
       draft.toolStates.set(updated.toolCallId, updated);
       draft.items[slot.itemIndex] = acpToolToThreadItem(updated, cwd, status === "in_progress");
       continue;
@@ -1280,13 +1292,14 @@ export async function readTranscriptTurns(
   }
 
   const lastTurn = turns[turns.length - 1];
+  const known = new Set(members.map((row) => row.conversationId));
   return turns.map((draft) => {
     const isLastTurn = draft === lastTurn;
     const isActiveTurn = isLastTurn && (running || holderActive);
     const toolsPending = isActiveTurn;
     const finalizedItems = draft.items.map((item, itemIndex) => {
       const state = draft.toolStates.get(item.id);
-      const finalized = state ? acpToolToThreadItem(state, cwd, toolsPending) : item;
+      const finalized = state ? acpToolToThreadItem(state, cwd, toolsPending, sessionId) : item;
       const lifecycle = draft.toolLifecyclesByItemIndex.get(itemIndex);
       if (lifecycle) {
         nativeToolLifecycleMap.set(finalized, lifecycle);
@@ -1312,7 +1325,8 @@ export async function readTranscriptTurns(
     const turn: Turn = {
       id: draft.id,
       rootTurnId: null,
-      items: finalizedItems,
+      items: projectSwarmHistory(sessionId, draft.id, finalizedItems, draft.toolStates, known,
+        draft === lastTurn ? members : [], isActiveTurn),
       itemsView: "full",
       status,
       error,

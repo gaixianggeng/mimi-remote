@@ -429,7 +429,11 @@ func TestReceiverThreadIDsMatchPagedAndLiveSubagentEvents(t *testing.T) {
 		{"type":"subAgentActivity","kind":"started","agentThreadId":"child"},
 		{"type":"subAgentActivity","kind":"completed","agentThreadId":" padded "},
 		{"type":"dynamicToolCall","arguments":{"type":"subAgentActivity","agentThreadId":"unrelated"}},
-		{"type":"collabAgentToolCall","receiverThreadIds":["second","second","parent"]}
+		{"type":"collabAgentToolCall","senderThreadId":"parent","receiverThreadIds":["second","second","parent","swarm-pending:worker"]},
+        {"type":"collabAgentToolCall","senderThreadId":"other","receiverThreadIds":["other-child"]},
+        {"type":"collabAgentToolCall","senderThreadId":null,"receiverThreadIds":["null-sender"]},
+        {"type":"collabAgentToolCall","senderThreadId":" parent ","receiverThreadIds":["padded-sender"]},
+        {"type":"subAgentActivity","agentThreadId":"swarm-pending:activity"}
 	]}]}`)
 	var page appServerGatewayThreadWire
 	if err := json.Unmarshal(raw, &page); err != nil {
@@ -441,9 +445,9 @@ func TestReceiverThreadIDsMatchPagedAndLiveSubagentEvents(t *testing.T) {
 	}
 	turnsPage := json.RawMessage(fmt.Sprintf(`{"data":%s,"nextCursor":"more"}`, payload["turns"]))
 	for path, ids := range map[string][]string{
-		"thread/list":       receiverThreadIDsFromWireTurns(page.Turns),
-		"thread/read":       receiverThreadIDsFromJSON(raw),
-		"thread/turns/list": receiverThreadIDsFromJSON(turnsPage),
+		"thread/list":       receiverThreadIDsFromWireTurns(page.Turns, page.ID),
+		"thread/read":       receiverThreadIDsFromJSON(raw, "parent"),
+		"thread/turns/list": receiverThreadIDsFromJSON(turnsPage, "parent"),
 	} {
 		t.Run(path, func(t *testing.T) {
 			related := relatedThreadsForParent(ids, "parent", "codex", "/project", "project")
@@ -464,13 +468,14 @@ func TestRelatedThreadRegistrationIgnoresUntrustedContentAndSelfReferences(t *te
 	for _, frame := range []string{
 		`{"method":"item/completed","params":{"threadId":"allowed","item":{"type":"dynamicToolCall","arguments":{"type":"subAgentActivity","agentThreadId":"nested"}}}}`,
 		`{"method":"item/started","params":{"threadId":"allowed","item":{"type":"subAgentActivity","agentThreadId":" padded "}}}`,
-		`{"method":"item/completed","params":{"threadId":"allowed","item":{"type":"collabAgentToolCall","receiverThreadIds":["allowed"]}}}`,
+		`{"method":"item/completed","params":{"threadId":"allowed","item":{"type":"collabAgentToolCall","receiverThreadIds":["allowed","swarm-pending:member"]}}}`,
+		`{"method":"item/started","params":{"threadId":"allowed","item":{"type":"collabAgentToolCall","senderThreadId":"another","receiverThreadIds":["untrusted"]}}}`,
 	} {
 		if _, forward, err := policy.observeUpstreamFrame(websocket.TextMessage, []byte(frame)); !forward || err != nil {
 			t.Fatalf("授权父会话仍应收到事件：forward=%v err=%v", forward, err)
 		}
 	}
-	for _, id := range []string{"padded", "nested"} {
+	for _, id := range []string{"padded", "nested", "swarm-pending:member", "untrusted"} {
 		if _, ok := policy.allowedThread(id); ok {
 			t.Fatalf("非成员不得注册 %q", id)
 		}
@@ -511,7 +516,7 @@ func TestReceiverThreadIDsOnlyComeFromCollabAgentToolCalls(t *testing.T) {
 		}
 	}`)
 	related := relatedThreadsForParent(
-		receiverThreadIDsFromJSON(raw),
+		receiverThreadIDsFromJSON(raw, "parent"),
 		"parent",
 		"codex",
 		"/authorized/repository",
@@ -603,7 +608,9 @@ func TestGatewaySubagentItemsPageOnlyTrustsRequestedTurnItemSlot(t *testing.T) {
 	}
 	response := []byte(`{"id":42,"result":{"data":[
 		{"turnId":"t","item":{"id":"a","type":"subAgentActivity","agentThreadId":"worker"}},
-		{"turnId":"t","item":{"id":"b","type":"commandExecution","arguments":{"type":"subAgentActivity","agentThreadId":"nested"}}}
+		{"turnId":"t","item":{"id":"c","type":"collabAgentToolCall","senderThreadId":"allowed","receiverThreadIds":["real","swarm-pending:id"]}},
+        {"turnId":"t","item":{"id":"d","type":"collabAgentToolCall","senderThreadId":"other","receiverThreadIds":["foreign"]}},
+        {"turnId":"t","item":{"id":"b","type":"commandExecution","arguments":{"type":"subAgentActivity","agentThreadId":"nested"}}}
 	],"nextCursor":null}}`)
 	if _, forward, err := policy.observeUpstreamFrame(websocket.TextMessage, response); err != nil || !forward {
 		t.Fatalf("items page rejected: %v", err)
@@ -611,10 +618,15 @@ func TestGatewaySubagentItemsPageOnlyTrustsRequestedTurnItemSlot(t *testing.T) {
 	if worker, ok := policy.allowedThread("worker"); !ok || !worker.readOnlySubagent || worker.canAcceptDirectInput {
 		t.Fatalf("missing read-only member: %+v", worker)
 	}
-	if _, ok := policy.allowedThread("nested"); ok {
-		t.Fatal("tool arguments cannot register a member")
+	if worker, ok := policy.allowedThread("real"); !ok || !worker.readOnlySubagent || worker.canAcceptDirectInput {
+		t.Fatalf("expected read-only receiver: %+v", worker)
 	}
-	if ids := receiverThreadIDsFromItemEntries(json.RawMessage(`{"data":[{"turnId":"other","item":{"id":"a","type":"subAgentActivity","agentThreadId":"bad"}}]}`), "t"); len(ids) != 0 {
+	for _, id := range []string{"nested", "foreign", "swarm-pending:id"} {
+		if _, ok := policy.allowedThread(id); ok {
+			t.Fatalf("untrusted receiver %q was registered", id)
+		}
+	}
+	if ids := receiverThreadIDsFromItemEntries(json.RawMessage(`{"data":[{"turnId":"other","item":{"id":"a","type":"subAgentActivity","agentThreadId":"bad"}}]}`), "t", "allowed"); len(ids) != 0 {
 		t.Fatal("unexpected turn granted a member")
 	}
 }

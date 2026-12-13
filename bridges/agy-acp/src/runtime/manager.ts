@@ -23,6 +23,7 @@ interface PendingRequest {
 }
 
 export interface ManagerOptions {
+  swarmRoster?: RuntimeHost["swarmRoster"];
   acquireClient(appDataDirName?: string, replaySessionId?: string): Promise<AcpClient>;
   releaseClient(client: AcpClient, appDataDirName?: string): void;
   retireClient(client: AcpClient, appDataDirName?: string): Promise<void>;
@@ -98,6 +99,7 @@ export class ThreadManager {
 
   constructor(private readonly options: ManagerOptions) {
     this.host = {
+      swarmRoster: options.swarmRoster,
       publish: (threadId, method, params) => this.publish(threadId, method, params),
       request: (threadId, method, params, signal) => this.request(threadId, method, params, signal),
       acquireClient: options.acquireClient,

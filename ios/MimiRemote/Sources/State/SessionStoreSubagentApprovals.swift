@@ -65,13 +65,14 @@ extension SessionStore {
     }
 
     func isSubagentApprovalPending(_ ticket: SubagentApproval) -> Bool {
-        guard let owner = ticket.approval.owningSessionID else { return false }
+        guard let owner = ticket.memberID else { return false }
         return ticket.submitted || pendingSubagentDecisions[ticket.id] == owner
     }
 
     func decideSubagentApproval(_ ticket: SubagentApproval, decision: String) {
-        guard let parent = ticket.approval.parentSessionID, let child = ticket.approval.owningSessionID,
+        guard let parent = ticket.approval.parentSessionID, let child = ticket.memberID,
               child != parent, canSubmitSubagentApproval(parent: parent),
+              ticket.approval.owningSessionID == (ticket.sourceMemberID == nil ? child : parent),
               let socket = webSocket as? any SubagentApprovalSocket,
               let member = contextStore.context(for: parent)?.subagents.first(where: { $0.id == child }),
               member.parentThreadID == parent, member.liveApprovals?.contains(ticket) == true,
@@ -106,12 +107,27 @@ extension SessionStore {
 
 // Secondary sessions share the parent selection but use a separate read-only subscription.
 extension SessionStore {
+    // A roster describes work, not authorization to read an independent
+    // session. An unknown member ID must never fall through to another provider.
+    func usesLocalMemberDetails(_ relation: SessionContextSubagent, parent: SessionID) -> Bool {
+        guard let session = selectedSession, session.id == parent else { return true }
+        let provider = SessionRuntimePresentation(session: session).kind
+        let child = sessionsByID[relation.id]
+        if let child, SessionRuntimePresentation(session: child).kind != provider { return true }
+        if relation.swarm != nil || provider == .antigravity {
+            guard let child, child.runtimeProvider == "agy", provider == .antigravity,
+                  let owner = child.parentThreadID, owner == parent || owner == session.resumeID else { return true }
+        }
+        return false
+    }
+
     func prepareRelatedSession(
         _ relation: SessionContextSubagent,
         parentSessionID: SessionID
     ) async -> AgentSession? {
         let hostScope = appStore.activeHostScope
         guard let parent = selectedSession, parent.id == parentSessionID,
+              !usesLocalMemberDetails(relation, parent: parentSessionID),
               !Task.isCancelled, CodexSubagentItemProjection.validID(relation.id) != nil,
               relation.id != parent.id, relation.id != parent.resumeID,
               relation.parentThreadID == nil || relation.parentThreadID == parent.id || relation.parentThreadID == parent.resumeID
@@ -127,7 +143,7 @@ extension SessionStore {
         // gateway 重启后连接级 receiver 授权会丢失。先刷新父历史，现代
         // thread/turns/list 与旧版 thread/read 都会重新登记 receiverThreadIds。
         _ = await loadHistory(for: parent, quiet: true, force: true)
-        guard isCurrent() else { return nil }
+        guard isCurrent(), !usesLocalMemberDetails(relation, parent: parentSessionID) else { return nil }
 
         do {
             let response = try await clientFactory().session(

@@ -15,6 +15,8 @@ import { updatesToTurns } from "../agy/history.ts";
 import { registerOrigins, type CursorOrigins } from "../agy/cursorOrigins.ts";
 import type { PersistedToolMapping } from "../agy/overlay.ts";
 import { isAgySuspension } from "../agy/suspension.ts";
+import { setTimeout as wait } from "node:timers/promises";
+import { parseAgyChildToolCallId, type SwarmSnapshot } from "../agy/swarm.ts";
 import {
   detectExternalConcurrentWrite,
   type ExternalWriteBaseline,
@@ -59,8 +61,12 @@ function normalizeTranscriptInspection(
 
 const DEFAULT_EXTERNAL_WRITE_POLL_MS = 500;
 const INTERRUPT_GRACE_MS = 3_000;
+const SWARM_BACKGROUND_POLL_MS = 1_500;
+const SWARM_BACKGROUND_MAX_WAIT_MS = 30 * 60_000;
 
 export interface RuntimeHost {
+  swarmRoster?(sessionId: string, appDataDirName?: string): Promise<SwarmSnapshot>;
+  swarmClock?: { now(): number; pause(signal: AbortSignal): Promise<void> };
   publish(threadId: string, method: string, params: Record<string, unknown>): void;
   request(threadId: string, method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
   acquireClient(appDataDirName?: string, replaySessionId?: string): Promise<AcpClient>;
@@ -142,6 +148,7 @@ export class ThreadRuntime {
   private transientPlanMode = false;
   private currentTurn: LiveTurn | undefined;
   private cancelPendingPrompt: (() => void) | undefined;
+  private stopBackgroundWait: (() => void) | undefined;
   private currentAttempt:
     | {
         attemptId: string;
@@ -293,10 +300,11 @@ export class ThreadRuntime {
 
       // 缓存客户端也要重新登记，避免回合加入正在回收的进程。
       client = await this.host.acquireClient(this.appDataDirName, this.threadId);
+      const roster = this.persisted ? await this.readRoster() : undefined;
       if (client !== this.client) {
         this.detachSessionHandlers();
         const { result, updates } = await client.sessionLoadWithReplay(this.threadId, this.cwd);
-        const nativeTurns = updatesToTurns(this.threadId, this.cwd, updates, false);
+        const nativeTurns = updatesToTurns(this.threadId, this.cwd, updates, false, roster?.members);
         const projected = this.host.projectReplay?.(this.threadId, nativeTurns);
         this.attachClient(client, this.threadId);
         this.historyTurns = projected?.turns ?? nativeTurns;
@@ -383,6 +391,7 @@ export class ThreadRuntime {
         status: { type: "active", activeFlags: [] },
       });
       turn.begin(req.clientUserMessageId, req.input);
+      if (roster?.members.length) turn.registerKnownChildren(roster.members);
       this.updatedAt = Math.floor(Date.now() / 1000);
       this.host.onTurnPersisted?.(this.threadId, {
         ...(preview ? { preview } : {}),
@@ -437,6 +446,8 @@ export class ThreadRuntime {
 
   async close(): Promise<void> {
     this.turnGeneration += 1;
+    this.stopBackgroundWait?.();
+    this.stopBackgroundWait = undefined;
     this.cancelPendingPrompt = undefined;
     this.cancelIdleClose();
     this.stopExternalWriteMonitor();
@@ -518,6 +529,20 @@ export class ThreadRuntime {
         };
         res = await client.sessionPrompt(this.threadId, blocks, promptAbort.signal);
         this.persisted = true;
+        // coordinator prompt 返回后 worker 可能仍在跑；结算前继续跟踪花名册与子工具。
+        if (res.stopReason !== "cancelled" && !turn.explicitlyInterrupted && !this.externalWriteConflict) {
+          this.stopBackgroundWait = () => promptAbort.abort();
+          this.cancelPendingPrompt = () => {
+            if (promptAbort.signal.aborted) return;
+            promptAbort.abort();
+            try {
+              client.sessionCancel(this.threadId);
+            } catch {
+              // 后台等待已解除。ACP 进程退出时也保留中断或冲突的原始原因。
+            }
+          };
+          await this.awaitSwarmBackgroundWork(turn, promptAbort.signal, client);
+        }
       }
       if (turn.finished) return;
       const conflict = this.externalWriteConflict;
@@ -529,11 +554,16 @@ export class ThreadRuntime {
       if (turn.finished) return;
       const conflict = this.externalWriteConflict;
       if (conflict) this.persisted = true;
+      if (client.isClosed && !turn.explicitlyInterrupted) turn.endTracking("processExit");
       const finished = turn.finish(undefined, conflict ?? errorText(error), this.totalUsage);
       finishedTurn = finished.turn;
       this.historyTurns = [...(this.historyTurns ?? []), finished.turn];
     } finally {
       clearTimeout(interruptTimer);
+      if (this.currentTurn === turn) this.stopBackgroundWait = undefined;
+      for (const request of this.pendingApprovals.values()) {
+        if (request.turn === turn) request.abortController.abort();
+      }
       this.host.releaseClient?.(client, this.appDataDirName);
       // close() 已结算的回合不再写入转写水位和回合终态。
       if (!finishedTurn) return;
@@ -806,17 +836,47 @@ export class ThreadRuntime {
         return selectPermissionOption(params.options, "reject_once");
       }
     }
+    const approvalId = params.toolCall.toolCallId;
+    let childCall = boundTurn && parseAgyChildToolCallId(approvalId, boundTurn.knownSwarmChildIds(), this.threadId);
+    if (boundTurn && !childCall && approvalId.includes(":")) {
+      // 成员审批有时早于 add 回执。允许名单先补齐真实身份，不凭前缀认领。
+      const roster = await this.readRoster();
+      if (signal.aborted || this.currentTurn !== boundTurn || boundTurn.finished || boundTurn.explicitlyInterrupted) {
+        return { outcome: { outcome: "cancelled" } };
+      }
+      boundTurn.registerKnownChildren(roster.members);
+      childCall = parseAgyChildToolCallId(approvalId, boundTurn.knownSwarmChildIds(), this.threadId);
+    }
+    const requestKey = `${approvalId || "approval"}:${++this.approvalRequestSeq}`;
+    if (childCall) boundTurn?.noteMemberApproval(childCall.childSessionId, requestKey, true);
+    try {
+      return await this.requestApproval(params, signal, boundTurn, requestKey, childCall?.childSessionId);
+    } finally {
+      if (childCall) boundTurn?.noteMemberApproval(childCall.childSessionId, requestKey, false);
+    }
+  }
+
+  private async requestApproval(
+    params: AcpRequestPermissionParams,
+    signal: AbortSignal,
+    boundTurn: LiveTurn | undefined,
+    requestKey: string,
+    swarmMemberId?: string,
+  ): Promise<AcpRequestPermissionResult> {
     const boundTurnId = boundTurn?.id ?? `${this.threadId}:approval`;
     const approvalId = params.toolCall.toolCallId;
+    const swarmMemberLabel = swarmMemberId
+      ? (boundTurn?.memberLabel(swarmMemberId) ?? `@${swarmMemberId.slice(0, 8)}`)
+      : undefined;
     const itemId = boundTurn?.itemIdForToolCall(approvalId);
     const spec = serverApprovalFor(params, {
       threadId: this.threadId,
       turnId: boundTurnId,
       cwd: this.cwd,
       ...(itemId ? { itemId } : {}),
+      ...(swarmMemberLabel ? { swarmMemberLabel, swarmMemberId } : {}),
     });
 
-    const requestKey = `${approvalId || "approval"}:${++this.approvalRequestSeq}`;
     const localAbort = new AbortController();
     const isStillOwned = (): boolean => {
       if (signal.aborted || localAbort.signal.aborted || this.externalWriteConflict) return false;
@@ -1098,6 +1158,47 @@ export class ThreadRuntime {
       if (this.externalWriteCheckInFlight === entry) {
         this.externalWriteCheckInFlight = undefined;
       }
+    }
+  }
+
+  private async readRoster(): Promise<SwarmSnapshot> {
+    if (!this.host.swarmRoster) return { availability: "missing", members: [] };
+    return this.host.swarmRoster(this.threadId, this.appDataDirName)
+      .catch(() => ({ availability: "unreadable" as const, members: [] }));
+  }
+
+  private async awaitSwarmBackgroundWork(turn: LiveTurn, signal: AbortSignal, client: AcpClient): Promise<void> {
+    const clock = this.host.swarmClock ?? {
+      now: () => performance.now(),
+      pause: (signal: AbortSignal) => wait(SWARM_BACKGROUND_POLL_MS, undefined, { signal, ref: false }),
+    };
+    const started = clock.now();
+    let missingSince: number | undefined;
+    while (!signal.aborted && !turn.explicitlyInterrupted && !this.externalWriteConflict && !turn.finished) {
+      const roster = await this.readRoster();
+      if (turn.finished || signal.aborted || turn.explicitlyInterrupted || this.externalWriteConflict) return;
+      turn.registerKnownChildren(roster.members);
+      if (!turn.hasBackgroundWork()) return;
+      if (client.isClosed) {
+        turn.endTracking("processExit");
+        throw new Error("Antigravity disconnected during background work.");
+      }
+      const now = clock.now();
+      if (now - started >= SWARM_BACKGROUND_MAX_WAIT_MS) {
+        turn.endTracking("timeout");
+        throw new Error("Timed out while confirming Antigravity background work. Refresh to check member status.");
+      }
+      // 名单可能在 add 回执后才创建，也可能短暂读到半写文件。只在无活动证据时降级。
+      if (!turn.needsRosterConfirmation(roster.members)) {
+        missingSince = undefined;
+      } else if (now - (missingSince ??= now) >= 3 * SWARM_BACKGROUND_POLL_MS) {
+        const confirmed = new Set(roster.members.filter((m) => m.memberStatus !== "unknown").map((m) => m.conversationId));
+        turn.endTracking("rosterUnavailable", confirmed);
+        if (!turn.hasBackgroundWork()) return;
+      }
+      await clock.pause(signal).catch((error) => {
+        if (!signal.aborted) throw error;
+      });
     }
   }
 

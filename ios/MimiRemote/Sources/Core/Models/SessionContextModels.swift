@@ -231,15 +231,32 @@ struct SubagentApproval: Identifiable, Hashable {
     let approval: ApprovalSummary
     let order: UInt64
     var submitted = false
+    /// The coordinator owns an agy RPC. The member only identifies its row.
+    var sourceMemberID: SessionID?
+    var memberID: SessionID? { sourceMemberID ?? approval.owningSessionID }
+}
+
+/// Older history pages have smaller ordinals. Pages of the same turn
+/// advance by offset even when turns are fetched round-robin.
+struct MemberHistoryPosition: Hashable, Comparable {
+    let page: Int
+    let turn: Int
+    let offset: Int
+
+    static func < (lhs: Self, rhs: Self) -> Bool {
+        (lhs.page, lhs.turn, lhs.offset) < (rhs.page, rhs.turn, rhs.offset)
+    }
 }
 
 struct SessionContextSubagent: Identifiable, Codable, Hashable {
+    var historyPosition: MemberHistoryPosition?
     // nil means a sparse update; [] is an authoritative empty queue. Never encoded.
     var liveApprovals: [SubagentApproval]?
     // Publish only the presence of a child question, never its answers or fields.
     var liveInputCount: Int?
     var agentPath: String?
     var assignment: String?
+    var swarm: SwarmMemberSnapshot?
     var startsExecution = false
     var isHistory = false
     var id: String
@@ -264,6 +281,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         case role
         case agentPath = "agent_path"
         case assignment
+        case swarm
         case status
         case statusMessage = "status_message"
         case canAcceptDirectInput = "can_accept_direct_input"
@@ -330,6 +348,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
             ?? alternate.decodeIfPresent(String.self, forKey: .sessionID)
         self.nickname = nickname
         self.agentPath = try container.decodeIfPresent(String.self, forKey: .agentPath)
+        self.swarm = try container.decodeIfPresent(SwarmMemberSnapshot.self, forKey: .swarm)
         self.assignment = try container.decodeIfPresent(String.self, forKey: .assignment)
         self.role = try container.decodeIfPresent(String.self, forKey: .role)
         self.status = try container.decodeIfPresent(String.self, forKey: .status)
@@ -351,6 +370,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
         try container.encodeIfPresent(role, forKey: .role)
         try container.encodeIfPresent(agentPath, forKey: .agentPath)
         try container.encodeIfPresent(assignment, forKey: .assignment)
+        try container.encodeIfPresent(swarm, forKey: .swarm)
         try container.encodeIfPresent(status, forKey: .status)
         try container.encodeIfPresent(statusMessage, forKey: .statusMessage)
         try container.encodeIfPresent(canAcceptDirectInput, forKey: .canAcceptDirectInput)
@@ -364,13 +384,48 @@ extension SessionContextSubagent {
     mutating func supplement(from previous: SessionContextSubagent) {
         parentThreadID = previous.parentThreadID ?? parentThreadID
         sessionID = sessionID ?? previous.sessionID
+        if let current = historyPosition, let prior = previous.historyPosition, current < prior {
+            let older = self
+            self = previous
+            nickname = nickname ?? older.nickname
+            role = role ?? older.role
+            agentPath = agentPath ?? older.agentPath
+            if older.canAcceptDirectInput == false { canAcceptDirectInput = false }
+            return
+        }
+        historyPosition = historyPosition ?? previous.historyPosition
         nickname = nickname ?? previous.nickname
         role = role ?? previous.role
         agentPath = agentPath ?? previous.agentPath
-        assignment = assignment ?? previous.assignment
+        let newDispatch = swarm?.dispatchID != nil && swarm?.dispatchID != previous.swarm?.dispatchID
+        let backfill = isHistory && !previous.isHistory && previous.swarm != nil
+        if backfill {
+            nickname = previous.nickname ?? nickname
+            role = previous.role ?? role
+        }
+        if !newDispatch || backfill { assignment = assignment ?? previous.assignment }
         if previous.canAcceptDirectInput == false || canAcceptDirectInput == nil {
             canAcceptDirectInput = previous.canAcceptDirectInput
         }
+        if backfill {
+            swarm = previous.swarm
+            status = previous.status
+            statusMessage = previous.statusMessage
+            assignment = previous.assignment ?? assignment
+            isHistory = false
+            return
+        }
+        if let swarm {
+            if !newDispatch, SubagentProductStatus.resolve(status: previous.status).isTerminal,
+               !SubagentProductStatus.resolve(status: status).isTerminal {
+                self.swarm = previous.swarm
+                status = previous.status
+                statusMessage = previous.statusMessage
+                isHistory = previous.isHistory
+            }
+            return
+        }
+        swarm = previous.swarm
         let prior = SubagentProductStatus.resolve(status: previous.status)
         let candidate = SubagentProductStatus.resolve(status: status)
         let historicalBackfill = isHistory && !previous.isHistory && prior != .unknown

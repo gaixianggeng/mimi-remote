@@ -6,7 +6,7 @@ enum CodexSubagentItemProjection {
     typealias Object = [String: CodexAppServerJSONValue]
 
     static func validID(_ raw: String?) -> String? {
-        guard let raw, !raw.isEmpty, raw == raw.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        guard let raw, !raw.isEmpty, !SwarmMemberPresentation.isProvisionalReceiverID(raw), raw == raw.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
         return raw
     }
 
@@ -58,18 +58,27 @@ enum CodexSubagentItemProjection {
         return receivers.map { id in
             let state = states[id]?.objectValue ?? [:]
             let status = text(state, "status") ?? states[id]?.stringValue
-            return SessionContextSubagent(
+            let swarm = SwarmMemberSnapshot(state)
+            let name = text(state, "agentNickname", "nickname") ?? (individual ? text(item, "agentNickname", "nickname") : nil)
+            let legacyRoster = item["id"]?.stringValue?.hasSuffix(":swarm-roster") == true && swarm == nil
+            let memberName = legacyRoster
+                ? SwarmMemberPresentation.preferredNickname(nickname: name, statusMessage: preview(text(state, "message")))
+                : name
+            var member = SessionContextSubagent(
                 id: id, parentThreadID: parent,
                 sessionID: validID(state["sessionId"]?.stringValue),
-                nickname: text(state, "agentNickname", "nickname") ?? (individual ? text(item, "agentNickname", "nickname") : nil),
+                nickname: preview(memberName),
                 role: text(state, "agentRole", "role") ?? (individual ? text(item, "agentRole", "role") : nil),
-                status: status ?? (spawn && succeeded ? "dispatched" : nil),
-                statusMessage: preview(text(state, "message")),
+                status: swarm == nil ? status ?? (spawn && succeeded ? "dispatched" : nil) : text(state, "memberStatus"),
+                statusMessage: swarm == nil ? preview(text(state, "message")) : swarm?.activity,
                 canAcceptDirectInput: state["canAcceptDirectInput"]?.boolValue,
                 agentPath: text(state, "agentPath"),
                 assignment: preview(text(state, "prompt", "task") ?? (individual && dispatch ? text(item, "prompt") : nil)),
                 startsExecution: (tool == "resumeAgent" || tool == "followupTask") && succeeded && status == "running"
             )
+            member.swarm = swarm
+            if swarm != nil { member.canAcceptDirectInput = false }
+            return member
         }
     }
 

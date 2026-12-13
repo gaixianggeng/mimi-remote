@@ -1660,7 +1660,7 @@ func (p *appServerGatewayPolicy) threadsFromResult(raw json.RawMessage, pending 
 		}
 		out = append(out, built)
 		out = append(out, relatedThreadsForParent(
-			receiverThreadIDsFromWireTurns(item.Turns),
+			receiverThreadIDsFromWireTurns(item.Turns, built.id),
 			built.id,
 			normalizeAppServerRuntimeID(p.runtimeID),
 			scope.realPath,
@@ -1683,9 +1683,9 @@ func (p *appServerGatewayPolicy) relatedThreadsFromResult(
 	}
 	var ids []string
 	if pending.method == "thread/items/list" {
-		ids = receiverThreadIDsFromItemEntries(raw, pending.itemsTurnID)
+		ids = receiverThreadIDsFromItemEntries(raw, pending.itemsTurnID, pending.threadID)
 	} else {
-		ids = receiverThreadIDsFromJSON(raw)
+		ids = receiverThreadIDsFromJSON(raw, pending.threadID)
 	}
 	return relatedThreadsForParent(
 		ids,

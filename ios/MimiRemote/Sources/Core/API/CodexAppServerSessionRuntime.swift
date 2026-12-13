@@ -2467,26 +2467,6 @@ actor CodexAppServerSessionRuntime {
         }
     }
 
-    func pendingInteractionEvents(sessionID: SessionID) -> [AgentEvent] {
-        var seenApprovalRequestIDs: Set<CodexAppServerRequestID> = []
-        let approvalEvents = pendingApprovalRequestsByID.values.compactMap { request -> AgentEvent? in
-            guard approvalSessionID(for: request) == sessionID,
-                  seenApprovalRequestIDs.insert(request.id).inserted else {
-                return nil
-            }
-            return projector.project(request)
-        }
-        var seenUserInputRequestIDs: Set<CodexAppServerRequestID> = []
-        let userInputEvents = pendingUserInputRequestsByID.values.compactMap { request -> AgentEvent? in
-            guard approvalSessionID(for: request) == sessionID,
-                  seenUserInputRequestIDs.insert(request.id).inserted else {
-                return nil
-            }
-            return projector.project(request)
-        }
-        return approvalEvents + userInputEvents
-    }
-
     nonisolated func pendingInteractionReplayID(for event: AgentEvent) -> String? {
         switch event {
         case .approvalRequest(let request, _):
@@ -4131,7 +4111,7 @@ actor CodexAppServerSessionRuntime {
         if notification.method == "serverRequest/resolved" {
             // resolved 通知本身不区分 approval 和 requestUserInput/MCP form。必须根据本地挂起表
             // 投影对应的 resolved 事件，否则 MCP 表单已回答后补充信息卡仍会留在 UI。
-            for request in resolved.approvalRequests {
+            for request in resolved.approvalRequests where swarmApprovalSource(request) == nil {
                 if let sessionID = approvalSessionID(for: request) {
                     let didResolve = emitApprovalResolved(
                         sessionID: sessionID,

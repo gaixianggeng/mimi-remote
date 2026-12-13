@@ -193,7 +193,10 @@ final class SessionContextStore: ObservableObject {
         for (parent, updates) in byParent {
             var candidates = [parent]
             let provider = merged.environment?.runtimeProvider
-            if !parent.hasPrefix("codex_") && (provider == nil || provider == "codex") {
+            let attributed = updates.contains { row in
+                row.swarm != nil || row.liveApprovals?.first?.sourceMemberID != nil
+            }
+            if !attributed && !parent.hasPrefix("codex_") && (provider == nil || provider == "codex") {
                 candidates.append("codex_" + parent)
             }
             for candidate in candidates where candidate != merged.sessionID {
@@ -213,7 +216,28 @@ final class SessionContextStore: ObservableObject {
         ScopedSessionID(profileID: activeProfileID, sessionID: sessionID)
     }
 
+    // A new history read has a new ordinal space. Reconnect additionally
+    // retires the previous connection's live status so the next snapshot can
+    // settle work completed offline, even if there is no live replay.
+    func resetMemberHistory(parent: SessionID, retiringConnection: Bool = false) {
+        let key = scopedSessionID(for: parent)
+        guard var context = contextsBySessionID[key] else { return }
+        var changed = false
+        for index in context.subagents.indices {
+            if context.subagents[index].historyPosition != nil {
+                context.subagents[index].historyPosition = nil
+                changed = true
+            }
+            if retiringConnection, context.subagents[index].swarm != nil, !context.subagents[index].isHistory {
+                context.subagents[index].isHistory = true
+                changed = true
+            }
+        }
+        if changed { contextsBySessionID[key] = context }
+    }
+
     func clearLiveApprovals(parent: SessionID) {
+        resetMemberHistory(parent: parent, retiringConnection: true)
         guard let context = context(for: parent) else { return }
         let clears = context.subagents.compactMap { member -> SessionContextSubagent? in
             guard member.parentThreadID == parent,

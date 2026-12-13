@@ -9,6 +9,39 @@ struct CodexPendingRequestKey: Hashable {
 
 // 审批、用户输入与 MCP 反向请求的挂起登记、校验与响应构造集中在同一投影边界。
 extension CodexAppServerSessionRuntime {
+    func pendingInteractionEvents(sessionID: SessionID) -> [AgentEvent] {
+        var seenApprovalRequestIDs: Set<CodexAppServerRequestID> = []
+        let approvalEvents = pendingApprovalRequestsByID.values.compactMap { request -> AgentEvent? in
+            guard approvalSessionID(for: request) == sessionID,
+                  swarmApprovalSource(request) == nil,
+                  seenApprovalRequestIDs.insert(request.id).inserted else {
+                return nil
+            }
+            return projector.project(request)
+        }
+        var seenUserInputRequestIDs: Set<CodexAppServerRequestID> = []
+        let userInputEvents = pendingUserInputRequestsByID.values.compactMap { request -> AgentEvent? in
+            guard approvalSessionID(for: request) == sessionID,
+                  seenUserInputRequestIDs.insert(request.id).inserted else {
+                return nil
+            }
+            return projector.project(request)
+        }
+        return approvalEvents + userInputEvents
+    }
+
+    // agy multiplexes member approvals on the coordinator's connection.
+    // A human-readable prefix cannot establish a member identity.
+    func swarmApprovalSource(_ request: CodexAppServerServerRequest) -> SessionID? {
+        guard runtimeProvider == "agy", let params = request.params?.objectValue,
+              params["sourceKind"]?.stringValue == "swarm_member",
+              let owner = CodexSubagentItemProjection.validID(params["threadId"]?.stringValue),
+              owner == approvalSessionID(for: request),
+              let member = CodexSubagentItemProjection.validID(params["swarmMemberId"]?.stringValue),
+              member != owner else { return nil }
+        return member
+    }
+
     private func interactionItemID(_ request: CodexAppServerServerRequest) -> String {
         let params = request.params?.objectValue ?? [:]
         for key in ["itemId", "item_id", "requestId", "request_id", "callId", "approvalId"] {
@@ -32,8 +65,9 @@ extension CodexAppServerSessionRuntime {
 
     func rememberPendingApprovalRequest(_ request: CodexAppServerServerRequest) {
         guard isApprovalLikeServerRequest(request), let key = pendingRequestKey(for: request) else { return }
-        if pendingApprovalRequestsByID[key] != request {
-            activeApprovalTickets.removeValue(forKey: key)
+        if pendingApprovalRequestsByID[key] != request,
+           let previous = activeApprovalTickets.removeValue(forKey: key) {
+            publishSubagentApprovals(previous)
         }
         pendingApprovalRequestsByID[key] = request
     }
@@ -41,8 +75,8 @@ extension CodexAppServerSessionRuntime {
     func removePendingApprovalRequest(_ request: CodexAppServerServerRequest) {
         guard let key = pendingRequestKey(for: request), pendingApprovalRequestsByID[key] == request else { return }
         pendingApprovalRequestsByID.removeValue(forKey: key)
-        if activeApprovalTickets.removeValue(forKey: key) != nil {
-            publishSubagentApprovals(child: key.sessionID)
+        if let ticket = activeApprovalTickets.removeValue(forKey: key) {
+            publishSubagentApprovals(ticket)
         }
     }
 
@@ -124,10 +158,14 @@ extension CodexAppServerSessionRuntime {
         let userInputSessionIDs = uniqueStrings(pendingUserInputRequestsByID.values.compactMap { request in
             approvalSessionID(for: request)
         })
-        let children = Set(activeApprovalTickets.keys.map(\.sessionID)).union(userInputSessionIDs)
+        let queues = Set(activeApprovalTickets.values.compactMap { ticket -> ApprovalQueue? in
+            guard let member = ticket.memberID, let parent = ticket.approval.parentSessionID else { return nil }
+            return ApprovalQueue(parent: parent, child: member)
+        })
         pendingUserInputRequestsByID.removeAll(keepingCapacity: false)
         activeApprovalTickets.removeAll()
-        for child in children { publishSubagentApprovals(child: child) }
+        for queue in queues { publishSubagentApprovals(child: queue.child, parent: queue.parent) }
+        for child in userInputSessionIDs { publishSubagentApprovals(child: child) }
         subagentParentByID.removeAll()
         resolvedServerRequestTombstonesByKey.removeAll()
         pendingApprovalRequestsByID.removeAll(keepingCapacity: false)
@@ -174,6 +212,14 @@ extension CodexAppServerSessionRuntime {
     }
 
     func emitPendingInteraction(_ event: AgentEvent, request: CodexAppServerServerRequest) {
+        if case .approvalRequest(let value, _) = event, swarmApprovalSource(request) != nil {
+            // Never overwrite a concurrent coordinator approval or replay a
+            // member as an actionable main-session approval.
+            if let key = pendingRequestKey(for: request), pendingApprovalRequestsByID[key] == request {
+                registerSubagentApproval(value, key: key)
+            }
+            return
+        }
         let preservesStatus = interactionPreservesBaseStatus(request)
         let canonical = applyPendingInteractionToSession(event, preservingStatus: preservesStatus)
         emit(event)
@@ -225,10 +271,26 @@ extension CodexAppServerSessionRuntime {
     }
 
     private func registerSubagentApproval(_ value: AgentApprovalRequest, key: CodexPendingRequestKey) {
-        guard runtimeProvider == "codex", activeApprovalTickets[key] == nil else { return }
-        let child = contextsBySessionID[key.sessionID]?.session
-        guard let parent = subagentParentByID[key.sessionID],
-              parent != key.sessionID, !parent.isEmpty else { return }
+        guard let request = pendingApprovalRequestsByID[key], activeApprovalTickets[key] == nil else { return }
+        let source = swarmApprovalSource(request)
+        let parent: SessionID
+        let nickname: String?
+        let role: String?
+        if source != nil {
+            parent = key.sessionID
+            let params = request.params?.objectValue
+            nickname = CodexSubagentItemProjection.preview(
+                params?["swarmMember"]?.stringValue ?? params?["agentNickname"]?.stringValue
+            )
+            role = nil
+        } else {
+            guard runtimeProvider == "codex", let owner = subagentParentByID[key.sessionID],
+                  owner != key.sessionID, !owner.isEmpty else { return }
+            parent = owner
+            let child = contextsBySessionID[key.sessionID]?.session
+            nickname = child?.agentNickname
+            role = child?.agentRole
+        }
         let summary = ApprovalSummary(
             id: value.id, title: value.title, body: value.body, kind: value.kind, risk: value.risk,
             count: nil, availableDecisions: value.availableDecisions,
@@ -236,28 +298,43 @@ extension CodexAppServerSessionRuntime {
             alwaysAllowLabel: value.alwaysAllowLabel,
             alwaysAllowScopeUncertain: value.alwaysAllowScopeUncertain,
             owningSessionID: key.sessionID, parentSessionID: parent,
-            sourceSubagentNickname: child?.agentNickname, sourceSubagentRole: child?.agentRole
+            sourceSubagentNickname: nickname, sourceSubagentRole: role
         )
         approvalTicketOrder &+= 1
-        activeApprovalTickets[key] = SubagentApproval(id: UUID(), approval: summary, order: approvalTicketOrder)
-        publishSubagentApprovals(child: key.sessionID)
+        let ticket = SubagentApproval(id: UUID(), approval: summary, order: approvalTicketOrder, sourceMemberID: source)
+        activeApprovalTickets[key] = ticket
+        publishSubagentApprovals(ticket)
     }
 
     private func subagentApprovalEvent(child: SessionID, parent: SessionID) -> AgentEvent {
         var member = SessionContextSubagent(id: child, parentThreadID: parent)
-        member.liveApprovals = activeApprovalTickets.compactMap { key, ticket in
-            key.sessionID == child && ticket.approval.parentSessionID == parent ? ticket : nil
+        member.liveApprovals = activeApprovalTickets.values.filter { ticket in
+            ticket.memberID == child && ticket.approval.parentSessionID == parent
         }.sorted { $0.order < $1.order }
         member.liveInputCount = pendingUserInputRequestsByID.keys.filter { $0.sessionID == child }.count
         member.pendingApproval = member.liveApprovals?.first?.approval
+        if runtimeProvider == "agy" {
+            member.nickname = member.pendingApproval?.sourceSubagentNickname
+            member.canAcceptDirectInput = false
+        }
         let snapshot = SessionContextSnapshot(
             sessionID: parent, threadID: parent, subagents: [member], updatedAt: Date()
         )
         return .sessionContext(snapshot, metadata(threadID: parent, turnID: nil))
     }
 
-    private func publishSubagentApprovals(child: SessionID) {
-        guard let parent = subagentParentByID[child] else { return }
+    private struct ApprovalQueue: Hashable {
+        let parent: SessionID
+        let child: SessionID
+    }
+
+    private func publishSubagentApprovals(_ ticket: SubagentApproval) {
+        guard let child = ticket.memberID, let parent = ticket.approval.parentSessionID else { return }
+        publishSubagentApprovals(child: child, parent: parent)
+    }
+
+    private func publishSubagentApprovals(child: SessionID, parent explicitParent: SessionID? = nil) {
+        guard let parent = explicitParent ?? subagentParentByID[child] else { return }
         // A queue is a live permission snapshot. Never buffer old tickets as history.
         guard let subscribers = eventMailboxesBySessionID[parent] else { return }
         let event = subagentApprovalEvent(child: child, parent: parent)
@@ -267,8 +344,8 @@ extension CodexAppServerSessionRuntime {
     }
 
     func replaySubagentApprovals(parent: SessionID, to mailbox: CodexAppServerEventMailbox) {
-        let children = Set(activeApprovalTickets.compactMap { key, ticket in
-            ticket.approval.parentSessionID == parent ? key.sessionID : nil
+        let children = Set(activeApprovalTickets.values.compactMap { ticket in
+            ticket.approval.parentSessionID == parent ? ticket.memberID : nil
         })
         let inputs = pendingUserInputRequestsByID.keys.compactMap { key in
             subagentParentByID[key.sessionID] == parent ? key.sessionID : nil
@@ -280,13 +357,22 @@ extension CodexAppServerSessionRuntime {
 
     func respondToSubagentApproval(parent: SessionID, ticket: SubagentApproval, decision: String) async throws {
         guard ticket.approval.parentSessionID == parent,
-              let child = ticket.approval.owningSessionID,
-              subagentParentByID[child] == parent,
-              (contextsBySessionID[child]?.session.parentThreadID ?? parent) == parent,
+              let child = ticket.memberID, child != parent,
               let key = activeApprovalTickets.first(where: { $0.value == ticket })?.key,
-              key.sessionID == child, !ticket.submitted, let request = pendingApprovalRequestsByID[key],
+              key.sessionID == ticket.approval.owningSessionID,
+              !ticket.submitted, let request = pendingApprovalRequestsByID[key],
               let connection else {
             throw CodexAppServerSessionRuntimeError.approvalNotFound(ticket.approval.id)
+        }
+        if let source = ticket.sourceMemberID {
+            guard key.sessionID == parent, swarmApprovalSource(request) == source else {
+                throw CodexAppServerSessionRuntimeError.approvalNotFound(ticket.approval.id)
+            }
+        } else {
+            guard runtimeProvider == "codex", subagentParentByID[child] == parent,
+                  (contextsBySessionID[child]?.session.parentThreadID ?? parent) == parent else {
+                throw CodexAppServerSessionRuntimeError.approvalNotFound(ticket.approval.id)
+            }
         }
         try await sendApproval(request, key: key, decision: decision, over: connection)
     }
@@ -306,9 +392,9 @@ extension CodexAppServerSessionRuntime {
             throw CodexAppServerSessionRuntimeError.approvalNotFound(approvalID(for: request) ?? request.id.description)
         }
         let ticket = activeApprovalTickets[key]
-        if ticket != nil {
+        if let ticket {
             activeApprovalTickets[key]?.submitted = true
-            publishSubagentApprovals(child: key.sessionID)
+            publishSubagentApprovals(ticket)
         }
         let result = approvalResponse(
             method: request.method, params: request.params?.objectValue ?? [:],
@@ -319,7 +405,7 @@ extension CodexAppServerSessionRuntime {
         } catch {
             if let ticket, activeApprovalTickets[key]?.id == ticket.id {
                 activeApprovalTickets[key] = ticket
-                publishSubagentApprovals(child: key.sessionID)
+                publishSubagentApprovals(ticket)
             }
             throw error
         }
@@ -436,7 +522,7 @@ extension CodexAppServerSessionRuntime {
 
     func remainingPendingApprovalRequest(sessionID: SessionID, turnID: TurnID?) -> CodexAppServerServerRequest? {
         Set(pendingApprovalRequestsByID.values).first {
-            approvalSessionID(for: $0) == sessionID && pendingRequest($0, matchesTurnID: turnID)
+            swarmApprovalSource($0) == nil && approvalSessionID(for: $0) == sessionID && pendingRequest($0, matchesTurnID: turnID)
         }
     }
 
@@ -454,7 +540,7 @@ extension CodexAppServerSessionRuntime {
 
     func pendingApproval(sessionID: SessionID, approvalID id: String) -> CodexAppServerServerRequest? {
         let matches = pendingApprovalRequestsByID.compactMap { key, request in
-            key.sessionID == sessionID && approvalID(for: request) == id ? request : nil
+            key.sessionID == sessionID && swarmApprovalSource(request) == nil && approvalID(for: request) == id ? request : nil
         }
         return matches.count == 1 ? matches.first : nil
     }

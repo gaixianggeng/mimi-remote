@@ -12,14 +12,21 @@ type appServerGatewayTurnWire struct {
 }
 
 type appServerGatewayRelationItem struct {
-	Type              string   `json:"type"`
-	ReceiverThreadIDs []string `json:"receiverThreadIds"`
-	AgentThreadID     string   `json:"agentThreadId"`
+	SenderThreadID    json.RawMessage `json:"senderThreadId"`
+	Type              string          `json:"type"`
+	ReceiverThreadIDs []string        `json:"receiverThreadIds"`
+	AgentThreadID     string          `json:"agentThreadId"`
 }
 
-func (item appServerGatewayRelationItem) appendReceivers(ids []string) []string {
+func (item appServerGatewayRelationItem) appendReceivers(ids []string, parentID string) []string {
 	switch item.Type {
 	case "collabAgentToolCall":
+		if len(item.SenderThreadID) > 0 {
+			var sender string
+			if json.Unmarshal(item.SenderThreadID, &sender) != nil || sender == "" || sender != parentID {
+				return ids
+			}
+		}
 		return append(ids, item.ReceiverThreadIDs...)
 	case "subAgentActivity":
 		return append(ids, item.AgentThreadID)
@@ -27,17 +34,17 @@ func (item appServerGatewayRelationItem) appendReceivers(ids []string) []string 
 	return ids
 }
 
-func receiverThreadIDsFromWireTurns(turns []appServerGatewayTurnWire) []string {
+func receiverThreadIDsFromWireTurns(turns []appServerGatewayTurnWire, parentID string) []string {
 	var ids []string
 	for _, turn := range turns {
 		for _, item := range turn.Items {
-			ids = item.appendReceivers(ids)
+			ids = item.appendReceivers(ids, parentID)
 		}
 	}
 	return ids
 }
 
-func receiverThreadIDsFromJSON(raw json.RawMessage) []string {
+func receiverThreadIDsFromJSON(raw json.RawMessage, parentID string) []string {
 	var result struct {
 		Thread struct {
 			Turns []appServerGatewayTurnWire `json:"turns"`
@@ -48,9 +55,9 @@ func receiverThreadIDsFromJSON(raw json.RawMessage) []string {
 	if json.Unmarshal(raw, &result) != nil {
 		return nil
 	}
-	ids := receiverThreadIDsFromWireTurns(result.Thread.Turns)
-	ids = append(ids, receiverThreadIDsFromWireTurns(result.Turns)...)
-	return append(ids, receiverThreadIDsFromWireTurns(result.Data)...)
+	ids := receiverThreadIDsFromWireTurns(result.Thread.Turns, parentID)
+	ids = append(ids, receiverThreadIDsFromWireTurns(result.Turns, parentID)...)
+	return append(ids, receiverThreadIDsFromWireTurns(result.Data, parentID)...)
 }
 
 func (p *appServerGatewayPolicy) allowRelatedThreadsFromNotification(method string, raw json.RawMessage) {
@@ -65,7 +72,7 @@ func (p *appServerGatewayPolicy) allowRelatedThreadsFromNotification(method stri
 		if json.Unmarshal(raw, &params) != nil {
 			return
 		}
-		parentID, ids = params.ThreadID, params.Item.appendReceivers(nil)
+		parentID, ids = params.ThreadID, params.Item.appendReceivers(nil, params.ThreadID)
 	case "turn/started", "turn/completed":
 		var params struct {
 			ThreadID string                   `json:"threadId"`
@@ -74,7 +81,7 @@ func (p *appServerGatewayPolicy) allowRelatedThreadsFromNotification(method stri
 		if json.Unmarshal(raw, &params) != nil {
 			return
 		}
-		parentID, ids = params.ThreadID, receiverThreadIDsFromWireTurns([]appServerGatewayTurnWire{params.Turn})
+		parentID, ids = params.ThreadID, receiverThreadIDsFromWireTurns([]appServerGatewayTurnWire{params.Turn}, params.ThreadID)
 	case "thread/started":
 		var params struct {
 			Thread appServerGatewayThreadWire `json:"thread"`
@@ -82,7 +89,7 @@ func (p *appServerGatewayPolicy) allowRelatedThreadsFromNotification(method stri
 		if json.Unmarshal(raw, &params) != nil {
 			return
 		}
-		parentID, ids = params.Thread.ID, receiverThreadIDsFromWireTurns(params.Thread.Turns)
+		parentID, ids = params.Thread.ID, receiverThreadIDsFromWireTurns(params.Thread.Turns, params.Thread.ID)
 	default:
 		return
 	}
@@ -103,7 +110,7 @@ func relatedThreadsForParent(ids []string, parentID string, runtimeID string, cw
 	out := make([]appServerGatewayAllowedThread, 0, len(ids))
 	for _, rawID := range ids {
 		id := strings.TrimSpace(rawID)
-		if id == "" || id != rawID || id == parentID {
+		if id == "" || id != rawID || id == parentID || strings.HasPrefix(id, "swarm-pending:") {
 			continue
 		}
 		if _, exists := seen[id]; exists {
@@ -128,7 +135,7 @@ func relatedThreadsForParent(ids []string, parentID string, runtimeID string, cw
 
 // Each entry belongs to the turn requested on the authorized parent. A
 // malformed page cannot introduce even partially valid child permissions.
-func receiverThreadIDsFromItemEntries(raw json.RawMessage, turnID string) []string {
+func receiverThreadIDsFromItemEntries(raw json.RawMessage, turnID, parentID string) []string {
 	var page struct {
 		Data []struct {
 			TurnID string
@@ -146,7 +153,7 @@ func receiverThreadIDsFromItemEntries(raw json.RawMessage, turnID string) []stri
 		if strings.TrimSpace(entry.TurnID) == "" || (turnID != "" && entry.TurnID != turnID) || strings.TrimSpace(entry.Item.ID) == "" {
 			return nil
 		}
-		ids = entry.Item.appendReceivers(ids)
+		ids = entry.Item.appendReceivers(ids, parentID)
 	}
 	return ids
 }

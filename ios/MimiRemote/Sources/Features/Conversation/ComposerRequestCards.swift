@@ -830,6 +830,10 @@ struct PendingApprovalActionCard: View {
         if let name = approval.sourceSubagentDisplayName {
             return L10n.format("ui.sub_agent_approval_from", name)
         }
+        if runtimePresentation.kind == .antigravity,
+           let name = SwarmMemberPresentation.memberLabel(from: approval.title, approval.body) {
+            return L10n.format("ui.sub_agent_approval_from", name)
+        }
         return L10n.text("ui.waiting_for_approval")
     }
 

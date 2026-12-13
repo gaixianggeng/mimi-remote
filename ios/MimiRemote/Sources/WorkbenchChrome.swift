@@ -1370,8 +1370,13 @@ private struct RelatedSessionContent: View {
     @State private var didFailToLoad = false
     @State private var measuredContentWidth: CGFloat?
 
+    private var showsMemberDetails: Bool {
+        sessionStore.usesLocalMemberDetails(relation, parent: parentSessionID)
+    }
+
     private var childSession: AgentSession? {
-        sessionStore.sessionsByID[relation.id]
+        guard !showsMemberDetails, !isLoading, !didFailToLoad else { return nil }
+        return sessionStore.sessionsByID[relation.id]
     }
 
     private var title: String {
@@ -1417,6 +1422,8 @@ private struct RelatedSessionContent: View {
                         } actions: {
                             Button(L10n.text("ui.retry")) { attempt += 1 }
                         }
+                    } else if showsMemberDetails {
+                        SwarmMemberDetails(member: relation)
                     } else {
                         ConversationTimelineView(layout: layout, sessionID: relation.id)
                     }
@@ -1437,9 +1444,13 @@ private struct RelatedSessionContent: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
         .accessibilityIdentifier("subagent.conversation.\(relation.id)")
-        .task(id: attempt) {
+        .task(id: "\(attempt)-\(showsMemberDetails)") {
             isLoading = true
             didFailToLoad = false
+            if showsMemberDetails {
+                isLoading = false
+                return
+            }
             let loaded = await sessionStore.prepareRelatedSession(
                 relation,
                 parentSessionID: parentSessionID
