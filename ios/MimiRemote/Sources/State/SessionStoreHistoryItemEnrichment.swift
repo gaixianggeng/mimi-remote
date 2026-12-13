@@ -117,7 +117,7 @@ extension SessionStore {
     }
 
     private func startHistoryItemEnrichment(sessionID: SessionID) {
-        guard selectedSessionID == sessionID,
+        guard selectedSessionID == sessionID || (relatedSessionSocketID == sessionID && relatedSessionSocket != nil),
               var state = historyItemEnrichmentBySessionID[sessionID],
               state.hostScope == appStore.activeHostScope,
               state.task == nil,

@@ -39960,6 +39960,22 @@
         }
       }
     },
+    "ui.turn_progress_failed_steps": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "失败 %@ 项"
+          }
+        }
+      }
+    },
     "ui.turn_progress_fewer_steps": {
       "localizations": {
         "en": {
@@ -40168,6 +40184,54 @@
         }
       }
     },
+    "ui.turn_progress_sync": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Awaiting sync"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待同步"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_last_update": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Last update %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次更新 %@"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_previous_status": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previously %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上次状态为%@"
+          }
+        }
+      }
+    },
     "ui.turn_progress_team_stale": {
       "localizations": {
         "en": {
@@ -40180,6 +40244,150 @@
           "stringUnit": {
             "state": "translated",
             "value": "更新中断，显示上次确认的团队任务。"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_loaded_members": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ members loaded"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已加载 %@ 名成员"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_more_failures": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expand list · %@ more failed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "展开列表，另有 %@ 名异常成员"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_more_members": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show %@ more members"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再显示 %@ 名成员"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_previous_runs": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous runs (%@)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "过往执行（%@）"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_loading_members": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading member history…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在补充成员记录…"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_incomplete_members": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Partial history · Load full details"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "记录不完整，加载完整详情"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_earlier_members": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load earlier history and members"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "加载更早的记录和成员"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_parent_member": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Back to parent member"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "返回上级成员"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_previous_member": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previous run"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "过往执行"
           }
         }
       }

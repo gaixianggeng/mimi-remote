@@ -122,9 +122,15 @@ struct TurnProgressContent: Equatable {
         var updatedAt: Date?
         var inputCount = 0
         var id: String { relation.id }
+
+        var displayStatus: SubagentProductStatus {
+            SubagentStatusPresentation.presentation(status, for: relation, approvals: approvals > 0, input: inputCount > 0)
+        }
     }
 
     var plan: TurnPlanSnapshot?
+    var planUpdatedAt: Date?
+    var planNeedsSync = false
     var members: [Member] = []
     var team: TurnPlanSnapshot?
 
@@ -132,6 +138,8 @@ struct TurnProgressContent: Equatable {
     private(set) var counts: [SubagentProductStatus: Int] = [:]
     private(set) var attention: [Member] = []
     private(set) var completedSteps = 0
+    private(set) var failedSteps = 0
+    private(set) var failedTeamSteps = 0
     private(set) var taskTitles: [String: String] = [:]
 
     mutating func indexPresentation() {
@@ -140,27 +148,37 @@ struct TurnProgressContent: Equatable {
         var labels: [String: String] = [:]
         var totals: [SubagentProductStatus: Int] = [:]
         var waiting: [Member] = []
+        var failures: [Member] = []
         for (index, member) in members.enumerated() {
             let name = names[index]
             labels[member.id] = grouped[name]?.count == 1 ? name : "\(name) #\(index + 1)"
-            if member.status == .awaitingApproval {
+            let status = member.displayStatus
+            if status == .awaitingApproval {
                 totals[.awaitingApproval, default: 0] += max(member.approvals, 1)
                 if member.inputCount > 0 { totals[.awaitingInput, default: 0] += member.inputCount }
             } else {
-                totals[member.status, default: 0] += max(member.inputCount, 1)
+                totals[status, default: 0] += max(member.inputCount, 1)
             }
-            if [.awaitingApproval, .awaitingInput, .failed].contains(member.status) { waiting.append(member) }
+            switch status {
+            case .awaitingApproval, .awaitingInput: waiting.append(member)
+            case .failed where failures.count < MemberWindow.failurePreview: failures.append(member)
+            default: break
+            }
         }
         counts = totals
         nameByID = labels
-        attention = waiting
+        attention = waiting + failures
         var titles: [String: String] = [:]
         completedSteps = 0
+        failedSteps = 0
+        failedTeamSteps = 0
         for step in plan?.steps ?? [] {
             if step.status == "completed" { completedSteps += 1 }
+            if step.status == "failed" { failedSteps += 1 }
             if let id = step.taskID { titles[id] = titles[id] == nil ? step.title : "#\(id)" }
         }
         for step in team?.steps ?? [] {
+            if step.status == "failed" { failedTeamSteps += 1 }
             if let id = step.taskID { titles[id] = step.title }
         }
         taskTitles = titles
@@ -168,6 +186,60 @@ struct TurnProgressContent: Equatable {
 
     var isEmpty: Bool { plan == nil && team == nil && members.isEmpty }
     var defaultExpanded: Bool { members.count < SubagentStatusPresentation.collapseThreshold }
+    var hiddenFailures: Int { max(0, (counts[.failed] ?? 0) - MemberWindow.failurePreview) }
+}
+
+enum MemberWindow {
+    static let batch = 32
+    static let failurePreview = 3
+
+    static func visible<Row>(
+        _ rows: [Row], limit: Int, status: (Row) -> SubagentProductStatus
+    ) -> [Row] {
+        guard rows.count > 1 else { return rows }
+        var requests: [Row] = []
+        var failures: [Row] = []
+        var active: [Row] = []
+        var other: [Row] = []
+        for row in rows {
+            switch status(row) {
+            case .awaitingApproval, .awaitingInput: requests.append(row)
+            case .failed:
+                if failures.count < limit + failurePreview { failures.append(row) }
+            case .running, .preparing, .dispatched:
+                if active.count < limit { active.append(row) }
+            default: if other.count < limit { other.append(row) }
+            }
+        }
+        // Requests stay reachable even when a large batch failed. Keep a
+        // small failure preview alongside running work, page the rest.
+        var visible = requests
+        visible.append(contentsOf: failures.prefix(failurePreview))
+        let running = active.prefix(batch / 2)
+        visible.append(contentsOf: running)
+        var remaining = limit - running.count
+        let moreFailures = failures.dropFirst(failurePreview).prefix(remaining)
+        visible.append(contentsOf: moreFailures)
+        remaining -= moreFailures.count
+        let moreActive = active.dropFirst(running.count).prefix(remaining)
+        visible.append(contentsOf: moreActive)
+        visible.append(contentsOf: other.prefix(remaining - moreActive.count))
+        return visible
+    }
+}
+
+/// A timeline row may disappear while a member detail is open. Keep the
+/// reading position on its scoped turn, independent of runtime snapshots.
+struct TurnProgressDisclosure: Equatable {
+    var expansionOverride: Bool?
+    var memberLimit = MemberWindow.batch
+    var showsPlan = false
+    var showsTeam = false
+
+    mutating func toggleSteps(team: Bool) {
+        if team { showsTeam.toggle() }
+        else { showsPlan.toggle() }
+    }
 }
 
 /// One publisher per turn. The timeline does not subscribe to step text or
@@ -175,7 +247,7 @@ struct TurnProgressContent: Equatable {
 @MainActor
 final class TurnProgressSlot: ObservableObject {
     @Published private(set) var content = TurnProgressContent()
-    var expansionOverride: Bool?
+    @Published var disclosure = TurnProgressDisclosure()
     private var memberIndex: [SessionID: Int] = [:]
     private var lastPlanRevision: ModelRevision?
     private var lastPlanSequence: EventSequence?
@@ -185,7 +257,8 @@ final class TurnProgressSlot: ObservableObject {
     private var latestMemberSequence: [SessionID: EventSequence] = [:]
 
     private func publish(_ value: TurnProgressContent) {
-        guard value.members != content.members || value.plan != content.plan || value.team != content.team else { return }
+        guard value.members != content.members || value.plan != content.plan || value.team != content.team
+                || value.planNeedsSync != content.planNeedsSync || value.planUpdatedAt != content.planUpdatedAt else { return }
         var indexed = value
         indexed.indexPresentation()
         content = indexed
@@ -196,6 +269,7 @@ final class TurnProgressSlot: ObservableObject {
         if restoresChecklist { receivedPlan = false }
         // Projector sequence numbers survive a transport replacement.
         var next = content
+        next.planNeedsSync = next.plan?.steps.contains { $0.status != "completed" } == true
         for index in next.members.indices {
             var row = next.members[index]
             row.relation.isHistory = true
@@ -230,7 +304,12 @@ final class TurnProgressSlot: ObservableObject {
             }
             lastPlanSequence = update.sequence ?? lastPlanSequence
             lastPlanRevision = update.revision ?? lastPlanRevision
-            next.plan = plan.steps.isEmpty ? nil : plan
+            let replacement = plan.steps.isEmpty ? nil : plan
+            if next.plan != replacement || next.planNeedsSync {
+                next.planUpdatedAt = replacement == nil ? nil : update.timestamp
+            }
+            next.plan = replacement
+            next.planNeedsSync = false
         }
         for var row in update.members {
             guard CodexSubagentItemProjection.validID(row.id) != nil,
@@ -250,8 +329,21 @@ final class TurnProgressSlot: ObservableObject {
             let value = member(row, current: interaction(row.id), timestamp: previous?.updatedAt)
             guard value != previous else { continue }
             var replacement = value
-            if !update.isHistory || replacement.updatedAt == nil {
+            if previous?.relation.executionID != row.executionID || previous?.relation.status != row.status
+                || previous?.relation.isHistory != row.isHistory {
+                replacement.updatedAt = update.timestamp
+            } else if !row.isHistory || previous?.updatedAt == nil {
                 replacement.updatedAt = update.timestamp ?? previous?.updatedAt
+            }
+            if let position, let previous, update.members.count == 1, update.plan == nil,
+               previous.displayStatus == replacement.displayStatus,
+               previous.approvals == replacement.approvals, previous.inputCount == replacement.inputCount,
+               previous.relation.displayName == replacement.relation.displayName,
+               ![.awaitingApproval, .awaitingInput, .failed].contains(replacement.displayStatus) {
+                // A single activity edit leaves every summary index and pinned row intact.
+                next.members[position] = replacement
+                content = next
+                return
             }
             if let position { next.members[position] = replacement }
             else {
@@ -309,20 +401,33 @@ final class TurnProgressStore {
     @ObservationIgnored private var owners: [ScopedSessionID: [SessionID: Owner]] = [:]
     @ObservationIgnored private var latestSequence: [ScopedSessionID: EventSequence] = [:]
 
+    @ObservationIgnored var didRemoveScope: ((ScopedSessionID) -> Void)?
+
     private struct Owner {
         let turn: TurnID
         let history: Bool
         let position: MemberHistoryPosition?
         let sequence: EventSequence?
+        var earlierTurns: Set<TurnID> = []
 
         func accepts(_ other: Owner) -> Bool {
             if other.history {
                 guard history, let incoming = other.position else { return false }
                 return position.map { incoming > $0 } ?? true
             }
+            if turn != other.turn && earlierTurns.contains(other.turn) { return false }
             if !history, let sequence, let incoming = other.sequence { return incoming > sequence }
             return true
         }
+    }
+
+    func owns(_ id: SessionID, turn: TurnID, in scope: ScopedSessionID) -> Bool {
+        owners[scope]?[id]?.turn == turn
+    }
+
+    func mayUpdateDirectory(_ id: SessionID, change: TurnProgressUpdate, in scope: ScopedSessionID) -> Bool {
+        guard !change.isHistory, let owner = owners[scope]?[id] else { return true }
+        return owner.accepts(Owner(turn: change.turnID, history: false, position: nil, sequence: change.sequence))
     }
 
     func layout(for scope: ScopedSessionID) -> TurnProgressLayout {
@@ -338,6 +443,7 @@ final class TurnProgressStore {
         slots[scope] = nil
         owners[scope] = nil
         if layouts[scope] != nil { layouts[scope] = nil }
+        didRemoveScope?(scope)
     }
 
     func remove(profileID: String) {
@@ -377,10 +483,19 @@ final class TurnProgressStore {
             let wasEmpty = slot.content.isEmpty
             // Native Harness interactions are scoped to the root channel. No child RPC owners.
             for member in change.members where !change.harnessReplacement && member.parentThreadID == scope.sessionID && member.id != scope.sessionID {
-                let candidate = Owner(turn: turn, history: change.isHistory, position: member.historyPosition, sequence: change.sequence)
+                var candidate = Owner(turn: turn, history: change.isHistory, position: member.historyPosition, sequence: change.sequence)
                 let previous = owners[scope]?[member.id]
-                guard previous?.accepts(candidate) != false else { continue }
+                if let previous {
+                    guard previous.accepts(candidate) else {
+                        if previous.turn != turn && (!candidate.history || candidate.position != nil) {
+                            owners[scope]?[member.id]?.earlierTurns.insert(turn)
+                        }
+                        continue
+                    }
+                    candidate.earlierTurns = previous.earlierTurns
+                }
                 if let previous, previous.turn != turn {
+                    candidate.earlierTurns.insert(previous.turn)
                     slots[scope]?[previous.turn]?.refreshInteraction(for: member.id, current: nil)
                 }
                 owners[scope, default: [:]][member.id] = candidate

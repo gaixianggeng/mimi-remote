@@ -14,27 +14,24 @@ struct ConversationTurnProgressCard: View {
     @Environment(\.openSubagentSession) private var openMember
     @ObservedObject private var slot: TurnProgressSlot
     let canNavigate: Bool
+    let turnID: TurnID?
     @State private var presented: TurnProgressContent
-    @State private var expanded: Bool?
-    @State private var showsAllSteps = false
 
-    init(slot: TurnProgressSlot, canNavigate: Bool) {
+    init(slot: TurnProgressSlot, canNavigate: Bool, turnID: TurnID? = nil) {
+        self.turnID = turnID
         self.slot = slot
         self.canNavigate = canNavigate
         _presented = State(initialValue: slot.content)
-        _expanded = State(initialValue: slot.expansionOverride)
     }
 
     private var tokens: ThemeTokens { themeStore.tokens(for: colorScheme) }
-    private var isExpanded: Bool { expanded ?? presented.defaultExpanded }
+    private var isExpanded: Bool { slot.disclosure.expansionOverride ?? presented.defaultExpanded }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
                 willChangeLayout()
-                let next = !isExpanded
-                slot.expansionOverride = next
-                expanded = next
+                slot.disclosure.expansionOverride = !isExpanded
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "list.bullet.clipboard")
@@ -64,12 +61,30 @@ struct ConversationTurnProgressCard: View {
                 steps(plan)
             }
             if isExpanded, let team = presented.team { steps(team, team: true) }
-            let visible = isExpanded ? presented.members : presented.attention
+            let visible = isExpanded
+                ? MemberWindow.visible(presented.members, limit: slot.disclosure.memberLimit, status: \.displayStatus)
+                : presented.attention
             if !visible.isEmpty {
                 Divider()
                 if isExpanded { heading("ui.turn_progress_members") }
                 ForEach(visible) { member in
                     memberButton(member)
+                    if isExpanded { PreviousExecutions(relation: member.relation) }
+                }
+                if isExpanded && visible.count < presented.members.count {
+                    MoreMembersButton(limit: $slot.disclosure.memberLimit, remaining: presented.members.count - visible.count)
+                } else if !isExpanded, presented.hiddenFailures > 0 {
+                    Button {
+                        willChangeLayout()
+                        slot.disclosure.expansionOverride = true
+                    } label: {
+                        Text(L10n.format("ui.turn_progress_more_failures", presented.hiddenFailures))
+                            .font(themeStore.uiFont(.callout))
+                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("conversation.progress.failures")
                 }
             }
         }
@@ -89,7 +104,9 @@ struct ConversationTurnProgressCard: View {
 
     private func synchronize() {
         let revocable = presented.team != nil || presented.members.first?.relation.harnessMember == true
-        guard (revocable || (detailActive && !scrolling)), slot.content != presented else { return }
+        let syncChanged = slot.content.planNeedsSync != presented.planNeedsSync
+            || slot.content.counts[.awaitingSync] != presented.counts[.awaitingSync]
+        guard (revocable || syncChanged || (detailActive && !scrolling)), slot.content != presented else { return }
         willChangeLayout()
         presented = slot.content
     }
@@ -110,6 +127,7 @@ struct ConversationTurnProgressCard: View {
                 .font(themeStore.uiFont(.callout))
                 .foregroundStyle(tokens.secondaryText)
         }
+        let showsAllSteps = team ? slot.disclosure.showsTeam : slot.disclosure.showsPlan
         let visible = showsAllSteps ? plan.steps.count : min(plan.steps.count, 6)
         ForEach(0..<visible, id: \.self) { index in
             let step = plan.steps[index]
@@ -123,7 +141,9 @@ struct ConversationTurnProgressCard: View {
                         .font(themeStore.uiFont(.callout))
                         .foregroundStyle(tokens.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
-                    Text([step.statusText, step.rawStatus, step.priorityText, owner].compactMap { $0 }.joined(separator: " · "))
+                    let status = !team && presented.planNeedsSync && step.status == "inProgress"
+                        ? L10n.format("ui.turn_progress_previous_status", step.statusText) : step.statusText
+                    Text([status, step.rawStatus, step.priorityText, owner].compactMap { $0 }.joined(separator: " · "))
                         .font(themeStore.uiFont(.caption))
                         .foregroundStyle(tokens.secondaryText)
                     if !step.dependencies.isEmpty {
@@ -139,7 +159,7 @@ struct ConversationTurnProgressCard: View {
         if plan.steps.count > 6 {
             Button {
                 willChangeLayout()
-                showsAllSteps.toggle()
+                slot.disclosure.toggleSteps(team: team)
             } label: {
                 Text(showsAllSteps ? L10n.text("ui.turn_progress_fewer_steps")
                      : L10n.format("ui.turn_progress_all_steps", plan.steps.count))
@@ -148,21 +168,25 @@ struct ConversationTurnProgressCard: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier(team ? "conversation.progress.team.steps" : "conversation.progress.plan.steps")
         }
     }
 
     private func memberButton(_ member: TurnProgressContent.Member) -> some View {
         let relation = member.relation
         let name = presented.name(for: member)
+        let status = member.displayStatus
         return Button {
             guard canNavigate else { return }
-            openMember(relation)
+            var selected = relation
+            selected.displayedTurn = turnID
+            openMember(selected)
         } label: {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Image(systemName: member.status.symbolName)
-                    .font(themeStore.uiFont(member.status == .running ? .caption2 : .callout))
+                Image(systemName: status.symbolName)
+                    .font(themeStore.uiFont(status == .running ? .caption2 : .callout))
                     .frame(width: 20)
-                    .foregroundStyle(member.status.color(tokens: tokens))
+                    .foregroundStyle(status.color(tokens: tokens))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(name)
@@ -181,7 +205,7 @@ struct ConversationTurnProgressCard: View {
                         if let activity = relation.statusMessage, activity != relation.assignment { detail(activity) }
                         if let result = relation.swarm?.result, result != relation.statusMessage { detail(result) }
                         if let time = member.updatedAt {
-                            Text(time, style: .time)
+                            Text(TurnProgressContent.lastUpdate(time))
                                 .font(themeStore.uiFont(.caption2))
                                 .foregroundStyle(tokens.tertiaryText)
                         }
@@ -212,13 +236,17 @@ struct ConversationTurnProgressCard: View {
 }
 
 extension TurnProgressContent {
+    static func lastUpdate(_ date: Date) -> String {
+        L10n.format("ui.turn_progress_last_update", date.formatted(date: .abbreviated, time: .shortened))
+    }
+
     var summary: String {
         var labels: [String] = []
         if !members.isEmpty {
-            var details = [L10n.format("ui.turn_progress_member_count", members.count)]
+            var details = [L10n.format("ui.turn_progress_loaded_members", members.count)]
             let order: [SubagentProductStatus] = [
                 .awaitingApproval, .awaitingInput, .failed, .running, .dispatched,
-                .preparing, .unconfirmed, .parked, .paused, .stopped, .cancelled, .unavailable,
+                .preparing, .awaitingSync, .unconfirmed, .parked, .paused, .stopped, .cancelled, .unavailable,
                 .unknown, .closed, .completed
             ]
             for status in order {
@@ -227,12 +255,19 @@ extension TurnProgressContent {
             labels.append(details.joined(separator: " · "))
         }
         if let plan {
-            labels.append(plan.isCompleteList
+            var details = [plan.isCompleteList
                 ? L10n.format("ui.turn_progress_completed_count", completedSteps, plan.steps.count)
-                : L10n.format("ui.turn_progress_known_steps", plan.steps.count))
+                : L10n.format("ui.turn_progress_known_steps", plan.steps.count)]
+            if failedSteps > 0 { details.append(L10n.format("ui.turn_progress_failed_steps", failedSteps)) }
+            if planNeedsSync { details.append(L10n.text("ui.turn_progress_sync")) }
+            labels.append(details.joined(separator: " · "))
+            if planNeedsSync, let planUpdatedAt { labels.append(Self.lastUpdate(planUpdatedAt)) }
         }
         if let team {
-            labels.append(L10n.format("ui.turn_progress_team_count", team.steps.count))
+            var details = [L10n.format("ui.turn_progress_team_count", team.steps.count)]
+            if failedTeamSteps > 0 { details.append(L10n.format("ui.turn_progress_failed_steps", failedTeamSteps)) }
+            if !team.isCompleteList { details.append(L10n.text("ui.turn_progress_sync")) }
+            labels.append(details.joined(separator: " · "))
         }
         return labels.joined(separator: "\n")
     }
@@ -249,7 +284,12 @@ extension TurnProgressContent {
 extension TurnProgressContent.Member {
     var statusLabel: String {
         var labels: [String] = []
-        if status == .awaitingApproval {
+        if displayStatus == .awaitingSync {
+            labels.append(displayStatus.localizedText)
+            if status != .unknown {
+                labels.append(L10n.format("ui.turn_progress_previous_status", status.localizedText))
+            }
+        } else if status == .awaitingApproval {
             labels.append(approvals > 1 ? "\(status.localizedText) \(approvals)" : status.localizedText)
         }
         if inputCount > 0 {
@@ -292,6 +332,56 @@ extension TurnPlanSnapshot.Step {
         case "failed": return "exclamationmark.triangle"
         case "cancelled", "canceled": return "xmark.circle"
         default: return "questionmark.circle"
+        }
+    }
+}
+
+struct MoreMembersButton: View {
+    @Environment(\.conversationMediaLayoutWillChange) private var willChangeLayout
+    @Binding var limit: Int
+    let remaining: Int
+
+    var body: some View {
+        Button {
+            willChangeLayout()
+            limit += MemberWindow.batch
+        } label: {
+            Text(L10n.format("ui.turn_progress_more_members", min(remaining, MemberWindow.batch)))
+                .font(.callout)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .accessibilityIdentifier("subagent.more")
+    }
+}
+
+struct PreviousExecutions: View {
+    @Environment(\.conversationMediaLayoutWillChange) private var willChangeLayout
+    @State private var expanded = false
+    let relation: SessionContextSubagent
+
+    var body: some View {
+        if !relation.priorExecutions.isEmpty {
+            DisclosureGroup(isExpanded: $expanded) {
+                ForEach(relation.priorExecutions.reversed()) { run in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Label(run.status.localizedText, systemImage: run.status.symbolName)
+                        if let task = run.assignment { Text(task) }
+                        if let detail = run.detail, detail != run.assignment { Text(detail) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 4)
+                    .accessibilityElement(children: .combine)
+                }
+            } label: {
+                Text(L10n.format("ui.turn_progress_previous_runs", relation.priorExecutions.count))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .onChange(of: expanded) { _, _ in willChangeLayout() }
         }
     }
 }

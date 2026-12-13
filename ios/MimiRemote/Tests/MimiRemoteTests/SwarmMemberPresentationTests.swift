@@ -71,6 +71,14 @@ final class SwarmMemberPresentationTests: XCTestCase {
         restart.supplement(from: finished)
         XCTAssertEqual(SubagentStatusPresentation.productStatus(for: restart), .dispatched)
         XCTAssertNil(restart.swarm?.result)
+        var same = try member("running", dispatch: "start-2")
+        same.isHistory = true
+        same.supplement(from: restart)
+        XCTAssertEqual(same.priorExecutions.map(\.detail), ["report"])
+        var old = try member("running")
+        old.supplement(from: same)
+        XCTAssertEqual(old.swarm?.dispatchID, "start-2")
+        XCTAssertEqual(old.priorExecutions.map(\.status), [.completed])
     }
 
     @MainActor
