@@ -584,18 +584,10 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             ForEach(sections) { section in
                 let group = section.key
                 if showsSectionHeaders {
-                    // 计数只数这个状态本身的会话；随家族一起带进来的父子不改变它的含义。
-                    sectionHeader(
-                        group,
-                        count: grouping.sectionCountsByGroup[group] ?? 0,
-                        rowDensity: rowDensity,
-                        tokens: tokens
-                    )
-                    .padding(
-                        .top,
-                        group == firstSectionKey ? 0 : WorkspaceSessionRowMetrics.sectionBoundarySpacing
-                    )
-                    .padding(.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
+                    // 计数只由 VoiceOver 朗读，随家族一起带进来的父子不计入。
+                    let count = grouping.sectionCountsByGroup[group] ?? 0
+                    sectionHeader(group.title, rowDensity: rowDensity, isFirst: group == firstSectionKey)
+                        .accessibilityLabel(sessionCountAccessibilityLabel(for: group, count: count))
                 }
                 sessionGroupBody(
                     group,
@@ -611,20 +603,19 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     }
 
     private func sectionHeader(
-        _ group: WorkspaceSessionGroup,
-        count: Int,
+        _ title: String,
         rowDensity: SessionIndexRowDensity,
-        tokens: ThemeTokens
+        isFirst: Bool = false
     ) -> some View {
-        // 分区标题与会话 tab、设置页同一套排版（#563）。计数只是当前已展开窗口的数量，
-        // 行尾一排数字会把列表读成仪表盘；数量改由 VoiceOver 朗读。
-        Text(group.title)
+        Text(title)
             .pageSectionHeaderStyle()
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.leading, rowDensity.titleInset(showsRuntime: browseScope.isAll))
-            .padding(.trailing, rowDensity.horizontalPadding)
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(sessionCountAccessibilityLabel(for: group, count: count))
+            .padding(WorkspaceSessionRowMetrics.sectionHeaderInsets(
+                rowDensity: rowDensity,
+                showsRuntime: browseScope.isAll,
+                isPhone: UIDevice.current.userInterfaceIdiom == .phone,
+                isFirst: isFirst
+            ))
             .accessibilityAddTraits(.isHeader)
     }
 
@@ -660,7 +651,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 )
             }
 
-            staleBoundaryHeader(rowDensity: rowDensity, tokens: tokens)
+            sectionHeader(L10n.text("ui.twelve_hours_ago"), rowDensity: rowDensity)
 
             sessionRowsContent(
                 families: staleFamilies,
@@ -976,24 +967,6 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 .accessibilityIdentifier("workspace.sessions.newSession")
             }
         }
-    }
-
-    /// 与 `sectionHeader` 同一档字号与墨色；差别只在它不带计数。
-    /// 上方留白比行距大一档，这段留白就是分组边界本身，不需要再画线。
-    private func staleBoundaryHeader(
-        rowDensity: SessionIndexRowDensity,
-        tokens: ThemeTokens
-    ) -> some View {
-        Text(L10n.text("ui.twelve_hours_ago"))
-            .pageSectionHeaderStyle()
-            .padding(.leading, rowDensity.titleInset(showsRuntime: browseScope.isAll))
-            .padding(.trailing, rowDensity.horizontalPadding)
-            .padding(.top, WorkspaceSessionRowMetrics.sectionBoundarySpacing)
-            .padding(.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .ignore)
-            .accessibilityAddTraits(.isHeader)
-            .accessibilityLabel(L10n.text("ui.twelve_hours_ago"))
     }
 
     private func recentSessionPlaceholders(
