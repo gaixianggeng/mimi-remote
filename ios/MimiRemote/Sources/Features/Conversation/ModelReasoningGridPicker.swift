@@ -420,18 +420,10 @@ struct ModelReasoningGridLayout: Equatable {
         ModelReasoningGridMetrics.standardContentHeight(modelRowCount: modelRowCount)
     }
 
-    // 让 Extra High 在标准字号下保持单行，短标题也至少保留 44pt 点击区。
+    // 四列在 320pt 内各占 44pt。更窄或档位更多时允许横向滚动，保留每格的点击区。
     var minimumGridWidth: CGFloat {
-        let columnWidth: CGFloat = efforts.contains(.xhigh) ? 56 : 48
         return ModelReasoningGridMetrics.contentPadding * 2 + ModelReasoningGridMetrics.modelLabelWidth
-            + ModelReasoningGridMetrics.gridSpacing + CGFloat(effortColumnCount) * columnWidth
-    }
-
-    func listContentHeight(for selection: ModelReasoningGridSelection, options: [CodexAppServerModelOption]) -> CGFloat {
-        let option = listModel(for: selection, options: options)
-        let count = ModelReasoningGridCatalog.visibleEfforts(for: option, layout: self).count
-        return ModelReasoningGridMetrics.contentPadding * 2 + ModelReasoningGridMetrics.sectionSpacing * 2
-            + ModelReasoningGridMetrics.headerHeight * CGFloat(count + 2)
+            + ModelReasoningGridMetrics.gridSpacing + CGFloat(effortColumnCount) * ConversationMetrics.hitTarget
     }
 
     func listModel(
@@ -1138,40 +1130,41 @@ struct ModelReasoningGridPicker: View {
             reduceTransparency: reduceTransparency,
             increasedContrast: increasedContrast
         )
-        ViewThatFits(in: .horizontal) {
-            if !dynamicTypeSize.isAccessibilitySize {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
                 ScrollView(.vertical) {
-                    ModelReasoningStandardGrid(
-                        layout: layout,
-                        selection: selection,
-                        palette: palette,
-                        onSelect: { option, effort in
-                            onSelectModel(option, effort)
-                        },
-                        cornerContent: pickerHeader(isInGridCorner: true, palette: palette)
-                    )
+                    VStack(alignment: .leading, spacing: ModelReasoningGridMetrics.sectionSpacing) {
+                        pickerHeader(isInGridCorner: false, palette: palette)
+                        ModelReasoningListPicker(
+                            options: visibleOptions.isEmpty ? layout.models : visibleOptions,
+                            layout: layout,
+                            selection: selection,
+                            palette: palette,
+                            onSelectModel: onSelectModel
+                        )
+                    }
                     .padding(ModelReasoningGridMetrics.contentPadding)
                 }
-                .frame(minWidth: layout.minimumGridWidth, idealWidth: layout.minimumGridWidth)
+            } else {
+                GeometryReader { proxy in
+                    let scrollsHorizontally = proxy.size.width < layout.minimumGridWidth
+                    ScrollView(scrollsHorizontally ? [.horizontal, .vertical] : .vertical) {
+                        ModelReasoningStandardGrid(
+                            layout: layout,
+                            selection: selection,
+                            palette: palette,
+                            allowsDragSelection: !scrollsHorizontally,
+                            onSelect: { option, effort in onSelectModel(option, effort) },
+                            cornerContent: pickerHeader(isInGridCorner: true, palette: palette)
+                        )
+                        .padding(ModelReasoningGridMetrics.contentPadding)
+                        .frame(width: max(proxy.size.width, layout.minimumGridWidth))
+                    }
+                }
                 .frame(idealHeight: layout.standardContentHeight, maxHeight: layout.standardContentHeight)
             }
-
-            ScrollView(.vertical) {
-                VStack(alignment: .leading, spacing: ModelReasoningGridMetrics.sectionSpacing) {
-                    pickerHeader(isInGridCorner: false, palette: palette)
-                    ModelReasoningListPicker(
-                        options: visibleOptions.isEmpty ? layout.models : visibleOptions,
-                        layout: layout,
-                        selection: selection,
-                        palette: palette,
-                        onSelectModel: onSelectModel
-                    )
-                }
-                .padding(ModelReasoningGridMetrics.contentPadding)
-            }
-            .frame(idealHeight: listHeight, maxHeight: listHeight)
         }
-        .scrollBounceBehavior(.basedOnSize)
+        .scrollBounceBehavior(.basedOnSize, axes: [.horizontal, .vertical])
         .frame(
             idealWidth: 400,
             maxWidth: horizontalSizeClass == .compact ? .infinity : 420
@@ -1195,10 +1188,6 @@ struct ModelReasoningGridPicker: View {
             }
         }
         .accessibilityIdentifier("composer.modelPicker")
-    }
-
-    private var listHeight: CGFloat? {
-        dynamicTypeSize.isAccessibilitySize ? nil : layout.listContentHeight(for: selection, options: options)
     }
 
     private var visibleOptions: [CodexAppServerModelOption] {
@@ -1493,6 +1482,7 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
     let layout: ModelReasoningGridLayout
     let selection: ModelReasoningGridSelection
     let palette: ModelReasoningGridPalette
+    let allowsDragSelection: Bool
     let onSelect: (CodexAppServerModelOption, CodexAppServerReasoningEffort) -> Void
     let cornerContent: CornerContent
 
@@ -1617,7 +1607,8 @@ private struct ModelReasoningStandardGrid<CornerContent: View>: View {
             }
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .simultaneousGesture(dragGesture(size: size))
+            // 横向滚动时仅用点按选格，避免滑动浏览档位时误切模型。
+            .simultaneousGesture(dragGesture(size: size), isEnabled: allowsDragSelection)
         }
         .frame(height: CGFloat(layout.modelRowCount) * ModelReasoningGridMetrics.modelRowHeight)
     }
