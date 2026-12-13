@@ -23,6 +23,7 @@ struct HarnessProgressFact: Hashable {
         case checklist(TurnPlanSnapshot)
         case teamChange(Task)
         case teamSnapshot([Task], frozen: Bool)
+        case teamLocation(Task)
         case catalog(Child)
         case catalogSnapshot([Child])
         case settlement(SessionID, String)
@@ -32,6 +33,7 @@ struct HarnessProgressFact: Hashable {
     let turn: TurnID?
     let payload: Payload
     var snapshot = false
+    var teamUnchangedAfter: Int?
 
     private static func id(_ raw: HarnessJSONValue?) -> String? {
         guard let id = raw?.stringValue, id == CodexSubagentItemProjection.validID(id) else { return nil }
@@ -151,33 +153,112 @@ extension HarnessDurableEvent {
     }
 }
 
+/// Read a contiguous journal suffix backwards from the authoritative cursor.
+/// A page can separate a deletion from its turn/start. Keep just the newest
+/// mutation, never a history of rows or the contents of unrelated events.
+struct HarnessTeamHistory: Equatable {
+    private let cursor: Int
+    private var expected: Int
+    private var change: HarnessProgressFact.Task?
+    private var located: HarnessProgressFact?
+    private(set) var unchangedAfter: Int?
+    private var boundary: Int?
+    private var conflict = false
+
+    init?(baseline: [HarnessProgressFact]) {
+        guard let fact = baseline.last, case .teamSnapshot(let tasks, false) = fact.payload,
+              !tasks.isEmpty else { return nil }
+        cursor = fact.seq
+        expected = cursor
+    }
+
+    private mutating func observe(_ turn: Int?) {
+        if turn == nil || (boundary != nil && boundary != turn) { conflict = true }
+        boundary = turn
+    }
+
+    mutating func prepend(_ records: [HarnessDurableEvent], parent: String) -> HarnessProgressFact? {
+        // A history read may be cancelled between decoding and Store delivery.
+        // Replaying the immutable page must neither lose nor advance its proof.
+        if let located { return records.last?.seq == expected ? located : nil }
+        guard let newest = records.last?.seq, newest == expected else { return nil }
+        for record in records.reversed() {
+            guard expected >= 0, record.seq == expected else {
+                expected = -1
+                return nil
+            }
+            expected -= 1
+            if change == nil, record.type != "team/task" { unchangedAfter = expected }
+            switch record.type {
+            case HarnessWireEventType.turnEnd:
+                guard change == nil else {
+                    expected = -1
+                    return nil
+                }
+                boundary = nil
+                conflict = false
+                observe(HarnessProgressFact.number(record.data?["turn"]))
+            case HarnessWireEventType.stepStart, HarnessWireEventType.stepEnd:
+                observe(HarnessProgressFact.number(record.data?["turn"]))
+            case "team/task" where change == nil:
+                guard let fact = HarnessProgressFact.event(record, parent: parent, turn: nil),
+                      case .teamChange(let task) = fact.payload else {
+                    expected = -1
+                    return nil
+                }
+                change = task
+                if record.data?["turn"] != nil { observe(HarnessProgressFact.number(record.data?["turn"])) }
+            case HarnessWireEventType.turnStart:
+                guard let change else {
+                    boundary = nil
+                    conflict = false
+                    continue
+                }
+                expected = -1
+                observe(HarnessProgressFact.number(record.data?["turn"]))
+                guard !conflict, let boundary else { return nil }
+                expected = newest
+                located = .init(seq: cursor, turn: "h-turn-\(boundary)", payload: .teamLocation(change), snapshot: true)
+                return located
+            default: break
+            }
+        }
+        return nil
+    }
+}
+
 struct HarnessProgressScan {
     private(set) var active: Int?
     private(set) var latest: TurnID?
     private var high: Int?
     private var liveChecklistTurn: Int?
+    private var liveTeamTurn: Int?
     private var conflictingStep = false
 
     mutating func restoreActive(_ turn: Int?, through cursor: Int? = nil) {
         if let cursor, cursor > (high ?? -1) {
             high = cursor
             liveChecklistTurn = nil
+            liveTeamTurn = nil
         }
         guard let turn, turn >= 0 else { return }
         active = turn
+        liveTeamTurn = turn
         conflictingStep = false
         liveChecklistTurn = turn
         latest = "h-turn-\(turn)"
     }
 
     // session/page may cut either side of a turn. Only a contiguous segment
-    // with consistent native boundaries can supply a missing todo/write turn.
+    // with consistent native boundaries can supply a missing progress turn.
+    // Team mutations also require a witnessed turn/start in this segment.
     // Build the small index before accept() performs forward-only projection.
-    static func checklistTurns(in records: [HarnessDurableEvent]) -> [Int: Int] {
-        guard records.contains(where: { $0.type == "todo/write" }) else { return [:] }
+    static func progressTurns(in records: [HarnessDurableEvent]) -> [Int: Int] {
+        guard records.contains(where: { $0.type == "todo/write" || $0.type == "team/task" }) else { return [:] }
         var result: [Int: Int] = [:]
         var pending: [Int] = []
         var anchor: Int?
+        var started = false
         var invalid = false
         var previous: Int?
         func flush() {
@@ -185,6 +266,7 @@ struct HarnessProgressScan {
                 for seq in pending { result[seq] = anchor }
             }
             pending.removeAll(keepingCapacity: true)
+            started = false
             anchor = nil
             invalid = false
         }
@@ -202,11 +284,13 @@ struct HarnessProgressScan {
             switch record.type {
             case HarnessWireEventType.turnStart, HarnessWireEventType.turnEnd,
                  HarnessWireEventType.stepStart, HarnessWireEventType.stepEnd:
+                if record.type == HarnessWireEventType.turnStart { started = true }
                 let turn = HarnessProgressFact.number(record.data?["turn"])
                 if turn == nil || (anchor != nil && anchor != turn) { invalid = true }
                 anchor = turn
                 if record.type == HarnessWireEventType.turnEnd { flush() }
-            case "todo/write":
+            case "todo/write", "team/task":
+                if record.type == "team/task", !started { continue }
                 if record.data?["turn"] == nil { pending.append(seq) }
             default: break
             }
@@ -215,15 +299,17 @@ struct HarnessProgressScan {
         return result
     }
 
-    mutating func accept(_ record: HarnessDurableEvent, checklistTurns: [Int: Int]? = nil) -> HarnessDurableEvent {
+    mutating func accept(_ record: HarnessDurableEvent, progressTurns: [Int: Int]? = nil) -> HarnessDurableEvent {
         guard let seq = record.seq, seq >= 0, high.map({ seq > $0 }) ?? true else { return record }
         if let high, seq - high > 1 {
             liveChecklistTurn = nil
+            liveTeamTurn = nil
             conflictingStep = false
         }
         high = seq
         if record.type == HarnessWireEventType.turnStart {
             active = HarnessProgressFact.number(record.data?["turn"])
+            liveTeamTurn = active
             liveChecklistTurn = active
             conflictingStep = false
             latest = active.map { "h-turn-\($0)" }
@@ -231,17 +317,22 @@ struct HarnessProgressScan {
             // A long turn may reopen inside a step with no active model attempt.
             // This only restores its checklist, never group or member ownership.
             let step = HarnessProgressFact.number(record.data?["turn"])
+            if liveTeamTurn != step { liveTeamTurn = nil }
             if step == nil || (liveChecklistTurn != nil && step != liveChecklistTurn) { conflictingStep = true }
             liveChecklistTurn = conflictingStep ? nil : step
             latest = liveChecklistTurn.map { "h-turn-\($0)" }
         }
         if record.type == "todo/write" {
-            return record.anchored(in: checklistTurns == nil ? liveChecklistTurn : checklistTurns?[seq])
+            return record.anchored(in: progressTurns == nil ? liveChecklistTurn : progressTurns?[seq])
+        }
+        if record.type == "team/task" {
+            return record.anchored(in: progressTurns == nil ? liveTeamTurn : progressTurns?[seq])
         }
         let event = record.anchored(in: active)
         if record.type == HarnessWireEventType.turnEnd {
             latest = HarnessPresentationProjector.turnIdentity(from: record) ?? latest
             active = nil
+            liveTeamTurn = nil
             liveChecklistTurn = nil
             conflictingStep = false
         }

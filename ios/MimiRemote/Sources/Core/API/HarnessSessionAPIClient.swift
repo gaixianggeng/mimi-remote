@@ -285,6 +285,7 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         /// 不同页面实例都会从 1 起步，直接比较它们会把新旧关系判断反。
         let contextID: UInt64
         var progress: [HarnessProgressFact] = []
+        var teamHistory: HarnessTeamHistory?
     }
     private var baselineBySessionID: [SessionID: SnapshotBaseline] = [:]
     private var newestSnapshotContextBySessionID: [SessionID: UInt64] = [:]
@@ -429,6 +430,7 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
             client.reportProgress = { [weak self] id, contextID, facts in
                 guard let self, self.baselineBySessionID[id]?.contextID == contextID else { return }
                 self.baselineBySessionID[id]?.progress = facts
+                self.baselineBySessionID[id]?.teamHistory = HarnessTeamHistory(baseline: facts)
             }
         }
         return client
@@ -667,14 +669,20 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         let records = page.records
         let ascending = zip(records, records.dropFirst()).allSatisfy { ($0.seq ?? 0) <= ($1.seq ?? 0) }
         let ordered = ascending ? records : records.sorted { ($0.seq ?? 0) < ($1.seq ?? 0) }
-        let checklistTurns = HarnessProgressScan.checklistTurns(in: ordered)
+        let progressTurns = HarnessProgressScan.progressTurns(in: ordered)
         for raw in ordered {
-            let event = scan.accept(raw, checklistTurns: checklistTurns)
+            let event = scan.accept(raw, progressTurns: progressTurns)
             if let fact = HarnessProgressFact.event(
                 event, parent: sessionID, turn: HarnessPresentationProjector.turnIdentity(from: event)
             ) { progress.harnessFacts.append(fact) }
         }
         if decodedCursor == nil { progress.harnessFacts += baseline.progress }
+        // Never join pages from different authoritative openings. A full
+        // follow may already have supplied the location with the snapshot.
+        if baselineBySessionID[sessionID]?.contextID == baseline.contextID,
+           let location = baselineBySessionID[sessionID]?.teamHistory?.prepend(ordered, parent: sessionID) {
+            progress.harnessFacts.append(location)
+        }
         let projected = HarnessHistoryProjection.messages(
             from: ordered,
             sessionID: sessionID,
