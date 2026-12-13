@@ -1,6 +1,6 @@
 # Mimi Remote 隐私政策 / Privacy Policy
 
-生效日期 / Effective date：2026-12-09
+生效日期 / Effective date：2026-12-13
 
 ## 中文
 
@@ -61,7 +61,7 @@ Mimi 中转（Mimi Relay）让不在同一 Wi-Fi 的设备连接自己的电脑�
 
 #### 消息通知
 
-消息通知默认开启。首次成功连接电脑后，App 请求系统通知权限；允许后注册通知服务。用户可以在 App 设置关闭消息通知，也可以在系统设置管理通知权限。旧版明确关闭的选择会保留。
+消息通知偏好默认开启。首次查看运行中的会话时，如尚未授权，App 会显示一次可关闭的提示。点按开启或主动设置定时提醒时，App 才会请求系统权限。已授权且电脑支持时，App 自动登记会话结束通知。新版仅在本轮完成、失败或中断时提醒。审批、提问和等待状态留在会话内。旧版设备仍可能接收下文列出的审批和等待通知。用户可以在 App 设置关闭消息通知，也可以在系统设置管理通知权限。旧版明确关闭的选择会保留。
 
 官方通知服务不需要额外授权弹窗。自定义服务需要确认具体服务地址，地址变化后重新确认。开启后，实时发送给该服务的字段仅限：
 
@@ -79,7 +79,7 @@ Mimi 中转（Mimi Relay）让不在同一 Wi-Fi 的设备连接自己的电脑�
 
 #### 锁屏与灵动岛实时活动
 
-实时活动默认关闭，需要在 App 设置里手动开启；它跟随消息通知，消息通知关闭时实时活动不会启动或更新。开启后：
+新版不再启动锁屏或灵动岛实时活动。升级后 App 会结束旧活动并撤销相关凭据。以下内容仅适用于仍开启实时活动的旧版设备。
 
 - 实时发送给通知服务的字段仅限：系统为实时活动分配的启动或更新推送 Token（签发流程同上，换取加密推送凭据 `ticket` 后由电脑保存）、协议版本（`version`）、活动事件枚举（`event`：启动、更新或结束）、状态枚举（`status`：运行中、待你处理、已完成或失败）、运行中与待你处理的会话数（`running_count`、`needs_you_count`）、本轮开始时间（`started_at`）、匿名焦点会话短标签（`focus_session_tag`），启动时的属性类型（`attributes_type`）与匿名电脑短标签（`attributes.host_tag`），以及过期时间（`expires_at`）和适用时的失效/移除时间（`stale_date`、`dismissal_date`）。连续的更新或结束请求会在通知服务内存的 5 秒合并窗口内短暂暂存，以便仅发出最新状态。
 - 会话标题、项目名和电脑名从设备上的本机缓存读取，只在本机显示，不发送给通知服务或 Apple。
@@ -170,7 +170,7 @@ Canceling auto-renewal does not immediately delete records or end access for a p
 
 #### Message notifications
 
-Message notifications are enabled by default. After the first successful computer connection, the app requests system notification permission and registers when allowed. You can turn message notifications off in the app or manage permission in system settings. Explicit off settings from earlier versions are preserved.
+The notification preference defaults to on. If permission is undecided, a dismissible suggestion appears once in a running session. The app requests permission when you choose to enable notifications or schedule a reminder. With permission and a supported computer, registration is automatic. The current app only notifies you when a turn completes, fails, or stops. Questions and approvals stay in the session. Earlier versions can still receive approval and waiting notifications as described below. You can turn message notifications off in the app or manage permission in system settings. Explicit off settings from earlier versions are preserved.
 
 The official notification service does not require an additional agreement dialog. Custom service addresses require confirmation, including when the address changes. When enabled, the fields sent to the service in real time are limited to:
 
@@ -188,7 +188,7 @@ Turning the switch off immediately stops automatic local task notifications and 
 
 #### Lock Screen and Dynamic Island Live Activities
 
-Live Activities are off by default; you can turn them on in the app. They follow message notifications: when message notifications are off, Live Activities neither start nor update. When enabled:
+This version no longer starts Live Activities on the Lock Screen or Dynamic Island. After upgrading, the app ends existing activities and revokes the related credentials. The following information applies to earlier versions with Live Activities enabled.
 
 - Fields sent to the notification service in real time are limited to: the start or update push tokens assigned by the system for Live Activities (exchanged via the same flow for an encrypted push credential `ticket` stored on your computer), protocol version (`version`), activity event enum (`event`: start, update, or end), status enum (`status`: running, needs you, completed, or failed), counts of running sessions and sessions waiting for you (`running_count` and `needs_you_count`), start time of the current round (`started_at`), anonymous focus session short tag (`focus_session_tag`), `attributes_type` and anonymous computer short tag (`attributes.host_tag`) when starting, expiry (`expires_at`), and optional `stale_date` or `dismissal_date` when applicable. Back-to-back update or end requests are briefly held in an in-memory 5-second coalescing window so only the latest state is dispatched.
 - Session titles, project names, and computer names are read from a cache on your device and shown only there. They are not sent to the notification service or to Apple.

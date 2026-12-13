@@ -1160,7 +1160,8 @@ struct UserNotificationSessionReminderScheduler: SessionReminderScheduling {
         route: SessionNotificationRoute
     ) async throws {
 		guard MessageNotificationPreferences.isEnabled(in: defaults) else { return }
-		// 自动事件只读取权限；首次授权由前台连接流程负责。
+		guard notification.kind != .approval else { return }
+		// 自动事件只读取权限，首次授权由用户主动触发。
         let granted = try await authorization.authorize(requestIfNeeded: false)
         guard granted, MessageNotificationPreferences.isEnabled(in: defaults) else {
             return
@@ -1169,7 +1170,7 @@ struct UserNotificationSessionReminderScheduler: SessionReminderScheduling {
         let content = UNMutableNotificationContent()
         content.title = notification.title
         content.body = notification.body
-        content.sound = .default
+        content.sound = notification.kind == .failed ? .default : nil
         content.userInfo = notification.notificationUserInfo(route: route)
 
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
