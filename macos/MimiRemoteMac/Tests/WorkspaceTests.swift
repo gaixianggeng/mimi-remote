@@ -96,6 +96,34 @@ final class WorkspaceTests: XCTestCase {
         XCTAssertEqual(AgentCommandClient.diagnosticsArguments(action: .clients), ["diagnostics", "clients", "--json"])
     }
 
+    func testClientRefreshAddsPlatformAndAgentSelectionAfterUpgrade() async {
+        let presence = ClientPresence()
+        let original = ClientSnapshot.Client(
+            id: 1, platform: "legacy", runtimes: ["codex", "agy"], connectedAt: ""
+        )
+        await presence.refresh(ready: true) {
+            ClientSnapshot(clients: [original], unidentifiedConnections: 0)
+        }
+        XCTAssertEqual(original.title, "Mimi Remote")
+        XCTAssertEqual(original.compactTitle, "Mimi Remote")
+        XCTAssertEqual(original.runtimeTitles, "Codex、Antigravity")
+        XCTAssertTrue(presence.sessionScopes.isEmpty)
+
+        let scope = ClientSessionScope(enabled: ["codex", "agy"], selection: "agy")
+        for (platform, name) in [("iphone", "iPhone"), ("ipad", "iPad"), ("mac", "Mac")] {
+            let updated = ClientSnapshot.Client(
+                id: 2, platform: platform, runtimes: original.runtimes, connectedAt: "", sessionScope: scope
+            )
+            await presence.refresh(ready: true) {
+                ClientSnapshot(clients: [updated], unidentifiedConnections: 0)
+            }
+            guard case .online(let snapshot) = presence.state else { return XCTFail("预期客户端在线") }
+            XCTAssertEqual(snapshot.clients.map(\.title), ["Mimi Remote · \(name)"])
+            XCTAssertEqual(snapshot.clients.map(\.compactTitle), [name])
+            XCTAssertEqual(presence.sessionScopes, [scope])
+        }
+    }
+
     func testMissingServiceAndReadFailureNeverBecomeEmptyOnlineLists() async {
         let presence = ClientPresence()
         let empty = ClientSnapshot(clients: [], unidentifiedConnections: 0)

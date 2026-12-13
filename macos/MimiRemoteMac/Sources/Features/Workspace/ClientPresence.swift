@@ -15,14 +15,22 @@ struct ClientSnapshot: Decodable, Equatable, Sendable {
             case sessionScope = "session_scope"
         }
 
-        var title: String {
+        // 缺少平台信息时仍能识别 Mimi 客户端，不能由此推断安装版本。
+        private var deviceName: String? {
             switch platform {
-            case "ipad": "Mimi Remote · iPad"
-            case "iphone": "Mimi Remote · iPhone"
-            case "mac": "Mimi Remote · Mac"
-            case "legacy": "Mimi Remote · 旧版"
-            default: "未识别平台"
+            case "ipad": "iPad"
+            case "iphone": "iPhone"
+            case "mac": "Mac"
+            default: nil
             }
+        }
+
+        var compactTitle: String {
+            deviceName ?? (platform == "legacy" ? "Mimi Remote" : "未识别平台")
+        }
+
+        var title: String {
+            deviceName.map { "Mimi Remote · \($0)" } ?? compactTitle
         }
 
         var symbol: String {
@@ -171,7 +179,7 @@ struct ClientPanel: View {
                         }
                         Text(snapshot.summary)
                         if !snapshot.clients.isEmpty {
-                            Text(snapshot.clients.prefix(3).map { $0.title.replacingOccurrences(of: "Mimi Remote · ", with: "") }
+                            Text(snapshot.clients.prefix(3).map(\.compactTitle)
                                 .joined(separator: "、") + (snapshot.clients.count > 3 ? "…" : ""))
                                 .foregroundStyle(.secondary)
                         }
@@ -212,7 +220,7 @@ struct ClientPanel: View {
                         .accessibilityElement(children: .combine)
                     }
                     Text(snapshot.unidentifiedConnections > 0
-                         ? "旧版连接可能来自同一个 App，无法确认的连接单独计数。"
+                         ? "同一个 App 可能建立多条连接。无法确认来源的连接会单独计数。"
                          : "仅显示当前与这台 Mac 保持连接的 App。突然断网时，状态可能延迟 2～3 分钟更新。")
                         .font(.callout).foregroundStyle(.secondary)
                 }

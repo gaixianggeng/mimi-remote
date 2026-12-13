@@ -304,6 +304,7 @@ final class TailcatExperimentController: ObservableObject {
     @Published private(set) var connectionFailures: [TailcatConnectionFailure]
     @Published private(set) var activeSessionFailure: TailcatConnectionFailure?
     private var activeSessionFailureProfileID: String?
+    private var deferredRouteHost: HostScope?
 
     private struct PendingPairing {
         let generation: UInt64
@@ -395,50 +396,8 @@ final class TailcatExperimentController: ObservableObject {
         networkEnvironment: (() -> TailcatNetworkEnvironment)? = nil
     ) {
         let available = bridge.isAvailable
-        let savedEnabled = defaults.bool(forKey: Self.enabledKey)
-        var legacyAddress = (try? tokenStore.loadTailcatExperimentAddress()) ?? ""
-        if legacyAddress.isEmpty,
-           let legacyDefaultAddress = defaults.string(forKey: Self.legacyAddressKey),
-           !legacyDefaultAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
-            let migrated = legacyDefaultAddress.trimmingCharacters(in: .whitespacesAndNewlines)
-            try? tokenStore.saveTailcatExperimentAddress(migrated)
-            legacyAddress = migrated
-        }
-        defaults.removeObject(forKey: Self.legacyAddressKey)
-        var savedAddress = legacyAddress
-        var profileRoute = appStore.activeConnectionProfile?.connectionRoute ?? .tailscale
-        if let profileID = appStore.activeConnectionProfileID {
-            let profileAddress = (try? tokenStore.loadTailcatAddress(profileID: profileID)) ?? ""
-            var profileAddressReady = !profileAddress.isEmpty
-            if !profileAddress.isEmpty {
-                savedAddress = profileAddress
-            } else if appStore.connectionProfiles.count == 1, !legacyAddress.isEmpty {
-                do {
-                    try tokenStore.saveTailcatAddress(legacyAddress, profileID: profileID)
-                    let persisted = try tokenStore.loadTailcatAddress(profileID: profileID)
-                    if persisted == legacyAddress {
-                        savedAddress = persisted
-                        profileAddressReady = true
-                    }
-                } catch {}
-            }
-            // 旧全局开关只迁移自建线路，不能覆盖已保存的托管选择及其鉴权边界。
-            if savedEnabled, profileAddressReady, !savedAddress.isEmpty, !profileRoute.isManaged {
-                try? appStore.setActiveConnectionProfileRoute(.customTailcat)
-                profileRoute = .customTailcat
-            }
-            if profileAddressReady, appStore.connectionProfiles.count == 1 {
-                try? tokenStore.deleteTailcatExperimentAddress()
-                defaults.removeObject(forKey: Self.enabledKey)
-            }
-        }
-        let requestsTailcat = appStore.activeConnectionProfileID == nil
-            ? savedEnabled
-            : profileRoute.usesTailcat
-        // 托管档案即使无法启动 Tailcat，也要保持 loopback fail-closed。
-        // 只有用户明确选择临时线路后，才允许请求回到已保存的地址。
-        let initialEnabled = requestsTailcat && (available || profileRoute.isManaged)
+        let initial = Self.startupRoute(appStore: appStore, defaults: defaults, tokenStore: tokenStore, available: available)
+        if initial.deferred { deferredRouteHost = appStore.activeHostScope }
         self.defaults = defaults
         self.tokenStore = tokenStore
         self.appStore = appStore
@@ -460,23 +419,20 @@ final class TailcatExperimentController: ObservableObject {
             let reader = TailcatNetworkKindReader.shared
             self.networkEnvironment = { reader.currentEnvironment }
         }
-        address = savedAddress
+        address = initial.address
         diagnostics = Self.loadDiagnostics(defaults: defaults)
         connectionFailures = TailcatConnectionFailureLog.load(defaults: defaults)
-        isEnabled = initialEnabled
-        if savedEnabled && !available {
-            defaults.set(false, forKey: Self.enabledKey)
-        }
+        isEnabled = initial.enabled
         if !available {
             state = .unavailable
-        } else if !initialEnabled {
+        } else if !initial.enabled {
             state = .disabled
-        } else if savedAddress.isEmpty {
+        } else if initial.address.isEmpty && !initial.deferred {
             state = .needsAddress
         } else {
             state = .starting
         }
-        if initialEnabled { appStore.setTailcatExperimentModeEnabled(true) }
+        if initial.enabled { appStore.setTailcatExperimentModeEnabled(true) }
         appStore.onTailcatPreflightFailure = { [weak self] error in
             self?.recordConnectionFailure(stage: .preflight, error: error)
         }
@@ -730,6 +686,26 @@ final class TailcatExperimentController: ObservableObject {
         return false
     }
 
+    var hasDeferredStartupRoute: Bool {
+        deferredRouteHost != nil && deferredRouteHost == appStore?.activeHostScope && generation == 0
+    }
+
+    /// 启动时钥匙串被锁，取回原电脑的凭据后再读取同一档案的线路与地址。
+    private func restoreDeferredRoute(appStore: AppStore) -> Bool {
+        guard hasDeferredStartupRoute else { return true }
+        guard appStore.isConfigured, deferredRouteHost == appStore.activeHostScope else { return false }
+        let route = Self.startupRoute(appStore: appStore, defaults: defaults, tokenStore: tokenStore, available: isAvailable)
+        guard !route.deferred else { return false }
+        deferredRouteHost = nil
+        address = route.address
+        isEnabled = route.enabled
+        appStore.setTailcatExperimentModeEnabled(route.enabled)
+        if isAvailable {
+            state = route.enabled ? (route.address.isEmpty ? .needsAddress : .starting) : .disabled
+        }
+        return true
+    }
+
     /// 本地监听与 Tailcat 引擎都可用时复用线路，避免前台切换打断健康连接。
     /// DiscoPing 不经过 loopback 监听，不能单独证明 App 仍能连接本地代理。
     @discardableResult
@@ -737,7 +713,7 @@ final class TailcatExperimentController: ObservableObject {
         appStore: AppStore,
         refreshPathDiagnosticAfterPreparation: Bool = true
     ) async -> Bool {
-        guard !Task.isCancelled else { return false }
+        guard !Task.isCancelled, restoreDeferredRoute(appStore: appStore) else { return false }
         guard isEnabled else { return true }
         if case .usingTemporaryRoute(let route) = state {
             // “仅本次使用”覆盖整个当前进程。前后台切换不应被当成用户主动重试。
@@ -815,6 +791,7 @@ final class TailcatExperimentController: ObservableObject {
         verifyScope: Bool = false
     ) async -> Bool {
         let connectionStartedAt = now()
+        guard !Task.isCancelled, restoreDeferredRoute(appStore: appStore) else { return false }
         let reportsManagedConnection = appStore.activeConnectionProfile?.connectionRoute.isManaged == true
         appStore.setTailcatExperimentModeEnabled(isEnabled)
         guard isAvailable else {

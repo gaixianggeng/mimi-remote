@@ -1691,10 +1691,28 @@ final class SessionListPresentationTests: XCTestCase {
             prefersLocalConnection: false
         )
         XCTAssertEqual(relaunchedLockedStore.connectionProfiles.count, 1)
-        XCTAssertNil(relaunchedLockedStore.activeConnectionProfileID)
+        XCTAssertEqual(relaunchedLockedStore.activeConnectionProfileID, pairedStore.activeConnectionProfileID)
+        XCTAssertFalse(relaunchedLockedStore.isConfigured)
+        XCTAssertTrue(relaunchedLockedStore.token.isEmpty)
         XCTAssertTrue(relaunchedLockedStore.hasPendingKeychainRecovery)
         XCTAssertFalse(relaunchedLockedStore.hasNoConfiguredHost)
         pairedKeychain.forcedCopyStatus = nil
+        try await relaunchedLockedStore.restoreCredentialsForForeground()
+        XCTAssertEqual(relaunchedLockedStore.token, "token-1")
+        XCTAssertFalse(relaunchedLockedStore.hasPendingKeychainRecovery)
+        XCTAssertTrue(relaunchedLockedStore.isConfigured)
+        XCTAssertFalse(relaunchedLockedStore.requiresRePairing)
+
+        // 若钥匙串确认条目缺失，则仍允许删除未选中的档案。
+        let missing = AppStore(
+            defaults: pairedDefaults, tokenStore: TokenStore(keychain: TestKeychainOperations()),
+            prefersLocalConnection: false
+        )
+        XCTAssertNil(missing.activeConnectionProfileID)
+        XCTAssertFalse(missing.needsStartupCredentialRecovery)
+        let inactiveID = try XCTUnwrap(missing.connectionProfiles.first?.id)
+        try await missing.deleteConnectionProfile(id: inactiveID)
+        XCTAssertTrue(missing.hasNoConfiguredHost)
 
         // 7. 两台电脑删除当前电脑 → 仍剩 1 台已保存电脑，hasNoConfiguredHost == false；删空最后一台 → true。
         _ = try await pairedStore.commitConnectionSettings(
@@ -1714,10 +1732,6 @@ final class SessionListPresentationTests: XCTestCase {
         }
         XCTAssertTrue(pairedStore.connectionProfiles.isEmpty)
         XCTAssertTrue(pairedStore.hasNoConfiguredHost)
-
-        let inactiveID = try XCTUnwrap(relaunchedLockedStore.connectionProfiles.first?.id)
-        try await relaunchedLockedStore.deleteConnectionProfile(id: inactiveID)
-        XCTAssertTrue(relaunchedLockedStore.hasNoConfiguredHost)
     }
 
     @MainActor
