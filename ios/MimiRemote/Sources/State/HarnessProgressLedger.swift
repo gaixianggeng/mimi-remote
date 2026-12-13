@@ -10,6 +10,7 @@ final class HarnessProgressLedger {
         var child: Fact.Child
         var seq: Int
         var turn: TurnID?
+        var origin: Int?
     }
 
     private struct Settlement {
@@ -19,14 +20,20 @@ final class HarnessProgressLedger {
 
     // The task protocol identifies an owner by session ID alone. Remember
     // the generation observed at assignment, without retaining its label.
-    private struct Assignment: Equatable {
-        let created: Int
-        let mode: String?
+    private enum Assignment {
+        case awaitingCatalog(firstSeen: Int)
+        case bound(created: Int, mode: String?, requiresEvidenceBefore: Int?)
 
-        init?(_ child: Fact.Child?) {
+        init?(_ child: Fact.Child?, before: Int? = nil) {
             guard let child, child.local else { return nil }
-            created = child.created
-            mode = child.mode
+            self = .bound(created: child.created, mode: child.mode, requiresEvidenceBefore: before)
+        }
+
+        func matches(_ member: Member) -> Bool {
+            guard case let .bound(created, mode, before) = self,
+                  member.child.local, member.child.created == created, member.child.mode == mode else { return false }
+            guard let before else { return true }
+            return member.origin.map { $0 < before } ?? false
         }
     }
 
@@ -103,14 +110,23 @@ final class HarnessProgressLedger {
         unavailableThrough.map { member.seq > $0 } ?? true
     }
 
-    private func assignment(for task: Fact.Task, replacing previous: Fact.Task?) -> Assignment? {
+    private func assignment(for task: Fact.Task, replacing previous: Fact.Task?, at fact: Fact) -> Assignment? {
         guard task.status != "deleted", let owner = task.owner else { return nil }
-        // A gap may outlive the worker. Bind the owner when we first see
-        // the assignment, not when a later projection repairs the list.
-        if let pending = pendingTasks[task.id] {
-            if pending.owner == owner { return pendingAssignments[task.id] }
-        } else if previous?.owner == owner {
-            return assignments[task.id]
+        let pending = pendingTasks[task.id]
+        if (pending ?? previous)?.owner == owner {
+            let prior = pending == nil ? assignments[task.id] : pendingAssignments[task.id]
+            guard case .awaitingCatalog(let firstSeen) = prior,
+                  case .teamSnapshot = fact.payload else { return prior }
+            // The first partial page can start after the catalog event. Pin
+            // the generation at the same snapshot as the team. A matching
+            // journal entry before the first assignment is still required.
+            guard catalogThrough == fact.seq, unavailableThrough == nil,
+                  let member = catalog[owner], member.seq <= fact.seq else { return nil }
+            return Assignment(member.child, before: firstSeen)
+        }
+        if catalogThrough < 0, catalog[owner] == nil, !removedMembers.contains(owner),
+           case .teamChange = fact.payload {
+            return .awaitingCatalog(firstSeen: fact.seq)
         }
         guard let member = catalog[owner], isVisible(member) else { return nil }
         return Assignment(member.child)
@@ -150,7 +166,7 @@ final class HarnessProgressLedger {
                 guard fact.seq > teamThrough else { continue }
                 teamThrough = fact.seq
                 pendingMutation = (fact.seq, fact.turn, task)
-                pendingAssignments[task.id] = assignment(for: task, replacing: tasks[task.id])
+                pendingAssignments[task.id] = assignment(for: task, replacing: tasks[task.id], at: fact)
                 pendingTasks[task.id] = task
                 guard !frozen else { continue }
                 rendered = false
@@ -201,7 +217,7 @@ final class HarnessProgressLedger {
                 }
                 var nextAssignments: [String: Assignment] = [:]
                 for task in list {
-                    nextAssignments[task.id] = assignment(for: task, replacing: tasks[task.id])
+                    nextAssignments[task.id] = assignment(for: task, replacing: tasks[task.id], at: fact)
                 }
                 assignments = nextAssignments
                 pendingAssignments.removeAll()
@@ -215,22 +231,32 @@ final class HarnessProgressLedger {
             case .catalog(let child):
                 guard child.id != parent else { continue }
                 if fact.seq <= catalogThrough {
-                    // An older page may prove the original turn, never membership.
+                    // Historical evidence may locate a generation, never authorize it.
                     if var member = catalog[child.id], member.child.matches(child),
-                       member.turn == nil, let turn = fact.turn, member.child.local && child.local {
-                        member.turn = turn
-                        member.seq = fact.seq
+                       member.child.local && child.local {
+                        let earlier = fact.seq < (member.origin ?? Int.max)
+                        guard earlier || (member.turn == nil && fact.turn != nil) else { continue }
+                        if earlier { member.origin = fact.seq }
+                        if member.turn == nil, let turn = fact.turn {
+                            member.turn = turn
+                            member.seq = fact.seq
+                        }
                         catalog[child.id] = member
                         rendered = false
                     }
                     continue
                 }
                 guard fact.seq > (catalog[child.id]?.seq ?? -1) else { continue }
-                if let previous = catalog[child.id], !previous.child.matches(child) {
-                    retire(previous, at: fact.seq)
+                var origin = fact.seq
+                if let previous = catalog[child.id] {
+                    if previous.child.matches(child) {
+                        origin = previous.origin ?? fact.seq
+                    } else {
+                        retire(previous, at: fact.seq)
+                    }
                 }
                 readmit(child.id, at: fact.seq)
-                catalog[child.id] = Member(child: child, seq: fact.seq, turn: fact.turn)
+                catalog[child.id] = Member(child: child, seq: fact.seq, turn: fact.turn, origin: origin)
                 if let settlement = settlements[child.id], settlement.seq <= fact.seq { settlements[child.id] = nil }
                 rendered = false
             case .catalogUnavailable:
@@ -247,10 +273,13 @@ final class HarnessProgressLedger {
                 for child in children where child.id != parent && next[child.id] == nil {
                     if var previous = catalog[child.id], previous.child.matches(child) {
                         previous.child = child
+                        if let origin = child.journalSequence {
+                            previous.origin = min(previous.origin ?? origin, origin)
+                        }
                         next[child.id] = previous
                     } else {
                         readmit(child.id, at: fact.seq)
-                        next[child.id] = Member(child: child, seq: -1, turn: nil)
+                        next[child.id] = Member(child: child, seq: -1, turn: nil, origin: child.journalSequence)
                     }
                 }
                 for (id, old) in catalog where next[id]?.child.matches(old.child) != true {
@@ -294,8 +323,8 @@ final class HarnessProgressLedger {
         let teamSteps = order.compactMap { id -> TurnPlanSnapshot.Step? in
             guard let task = tasks[id], task.status != "deleted" else { return nil }
             let owner = task.owner.flatMap { owner -> String? in
-                guard let assigned = assignments[task.id], labels[owner] != nil,
-                      Assignment(catalog[owner]?.child) == assigned else { return nil }
+                guard labels[owner] != nil, let member = catalog[owner],
+                      assignments[task.id]?.matches(member) == true else { return nil }
                 return owner
             }
             let label = task.owner == parent ? L10n.text("ui.turn_progress_main_agent") : owner.flatMap { labels[$0] }

@@ -287,7 +287,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         }
         guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
         progressScan.restoreActive(fresh.activeAttempt?.turn, through: fresh.snapshotCursor)
-        var baseline = HarnessProgressFact.baseline(snapshot, turn: progressScan.latest)
+        var baseline = HarnessProgressFact.baseline(snapshot, turn: progressScan.latest, ordered: ordered)
         var teamHistory = HarnessTeamHistory(baseline: baseline)
         if let location = teamHistory?.prepend(ordered, parent: sessionID) {
             baseline.append(location)

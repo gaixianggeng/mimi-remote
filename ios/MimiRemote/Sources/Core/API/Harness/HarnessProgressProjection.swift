@@ -18,6 +18,7 @@ struct HarnessProgressFact: Hashable {
         let label: String?
         let local: Bool
         var mode: String? = nil
+        var journalSequence: Int? = nil
 
         func matches(_ other: Child) -> Bool {
             id == other.id && created == other.created && mode == other.mode && local == other.local
@@ -121,7 +122,9 @@ struct HarnessProgressFact: Hashable {
         return Self(seq: seq, turn: turn, payload: payload)
     }
 
-    static func baseline(_ snapshot: HarnessSnapshot, turn: TurnID?) -> [Self] {
+    static func baseline(
+        _ snapshot: HarnessSnapshot, turn: TurnID?, ordered: [HarnessDurableEvent] = []
+    ) -> [Self] {
         guard let projections = snapshot.projections, let values = projections["values"],
               let seq = number(projections["asOfSeq"]), seq == snapshot.cursor else { return [] }
         var result: [Self] = []
@@ -130,10 +133,24 @@ struct HarnessProgressFact: Hashable {
         }
         if let raw = values["subagentCatalog"] {
             let entries = raw.arrayValue ?? []
-            let children = entries.compactMap { child($0, snapshot: true) }
+            var children = entries.compactMap { child($0, snapshot: true) }
             let sequenced = projections["kind"] == nil || projections["kind"]?.stringValue == "sequenced"
             let valid = sequenced && raw.arrayValue != nil && children.count == entries.count
                 && Set(children.map(\.id)).count == entries.count
+            if valid, !children.isEmpty, values["agentTeam"]?["tasks"]?.arrayValue?.isEmpty == false {
+                // Follow can see an older catalog event than the requested
+                // message page. Carry only its sequence on a matching child.
+                var indices = Dictionary(uniqueKeysWithValues: children.indices.map { (children[$0].id, $0) })
+                for record in ordered.reversed() where record.type == "subagent/catalog" {
+                    guard let position = record.seq, position >= 0, position <= seq,
+                          let data = record.data, let key = id(data["childId"]),
+                          let index = indices.removeValue(forKey: key),
+                          let observed = child(data, snapshot: false),
+                          observed.local, children[index].matches(observed) else { continue }
+                    children[index].journalSequence = position
+                    if indices.isEmpty { break }
+                }
+            }
             let payload: Payload = valid ? .catalogSnapshot(children) : .catalogUnavailable
             result.append(.init(seq: seq, turn: nil, payload: payload, snapshot: true))
         }

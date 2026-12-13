@@ -977,6 +977,38 @@ extension TurnProgressTests {
         XCTAssertTrue(slot.content.members.isEmpty)
     }
 
+    func testDeepSeekColdAssignmentWaitsForEarlierMatchingCatalogEvidence() throws {
+        let child = Fact.Child(id: "member", created: 10, label: "Tester", local: true, mode: "continuable")
+        let replacement = Fact.Child(id: child.id, created: 20, label: "New", local: true, mode: child.mode)
+        let changedMode = Fact.Child(id: child.id, created: 10, label: "New", local: true, mode: "one-shot")
+        let assigned = task("Tests", 2, "in_progress")
+        for observation in [child, replacement, changedMode] {
+            let store = store()
+            store.replaceHarnessDirectory(try harnessRows(), workspace: "w")
+            func owner() -> String? {
+                store.context(for: scope.sessionID)?.harnessTeam?.steps.first?.ownerLabel
+            }
+            send([.init(seq: 95, turn: "work", payload: .teamChange(assigned)),
+                  .init(seq: 101, turn: nil, payload: .catalogSnapshot([observation])),
+                  .init(seq: 101, turn: nil, payload: .teamSnapshot([assigned], frozen: false))], to: store)
+            XCTAssertNil(owner())
+            send([.init(seq: 102, turn: "work", payload: .teamChange(task("Tests", 3, "completed"))),
+                  .init(seq: 98, turn: nil, payload: .catalog(observation))], to: store)
+            XCTAssertNil(owner())
+            send([.init(seq: 43, turn: nil, payload: .catalog(child))], to: store)
+            XCTAssertEqual(owner(), observation == child ? "Tester" : nil)
+            send([.init(seq: 103, turn: "again", payload: .catalog(observation))], to: store)
+            XCTAssertEqual(owner(), observation == child ? "Tester" : nil)
+            send([.init(seq: 104, turn: nil, payload: .catalogSnapshot([replacement])),
+                  .init(seq: 104, turn: nil, payload: .teamSnapshot([task("Tests", 3, "completed")], frozen: false))],
+                 to: store)
+            XCTAssertNil(owner())
+            store.clearHarnessAccess(revoking: ["member"])
+            send([.init(seq: 43, turn: "first", payload: .catalog(child))], to: store)
+            XCTAssertNil(owner())
+        }
+    }
+
     func testDeepSeekPendingAssignmentsSurviveGapsWithoutFollowingAReusedID() throws {
         for reused in [false, true] {
             let store = store()

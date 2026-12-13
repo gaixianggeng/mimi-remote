@@ -714,6 +714,41 @@ final class HarnessSnapshotReplayTests: XCTestCase {
         }
     }
 
+    func testColdTeamOwnerUsesOnlyMatchingCatalogFromWiderFollow() throws {
+        let child: HarnessJSONValue = .object([
+            "id": .string("worker"), "createdAt": .number(10), "mode": .string("one-shot")
+        ])
+        let row: HarnessJSONValue = .object([
+            "revision": .number(2), "id": .string("A"), "subject": .string("Tests"),
+            "ownerId": .string("worker"), "status": .string("in_progress"), "blockedBy": .array([])
+        ])
+        let base = snapshot(cursor: 101, events: [])
+        let projection: HarnessJSONValue = .object(["asOfSeq": .number(101), "values": .object([
+            "subagentCatalog": .array([child]), "agentTeam": .object(["tasks": .array([row])])
+        ])])
+        let opening = HarnessSnapshot(type: base.type, header: base.header, cursor: 101, records: [],
+                                      hasMore: true, projections: projection, assistantStream: base.assistantStream)
+        func event(_ seq: Int, created: Double) -> HarnessDurableEvent {
+            HarnessDurableEvent(type: "subagent/catalog", seq: seq, time: nil, data: .object([
+                "version": .number(1), "childId": .string("worker"), "childCreatedAt": .number(created),
+                "mode": .string("one-shot")
+            ]))
+        }
+        func origin(_ records: [HarnessDurableEvent]) throws -> Int? {
+            let facts = HarnessProgressFact.baseline(opening, turn: nil, ordered: records)
+            guard case .catalogSnapshot(let children) = facts.first?.payload else {
+                XCTFail("missing catalog")
+                return nil
+            }
+            return try XCTUnwrap(children.first).journalSequence
+        }
+        let matching = event(43, created: 10)
+        XCTAssertEqual(try origin([matching]), 43)
+        XCTAssertNil(try origin([]))
+        XCTAssertNil(try origin([event(102, created: 10)]))
+        XCTAssertNil(try origin([matching, event(80, created: 20)]))
+    }
+
     func testTeamLocationFollowsLastDeletionAcrossPagesAndWideOpening() async throws {
         func row(_ type: String, _ seq: Int, _ data: HarnessJSONValue) -> HarnessJSONValue {
             .object(["type": .string("event"), "event": .object([
