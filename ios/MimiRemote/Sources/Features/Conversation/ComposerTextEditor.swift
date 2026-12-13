@@ -166,9 +166,8 @@ struct ComposerTextView: UIViewRepresentable {
     let onSkillAutocompleteMove: (Int) -> Void
     let onSkillAutocompleteCommit: () -> Void
     let onSkillAutocompleteDismiss: () -> Void
-    /// 剪贴板里只有图片时，⌘V 或长按「粘贴」把图片及取图前后确认一致的剪贴板 changeCount 交给输入框作为附件（#829）；
-    /// changeCount 为 nil 表示取图期间剪贴板已更新，应保留已读图片但跳过关闭并刷新提示；回调本身为 nil 表示当前通道不收附件。
-    var onPasteImages: (([Data], Int?) -> Void)? = nil
+    /// ⌘V 或长按「粘贴」时将纯图片作为附件交给输入框。未提供回调时沿用系统粘贴行为。
+    var onPasteImages: (([Data]) -> Void)? = nil
     var onEditingStateChange: ((Bool) -> Void)? = nil
 
     func makeUIView(context: Context) -> CommandSubmitTextView {
@@ -541,7 +540,6 @@ extension UITextView {
 protocol ComposerImagePasteboard {
     var hasImages: Bool { get }
     var hasStrings: Bool { get }
-    var changeCount: Int { get }
     var images: [UIImage]? { get }
 }
 
@@ -554,7 +552,7 @@ final class CommandSubmitTextView: UITextView {
     var onSkillAutocompleteMove: ((Int) -> Void)?
     var onSkillAutocompleteCommit: (() -> Void)?
     var onSkillAutocompleteDismiss: (() -> Void)?
-    var onPasteImages: (([Data], Int?) -> Void)?
+    var onPasteImages: (([Data]) -> Void)?
     var pasteboardProvider: () -> any ComposerImagePasteboard = { UIPasteboard.general }
     var onRetireFromComposer: (() -> Void)?
     var isSkillAutocompleteActive = false
@@ -617,18 +615,12 @@ final class CommandSubmitTextView: UITextView {
             super.paste(sender)
             return
         }
-        // 在实际取图前后各读一次 changeCount，并在 PNG 编码前完成校验：
-        // 若取图期间系统剪贴板被其他应用或设备更新，则保留已读图片但传 nil 跳过关闭，由调用方刷新提示。
-        let changeCountBeforeRead = pasteboard.changeCount
-        let rawImages = pasteboard.images ?? []
-        let changeCountAfterRead = pasteboard.changeCount
-        let confirmedChangeCount = changeCountBeforeRead == changeCountAfterRead ? changeCountAfterRead : nil
-        let images = rawImages.compactMap { $0.pngData() }
+        let images = (pasteboard.images ?? []).compactMap { $0.pngData() }
         guard !images.isEmpty else {
             super.paste(sender)
             return
         }
-        onPasteImages(images, confirmedChangeCount)
+        onPasteImages(images)
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {

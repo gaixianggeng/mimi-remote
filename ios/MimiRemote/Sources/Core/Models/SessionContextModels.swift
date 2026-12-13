@@ -18,6 +18,11 @@ struct SessionContextSnapshot: Codable, Hashable {
     /// 仅随实时 `thread/tokenUsage/updated` 传递的数值用量，供本轮 token 计数使用；
     /// 不在 CodingKeys 中，不进入持久化。
     var tokenUsage: AppServerTokenUsageSample?
+    var progressChanges: [TurnProgressUpdate] = []
+    var harnessFacts: [HarnessProgressFact] = []
+    var harnessTeam: TurnPlanSnapshot?
+    // Transient hint on a live tool result. Never cache or serialize it.
+    var refreshHarnessDirectory = false
 
     enum CodingKeys: String, CodingKey {
         case sessionID = "session_id"
@@ -248,7 +253,63 @@ struct MemberHistoryPosition: Hashable, Comparable {
     }
 }
 
+// An attempt carries a short display snapshot only. Never retain a ticket,
+// connection, question or child address as part of a previous attempt.
+enum MemberExecutionID: Hashable {
+    case dispatch(String)
+    case claude(task: String, run: String)
+    case codex(String)
+}
+
+struct MemberExecutionSummary: Identifiable, Hashable {
+    let id: MemberExecutionID
+    let status: SubagentProductStatus
+    let assignment: String?
+    let detail: String?
+}
+
 struct SessionContextSubagent: Identifiable, Codable, Hashable {
+    var executionItemID: String?
+    var priorExecutions: [MemberExecutionSummary] = []
+    var displayedTurn: TurnID?
+
+    var executionID: MemberExecutionID? {
+        if let dispatch = swarm?.dispatchID { return .dispatch(dispatch) }
+        if let task = claude?.taskID, let run = claude?.runID { return .claude(task: task, run: run) }
+        return executionItemID.map(MemberExecutionID.codex)
+    }
+
+    private var executionSummary: MemberExecutionSummary? {
+        guard let executionID else { return nil }
+        return MemberExecutionSummary(
+            id: executionID, status: .resolve(status: status),
+            assignment: CodexSubagentItemProjection.preview(assignment),
+            detail: CodexSubagentItemProjection.preview(swarm?.result ?? statusMessage)
+        )
+    }
+
+    mutating func includeEarlier(_ older: Self) {
+        if priorExecutions.isEmpty && executionID == older.executionID {
+            priorExecutions = older.priorExecutions
+            return
+        }
+        if let end = older.executionSummary, end.status.isTerminal,
+           let index = priorExecutions.firstIndex(where: { $0.id == end.id }) {
+            let prior = priorExecutions[index]
+            if !prior.status.isTerminal || (prior.status == end.status && prior.detail == nil) {
+                priorExecutions[index] = MemberExecutionSummary(
+                    id: end.id, status: end.status, assignment: end.assignment ?? prior.assignment,
+                    detail: end.detail ?? prior.detail
+                )
+            }
+        }
+        let incoming = older.priorExecutions + [older.executionSummary].compactMap { $0 }
+        guard !incoming.isEmpty else { return }
+        var seen = Set(priorExecutions.map(\.id))
+        if let executionID { seen.insert(executionID) }
+        let missing = incoming.filter { seen.insert($0.id).inserted }
+        if !missing.isEmpty { priorExecutions.insert(contentsOf: missing, at: 0) }
+    }
     var historyPosition: MemberHistoryPosition?
     // nil means a sparse update; [] is an authoritative empty queue. Never encoded.
     var liveApprovals: [SubagentApproval]?
@@ -257,6 +318,10 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
     var agentPath: String?
     var assignment: String?
     var swarm: SwarmMemberSnapshot?
+    // Derived from the Claude bridge. Never a session address.
+    var claude: ClaudeMemberExecution?
+    var harnessMember = false
+    var harnessAddress: HarnessMemberAddress?
     var startsExecution = false
     var isHistory = false
     var id: String
@@ -384,9 +449,14 @@ extension SessionContextSubagent {
     mutating func supplement(from previous: SessionContextSubagent) {
         parentThreadID = previous.parentThreadID ?? parentThreadID
         sessionID = sessionID ?? previous.sessionID
-        if let current = historyPosition, let prior = previous.historyPosition, current < prior {
+        let earlierPage = historyPosition.flatMap { current in previous.historyPosition.map { current < $0 } } ?? false
+        let sameExecution = executionID != nil && executionID == previous.executionID
+        let different = executionID != nil && previous.executionID != nil && !sameExecution
+        let repeated = different && previous.priorExecutions.contains { $0.id == executionID }
+        if earlierPage || repeated || (different && isHistory && !previous.isHistory && claude == nil) {
             let older = self
             self = previous
+            includeEarlier(older)
             nickname = nickname ?? older.nickname
             role = role ?? older.role
             agentPath = agentPath ?? older.agentPath
@@ -397,25 +467,58 @@ extension SessionContextSubagent {
         nickname = nickname ?? previous.nickname
         role = role ?? previous.role
         agentPath = agentPath ?? previous.agentPath
+        if let current = claude {
+            if let prior = previous.claude {
+                let sameTask = current.taskID != nil && current.taskID == prior.taskID
+                let later: Bool
+                let older: Bool
+                if sameTask, let nextRun = current.runID, let priorRun = prior.runID {
+                    later = priorRun.utf16.lexicographicallyPrecedes(nextRun.utf16)
+                    older = nextRun.utf16.lexicographicallyPrecedes(priorRun.utf16)
+                } else {
+                    later = false
+                    older = false
+                }
+                if older || (isHistory && !previous.isHistory && !later)
+                    || (!later && SubagentProductStatus.resolve(status: previous.status).isTerminal
+                        && status != previous.status) {
+                    let incoming = self
+                    priorExecutions = previous.priorExecutions
+                    claude = prior
+                    includeEarlier(incoming)
+                    status = previous.status
+                    statusMessage = previous.statusMessage
+                    assignment = previous.assignment
+                    isHistory = previous.isHistory
+                    return
+                }
+            }
+            includeEarlier(previous)
+            return
+        }
+        executionItemID = executionItemID ?? previous.executionItemID
+        claude = previous.claude
         let newDispatch = swarm?.dispatchID != nil && swarm?.dispatchID != previous.swarm?.dispatchID
         let backfill = isHistory && !previous.isHistory && previous.swarm != nil
         if backfill {
             nickname = previous.nickname ?? nickname
             role = previous.role ?? role
         }
-        if !newDispatch || backfill { assignment = assignment ?? previous.assignment }
+        if (!newDispatch && !different) || backfill { assignment = assignment ?? previous.assignment }
         if previous.canAcceptDirectInput == false || canAcceptDirectInput == nil {
             canAcceptDirectInput = previous.canAcceptDirectInput
         }
         if backfill {
             swarm = previous.swarm
+            includeEarlier(previous)
             status = previous.status
             statusMessage = previous.statusMessage
             assignment = previous.assignment ?? assignment
             isHistory = false
             return
         }
-        if let swarm {
+        if swarm != nil {
+            includeEarlier(previous)
             if !newDispatch, SubagentProductStatus.resolve(status: previous.status).isTerminal,
                !SubagentProductStatus.resolve(status: status).isTerminal {
                 self.swarm = previous.swarm
@@ -426,10 +529,16 @@ extension SessionContextSubagent {
             return
         }
         swarm = previous.swarm
+        if priorExecutions.isEmpty && !different {
+            priorExecutions = previous.priorExecutions
+        } else {
+            includeEarlier(previous)
+        }
+        if different { return }
         let prior = SubagentProductStatus.resolve(status: previous.status)
         let candidate = SubagentProductStatus.resolve(status: status)
         let historicalBackfill = isHistory && !previous.isHistory && prior != .unknown
-        if historicalBackfill || (prior.isTerminal && (!startsExecution || isHistory))
+        if historicalBackfill || (prior.isTerminal && (!startsExecution || isHistory || sameExecution))
             || (candidate == .dispatched && prior != .unknown) {
             status = previous.status
             statusMessage = previous.statusMessage ?? statusMessage

@@ -54,6 +54,7 @@ struct SessionContextSidebarView: View {
     @Environment(\.openSubagentSession) private var openSubagentSession
     @State private var pendingCommandAction: AgentCommandAction?
     @State private var goalEditor: ThreadGoalEditorDraft?
+    @State private var memberLimit = MemberWindow.batch
 
     private var context: SessionContextSnapshot? {
         contextStore.context(for: sessionStore.selectedSessionID) ?? sessionStore.selectedSession?.context
@@ -76,7 +77,9 @@ struct SessionContextSidebarView: View {
                         )
                     }
                     subagentSection(context.subagents)
+                        .onChange(of: sessionStore.selectedSessionID) { _, _ in memberLimit = MemberWindow.batch }
                     commandActionSection()
+                    if let team = context.harnessTeam { teamSection(team) }
                     taskSection(context.tasks)
                     entrySection(context.sources)
                 }
@@ -392,6 +395,25 @@ struct SessionContextSidebarView: View {
         }
     }
 
+    private func teamSection(_ team: TurnPlanSnapshot) -> some View {
+        let names = sessionStore.selectedSessionID.map { contextStore.memberNames(parent: $0) } ?? [:]
+        let titles = team.steps.reduce(into: [String: String]()) { result, step in
+            if let id = step.taskID { result[id] = step.title }
+        }
+        return Section(L10n.text("ui.turn_progress_team")) {
+            if let explanation = team.explanation { Text(explanation) }
+            ForEach(team.steps.indices, id: \.self) { index in
+                let step = team.steps[index]
+                let titles = step.dependencies.compactMap { titles[$0] }.joined(separator: ", ")
+                let dependencies = titles.isEmpty ? nil : L10n.format("ui.turn_progress_depends", titles)
+                let owner = step.memberID.flatMap { names[$0] } ?? step.ownerLabel
+                ContextItemRow(symbolName: step.symbol, title: step.title,
+                               subtitle: [owner, dependencies].compactMap { $0 }.joined(separator: " · "),
+                               badge: step.statusText)
+            }
+        }
+    }
+
     private func taskSection(_ tasks: [SessionContextTask]) -> some View {
         Section(L10n.text("ui.task")) {
             if tasks.isEmpty {
@@ -430,7 +452,8 @@ struct SessionContextSidebarView: View {
 
     private var memberSessions: [SessionID: AgentSession] {
         guard let session = sessionStore.selectedSession,
-              SessionRuntimePresentation(session: session).kind != .antigravity else { return [:] }
+              ![SessionRuntimePresentation.Kind.claude, .antigravity, .deepSeek].contains(SessionRuntimePresentation(session: session).kind)
+        else { return [:] }
         return sessionStore.sessionsByID
     }
 
@@ -450,33 +473,74 @@ struct SessionContextSidebarView: View {
             } else {
                 subagentRows(subagents)
             }
+            if let id = sessionStore.selectedSessionID {
+                memberHistoryControls(id)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func memberHistoryControls(_ id: SessionID) -> some View {
+        let quality = sessionStore.historyLoadedQualityBySessionID[id]
+        let notice = sessionStore.historySavingsNoticesBySessionID[id]?.kind
+        if sessionStore.isLoadingEarlierHistory(sessionID: id) || quality == .enriching
+            || notice == .loadingFull || notice == .loadingSummary {
+            Label(L10n.text("ui.turn_progress_loading_members"), systemImage: "clock")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            if quality == .summary || notice == .fullFailed || notice == .summaryFailed {
+                Button(L10n.text("ui.turn_progress_incomplete_members")) {
+                    Task {
+                        guard sessionStore.selectedSessionID == id else { return }
+                        await sessionStore.loadFullHistoryForSelectedSession()
+                    }
+                }
+            }
+            if sessionStore.canLoadEarlierHistory(sessionID: id) {
+                Button(L10n.text("ui.turn_progress_earlier_members")) {
+                    Task { await sessionStore.loadEarlierHistory(sessionID: id) }
+                }
+            }
         }
     }
 
     @ViewBuilder
     private func subagentRows(_ subagents: [SessionContextSubagent]) -> some View {
-        ForEach(subagents) { subagent in
-            let status = SubagentStatusPresentation.productStatus(for: subagent, session: memberSessions[subagent.id])
+        let sessions = memberSessions
+        let visible = MemberWindow.visible(subagents, limit: memberLimit) {
+            SubagentStatusPresentation.displayStatus(for: $0, session: sessions[$0.id])
+        }
+        let known = sessionStore.selectedSessionID.map { contextStore.memberNames(parent: $0) } ?? [:]
+        let labels = known.isEmpty ? MemberDirectoryNames.makeLabels(subagents) : known
+        ForEach(visible) { subagent in
+            let status = SubagentStatusPresentation.displayStatus(for: subagent, session: sessions[subagent.id])
+            let label = labels[subagent.id] ?? subagent.displayName
             Button {
                 openSubagentSession(subagent)
             } label: {
                 SubagentContextRow(
                     subagent: subagent,
+                    name: label,
                     productStatus: status
                 )
             }
             .buttonStyle(.plain)
             .contentShape(Rectangle())
             .frame(minHeight: 44)
-            .accessibilityLabel(subagentAccessibilityLabel(subagent, status))
+            .accessibilityLabel(subagentAccessibilityLabel(subagent, status, name: label))
             .accessibilityHint(L10n.text("ui.open"))
             .accessibilityIdentifier("context.subagent.\(subagent.id)")
+            PreviousExecutions(relation: subagent)
+        }
+        if visible.count < subagents.count {
+            MoreMembersButton(limit: $memberLimit, remaining: subagents.count - visible.count)
         }
     }
 
-    private func subagentAccessibilityLabel(_ subagent: SessionContextSubagent, _ status: SubagentProductStatus) -> String {
+    private func subagentAccessibilityLabel(_ subagent: SessionContextSubagent, _ status: SubagentProductStatus, name: String) -> String {
         [
-            subagent.displayName,
+            name,
             subagent.role,
             status.localizedText,
             subagent.assignment,
@@ -1016,6 +1080,7 @@ private struct SubagentContextRow: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let subagent: SessionContextSubagent
+    let name: String
     let productStatus: SubagentProductStatus
 
     private var isReadOnly: Bool {
@@ -1037,7 +1102,7 @@ private struct SubagentContextRow: View {
                 )
 
             VStack(alignment: .leading, spacing: 4) {
-                Text(subagent.displayName)
+                Text(name)
                     .font(themeStore.uiFont(.caption, weight: .medium))
                     .foregroundStyle(tokens.primaryText)
                     .lineLimit(2)
@@ -1208,6 +1273,7 @@ struct SwarmMemberDetails: View {
 
     var body: some View {
         List {
+            PreviousExecutions(relation: member)
             if let task = member.assignment {
                 Section(L10n.text("ui.sub_agent_assignment")) { Text(task) }
             }

@@ -78,7 +78,9 @@ export type SwarmSnapshot = {
   members: AgySwarmMember[];
 };
 
-export function preview(value: unknown, limit = 256): string | undefined {
+export const TASK_PREVIEW_LIMIT = 256;
+
+export function preview(value: unknown, limit = TASK_PREVIEW_LIMIT): string | undefined {
   if (typeof value !== "string") return undefined;
   const text = value.trim();
   return text.length > limit ? text.slice(0, limit) + "…" : text || undefined;
@@ -251,7 +253,10 @@ export function normalizeAgySwarmToolState(state: AcpToolState): AcpToolState {
 
 // 只有上游确认的目标才可作为 receiver。请求中的 tasks 只是分工说明。
 export function swarmAddChildSessionIds(state: AcpToolState, sender?: string): string[] {
-  if (!isAgySubagentLaunchTool(state) || state.status === "failed") return [];
+  if (!isAgySubagentLaunchTool(state)) return [];
+  if (state.status === "failed" || state.status === "cancelled") {
+    return state.confirmedReceivers?.filter(id => id !== sender && NATIVE_ID.test(id)) ?? [];
+  }
   const output = state.rawOutput;
   if (!isRecord(output)) return [];
   const ids = new Set<string>();
@@ -266,7 +271,8 @@ export function dispatchFacts(state: AcpToolState, childId: string, single: bool
   const input = state.rawInput;
   const task = Array.isArray(input?.tasks) ? input.tasks.find((entry) => isRecord(entry)
     && (entry.conversation_id === childId || entry.child_session_id === childId)) : undefined;
-  const assignment = isRecord(task) ? task : single ? input : undefined;
+  const singleAssignment = single && !Array.isArray(input?.tasks) && state.status === "completed";
+  const assignment = isRecord(task) ? task : singleAssignment ? input : undefined;
   const handle = cleanHandle(assignment?.name);
   return {
     memberStatus: "dispatched",

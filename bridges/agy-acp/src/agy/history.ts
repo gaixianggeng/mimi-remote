@@ -1,11 +1,11 @@
-import { projectSwarmHistory } from "./swarmTracker.ts";
+import { projectSwarmHistory, refreshHistoryRosters } from "./swarmTracker.ts";
 import type { AgySwarmMember } from "./swarm.ts";
 import type { ThreadItem } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItem.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import type { AcpSessionUpdate } from "../acp/types.ts";
-import { acpToolToThreadItem, formatPlanMarkdown, mergeToolState, stableToolItemId, type AcpToolState } from "./tools.ts";
+import { acpToolToThreadItem, agyPlanSnapshot, mergeToolState, stableToolItemId, type AcpToolState } from "./tools.ts";
 
 interface TurnBuilder {
   id: string;
@@ -18,6 +18,7 @@ interface TurnBuilder {
   openThoughtIndex: number | null;
   openMessageIndex: number | null;
   planIndex: number | null;
+  planSignature?: string;
   toolItemIds: Map<string, string>;
   toolIndices: Map<string, number>;
   toolStates: Map<string, AcpToolState>;
@@ -187,17 +188,16 @@ export function updatesToTurns(
       }
 
       case "plan": {
-        const entries = Array.isArray(update.entries) ? update.entries : [];
-        const markdown = formatPlanMarkdown(entries);
-        if (!markdown) break;
+        const snapshot = agyPlanSnapshot(update.entries);
+        if (!snapshot) break;
         const turn = current ?? nextTurn();
-        if (turn.planIndex !== null) {
-          const existing = turn.items[turn.planIndex]!;
-          if (existing.type === "plan") existing.text = markdown;
-        } else {
-          turn.planIndex = turn.items.length;
-          turn.items.push({ type: "plan", id: `${turn.id}:plan`, text: markdown });
-        }
+        const signature = JSON.stringify(snapshot.agyPlan);
+        if (signature === turn.planSignature) break;
+        turn.planSignature = signature;
+        turn.openMessageIndex = turn.openThoughtIndex = null;
+        turn.planIndex ??= turn.items.length;
+        const item = { ...snapshot, id: turn.id + ":plan" };
+        turn.items[turn.planIndex] = item;
         break;
       }
     }
@@ -205,7 +205,7 @@ export function updatesToTurns(
 
   const lastTurn = turns[turns.length - 1];
   const known = new Set(members.map((row) => row.conversationId));
-  return turns.map((draft) => {
+  const projected = turns.map((draft): Turn => {
     const isActiveTurn = running && draft === lastTurn;
     const finalizedItems = draft.items.map((item) => {
       const state = draft.toolStates.get(item.id);
@@ -216,8 +216,7 @@ export function updatesToTurns(
     return {
       id: draft.id,
       rootTurnId: null,
-      items: projectSwarmHistory(sessionId, draft.id, finalizedItems, draft.toolStates, known,
-        draft === lastTurn ? members : [], isActiveTurn),
+      items: projectSwarmHistory(sessionId, draft.id, finalizedItems, draft.toolStates, known, isActiveTurn),
       itemsView: "full",
       status,
       error: null,
@@ -226,6 +225,7 @@ export function updatesToTurns(
       durationMs: null,
     };
   });
+  return refreshHistoryRosters(sessionId, projected, members);
 }
 
 export function summarizeTurn(turn: Turn): Turn {

@@ -2,8 +2,8 @@ import SwiftUI
 
 /// A completed tool, an idle thread and a successful execution are distinct.
 enum SubagentProductStatus: String, Equatable {
-    case unknown, dispatched, preparing, running, awaitingInput, awaitingApproval
-    case completed, failed, cancelled, closed, unavailable, parked, stopped, unconfirmed
+    case awaitingSync, unknown, dispatched, preparing, running, awaitingInput, awaitingApproval
+    case completed, failed, cancelled, closed, unavailable, parked, paused, stopped, unconfirmed
 
     var isTerminal: Bool {
         switch self {
@@ -41,6 +41,7 @@ enum SubagentProductStatus: String, Equatable {
         case "errored", "failed", "failure", "systemerror": return .failed
         case "interrupted", "cancelled", "canceled", "aborted": return .cancelled
         case "stopped": return .stopped
+        case "paused": return .paused
         case "parked": return .parked
         case "shutdown", "closed": return .closed
         case "notfound", "unavailable": return .unavailable
@@ -50,6 +51,8 @@ enum SubagentProductStatus: String, Equatable {
 
     var localizedText: String {
         switch self {
+        case .awaitingSync: return L10n.text("ui.turn_progress_sync")
+        case .paused: return L10n.text("ui.turn_progress_paused")
         case .parked: return L10n.text("ui.sub_agent_parked")
         case .stopped: return L10n.text("ui.sub_agent_stopped")
         case .unconfirmed: return L10n.text("ui.to_be_confirmed")
@@ -69,7 +72,8 @@ enum SubagentProductStatus: String, Equatable {
 
     var symbolName: String {
         switch self {
-        case .parked: return "pause.circle"
+        case .awaitingSync: return "arrow.triangle.2.circlepath"
+        case .parked, .paused: return "pause.circle"
         case .stopped: return "stop.circle.fill"
         case .unconfirmed, .unknown: return "questionmark.circle"
         case .dispatched: return "paperplane"
@@ -91,7 +95,7 @@ enum SubagentProductStatus: String, Equatable {
         case .awaitingApproval, .awaitingInput: return tokens.tint(for: .warning)
         case .completed: return .green
         case .failed: return .red
-        case .parked, .stopped, .unconfirmed, .cancelled, .closed, .unavailable, .unknown: return tokens.tertiaryText
+        case .awaitingSync, .parked, .paused, .stopped, .unconfirmed, .cancelled, .closed, .unavailable, .unknown: return tokens.tertiaryText
         }
     }
 }
@@ -102,12 +106,35 @@ enum SubagentStatusPresentation {
     static func summary(_ members: [SessionContextSubagent], sessions: [SessionID: AgentSession]) -> String {
         var counts: [SubagentProductStatus: Int] = [:]
         for member in members {
-            let status = productStatus(for: member, session: sessions[member.id])
+            let status = displayStatus(for: member, session: sessions[member.id])
             counts[status, default: 0] += status == .awaitingApproval ? max(1, member.pendingRequestCount) : 1
         }
-        let visible: [SubagentProductStatus] = [.awaitingApproval, .awaitingInput, .failed, .running]
+        let visible: [SubagentProductStatus] = [.awaitingApproval, .awaitingInput, .failed, .running, .awaitingSync]
         let details = visible.compactMap { state in counts[state].map { "\(state.localizedText) \($0)" } }
-        return ([L10n.format("ui.sub_agent_group_count", members.count)] + details).joined(separator: " · ")
+        return ([L10n.format("ui.turn_progress_loaded_members", members.count)] + details).joined(separator: " · ")
+    }
+
+    // Keep recorded states for replay. Only live requests belong in the action counts.
+    static func displayStatus(
+        for row: SessionContextSubagent, session: AgentSession? = nil
+    ) -> SubagentProductStatus {
+        let status = productStatus(for: row, session: session)
+        let approvals = row.pendingRequestCount > 0
+            || (row.swarm == nil && row.liveApprovals == nil && session?.pendingApproval != nil && !row.isHistory)
+        return presentation(status, for: row, approvals: approvals, input: (row.liveInputCount ?? 0) > 0)
+    }
+
+    static func presentation(
+        _ status: SubagentProductStatus, for row: SessionContextSubagent, approvals: Bool, input: Bool
+    ) -> SubagentProductStatus {
+        if approvals { return .awaitingApproval }
+        if input { return .awaitingInput }
+        if status.isTerminal { return status }
+        // Harness joins its history with the current, authorized directory.
+        if (row.isHistory && !row.harnessMember) || status == .awaitingApproval || status == .awaitingInput {
+            return .awaitingSync
+        }
+        return status
     }
 
     static func productStatus(

@@ -278,6 +278,7 @@ type appServerBridgeMetadata struct {
 }
 
 type appServerChannelCapability struct {
+	MemberRead                  bool `json:"member_read,omitempty"`
 	IdleTakeover                bool `json:"idle_takeover,omitempty"`
 	PreserveThreadPermissions   bool `json:"preserve_thread_permissions,omitempty"`
 	Streaming                   bool `json:"streaming"`
@@ -719,6 +720,7 @@ func (r *Router) appServerChannels(req *http.Request) []appServerChannel {
 				"session/follow", "$events", "$events/result",
 			},
 			Capabilities: appServerChannelCapability{
+				MemberRead:       true,
 				Streaming:        true,
 				History:          true,
 				ApprovalRequests: true,

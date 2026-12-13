@@ -17,21 +17,21 @@ enum SessionLibraryStatusFilter: String, CaseIterable, Identifiable {
         }
     }
 
-    func includes(_ session: AgentSession, now: Date = Date()) -> Bool {
+    func includes(_ session: AgentSession, now: Date = Date(), members: MemberActivityGroups = .init()) -> Bool {
         switch self {
         case .all:
             return true
         case .active:
-            return session.isRunning
+            return session.isRunning || members[session] != nil
         case .needsAttention:
             // 失败是否算「待你处理」与侧栏、工作区页同一判定（12 小时窗口，#546）。
             return session.status == SessionStatus.waitingForApproval.rawValue ||
                 session.status == SessionStatus.waitingForInput.rawValue ||
                 session.pendingApproval != nil ||
                 session.pendingUserInput != nil ||
-                SessionAttentionPolicy.needsAttention(session, now: now)
+                SessionAttentionPolicy.needsAttention(session, now: now, members: members)
         case .history:
-            return !session.isRunning
+            return !session.isRunning && members[session] == nil
         }
     }
 }
@@ -73,21 +73,7 @@ enum SessionListPresentationState: Equatable {
     case runtimeUnavailable(String)
     case loadFailed(String)
 
-    /// 正文此刻自己就在表达"进行中"。设备入口据此让位，同一屏不出现两处转圈。
-    /// 结论型状态（离线、失败、运行时不可用）不在其中——正文不表达它们。
-    var showsInPlaceConnectionProgress: Bool {
-        switch self {
-        case .connecting, .loading:
-            return true
-        case .noHostConfigured, .content, .searching, .needsWorkspace, .noSessions, .noMatches,
-             .networkUnavailable, .runtimeUnavailable, .loadFailed:
-            return false
-        }
-    }
-
-    /// 正文在等内容到达：用整页居中的加载圆环表达，而不是塞进列表第一行。
-    /// 它和 `showsInPlaceConnectionProgress` 不是一回事——搜索中同样要居中等待，
-    /// 但搜索不是连接进度，顶栏设备徽标照常出现。
+    /// 连接、加载和搜索期间，等待圆环都在整页居中显示。
     var showsCenteredLoading: Bool {
         switch self {
         case .connecting, .loading, .searching:
@@ -246,6 +232,7 @@ final class SessionListProjectionCache {
 
     private struct CacheKey: Hashable {
         let sessionStoreID: ObjectIdentifier
+        let members: MemberActivityGroups
         let storeRevisions: SessionLibraryProjectionRevisionSnapshot
         let rawSearchQuery: String
         let searchLanguage: AppLanguage?
@@ -281,8 +268,10 @@ final class SessionListProjectionCache {
     ) -> SessionListProjectionSnapshot {
         let storeRevisions = sessionStore.sessionLibraryProjectionRevisionSnapshot()
         let dayBucket = SessionListCalendarDayBucket(date: now, calendar: calendar)
+        let members = sessionStore.appStore.memberIndex.groups
         let key = CacheKey(
             sessionStoreID: ObjectIdentifier(sessionStore),
+            members: members,
             storeRevisions: storeRevisions,
             rawSearchQuery: sessionStore.sessionSearchQuery,
             searchLanguage: storeRevisions.normalizedSearchQuery.isEmpty ? nil : AppLanguage.stored(),
@@ -313,7 +302,7 @@ final class SessionListProjectionCache {
                 upperExclusive: nil
             )
         } else {
-            visibleSessions = workspaceScoped.filter { selectedStatus.includes($0, now: now) }
+            visibleSessions = workspaceScoped.filter { selectedStatus.includes($0, now: now, members: members) }
             if selectedStatus == .needsAttention {
                 let failedTransitionDates: [Date] = workspaceScoped.compactMap { session in
                     guard session.activityState == .failed else { return nil }
@@ -340,7 +329,10 @@ final class SessionListProjectionCache {
             usesWideIPadRow: usesWideIPadRow
         )
 
-        let latestMembership = SessionListMembership(sessions: visibleSessions)
+        let latestMembership = SessionListMembership(
+            activeIDs: visibleSessions.filter { $0.isRunning || members[$0] != nil }.map(\.id),
+            historyIDs: visibleSessions.filter { !$0.isRunning && members[$0] == nil }.map(\.id)
+        )
         let membership = coordinatorMembership ?? latestMembership
         var latestByID: [SessionID: AgentSession] = [:]
         latestByID.reserveCapacity(visibleSessions.count)
@@ -441,8 +433,8 @@ struct SessionListView: View {
     var onNewSession: ((NewSessionPresentationSource?) -> Void)?
     var onSelectSession: ((AgentSession) -> Void)?
     var onOpenWorkspaces: (() -> Void)?
-    var manageConnections: (() -> Void)?
     var onConnectComputer: (() -> Void)?
+    let isPhone: Bool
     var prefersTableDensity = false
     var usesCompactNavigation = false
     /// 用户此刻停在详情里的会话。紧凑布局下列表仍在 Tab 里常驻，电脑端的一轮在这个会话结束时照常震动（#905）。
@@ -455,8 +447,8 @@ struct SessionListView: View {
         onNewSession: ((NewSessionPresentationSource?) -> Void)? = nil,
         onSelectSession: ((AgentSession) -> Void)? = nil,
         onOpenWorkspaces: (() -> Void)? = nil,
-        manageConnections: (() -> Void)? = nil,
         onConnectComputer: (() -> Void)? = nil,
+        isPhone: Bool = false,
         prefersTableDensity: Bool = false,
         usesCompactNavigation: Bool = false,
         visibleSessionID: SessionID? = nil,
@@ -467,8 +459,8 @@ struct SessionListView: View {
         self.onNewSession = onNewSession
         self.onSelectSession = onSelectSession
         self.onOpenWorkspaces = onOpenWorkspaces
-        self.manageConnections = manageConnections
         self.onConnectComputer = onConnectComputer
+        self.isPhone = isPhone
         self.prefersTableDensity = prefersTableDensity
         self.usesCompactNavigation = usesCompactNavigation
         self.visibleSessionID = visibleSessionID
@@ -493,13 +485,13 @@ struct SessionListView: View {
             insets: fabInsets
         )
         let showsToolbarSearchField = showsSessionChrome && !usesCompactNavigation && !dynamicTypeSize.isAccessibilitySize
-        // 紧凑 iPad 在独立设备 Tab 管理连接。即便不传设备入口，搜索和筛选也能共用一行。
+        // 使用独立底栏的紧凑 iPad 将搜索和筛选放在同一行。
         let usesTabletHeader = showsSessionChrome && usesCompactNavigation && !hasBottomTabBar
             && !dynamicTypeSize.isAccessibilitySize
         let usesPhoneSingleRowHeader = showsSessionChrome && SessionListTopChromeLayout.usesPhoneSingleRowHeader(
             usesCompactNavigation: usesCompactNavigation,
             hasBottomTabBar: hasBottomTabBar,
-            hasHostSwitcher: manageConnections != nil,
+            isPhone: isPhone,
             isAccessibilityTextSize: dynamicTypeSize.isAccessibilitySize
         )
 
@@ -508,13 +500,13 @@ struct SessionListView: View {
             // 紧凑 iPad 与工作区一样让顶栏参与首帧排版。列表从搜索栏下方开始，
             // 切回 Tab 时无需先从窗口顶端绘制，再靠滚动视图补齐顶部 inset。
             if usesTabletHeader {
-                sessionSingleRowHeader(tokens: tokens, presentationState: presentationState)
+                sessionSingleRowHeader(tokens: tokens)
             }
             if presentationState == .noHostConfigured {
                 UnpairedHostEmptyStateView(
                     context: .sessions,
                     bottomContentMargin: bottomContentMargin,
-                    onConnectComputer: onConnectComputer ?? manageConnections
+                    onConnectComputer: onConnectComputer
                 )
             } else {
                 List {
@@ -659,7 +651,7 @@ struct SessionListView: View {
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(usesSingleRowHeader ? .hidden : .automatic, for: .navigationBar)
-        // iPhone 常规字号合为单行三件式悬浮栏（设备 + 搜索胶囊 + 新建），与工作区页、详情页同高对齐；
+        // iPhone 常规字号合为单行悬浮栏（搜索胶囊 + 新建），与工作区页、详情页同高对齐；
         // 其余紧凑/大字号场景保留独立搜索行。iOS 26 玻璃态下外层保持透明，让滚过的会话自然折射。
         .safeAreaInset(edge: .top, spacing: 0) {
             if usesPhoneSingleRowHeader {
@@ -669,11 +661,8 @@ struct SessionListView: View {
                     increasedContrast: colorSchemeContrast == .increased,
                     supportsLiquidGlass: WorkbenchGlassChromeStyle.supportsSystemLiquidGlass
                 ) == .liquidGlass
-                sessionSingleRowHeader(
-                    tokens: tokens,
-                    presentationState: presentationState
-                )
-                .background(usesLiquidGlassInset ? Color.clear : tokens.workbenchCanvasBackground)
+                sessionSingleRowHeader(tokens: tokens)
+                    .background(usesLiquidGlassInset ? Color.clear : tokens.workbenchCanvasBackground)
             } else if showsSessionChrome && !usesTabletHeader && !showsToolbarSearchField {
                 let usesLiquidGlassInset = WorkbenchGlassChromeStyle.resolve(
                     interfaceStyle: interfaceStyle,
@@ -705,24 +694,6 @@ struct SessionListView: View {
                         ToolbarItem(placement: .topBarLeading) {
                             sessionSearchField(tokens: tokens)
                         }
-                    }
-                }
-                if let manageConnections {
-                    workbenchChromeToolbarItem(placement: .topBarLeading) {
-                        HostSwitcherMenu(
-                            presentation: .toolbar,
-                            // 列表正文已经在讲"正在连接/正在加载"，顶栏不再叠第二枚转圈。
-                            suppressesProgressBadge: presentationState.showsInPlaceConnectionProgress,
-                            manageConnections: manageConnections
-                        )
-                        .workbenchToolbarChromeCircle(tokens: tokens)
-                        .simultaneousGesture(
-                            TapGesture().onEnded { dismissSessionSearchKeyboard() }
-                        )
-                    }
-                    // 顶栏按钮各自独立，用固定间隔把磨砂圆之间的距离钉死。
-                    if #available(iOS 26.0, *) {
-                        ToolbarSpacer(.fixed, placement: .topBarLeading)
                     }
                 }
                 if showsSessionChrome {
@@ -804,24 +775,9 @@ struct SessionListView: View {
         }
     }
 
-    /// 单行顶栏共用设备切换和搜索。右侧按平台保留新建或筛选。
-    private func sessionSingleRowHeader(
-        tokens: ThemeTokens,
-        presentationState: SessionListPresentationState
-    ) -> some View {
+    /// 单行顶栏将剩余宽度留给搜索，右侧按平台保留新建或筛选。
+    private func sessionSingleRowHeader(tokens: ThemeTokens) -> some View {
         HStack(spacing: SessionListTopChromeLayout.phoneHeaderSpacing) {
-            if let manageConnections {
-                HostSwitcherMenu(
-                    presentation: .toolbar,
-                    suppressesProgressBadge: presentationState.showsInPlaceConnectionProgress,
-                    manageConnections: manageConnections
-                )
-                .workbenchChromeCircle(tokens: tokens)
-                .simultaneousGesture(
-                    TapGesture().onEnded { dismissSessionSearchKeyboard() }
-                )
-            }
-
             sessionSearchField(
                 tokens: tokens,
                 fillsWidth: true,
@@ -878,7 +834,7 @@ struct SessionListView: View {
         .accessibilityIdentifier("sessions.newSession")
     }
 
-    /// 会话搜索框。宽屏放在顶栏（定宽），紧凑布局铺满列表上方或嵌在单行三件式顶栏中间（`fillsWidth`）。
+    /// 会话搜索框。宽屏放在顶栏（定宽），紧凑布局铺满列表上方或嵌在单行顶栏左侧（`fillsWidth`）。
     private func sessionSearchField(
         tokens: ThemeTokens,
         fillsWidth: Bool = false,
@@ -1160,7 +1116,7 @@ struct SessionListView: View {
             UnpairedHostEmptyStateView(
                 context: .sessions,
                 bottomContentMargin: bottomContentMargin,
-                onConnectComputer: onConnectComputer ?? manageConnections
+                onConnectComputer: onConnectComputer
             )
         case .content, .connecting, .loading, .searching:
             // 等待态由 `sessionListCenteredLoading` 铺在整页上表达。
@@ -1385,7 +1341,8 @@ struct SessionListView: View {
                     projectIdentity: showsProject ? projectLabel : nil,
                     leadingSlot: .runtimeIcon,
                     // iPad 宽列保留普通摘要；窄屏只在搜索命中时显示第二行。
-                    showsSessionPreview: usesWideIPadRow
+                    showsSessionPreview: usesWideIPadRow,
+                    memberSlot: sessionStore.appStore.memberIndex.presentationSlot(for: session)
                 )
                 .contentShape(Rectangle())
             }
@@ -1903,15 +1860,14 @@ enum SessionListTopChromeLayout {
     static let phoneHeaderHeight: CGFloat = WorkspaceStripLayout.stripHeight
     static let phoneSearchFieldHeight: CGFloat = WorkbenchChromeIconMetrics.minimumHitTarget
 
-    /// iPhone 常规字号下将顶栏与搜索合为极简单行三件式（设备 + 搜索胶囊 + 新建），
-    /// 去除空导航栏与右上角筛选按钮；iPad / 宽屏与 AX 超大字号保持原布局。
+    /// 部分旧版 iPadOS 的窄窗口也有系统底栏，只有 iPhone 将搜索和新建并排。
     static func usesPhoneSingleRowHeader(
         usesCompactNavigation: Bool,
         hasBottomTabBar: Bool,
-        hasHostSwitcher: Bool,
+        isPhone: Bool,
         isAccessibilityTextSize: Bool
     ) -> Bool {
-        usesCompactNavigation && hasBottomTabBar && hasHostSwitcher && !isAccessibilityTextSize
+        usesCompactNavigation && hasBottomTabBar && isPhone && !isAccessibilityTextSize
     }
 }
 

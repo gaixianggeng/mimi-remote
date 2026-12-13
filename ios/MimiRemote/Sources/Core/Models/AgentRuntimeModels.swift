@@ -928,6 +928,12 @@ struct AgentUserInputRequest: Identifiable, Codable, Hashable {
     let turnID: TurnID?
     let itemID: AgentItemID
     let questions: [AgentUserInputQuestion]
+    // Presentation only. The coordinator owns the form and its response.
+    var sourceMemberID: SessionID?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, threadID, turnID, itemID, questions
+    }
 
     var title: String {
         if let first = questions.first {
@@ -1083,6 +1089,8 @@ struct MessagePage: Codable, Hashable {
 }
 
 struct AgentMessage: Identifiable, Codable, Hashable {
+    // Ephemeral protocol snapshot. Plain .plan text remains a normal message.
+    var turnPlan: TurnPlanSnapshot?
     let id: MessageID
     let sessionID: SessionID
     let clientMessageID: ClientMessageID?

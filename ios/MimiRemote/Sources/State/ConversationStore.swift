@@ -7,6 +7,7 @@ enum ConversationHistoryTimelineMutationKind: Equatable {
 
 @MainActor
 final class ConversationStore: ObservableObject {
+    weak var turnProgress: TurnProgressStore?
     @Published private(set) var activeProfileID = ""
     // 读取放开到模块内，写入仍限本文件：投递对账扩展只读快照，改写一律走
     // replaceMessagesWithoutEquivalenceCheck，避免绕过索引重建。
@@ -1475,6 +1476,7 @@ final class ConversationStore: ObservableObject {
     }
 
     private func clearConversationSessionState(scopedSessionID: ScopedSessionID, messages: [ConversationMessage]) {
+        turnProgress?.remove(scope: scopedSessionID)
         loadedHistorySessionIDs.remove(scopedSessionID)
         lastSeenSeqBySessionID.removeValue(forKey: scopedSessionID)
         messageIndexByStableIDBySessionID.removeValue(forKey: scopedSessionID)

@@ -116,6 +116,7 @@ extension AgentEvent {
             where previousMessage.role == .system
                 && nextMessage.role == .system
                 && previousMessage.kind == nextMessage.kind
+                && previousMessage.canCoalescePlan(with: nextMessage)
                 && (nextMessage.kind == .plan || nextMessage.kind == .reasoningSummary)
                 && Self.sameItem(previousMetadata, nextMetadata):
             return .messageCompleted(nextMessage, nextMetadata)
@@ -669,11 +670,13 @@ struct CodexAppServerEventProjector {
         self.sequenceClock = sequenceClock
     }
 
-    mutating func project(_ notification: CodexAppServerNotification) -> AgentEvent? {
+    mutating func project(_ notification: CodexAppServerNotification, runtimeProvider: String? = nil) -> AgentEvent? {
         let params = notification.params?.objectValue ?? [:]
         let metadata = makeMetadata(from: params)
 
         switch notification.method {
+        case "thread/claudeProgress/updated":
+            return ClaudeProgressProjection.event(params, metadata: metadata)
         case "_mimi/turn/promptSuggestion":
             guard let suggestion = AgentPromptSuggestion(params: params),
                   metadata.sessionID != nil, metadata.turnID != nil else { return nil }
@@ -760,6 +763,11 @@ struct CodexAppServerEventProjector {
                 ?? startedProcessItemEvent(params: params, metadata: metadata)
                 ?? itemContextEvent(params: params, metadata: metadata)
         case "item/completed":
+            if runtimeProvider == "agy", CodexSubagentItemProjection.validID(metadata.turnID) != nil,
+               let item = params["item"]?.objectValue, let plan = TurnPlanSnapshot.agyItem(item) {
+                return systemNoticeEvent(text: plan.plainText, itemID: "turn-plan", kind: .plan,
+                                         metadata: metadata, turnPlan: plan)
+            }
             let event = completedUserMessageEvent(params: params, metadata: metadata)
                 ?? completedAgentMessageEvent(params: params, metadata: metadata)
                 ?? completedImageItemEvent(params: params, metadata: metadata)
@@ -1084,26 +1092,13 @@ struct CodexAppServerEventProjector {
         params: [String: CodexAppServerJSONValue],
         metadata: AgentEventMetadata
     ) -> AgentEvent? {
-        let steps = (params["plan"]?.arrayValue ?? []).compactMap { value -> String? in
-            guard let object = value.objectValue,
-                  let step = firstString(in: object, keys: ["step"]),
-                  !step.isEmpty else {
-                return nil
-            }
-            let marker: String
-            switch firstString(in: object, keys: ["status"]) {
-            case "completed": marker = "✓"
-            case "inProgress": marker = "→"
-            default: marker = "·"
-            }
-            return "\(marker) \(step)"
-        }
         let explanation = firstString(in: params, keys: ["explanation"])
-        let text = ([explanation].compactMap { $0 } + steps).joined(separator: "\n")
-        guard !text.isEmpty else {
-            return nil
-        }
-        return systemNoticeEvent(text: text, itemID: "turn-plan", kind: .plan, metadata: metadata)
+        let plan = TurnPlanSnapshot.parse(params["plan"], explanation: explanation)
+        let text = plan?.plainText ?? explanation ?? ""
+        let hasTurn = CodexSubagentItemProjection.validID(metadata.turnID) != nil
+        guard !text.isEmpty || (hasTurn && plan != nil) else { return nil }
+        return systemNoticeEvent(text: text, itemID: "turn-plan", kind: .plan,
+                                 metadata: metadata, turnPlan: hasTurn ? plan : nil)
     }
 
     private mutating func streamedSystemMessageEvent(
@@ -1191,11 +1186,12 @@ struct CodexAppServerEventProjector {
         itemID: String,
         kind: MessageKind,
         metadata: AgentEventMetadata,
-        activityPayload: ConversationActivityPayload? = nil
+        activityPayload: ConversationActivityPayload? = nil,
+        turnPlan: TurnPlanSnapshot? = nil
     ) -> AgentEvent {
         let projectedMetadata = metadataWithItemID(itemID, metadata: metadata)
         let messageID = projectedMetadata.messageID ?? itemID
-        let message = AgentMessage(
+        var message = AgentMessage(
             id: messageID,
             sessionID: projectedMetadata.sessionID ?? "",
             turnID: projectedMetadata.turnID,
@@ -1209,6 +1205,7 @@ struct CodexAppServerEventProjector {
             revision: projectedMetadata.revision ?? 0,
             sendStatus: .confirmed
         )
+        message.turnPlan = turnPlan
         return .messageCompleted(message, projectedMetadata)
     }
 
@@ -1482,6 +1479,7 @@ struct CodexAppServerEventProjector {
                 status: status
             )
         case "collabAgentToolCall":
+            guard !ClaudeProgressProjection.hasMember(in: item) else { return nil }
             let title = firstString(in: item, keys: ["tool", "agentNickname", "nickname"]) ?? L10n.text("ui.sub_agent")
             return SessionContextTask(id: id, kind: "subagent", title: title, subtitle: firstString(in: item, keys: ["agentRole", "role"]), status: status)
         default:

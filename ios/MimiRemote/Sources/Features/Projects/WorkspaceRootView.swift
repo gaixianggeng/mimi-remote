@@ -308,7 +308,6 @@ struct WorkspaceRootView: View {
 
     let onStartSession: (AgentProject, WorkspaceSessionRuntimeChoice) -> Void
     let onOpenSession: (AgentSession) -> Void
-    let manageConnections: (() -> Void)?
     let onConnectComputer: (() -> Void)?
     let embedsNavigationStack: Bool
     // 完整调用边界包含目录发布后的 Git 尾部工作；供确定性测试观察，不影响加载态。
@@ -354,7 +353,6 @@ struct WorkspaceRootView: View {
         preferredRuntime: WorkspaceSessionRuntimeChoice = .codex,
         onStartSession: @escaping (AgentProject, WorkspaceSessionRuntimeChoice) -> Void,
         onOpenSession: @escaping (AgentSession) -> Void = { _ in },
-        manageConnections: (() -> Void)? = nil,
         onConnectComputer: (() -> Void)? = nil,
         embedsNavigationStack: Bool = true,
         appearanceStore: WorkspaceAppearanceStore? = nil,
@@ -367,7 +365,6 @@ struct WorkspaceRootView: View {
     ) {
         self.onStartSession = onStartSession
         self.onOpenSession = onOpenSession
-        self.manageConnections = manageConnections
         self.onConnectComputer = onConnectComputer
         self.embedsNavigationStack = embedsNavigationStack
         self.onCatalogRefreshEvent = onCatalogRefreshEvent
@@ -395,7 +392,6 @@ struct WorkspaceRootView: View {
         selectedSessionRuntime: Binding<WorkspaceSessionRuntimeChoice>,
         onStartSession: @escaping (AgentProject, WorkspaceSessionRuntimeChoice) -> Void,
         onOpenSession: @escaping (AgentSession) -> Void = { _ in },
-        manageConnections: (() -> Void)? = nil,
         onConnectComputer: (() -> Void)? = nil,
         embedsNavigationStack: Bool = true,
         appearanceStore: WorkspaceAppearanceStore? = nil,
@@ -418,7 +414,6 @@ struct WorkspaceRootView: View {
             preferredRuntime: selectedSessionRuntime.wrappedValue,
             onStartSession: onStartSession,
             onOpenSession: onOpenSession,
-            manageConnections: manageConnections,
             onConnectComputer: onConnectComputer,
             embedsNavigationStack: embedsNavigationStack,
             appearanceStore: appearanceStore,
@@ -744,12 +739,6 @@ struct WorkspaceRootView: View {
         )
     }
 
-    /// iPad 紧凑导航需要把设备入口放进系统顶栏与会话页对齐；iPhone 保留原来的
-    /// 工作区胶囊行布局，避免窄屏导航出现一条额外的顶栏占位。
-    private var usesTabletTopBarHostSwitcher: Bool {
-        UIDevice.current.userInterfaceIdiom == .pad && manageConnections != nil
-    }
-
     private var stripLayoutWidth: CGFloat {
         workspaceStripContainerWidth > 0
             ? workspaceStripContainerWidth
@@ -766,25 +755,11 @@ struct WorkspaceRootView: View {
         return pagePadding + rowPadding
     }
 
-    /// 设备入口是否占用胶囊行的横向预算。宽屏由顶栏或侧栏承载它，这一行就整条留给工作区。
-    private var showsHostSwitcherInStrip: Bool {
-        !usesTabletTopBarHostSwitcher && manageConnections != nil
-    }
-
-    /// 正文此刻是连接过渡或目录加载态：整块版面中央已经有一处"正在进行"的表达，
-    /// 设备入口就不该再叠一枚转圈。判据与 `workspaceBrowser` 的分支完全同源。
-    private var showsInPlaceConnectionProgress: Bool {
-        !appStore.hasNoConfiguredHost
-            && sessionStore.sidebarProjects.isEmpty
-            && (sessionStore.isEstablishingConnection || catalogLoadState == .loading)
-    }
-
     /// 宽度够时 Runtime 筛选器并入胶囊行，内容头部整条消失；不够时退回列表上方独立一行。
     /// 判定统一由 `WorkspaceStripLayout` 处理，保证底部 Tab 栏始终保留行内新建入口。
     private var usesInlineRuntimePicker: Bool {
         WorkspaceStripLayout.usesInlineRuntimePicker(
             viewportWidth: stripLayoutWidth,
-            showsHostSwitcherInStrip: showsHostSwitcherInStrip,
             hasBottomTabBar: hasBottomTabBar,
             contentPadding: stripContentPadding,
             enabledRuntimeCount: enabledWorkspaceRuntimes.count,
@@ -792,45 +767,11 @@ struct WorkspaceRootView: View {
         )
     }
 
-    @ViewBuilder
     private func navigationContent(tokens: ThemeTokens) -> some View {
-        if usesTabletTopBarHostSwitcher, let manageConnections {
-            // 会话页把设备切换器放在顶栏左侧；工作区也复用同一位置，避免切换 Tab 时垂直跳动。
-            workspaceBrowser(tokens: tokens)
-                .accessibilityIdentifier("workspace.browser")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    if #available(iOS 26.0, *) {
-                        ToolbarItem(placement: .topBarLeading) {
-                            HostSwitcherMenu(
-                                presentation: .toolbar,
-                                suppressesProgressBadge: showsInPlaceConnectionProgress,
-                                manageConnections: manageConnections
-                            )
-                            .workbenchToolbarChromeCircle(tokens: tokens)
-                        }
-                        // 按钮自带磨砂圆；关掉系统共享玻璃，否则两层背景叠在一起。
-                        .sharedBackgroundVisibility(.hidden)
-                        // 与会话页保持相同的顶栏分组间距，避免设备入口和其他 leading 控件粘连。
-                        ToolbarSpacer(.fixed, placement: .topBarLeading)
-                    } else {
-                        ToolbarItem(placement: .topBarLeading) {
-                            HostSwitcherMenu(
-                                presentation: .toolbar,
-                                suppressesProgressBadge: showsInPlaceConnectionProgress,
-                                manageConnections: manageConnections
-                            )
-                            .workbenchToolbarChromeCircle(tokens: tokens)
-                        }
-                    }
-                }
-        } else {
-            // 宽屏由侧栏承载设备入口，工作区内容列继续隐藏空导航栏，避免多出一条空白顶栏。
-            workspaceBrowser(tokens: tokens)
-                .accessibilityIdentifier("workspace.browser")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar(.hidden, for: .navigationBar)
-        }
+        workspaceBrowser(tokens: tokens)
+            .accessibilityIdentifier("workspace.browser")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
     }
 
     /// 目录操作固定在滚动区外，用文件夹区别于下方的新建会话。
@@ -858,7 +799,7 @@ struct WorkspaceRootView: View {
             UnpairedHostEmptyStateView(
                 context: .workspaces,
                 bottomContentMargin: suggestionsBottomContentMargin,
-                onConnectComputer: onConnectComputer ?? manageConnections
+                onConnectComputer: onConnectComputer
             )
         } else if sessionStore.sidebarProjects.isEmpty {
             if sessionStore.isEstablishingConnection {
@@ -1138,16 +1079,6 @@ struct WorkspaceRootView: View {
 
     private func workspaceStrip(tokens: ThemeTokens) -> some View {
         HStack(spacing: hasCompactTabBar ? WorkspaceStripLayout.compactControlSpacing : 8) {
-            if !usesTabletTopBarHostSwitcher, let manageConnections {
-                // iPhone 保留原有工作区布局：设备入口与工作区文件夹胶囊共用这一行。
-                HostSwitcherMenu(
-                    presentation: .toolbar,
-                    suppressesProgressBadge: showsInPlaceConnectionProgress,
-                    manageConnections: manageConnections
-                )
-                .workbenchChromeCircle(tokens: tokens)
-            }
-
             WorkspaceStripScrollReader(selection: { workspaceStripTarget }) { proxy, positioning in
                 // 收缩成头像是一种压缩手法：只有横向真的放不下时才该发生，
                 // 而且必须渐进——只有“全展开”和“只展开选中项”两档时，
@@ -1258,8 +1189,7 @@ struct WorkspaceRootView: View {
         return WorkspaceStripLayout.compactNameWidthLimit(
             projectCount: count,
             viewportWidth: workspaceStripViewportWidth,
-            contentWidth: stripLayoutWidth - stripContentPadding - WorkbenchPageLayout.compactPadding,
-            showsHostSwitcher: showsHostSwitcherInStrip
+            contentWidth: stripLayoutWidth - stripContentPadding - WorkbenchPageLayout.compactPadding
         )
     }
 

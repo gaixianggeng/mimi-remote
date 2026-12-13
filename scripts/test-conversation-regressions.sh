@@ -203,6 +203,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/HarnessRecoveryCoordinatorTests \
   -only-testing:MimiRemoteTests/HarnessHostEventObserverTests \
   -only-testing:MimiRemoteTests/HarnessHistoryPageTests \
+  -only-testing:MimiRemoteTests/HarnessMemberReaderTests \
   -only-testing:MimiRemoteTests/HistoryPolicyClassificationTests \
   -only-testing:MimiRemoteTests/ClaudeTakeoverTests \
   -only-testing:MimiRemoteTests/ExternalComputerLiveSyncTests \
@@ -304,6 +305,8 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testParentApprovalCardsRespectControlFailuresAndIndependentRequests \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSwarmApprovalsKeepOriginalCoordinatorAndIndependentQueues \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSwarmMemberCannotFallThroughToAnUnrelatedRuntime \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testClaudeMemberHandleCannotOpenAnIndependentSession \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testClaudeApprovalsKeepOriginalCoordinatorAndIndependentQueues \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testChildTicketRespondsOnceToOriginalRPCAndExpiresWithConnection \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testRelatedReadCannotSwapAnotherChildOrReopenAfterDismissal \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testReconnectedParentRequiresFreshOwnershipAndReissuesOneTicket \
@@ -408,6 +411,7 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementStoreTests \
   -only-testing:MimiRemoteTests/ManagedConnectionEntitlementAPIClientTests \
   -only-testing:MimiRemoteTests/ManagedConnectionStoreKitClientTests \
+  -only-testing:MimiRemoteTests/TurnProgressTests \
   -only-testing:MimiRemoteTests/SwarmMemberPresentationTests \
   -only-testing:MimiRemoteTests/LocalizationTests || test_status=$?
 

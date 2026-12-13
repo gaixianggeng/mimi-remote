@@ -26,6 +26,7 @@ enum ConversationTimelineItem: Identifiable, Equatable {
     case processGroup(ConversationProcessGroup)
     case processMessage(ConversationMessage)
     case fileChanges(ConversationFileChanges)
+    case progress(TurnID)
 
     var id: String {
         switch self {
@@ -37,15 +38,17 @@ enum ConversationTimelineItem: Identifiable, Equatable {
             return group.id
         case .processMessage(let message):
             return "message:\(message.id.uuidString)"
+        case .progress(let turn): return "progress:\(turn)"
         case .fileChanges(let changes):
             return changes.id
         }
     }
 
-    private var turnID: TurnID? {
+    var turnID: TurnID? {
         switch self {
         case .message(let message), .activity(let message), .processMessage(let message): message.turnID
         case .processGroup(let group): group.turnID
+        case .progress(let turn): turn
         case .fileChanges: nil
         }
     }
@@ -82,7 +85,7 @@ enum ConversationTimelineItem: Identifiable, Equatable {
             return [message.id]
         case .processGroup(let group):
             return group.isExpanded ? [] : group.messages.map(\.id)
-        case .fileChanges:
+        case .fileChanges, .progress:
             return []
         }
     }

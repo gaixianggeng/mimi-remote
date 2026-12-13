@@ -1,3 +1,4 @@
+import type { AcpPlanEntry } from "../acp/types.ts";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
@@ -99,6 +100,7 @@ export interface RuntimeHost {
         startedAtMs?: number;
         completedAtMs?: number;
         syntheticTurn?: Turn;
+        planEntries?: AcpPlanEntry[];
       };
       toolMappings?: { turnId: string; entries: PersistedToolMapping[] };
       ownTurnWatermark?: OwnTurnTranscriptWatermark | null;
@@ -391,7 +393,7 @@ export class ThreadRuntime {
         status: { type: "active", activeFlags: [] },
       });
       turn.begin(req.clientUserMessageId, req.input);
-      if (roster?.members.length) turn.registerKnownChildren(roster.members);
+      if (roster?.members.length) turn.seedKnownChildren(roster.members);
       this.updatedAt = Math.floor(Date.now() / 1000);
       this.host.onTurnPersisted?.(this.threadId, {
         ...(preview ? { preview } : {}),
@@ -669,6 +671,8 @@ export class ThreadRuntime {
         this.host.onOwnTurnWatermark?.(this.threadId, settledWatermark);
       }
       const toolEntries = turn.toolMappings();
+      const planEntries = attemptStatus === "completed" && !finalExternalWriteConflict
+        && nativeUserStepIndex !== undefined && attemptMeta.promptHash ? turn.planEntries() : undefined;
       this.host.onTurnPersisted?.(this.threadId, {
         updatedAt: this.updatedAt,
         turnAttemptUpdate: {
@@ -685,6 +689,7 @@ export class ThreadRuntime {
           ...(nativeUserStepIndex !== undefined ? { nativeUserStepIndex } : {}),
           startedAtMs: attemptMeta.startedAtMs,
           completedAtMs,
+          ...(planEntries ? { planEntries } : {}),
           ...(attemptStatus !== "completed" && finishedTurn ? { syntheticTurn: finishedTurn } : {}),
         },
         ...(toolEntries.length > 0 ? { toolMappings: { turnId: finishedTurn?.id ?? attemptMeta.turnId, entries: toolEntries } } : {}),
@@ -844,7 +849,7 @@ export class ThreadRuntime {
       if (signal.aborted || this.currentTurn !== boundTurn || boundTurn.finished || boundTurn.explicitlyInterrupted) {
         return { outcome: { outcome: "cancelled" } };
       }
-      boundTurn.registerKnownChildren(roster.members);
+      boundTurn.registerKnownChildren(roster.members, "refresh");
       childCall = parseAgyChildToolCallId(approvalId, boundTurn.knownSwarmChildIds(), this.threadId);
     }
     const requestKey = `${approvalId || "approval"}:${++this.approvalRequestSeq}`;
@@ -1177,7 +1182,7 @@ export class ThreadRuntime {
     while (!signal.aborted && !turn.explicitlyInterrupted && !this.externalWriteConflict && !turn.finished) {
       const roster = await this.readRoster();
       if (turn.finished || signal.aborted || turn.explicitlyInterrupted || this.externalWriteConflict) return;
-      turn.registerKnownChildren(roster.members);
+      turn.registerKnownChildren(roster.members, "refresh");
       if (!turn.hasBackgroundWork()) return;
       if (client.isClosed) {
         turn.endTracking("processExit");

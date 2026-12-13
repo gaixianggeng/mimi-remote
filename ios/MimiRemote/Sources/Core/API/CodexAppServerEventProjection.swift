@@ -52,6 +52,7 @@ extension CodexAppServerSessionRuntime {
         guard let sessionID else {
             return
         }
+        publishMemberActivity(event, sessionID: sessionID)
         if let mailboxes = eventMailboxesBySessionID[sessionID], !mailboxes.isEmpty {
             var hasDeferredStateReplay = false
             for (token, mailbox) in mailboxes {
@@ -979,7 +980,9 @@ extension CodexAppServerSessionRuntime {
         isSubagent: Bool?
     ) -> SessionContextSnapshot {
         let threadID = thread["id"]?.stringValue ?? sessionID
-        return SessionContextSnapshot(
+        var changes: [TurnProgressUpdate] = []
+        let members = contextSubagents(from: thread, status: status, changes: &changes)
+        var snapshot = SessionContextSnapshot(
             sessionID: sessionID,
             threadID: threadID,
             createdAt: createdAt,
@@ -998,9 +1001,11 @@ extension CodexAppServerSessionRuntime {
             goal: goal,
             tasks: contextTasks(from: thread),
             sources: contextSources(from: thread, project: project),
-            subagents: contextSubagents(from: thread, status: status),
+            subagents: members,
             updatedAt: Date()
         )
+        snapshot.progressChanges = changes
+        return snapshot
     }
 
     func projectFor(cwd: String, projects: [AgentProject]) -> AgentProject? {
@@ -1406,6 +1411,13 @@ extension CodexAppServerSessionRuntime {
         from thread: [String: CodexAppServerJSONValue],
         status: String
     ) -> [SessionContextSubagent] {
+        var changes: [TurnProgressUpdate] = []
+        return contextSubagents(from: thread, status: status, changes: &changes)
+    }
+
+    private func contextSubagents(
+        from thread: [String: CodexAppServerJSONValue], status: String, changes: inout [TurnProgressUpdate]
+    ) -> [SessionContextSubagent] {
         guard let id = CodexSubagentItemProjection.validID(thread["id"]?.stringValue) else { return [] }
         var result: [SessionContextSubagent] = []
         let spawn = CodexSubagentItemProjection.spawnSource(thread)
@@ -1421,8 +1433,36 @@ extension CodexAppServerSessionRuntime {
             ))
         }
         let turns = thread["turns"]?.arrayValue ?? []
-        let items = turns.lazy.flatMap { $0.objectValue?["items"]?.arrayValue ?? [] }.compactMap(\.objectValue)
-        result += historyMembers(items, parent: id)
+        var indices: [SessionID: Int] = [:]
+        for (index, turn) in turns.enumerated() {
+            guard let raw = turn.objectValue else { continue }
+            let items = raw["items"]?.arrayValue ?? []
+            let progress = runtimeProvider == "claude" ? raw["claudeProgress"]?.objectValue : nil
+            guard !items.isEmpty || progress != nil else { continue }
+            var rows = historyMembers(items.lazy.compactMap(\.objectValue), parent: id)
+            if let progress {
+                let snapshots = ClaudeProgressProjection.members(progress, parent: id, history: true)
+                let seen = Set(snapshots.map(\.id))
+                rows = snapshots + rows.filter { !seen.contains($0.id) }
+            }
+            let plan = progress.flatMap(ClaudeProgressProjection.plan)
+                ?? agyHistoryPlan(items.lazy.compactMap(\.objectValue))
+            guard !rows.isEmpty || plan != nil else { continue }
+            for position in rows.indices {
+                rows[position].historyPosition = MemberHistoryPosition(page: 0, turn: index, offset: 0)
+                var member = rows[position]
+                if let prior = indices[member.id] {
+                    member.supplement(from: result[prior])
+                    result[prior] = member
+                } else {
+                    indices[member.id] = result.count
+                    result.append(member)
+                }
+            }
+            if let turnID = raw["id"]?.stringValue {
+                changes.append(TurnProgressUpdate(turnID: turnID, plan: plan, members: rows, isHistory: true))
+            }
+        }
         return result
     }
 
@@ -1504,6 +1544,7 @@ extension CodexAppServerSessionRuntime {
                 status: status
             )
         case "collabAgentToolCall":
+            guard !ClaudeProgressProjection.hasMember(in: item) else { return nil }
             let title = nonEmpty(item["agentNickname"]?.stringValue, item["nickname"]?.stringValue, item["tool"]?.stringValue, L10n.text("ui.sub_agent")) ?? L10n.text("ui.sub_agent")
             let subtitle = nonEmpty(item["agentRole"]?.stringValue, item["role"]?.stringValue)
             return SessionContextTask(id: id, kind: "subagent", title: title, subtitle: subtitle, status: status)

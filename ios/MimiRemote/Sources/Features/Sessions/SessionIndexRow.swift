@@ -565,6 +565,7 @@ struct SessionIndexRow: View {
     var calendar: Calendar? = nil
     var locale: Locale? = nil
     var timeZone: TimeZone? = nil
+    var memberSlot: MemberActivitySlot? = nil
 
     static func metadataDirectoryText(for session: AgentSession) -> String {
         // 同一项目可能同时存在多个 worktree；优先展示真实工作目录，
@@ -667,6 +668,7 @@ struct SessionIndexRow: View {
 
             VStack(alignment: .leading, spacing: density.contentSpacing) {
                 titleBlock(tokens: tokens)
+                if let memberSlot { MemberActivityLabel(slot: memberSlot) }
                 if isSessionLibrary {
                     sessionLibraryPreviewLine(librarySupportingText, tokens: tokens)
                 } else {

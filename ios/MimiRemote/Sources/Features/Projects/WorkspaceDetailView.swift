@@ -120,6 +120,7 @@ final class WorkspaceDetailGroupingCache {
     private struct Entry {
         let sessions: [AgentSession]
         let sessionsBaseAddress: UnsafeRawPointer?
+        let members: MemberActivityGroups
         let pinnedSessionIDs: Set<SessionID>
         let unreadHistorySessionIDs: Set<SessionID>
         let attentionTimeBucket: WorkspaceDetailTimeBucket
@@ -162,7 +163,8 @@ final class WorkspaceDetailGroupingCache {
         attentionNow: Date,
         boundaryNow: Date,
         calendar: Calendar,
-        timeZone: TimeZone
+        timeZone: TimeZone,
+        members: MemberActivityGroups = .init()
     ) -> WorkspaceDetailGroupingSnapshot {
         let attentionBucket = WorkspaceDetailTimeBucket(
             date: attentionNow,
@@ -178,6 +180,7 @@ final class WorkspaceDetailGroupingCache {
 
         if let entry = cachedEntry,
            entry.attentionTimeBucket == attentionBucket,
+           entry.members == members,
            entry.boundaryTimeBucket == boundaryBucket,
            entry.attentionValidityWindow.contains(attentionNow),
            entry.boundaryValidityWindow.contains(boundaryNow),
@@ -195,7 +198,7 @@ final class WorkspaceDetailGroupingCache {
 
         missCount &+= 1
         let grouped = Dictionary(grouping: recentSessions) { session in
-            WorkspaceSessionGroup.of(session, now: attentionNow)
+            WorkspaceSessionGroup.of(session, now: attentionNow, members: members)
         }
         let sections = SessionHierarchy.sectionedFamilies(
             WorkspaceSessionGroup.orderedPopulatedGroups(from: Set(grouped.keys))
@@ -207,7 +210,7 @@ final class WorkspaceDetailGroupingCache {
             let group = section.key
             sectionCountsByGroup[group] = section.families
                 .flatMap(\.members)
-                .filter { WorkspaceSessionGroup.of($0, now: attentionNow) == group }
+                .filter { WorkspaceSessionGroup.of($0, now: attentionNow, members: members) == group }
                 .count
         }
         let identityFallback = SessionListPresentation.workspaceIdentityFallback(among: recentSessions)
@@ -244,6 +247,7 @@ final class WorkspaceDetailGroupingCache {
         cachedEntry = Entry(
             sessions: retainedSessions,
             sessionsBaseAddress: Self.bufferAddress(of: retainedSessions),
+            members: members,
             pinnedSessionIDs: pinnedSessionIDs,
             unreadHistorySessionIDs: unreadHistorySessionIDs,
             attentionTimeBucket: attentionBucket,
@@ -433,7 +437,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             attentionNow: now,
             boundaryNow: currentDate(),
             calendar: calendar,
-            timeZone: timeZone
+            timeZone: timeZone,
+            members: sessionStore.appStore.memberIndex.groups
         )
         let sections = grouping.sections
         WorkspaceSwipeSignpost.endDetailGrouping(groupToken, sections: sections.count)
@@ -723,7 +728,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     currentDate: currentDate,
                     calendar: calendar,
                     locale: locale,
-                    timeZone: timeZone
+                    timeZone: timeZone,
+                    memberSlot: sessionStore.appStore.memberIndex.presentationSlot(for: session)
                 )
                 .contentShape(Rectangle())
             }

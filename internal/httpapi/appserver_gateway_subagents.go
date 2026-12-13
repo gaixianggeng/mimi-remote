@@ -106,6 +106,11 @@ func (p *appServerGatewayPolicy) allowRelatedThreadsFromNotification(method stri
 }
 
 func relatedThreadsForParent(ids []string, parentID string, runtimeID string, cwd string, scopeID string) []appServerGatewayAllowedThread {
+	// Claude receiver IDs are adapter-local tool invocation handles.
+	// Reading a Claude thread always requires its own authorization.
+	if normalizeAppServerRuntimeID(runtimeID) == appServerRuntimeClaudeID {
+		return nil
+	}
 	seen := map[string]struct{}{}
 	out := make([]appServerGatewayAllowedThread, 0, len(ids))
 	for _, rawID := range ids {

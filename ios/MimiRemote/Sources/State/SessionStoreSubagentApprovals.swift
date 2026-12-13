@@ -109,9 +109,63 @@ extension SessionStore {
 extension SessionStore {
     // A roster describes work, not authorization to read an independent
     // session. An unknown member ID must never fall through to another provider.
-    func usesLocalMemberDetails(_ relation: SessionContextSubagent, parent: SessionID) -> Bool {
-        guard let session = selectedSession, session.id == parent else { return true }
+    func relatedParent(
+        _ relation: SessionContextSubagent, parent: SessionID, ancestors: [SessionID]
+    ) -> AgentSession? {
+        guard let root = selectedSession, root.id == (ancestors.first ?? parent),
+              let runtime = SessionRuntimePresentation.listPresentation(for: root)?.kind else { return nil }
+        var session = root
+        var seen: Set<String> = [root.id]
+        if let resume = root.resumeID?.trimmedNonEmpty { seen.insert(resume) }
+        for id in (ancestors + [parent]).dropFirst() {
+            guard let child = sessionsByID[id], seen.insert(id).inserted,
+                  child.parentThreadID == session.id || (session.resumeID != nil && child.parentThreadID == session.resumeID),
+                  SessionRuntimePresentation.listPresentation(for: child)?.kind == runtime,
+                  sameRelatedWorkspace(child, session),
+                  let edge = contextStore.context(for: session.id)?.subagents.first(where: { $0.id == id }),
+                  edge.parentThreadID == session.id || (session.resumeID != nil && edge.parentThreadID == session.resumeID)
+            else { return nil }
+            if let resume = child.resumeID?.trimmedNonEmpty, resume != id, !seen.insert(resume).inserted { return nil }
+            session = child
+        }
+        guard !seen.contains(relation.id), CodexSubagentItemProjection.validID(relation.id) != nil,
+              relation.parentThreadID == session.id || (session.resumeID != nil && relation.parentThreadID == session.resumeID)
+                || (ancestors.isEmpty && relation.parentThreadID == nil) else { return nil }
+        if !ancestors.isEmpty {
+            guard let edge = contextStore.context(for: parent)?.subagents.first(where: { $0.id == relation.id }),
+                  edge.parentThreadID == relation.parentThreadID else { return nil }
+        }
+        if let child = sessionsByID[relation.id], !relation.harnessMember && relation.claude == nil {
+            guard validRelatedChild(child, of: session, ancestors: ancestors, seen: seen) else { return nil }
+        }
+        return session
+    }
+
+    private func validRelatedChild(
+        _ child: AgentSession, of parent: AgentSession, ancestors: [SessionID], seen: Set<SessionID>
+    ) -> Bool {
+        guard SessionRuntimePresentation.listPresentation(for: child)?.kind == SessionRuntimePresentation(session: parent).kind,
+              child.runtimeProvider == nil || parent.runtimeProvider == nil || child.runtimeProvider == parent.runtimeProvider,
+              child.parentThreadID == parent.id || (parent.resumeID != nil && child.parentThreadID == parent.resumeID)
+                || (ancestors.isEmpty && child.parentThreadID == nil),
+              !seen.contains(child.resumeID ?? child.id) else { return false }
+        return ancestors.isEmpty || sameRelatedWorkspace(child, parent)
+    }
+
+    private func sameRelatedWorkspace(_ child: AgentSession, _ parent: AgentSession) -> Bool {
+        guard !child.dir.isEmpty, !parent.dir.isEmpty else { return false }
+        if child.dir == parent.dir { return true }
+        guard let workspace = workspaceForPath(parent.dir), let next = workspaceForPath(child.dir) else { return false }
+        return workspace.id == next.id
+    }
+
+    func usesLocalMemberDetails(
+        _ relation: SessionContextSubagent, parent: SessionID, ancestors: [SessionID] = []
+    ) -> Bool {
+        guard contextStore.ownsDisplayedTurn(relation, parent: parent),
+              let session = relatedParent(relation, parent: parent, ancestors: ancestors) else { return true }
         let provider = SessionRuntimePresentation(session: session).kind
+        if provider == .claude || provider == .deepSeek || relation.harnessMember { return true }
         let child = sessionsByID[relation.id]
         if let child, SessionRuntimePresentation(session: child).kind != provider { return true }
         if relation.swarm != nil || provider == .antigravity {
@@ -123,11 +177,12 @@ extension SessionStore {
 
     func prepareRelatedSession(
         _ relation: SessionContextSubagent,
-        parentSessionID: SessionID
+        parentSessionID: SessionID,
+        ancestors: [SessionID] = []
     ) async -> AgentSession? {
         let hostScope = appStore.activeHostScope
-        guard let parent = selectedSession, parent.id == parentSessionID,
-              !usesLocalMemberDetails(relation, parent: parentSessionID),
+        guard let parent = relatedParent(relation, parent: parentSessionID, ancestors: ancestors),
+              !usesLocalMemberDetails(relation, parent: parentSessionID, ancestors: ancestors),
               !Task.isCancelled, CodexSubagentItemProjection.validID(relation.id) != nil,
               relation.id != parent.id, relation.id != parent.resumeID,
               relation.parentThreadID == nil || relation.parentThreadID == parent.id || relation.parentThreadID == parent.resumeID
@@ -135,27 +190,38 @@ extension SessionStore {
         stopRelatedSessionObservation()
         relatedSessionSocketID = relation.id
         let generation = relatedSessionSocketGeneration
+        defer {
+            if relatedSessionSocketGeneration == generation, relatedSessionSocket == nil {
+                stopRelatedSessionObservation(sessionID: relation.id)
+            }
+        }
         func isCurrent() -> Bool {
-            !Task.isCancelled && appStore.activeHostScope == hostScope && selectedSessionID == parentSessionID
+            !Task.isCancelled && appStore.activeHostScope == hostScope
+                && !usesLocalMemberDetails(relation, parent: parentSessionID, ancestors: ancestors)
                 && relatedSessionSocketID == relation.id && relatedSessionSocketGeneration == generation
         }
 
         // gateway 重启后连接级 receiver 授权会丢失。先刷新父历史，现代
         // thread/turns/list 与旧版 thread/read 都会重新登记 receiverThreadIds。
-        _ = await loadHistory(for: parent, quiet: true, force: true)
-        guard isCurrent(), !usesLocalMemberDetails(relation, parent: parentSessionID) else { return nil }
+        if ancestors.isEmpty {
+            _ = await loadHistory(for: parent, quiet: true, force: true)
+        }
+        guard isCurrent() else { return nil }
 
         do {
-            let response = try await clientFactory().session(
+            let client = try clientFactory()
+            if let route = client.rememberedRuntimeRoute(forSessionID: relation.id),
+               Self.normalizedRuntimeProvider(route) != SessionRuntimePresentation(session: parent).kind.rawValue { return nil }
+            let response = try await client.session(
                 id: relation.id,
                 afterSeq: replayWatermark(for: relation.id)
             )
             guard isCurrent() else { return nil }
             var child = response.session
+            let path = ancestors + [parent.id]
+            let seen = Set(path + path.compactMap { sessionsByID[$0]?.resumeID?.trimmedNonEmpty })
             guard child.id == relation.id,
-                  child.parentThreadID == nil || child.parentThreadID == parent.id || child.parentThreadID == parent.resumeID,
-                  child.runtimeProvider == nil || parent.runtimeProvider == nil || child.runtimeProvider == parent.runtimeProvider
-            else { return nil }
+                  validRelatedChild(child, of: parent, ancestors: ancestors, seen: seen) else { return nil }
             if projectsByID[child.projectID] == nil,
                sidebarProjectsByID[child.projectID] == nil {
                 child = session(child, in: workspaceForSession(parent))
@@ -166,7 +232,7 @@ extension SessionStore {
             child.agentRole = child.agentRole ?? relation.role
             // 父事件与 child read 任一来源明确只读时都取更严格值；两边都明确
             // 可写才允许普通会话控制链路重新开放写入，未知则 fail-closed。
-            child.canAcceptDirectInput = child.canAcceptDirectInput == true
+            child.canAcceptDirectInput = ancestors.isEmpty && child.canAcceptDirectInput == true
                 && relation.canAcceptDirectInput == true
             upsert(child)
             guard await loadHistory(for: child, quiet: true, force: true), isCurrent() else { return nil }
@@ -227,6 +293,7 @@ extension SessionStore {
         socket.onControlFailure = { _ in }
         relatedSessionSocket = socket
         relatedSessionSocketID = session.id
+        resumeHistoryItemEnrichmentIfNeeded(sessionID: session.id)
         socket.connect(
             sessionID: session.id,
             replayBufferedEvents: false,
@@ -240,6 +307,9 @@ extension SessionStore {
             return
         }
         relatedSessionSocketGeneration &+= 1
+        if let leaf = relatedSessionSocketID, leaf != selectedSessionID {
+            pauseHistoryItemEnrichment(sessionID: leaf)
+        }
         relatedSessionSocketID = nil
         let socket = relatedSessionSocket
         relatedSessionSocket = nil

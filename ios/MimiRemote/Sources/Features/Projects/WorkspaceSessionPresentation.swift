@@ -284,14 +284,16 @@ enum WorkspaceSessionGroup: String, CaseIterable {
         }
     }
 
-    static func of(_ session: AgentSession, now: Date = Date()) -> WorkspaceSessionGroup {
+    static func of(
+        _ session: AgentSession, now: Date = Date(), members: MemberActivityGroups = .init()
+    ) -> WorkspaceSessionGroup {
         let state = session.activityState
         // 「待你处理」与侧栏同一判定（SessionAttentionPolicy）：等待你的会话，加上
         // 12 小时内失败的会话；草稿与进行中同组。
-        if SessionAttentionPolicy.needsAttention(session, now: now) {
+        if SessionAttentionPolicy.needsAttention(session, now: now, members: members) {
             return .needsAttention
         }
-        if state.isRunning || state == .draft {
+        if state.isRunning || state == .draft || members[session] == .working {
             return .running
         }
         return .recent

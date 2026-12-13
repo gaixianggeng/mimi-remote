@@ -118,7 +118,7 @@ struct CodexAppServerResolvedServerRequests {
     var approvalSessionIDs: [SessionID] = []
     var userInputSessionIDs: [SessionID] = []
     var approvalRequests: [CodexAppServerServerRequest] = []
-    var userInputRequests: [CodexAppServerServerRequest] = []
+    var userInputRequests: [(request: CodexAppServerServerRequest, localID: String)] = []
 }
 
 struct CodexMimiTaskCallIdentity: Hashable {
@@ -266,11 +266,13 @@ actor CodexAppServerSessionRuntime {
     // 列表级实时更新（#683）：没有邮箱的会话收到权威快照（状态、持有方、标题）时交给它，
     // 而不是只缓冲到被选中。由 AppServerRuntimeBundle 在建连时挂上，指向 SessionStore。
     var sessionIndexObserver: (@Sendable (AgentSession) -> Void)?
+    var memberIndexObserver: (@Sendable (MemberIndexUpdate) -> Void)?
     var subagentParentByID: [SessionID: SessionID] = [:]
-    var approvalTicketOrder: UInt64 = 0
+    var interactionOrder: UInt64 = 0
     var activeApprovalTickets: [CodexPendingRequestKey: SubagentApproval] = [:]
     var pendingApprovalRequestsByID: [CodexPendingRequestKey: CodexAppServerServerRequest] = [:]
     var pendingUserInputRequestsByID: [CodexPendingRequestKey: CodexAppServerServerRequest] = [:]
+    var inputPresentations: [CodexPendingRequestKey: (id: String, order: UInt64)] = [:]
     // notification 与 reverse server request 由两条 pump 投递。resolved/terminal 可能先落到 actor，
     // 因此保留有界 tombstone，拒绝随后迟到的旧请求，避免重新生成孤儿待输入状态。
     var resolvedServerRequestTombstonesByKey: [CodexPendingRequestKey: Date] = [:]
@@ -482,10 +484,6 @@ actor CodexAppServerSessionRuntime {
                 await self.shutdownForHostSwitch()
             }
         }
-    }
-
-    func setSessionIndexObserver(_ observer: (@Sendable (AgentSession) -> Void)?) {
-        sessionIndexObserver = observer
     }
 
     /// 主机切换结束或候选验证失败时显式释放连接和 pump。
@@ -1694,9 +1692,7 @@ actor CodexAppServerSessionRuntime {
             snapshotReadAt: Date()
         )
         let itemIDs = Set(items.compactMap { item -> AgentItemID? in
-            guard let itemID = item["id"]?.stringValue, !itemID.isEmpty else {
-                return nil
-            }
+            guard let itemID = item["id"]?.stringValue, !itemID.isEmpty else { return nil }
             return itemID
         })
         if let upstreamNextCursor, upstreamNextCursor == continuation.cursor {
@@ -1706,6 +1702,7 @@ actor CodexAppServerSessionRuntime {
         }
         return HistoryTurnItemsPage(
             subagents: historyMembers(items, parent: sessionID),
+            plan: agyHistoryPlan(items),
             messages: messages,
             itemIDs: itemIDs,
             continuation: upstreamNextCursor.map {
@@ -4032,7 +4029,7 @@ actor CodexAppServerSessionRuntime {
     }
 
     func handle(_ notification: CodexAppServerNotification) {
-        if notification.method == "_mimi/turn/promptSuggestion" {
+        if notification.method == "_mimi/turn/promptSuggestion" || notification.method == "thread/claudeProgress/updated" {
             // Mimi 的 Claude 扩展，不作为 Codex 原生能力，也不改变已完成回合的活动状态。
             if runtimeProvider == "claude", let event = projector.project(notification) { emit(event) }
             return
@@ -4111,7 +4108,7 @@ actor CodexAppServerSessionRuntime {
         if notification.method == "serverRequest/resolved" {
             // resolved 通知本身不区分 approval 和 requestUserInput/MCP form。必须根据本地挂起表
             // 投影对应的 resolved 事件，否则 MCP 表单已回答后补充信息卡仍会留在 UI。
-            for request in resolved.approvalRequests where swarmApprovalSource(request) == nil {
+            for request in resolved.approvalRequests where memberApprovalSource(request) == nil {
                 if let sessionID = approvalSessionID(for: request) {
                     let didResolve = emitApprovalResolved(
                         sessionID: sessionID,
@@ -4128,12 +4125,12 @@ actor CodexAppServerSessionRuntime {
                     }
                 }
             }
-            for request in resolved.userInputRequests {
+            for (request, localID) in resolved.userInputRequests {
                 if let sessionID = approvalSessionID(for: request) {
                     let didResolve = emitUserInputResolved(
                         sessionID: sessionID,
                         skipped: false,
-                        resolvedRequestID: userInputRequestID(for: request),
+                        resolvedRequestID: localID,
                         preservingStatus: interactionPreservesBaseStatus(request)
                     )
                     if didResolve,
@@ -4172,7 +4169,7 @@ actor CodexAppServerSessionRuntime {
             deprecationDiagnosticSink(diagnostic)
             return
         }
-        guard var event = projector.project(notification) else {
+        guard var event = projector.project(notification, runtimeProvider: runtimeProvider) else {
             for sessionID in resolved.approvalSessionIDs {
                 emitApprovalResolved(sessionID: sessionID)
             }
@@ -4252,7 +4249,7 @@ actor CodexAppServerSessionRuntime {
         }
         if isUserInputServerRequest(request) {
             guard let event = projector.project(request) else { return }
-            rememberPendingUserInputRequest(request)
+            guard rememberPendingUserInputRequest(request) else { return }
             emitPendingInteraction(event, request: request)
             return
         }
@@ -4296,7 +4293,7 @@ actor CodexAppServerSessionRuntime {
             }
             if isUserInputServerRequest(request) {
                 guard let event = projector.project(request) else { continue }
-                rememberPendingUserInputRequest(request)
+                guard rememberPendingUserInputRequest(request) else { continue }
                 emitPendingInteraction(event, request: request)
                 continue
             }

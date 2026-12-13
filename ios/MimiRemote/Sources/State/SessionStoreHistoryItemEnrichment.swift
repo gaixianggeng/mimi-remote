@@ -45,9 +45,20 @@ struct HistoryItemEnrichmentState {
 
 @MainActor
 extension SessionStore {
+    func ingestMemberHistory(_ context: SessionContextSnapshot?, sessionID: SessionID, earlier: Bool) {
+        let page = contextStore.prepareHistory(context, parent: sessionID, earlier: earlier)
+        ingestHistoryContext(page, fallbackSessionID: sessionID)
+        if !earlier, let page {
+            if let session = sessionsByID[sessionID],
+               page.subagents.contains(where: { $0.parentThreadID == sessionID }) {
+                appStore.memberIndex.didRefreshMembers(in: session)
+            }
+            refreshHarnessMembers(for: page, fallbackSessionID: sessionID)
+        }
+    }
+
     func replaceHistoryItemEnrichment(page: HistoryMessagesPage, sessionID: SessionID) {
         cancelHistoryItemEnrichment(sessionID: sessionID)
-        contextStore.resetMemberHistory(parent: sessionID)
         appendHistoryItemEnrichment(page: page, sessionID: sessionID)
     }
 
@@ -57,7 +68,7 @@ extension SessionStore {
         }
         if var state = historyItemEnrichmentBySessionID[sessionID],
            state.hostScope == appStore.activeHostScope {
-            let historyPageOrdinal = state.oldestHistoryPageOrdinal - 1
+            let historyPageOrdinal = min(state.oldestHistoryPageOrdinal - 1, contextStore.historyOrdinal(sessionID))
             let work = Self.historyItemEnrichmentWork(
                 page: page,
                 historyPageOrdinal: historyPageOrdinal
@@ -77,14 +88,15 @@ extension SessionStore {
             return
         }
 
-        let work = Self.historyItemEnrichmentWork(page: page, historyPageOrdinal: 0)
+        let ordinal = contextStore.historyOrdinal(sessionID)
+        let work = Self.historyItemEnrichmentWork(page: page, historyPageOrdinal: ordinal)
         historyItemEnrichmentBySessionID[sessionID] = HistoryItemEnrichmentState(
             token: UUID(),
             hostScope: appStore.activeHostScope,
             pending: work,
             inFlight: nil,
             queuedPageKeys: Set(work.map(\.pageKey)),
-            oldestHistoryPageOrdinal: 0,
+            oldestHistoryPageOrdinal: ordinal,
             task: nil
         )
         startHistoryItemEnrichment(sessionID: sessionID)
@@ -111,7 +123,7 @@ extension SessionStore {
     }
 
     private func startHistoryItemEnrichment(sessionID: SessionID) {
-        guard selectedSessionID == sessionID,
+        guard selectedSessionID == sessionID || (relatedSessionSocketID == sessionID && relatedSessionSocket != nil),
               var state = historyItemEnrichmentBySessionID[sessionID],
               state.hostScope == appStore.activeHostScope,
               state.task == nil,
@@ -226,7 +238,7 @@ extension SessionStore {
             historyItemEnrichmentBySessionID[sessionID] = state
             return
         }
-        if !page.subagents.isEmpty, state.hostScope == appStore.activeHostScope {
+        if !page.subagents.isEmpty || page.plan != nil, state.hostScope == appStore.activeHostScope {
             let position = MemberHistoryPosition(
                 page: work.historyPageOrdinal, turn: work.continuation.turnIndex, offset: work.continuation.itemOffset
             )
@@ -235,10 +247,12 @@ extension SessionStore {
                 members[index].historyPosition = position
                 members[index].isHistory = true
             }
-            contextStore.upsert(
-                SessionContextSnapshot(sessionID: sessionID, threadID: sessionID, subagents: members),
-                fallbackSessionID: sessionID
-            )
+            var delta = SessionContextSnapshot(sessionID: sessionID, threadID: sessionID, subagents: members)
+            delta.progressChanges = [
+                TurnProgressUpdate(turnID: work.continuation.turnID, plan: page.plan, members: members,
+                                   isHistory: true, isSupplementalPlan: true)
+            ]
+            contextStore.upsert(delta, fallbackSessionID: sessionID)
         }
         let turnID = work.continuation.turnID
         state.loadedItemIDsByTurnID[turnID, default: []].formUnion(page.itemIDs)

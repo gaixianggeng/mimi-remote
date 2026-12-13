@@ -56,6 +56,12 @@ enum HarnessPresentationProjector {
         assistantMessageID: MessageID? = nil
     ) -> [AgentEvent] {
         guard let type = event.type else { return [] }
+        if let fact = HarnessProgressFact.event(event, parent: sessionID, turn: turnIdentity(from: event)) {
+            var context = SessionContextSnapshot(sessionID: sessionID)
+            context.harnessFacts = [fact]
+            return [.sessionContext(context, metadata(event, sessionID: sessionID))]
+        }
+        if event.isMemberMessage { return [] }
         switch type {
         case HarnessWireEventType.turnStart:
             return [.turnStarted(metadata(event, sessionID: sessionID))]
@@ -126,6 +132,7 @@ enum HarnessPresentationProjector {
             AgentMessage(
                 id: entry.id,
                 sessionID: sessionID,
+                turnID: turnIdentity(from: event),
                 itemID: entry.id,
                 role: .system,
                 kind: .commandSummary,
@@ -254,6 +261,7 @@ enum HarnessPresentationProjector {
                     AgentMessage(
                         id: resolvedMessageID,
                         sessionID: sessionID,
+                        turnID: attempt.turn.map { "h-turn-\($0)" },
                         itemID: attempt.attemptID,
                         role: .assistant,
                         content: text,
@@ -326,6 +334,7 @@ enum HarnessPresentationProjector {
                 // 契约 D4：durable user/message.source.rpcId 就是提交的 requestId。
                 // 把它带出来，上层才能把乐观记录与真实回显对上。
                 clientMessageID: sourceRPCID(from: event),
+                turnID: turnIdentity(from: event),
                 role: .user,
                 content: text,
                 seq: event.seq.map(EventSequence.init),
@@ -350,6 +359,7 @@ enum HarnessPresentationProjector {
             AgentMessage(
                 id: id,
                 sessionID: sessionID,
+                turnID: turnIdentity(from: event),
                 role: .assistant,
                 content: text,
                 seq: event.seq.map(EventSequence.init),
@@ -486,7 +496,7 @@ enum HarnessPresentationProjector {
     /// 前缀与 `HarnessSessionWebSocketClient.currentKnownTurnID()` 保持一致，
     /// 确保"UI 认为的活动轮次"与"停止校验用的轮次"是同一个值。
     static func turnIdentity(from event: HarnessDurableEvent) -> TurnID? {
-        guard let turn = event.data?["turn"]?.intValue else { return nil }
+        guard let turn = HarnessProgressFact.number(event.data?["turn"]) else { return nil }
         return "h-turn-\(turn)"
     }
 

@@ -88,7 +88,6 @@ struct ComposerView: View {
     @State var editingQueuedTurn: QueuedTurnEditorDraft?
     @State var showsQueuedTurnManager = false
     @State var isSelectingVoiceDraftText = false
-    @Environment(\.composerClipboardImageMetadata) var clipboardImageMetadata
     @State var clipboardImageState = ComposerClipboardImageState()
     /// 上一次提交的宽度档位，只用于迟滞判断（#835）。
     @State var composerLayoutBaseTier: ComposerLayoutTier?
@@ -224,7 +223,6 @@ struct ComposerView: View {
             voiceNoticeMessage
             attachmentErrorNotice
             contextWindowNoticeBox()
-            clipboardImageNotice
             FileUploadJobsStrip(store: sessionStore.fileUploadStore, scope: activeComposerDraftScope)
                 .environmentObject(themeStore)
             attachmentStrip
@@ -271,12 +269,13 @@ struct ComposerView: View {
             PendingUserInputSheet(
                 presentation: presentation,
                 isSubmitting: sessionStore.isUserInputResponsePending(presentation.request),
-                draft: pendingUserInputDraftBinding,
+                draft: pendingUserInputDraftBinding(for: presentation.request),
                 onSubmit: { answers in
                     sessionStore.respondToUserInput(presentation.request, answers: answers)
                 }
             )
             .environmentObject(themeStore)
+            .environmentObject(sessionStore.contextStore)
         }
         .sheet(item: $editingQueuedTurn) { draft in
             QueuedTurnEditorSheet(draft: draft) { payload in
@@ -363,7 +362,6 @@ struct ComposerView: View {
     /// 草稿作用域、宽度档位、设置项与待答输入的变化。
     func composerScopeObservers(_ content: AnyView) -> some View {
         content
-        .onReceive(Self.clipboardRefreshPublisher) { _ in refreshClipboardImageAvailability() }
         .onReceive(NotificationCenter.default.publisher(for: .agentQuestionInputFocusDidChange)) { notification in
             if let focused = notification.userInfo?["isFocused"] as? Bool {
                 isExternalQuestionFieldEditing = focused
@@ -374,7 +372,6 @@ struct ComposerView: View {
                 isExternalQuestionFieldEditing = false
             }
         }
-        .onChange(of: activeComposerDraftScope, initial: true) { _, _ in refreshClipboardImageAvailability() }
         .onChange(of: availableWidth, initial: true) { _, width in
             guard let width else { return }
             composerLayoutBaseTier = ComposerLayoutTier.baseTier(width: width, previous: composerLayoutBaseTier)
@@ -411,6 +408,12 @@ struct ComposerView: View {
         }
         .onChange(of: pendingUserInputSelectionIdentity) { previous, current in
             synchronizePendingUserInputPresentation(previous: previous, current: current)
+        }
+        .onReceive(sessionStore.memberQuestionPresentations) { id in
+            guard isPhoneDetailActive, !sessionStore.isSelectedSessionObserving,
+                  let request = sessionStore.selectedSession?.pendingUserInput,
+                  request.sourceMemberID != nil, PendingUserInputPresentation.id(for: request) == id else { return }
+            presentPendingUserInputSheet(request)
         }
     }
 

@@ -71,6 +71,14 @@ final class SwarmMemberPresentationTests: XCTestCase {
         restart.supplement(from: finished)
         XCTAssertEqual(SubagentStatusPresentation.productStatus(for: restart), .dispatched)
         XCTAssertNil(restart.swarm?.result)
+        var same = try member("running", dispatch: "start-2")
+        same.isHistory = true
+        same.supplement(from: restart)
+        XCTAssertEqual(same.priorExecutions.map(\.detail), ["report"])
+        var old = try member("running")
+        old.supplement(from: same)
+        XCTAssertEqual(old.swarm?.dispatchID, "start-2")
+        XCTAssertEqual(old.priorExecutions.map(\.status), [.completed])
     }
 
     @MainActor
@@ -123,9 +131,18 @@ final class SwarmMemberPresentationTests: XCTestCase {
 
 extension ConversationDataFlowTests {
     func testSwarmApprovalsKeepOriginalCoordinatorAndIndependentQueues() async throws {
+        try await exerciseMemberApprovals(provider: "agy")
+    }
+
+    func testClaudeApprovalsKeepOriginalCoordinatorAndIndependentQueues() async throws {
+        try await exerciseMemberApprovals(provider: "claude")
+    }
+
+    private func exerciseMemberApprovals(provider: String) async throws {
+        let claude = provider == "claude"
         let project = AgentProject(id: "project", name: "Project", path: "/workspace")
         let transport = FakeCodexAppServerTransport()
-        let channel = CodexAppServerChannelMetadata(
+        let channel = claude ? makeClaudeChannelMetadata(methods: ["initialize", "initialized"]) : CodexAppServerChannelMetadata(
             id: "agy", runtimeID: "agy", title: "Antigravity", provider: "google", type: "agy_acp",
             protocolName: "app_server_jsonrpc_stdio_v1",
             gatewayWSURL: "ws://127.0.0.1:7777/api/app-server/ws?runtime=agy",
@@ -133,7 +150,7 @@ extension ConversationDataFlowTests {
             methods: ["initialize", "initialized"], capabilities: ["history": true]
         )
         let runtime = CodexAppServerSessionRuntime(
-            endpoint: "http://127.0.0.1", token: "test", runtimeProvider: "agy",
+            endpoint: "http://127.0.0.1", token: "test", runtimeProvider: provider,
             transportFactory: { transport },
             configProvider: { makeDirectAppServerConfig(project: project, allowedMethods: ["initialize", "initialized"], channels: [channel]) }
         )
@@ -141,15 +158,16 @@ extension ConversationDataFlowTests {
         let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
         transportResponse(transport, id: initialize.id, result: #"{"userAgent":"fake-agy","platformFamily":"macos"}"#)
         let source = try await opening.value
+        func handle(_ name: String) -> String { claude ? "subagent-" + name : name }
         func request(_ id: CodexAppServerRequestID, _ member: String?) -> CodexAppServerServerRequest {
             var params: CodexSubagentItemProjection.Object = [
                 "threadId": .string("main"), "itemId": .string("shared"),
                 "command": .string("[Swarm @text] echo"), "availableDecisions": .array([.string("accept"), .string("decline")])
             ]
             if let member {
-                params["sourceKind"] = .string("swarm_member")
-                params["swarmMemberId"] = .string(member)
-                params["swarmMember"] = .string("@same")
+                params["sourceKind"] = .string(claude ? "claude_agent" : "swarm_member")
+                params[claude ? "claudeMemberId" : "swarmMemberId"] = .string(handle(member))
+                params[claude ? "claudeMemberNickname" : "swarmMember"] = .string("@same")
             }
             return CodexAppServerServerRequest(id: id, method: "item/commandExecution/requestApproval", params: .object(params))
         }
@@ -165,12 +183,12 @@ extension ConversationDataFlowTests {
         let replay = await runtime.pendingInteractionEvents(sessionID: "main")
         XCTAssertEqual(replay.count, 1)
         let first = try XCTUnwrap(pending[CodexPendingRequestKey(sessionID: "main", rpcID: .int(2))])
-        XCTAssertEqual(first.memberID, "a")
+        XCTAssertEqual(first.memberID, handle("a"))
         XCTAssertEqual(first.approval.owningSessionID, "main")
         XCTAssertEqual(first.approval.parentSessionID, "main")
         XCTAssertEqual(first.approval.availableDecisions, ["accept", "decline"])
         var forged = first
-        forged.sourceMemberID = "b"
+        forged.sourceMemberID = handle("b")
         do {
             try await runtime.respondToSubagentApproval(parent: "main", ticket: forged, decision: "accept")
             XCTFail("Wrong member")
@@ -182,7 +200,7 @@ extension ConversationDataFlowTests {
             "threadId": .string("main"), "requestId": .int(2)
         ])))
         let remaining = await runtime.activeApprovalTickets
-        XCTAssertEqual(remaining.values.compactMap(\.memberID).sorted(), ["a", "b"])
+        XCTAssertEqual(remaining.values.compactMap(\.memberID).sorted(), [handle("a"), handle("b")])
         let after = await runtime.pendingApproval(sessionID: "main", approvalID: "shared")
         XCTAssertEqual(after?.id, .int(1))
         await runtime.retireConnection(source)
@@ -194,16 +212,24 @@ extension ConversationDataFlowTests {
                 snapshots[row.id, default: []].append(tickets.count)
             }
         }
-        XCTAssertEqual(snapshots["a"], [1, 2, 2, 1, 0])
-        XCTAssertEqual(snapshots["b"], [1, 0])
+        XCTAssertEqual(snapshots[handle("a")], [1, 2, 2, 1, 0])
+        XCTAssertEqual(snapshots[handle("b")], [1, 0])
         let expired = await runtime.activeApprovalTickets
         XCTAssertTrue(expired.isEmpty)
     }
 
     func testSwarmMemberCannotFallThroughToAnUnrelatedRuntime() async throws {
+        try await exerciseLocalMember(provider: "agy")
+    }
+
+    func testClaudeMemberHandleCannotOpenAnIndependentSession() async throws {
+        try await exerciseLocalMember(provider: "claude")
+    }
+
+    private func exerciseLocalMember(provider: String) async throws {
         let project = makeProject(id: "project")
         let parent = makeSession(id: "main", projectID: project.id, title: "Main", status: "running",
-                                 source: "agy", runtimeProvider: "agy")
+                                 source: provider, runtimeProvider: provider)
         let client = MockSessionStoreClient(projects: [project], sessions: [parent], messagesResult: [])
         let app = makeIsolatedAppStore()
         app.token = "test-token"
@@ -211,10 +237,10 @@ extension ConversationDataFlowTests {
                                  clientFactory: { client }, webSocketFactory: { MockWebSocketClient() })
         await store.refreshAll(autoAttach: false)
         await store.selectSession(parent)
-        let relation = SessionContextSubagent(id: "member", parentThreadID: parent.id)
+        let relation = SessionContextSubagent(id: "subagent-member", parentThreadID: parent.id)
         XCTAssertTrue(store.usesLocalMemberDetails(relation, parent: parent.id))
         let result = await store.prepareRelatedSession(relation, parentSessionID: parent.id)
         XCTAssertNil(result)
-        XCTAssertFalse(client.requestedSessionIDs.contains("member"))
+        XCTAssertFalse(client.requestedSessionIDs.contains(relation.id))
     }
 }

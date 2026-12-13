@@ -38,6 +38,7 @@ export interface ManagerOptions {
   log(message: string): void;
   idleCloseMs?: number;
   startQuery?: RuntimeHost["startQuery"];
+  previousTasks?: RuntimeHost["previousTasks"];
   /** 占用登记的兜底轮询间隔（目录事件之外）。 */
   ownershipPollMs?: number;
   /** 已订阅外部持有会话的 transcript 兜底 stat 轮询间隔（毫秒）。 */
@@ -121,6 +122,7 @@ export class ThreadManager {
       publish: (threadId, method, params) => this.publish(threadId, method, params),
       request: (threadId, method, params, signal) => this.request(threadId, method, params, signal),
       claudeExecutable: options.claudeExecutable,
+      previousTasks: options.previousTasks,
       ...(options.promptSuggestionsSupported ? { promptSuggestionsSupported: options.promptSuggestionsSupported } : {}),
       log: options.log,
       ownPids: this.ownPids,
