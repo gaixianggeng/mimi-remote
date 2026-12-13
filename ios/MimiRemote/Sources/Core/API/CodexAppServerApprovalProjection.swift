@@ -19,15 +19,32 @@ extension CodexAppServerSessionRuntime {
             }
             return projector.project(request)
         }
-        var seenUserInputRequestIDs: Set<CodexAppServerRequestID> = []
-        let userInputEvents = pendingUserInputRequestsByID.values.compactMap { request -> AgentEvent? in
-            guard approvalSessionID(for: request) == sessionID,
-                  seenUserInputRequestIDs.insert(request.id).inserted else {
-                return nil
-            }
-            return projector.project(request)
+        let userInputEvents = orderedInputs(for: sessionID).compactMap { request -> AgentEvent? in
+            guard let event = projector.project(request) else { return nil }
+            return attributingMemberInput(event, request: request)
         }
         return approvalEvents + userInputEvents
+    }
+
+    // A coordinator exposes one form at a time. Re-attachment must finish
+    // on the same form as live delivery, regardless of dictionary iteration.
+    private func orderedInputs(for session: SessionID) -> [CodexAppServerServerRequest] {
+        inputPresentations.filter { $0.key.sessionID == session }
+            .sorted { $0.value.order < $1.value.order }
+            .compactMap { pendingUserInputRequestsByID[$0.key] }
+    }
+
+    private func attributingMemberInput(
+        _ event: AgentEvent, request: CodexAppServerServerRequest
+    ) -> AgentEvent {
+        guard case .userInputRequest(let input, let metadata) = event,
+              let member = memberApprovalSource(request),
+              let id = userInputRequestID(for: request),
+              input.threadID == approvalSessionID(for: request) else { return event }
+        return .userInputRequest(AgentUserInputRequest(
+            id: id, threadID: input.threadID, turnID: input.turnID, itemID: input.itemID,
+            questions: input.questions, sourceMemberID: member
+        ), metadata)
     }
 
     // agy and Claude multiplex member approvals on the coordinator's connection.
@@ -60,8 +77,13 @@ extension CodexAppServerSessionRuntime {
         request.params?.objectValue?["approvalId"]?.stringValue ?? interactionItemID(request)
     }
 
-    func userInputRequestID(for request: CodexAppServerServerRequest) -> String? {
+    private func nativeUserInputAlias(_ request: CodexAppServerServerRequest) -> String {
         request.method == "mcpServer/elicitation/request" ? request.id.description : interactionItemID(request)
+    }
+
+    private func userInputRequestID(for request: CodexAppServerServerRequest) -> String? {
+        guard let key = pendingRequestKey(for: request), pendingUserInputRequestsByID[key] == request else { return nil }
+        return inputPresentations[key]?.id
     }
 
     func pendingRequestKey(for request: CodexAppServerServerRequest) -> CodexPendingRequestKey? {
@@ -86,17 +108,42 @@ extension CodexAppServerSessionRuntime {
         }
     }
 
-    func rememberPendingUserInputRequest(_ request: CodexAppServerServerRequest) {
-        guard isUserInputServerRequest(request), let key = pendingRequestKey(for: request) else { return }
-        guard pendingUserInputRequestsByID[key] != request else { return }
+    @discardableResult
+    func rememberPendingUserInputRequest(_ request: CodexAppServerServerRequest) -> Bool {
+        guard isUserInputServerRequest(request), let key = pendingRequestKey(for: request) else { return false }
+        let previous = pendingUserInputRequestsByID[key]
+        let member = memberApprovalSource(request)
+        // The bridge may replay A while B is being filled in. Reattaching a
+        // page already restores the outstanding forms from the pending table.
+        if member != nil, previous?.method == request.method, previous?.params == request.params { return false }
+        if previous == request { return true }
+        let oldMember = previous.flatMap(memberApprovalSource)
+        // Different workers can share an itemId. Only a live, typed RPC owns
+        // this opaque UI identifier. Neither field changes on the wire.
+        interactionOrder &+= 1
+        let id = member == nil ? nativeUserInputAlias(request) : UUID().uuidString
+        inputPresentations[key] = (id, interactionOrder)
         pendingUserInputRequestsByID[key] = request
-        publishSubagentApprovals(child: key.sessionID)
+        if let oldMember, oldMember != member {
+            publishSubagentApprovals(child: oldMember, parent: key.sessionID)
+        }
+        publishMemberQuestion(request, key: key)
+        return true
     }
 
     func removePendingUserInputRequest(_ request: CodexAppServerServerRequest) {
         guard let key = pendingRequestKey(for: request), pendingUserInputRequestsByID[key] == request else { return }
         pendingUserInputRequestsByID.removeValue(forKey: key)
-        publishSubagentApprovals(child: key.sessionID)
+        inputPresentations[key] = nil
+        publishMemberQuestion(request, key: key)
+    }
+
+    private func publishMemberQuestion(_ request: CodexAppServerServerRequest, key: CodexPendingRequestKey) {
+        if let source = memberApprovalSource(request) {
+            publishSubagentApprovals(child: source, parent: key.sessionID)
+        } else {
+            publishSubagentApprovals(child: key.sessionID)
+        }
     }
 
     private func resolutionKey(
@@ -124,7 +171,7 @@ extension CodexAppServerSessionRuntime {
         }
         if params["approvalId"] == nil {
             matches += pendingUserInputRequestsByID.compactMap { key, request in
-                key.sessionID == owner && userInputRequestID(for: request) == alias ? key : nil
+                key.sessionID == owner && nativeUserInputAlias(request) == alias ? key : nil
             }
         }
         return matches.count == 1 ? matches.first : nil
@@ -146,13 +193,11 @@ extension CodexAppServerSessionRuntime {
             if let id = approvalID(for: approval) {
                 discardBufferedResolvedInteractionRequests(sessionID: key.sessionID, requestIDs: [id], approval: true)
             }
-        } else if let input {
+        } else if let input, let id = userInputRequestID(for: input) {
             removePendingUserInputRequest(input)
             resolved.userInputSessionIDs = [key.sessionID]
-            resolved.userInputRequests = [input]
-            if let id = userInputRequestID(for: input) {
-                discardBufferedResolvedInteractionRequests(sessionID: key.sessionID, requestIDs: [id], approval: false)
-            }
+            resolved.userInputRequests = [(input, id)]
+            discardBufferedResolvedInteractionRequests(sessionID: key.sessionID, requestIDs: [id], approval: false)
         }
         return resolved
     }
@@ -164,12 +209,20 @@ extension CodexAppServerSessionRuntime {
         let userInputSessionIDs = uniqueStrings(pendingUserInputRequestsByID.values.compactMap { request in
             approvalSessionID(for: request)
         })
-        let queues = Set(activeApprovalTickets.values.compactMap { ticket -> ApprovalQueue? in
+        var queues = Set(activeApprovalTickets.values.compactMap { ticket -> ApprovalQueue? in
             guard let member = ticket.memberID, let parent = ticket.approval.parentSessionID else { return nil }
             return ApprovalQueue(parent: parent, child: member)
         })
+        for (key, request) in pendingUserInputRequestsByID {
+            if let source = memberApprovalSource(request) {
+                queues.insert(ApprovalQueue(parent: key.sessionID, child: source))
+            }
+        }
         pendingUserInputRequestsByID.removeAll(keepingCapacity: false)
+        inputPresentations.removeAll()
         activeApprovalTickets.removeAll()
+        // Publish the reset before the empty queue projection drops approval-only rows.
+        memberIndexObserver?(.reset(runtimeProvider))
         for queue in queues { publishSubagentApprovals(child: queue.child, parent: queue.parent) }
         for child in userInputSessionIDs { publishSubagentApprovals(child: child) }
         subagentParentByID.removeAll()
@@ -226,6 +279,7 @@ extension CodexAppServerSessionRuntime {
             }
             return
         }
+        let event = attributingMemberInput(event, request: request)
         let preservesStatus = interactionPreservesBaseStatus(request)
         let canonical = applyPendingInteractionToSession(event, preservingStatus: preservesStatus)
         emit(event)
@@ -267,6 +321,8 @@ extension CodexAppServerSessionRuntime {
         subagentParentByID[child] = parent
         if pendingUserInputRequestsByID.keys.contains(where: { $0.sessionID == child }) {
             publishSubagentApprovals(child: child)
+        } else if !pendingUserInputRequestsByID.isEmpty || !activeApprovalTickets.isEmpty {
+            publishMemberQueues()
         }
         // The server request can precede the spawn record on the other pump.
         for (key, request) in pendingApprovalRequestsByID where key.sessionID == child {
@@ -307,8 +363,8 @@ extension CodexAppServerSessionRuntime {
             owningSessionID: key.sessionID, parentSessionID: parent,
             sourceSubagentNickname: nickname, sourceSubagentRole: role
         )
-        approvalTicketOrder &+= 1
-        let ticket = SubagentApproval(id: UUID(), approval: summary, order: approvalTicketOrder, sourceMemberID: source)
+        interactionOrder &+= 1
+        let ticket = SubagentApproval(id: UUID(), approval: summary, order: interactionOrder, sourceMemberID: source)
         activeApprovalTickets[key] = ticket
         publishSubagentApprovals(ticket)
     }
@@ -318,10 +374,13 @@ extension CodexAppServerSessionRuntime {
         member.liveApprovals = activeApprovalTickets.values.filter { ticket in
             ticket.memberID == child && ticket.approval.parentSessionID == parent
         }.sorted { $0.order < $1.order }
-        member.liveInputCount = pendingUserInputRequestsByID.keys.filter { $0.sessionID == child }.count
+        member.liveInputCount = pendingUserInputRequestsByID.filter { key, request in
+            if let source = memberApprovalSource(request) { return key.sessionID == parent && source == child }
+            return key.sessionID == child && subagentParentByID[child] == parent
+        }.count
         member.pendingApproval = member.liveApprovals?.first?.approval
+        member.nickname = member.pendingApproval?.sourceSubagentNickname
         if runtimeProvider == "agy" || runtimeProvider == "claude" {
-            member.nickname = member.pendingApproval?.sourceSubagentNickname
             member.canAcceptDirectInput = false
         }
         let snapshot = SessionContextSnapshot(
@@ -342,6 +401,7 @@ extension CodexAppServerSessionRuntime {
 
     private func publishSubagentApprovals(child: SessionID, parent explicitParent: SessionID? = nil) {
         guard let parent = explicitParent ?? subagentParentByID[child] else { return }
+        publishMemberQueues()
         // A queue is a live permission snapshot. Never buffer old tickets as history.
         guard let subscribers = eventMailboxesBySessionID[parent] else { return }
         let event = subagentApprovalEvent(child: child, parent: parent)
@@ -354,8 +414,9 @@ extension CodexAppServerSessionRuntime {
         let children = Set(activeApprovalTickets.values.compactMap { ticket in
             ticket.approval.parentSessionID == parent ? ticket.memberID : nil
         })
-        let inputs = pendingUserInputRequestsByID.keys.compactMap { key in
-            subagentParentByID[key.sessionID] == parent ? key.sessionID : nil
+        let inputs = pendingUserInputRequestsByID.compactMap { key, request -> SessionID? in
+            if let source = memberApprovalSource(request) { return key.sessionID == parent ? source : nil }
+            return subagentParentByID[key.sessionID] == parent ? key.sessionID : nil
         }
         for child in children.union(inputs).sorted() {
             mailbox.send(subagentApprovalEvent(child: child, parent: parent))
@@ -534,9 +595,7 @@ extension CodexAppServerSessionRuntime {
     }
 
     func remainingPendingUserInputRequest(sessionID: SessionID, turnID: TurnID?) -> CodexAppServerServerRequest? {
-        Set(pendingUserInputRequestsByID.values).first {
-            approvalSessionID(for: $0) == sessionID && pendingRequest($0, matchesTurnID: turnID)
-        }
+        orderedInputs(for: sessionID).last { pendingRequest($0, matchesTurnID: turnID) }
     }
 
     func pendingRequest(_ request: CodexAppServerServerRequest, matchesTurnID turnID: TurnID?) -> Bool {
@@ -574,7 +633,8 @@ extension CodexAppServerSessionRuntime {
         }
         let original = connection
         let current = try await ensureConnection()
-        guard connection === current, original == nil || original === current,
+        guard !isRetired, connection === current, original == nil || original === current,
+              userInputRequestID(for: request) == requestID,
               pendingUserInputRequestsByID[key] == request, isUniqueWireRequest(key.rpcID) else {
             throw CodexAppServerSessionRuntimeError.userInputRequestNotFound(requestID)
         }

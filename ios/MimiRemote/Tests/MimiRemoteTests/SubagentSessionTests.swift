@@ -837,6 +837,70 @@ extension CodexAppServerProtocolTests {
 }
 
 extension ConversationDataFlowTests {
+    func testMemberQuestionsUseOriginalTypedRPCWithoutReplayingOverTheCurrentForm() async throws {
+        let project = AgentProject(id: "project", name: "Project", path: "/workspace")
+        let transport = FakeCodexAppServerTransport()
+        let runtime = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1", token: "test", runtimeProvider: "claude",
+            transportFactory: { transport },
+            configProvider: { makeDirectAppServerConfig(project: project, channels: [makeClaudeChannelMetadata()]) }
+        )
+        let opening = Task { try await runtime.ensureConnection() }
+        let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        transportResponse(transport, id: initialize.id, result: #"{"userAgent":"test","platformFamily":"macos"}"#)
+        let source = try await opening.value
+        func ask(_ member: String, _ id: CodexAppServerRequestID) -> CodexAppServerServerRequest {
+            .init(id: id, method: "item/tool/requestUserInput", params: .object([
+                "threadId": .string("parent"), "turnId": .string("t"), "itemId": .string("same"),
+                "sourceKind": .string("claude_agent"), "claudeMemberId": .string(member), "questions": .array([])
+            ]))
+        }
+        let a = ask("subagent-a", .int(7)), b = ask("subagent-b", .string("7"))
+        let stream = await runtime.attachEvents(sessionID: "parent")
+        await runtime.handle(a, from: source)
+        await runtime.handle(b, from: source)
+        await runtime.handle(a, from: source)
+        await runtime.handle(CodexAppServerNotification(method: "serverRequest/replay", params: .object([
+            "outstanding": .array([.object(["method": .string(a.method), "id": .int(7), "params": try XCTUnwrap(a.params)])])
+        ])))
+        await runtime.finishAttachedEventStreams(sessionID: "parent")
+        var forms: [AgentUserInputRequest] = []
+        for await event in stream {
+            if case .userInputRequest(let form, _) = event { forms.append(form) }
+        }
+        XCTAssertEqual(forms.compactMap(\.sourceMemberID), ["subagent-a", "subagent-b"])
+        XCTAssertEqual(forms.map(\.itemID), ["same", "same"])
+        let first = try XCTUnwrap(forms.first), second = try XCTUnwrap(forms.last)
+        XCTAssertNotEqual(first.id, second.id)
+        let ambiguous = await runtime.clearResolvedServerRequest(from: .init(method: "serverRequest/resolved",
+            params: .object(["threadId": .string("parent"), "itemId": .string("same")])))
+        XCTAssertTrue(ambiguous.userInputRequests.isEmpty)
+        let restored = await runtime.pendingInteractionEvents(sessionID: "parent")
+        XCTAssertEqual(restored.compactMap { event -> String? in
+            if case .userInputRequest(let value, _) = event { return value.id }
+            return nil
+        }, forms.map(\.id))
+        let next = await runtime.remainingPendingUserInputRequest(sessionID: "parent", turnID: "t")
+        XCTAssertEqual(next, b)
+        await runtime.handle(CodexAppServerNotification(method: "serverRequest/resolved", params: .object([
+            "threadId": .string("parent"), "requestId": .int(7)
+        ])))
+        do {
+            try await runtime.respondToUserInput(sessionID: "parent", requestID: first.id, answers: [:])
+            XCTFail("A retired request must never be answered through its replacement")
+        } catch CodexAppServerSessionRuntimeError.userInputRequestNotFound { }
+        try await runtime.respondToUserInput(sessionID: "parent", requestID: second.id, answers: ["q": ["B"]])
+        let response = try await waitForFakeAppServerResponse(transport, id: .string("7"))
+        XCTAssertEqual(response.id, .string("7"))
+        let resolved = await runtime.clearResolvedServerRequest(from: .init(method: "serverRequest/resolved",
+            params: .object(["threadId": .string("parent"), "itemId": .string("same")])))
+        XCTAssertEqual(resolved.userInputRequests.first?.localID, second.id)
+        await runtime.handle(ask("subagent-a", .int(9)), from: source)
+        await runtime.retireConnection(source)
+        let remaining = await runtime.inputPresentations
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
     func testChildTicketRespondsOnceToOriginalRPCAndExpiresWithConnection() async throws {
         let project = AgentProject(id: "project", name: "Project", path: "/workspace")
         let transport = FakeCodexAppServerTransport()

@@ -131,7 +131,7 @@ struct ConversationTurnProgressCard: View {
         let visible = showsAllSteps ? plan.steps.count : min(plan.steps.count, 6)
         ForEach(0..<visible, id: \.self) { index in
             let step = plan.steps[index]
-            let owner = step.memberID.flatMap { presented.nameByID[$0] } ?? step.ownerLabel
+            let owner = step.memberID.flatMap { slot.directory.labels[$0] ?? presented.nameByID[$0] } ?? step.ownerLabel
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Image(systemName: step.symbol)
                     .accessibilityHidden(true)
@@ -174,7 +174,7 @@ struct ConversationTurnProgressCard: View {
 
     private func memberButton(_ member: TurnProgressContent.Member) -> some View {
         let relation = member.relation
-        let name = presented.name(for: member)
+        let name = slot.directory.labels[member.id] ?? presented.name(for: member)
         let status = member.displayStatus
         return Button {
             guard canNavigate else { return }

@@ -457,6 +457,7 @@
 		A3621619C40A5F0CFB0C4F10 /* WorkspaceAppearanceStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB4A66767462028B863816B7 /* WorkspaceAppearanceStoreTests.swift */; };
 		A3D2577AA6E9A37E62C67FDC /* SessionContextStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B923E4207A9FD4C35766E4CA /* SessionContextStore.swift */; };
 		59DC25BA68C8CB100338491D /* TurnProgressStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B8C8CEAA77E2859C0E3B0194 /* TurnProgressStore.swift */; };
+		9F4EFA262353ED399B60A55F /* MemberAttentionIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE480FF40C9AFE98F291212E /* MemberAttentionIndex.swift */; };
 		4B905621E71CDF600E2F65EF /* HarnessProgressLedger.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF1E20ABB2527F969D152C64 /* HarnessProgressLedger.swift */; };
 		A3EA0AAF74B1FDF1F1BDE5F4 /* testSingleWindowUsesProgressBarOnCompactWidth.single-window-compact.png in Resources */ = {isa = PBXBuildFile; fileRef = E19FB5D730EAB61A661C065D /* testSingleWindowUsesProgressBarOnCompactWidth.single-window-compact.png */; };
 		A415C2ECD52137292CA83B0F /* NotificationSessionTag.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68FDDF6720E6751C9C53E22F /* NotificationSessionTag.swift */; };
@@ -1271,6 +1272,7 @@
 		B8D459194699DA831A5D691F /* ComposerLayoutHandoff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ComposerLayoutHandoff.swift; sourceTree = "<group>"; };
 		B923E4207A9FD4C35766E4CA /* SessionContextStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionContextStore.swift; sourceTree = "<group>"; };
 		B8C8CEAA77E2859C0E3B0194 /* TurnProgressStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TurnProgressStore.swift; sourceTree = "<group>"; };
+		BE480FF40C9AFE98F291212E /* MemberAttentionIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemberAttentionIndex.swift; sourceTree = "<group>"; };
 		BF1E20ABB2527F969D152C64 /* HarnessProgressLedger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarnessProgressLedger.swift; sourceTree = "<group>"; };
 		B9CAFB1927C976C000C9E026 /* MessageStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageStore.swift; sourceTree = "<group>"; };
 		B9D0C508064D852BA4BCA11C /* TurnOutputTokenCounter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TurnOutputTokenCounter.swift; sourceTree = "<group>"; };
@@ -2578,6 +2580,7 @@
 				AC1E5753D86397B541589878 /* RecentWorkspaceStore.swift */,
 				B923E4207A9FD4C35766E4CA /* SessionContextStore.swift */,
 				B8C8CEAA77E2859C0E3B0194 /* TurnProgressStore.swift */,
+				BE480FF40C9AFE98F291212E /* MemberAttentionIndex.swift */,
 				BF1E20ABB2527F969D152C64 /* HarnessProgressLedger.swift */,
 				CD9975BE3B6F00A870817B17 /* SessionIndexStore.swift */,
 				82A5884CEA865140A301E6AC /* SessionStore.swift */,
@@ -3515,6 +3518,7 @@
 				6825B228E6299F7577E5BB5F /* SessionContextSidebarView.swift in Sources */,
 				A3D2577AA6E9A37E62C67FDC /* SessionContextStore.swift in Sources */,
 				59DC25BA68C8CB100338491D /* TurnProgressStore.swift in Sources */,
+				9F4EFA262353ED399B60A55F /* MemberAttentionIndex.swift in Sources */,
 				4B905621E71CDF600E2F65EF /* HarnessProgressLedger.swift in Sources */,
 				DF8EAEA50E24B1E50642C1D5 /* SessionHierarchyGroup.swift in Sources */,
 				7E4F4D473E6877C754E05258 /* SessionHierarchyPresentation.swift in Sources */,

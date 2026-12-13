@@ -17,21 +17,21 @@ enum SessionLibraryStatusFilter: String, CaseIterable, Identifiable {
         }
     }
 
-    func includes(_ session: AgentSession, now: Date = Date()) -> Bool {
+    func includes(_ session: AgentSession, now: Date = Date(), members: MemberActivityGroups = .init()) -> Bool {
         switch self {
         case .all:
             return true
         case .active:
-            return session.isRunning
+            return session.isRunning || members[session] != nil
         case .needsAttention:
             // 失败是否算「待你处理」与侧栏、工作区页同一判定（12 小时窗口，#546）。
             return session.status == SessionStatus.waitingForApproval.rawValue ||
                 session.status == SessionStatus.waitingForInput.rawValue ||
                 session.pendingApproval != nil ||
                 session.pendingUserInput != nil ||
-                SessionAttentionPolicy.needsAttention(session, now: now)
+                SessionAttentionPolicy.needsAttention(session, now: now, members: members)
         case .history:
-            return !session.isRunning
+            return !session.isRunning && members[session] == nil
         }
     }
 }
@@ -246,6 +246,7 @@ final class SessionListProjectionCache {
 
     private struct CacheKey: Hashable {
         let sessionStoreID: ObjectIdentifier
+        let members: MemberActivityGroups
         let storeRevisions: SessionLibraryProjectionRevisionSnapshot
         let rawSearchQuery: String
         let searchLanguage: AppLanguage?
@@ -281,8 +282,10 @@ final class SessionListProjectionCache {
     ) -> SessionListProjectionSnapshot {
         let storeRevisions = sessionStore.sessionLibraryProjectionRevisionSnapshot()
         let dayBucket = SessionListCalendarDayBucket(date: now, calendar: calendar)
+        let members = sessionStore.appStore.memberIndex.groups
         let key = CacheKey(
             sessionStoreID: ObjectIdentifier(sessionStore),
+            members: members,
             storeRevisions: storeRevisions,
             rawSearchQuery: sessionStore.sessionSearchQuery,
             searchLanguage: storeRevisions.normalizedSearchQuery.isEmpty ? nil : AppLanguage.stored(),
@@ -313,7 +316,7 @@ final class SessionListProjectionCache {
                 upperExclusive: nil
             )
         } else {
-            visibleSessions = workspaceScoped.filter { selectedStatus.includes($0, now: now) }
+            visibleSessions = workspaceScoped.filter { selectedStatus.includes($0, now: now, members: members) }
             if selectedStatus == .needsAttention {
                 let failedTransitionDates: [Date] = workspaceScoped.compactMap { session in
                     guard session.activityState == .failed else { return nil }
@@ -340,7 +343,10 @@ final class SessionListProjectionCache {
             usesWideIPadRow: usesWideIPadRow
         )
 
-        let latestMembership = SessionListMembership(sessions: visibleSessions)
+        let latestMembership = SessionListMembership(
+            activeIDs: visibleSessions.filter { $0.isRunning || members[$0] != nil }.map(\.id),
+            historyIDs: visibleSessions.filter { !$0.isRunning && members[$0] == nil }.map(\.id)
+        )
         let membership = coordinatorMembership ?? latestMembership
         var latestByID: [SessionID: AgentSession] = [:]
         latestByID.reserveCapacity(visibleSessions.count)
@@ -1385,7 +1391,8 @@ struct SessionListView: View {
                     projectIdentity: showsProject ? projectLabel : nil,
                     leadingSlot: .runtimeIcon,
                     // iPad 宽列保留普通摘要；窄屏只在搜索命中时显示第二行。
-                    showsSessionPreview: usesWideIPadRow
+                    showsSessionPreview: usesWideIPadRow,
+                    memberSlot: sessionStore.appStore.memberIndex.presentationSlot(for: session)
                 )
                 .contentShape(Rectangle())
             }

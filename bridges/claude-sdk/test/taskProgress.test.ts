@@ -67,6 +67,13 @@ describe("Claude progress", () => {
       { threadId: "parent", turnId: "new", cwd: "project" });
     expect(request.params).toMatchObject({ threadId: "parent", itemId: "nested",
       sourceKind: "claude_agent", claudeMemberId: "subagent-b", availableDecisions: ["accept", "decline"] });
+    const question = serverRequestFor({ toolName: "AskUserQuestion", input: { questions: [] }, toolUseID: "ask", member },
+      { threadId: "parent", turnId: "new", cwd: "project" });
+    expect(question.params).toMatchObject({ threadId: "parent", itemId: "ask",
+      sourceKind: "claude_agent", claudeMemberId: "subagent-b" });
+    const plain = serverRequestFor({ toolName: "AskUserQuestion", input: { questions: [] }, toolUseID: "ask" },
+      { threadId: "parent", turnId: "new", cwd: "project" });
+    expect(plain.params).not.toHaveProperty("claudeMemberId");
     progress.stop();
     expect(progress.approval("task", "nested")).toBeUndefined();
     expect(progress.snapshot("new")?.members?.[0]?.status).toBe("unknown");

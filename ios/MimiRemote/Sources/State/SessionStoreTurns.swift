@@ -1406,6 +1406,8 @@ extension SessionStore {
             setErrorMessage(L10n.text("ui.supplemental_information_sending_failed_websocket_not_connected"))
             return false
         }
+        // A sheet can still be dismissing when a second member reuses the item.
+        guard request.threadID == session.id, session.pendingUserInput == request else { return false }
         guard canControlSession(session) else {
             setErrorMessage(L10n.text("ui.this_session_is_running_on_another_client_please_aacfc6a6"))
             return false

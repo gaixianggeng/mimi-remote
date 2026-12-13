@@ -48,7 +48,13 @@ extension SessionStore {
     func ingestMemberHistory(_ context: SessionContextSnapshot?, sessionID: SessionID, earlier: Bool) {
         let page = contextStore.prepareHistory(context, parent: sessionID, earlier: earlier)
         ingestHistoryContext(page, fallbackSessionID: sessionID)
-        if !earlier, let page { refreshHarnessMembers(for: page, fallbackSessionID: sessionID) }
+        if !earlier, let page {
+            if let session = sessionsByID[sessionID],
+               page.subagents.contains(where: { $0.parentThreadID == sessionID }) {
+                appStore.memberIndex.didRefreshMembers(in: session)
+            }
+            refreshHarnessMembers(for: page, fallbackSessionID: sessionID)
+        }
     }
 
     func replaceHistoryItemEnrichment(page: HistoryMessagesPage, sessionID: SessionID) {

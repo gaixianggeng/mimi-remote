@@ -6,6 +6,8 @@ final class SessionContextStore: ObservableObject {
     @Published private var contextsBySessionID: [ScopedSessionID: SessionContextSnapshot] = [:]
 
     let turnProgress = TurnProgressStore()
+    var onHarnessRevocation: ((String, Set<SessionID>) -> Void)?
+    var onHarnessMembers: ((SessionID, [SessionContextSubagent]) -> Void)?
     private var harnessLedgers: [ScopedSessionID: HarnessProgressLedger] = [:]
     private var harnessDirectory: [ScopedSessionID: (workspace: String, running: [String: Bool])] = [:]
     private var historyOrdinals: [ScopedSessionID: Int] = [:]
@@ -17,7 +19,9 @@ final class SessionContextStore: ObservableObject {
     init() {
         turnProgress.didRemoveScope = { [weak self] key in
             guard let self else { return }
-            self.harnessLedgers[key] = nil
+            if self.harnessLedgers.removeValue(forKey: key) != nil, key.profileID == self.activeProfileID {
+                self.onHarnessMembers?(key.sessionID, [])
+            }
             self.historyOrdinals[key] = nil
             guard var context = self.contextsBySessionID[key] else { return }
             // Match the transcript LRU. Live rows may still own a request.
@@ -28,6 +32,7 @@ final class SessionContextStore: ObservableObject {
             }
             context.harnessTeam = nil
             self.memberIndices[key] = Dictionary(uniqueKeysWithValues: context.subagents.enumerated().map { ($1.id, $0) })
+            if !context.subagents.isEmpty { self.turnProgress.directory(for: key).update(context.subagents) }
             if self.contextsBySessionID[key] != context { self.contextsBySessionID[key] = context }
         }
     }
@@ -35,6 +40,11 @@ final class SessionContextStore: ObservableObject {
     func ownsDisplayedTurn(_ member: SessionContextSubagent, parent: SessionID) -> Bool {
         guard let turn = member.displayedTurn, !member.harnessMember else { return true }
         return turnProgress.owns(member.id, turn: turn, in: scopedSessionID(for: parent))
+    }
+
+    func memberNames(parent: SessionID) -> [SessionID: String] {
+        guard context(for: parent)?.subagents.isEmpty == false else { return [:] }
+        return turnProgress.directory(for: scopedSessionID(for: parent)).labels
     }
 
     func activate(profileID: String, installationID: String? = nil) {
@@ -157,7 +167,15 @@ final class SessionContextStore: ObservableObject {
         }
         for key in Set(old).union(children.keys) {
             let next = children[key] ?? [:]
-            guard harnessDirectory[key]?.running != next else { continue }
+            if harnessDirectory[key]?.running == next {
+                // A new bundle can receive the same authoritative roster.
+                if let ledger = harnessLedgers[key] { onHarnessMembers?(key.sessionID, ledger.rows) }
+                continue
+            }
+            if let prior = harnessDirectory[key] {
+                let removed = Set(prior.running.keys).subtracting(next.keys)
+                if !removed.isEmpty { onHarnessRevocation?(key.profileID, removed) }
+            }
             harnessDirectory[key] = next.isEmpty ? nil : (workspace, next)
             if harnessLedgers[key] != nil { applyHarness([], key: key) }
         }
@@ -169,8 +187,10 @@ final class SessionContextStore: ObservableObject {
             if let ids, !ids.contains(key.sessionID) {
                 let next = directory.running.filter { !ids.contains($0.key) }
                 if directory.running.count == next.count { continue }
+                onHarnessRevocation?(key.profileID, Set(directory.running.keys).subtracting(next.keys))
                 harnessDirectory[key] = next.isEmpty ? nil : (directory.workspace, next)
             } else {
+                onHarnessRevocation?(key.profileID, Set(directory.running.keys))
                 harnessDirectory[key] = nil
             }
             if harnessLedgers[key] != nil { applyHarness([], key: key) }
@@ -184,10 +204,15 @@ final class SessionContextStore: ObservableObject {
         let changes = ledger.ingest(facts, parent: key.sessionID)
         turnProgress.receive(changes, for: key, interactions: []) { _ in nil }
         var context = contextsBySessionID[key] ?? SessionContextSnapshot(sessionID: key.sessionID)
-        guard context.subagents != ledger.rows || context.harnessTeam != ledger.team else { return }
-        context.subagents = ledger.rows
+        let membersChanged = context.subagents != ledger.rows
+        guard membersChanged || context.harnessTeam != ledger.team else { return }
         context.harnessTeam = ledger.team
-        memberIndices[key] = Dictionary(uniqueKeysWithValues: ledger.rows.enumerated().map { ($1.id, $0) })
+        if membersChanged {
+            onHarnessMembers?(key.sessionID, ledger.rows)
+            context.subagents = ledger.rows
+            turnProgress.directory(for: key).update(ledger.rows)
+            memberIndices[key] = Dictionary(uniqueKeysWithValues: ledger.rows.enumerated().map { ($1.id, $0) })
+        }
         contextsBySessionID[key] = context
     }
 
@@ -451,6 +476,13 @@ final class SessionContextStore: ObservableObject {
             members = base?.subagents ?? []
         } else {
             members = Self.mergeSubagents(base?.subagents ?? [], update.subagents, positions: &memberIndices[key, default: [:]])
+            // Reuse the index for activity-only events, including large directories.
+            if members.count != (base?.subagents.count ?? 0) || update.subagents.contains(where: { row in
+                guard let index = memberIndices[key]?[row.id] else { return false }
+                return base?.subagents[index].displayName != members[index].displayName
+            }) {
+                turnProgress.directory(for: key).update(members)
+            }
         }
         var merged = Self.merged(base: base, update: update, maxTasks: maxTasks, members: members)
         // A replay with a fresh receive timestamp is not a UI change.
@@ -569,6 +601,7 @@ final class SessionContextStore: ObservableObject {
             change.liveInputCount = change.liveInputCount ?? previous?.liveInputCount
             if let live = change.liveApprovals { change.pendingApproval = live.first?.approval }
             if let previous {
+                if change.liveApprovals != nil, let known = previous.nickname { change.nickname = known }
                 change.supplement(from: previous)
                 if change.pendingApproval == nil && previous.pendingApproval != nil {
                     if change.status == SessionStatus.waitingForApproval.rawValue { change.status = nil }

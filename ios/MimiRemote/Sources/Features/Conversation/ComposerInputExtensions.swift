@@ -1045,6 +1045,10 @@ extension ComposerView {
            let session = sessionStore.selectedSession,
            let request = session.pendingUserInput {
             let runtimePresentation = SessionRuntimePresentation(session: session)
+            if let member = request.sourceMemberID {
+                MemberQuestionAttribution(parent: session.id, member: member)
+                    .environmentObject(sessionStore.contextStore)
+            }
             if usesNarrowComposerLayout {
                 PendingUserInputResumeButton(
                     request: request,
@@ -1057,7 +1061,7 @@ extension ComposerView {
                     request: request,
                     runtimePresentation: runtimePresentation,
                     isSubmitting: sessionStore.isUserInputResponsePending(request),
-                    draft: pendingUserInputDraftBinding,
+                    draft: pendingUserInputDraftBinding(for: request),
                     onSubmit: { answers in
                         sessionStore.respondToUserInput(request, answers: answers)
                     }
@@ -1077,10 +1081,13 @@ extension ComposerView {
         )
     }
 
-    var pendingUserInputDraftBinding: Binding<PendingUserInputDraft> {
-        Binding(
-            get: { pendingUserInputFormState.draft },
+    func pendingUserInputDraftBinding(for request: AgentUserInputRequest) -> Binding<PendingUserInputDraft> {
+        let id = PendingUserInputPresentation.id(for: request)
+        return Binding(
+            get: { pendingUserInputFormState.activePresentationID == id ? pendingUserInputFormState.draft : .init() },
             set: { draft in
+                guard pendingUserInputFormState.activePresentationID == id,
+                      sessionStore.selectedSession?.pendingUserInput == request else { return }
                 pendingUserInputFormState.draft = draft
                 persistPendingUserInputFormState()
             }
@@ -1127,15 +1134,15 @@ extension ComposerView {
         guard presentation.id == current.requestPresentationID else {
             return
         }
-        pendingUserInputFormState.activate(presentation.id)
+        presentedPendingUserInput = pendingUserInputFormState.synchronize(
+            presentation, narrow: usesNarrowComposerLayout, presented: presentedPendingUserInput
+        )
         persistPendingUserInputFormState()
-        if usesNarrowComposerLayout {
-            presentedPendingUserInput = presentation
-        }
     }
 
     func presentPendingUserInputSheet(_ request: AgentUserInputRequest) {
-        guard let session = sessionStore.selectedSession else {
+        guard let session = sessionStore.selectedSession, session.pendingUserInput == request,
+              !sessionStore.isSelectedSessionObserving else {
             return
         }
         let presentation = PendingUserInputPresentation(
@@ -1865,19 +1872,17 @@ struct SubagentApprovalCards: View {
     private struct Entry: Identifiable {
         let ticket: SubagentApproval
         let member: SessionContextSubagent
-        let position: Int
+        let name: String
         var id: UUID { ticket.id }
-        var name: String {
-            member.nickname ?? ticket.approval.sourceSubagentNickname ?? member.agentPath ?? member.role ?? "#\(position)"
-        }
     }
 
     private var entries: [Entry] {
         let members = contextStore.context(for: parent)?.subagents ?? []
         var result: [Entry] = []
-        for (index, member) in members.enumerated() where member.parentThreadID == parent && (child == nil || member.id == child) {
+        let names = contextStore.memberNames(parent: parent)
+        for member in members where member.parentThreadID == parent && (child == nil || member.id == child) {
             for ticket in member.liveApprovals ?? [] {
-                result.append(Entry(ticket: ticket, member: member, position: index + 1))
+                result.append(Entry(ticket: ticket, member: member, name: names[member.id] ?? member.displayName))
             }
         }
         return result.sorted { $0.ticket.order < $1.ticket.order }
@@ -1886,7 +1891,10 @@ struct SubagentApprovalCards: View {
     var body: some View {
         if let session = sessionStore.selectedSession, session.id == parent {
             let options = entries
-            if let current = options.first(where: { $0.id == selectedTicketID }) ?? options.first {
+            let queue = sessionStore.appStore.memberIndex.slot(for: session)?.value.queue
+            let source = child == nil ? queue ?? MemberQueueSummary() : MemberQueueSummary()
+            let visible = source.visibleTicket(in: options.map(\.id), selected: selectedTicketID)
+            if let current = options.first(where: { $0.id == visible }) {
                 VStack(alignment: .leading, spacing: 4) {
                     if options.count > 1 {
                         Menu {
@@ -1924,6 +1932,9 @@ struct SubagentApprovalCards: View {
                         ? "approval.subagentCard." + current.member.id
                         : "approval.relatedSubagentCard." + current.member.id)
                 }
+            }
+            if child == nil, let queue, queue.hasRequests {
+                MemberRequestLocation(parent: parent, queue: queue, contextStore: contextStore)
             }
         }
     }

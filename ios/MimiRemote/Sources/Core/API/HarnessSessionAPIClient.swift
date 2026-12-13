@@ -185,8 +185,17 @@ protocol HarnessSessionClient: AnyObject {
     @MainActor
     func hostPendingInteractions() -> [HarnessInteractionStore.PendingInteraction]
 
+    @MainActor
+    func revokeHostInteractions(for members: Set<SessionID>)
+
     /// 主机或凭据退役时关闭本客户端唯一的 runtime。
     func shutdownForHostSwitch() async
+}
+
+extension HarnessSessionClient {
+    // Test clients without a host interaction store have nothing to retire.
+    @MainActor
+    func revokeHostInteractions(for members: Set<SessionID>) {}
 }
 
 /// 原生客户端工厂接缝。
@@ -446,9 +455,9 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
             self?.hostEventSink?(event)
             self?.hostChangeSink?()
         }
-        observer.onStatus = { status in
-            guard case .failed(let message) = status else { return }
-            failed?(message)
+        observer.onStatus = { [weak self] status in
+            if case .connected = status { self?.hostChangeSink?() }
+            if case .failed(let message) = status { failed?(message) }
         }
         observer.onInteractionRejected = { [weak self] sessionID, eventID, outcome, message in
             // 先刷新（底层 pending 已变化），再把**结论与原因**一起交给上层——
@@ -468,6 +477,11 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
     @MainActor
     func stopHostEvents() async {
         await cachedHostObserver?.stop()
+    }
+
+    @MainActor
+    func revokeHostInteractions(for members: Set<SessionID>) {
+        for id in members { interactionStore().forgetSession(id) }
     }
 
     /// 当前宿主级 pending 交互（含用户从未打开过的会话）。
