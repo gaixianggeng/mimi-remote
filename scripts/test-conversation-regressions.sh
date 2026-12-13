@@ -300,6 +300,19 @@ bash "$ROOT_DIR/scripts/ios-dev.sh" test \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testFailedRunningMessageRetryReusesClientMessageID \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testRunningSendFailureNoRolloutFoundMarksLocalEchoFailedAndRetainsRetryPayload \
   -only-testing:MimiRemoteTests/ConversationDataFlowTests/testApprovalDecisionSendsThroughCurrentWebSocket \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testParentApprovalCardsRespectControlFailuresAndIndependentRequests \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testChildTicketRespondsOnceToOriginalRPCAndExpiresWithConnection \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testRelatedReadCannotSwapAnotherChildOrReopenAfterDismissal \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testReconnectedParentRequiresFreshOwnershipAndReissuesOneTicket \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testParentSeesPendingQuestionWithoutCopyingPrivateFormOrOverridingExecution \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testSecondChildApprovalSurvivesPreviousResolutionAndSparseRefresh \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testBatchCatalogKeepsOrderAndTerminalStatusOnApprovalClear \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testContextStoreKeepsSubagentApprovalCopyOnParentCatalog \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testContextStorePrefersIncomingSubagentApprovalOverCachedCopy \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testDuplicateMemberUpdatesDoNotPublishAndOldHistoryCannotReopenTerminal \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testChildOwnedHistoryTurnsFiltersOnlyProvablyInheritedSubagentPrefix \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testWorkbenchNavigationPushesSubagentWhileKeepingParentSelected \
+  -only-testing:MimiRemoteTests/ConversationDataFlowTests/testClaudeToolRequestUserInputRegistersLookupKeysForSubmit \
   -only-testing:MimiRemoteTests/LockScreenApprovalTests \
   -only-testing:MimiRemoteTests/MessageNotificationTests \
   -only-testing:MimiRemoteTests/LockScreenApprovalRoutingTests \

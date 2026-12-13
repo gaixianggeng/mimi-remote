@@ -49,6 +49,7 @@ extension CodexAppServerSessionRuntime {
             }
             mailbox.send(event)
         }
+        replaySubagentApprovals(parent: sessionID, to: mailbox)
         for event in pendingInteractionEvents(sessionID: sessionID) {
             guard let interactionID = pendingInteractionReplayID(for: event),
                   replayedInteractionIDs.insert(interactionID).inserted else {

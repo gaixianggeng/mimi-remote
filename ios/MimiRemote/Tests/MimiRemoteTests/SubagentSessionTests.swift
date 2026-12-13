@@ -64,10 +64,10 @@ extension CodexAppServerProtocolTests {
                                 .string("child-a"),
                                 .string("child-b"),
                             ]),
-                            "agentNickname": .string("Noether"),
-                            "agentRole": .string("review"),
                             "agentsStates": .object([
                                 "child-a": .object([
+                                    "agentNickname": .string("Noether"),
+                                    "agentRole": .string("review"),
                                     "status": .string("running"),
                                     "message": .string("checking"),
                                     "sessionId": .string("session-a"),
@@ -474,5 +474,704 @@ extension ConversationDataFlowTests {
             store.context(for: "codex_thr_parent")?.subagents.first?.id,
             "thr_child"
         )
+    }
+
+    func testContextStoreKeepsSubagentApprovalCopyOnParentCatalog() {
+        let store = SessionContextStore()
+        store.activate(profileID: "profile")
+        store.setSubagentPendingApproval(
+            parentSessionID: "parent",
+            childSessionID: "child",
+            approval: ApprovalSummary(
+                id: "req-1",
+                title: "git push",
+                kind: "command",
+                count: nil
+            ),
+            nickname: "Faraday",
+            role: "worker"
+        )
+
+        let pending = store.context(for: "parent")?.subagents.first
+        XCTAssertEqual(pending?.id, "child")
+        XCTAssertEqual(pending?.nickname, "Faraday")
+        XCTAssertEqual(pending?.status, SessionStatus.waitingForApproval.rawValue)
+        XCTAssertEqual(pending?.pendingApproval?.id, "req-1")
+        XCTAssertEqual(pending?.pendingApproval?.owningSessionID, "child")
+        XCTAssertEqual(pending?.pendingApproval?.parentSessionID, "parent")
+        XCTAssertEqual(pending?.pendingApproval?.sourceSubagentNickname, "Faraday")
+
+        store.setSubagentPendingApproval(
+            parentSessionID: "parent",
+            childSessionID: "child",
+            approval: nil
+        )
+        XCTAssertNil(store.context(for: "parent")?.subagents.first?.pendingApproval)
+        XCTAssertNil(store.context(for: "parent")?.subagents.first?.status)
+    }
+
+    func testSecondChildApprovalSurvivesPreviousResolutionAndSparseRefresh() {
+        let store = SessionContextStore()
+        store.activate(profileID: "profile")
+        func update(_ id: String?) {
+            store.setSubagentPendingApproval(
+                parentSessionID: "parent",
+                childSessionID: "child",
+                approval: id.map { ApprovalSummary(id: $0, title: $0, kind: "command", count: nil) }
+            )
+        }
+        update("first")
+        update(nil)
+        update("second")
+        store.upsert(
+            SessionContextSnapshot(
+                sessionID: "parent", threadID: "parent",
+                subagents: [SessionContextSubagent(id: "child", nickname: "Reviewer")],
+                updatedAt: Date()
+            ),
+            fallbackSessionID: "parent"
+        )
+        let child = store.context(for: "parent")?.subagents.first
+        XCTAssertEqual(child?.pendingApproval?.id, "second")
+        XCTAssertEqual(child?.pendingApproval?.owningSessionID, "child")
+        XCTAssertEqual(child?.nickname, "Reviewer")
+        store.setSubagentPendingApproval(
+            parentSessionID: "parent", childSessionID: "child", approval: nil, resolvedApprovalID: "first"
+        )
+        for parent in ["parent", "codex_parent"] {
+            XCTAssertEqual(store.context(for: parent)?.subagents.first?.pendingApproval?.id, "second")
+        }
+        update(nil)
+        for parent in ["parent", "codex_parent"] {
+            XCTAssertNil(store.context(for: parent)?.subagents.first?.pendingApproval)
+        }
+    }
+
+    func testBatchCatalogKeepsOrderAndTerminalStatusOnApprovalClear() {
+        let store = SessionContextStore()
+        let members = (0..<100).map {
+            SessionContextSubagent(id: "member-\($0)", parentThreadID: "parent", status: "completed")
+        }
+        store.upsert(
+            SessionContextSnapshot(sessionID: "parent", threadID: "parent", subagents: members),
+            fallbackSessionID: "parent"
+        )
+        let approval = ApprovalSummary(id: "decision", title: "Review", kind: "command", count: nil)
+        store.setSubagentPendingApproval(
+            parentSessionID: "parent", childSessionID: "member-32", approval: approval
+        )
+        store.setSubagentPendingApproval(
+            parentSessionID: "parent", childSessionID: "member-32", approval: nil, resolvedApprovalID: approval.id
+        )
+        for parent in ["parent", "codex_parent"] {
+            XCTAssertEqual(store.context(for: parent)?.subagents, members)
+        }
+    }
+
+    func testContextStorePrefersIncomingSubagentApprovalOverCachedCopy() {
+        let store = SessionContextStore()
+        store.activate(profileID: "profile")
+        store.setSubagentPendingApproval(
+            parentSessionID: "parent",
+            childSessionID: "child",
+            approval: ApprovalSummary(
+                id: "req-old",
+                title: "old",
+                kind: "command",
+                count: nil
+            ),
+            nickname: "Faraday"
+        )
+        store.upsert(
+            SessionContextSnapshot(
+                sessionID: "parent",
+                threadID: "parent",
+                subagents: [
+                    SessionContextSubagent(
+                        id: "child",
+                        parentThreadID: "parent",
+                        nickname: "Faraday",
+                        status: SessionStatus.waitingForApproval.rawValue,
+                        pendingApproval: ApprovalSummary(
+                            id: "req-new",
+                            title: "new",
+                            kind: "command",
+                            count: nil,
+                            owningSessionID: "child",
+                            parentSessionID: "parent",
+                            sourceSubagentNickname: "Faraday"
+                        )
+                    )
+                ],
+                updatedAt: Date()
+            ),
+            fallbackSessionID: "parent"
+        )
+
+        XCTAssertEqual(store.context(for: "parent")?.subagents.first?.pendingApproval?.id, "req-new")
+
+        store.upsert(
+            SessionContextSnapshot(
+                sessionID: "parent",
+                threadID: "parent",
+                subagents: [
+                    SessionContextSubagent(
+                        id: "child",
+                        parentThreadID: "parent",
+                        status: "running",
+                        clearsPendingApproval: true
+                    )
+                ],
+                updatedAt: Date()
+            ),
+            fallbackSessionID: "parent"
+        )
+        XCTAssertNil(store.context(for: "parent")?.subagents.first?.pendingApproval)
+    }
+}
+
+extension CodexAppServerProtocolTests {
+    func testSubAgentActivityProjectsLifecycleIntoParentContext() {
+        var projector = CodexAppServerEventProjector()
+        let notification = CodexAppServerNotification(method: "item/completed", params: .object([
+            "threadId": .string("parent-thread"),
+            "turnId": .string("turn-1"),
+            "item": .object([
+                "id": .string("activity-1"),
+                "type": .string("subAgentActivity"),
+                "kind": .string("interrupted"),
+                "agentThreadId": .string("child-activity"),
+                "agentPath": .string("reviewer"),
+                "agentNickname": .string("Curie"),
+            ]),
+        ]))
+
+        guard case .sessionContext(let context, _) = projector.project(notification) else {
+            return XCTFail("expected session context from subAgentActivity")
+        }
+        XCTAssertEqual(context.subagents.map(\.id), ["child-activity"])
+        XCTAssertEqual(context.subagents.first?.nickname, "Curie")
+        XCTAssertEqual(context.subagents.first?.status, "interrupted")
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: context.subagents.first?.status),
+            .cancelled
+        )
+    }
+
+    func testApprovalSummaryKeepsSubagentAttributionSeparateFromMainSession() {
+        let main = ApprovalSummary(
+            id: "a-main",
+            title: "ls",
+            kind: "command",
+            count: nil,
+            owningSessionID: "parent"
+        )
+        let child = ApprovalSummary(
+            id: "a-child",
+            title: "rm -rf /tmp/x",
+            kind: "command",
+            count: nil,
+            owningSessionID: "child",
+            parentSessionID: "parent",
+            sourceSubagentNickname: "Noether",
+            sourceSubagentRole: "review"
+        )
+
+        XCTAssertFalse(main.isFromSubagent)
+        XCTAssertNil(main.sourceSubagentDisplayName)
+        XCTAssertTrue(child.isFromSubagent)
+        XCTAssertEqual(child.sourceSubagentDisplayName, "Noether")
+
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "pendingInit"),
+            .preparing
+        )
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "errored"),
+            .failed
+        )
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "running", hasPendingApproval: true),
+            .awaitingApproval
+        )
+        XCTAssertEqual(
+            SubagentProductStatus.resolve(status: "shutdown"),
+            .closed
+        )
+    }
+}
+
+extension CodexAppServerProtocolTests {
+    func testApprovalResolutionUsesOwnerAndTypedRPCID() async {
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        func request(_ owner: String, _ id: CodexAppServerRequestID, _ item: String) -> CodexAppServerServerRequest {
+            CodexAppServerServerRequest(
+                id: id, method: "item/commandExecution/requestApproval",
+                params: .object(["threadId": .string(owner), "itemId": .string(item)])
+            )
+        }
+        let parent = request("parent", .int(7), "same")
+        let child = request("child", .string("7"), "same")
+        let sibling = request("other", .int(7), "same")
+        for approval in [parent, child, sibling] {
+            await runtime.rememberPendingApprovalRequest(approval)
+        }
+        let unknown = await runtime.pendingApproval(sessionID: "unknown", approvalID: "same")
+        XCTAssertNil(unknown)
+        let lookup = await runtime.pendingApproval(sessionID: "child", approvalID: "same")
+        XCTAssertEqual(lookup, child)
+        let ambiguous = await runtime.clearResolvedServerRequest(from: CodexAppServerNotification(
+            method: "serverRequest/resolved", params: .object(["requestId": .int(7)])
+        ))
+        XCTAssertTrue(ambiguous.approvalRequests.isEmpty)
+        let unique = await runtime.clearResolvedServerRequest(from: CodexAppServerNotification(
+            method: "serverRequest/resolved", params: .object(["requestId": .string("7")])
+        ))
+        XCTAssertEqual(unique.approvalRequests, [child])
+        let scoped = await runtime.clearResolvedServerRequest(from: CodexAppServerNotification(
+            method: "serverRequest/resolved",
+            params: .object(["threadId": .string("parent"), "requestId": .int(7)])
+        ))
+        XCTAssertEqual(scoped.approvalRequests, [parent])
+        let remaining = await runtime.pendingApproval(sessionID: "other", approvalID: "same")
+        XCTAssertEqual(remaining, sibling)
+        let stale = await runtime.isResolvedServerRequestTombstoned(sibling)
+        XCTAssertFalse(stale)
+        let next = request("child", .int(8), "same")
+        let reusedItem = await runtime.isResolvedServerRequestTombstoned(next)
+        XCTAssertFalse(reusedItem)
+    }
+
+    func testApprovalAndInputDoNotClearEachOtherByItemAlias() async {
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        let params: CodexAppServerJSONValue = .object(["threadId": .string("child"), "itemId": .string("shared")])
+        let approval = CodexAppServerServerRequest(
+            id: .int(12), method: "item/commandExecution/requestApproval", params: params
+        )
+        let input = CodexAppServerServerRequest(
+            id: .int(13), method: "item/tool/requestUserInput", params: params
+        )
+        await runtime.rememberPendingApprovalRequest(approval)
+        await runtime.rememberPendingUserInputRequest(input)
+        let resolved = await runtime.clearResolvedServerRequest(from: CodexAppServerNotification(
+            method: "serverRequest/resolved",
+            params: .object(["threadId": .string("child"), "requestId": .int(12), "itemId": .string("shared")])
+        ))
+        XCTAssertEqual(resolved.approvalRequests, [approval])
+        XCTAssertTrue(resolved.userInputRequests.isEmpty)
+        let remaining = await runtime.pendingUserInputRequestsByID
+        XCTAssertEqual(Array(remaining.values), [input])
+    }
+}
+
+extension CodexAppServerProtocolTests {
+    func testChildApprovalsReachParentWithoutOpeningChildAndSurviveDeferredReplay() async {
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        func approval(_ id: Int64) -> CodexAppServerServerRequest {
+            CodexAppServerServerRequest(
+                id: .int(id), method: "item/commandExecution/requestApproval",
+                params: .object([
+                    "threadId": .string("worker"), "turnId": .string("run"),
+                    "itemId": .string("item-\(id)"), "command": .string("test")
+                ])
+            )
+        }
+        func resolve(_ id: Int64) -> CodexAppServerNotification {
+            CodexAppServerNotification(method: "serverRequest/resolved", params: .object([
+                "threadId": .string("worker"), "requestId": .int(id)
+            ]))
+        }
+        let stream = await runtime.attachEvents(sessionID: "parent")
+        await runtime.handle(approval(1))
+        let before = await runtime.activeApprovalTickets
+        XCTAssertTrue(before.isEmpty)
+        await runtime.handle(CodexAppServerNotification(method: "item/completed", params: .object([
+            "threadId": .string("parent"), "turnId": .string("dispatch"),
+            "item": .object([
+                "id": .string("activity"), "type": .string("subAgentActivity"),
+                "agentThreadId": .string("worker"), "kind": .string("started")
+            ])
+        ])))
+        await runtime.handle(approval(2))
+        await runtime.handle(approval(2))
+        await runtime.handle(resolve(1))
+        await runtime.finishAttachedEventStreams(sessionID: "parent")
+        var queues: [[SubagentApproval]] = []
+        for await event in stream {
+            if case .sessionContext(let context, _) = event,
+               let tickets = context.subagents.first?.liveApprovals { queues.append(tickets) }
+        }
+        XCTAssertEqual(queues.map(\.count), [1, 2, 1])
+        let last = queues.last?.first
+        XCTAssertEqual(last?.approval.id, "item-2")
+        XCTAssertEqual(last?.approval.owningSessionID, "worker")
+        XCTAssertEqual(last?.approval.parentSessionID, "parent")
+
+        let deferred = await runtime.attachEventsDeferringStateReplay(sessionID: "parent")
+        await runtime.completeDeferredStateReplay(sessionID: "parent", token: deferred.token)
+        await runtime.handle(resolve(2))
+        await runtime.finishAttachedEventStreams(sessionID: "parent")
+        var restored: [[SubagentApproval]] = []
+        for await event in deferred.events {
+            if case .sessionContext(let context, _) = event,
+               let tickets = context.subagents.first?.liveApprovals { restored.append(tickets) }
+        }
+        XCTAssertEqual(restored.map(\.count), [1, 0])
+        XCTAssertEqual(restored.first?.first?.id, last?.id)
+    }
+
+    func testMessageReceiverDoesNotGrantParentApprovalControl() async {
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        await runtime.recordSubagentOwnership(from: [
+            "type": .string("collabAgentToolCall"), "tool": .string("sendInput"),
+            "receiverThreadIds": .array([.string("other")])
+        ], parent: "parent")
+        await runtime.recordSubagentOwner(child: "parent", parent: "parent")
+        let parents = await runtime.subagentParentByID
+        XCTAssertTrue(parents.isEmpty)
+        await runtime.recordSubagentOwner(child: "child", parent: "parent")
+        await runtime.recordSubagentOwner(child: "parent", parent: "child")
+        let cycle = await runtime.subagentParentByID
+        XCTAssertEqual(cycle, ["child": "parent"])
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testChildTicketRespondsOnceToOriginalRPCAndExpiresWithConnection() async throws {
+        let project = AgentProject(id: "project", name: "Project", path: "/workspace")
+        let transport = FakeCodexAppServerTransport()
+        let runtime = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1", token: "test",
+            transportFactory: { transport },
+            configProvider: { makeDirectAppServerConfig(project: project, allowedMethods: ["initialize", "initialized"]) }
+        )
+        let opening = Task { try await runtime.ensureConnection() }
+        let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
+        transportResponse(transport, id: initialize.id, result: #"{"userAgent":"fake-codex","platformFamily":"macos"}"#)
+        let source = try await opening.value
+        func request(_ owner: String, _ id: CodexAppServerRequestID) -> CodexAppServerServerRequest {
+            CodexAppServerServerRequest(
+                id: id, method: "item/commandExecution/requestApproval",
+                params: .object(["threadId": .string(owner), "itemId": .string("same"), "command": .string("test")])
+            )
+        }
+        await runtime.recordSubagentOwner(child: "worker", parent: "main")
+        await runtime.handle(request("main", .string("4")), from: source)
+        await runtime.handle(request("worker", .int(4)), from: source)
+        let live = await runtime.activeApprovalTickets
+        let ticket = try XCTUnwrap(live.values.first)
+        do {
+            try await runtime.respondToSubagentApproval(parent: "other", ticket: ticket, decision: "accept")
+            XCTFail("Only the owning parent can reply")
+        } catch CodexAppServerSessionRuntimeError.approvalNotFound { }
+        try await runtime.respondToSubagentApproval(parent: "main", ticket: ticket, decision: "decline")
+        let reply = try await waitForFakeAppServerResponse(transport, id: .int(4))
+        XCTAssertEqual(reply.result, .object(["decision": .string("decline")]))
+        do {
+            try await runtime.respondToSubagentApproval(parent: "main", ticket: ticket, decision: "accept")
+            XCTFail("A pending response must not be sent twice")
+        } catch CodexAppServerSessionRuntimeError.approvalNotFound { }
+        let frames = await transport.sentMessages()
+        let replies = try frames.compactMap { frame -> CodexAppServerResponse? in
+            guard case .response(let response) = try JSONDecoder().decode(
+                CodexAppServerMessage.self, from: Data(frame.utf8)
+            ) else { return nil }
+            return response
+        }
+        XCTAssertEqual(replies.map(\.id), [.int(4)])
+        await runtime.retireConnection(source)
+        await runtime.handle(request("worker", .int(4)), from: source)
+        let remaining = await runtime.pendingApprovalRequestsByID
+        XCTAssertTrue(remaining.isEmpty)
+        do {
+            try await runtime.respondToSubagentApproval(parent: "main", ticket: ticket, decision: "accept")
+            XCTFail("A retired connection cannot authorize a new decision")
+        } catch CodexAppServerSessionRuntimeError.approvalNotFound { }
+    }
+}
+
+extension CodexAppServerProtocolTests {
+    func testHistoryPreservesAllMembersAndIndividualStateWithoutInferringToolSuccess() async throws {
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        let ids = (0..<100).map { "worker-\($0)" }
+        let receivers = ids.map(CodexAppServerJSONValue.string)
+        let dispatch: [String: CodexAppServerJSONValue] = [
+            "type": .string("collabAgentToolCall"), "tool": .string("spawnAgent"), "status": .string("completed"),
+            "receiverThreadIds": .array(receivers + [.string("worker-0"), .string("main"), .string(" padded ")]),
+            "agentNickname": .string("not-a-shared-name"), "prompt": .string("not-a-shared-task"),
+            "agentsStates": .object([
+                "worker-99": .object(["nickname": .string("Ada"), "role": .string("review"), "status": .string("running")]),
+                "worker-33": .string("waiting_for_input")
+            ])
+        ]
+        let activity: [String: CodexAppServerJSONValue] = [
+            "type": .string("subAgentActivity"), "kind": .string("completed"),
+            "agentThreadId": .string("worker-99"), "agentPath": .string("crew/review")
+        ]
+        let wait: [String: CodexAppServerJSONValue] = [
+            "type": .string("collabAgentToolCall"), "tool": .string("wait"),
+            "receiverThreadIds": .array(receivers), "status": .string("completed")
+        ]
+        let thread: [String: CodexAppServerJSONValue] = [
+            "id": .string("main"), "turns": .array([.object(["status": .string("completed"),
+                "items": .array([.object(dispatch), .object(activity), .object(wait)])
+            ])])
+        ]
+        let members = await runtime.contextSubagents(from: thread, status: "completed")
+        XCTAssertEqual(members.map(\.id), ids)
+        guard members.count == 100 else { return }
+        XCTAssertEqual(members[0].status, "dispatched")
+        XCTAssertNil(members[0].nickname)
+        XCTAssertNil(members[0].assignment)
+        XCTAssertEqual(SubagentStatusPresentation.productStatus(for: members[33]), .awaitingInput)
+        XCTAssertEqual(members[99].nickname, "Ada")
+        XCTAssertEqual(members[99].role, "review")
+        XCTAssertEqual(members[99].agentPath, "crew/review")
+        XCTAssertNil(members[99].statusMessage)
+        XCTAssertEqual(members[99].status, "completed")
+        let live = CodexSubagentItemProjection.contextSubagents(from: wait, parentThreadID: "main")
+        XCTAssertEqual(live.map(\.id), ids)
+        XCTAssertEqual(SubagentProductStatus.resolve(status: live.first?.status), .unknown)
+        XCTAssertEqual(SubagentProductStatus.resolve(status: "notFound"), .unavailable)
+        XCTAssertEqual(SubagentProductStatus.resolve(status: "future"), .unknown)
+    }
+
+    func testNestedSpawnSourceAndBoundedAssignment() async throws {
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        let session = try await runtime.agentSession(from: [
+            "id": .string("child"), "cwd": .string("/workspace"),
+            "source": .object(["subAgent": .object(["thread_spawn": .object([
+                "parent_thread_id": .string("main"), "agent_nickname": .string("Ada"),
+                "agent_role": .string("review"), "agent_path": .string("crew/review")
+            ])])])
+        ], projects: [], fallbackProject: nil)
+        XCTAssertEqual(session.parentThreadID, "main")
+        XCTAssertEqual(session.agentNickname, "Ada")
+        XCTAssertEqual(session.agentRole, "review")
+        XCTAssertEqual(session.context?.subagents.first?.agentPath, "crew/review")
+        let dispatch: [String: CodexAppServerJSONValue] = [
+            "type": .string("collabAgentToolCall"), "tool": .string("spawnAgent"),
+            "receiverThreadIds": .array([.string("child")]), "prompt": .string(String(repeating: "审", count: 1000))
+        ]
+        let rows = CodexSubagentItemProjection.contextSubagents(from: dispatch, parentThreadID: "main")
+        XCTAssertEqual(rows.first?.assignment?.count, 161)
+        XCTAssertNil(rows.first?.nickname)
+        XCTAssertNil(rows.first?.status)
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testDuplicateMemberUpdatesDoNotPublishAndOldHistoryCannotReopenTerminal() {
+        let store = SessionContextStore()
+        store.activate(profileID: "one")
+        let members = (0..<100).map {
+            SessionContextSubagent(id: "member-\($0)", parentThreadID: "main", status: "completed")
+        }
+        func apply(_ rows: [SessionContextSubagent]) {
+            store.upsert(SessionContextSnapshot(sessionID: "main", threadID: "main", subagents: rows, updatedAt: Date()),
+                         fallbackSessionID: "main")
+        }
+        apply(members)
+        var changes = 0
+        let observation = store.objectWillChange.sink { changes += 1 }
+        defer { observation.cancel() }
+        for index in 0..<1000 { apply([members[index % members.count]]) }
+        apply(members)
+        XCTAssertEqual(changes, 0)
+        var stale = SessionContextSubagent(id: "member-99", parentThreadID: "main", nickname: "Ada", status: "running")
+        stale.isHistory = true
+        stale.startsExecution = true
+        apply([stale])
+        XCTAssertEqual(store.context(for: "main")?.subagents.last?.status, "completed")
+        XCTAssertEqual(store.context(for: "main")?.subagents.last?.nickname, "Ada")
+        stale.isHistory = false
+        apply([stale])
+        XCTAssertEqual(store.context(for: "main")?.subagents.last?.status, "running")
+        store.activate(profileID: "two")
+        XCTAssertNil(store.context(for: "main"))
+        store.remove(profileID: "one")
+        store.activate(profileID: "one")
+        apply([members[99]])
+        XCTAssertEqual(store.context(for: "main")?.subagents.count, 1)
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testParentApprovalCardsRespectControlFailuresAndIndependentRequests() async throws {
+        let project = makeProject(id: "project-review")
+        let parent = makeSession(id: "main", projectID: project.id, title: "Main", status: "running", source: "codex")
+        let app = makeIsolatedAppStore()
+        app.token = "test-token"
+        let client = MockSessionStoreClient(projects: [project], sessions: [parent])
+        let socket = MockWebSocketClient()
+        let store = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                                 clientFactory: { client }, webSocketFactory: { socket })
+        await store.refreshAll(autoAttach: false)
+        store.takeOverSession(parent)
+        await store.selectSession(parent)
+        socket.emitStatus(.connected)
+        try await waitForWebSocketStatus(.connected, store: store)
+
+        func request(_ number: UInt64) -> SubagentApproval {
+            let summary = ApprovalSummary(id: "same", title: "verify", kind: "command", count: nil,
+                                          owningSessionID: "child", parentSessionID: parent.id)
+            return SubagentApproval(id: UUID(), approval: summary, order: number)
+        }
+        let first = request(1), second = request(2)
+        var row = SessionContextSubagent(id: "child", parentThreadID: parent.id, status: "running")
+        row.liveApprovals = [first, second]
+        let snapshot = SessionContextSnapshot(sessionID: parent.id, threadID: parent.id, subagents: [row])
+        let decoded = try JSONDecoder().decode(SessionContextSnapshot.self, from: JSONEncoder().encode(snapshot))
+        XCTAssertNil(decoded.subagents.first?.liveApprovals)
+        store.contextStore.upsert(snapshot, fallbackSessionID: parent.id)
+        store.sessionControlStateByID[parent.id] = .observing
+        store.decideSubagentApproval(first, decision: "accept")
+        XCTAssertTrue(socket.childDecisions.isEmpty)
+        store.sessionControlStateByID[parent.id] = .takenOver
+        store.decideSubagentApproval(request(3), decision: "accept")
+        XCTAssertTrue(socket.childDecisions.isEmpty)
+        store.decideSubagentApproval(first, decision: "decline")
+        store.decideSubagentApproval(first, decision: "accept")
+        store.decideSubagentApproval(second, decision: "accept")
+        XCTAssertEqual(socket.childDecisions.map { $0.1 }, [first.id, second.id])
+        XCTAssertTrue(socket.sentApprovals.isEmpty)
+        guard socket.childDecisions.count == 2 else { return }
+        store.clearPendingApprovalDecisions(sessionID: "child")
+        XCTAssertTrue(store.isSubagentApprovalPending(first))
+        socket.childDecisions[1].3("transport unavailable")
+        XCTAssertFalse(store.isSubagentApprovalPending(second))
+        XCTAssertTrue(store.isSubagentApprovalPending(first))
+        store.decideSubagentApproval(second, decision: "decline")
+        XCTAssertEqual(socket.childDecisions.map { $0.1 }, [first.id, second.id, second.id])
+        XCTAssertTrue(store.isSubagentApprovalPending(second))
+        row.liveApprovals = [second]
+        store.reconcileSubagentDecisions([row])
+        XCTAssertFalse(store.isSubagentApprovalPending(first))
+        XCTAssertTrue(store.isSubagentApprovalPending(second))
+        store.disconnectWebSocket()
+        XCTAssertTrue(store.contextStore.context(for: parent.id)?.subagents.first?.liveApprovals?.isEmpty == true)
+        XCTAssertNil(store.contextStore.context(for: parent.id)?.subagents.first?.pendingApproval)
+    }
+
+    func testRelatedReadCannotSwapAnotherChildOrReopenAfterDismissal() async throws {
+        let project = makeProject(id: "project-subagent")
+        let parent = makeSession(id: "main", projectID: project.id, title: "Main", status: "running", source: "codex")
+        let child = makeSession(id: "worker", projectID: project.id, title: "Worker", status: "running", source: "codex")
+        let app = makeIsolatedAppStore()
+        app.token = "test-token"
+        let response = try makeSessionResponse(session: child, recentOutput: nil)
+        var stop: (@MainActor () -> Void)?
+        let client = MockSessionStoreClient(projects: [project], sessions: [parent], sessionHandler: { id, _ in
+            if id == parent.id { return try makeSessionResponse(session: parent, recentOutput: nil) }
+            if id == "worker" { stop?() }
+            return response
+        })
+        let store = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore(),
+                                 clientFactory: { client }, webSocketFactory: { MockWebSocketClient() })
+        await store.refreshAll(autoAttach: false)
+        await store.selectSession(parent)
+        stop = { [weak store] in store?.stopRelatedSessionObservation(sessionID: "worker") }
+        for id in ["other", "worker"] {
+            let relation = SessionContextSubagent(id: id, parentThreadID: parent.id)
+            let result = await store.prepareRelatedSession(relation, parentSessionID: parent.id)
+            XCTAssertNil(result)
+            XCTAssertNil(store.relatedSessionSocket)
+            XCTAssertNil(store.sessionsByID[child.id])
+        }
+        XCTAssertTrue(client.requestedSessionIDs.contains("other"))
+        XCTAssertTrue(client.requestedSessionIDs.contains("worker"))
+        XCTAssertEqual(store.selectedSessionID, parent.id)
+    }
+}
+
+extension ConversationDataFlowTests {
+    func testReconnectedParentRequiresFreshOwnershipAndReissuesOneTicket() async throws {
+        let project = AgentProject(id: "project", name: "Project", path: "/workspace")
+        let pool = FakeCodexAppServerTransportPool()
+        let runtime = CodexAppServerSessionRuntime(
+            endpoint: "http://127.0.0.1", token: "test", transportFactory: { pool.make() },
+            configProvider: { makeDirectAppServerConfig(project: project, allowedMethods: ["initialize", "initialized"]) }
+        )
+        func connect(_ index: Int) async throws -> CodexAppServerConnection {
+            let opening = Task { try await runtime.ensureConnection() }
+            let transport = try await waitForFakeAppServerTransport(in: pool, index: index)
+            let initialize = try await waitForFakeAppServerRequest(transport, method: "initialize")
+            transportResponse(transport, id: initialize.id, result: #"{"userAgent":"fake-codex","platformFamily":"macos"}"#)
+            return try await opening.value
+        }
+        let request = CodexAppServerServerRequest(
+            id: .int(3), method: "item/commandExecution/requestApproval",
+            params: .object(["threadId": .string("worker"), "itemId": .string("same"), "command": .string("ls")])
+        )
+        let original = try await connect(0)
+        await runtime.recordSubagentOwner(child: "worker", parent: "main")
+        await runtime.handle(request, from: original)
+        let tickets = await runtime.activeApprovalTickets
+        let old = try XCTUnwrap(tickets.values.first)
+        await runtime.retireConnection(original)
+        let fresh = try await connect(1)
+        let subscription = await runtime.attachEventsDeferringStateReplay(sessionID: "main")
+        await runtime.handle(request, from: fresh)
+        let activity: [String: CodexAppServerJSONValue] = [
+            "type": .string("subAgentActivity"), "agentThreadId": .string("worker"), "kind": .string("started")
+        ]
+        let notice = CodexAppServerNotification(method: "item/started", params: .object([
+            "threadId": .string("main"), "item": .object(activity)
+        ]))
+        await runtime.handle(notice, from: original)
+        let unverified = await runtime.activeApprovalTickets
+        XCTAssertTrue(unverified.isEmpty)
+        _ = await runtime.historyMembers([activity], parent: "main")
+        await runtime.handle(request, from: fresh)
+        await runtime.completeDeferredStateReplay(sessionID: "main", token: subscription.token)
+        await runtime.finishAttachedEventStreams(sessionID: "main")
+        var restored: [SubagentApproval] = []
+        for await event in subscription.events {
+            if case .sessionContext(let context, _) = event {
+                restored += context.subagents.flatMap { $0.liveApprovals ?? [] }
+            }
+        }
+        XCTAssertEqual(restored.count, 1)
+        let current = try XCTUnwrap(restored.first)
+        XCTAssertNotEqual(current.id, old.id)
+        do {
+            try await runtime.respondToSubagentApproval(parent: "main", ticket: old, decision: "accept")
+            XCTFail("old approval must stay inactive")
+        } catch CodexAppServerSessionRuntimeError.approvalNotFound { }
+        try await runtime.respondToSubagentApproval(parent: "main", ticket: current, decision: "decline")
+        let transport = try XCTUnwrap(pool.transport(at: 1))
+        let reply = try await waitForFakeAppServerResponse(transport, id: request.id)
+        XCTAssertEqual(reply.result, .object(["decision": .string("decline")]))
+        await runtime.retireConnection(fresh)
+    }
+
+    func testParentSeesPendingQuestionWithoutCopyingPrivateFormOrOverridingExecution() async {
+        let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test")
+        let question = CodexAppServerServerRequest(
+            id: .int(2), method: "item/tool/requestUserInput",
+            params: .object(["threadId": .string("worker"), "itemId": .string("question"), "questions": .array([])])
+        )
+        await runtime.handle(question)
+        await runtime.recordSubagentOwner(child: "worker", parent: "main")
+        let stream = await runtime.attachEvents(sessionID: "main")
+        await runtime.handle(CodexAppServerNotification(
+            method: "serverRequest/resolved", params: .object(["threadId": .string("worker"), "requestId": .int(2)])
+        ))
+        await runtime.finishAttachedEventStreams(sessionID: "main")
+        let store = SessionContextStore()
+        store.upsert(SessionContextSnapshot(sessionID: "main", subagents: [
+            SessionContextSubagent(id: "worker", parentThreadID: "main", status: "running")
+        ]), fallbackSessionID: nil)
+        var states: [SubagentProductStatus] = []
+        for await event in stream {
+            if case .userInputRequest = event { XCTFail("form belongs to child") }
+            if case .sessionContext(let context, _) = event {
+                store.upsert(context, fallbackSessionID: nil)
+                if let member = store.context(for: "main")?.subagents.first {
+                    states.append(SubagentStatusPresentation.productStatus(for: member))
+                }
+            }
+        }
+        XCTAssertEqual(states, [.awaitingInput, .running])
     }
 }

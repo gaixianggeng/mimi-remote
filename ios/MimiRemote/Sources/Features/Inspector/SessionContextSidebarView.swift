@@ -432,32 +432,48 @@ struct SessionContextSidebarView: View {
         Section(L10n.text("ui.sub_agent")) {
             if subagents.isEmpty {
                 ContextEmptyRow(title: L10n.text("ui.no_sub_agents_yet"))
-            } else {
-                ForEach(subagents) { subagent in
-                    Button {
-                        openSubagentSession(subagent)
-                    } label: {
-                        SubagentContextRow(
-                            subagent: subagent,
-                            statusText: subagent.status.map(statusText)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .contentShape(Rectangle())
-                    .frame(minHeight: 44)
-                    .accessibilityLabel(subagentAccessibilityLabel(subagent))
-                    .accessibilityHint(L10n.text("ui.open"))
-                    .accessibilityIdentifier("context.subagent.\(subagent.id)")
+            } else if subagents.count >= SubagentStatusPresentation.collapseThreshold {
+                DisclosureGroup {
+                    subagentRows(subagents)
+                } label: {
+                    Text(SubagentStatusPresentation.summary(subagents, sessions: sessionStore.sessionsByID))
+                        .font(themeStore.uiFont(.caption, weight: .medium))
+                        .foregroundStyle(themeStore.tokens(for: colorScheme).secondaryText)
+                        .accessibilityIdentifier("context.subagent.group")
                 }
+            } else {
+                subagentRows(subagents)
             }
         }
     }
 
-    private func subagentAccessibilityLabel(_ subagent: SessionContextSubagent) -> String {
+    @ViewBuilder
+    private func subagentRows(_ subagents: [SessionContextSubagent]) -> some View {
+        ForEach(subagents) { subagent in
+            let status = SubagentStatusPresentation.productStatus(for: subagent, session: sessionStore.sessionsByID[subagent.id])
+            Button {
+                openSubagentSession(subagent)
+            } label: {
+                SubagentContextRow(
+                    subagent: subagent,
+                    productStatus: status
+                )
+            }
+            .buttonStyle(.plain)
+            .contentShape(Rectangle())
+            .frame(minHeight: 44)
+            .accessibilityLabel(subagentAccessibilityLabel(subagent, status))
+            .accessibilityHint(L10n.text("ui.open"))
+            .accessibilityIdentifier("context.subagent.\(subagent.id)")
+        }
+    }
+
+    private func subagentAccessibilityLabel(_ subagent: SessionContextSubagent, _ status: SubagentProductStatus) -> String {
         [
             subagent.displayName,
             subagent.role,
-            subagent.status.map(statusText),
+            status.localizedText,
+            subagent.assignment,
             subagent.statusMessage,
             subagent.canAcceptDirectInput == true ? nil : L10n.text("ui.read_only"),
         ]
@@ -992,40 +1008,10 @@ private struct SubagentContextRow: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     let subagent: SessionContextSubagent
-    let statusText: String?
+    let productStatus: SubagentProductStatus
 
     private var isReadOnly: Bool {
         subagent.canAcceptDirectInput != true
-    }
-
-    private var normalizedStatus: String {
-        subagent.status?.lowercased() ?? ""
-    }
-
-    private var statusSymbolName: String {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return "circle.fill"
-        case "completed", "complete", "success", "succeeded":
-            return "checkmark.circle.fill"
-        case "systemerror", "failed":
-            return "exclamationmark.triangle.fill"
-        default:
-            return "circle"
-        }
-    }
-
-    private func statusColor(tokens: ThemeTokens) -> Color {
-        switch normalizedStatus {
-        case "active", "running", "inprogress", "in_progress", "started":
-            return tokens.tint(for: .active)
-        case "completed", "complete", "success", "succeeded":
-            return .green
-        case "systemerror", "failed":
-            return .red
-        default:
-            return tokens.tertiaryText
-        }
     }
 
     var body: some View {
@@ -1048,7 +1034,13 @@ private struct SubagentContextRow: View {
                     .foregroundStyle(tokens.primaryText)
                     .lineLimit(2)
 
-                if let role = subagent.role, !role.isEmpty {
+                if let assignment = subagent.assignment, !assignment.isEmpty {
+                    Text(assignment)
+                        .font(themeStore.uiFont(.caption2))
+                        .foregroundStyle(tokens.secondaryText)
+                        .lineLimit(2)
+                }
+                if let role = subagent.role, !role.isEmpty, role != subagent.displayName {
                     Text(role)
                         .font(themeStore.uiFont(.caption2))
                         .foregroundStyle(tokens.secondaryText)
@@ -1056,11 +1048,9 @@ private struct SubagentContextRow: View {
                 }
 
                 HStack(spacing: 5) {
-                    Image(systemName: statusSymbolName)
-                        .foregroundStyle(statusColor(tokens: tokens))
-                    if let statusText, !statusText.isEmpty {
-                        Text(statusText)
-                    }
+                    Image(systemName: productStatus.symbolName)
+                        .foregroundStyle(productStatus.color(tokens: tokens))
+                    Text(productStatus.localizedText)
                     if isReadOnly {
                         Label(L10n.text("ui.read_only"), systemImage: "lock.fill")
                     }

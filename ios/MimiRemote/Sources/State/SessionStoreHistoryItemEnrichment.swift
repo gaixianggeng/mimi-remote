@@ -225,6 +225,12 @@ extension SessionStore {
             historyItemEnrichmentBySessionID[sessionID] = state
             return
         }
+        if !page.subagents.isEmpty, state.hostScope == appStore.activeHostScope {
+            contextStore.upsert(
+                SessionContextSnapshot(sessionID: sessionID, threadID: sessionID, subagents: page.subagents),
+                fallbackSessionID: sessionID
+            )
+        }
         let turnID = work.continuation.turnID
         state.loadedItemIDsByTurnID[turnID, default: []].formUnion(page.itemIDs)
         if let continuation = page.continuation {
