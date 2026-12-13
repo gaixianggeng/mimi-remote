@@ -707,13 +707,8 @@ struct ModelReasoningGridPopoverHost: View {
     let onRefresh: () -> Void
     let onAppearEnsureCatalog: () async -> Void
 
-    @State private var pickerWidth: CGFloat?
-
     private var pickerDetents: Set<PresentationDetent> {
-        if !dynamicTypeSize.isAccessibilitySize, let pickerWidth, pickerWidth < layout.minimumGridWidth {
-            return [.height(layout.listContentHeight(for: selection, options: options))]
-        }
-        return ModelReasoningGridPresentationChrome.presentationDetents(
+        ModelReasoningGridPresentationChrome.presentationDetents(
             layout: layout,
             isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
         )
@@ -764,8 +759,6 @@ struct ModelReasoningGridPopoverHost: View {
             horizontal: usesCompactPopover ? .popover : .sheet,
             vertical: .sheet
         )
-        // 以弹出面板实际宽度匹配列表或矩阵的高度，分屏缩放时同步更新。
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { pickerWidth = $0 }
         .presentationDetents(pickerDetents)
         .presentationDragIndicator(usesCompactPopover ? .hidden : .visible)
 
