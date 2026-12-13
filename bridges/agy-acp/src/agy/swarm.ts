@@ -151,6 +151,14 @@ export function isAgySubagentLaunchTool(state: AcpToolState): boolean {
   return !(meta && meta.is_mcp_tool_call === true);
 }
 
+// 成功回执可能只有提示文案，成员身份稍后才写入名单。显式返回的
+// 非空编号仍由 swarmAddChildSessionIds 校验，不能把无效编号当成派发。
+export function lacksSwarmReceiver(output: unknown): boolean {
+  if (!isRecord(output)) return true;
+  const ids = output.conversation_ids;
+  return output.conversation_id == null && (ids == null || (Array.isArray(ids) && ids.length === 0));
+}
+
 export function formatAgySwarmToolTitle(
   tool: AgySwarmToolName,
   action: string | undefined,

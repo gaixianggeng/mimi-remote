@@ -147,6 +147,51 @@ test("member failure is sticky until a distinct dispatch, partial snapshots and 
   expect(state(turn.snapshot(true))).toMatchObject({ memberStatus: "dispatched", dispatchItemId: "root:turn:1:tool:retry" });
 });
 
+test("a failed add cannot publish a receiver through its synthetic start", () => {
+  const items: ThreadItem[] = [];
+  const turn = new LiveTurn("root:turn:1", "root", "/workspace", (_, params) => {
+    if (params.item) items.push(params.item as ThreadItem);
+  });
+  turn.onUpdate({ ...launch, status: "failed" });
+  expect(items.map(item => item.type)).toEqual(["dynamicToolCall", "dynamicToolCall"]);
+  expect(turn.knownSwarmChildIds().size).toBe(0);
+  expect(turn.hasBackgroundWork()).toBe(false);
+});
+
+test("an add receipt without receiver fields buffers activity until the roster confirms its owner", () => {
+  for (const rawOutput of [{}, "ok", { message: "ok" }, { conversation_ids: [] }, { conversation_id: null }]) {
+    const items: ThreadItem[] = [];
+    const turn = new LiveTurn("root:turn:1", "root", "/workspace", (_, params) => {
+      if (params.item) items.push(params.item as ThreadItem);
+    });
+    turn.onUpdate({ ...launch, rawOutput });
+    turn.onUpdate(tool);
+    turn.registerKnownChildren([]);
+    expect(turn.snapshot(true).items.map(item => item.type)).toEqual(["dynamicToolCall"]);
+    expect(turn.hasBackgroundWork()).toBe(true);
+    expect(turn.knownSwarmChildIds().size).toBe(0);
+    turn.registerKnownChildren([{ conversationId: "worker", name: "tester", memberStatus: "running" }]);
+    turn.onUpdate(finish);
+    expect(state(turn.snapshot(true))).toMatchObject({
+      nickname: "@tester", activity: "Check snapshots", activityStatus: "failed", memberStatus: "running",
+    });
+    expect(items.some(item => item.type === "commandExecution")).toBe(false);
+    expect(turn.snapshot(true).items.some(item => item.type === "commandExecution")).toBe(false);
+  }
+});
+
+test("an unconfirmed prefix falls back to a normal tool exactly once when the turn ends", () => {
+  const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
+  turn.onUpdate({ ...launch, rawOutput: {} });
+  turn.onUpdate(tool);
+  turn.onUpdate(finish);
+  turn.endTracking("rosterUnavailable");
+  expect(turn.hasBackgroundWork()).toBe(false);
+  const { turn: snapshot } = turn.finish({ stopReason: "end_turn" });
+  expect(snapshot.items.map(item => item.type)).toEqual(["dynamicToolCall", "commandExecution"]);
+  expect(turn.knownSwarmChildIds().size).toBe(0);
+});
+
 test("a delayed roster can identify a worker without an ID in the dispatch response", () => {
   const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
   turn.onUpdate({ ...launch, rawOutput: undefined });

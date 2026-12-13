@@ -3,7 +3,7 @@ import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { TurnStatus } from "@mimi/appserver-kit/protocol/codex/v2/TurnStatus.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
 import type { AcpPromptResult, AcpSessionUpdate } from "../acp/types.ts";
-import { identifyAgySwarmTool, isAgySubagentLaunchTool, type AgySwarmMember } from "../agy/swarm.ts";
+import { identifyAgySwarmTool, isAgySubagentLaunchTool, lacksSwarmReceiver, type AgySwarmMember } from "../agy/swarm.ts";
 import { SwarmTracker, type TrackingEnd } from "../agy/swarmTracker.ts";
 import {
   acpToolToThreadItem,
@@ -357,7 +357,10 @@ export class LiveTurn {
             }
           }
           this.toolStates.set(rawToolCallId, merged);
-          const started = acpToolToThreadItem({ ...merged, status: "in_progress" }, this.cwd, true, this.threadId);
+          // A synthetic started frame must never turn a failed receipt into a receiver.
+          const start = { ...merged, status: "in_progress" };
+          if (terminal && isAgySubagentLaunchTool(merged)) start.rawOutput = undefined;
+          const started = acpToolToThreadItem(start, this.cwd, true, this.threadId);
           this.emitStarted(started);
         } else {
           this.toolStates.set(rawToolCallId, merged);
@@ -367,7 +370,7 @@ export class LiveTurn {
           const identity = identifyAgySwarmTool(merged);
           if (identity && !identity.mcp) this.completedSwarmCalls.add(rawToolCallId);
           if (merged.status === "completed" && identity?.tool === "swarm" && isAgySubagentLaunchTool(merged)
-            && merged.rawOutput == null) {
+            && lacksSwarmReceiver(merged.rawOutput)) {
             this.awaitingRoster = true;
           }
           this.emitCompleted(item);

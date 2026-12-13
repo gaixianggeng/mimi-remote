@@ -19,7 +19,8 @@ function roster(status: MemberStatus): SwarmSnapshot {
 }
 
 // 通过真实 ACP framing 连接进程内的合成数据源。测试时钟只在测试显式放行时前进。
-async function harness(requests = false) {
+async function harness(scenario: "normal" | "requests" | "delayedRoster" = "normal") {
+  const delayedRoster = scenario === "delayedRoster";
   const approvals = new Map<string, { params: Record<string, unknown>; decide: (value: unknown) => void }>();
   const pending = deferred<void>();
   const approved = deferred<unknown>();
@@ -28,9 +29,16 @@ async function harness(requests = false) {
     onPrompt: async ({ emitUpdate, requestPermission }) => {
       emitUpdate({
         sessionUpdate: "tool_call", toolCallId: "add", kind: "other", title: "Run swarm",
-        status: "completed", rawInput: { action: "add", name: "review" }, rawOutput: { conversation_id: "worker" },
+        status: "completed", rawInput: { action: "add", name: "review" },
+        rawOutput: delayedRoster ? {} : { conversation_id: "worker" },
       });
-      if (requests) {
+      if (delayedRoster) {
+        emitUpdate({
+          sessionUpdate: "tool_call", toolCallId: "worker:step", kind: "execute",
+          title: "Check snapshots", status: "in_progress",
+        });
+      }
+      if (scenario === "requests") {
         for (const command of ["first", "second"]) {
           void requestPermission({
             toolCallId: "worker:" + command, title: "Run " + command, kind: "execute", rawInput: { command },
@@ -47,7 +55,7 @@ async function harness(requests = false) {
   const client = new AcpClient(transport, { clientInfo: { name: "test", version: "1" } });
   await client.initialize();
   let now = 0;
-  let current = roster("running");
+  let current: SwarmSnapshot = delayedRoster ? { availability: "missing", members: [] } : roster("running");
   let paused = deferred<void>();
   let clockTick = deferred<void>();
   const completed = deferred<string>();
@@ -87,7 +95,7 @@ async function harness(requests = false) {
   await runtime.startTurn({
     input: [{ type: "text", text: "/swarm", text_elements: [] }], clientUserMessageId: null, settings: {},
   });
-  await paused.promise;
+  await Promise.race([paused.promise, completed.promise]);
   return {
     runtime, root, client, approvals, pending, approved, rejected,
     latest: () => latest,
@@ -108,8 +116,26 @@ async function harness(requests = false) {
   };
 }
 
+test("a late roster after an empty add receipt keeps the turn open without exposing the worker command", async () => {
+  const h = await harness("delayedRoster");
+  try {
+    expect(h.runtime.isBusy()).toBe(true);
+    const before = h.runtime.liveHistoryTurns()!.at(-1)!;
+    expect(before.items.some(item => item.type === "commandExecution" || item.type === "collabAgentToolCall")).toBe(false);
+    await h.tick(roster("running"));
+    expect(h.latest()).toMatchObject({ memberStatus: "running", activity: "Check snapshots", nickname: "@review" });
+    const after = h.runtime.liveHistoryTurns()!.at(-1)!;
+    expect(after.items.some(item => item.type === "commandExecution")).toBe(false);
+    await h.tick(roster("completed"));
+    expect(await h.completed).toBe("completed");
+    expect(h.latest()).toMatchObject({ memberStatus: "completed" });
+  } finally {
+    await h.close();
+  }
+});
+
 test("coordinator returns first, two approvals survive a roster refresh and resolve independently", async () => {
-  const h = await harness(true);
+  const h = await harness("requests");
   try {
     await h.pending.promise;
     expect(h.runtime.isBusy()).toBe(true);
@@ -140,7 +166,7 @@ test("coordinator returns first, two approvals survive a roster refresh and reso
 });
 
 test("background Stop wakes the waiter and cancels only unfinished work", async () => {
-  const h = await harness(true);
+  const h = await harness("requests");
   try {
     await h.pending.promise;
     h.runtime.interrupt(h.runtime.activeTurnId);
