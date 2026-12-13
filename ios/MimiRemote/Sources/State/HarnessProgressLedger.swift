@@ -28,6 +28,7 @@ final class HarnessProgressLedger {
     private var order: [String] = []
     private var deletedTaskIDs = Set<String>()
     private var teamThrough = -1
+    private var confirmedTeam: ClosedRange<Int>?
     private var teamTurn: TurnID?
     private var pendingMutation: (seq: Int, turn: TurnID?, task: Fact.Task)?
     private var pendingTasks: [String: Fact.Task] = [:]
@@ -84,17 +85,18 @@ final class HarnessProgressLedger {
                 guard let turn = fact.turn, fact.seq > (stepsThrough[turn] ?? -1) else { continue }
                 stepsThrough[turn] = fact.seq
                 plans[turn] = plan
+            case .teamLocation(let task):
+                // A surviving row can predate the deletion of its siblings.
+                // Locate only the same confirmed board, never update its rows.
+                guard !frozen, let confirmedTeam, confirmedTeam.upperBound == teamThrough,
+                      confirmedTeam.contains(fact.seq), confirms(task, in: tasks),
+                      let turn = fact.turn else { continue }
+                if task.status == "deleted" { deletedTaskIDs.insert(task.id) }
+                guard turn != teamTurn else { continue }
+                teamTurn = turn
+                rendered = false
             case .teamChange(let task):
-                guard fact.seq > teamThrough else {
-                    // A page older than an unscoped snapshot can locate the
-                    // sole task, but cannot replace it or move a newer list.
-                    if !frozen, teamTurn == nil, tasks.count == 1, tasks[task.id] == task,
-                       let turn = fact.turn {
-                        teamTurn = turn
-                        rendered = false
-                    }
-                    continue
-                }
+                guard fact.seq > teamThrough else { continue }
                 teamThrough = fact.seq
                 pendingMutation = (fact.seq, fact.turn, task)
                 pendingTasks[task.id] = task
@@ -119,6 +121,7 @@ final class HarnessProgressLedger {
                 pendingTasks.removeValue(forKey: task.id)
             case .teamSnapshot(let list, let failed):
                 guard fact.seq >= teamThrough else { continue }
+                let previousSequence = teamThrough
                 var next: [String: Fact.Task] = [:]
                 for task in list where task.status != "deleted" { next[task.id] = task }
                 teamThrough = fact.seq
@@ -128,6 +131,7 @@ final class HarnessProgressLedger {
                     frozen = true
                     continue
                 }
+                var earliest = fact.seq
                 if let pendingMutation {
                     // A later snapshot may include a different task's change in
                     // an unseen turn. Only a fully accounted list can move.
@@ -136,10 +140,16 @@ final class HarnessProgressLedger {
                     for task in pendingTasks.values where task.status == "deleted" { deletedTaskIDs.insert(task.id) }
                 } else if next != tasks.filter({ $0.value.status != "deleted" }) {
                     teamTurn = nil
+                } else if !frozen, let confirmedTeam, confirmedTeam.upperBound == previousSequence,
+                          (fact.teamUnchangedAfter ?? fact.seq) <= previousSequence {
+                    // A reconnect can advance past an in-flight history page.
+                    // An equal list alone cannot rule out intervening deletions.
+                    earliest = confirmedTeam.lowerBound
                 }
                 pendingMutation = nil
                 pendingTasks.removeAll()
                 frozen = false
+                confirmedTeam = earliest...fact.seq
                 tasks = next
                 order = list.map(\.id)
                 rendered = false
