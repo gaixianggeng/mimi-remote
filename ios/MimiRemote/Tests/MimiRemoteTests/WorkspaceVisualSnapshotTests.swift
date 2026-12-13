@@ -290,7 +290,6 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
             selectedSessionRuntime: .constant(.codex),
             onStartSession: { _, _ in },
             onOpenSession: { _ in },
-            manageConnections: hasBottomTabBar ? {} : nil,
             embedsNavigationStack: false,
             appearanceStore: appearanceStore,
             initialWorkspaceID: projects[0].id,
@@ -311,6 +310,13 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
         .environment(\.dynamicTypeSize, dynamicTypeSize)
         .frame(width: width, height: height)
 
+        // iOS 27 的玻璃边框和阴影不同。手机宽度沿用该系统原有基线，iOS 26 保留 CI 基线。
+        let baseline: String?
+        if #available(iOS 27.0, *), hasBottomTabBar {
+            baseline = "ios27"
+        } else {
+            baseline = nil
+        }
         if let failure = verifySnapshot(
             of: view,
             as: .image(
@@ -318,6 +324,7 @@ final class WorkspaceVisualSnapshotTests: XCTestCase {
                 precision: precision,
                 layout: .fixed(width: width, height: height)
             ),
+            named: baseline,
             snapshotDirectory: referenceSnapshotDirectory,
             testName: testName
         ) {
