@@ -439,7 +439,6 @@ extension ConversationDataFlowTests {
                 .environmentObject(theme)
                 .environment(\.phoneConversationKeyboardVisible, keyboard)
                 .environment(\.horizontalSizeClass, .compact)
-                .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
                 .defaultAppStorage(defaults)
                 .frame(width: 374, height: 360)
         }
@@ -507,7 +506,6 @@ extension ConversationDataFlowTests {
                 .environmentObject(theme)
                 .environment(\.dynamicTypeSize, type)
                 .environment(\.horizontalSizeClass, width < 600 ? .compact : .regular)
-                .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
                 .defaultAppStorage(defaults)
                 .frame(width: width, height: 400)
         }
