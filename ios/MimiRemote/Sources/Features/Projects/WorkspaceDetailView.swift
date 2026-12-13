@@ -332,6 +332,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     let onOpenSession: (AgentSession) -> Void
     var bottomContentMargin: CGFloat? = nil
 
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
         // 与会话页使用同一条可用宽度规则；工作区不能再按页面身份选择另一套行密度。
@@ -457,20 +459,8 @@ struct WorkspaceDetailView<StatusLine: View>: View {
             }
 
             if browseScope.singleRuntimeChoice == .codex, let openAllSessions {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(L10n.text("ui.workspace_current_directory_sessions"))
-                        .foregroundStyle(tokens.secondaryText)
-                        .accessibilityIdentifier("workspace.currentDirectorySessions")
-                    Button(action: openAllSessions) {
-                        Text(L10n.text("ui.view_all_sessions"))
-                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(tokens.accent)
-                    .accessibilityIdentifier("workspace.viewAllSessions")
-                }
-                .font(themeStore.uiFont(.caption))
+                WorkspaceDirectoryScopeRow(isPad: isPad, openAllSessions: openAllSessions)
+                    .padding(.horizontal, isPad ? rowDensity.horizontalPadding : 0)
             }
 
             if browseScope.isAll, let mergedPartialNotice, !mergedPartialNotice.isEmpty, !recentSessions.isEmpty {
@@ -561,8 +551,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
         }
     }
 
-    /// 需要处理 / 正在运行 / 最近会话三段保留标题与计数；12 小时边界再把「最近会话」
-    /// 拆成前后两小节。分段全部由小节标题和留白表达，没有卡片参与。
+    /// iPad 通过行尾日期区分会话时间，保留状态分组，近期会话连续排列。
     /// 分段本身取代了原来那条“运行中 · 刚刚活跃”摘要——它只描述第一条，却读起来像在描述整个列表。
     @ViewBuilder
     private func groupedSessionSections(
@@ -631,7 +620,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     ) -> some View {
         // 分界线的意义是「上面是新的、下面是旧的」。最新一条就已超过 12 小时时上半边是空的，
         // 它会退化成悬在列表顶部的标题，被读成整段列表的名字；此时不再分界。
-        if let firstStaleIndex,
+        if !isPad, let firstStaleIndex,
            WorkspaceSessionAgeBoundary.showsBoundary(firstStaleIndex: firstStaleIndex) {
             let currentFamilies = Array(families.prefix(firstStaleIndex))
             let staleFamilies = Array(families.dropFirst(firstStaleIndex))
@@ -714,7 +703,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                     density: rowDensity,
                     identityFallback: identityFallback,
                     leadingSlot: browseScope.isAll ? .runtimeIcon : .none,
-                    showsSessionPreview: UIDevice.current.userInterfaceIdiom == .pad && rowDensity == .table,
+                    showsSessionPreview: isPad && rowDensity == .table,
                     showsWorkspacePin: true,
                     currentDate: currentDate,
                     calendar: calendar,
@@ -1057,6 +1046,58 @@ struct WorkspaceDetailView<StatusLine: View>: View {
                 .strokeBorder(tokens.warning.opacity(0.35), lineWidth: 1)
         }
         .accessibilityIdentifier("workspace.runtimeDiagnosticBanner")
+    }
+}
+
+private struct WorkspaceDirectoryScopeRow: View {
+    @EnvironmentObject private var themeStore: ThemeStore
+    @Environment(\.colorScheme) private var colorScheme
+    @ScaledMetric(relativeTo: .caption) private var captionSize: CGFloat = 12
+
+    let isPad: Bool
+    let openAllSessions: () -> Void
+
+    var body: some View {
+        let tokens = themeStore.tokens(for: colorScheme)
+        let scope = Text(isPad
+            ? L10n.text("ui.workspace_current_directory_inline")
+            : L10n.text("ui.workspace_current_directory_sessions"))
+            .foregroundStyle(tokens.secondaryText)
+            .accessibilityIdentifier("workspace.currentDirectorySessions")
+        let link = Button(action: openAllSessions) {
+            HStack(spacing: 3) {
+                Text(L10n.text("ui.view_all_sessions"))
+                if isPad {
+                    Image(systemName: "chevron.forward")
+                        .imageScale(.small)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(tokens.accent)
+        .accessibilityIdentifier("workspace.viewAllSessions")
+
+        ViewThatFits(in: .horizontal) {
+            if isPad {
+                HStack(spacing: 8) {
+                    scope
+                    Text(verbatim: "·")
+                        .foregroundStyle(tokens.secondaryText)
+                        .accessibilityHidden(true)
+                    link
+                }
+                .fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                scope
+                link
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(isPad ? themeStore.uiFont(size: captionSize) : themeStore.uiFont(.caption))
     }
 }
 

@@ -2016,7 +2016,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     }
 
     @MainActor
-    private func findAccessibilityElement(identifier: String, in root: UIView?) -> NSObject? {
+    func findAccessibilityElement(identifier: String, in root: UIView?) -> NSObject? {
         guard let root else { return nil }
         var visited = Set<ObjectIdentifier>()
 
@@ -2444,7 +2444,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     }
 
     @MainActor
-    private func waitUntil(
+    func waitUntil(
         timeout: Duration,
         pollInterval: Duration = .milliseconds(25),
         condition: () -> Bool
