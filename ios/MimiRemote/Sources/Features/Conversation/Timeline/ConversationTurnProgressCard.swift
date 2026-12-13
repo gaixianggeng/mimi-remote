@@ -63,6 +63,7 @@ struct ConversationTurnProgressCard: View {
             if isExpanded, let plan = presented.plan {
                 steps(plan)
             }
+            if isExpanded, let team = presented.team { steps(team, team: true) }
             let visible = isExpanded ? presented.members : presented.attention
             if !visible.isEmpty {
                 Divider()
@@ -87,7 +88,8 @@ struct ConversationTurnProgressCard: View {
     }
 
     private func synchronize() {
-        guard detailActive, !scrolling, slot.content != presented else { return }
+        let revocable = presented.team != nil || presented.members.first?.relation.harnessMember == true
+        guard (revocable || (detailActive && !scrolling)), slot.content != presented else { return }
         willChangeLayout()
         presented = slot.content
     }
@@ -100,9 +102,9 @@ struct ConversationTurnProgressCard: View {
     }
 
     @ViewBuilder
-    private func steps(_ plan: TurnPlanSnapshot) -> some View {
+    private func steps(_ plan: TurnPlanSnapshot, team: Bool = false) -> some View {
         Divider()
-        heading("ui.turn_progress_steps")
+        heading(team ? "ui.turn_progress_team" : "ui.turn_progress_steps")
         if let explanation = plan.explanation, !explanation.isEmpty {
             Text(explanation)
                 .font(themeStore.uiFont(.callout))
@@ -228,6 +230,9 @@ extension TurnProgressContent {
             labels.append(plan.isCompleteList
                 ? L10n.format("ui.turn_progress_completed_count", completedSteps, plan.steps.count)
                 : L10n.format("ui.turn_progress_known_steps", plan.steps.count))
+        }
+        if let team {
+            labels.append(L10n.format("ui.turn_progress_team_count", team.steps.count))
         }
         return labels.joined(separator: "\n")
     }

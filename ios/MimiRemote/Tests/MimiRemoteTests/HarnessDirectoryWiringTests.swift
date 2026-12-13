@@ -23,6 +23,38 @@ final class HarnessDirectoryWiringTests: XCTestCase {
         XCTAssertFalse(fixture.store.isNativeHarnessDirectoryEnabled)
     }
 
+    func testTeamGapBypassesWarmHistoryOnlyForCurrentParent() async throws {
+        for (switchAway, failedProjection) in [(false, false), (false, true), (true, false)] {
+            let fixture = try makeFixture(enabled: true)
+            let store = fixture.store
+            let parent = session(id: "team-root")
+            let bundle = fixture.appStore.runtimeBundle(endpoint: fixture.appStore.endpoint, token: fixture.appStore.token)
+            XCTAssertNotNil(bundle.harness)
+            store.sessions = [parent]
+            store.selectedSessionID = parent.id
+            let loaded = await store.loadHistory(for: parent, quiet: true)
+            XCTAssertTrue(loaded)
+            XCTAssertTrue(store.canReuseLoadedHistory(for: parent, loadMode: .full))
+            let task = HarnessProgressFact.Task(id: "A", revision: 3, title: "Review", status: "completed",
+                                                owner: nil, dependencies: [])
+            var change = SessionContextSnapshot(sessionID: parent.id)
+            let payload: HarnessProgressFact.Payload = failedProjection ? .teamSnapshot([], frozen: true) : .teamChange(task)
+            change.harnessFacts = [.init(seq: 5, turn: "t", payload: payload)]
+            var snapshot = SessionContextSnapshot(sessionID: parent.id)
+            snapshot.harnessFacts = [.init(seq: 5, turn: nil, payload: .teamSnapshot([task], frozen: false))]
+            let fresh = HistoryMessagesPage(messages: [], context: snapshot)
+            fixture.client.messagesPageHandler = { _ in fresh }
+            for _ in 0..<8 { store.applyLiveContext(change, fallbackSessionID: nil) }
+            if switchAway { store.selectedSessionID = nil }
+            for _ in 0..<300 {
+                try await Task.sleep(for: .milliseconds(2))
+                if switchAway || store.contextStore.context(for: parent.id)?.harnessTeam?.isCompleteList == true { break }
+            }
+            XCTAssertEqual(fixture.client.requestedMessageSessionIDs, Array(repeating: parent.id, count: switchAway ? 1 : 2))
+            XCTAssertEqual(store.contextStore.context(for: parent.id)?.harnessTeam?.isCompleteList, !switchAway)
+        }
+    }
+
     func testHarnessOnlyHostSelectsNativeRuntimeForWorkspaceBootstrap() async throws {
         let client = MockSessionStoreClient(
             projects: [],

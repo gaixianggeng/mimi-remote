@@ -150,6 +150,7 @@ extension SessionStore {
     /// 宿主退役或通道变为不可用时停止观察。页面切换保留宿主级订阅。
     func stopNativeHarnessHostEvents(onlyIfUnavailable: Bool = false) {
         guard !onlyIfUnavailable || !isNativeHarnessDirectoryEnabled else { return }
+        contextStore.clearHarnessAccess()
         if !onlyIfUnavailable {
             cancelNativeHarnessRecovery()
             nativeHarnessAvailabilityObservation = nil
@@ -193,6 +194,52 @@ extension SessionStore {
         }
         setErrorMessage(message)
         objectWillChange.send()
+    }
+
+    func applyLiveContext(_ context: SessionContextSnapshot, fallbackSessionID: SessionID?) {
+        let id = context.sessionID ?? fallbackSessionID
+        let checkTeam = context.harnessFacts.contains { fact in
+            switch fact.payload {
+            case .teamChange, .teamSnapshot: return true
+            default: return false
+            }
+        }
+        contextStore.upsert(context, fallbackSessionID: fallbackSessionID)
+        if checkTeam, contextStore.context(for: id)?.harnessTeam?.isCompleteList == false,
+           let parent = selectedSession, parent.id == id, parent.runtimeProvider == Self.nativeHarnessRuntimeProvider,
+           let client = appStore.activeRuntimeBundle?.harness {
+            let selection = currentSelectionLease()
+            contextStore.recoverHarnessTeam(for: parent.id) { [weak self, weak client] in
+                guard let self, let client, self.appStore.activeRuntimeBundle?.harness === client,
+                      self.isSelectionLeaseCurrent(selection), self.isNativeHarnessDirectoryEnabled,
+                      !self.isAppInBackground, !self.isNetworkUnavailable,
+                      self.selectedSession?.runtimeProvider == Self.nativeHarnessRuntimeProvider else { return .failed }
+                let joined = self.historyLoadJobsBySessionID[parent.id] != nil
+                // A cached page cannot cover a gap first observed on follow.
+                guard await self.loadHistory(for: parent, quiet: true, force: true) else { return .failed }
+                return joined ? .joined : .loaded
+            }
+        }
+        refreshHarnessMembers(for: context, fallbackSessionID: fallbackSessionID)
+    }
+
+    func refreshHarnessMembers(for context: SessionContextSnapshot, fallbackSessionID: SessionID?) {
+        guard context.harnessFacts.contains(where: { fact in
+            switch fact.payload {
+            case .catalog, .settlement: return true
+            case .catalogSnapshot(let rows): return !rows.isEmpty
+            default: return false
+            }
+        }), isNativeHarnessDirectoryEnabled,
+           let parent = context.sessionID ?? fallbackSessionID,
+           let session = sessionsByID[parent], session.runtimeProvider == Self.nativeHarnessRuntimeProvider,
+           let workspace = workspaceForSession(session), isCurrentWorkspaceIdentity(workspace) else { return }
+        // Reuse the workspace coordinator. It coalesces overlapping invalidations
+        // and only polls while the directory is actually visible.
+        nativeHarnessDirectoryInstance().activate(query: .init(
+            hostScope: appStore.activeHostScope, runtimeProvider: Self.nativeHarnessRuntimeProvider,
+            scope: .workspace(id: workspace.id, path: standardizedSessionListPath(workspace.path))
+        ))
     }
 
     /// 为一个工作区发起原生目录刷新。

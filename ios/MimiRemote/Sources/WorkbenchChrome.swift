@@ -1362,7 +1362,11 @@ private struct RelatedSessionContent: View {
     let onClose: () -> Void
 
     private var relation: SessionContextSubagent {
-        contextStore.context(for: parentSessionID)?.subagents.first(where: { $0.id == initial.id }) ?? initial
+        if let current = contextStore.context(for: parentSessionID)?.subagents.first(where: { $0.id == initial.id }) {
+            return current
+        }
+        guard initial.harnessMember else { return initial }
+        return SessionContextSubagent(id: "", status: "unavailable", canAcceptDirectInput: false)
     }
 
     @State private var attempt = 0

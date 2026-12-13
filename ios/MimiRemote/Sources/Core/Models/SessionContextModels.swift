@@ -19,6 +19,8 @@ struct SessionContextSnapshot: Codable, Hashable {
     /// 不在 CodingKeys 中，不进入持久化。
     var tokenUsage: AppServerTokenUsageSample?
     var progressChanges: [TurnProgressUpdate] = []
+    var harnessFacts: [HarnessProgressFact] = []
+    var harnessTeam: TurnPlanSnapshot?
 
     enum CodingKeys: String, CodingKey {
         case sessionID = "session_id"
@@ -260,6 +262,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
     var swarm: SwarmMemberSnapshot?
     // Derived from the Claude bridge. Never a session address.
     var claude: ClaudeMemberExecution?
+    var harnessMember = false
     var startsExecution = false
     var isHistory = false
     var id: String

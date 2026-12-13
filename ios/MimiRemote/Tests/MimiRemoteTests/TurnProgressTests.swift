@@ -266,6 +266,10 @@ extension TurnProgressTests {
                 .init(title: "并行核对结果", status: "inProgress", priority: "high"),
                 .init(title: "复核待定项", status: "unknown", priority: "low", rawStatus: "deferred")
             ]), ["running", "dispatched"]),
+            ("deepseek", .init(steps: [
+                .init(title: "核对并行状态", status: "inProgress"),
+                .init(title: "检查断线重连", status: "inProgress")
+            ]), []),
             ("plan", plan, []), ("parallel", nil, ["running", "running"]),
             ("approval", plan, ["running", "completed", "running", "waiting_for_approval"]),
             ("failure", nil, ["failed", "cancelled"]), ("complete", nil, ["completed"]),
@@ -289,6 +293,12 @@ extension TurnProgressTests {
                 members[1].nickname = "测试"
                 members[1].assignment = "检查恢复流程"
                 members[1].claude = ClaudeMemberExecution(background: true, workerRestart: false)
+            }
+            if label == "deepseek" {
+                apply(.init(turnID: "demo", harnessReplacement: true, team: .init(steps: [
+                    .init(title: "梳理目录", status: "completed", taskID: "a"),
+                    .init(title: "验收报告", status: "pending", taskID: "b", dependencies: ["a"])
+                ])), to: store)
             }
             apply(.init(turnID: "demo", plan: steps, members: members), to: store)
             let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "demo"))
@@ -600,5 +610,305 @@ extension TurnProgressTests {
             XCTAssertEqual(slot.content.plan?.steps.first?.taskID, "7")
             XCTAssertEqual(slot.content.members.first?.relation.canAcceptDirectInput, false)
         }
+    }
+}
+
+// Synthetic native journal shapes based on the Harness protocol source.
+extension TurnProgressTests {
+    private typealias Fact = HarnessProgressFact
+    private func harnessRows(running: Bool = false) throws -> [AgentSession] {
+        let values: HarnessJSONValue = .object(["items": .array([
+            .object(["sessionId": .string(scope.sessionID), "cwd": .string("/workspace")]),
+            .object(["sessionId": .string("member"), "parentSessionId": .string(scope.sessionID),
+                     "running": .bool(running), "cwd": .string("/workspace")]),
+            .object(["sessionId": .string("other"), "parentSessionId": .string("foreign"),
+                     "running": .bool(true), "cwd": .string("/workspace")])
+        ])])
+        return try HarnessSessionDirectoryDecoding.sessionsPage(from: values, runtimeProvider: "deepseek", workspace: nil).sessions
+    }
+
+    private func send(_ facts: [Fact], to store: SessionContextStore) {
+        var state = SessionContextSnapshot(sessionID: scope.sessionID)
+        state.harnessFacts = facts
+        store.upsert(state, fallbackSessionID: nil)
+    }
+
+    private func task(_ id: String, _ rev: Int, _ state: String = "pending", blocked: [String] = []) -> Fact.Task {
+        Fact.Task(id: id, revision: rev, title: "Task \(id)", status: state,
+                  owner: "member", dependencies: blocked)
+    }
+
+    func testDeepSeekDirectoryIntersectionRevocationAndReusedWorker() throws {
+        let store = store()
+        let first = Fact.Child(id: "member", created: 100, label: "Reviewer", local: true)
+        let other = Fact.Child(id: "other", created: 101, label: "Hidden", local: true)
+        send([
+            .init(seq: 1, turn: "t", payload: .catalog(first)),
+            .init(seq: 2, turn: "t", payload: .catalog(other)),
+            .init(seq: 3, turn: "t", payload: .checklist(.init(steps: [.init(title: "A", status: "pending")]))),
+            .init(seq: 4, turn: "t", payload: .teamChange(task("one", 1)))
+        ], to: store)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        XCTAssertTrue(slot.content.members.isEmpty)
+        XCTAssertNil(slot.content.team?.steps.first?.ownerLabel)
+        store.replaceHarnessDirectory(try harnessRows(), workspace: "w")
+        XCTAssertEqual(slot.content.members.map(\.id), ["member"])
+        XCTAssertEqual(slot.content.members.first?.status, .unknown)
+        XCTAssertEqual(slot.content.team?.steps.first?.ownerLabel, "Reviewer")
+        let settlement = Fact(seq: 5, turn: "t", payload: .settlement("member", "completed"))
+        send([settlement], to: store)
+        XCTAssertEqual(slot.content.members.first?.status, .completed)
+        store.replaceHarnessDirectory(try harnessRows(running: true), workspace: "w")
+        send([settlement], to: store)
+        XCTAssertEqual(slot.content.members.first?.status, .running)
+        store.replaceHarnessDirectory(try harnessRows(), workspace: "w")
+        XCTAssertEqual(slot.content.members.first?.status, .unknown)
+        store.clearHarnessAccess(revoking: ["member"])
+        XCTAssertTrue(slot.content.members.isEmpty)
+        XCTAssertNil(slot.content.team?.steps.first?.ownerLabel)
+        XCTAssertEqual(slot.content.plan?.steps.count, 1)
+        XCTAssertTrue(store.context(for: scope.sessionID)?.subagents.isEmpty == true)
+        store.replaceHarnessDirectory(try harnessRows(), workspace: "w")
+        XCTAssertTrue(slot.content.members.isEmpty)
+    }
+
+    func testDeepSeekTeamGraphDeletionRevisionGapAndSnapshotRecoveryAcrossTurns() throws {
+        let store = store()
+        func receive(_ seq: Int, _ task: Fact.Task, _ turn: String = "t") {
+            send([.init(seq: seq, turn: turn, payload: .teamChange(task))], to: store)
+        }
+        receive(1, task("A", 1))
+        receive(3, task("B", 1, "in_progress", blocked: ["A"]))
+        let before = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        XCTAssertEqual(before.content.team?.steps.last?.dependencies, ["A"])
+        receive(5, task("B", 2), "next")
+        XCTAssertTrue(before.content.isEmpty)
+        let after = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "next"))
+        receive(6, task("A", 2, "deleted"), "next")
+        receive(1, task("A", 1))
+        XCTAssertEqual(after.content.team?.steps.map(\.taskID), ["B"])
+        receive(8, task("B", 4, "completed"), "next")
+        XCTAssertFalse(try XCTUnwrap(after.content.team?.isCompleteList))
+        XCTAssertEqual(after.content.team?.steps.first?.status, "pending")
+        send([.init(seq: 9, turn: "next", payload: .teamSnapshot([task("B", 4, "completed")], frozen: false))], to: store)
+        XCTAssertEqual(after.content.team?.steps.first?.status, "completed")
+        receive(10, task("C", 1, blocked: ["B"]), "next")
+        receive(11, task("B", 5, blocked: ["C"]), "next")
+        XCTAssertNotNil(after.content.team?.explanation)
+        XCTAssertEqual(after.content.team?.steps.first?.dependencies, [])
+        send([.init(seq: 12, turn: "next", payload: .teamSnapshot([], frozen: false))], to: store)
+        XCTAssertTrue(after.content.isEmpty)
+        XCTAssertNil(store.context(for: scope.sessionID)?.harnessTeam)
+    }
+
+    func testDeepSeekTeamGapWaitsForEveryObservedRevisionAndLeavesOrdinaryTurnsAlone() throws {
+        let store = store()
+        let first = task("A", 1)
+        let latest = task("A", 3, "completed")
+        let other = task("B", 1, "in_progress")
+        func snapshot(_ seq: Int, _ tasks: [Fact.Task], failed: Bool = false) {
+            send([.init(seq: seq, turn: "ordinary", payload: .teamSnapshot(tasks, frozen: failed))], to: store)
+        }
+        send([.init(seq: 1, turn: "first", payload: .teamChange(first))], to: store)
+        let original = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "first"))
+        snapshot(2, [first])
+        XCTAssertEqual(original.content.team?.steps.map(\.taskID), ["A"])
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "ordinary"))
+        send([
+            .init(seq: 3, turn: "next", payload: .teamChange(latest)),
+            .init(seq: 5, turn: "next", payload: .teamChange(other))
+        ], to: store)
+        snapshot(4, [latest])
+        snapshot(5, [first, other])
+        snapshot(5, [latest, latest])
+        snapshot(5, [latest, other], failed: true)
+        XCTAssertFalse(try XCTUnwrap(original.content.team?.isCompleteList))
+        XCTAssertEqual(original.content.team?.steps.map(\.status), ["pending"])
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "next"))
+        snapshot(5, [latest, other])
+        let next = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "next"))
+        XCTAssertTrue(original.content.isEmpty)
+        XCTAssertEqual(next.content.team?.steps.map(\.status), ["completed", "inProgress"])
+        XCTAssertTrue(try XCTUnwrap(next.content.team?.isCompleteList))
+        snapshot(6, [latest, other])
+        XCTAssertEqual(next.content.team?.steps.count, 2)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "ordinary"))
+        snapshot(7, [latest, task("B", 2, "completed")])
+        XCTAssertTrue(next.content.isEmpty)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.harnessTeam?.steps.last?.status, "completed")
+    }
+
+    func testDeepSeekExplicitDeletionSurvivesEmptyProjectionAndDelayedTaskReuse() {
+        let store = store()
+        send([
+            .init(seq: 1, turn: "first", payload: .teamChange(task("A", 1))),
+            .init(seq: 2, turn: "first", payload: .teamChange(task("A", 2, "deleted"))),
+            .init(seq: 3, turn: nil, payload: .teamSnapshot([], frozen: false)),
+            .init(seq: 4, turn: "next", payload: .teamChange(task("A", 1))),
+            .init(seq: 5, turn: nil, payload: .teamSnapshot([task("A", 1)], frozen: false))
+        ], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "next")?.content.team)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.harnessTeam?.steps.count, 0)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.harnessTeam?.isCompleteList, false)
+    }
+
+    func testDeepSeekGapDoesNotAnchorOtherUnseenChangesToTheLastKnownTurn() throws {
+        let store = store()
+        let changed = task("A", 3, "completed")
+        send([
+            .init(seq: 1, turn: "first", payload: .teamChange(task("A", 1))),
+            .init(seq: 2, turn: "first", payload: .teamChange(task("B", 1))),
+            .init(seq: 4, turn: "gap", payload: .teamChange(changed)),
+            .init(seq: 8, turn: nil, payload: .teamSnapshot([changed, task("B", 2, "completed")], frozen: false))
+        ], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "gap")?.content.team)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "first")?.content.team)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.harnessTeam?.steps.map(\.status), ["completed", "completed"])
+    }
+
+    func testDeepSeekSurvivingTaskDoesNotMoveTheTeamBeforeLaterDeletions() throws {
+        let store = store()
+        let survivor = task("Tests", 3, "completed")
+        send([.init(seq: 40, turn: nil, payload: .teamSnapshot([survivor], frozen: false))], to: store)
+        send([.init(seq: 32, turn: nil, payload: .teamChange(task("Review", 4, "deleted")))], to: store)
+        send([.init(seq: 31, turn: "cleanup", payload: .teamChange(task("Summary", 4, "deleted")))], to: store)
+        send([.init(seq: 18, turn: "completion", payload: .teamChange(survivor))], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "completion")?.content.team)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "cleanup")?.content.team)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.harnessTeam?.steps.map(\.taskID), ["Tests"])
+    }
+
+    func testDeepSeekOnlyConfirmedLocationCanPlaceTheCurrentTeamSnapshot() throws {
+        let store = store()
+        let latest = task("A", 2, "completed")
+        send([.init(seq: 5, turn: nil, payload: .teamSnapshot([latest], frozen: false))], to: store)
+        send([.init(seq: 1, turn: "old", payload: .teamChange(task("A", 1)))], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "old"))
+        send([.init(seq: 3, turn: "current", payload: .teamChange(latest))], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "current"))
+        send([.init(seq: 5, turn: "wrong", payload: .teamLocation(task("A", 1))),
+              .init(seq: 5, turn: "wrong", payload: .teamLocation(task("A", 3, "deleted"))),
+              .init(seq: 4, turn: "wrong", payload: .teamLocation(latest))], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "wrong"))
+        send([.init(seq: 5, turn: "current", payload: .teamLocation(latest))], to: store)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "current")?.content.team?.steps.first?.status, "completed")
+        send([.init(seq: 6, turn: "next", payload: .teamSnapshot([], frozen: true))], to: store)
+        let stale = try XCTUnwrap(store.context(for: scope.sessionID)?.harnessTeam)
+        XCTAssertFalse(stale.isCompleteList)
+        XCTAssertEqual(stale.steps.map(\.taskID), ["A"])
+        send([.init(seq: 6, turn: "wrong", payload: .teamLocation(latest))], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "wrong"))
+        send([.init(seq: 7, turn: nil, payload: .teamSnapshot([latest, task("B", 1)], frozen: false)),
+              .init(seq: 7, turn: "restored", payload: .teamLocation(task("C", 2, "deleted"))),
+              .init(seq: 5, turn: "current", payload: .teamLocation(latest))], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "current")?.content.team)
+        let restored = store.turnProgress.slot(for: scope, turn: "restored")?.content.team
+        XCTAssertEqual(restored?.steps.map(\.taskID), ["A", "B"])
+        send([.init(seq: 8, turn: "live", payload: .teamChange(task("A", 3))),
+              .init(seq: 7, turn: "wrong", payload: .teamLocation(latest))], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "wrong"))
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "live")?.content.team?.steps.count, 2)
+    }
+
+    func testDeepSeekLateTeamPlacementAcrossReconnectRequiresUnbrokenUnchangedSuffix() throws {
+        let survivor = task("Tests", 3, "completed")
+        let earlier = Fact(seq: 10, turn: nil, payload: .teamSnapshot([survivor], frozen: false))
+        let deleted = task("Review", 4, "deleted")
+        let placement = Fact(seq: 10, turn: "cleanup", payload: .teamLocation(deleted))
+        let next = Fact(seq: 12, turn: nil, payload: .teamSnapshot([survivor], frozen: false))
+        let ordinary = HarnessDurableEvent(type: "turn/end", seq: 12, time: nil, data: .object(["turn": .number(9)]))
+        let start = HarnessDurableEvent(type: "turn/start", seq: 11, time: nil, data: .object(["turn": .number(9)]))
+        let unknown = HarnessDurableEvent(type: "team/task", seq: 11, time: nil, data: .object([:]))
+        for events in [[start, ordinary], [ordinary], [unknown, ordinary]] {
+            let store = store()
+            var history = try XCTUnwrap(HarnessTeamHistory(baseline: [next]))
+            XCTAssertNil(history.prepend(events, parent: scope.sessionID))
+            var reconnect = next
+            reconnect.teamUnchangedAfter = history.unchangedAfter
+            send([earlier, reconnect, placement], to: store)
+            let team = store.turnProgress.slot(for: scope, turn: "cleanup")?.content.team
+            if events.first?.type == "turn/start" {
+                XCTAssertEqual(team?.steps.map(\.taskID), ["Tests"])
+                send([.init(seq: 13, turn: "new", payload: .teamChange(task("Review", 1)))], to: store)
+                let board = try XCTUnwrap(store.context(for: scope.sessionID)?.harnessTeam)
+                XCTAssertEqual(board.steps.map(\.taskID), ["Tests"])
+                XCTAssertFalse(board.isCompleteList)
+            } else {
+                XCTAssertNil(team)
+            }
+        }
+    }
+
+    func testDeepSeekGapRecoveryCoalescesAndBoundsTrailingRequests() async throws {
+        for mode in 0..<3 {
+            let store = store()
+            send([.init(seq: 3, turn: "t", payload: .teamChange(task("A", 3)))], to: store)
+            var calls = 0
+            let expected = mode == 2 ? 1 : 2
+            let finished = expectation(description: "bounded team refresh")
+            func recover() {
+                store.recoverHarnessTeam(for: scope.sessionID) {
+                    calls += 1
+                    if mode == 1 && calls == 1 {
+                        self.send([.init(seq: 4, turn: "t", payload: .teamChange(self.task("B", 1)))], to: store)
+                    }
+                    if calls == expected { finished.fulfill() }
+                    if mode == 2 { return .failed }
+                    return mode == 0 ? .joined : .loaded
+                }
+            }
+            for _ in 0..<30 { recover() }
+            await fulfillment(of: [finished], timeout: 2)
+            recover()
+            await Task.yield()
+            XCTAssertEqual(calls, expected)
+        }
+    }
+
+    func testDeepSeekSnapshotAndOlderPageCanRecoverOnlyTheOriginalMember() throws {
+        let store = store()
+        store.replaceHarnessDirectory(try harnessRows(), workspace: "w")
+        let first = Fact.Child(id: "member", created: 100, label: "Current", local: true)
+        send([.init(seq: 12, turn: nil, payload: .catalogSnapshot([first]))], to: store)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.count, 1)
+        let older = Fact.Child(id: "member", created: 99, label: "Old", local: true)
+        send([.init(seq: 3, turn: "bad", payload: .catalog(older))], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "bad"))
+        send([.init(seq: 5, turn: "t", payload: .catalog(first))], to: store)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "t")?.content.members.count, 1)
+        send([.init(seq: 14, turn: nil, payload: .catalogSnapshot([])),
+              .init(seq: 5, turn: "t", payload: .catalog(first))], to: store)
+        XCTAssertTrue(store.turnProgress.layout(for: scope).turns.isEmpty)
+    }
+
+    func testDeepSeekProtocolVersionsSenderAndOwnerAreNotAuthorization() throws {
+        func decode(_ type: String, _ data: [String: HarnessJSONValue]) -> Fact? {
+            Fact.event(.init(type: type, seq: 10, time: nil, data: .object(data)), parent: scope.sessionID, turn: "t")
+        }
+        for version in [0, 1, 2, 3, 99] {
+            let raw: [String: HarnessJSONValue] = [
+                "childId": .string("member"), "version": .number(Double(version)),
+                "childCreatedAt": .number(10), "mode": .string(version == 2 ? "external" : "continuable"),
+                "label": .string("Inspect"), "name": .string("Editor")
+            ]
+            guard case .catalog(let member) = decode("subagent/catalog", raw)?.payload else {
+                return XCTFail("catalog entry missing")
+            }
+            XCTAssertEqual(member.local, [0, 1, 3].contains(version))
+        }
+        XCTAssertNil(decode("team/task", ["teamId": .string("foreign"), "version": .number(2)]))
+        let data: [String: HarnessJSONValue] = [
+            "source": .object(["kind": .string("subagent-settled"), "senderSessionId": .string("other")]),
+            "content": .array([.object(["text": .string("private"), "type": .string("text")])])
+        ]
+        let raw = HarnessDurableEvent(type: "user/message", seq: 10, time: nil, data: .object(data))
+        XCTAssertTrue(HarnessHistoryProjection.messages(from: [raw], sessionID: scope.sessionID).isEmpty)
+        guard case .sessionContext(let context, _) = HarnessPresentationProjector.project(
+            durableEvent: raw, sessionID: scope.sessionID
+        ).first else { return XCTFail("missing fact") }
+        XCTAssertEqual(context.harnessFacts.first?.payload, .settlement("other", "unknown"))
+        let store = store()
+        store.upsert(context, fallbackSessionID: nil)
+        XCTAssertNil(store.context(for: scope.sessionID))
     }
 }

@@ -77,6 +77,7 @@ struct SessionContextSidebarView: View {
                     }
                     subagentSection(context.subagents)
                     commandActionSection()
+                    if let team = context.harnessTeam { teamSection(team) }
                     taskSection(context.tasks)
                     entrySection(context.sources)
                 }
@@ -392,6 +393,23 @@ struct SessionContextSidebarView: View {
         }
     }
 
+    private func teamSection(_ team: TurnPlanSnapshot) -> some View {
+        let titles = team.steps.reduce(into: [String: String]()) { result, step in
+            if let id = step.taskID { result[id] = step.title }
+        }
+        return Section(L10n.text("ui.turn_progress_team")) {
+            if let explanation = team.explanation { Text(explanation) }
+            ForEach(team.steps.indices, id: \.self) { index in
+                let step = team.steps[index]
+                let titles = step.dependencies.compactMap { titles[$0] }.joined(separator: ", ")
+                let dependencies = titles.isEmpty ? nil : L10n.format("ui.turn_progress_depends", titles)
+                ContextItemRow(symbolName: step.symbol, title: step.title,
+                               subtitle: [step.ownerLabel, dependencies].compactMap { $0 }.joined(separator: " · "),
+                               badge: step.statusText)
+            }
+        }
+    }
+
     private func taskSection(_ tasks: [SessionContextTask]) -> some View {
         Section(L10n.text("ui.task")) {
             if tasks.isEmpty {
@@ -430,7 +448,7 @@ struct SessionContextSidebarView: View {
 
     private var memberSessions: [SessionID: AgentSession] {
         guard let session = sessionStore.selectedSession,
-              ![SessionRuntimePresentation.Kind.claude, .antigravity].contains(SessionRuntimePresentation(session: session).kind)
+              ![SessionRuntimePresentation.Kind.claude, .antigravity, .deepSeek].contains(SessionRuntimePresentation(session: session).kind)
         else { return [:] }
         return sessionStore.sessionsByID
     }

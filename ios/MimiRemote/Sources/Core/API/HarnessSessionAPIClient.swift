@@ -275,6 +275,8 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         /// 由 API client 在观察**开始时**分配，不使用页面自己的局部 generation。
         /// 不同页面实例都会从 1 起步，直接比较它们会把新旧关系判断反。
         let contextID: UInt64
+        var progress: [HarnessProgressFact] = []
+        var teamHistory: HarnessTeamHistory?
     }
     private var baselineBySessionID: [SessionID: SnapshotBaseline] = [:]
     private var newestSnapshotContextBySessionID: [SessionID: UInt64] = [:]
@@ -374,7 +376,7 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
             beginObservation = nil
             reportCursor = nil
         }
-        return HarnessSessionWebSocketClient(
+        let client = HarnessSessionWebSocketClient(
             endpoint: endpoint,
             token: token,
             sessionID: sessionID,
@@ -415,6 +417,14 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
                 self?.rememberCoveredDurableSequence(seq, for: sessionID)
             }
         )
+        if establishesHistoryBaseline {
+            client.reportProgress = { [weak self] id, contextID, facts in
+                guard let self, self.baselineBySessionID[id]?.contextID == contextID else { return }
+                self.baselineBySessionID[id]?.progress = facts
+                self.baselineBySessionID[id]?.teamHistory = HarnessTeamHistory(baseline: facts)
+            }
+        }
+        return client
     }
 
     /// 宿主级交互事件的出口与 pending 变化通知。
@@ -640,8 +650,27 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         for event in page.records {
             _ = reconcileCommittedEvent(event, sessionID: sessionID)
         }
+        var progress = SessionContextSnapshot(sessionID: sessionID)
+        var scan = HarnessProgressScan()
+        let records = page.records
+        let ascending = zip(records, records.dropFirst()).allSatisfy { ($0.seq ?? 0) <= ($1.seq ?? 0) }
+        let ordered = ascending ? records : records.sorted { ($0.seq ?? 0) < ($1.seq ?? 0) }
+        let progressTurns = HarnessProgressScan.progressTurns(in: ordered)
+        for raw in ordered {
+            let event = scan.accept(raw, progressTurns: progressTurns)
+            if let fact = HarnessProgressFact.event(
+                event, parent: sessionID, turn: HarnessPresentationProjector.turnIdentity(from: event)
+            ) { progress.harnessFacts.append(fact) }
+        }
+        if decodedCursor == nil { progress.harnessFacts += baseline.progress }
+        // Never join pages from different authoritative openings. A full
+        // follow may already have supplied the location with the snapshot.
+        if baselineBySessionID[sessionID]?.contextID == baseline.contextID,
+           let location = baselineBySessionID[sessionID]?.teamHistory?.prepend(ordered, parent: sessionID) {
+            progress.harnessFacts.append(location)
+        }
         let projected = HarnessHistoryProjection.messages(
-            from: page.records,
+            from: ordered,
             sessionID: sessionID,
             assistantMessageID: { [weak self] event in
                 guard let self, let seq = event.seq else { return nil }
@@ -661,6 +690,7 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
             messages: messages,
             previousCursor: page.hasMore ? nextCursor : nil,
             hasMoreBefore: page.hasMore && nextCursor != nil,
+            context: progress.harnessFacts.isEmpty ? nil : progress,
             // 这里只返回事实，Store 应用该页后才可用它抑制 opening 历史回放。
             snapshotSeq: page.records.compactMap(\.seq).max().map(EventSequence.init),
             // 原生路径不做"缩略/完整"两种装载策略：每页就是上游给的那么多条。
