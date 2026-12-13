@@ -346,6 +346,44 @@ final class SessionsStore {
         await load(endpoint: endpoint, runtimes: runtimes)
     }
 
+    /// 仅用于用户点击「重新检查助手」。服务会先发布 Codex 账号状态（探测上限 8 秒），
+    /// 其他助手可能要等 18 秒。必要时在 15 秒有效期内发起同一个本机检查。
+    /// 状态刷新完成并核对来源前，不使用返回的读取器。
+    static func prepareAfterRecheck(
+        earlyCheckAfter delay: Duration?,
+        refresh: @escaping @MainActor @Sendable () async throws -> Void,
+        prepare: @MainActor () async throws -> DesktopSessionReader
+    ) async throws -> DesktopSessionReader {
+        guard let delay else {
+            try await refresh()
+            return try await prepare()
+        }
+        return try await withThrowingTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                try await refresh()
+                return true
+            }
+            group.addTask {
+                try await Task.sleep(for: delay)
+                return false
+            }
+            if try await group.next() == true {
+                group.cancelAll()
+                return try await prepare()
+            }
+            let reader: DesktopSessionReader
+            do {
+                reader = try await prepare()
+            } catch LocalGatewayError.assistantNotReady {
+                // 手动检查可能排在一轮后台检查之后。只有尚未就绪才在它完成后再取一次。
+                _ = try await group.next()
+                return try await prepare()
+            }
+            _ = try await group.next()
+            return reader
+        }
+    }
+
     private func load(
         endpoint: String?, runtimes: [SessionRuntime], limit: Int? = nil,
         emptyMessage: String = "这台 Mac 的助手都已关闭。请在「助手」中启用至少一个。",
@@ -407,17 +445,25 @@ final class SessionsStore {
         isCheckingAccess = true
         let read: DesktopSessionReader
         do {
-            // 被动发现不得唤起助手。仅当上次明确缺少可用助手且用户主动重试时，
-            // 让宿主更新一次运行态，再由同一个本机配对接口重新检查。
-            if let host = recheckHost {
-                _ = try await host.fetchAndApplyLatestStatus(refreshRuntimes: true)
-                guard Self.endpoint(for: host) == endpoint, Set(host.sessionScope.available) == requestedRuntimes else {
-                    throw CancellationError()
-                }
-            }
             try Task.checkCancellation()
-            guard current == generation else { return }
-            read = try await source.prepareList(port: port)
+            if let host = recheckHost {
+                func validateSource() throws {
+                    try Task.checkCancellation()
+                    guard current == generation, Self.endpoint(for: host) == endpoint,
+                          Set(host.sessionScope.available) == requestedRuntimes else { throw CancellationError() }
+                }
+                read = try await Self.prepareAfterRecheck(
+                    earlyCheckAfter: host.codexEnabled ? .seconds(9) : nil
+                ) {
+                    _ = try await host.fetchAndApplyLatestStatus(refreshRuntimes: true)
+                } prepare: {
+                    try validateSource()
+                    return try await source.prepareList(port: port)
+                }
+                try validateSource()
+            } else {
+                read = try await source.prepareList(port: port)
+            }
             try Task.checkCancellation()
         } catch {
             guard current == generation else { return }

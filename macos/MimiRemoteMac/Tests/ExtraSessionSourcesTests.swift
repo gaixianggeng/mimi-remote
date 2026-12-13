@@ -355,6 +355,53 @@ final class SessionAccessTests: XCTestCase {
         }
     }
 
+    func testManualRecheckCanUseFreshEvidenceBeforeSlowSiblingFinishes() async throws {
+        let gate = AsyncStream.makeStream(of: Void.self)
+        defer { gate.continuation.finish() }
+        var completed = false
+        var checks = 0
+        let result = try await SessionsStore.prepareAfterRecheck(earlyCheckAfter: .zero) {
+            for await _ in gate.stream { break }
+            completed = true
+        } prepare: {
+            checks += 1
+            XCTAssertFalse(completed)
+            gate.continuation.yield()
+            return { _, _ in DesktopSessionListing(sessions: [], hasMore: false) }
+        }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(checks, 1)
+        _ = try await result(.codex, 1)
+    }
+
+    func testEarlyCheckCanWaitForQueuedRefreshButNeverRetriesDenial() async {
+        for firstError in [LocalGatewayError.assistantNotReady, .claimRejected("拒绝")] {
+            let gate = AsyncStream.makeStream(of: Void.self)
+            defer { gate.continuation.finish() }
+            var completed = false
+            var checks = 0
+            do {
+                _ = try await SessionsStore.prepareAfterRecheck(earlyCheckAfter: .zero) {
+                    for await _ in gate.stream { break }
+                    completed = true
+                } prepare: {
+                    checks += 1
+                    if checks == 1 {
+                        gate.continuation.yield()
+                        throw firstError
+                    }
+                    XCTAssertTrue(completed)
+                    return { _, _ in DesktopSessionListing(sessions: [], hasMore: false) }
+                }
+                XCTAssertEqual(firstError, .assistantNotReady)
+                XCTAssertEqual(checks, 2)
+            } catch {
+                XCTAssertEqual(error as? LocalGatewayError, .claimRejected("拒绝"))
+                XCTAssertEqual(checks, 1)
+            }
+        }
+    }
+
     func testManualRetryRechecksAssistantOnlyWhenRequested() async {
         let host = HostStore.preview(.ready)
         let source = Source()
