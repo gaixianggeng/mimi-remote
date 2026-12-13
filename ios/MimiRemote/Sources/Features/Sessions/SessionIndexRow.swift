@@ -215,7 +215,7 @@ enum SessionRowState: Equatable {
 
 /// 会话行前导槽放什么。
 ///
-/// - 会话 tab 汇集多种来源，未读小点固定在来源图标的外侧。
+/// - 会话 tab 汇集多种来源，未读小点在来源图标正下方居中。
 /// - 工作区顶部已经按 Codex / Claude 筛选，每行来源都一样，不画前导槽（`.none`），
 ///   标题直接与分组标题对齐。
 /// - `.state` 是旧式详细行，槽里放会话状态字形。
@@ -962,12 +962,14 @@ struct SessionIndexRow: View {
                         .accessibilityHidden(true)
                 }
             }
-            .frame(width: density.stateGutterWidth, height: density.stateGutterWidth)
-            .overlay(alignment: .topTrailing) {
+            // 以图标底边为基准，不让未读点改变图标与标题首行的对齐。
+            .overlay(alignment: .top) {
                 if isUnread {
                     unreadIndicator(tokens: tokens)
+                        .offset(y: SessionIndexRowDensity.runtimeIconSize + 3)
                 }
             }
+            .frame(width: density.stateGutterWidth, height: density.stateGutterWidth)
         case .none:
             // 不占位：HStack 不会为空视图留间距，标题从行内边距处开始。
             EmptyView()

@@ -2159,13 +2159,14 @@ final class SessionStatusIndicatorSnapshotTests: SimplifiedChineseSnapshotTestCa
             .padding(16)
             .environmentObject(themeStore)
             .environment(\.colorScheme, appearance.colorScheme)
-            .background(themeStore.tokens(for: appearance.colorScheme).background)
+            .environment(\.timeZone, TimeZone(secondsFromGMT: 0)!)
             .frame(width: 460, height: 330)
+            .background(themeStore.tokens(for: appearance.colorScheme).background)
 
             assertSnapshot(
                 of: view,
-                // 快照覆盖矢量来源标记、小点位置及标题同字重；精确色值由 ThemeStoreTests 断言。
-                as: .image(precision: 0.995, layout: .fixed(width: 460, height: 330)),
+                // 两枚未读点只占约 0.04%，忽略字形边缘的轻微色差，保留对小点移位的敏感度。
+                as: .image(precision: 0.9997, perceptualPrecision: 0.75, layout: .fixed(width: 460, height: 330)),
                 named: appearance.name
             )
         }

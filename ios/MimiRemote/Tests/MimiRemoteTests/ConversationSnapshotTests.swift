@@ -1684,8 +1684,8 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         .padding(16)
         .environmentObject(themeStore)
         .environment(\.colorScheme, .dark)
-        .background(themeStore.tokens(for: .dark).background)
         .frame(width: 744, height: 190)
+        .background(themeStore.tokens(for: .dark).background)
 
         assertSnapshot(
             of: view,
