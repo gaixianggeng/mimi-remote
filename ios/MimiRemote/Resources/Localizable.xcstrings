@@ -39800,6 +39800,22 @@
         }
       }
     },
+    "ui.turn_progress_failed_steps": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Failed %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "失败 %@ 项"
+          }
+        }
+      }
+    },
     "ui.turn_progress_fewer_steps": {
       "localizations": {
         "en": {
@@ -40084,6 +40100,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "已加载 %@ 名成员"
+          }
+        }
+      }
+    },
+    "ui.turn_progress_more_failures": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expand list · %@ more failed"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "展开列表，另有 %@ 名异常成员"
           }
         }
       }

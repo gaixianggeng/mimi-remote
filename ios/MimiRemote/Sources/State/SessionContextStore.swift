@@ -216,6 +216,17 @@ final class SessionContextStore: ObservableObject {
         contextsBySessionID[key] = context
     }
 
+    func recoverHarnessTeam(
+        for parent: SessionID, using refresh: @escaping @MainActor () async -> HarnessProgressLedger.RecoveryResult
+    ) {
+        let key = scopedSessionID(for: parent)
+        guard let ledger = harnessLedgers[key] else { return }
+        ledger.recoverTeam { [weak self, weak ledger] in
+            guard let self, let ledger, self.harnessLedgers[key] === ledger else { return .failed }
+            return await refresh()
+        }
+    }
+
     func upsert(from session: AgentSession) {
         if var context = session.context {
             if context.goal == nil {

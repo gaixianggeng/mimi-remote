@@ -207,14 +207,26 @@ extension SessionStore {
     func applyLiveContext(_ context: SessionContextSnapshot, fallbackSessionID: SessionID?) {
         let id = context.sessionID ?? fallbackSessionID
         let checkTeam = context.harnessFacts.contains { fact in
-            if case .teamChange = fact.payload { return true }
-            return false
+            switch fact.payload {
+            case .teamChange, .teamSnapshot: return true
+            default: return false
+            }
         }
-        let alreadyStale = checkTeam && contextStore.context(for: id)?.harnessTeam?.isCompleteList == false
         contextStore.upsert(context, fallbackSessionID: fallbackSessionID)
-        if checkTeam, !alreadyStale, contextStore.context(for: id)?.harnessTeam?.isCompleteList == false,
-           let parent = selectedSession, parent.id == id, parent.runtimeProvider == Self.nativeHarnessRuntimeProvider {
-            scheduleQuietHistoryRefresh(for: parent)
+        if checkTeam, contextStore.context(for: id)?.harnessTeam?.isCompleteList == false,
+           let parent = selectedSession, parent.id == id, parent.runtimeProvider == Self.nativeHarnessRuntimeProvider,
+           let client = appStore.activeRuntimeBundle?.harness {
+            let selection = currentSelectionLease()
+            contextStore.recoverHarnessTeam(for: parent.id) { [weak self, weak client] in
+                guard let self, let client, self.appStore.activeRuntimeBundle?.harness === client,
+                      self.isSelectionLeaseCurrent(selection), self.isNativeHarnessDirectoryEnabled,
+                      !self.isAppInBackground, !self.isNetworkUnavailable,
+                      self.selectedSession?.runtimeProvider == Self.nativeHarnessRuntimeProvider else { return .failed }
+                let joined = self.historyLoadJobsBySessionID[parent.id] != nil
+                // A cached page cannot cover a gap first observed on follow.
+                guard await self.loadHistory(for: parent, quiet: true, force: true) else { return .failed }
+                return joined ? .joined : .loaded
+            }
         }
         refreshHarnessMembers(for: context, fallbackSessionID: fallbackSessionID)
     }

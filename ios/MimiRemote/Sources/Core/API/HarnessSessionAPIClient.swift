@@ -667,8 +667,9 @@ final class HarnessSessionAPIClient: HarnessSessionClient {
         let records = page.records
         let ascending = zip(records, records.dropFirst()).allSatisfy { ($0.seq ?? 0) <= ($1.seq ?? 0) }
         let ordered = ascending ? records : records.sorted { ($0.seq ?? 0) < ($1.seq ?? 0) }
+        let checklistTurns = HarnessProgressScan.checklistTurns(in: ordered)
         for raw in ordered {
-            let event = scan.accept(raw)
+            let event = scan.accept(raw, checklistTurns: checklistTurns)
             if let fact = HarnessProgressFact.event(
                 event, parent: sessionID, turn: HarnessPresentationProjector.turnIdentity(from: event)
             ) { progress.harnessFacts.append(fact) }
