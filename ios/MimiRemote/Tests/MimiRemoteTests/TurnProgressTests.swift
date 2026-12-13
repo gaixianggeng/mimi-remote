@@ -1164,6 +1164,163 @@ extension TurnProgressTests {
         XCTAssertNil(index.slot(for: session))
     }
 
+    func testMemberLabelsFollowParentDirectoryAcrossTurnsAndFilteredQuestions() throws {
+        let store = store()
+        var members = (1...33).map {
+            SessionContextSubagent(id: "worker-\($0)", parentThreadID: "parent", nickname: "Review", status: "running")
+        }
+        members[1].liveInputCount = 1
+        members[32].liveInputCount = 1
+        apply(.init(turnID: "a", members: members), to: store)
+        apply(.init(turnID: "b", members: [members[32], members[1]]), to: store)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "b"))
+        let first = try XCTUnwrap(slot.content.members.first)
+        XCTAssertEqual(first.id, "worker-33")
+        XCTAssertEqual(slot.directory.labels[first.id], "Review #33")
+        XCTAssertEqual(slot.directory.labels["worker-2"], "Review #2")
+        XCTAssertEqual(slot.directory.labels, store.memberNames(parent: "parent"))
+        var ticketUpdate = SessionContextSubagent(id: "worker-33", parentThreadID: "parent", nickname: "Old name")
+        ticketUpdate.liveApprovals = []
+        store.upsert(.init(sessionID: "parent", subagents: [ticketUpdate]), fallbackSessionID: nil)
+        XCTAssertEqual(slot.directory.labels[first.id], "Review #33")
+        members[1].liveInputCount = 0
+        store.upsert(.init(sessionID: "parent", subagents: [members[1]]), fallbackSessionID: nil)
+        XCTAssertEqual(store.memberNames(parent: "parent")["worker-33"], "Review #33")
+        let directory = slot.directory
+        members[0].nickname = "Review #33"
+        store.upsert(.init(sessionID: "parent", subagents: [members[0]]), fallbackSessionID: nil)
+        XCTAssertEqual(Set(directory.labels.values).count, 33)
+        store.activate(profileID: "other")
+        XCTAssertTrue(store.memberNames(parent: "parent").isEmpty)
+        store.remove(profileID: scope.profileID)
+        XCTAssertTrue(directory.labels.isEmpty)
+    }
+
+    func testSameNameRequestsKeepTheirNumbersOnNarrowScreens() throws {
+        let suite = "request-labels-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let session = attentionSession("claude")
+        let app = makeIsolatedAppStore()
+        let store = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore())
+        store.upsert(session)
+        store.selectedSessionID = session.id
+        let rows = (1...33).map { n -> SessionContextSubagent in
+            var row = SessionContextSubagent(id: "subagent-\(n)", parentThreadID: session.id,
+                                             nickname: "登录流程检查员", status: "completed")
+            if n == 2 { row.liveInputCount = 1 }
+            if n == 33 {
+                let approval = ApprovalSummary(id: "check-\(n)", title: "检查本次更改", body: "git diff --stat",
+                    kind: "command", count: nil, owningSessionID: session.id, parentSessionID: session.id)
+                row.liveApprovals = [.init(id: UUID(), approval: approval, order: UInt64(n), sourceMemberID: row.id)]
+            }
+            return row
+        }
+        store.contextStore.upsert(.init(sessionID: session.id, subagents: rows), fallbackSessionID: nil)
+        let names = store.contextStore.memberNames(parent: session.id)
+        XCTAssertEqual(names["subagent-2"], "登录流程检查员 #2")
+        XCTAssertEqual(names["subagent-33"], "登录流程检查员 #33")
+        for scheme in [ColorScheme.light, .dark] {
+            let sample = VStack(alignment: .leading, spacing: 14) {
+                SubagentApprovalCards(parent: session.id, child: "subagent-33", contextStore: store.contextStore)
+                    .environment(\.phoneApprovalMaximumHeight, 200)
+                MemberQuestionAttribution(parent: session.id, member: "subagent-2")
+            }
+            .padding(12)
+            .frame(width: 320)
+            .background(theme.tokens(for: scheme).conversationCanvasBackground)
+            .environmentObject(store.contextStore)
+            .environmentObject(store)
+            .environmentObject(theme)
+            .environment(\.colorScheme, scheme)
+            .environment(\.dynamicTypeSize, .accessibility3)
+            let renderer = ImageRenderer(content: sample)
+            renderer.scale = 2
+            let image = try XCTUnwrap(renderer.uiImage)
+            XCTAssertEqual(image.size.width, 320, accuracy: 1)
+            XCTAssertGreaterThan(image.size.height, 110)
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "member-sources-\(scheme == .light ? "light" : "dark")"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    func testParentQuestionShortcutRequiresExactMemberAndCurrentTurn() throws {
+        let store = store()
+        var session = attentionSession("claude")
+        var a = SessionContextSubagent(id: "subagent-a", parentThreadID: "parent", nickname: "Review")
+        var b = SessionContextSubagent(id: "subagent-b", parentThreadID: "parent", nickname: "Review")
+        a.liveInputCount = 1
+        b.liveInputCount = 1
+        apply(.init(turnID: "now", members: [a, b]), to: store)
+        a.displayedTurn = "now"
+        let input = AgentUserInputRequest(id: "item", threadID: "parent", turnID: "now", itemID: "item",
+                                          questions: [], sourceMemberID: a.id)
+        session.pendingUserInput = input
+        XCTAssertEqual(store.memberQuestion(a, in: session, observing: false), input)
+        XCTAssertNil(store.memberQuestion(b, in: session, observing: false))
+        XCTAssertNil(store.memberQuestion(a, in: session, observing: true))
+        var prior = a
+        prior.displayedTurn = "old"
+        XCTAssertNil(store.memberQuestion(prior, in: session, observing: false))
+        let stale = AgentUserInputRequest(id: "item", threadID: "parent", turnID: "old", itemID: "item",
+                                          questions: [], sourceMemberID: a.id)
+        session.pendingUserInput = stale
+        XCTAssertNil(store.memberQuestion(a, in: session, observing: false))
+        XCTAssertNotEqual(PendingUserInputPresentation.id(for: input), PendingUserInputPresentation.id(for: stale))
+        var next = input
+        next.sourceMemberID = b.id
+        XCTAssertNotEqual(PendingUserInputPresentation.id(for: input), PendingUserInputPresentation.id(for: next))
+        let restored = try JSONDecoder().decode(AgentUserInputRequest.self, from: JSONEncoder().encode(input))
+        XCTAssertNil(restored.sourceMemberID)
+        session.pendingUserInput = restored
+        XCTAssertNil(store.memberQuestion(a, in: session, observing: false))
+        session.pendingUserInput = input
+        store.clearLiveApprovals(parent: "parent")
+        XCTAssertNil(store.memberQuestion(a, in: session, observing: false))
+    }
+
+    func testWideMemberQuestionSheetFollowsReplacementWithoutSharingDrafts() {
+        let session = attentionSession("claude")
+        let question = AgentUserInputQuestion(id: "scope", header: "范围", question: "检查范围",
+            isOther: false, isSecret: false, options: [.init(label: "登录", description: nil)])
+        func form(_ member: String) -> PendingUserInputPresentation {
+            let input = AgentUserInputRequest(id: "same", threadID: session.id, turnID: "t", itemID: "same",
+                                             questions: [question], sourceMemberID: member)
+            return PendingUserInputPresentation(request: input, runtimePresentation: .init(session: session))
+        }
+        let a = form("subagent-a"), b = form("subagent-b")
+        var state = PendingUserInputFormState()
+        XCTAssertNil(state.synchronize(a, narrow: false, presented: nil))
+        state.draft.toggleOption("登录", for: question)
+        XCTAssertEqual(state.synchronize(a, narrow: false, presented: a), a)
+        XCTAssertNotEqual(state.draft, PendingUserInputDraft())
+        XCTAssertEqual(state.synchronize(b, narrow: false, presented: a), b)
+        XCTAssertEqual(state.draft, PendingUserInputDraft())
+        XCTAssertEqual(state.activePresentationID, b.id)
+        XCTAssertEqual(state.synchronize(a, narrow: true, presented: nil), a)
+    }
+
+    func testOnlyCoordinatorMemberQuestionsCarryTheSourceOnReattach() async throws {
+        for (provider, kind, key, member) in [("claude", "claude_agent", "claudeMemberId", "subagent-review"),
+                                               ("agy", "swarm_member", "swarmMemberId", "review"),
+                                               ("codex", "claude_agent", "claudeMemberId", "subagent-review")] {
+            let runtime = CodexAppServerSessionRuntime(endpoint: "http://localhost", token: "test", runtimeProvider: provider)
+            let request = CodexAppServerServerRequest(id: .int(8), method: "item/tool/requestUserInput",
+                params: .object(["threadId": .string("parent"), "itemId": .string("ask"), "questions": .array([]),
+                                 "sourceKind": .string(kind), key: .string(member)]))
+            await runtime.handle(request)
+            let events = await runtime.pendingInteractionEvents(sessionID: "parent")
+            guard case .userInputRequest(let form, _) = events.first else { return XCTFail("missing form") }
+            XCTAssertEqual(form.threadID, "parent")
+            XCTAssertEqual(form.sourceMemberID, provider == "codex" ? nil : member)
+            let childEvents = await runtime.pendingInteractionEvents(sessionID: member)
+            XCTAssertTrue(childEvents.isEmpty)
+        }
+    }
+
     func testClaudeMemberQuestionRemainsOnCoordinatorAndIsCountedOnce() async {
         let runtime = CodexAppServerSessionRuntime(endpoint: "http://127.0.0.1", token: "test", runtimeProvider: "claude")
         let (events, sink) = AsyncStream<MemberIndexUpdate>.makeStream()

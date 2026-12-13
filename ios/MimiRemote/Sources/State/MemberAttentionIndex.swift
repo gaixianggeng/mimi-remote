@@ -243,6 +243,52 @@ struct MemberActivityLabel: View {
     }
 }
 
+extension SessionContextStore {
+    // Only a form already on the selected parent may be opened here. A count
+    // alone, even for a single member, cannot identify a question.
+    func memberQuestion(
+        _ member: SessionContextSubagent, in session: AgentSession?, observing: Bool, fromProgress: Bool = false
+    ) -> AgentUserInputRequest? {
+        guard !observing, let session, member.parentThreadID == session.id,
+              let request = session.pendingUserInput, request.threadID == session.id,
+              request.sourceMemberID == member.id, ownsDisplayedTurn(member, parent: session.id),
+              member.displayedTurn == nil || request.turnID == nil || member.displayedTurn == request.turnID,
+              let current = context(for: session.id)?.subagents.first(where: { $0.id == member.id }),
+              current.parentThreadID == session.id, (current.liveInputCount ?? 0) > 0,
+              !fromProgress || current.pendingRequestCount == 0,
+              member.executionID == nil || current.executionID == member.executionID else { return nil }
+        return request
+    }
+}
+
+extension SessionStore {
+    @discardableResult
+    func presentMemberQuestion(_ member: SessionContextSubagent, fromProgress: Bool = false) -> Bool {
+        guard let request = contextStore.memberQuestion(
+            member, in: selectedSession, observing: isSelectedSessionObserving, fromProgress: fromProgress
+        ),
+              !isUserInputResponsePending(request) else { return false }
+        memberQuestionPresentations.send(PendingUserInputPresentation.id(for: request))
+        return true
+    }
+}
+
+struct MemberQuestionAttribution: View {
+    let parent: SessionID
+    let member: SessionID
+    @EnvironmentObject private var contextStore: SessionContextStore
+    @EnvironmentObject private var themeStore: ThemeStore
+
+    var body: some View {
+        if let label = contextStore.memberNames(parent: parent)[member] {
+            Label(L10n.format("ui.turn_progress_question_source", label), systemImage: "person.text.rectangle")
+                .font(themeStore.uiFont(.subheadline, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityIdentifier("approval.memberQuestionSource")
+        }
+    }
+}
+
 /// Child questions never copy private fields or acquire input permission in the parent.
 struct MemberRequestLocation: View {
     let parent: SessionID
@@ -255,12 +301,22 @@ struct MemberRequestLocation: View {
         let rows = queue.questions == 0 ? [] : contextStore.context(for: parent)?.subagents ?? []
         let questions = rows.filter { $0.parentThreadID == parent && ($0.liveInputCount ?? 0) > 0 }
         if !questions.isEmpty {
+            let names = contextStore.memberNames(parent: parent)
+            let source = questions.first { $0.id == sessionStore.selectedSession?.pendingUserInput?.sourceMemberID }
+                .flatMap { contextStore.memberQuestion($0, in: sessionStore.selectedSession,
+                                                       observing: sessionStore.isSelectedSessionObserving) }?.sourceMemberID
             Menu {
-                ForEach(Array(questions.enumerated()), id: \.element.id) { index, member in
-                    let name = questions.count == 1 ? member.displayName : "\(member.displayName) #\(index + 1)"
-                    Button(L10n.format("ui.turn_progress_member_question", name)) { open(member) }
+                ForEach(questions) { member in
+                    let name = names[member.id] ?? member.displayName
+                    if source == member.id {
+                        Button(L10n.format("ui.turn_progress_open_question", name)) {
+                            sessionStore.presentMemberQuestion(member)
+                        }
+                    } else {
+                        Button(L10n.format("ui.turn_progress_member_question", name)) { open(member) }
+                    }
                 }
-                if sessionStore.selectedSession?.pendingUserInput == nil {
+                if source == nil && sessionStore.selectedSession?.pendingUserInput == nil {
                     Text(L10n.text("ui.turn_progress_question_desktop"))
                 }
             } label: {

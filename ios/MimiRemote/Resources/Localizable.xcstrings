@@ -40280,6 +40280,18 @@
         }
       }
     },
+    "ui.turn_progress_open_question": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Answer %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "回答 %@ 的提问" } }
+      }
+    },
+    "ui.turn_progress_question_source": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Question from %@" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "%@ 的提问" } }
+      }
+    },
     "ui.turn_progress_member_question": {
       "localizations": {
         "en": {

@@ -509,12 +509,11 @@ struct SessionContextSidebarView: View {
         let visible = MemberWindow.visible(subagents, limit: memberLimit) {
             SubagentStatusPresentation.displayStatus(for: $0, session: sessions[$0.id])
         }
-        let groups = Dictionary(grouping: subagents.indices, by: { subagents[$0].displayName })
-        let numbers = Dictionary(uniqueKeysWithValues: subagents.enumerated().map { ($1.id, $0 + 1) })
+        let known = sessionStore.selectedSessionID.map { contextStore.memberNames(parent: $0) } ?? [:]
+        let labels = known.isEmpty ? MemberDirectoryNames.makeLabels(subagents) : known
         ForEach(visible) { subagent in
             let status = SubagentStatusPresentation.displayStatus(for: subagent, session: sessions[subagent.id])
-            let label = groups[subagent.displayName]?.count == 1
-                ? subagent.displayName : "\(subagent.displayName) #\(numbers[subagent.id] ?? 1)"
+            let label = labels[subagent.id] ?? subagent.displayName
             Button {
                 openSubagentSession(subagent)
             } label: {

@@ -3313,6 +3313,8 @@ extension SessionStore {
     /// 与 `acceptUserInputResponseLocally` 的区别只有一个：答案从没送达 Agent，
     /// 所以时间线要标成「已失效」，不能让用户以为自己答过了。
     func discardExpiredUserInputRequest(_ request: AgentUserInputRequest, sessionID: SessionID) {
+        if let newer = sessionsByID[sessionID]?.pendingUserInput,
+           newer != request, newer.itemID == request.itemID { return }
         conversationStore.markUserInputExpired(itemID: request.itemID, sessionID: sessionID)
         // 乐观提交已经撤卡。只有同一请求被再次投影时才需要清理状态，不能影响新的阻塞点。
         guard sessionsByID[sessionID]?.pendingUserInput?.id == request.id else {
@@ -3329,6 +3331,7 @@ extension SessionStore {
     }
 
     func restoreUserInputRequestAfterFailure(_ request: AgentUserInputRequest, sessionID: SessionID) {
+        if let newer = sessionsByID[sessionID]?.pendingUserInput, newer != request { return }
         updateSession(sessionID) { item in
             item.status = "waiting_for_input"
             item.pendingUserInput = request

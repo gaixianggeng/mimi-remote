@@ -1493,6 +1493,7 @@ struct UnifiedWorkbenchShell: View {
         .environment(
             \.openSubagentSession,
             OpenSubagentSessionAction { subagent in
+                if subagent.displayedTurn != nil, sessionStore.presentMemberQuestion(subagent, fromProgress: true) { return }
                 openRelatedSubagent(subagent, layout: layout)
             }
         )
