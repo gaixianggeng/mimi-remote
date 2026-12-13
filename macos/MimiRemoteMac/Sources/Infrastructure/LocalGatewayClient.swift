@@ -168,15 +168,18 @@ enum LocalGatewayError: LocalizedError, Equatable {
         case .connectionFailed(let message): message
         case .runtimeUnavailable(let message): message
         case .requestRejected(let code, let reason, let message):
-            Self.friendlyMessage(code: code, reason: reason) ?? message
+            Self.friendlyMessage(code: code, reason: reason, message: message) ?? message
         case .invalidResponse: "服务返回了无法识别的内容。"
         case .timedOut: "服务没有及时响应。"
         }
     }
 
     /// 适配器与网关的拒绝原因换成用户能照着做的说法；认不出的保留原文。
-    static func friendlyMessage(code: Int?, reason: String?) -> String? {
+    static func friendlyMessage(code: Int?, reason: String?, message: String) -> String? {
         switch reason {
+        case "history_request_in_flight": return "上一次读取还没有结束，请稍后刷新。"
+        case "history_budget_limited": return "短时间内读取次数过多，请稍后刷新。"
+        case "history_response_too_large": return "这次返回的会话数据过多，无法完整读取。"
         case "turn_active": return "这一轮还在运行，结束后再打开。"
         case "held_elsewhere": return "这条会话正在终端里使用。请在终端里继续，或先退出终端里的 Claude。"
         case "not_installed": return "这台电脑上没有安装 Claude 桌面版。"
@@ -185,8 +188,13 @@ enum LocalGatewayError: LocalizedError, Equatable {
         case "unsupported_platform": return "只有 Mac 支持在 Claude 桌面版打开。"
         default: break
         }
-        // 网关对未放行的方法回 -32080，说明本机服务比 App 旧。
-        if code == -32080 { return "本机的 Mimi 服务还不支持这个操作，请重新启动 Mimi Remote Mac 后再试。" }
+        // -32080 是网关策略拒绝的通用码。旧网关仅在方法未放行时返回这个前缀。
+        if code == -32080 {
+            if reason == nil, message.hasPrefix("app-server method 不允许") {
+                return "本机的 Mimi 服务还不支持这个操作，请重新启动 Mimi Remote Mac 后再试。"
+            }
+            return "本机服务未允许这次请求，请在「诊断」中查看详情。"
+        }
         return nil
     }
 }
@@ -251,8 +259,13 @@ struct LocalGatewayClient: DesktopSessionSource {
         }
         let channel = try await connect(runtime: runtime, port: port, token: token)
         defer { channel.close() }
-        return try await Self.readThreadList(runtime: runtime, pageBudget: pageBudget) { cursor in
-            try await channel.call("thread/list", params: Self.threadListParams(cursor: cursor))
+        return try await withTaskCancellationHandler {
+            try await Self.readThreadList(runtime: runtime, pageBudget: pageBudget) { cursor in
+                try await channel.call("thread/list", params: Self.threadListParams(cursor: cursor))
+            }
+        } onCancel: {
+            // 从概览切入会话时及时释放旧查询，避免新窗口的同页读取与它重叠。
+            channel.close()
         }
     }
 
@@ -269,7 +282,15 @@ struct LocalGatewayClient: DesktopSessionSource {
         var warning: String?
         repeat {
             try Task.checkCancellation()
-            let result = try await fetch(cursor)
+            let result: [String: Any]
+            do {
+                result = try await fetch(cursor)
+            } catch LocalGatewayError.requestRejected(code: -32080, reason: "history_request_in_flight", message: _) {
+                // 网关对同页在途请求指定 1 秒退避。只重试一次，不消耗翻页预算。
+                try await Task.sleep(for: .seconds(1))
+                try Task.checkCancellation()
+                result = try await fetch(cursor)
+            }
             if runtime == .agy, !(result["data"] is [[String: Any]]) {
                 throw LocalGatewayError.invalidResponse
             }

@@ -64,6 +64,60 @@ final class ExtraSessionSourcesTests: XCTestCase {
         XCTAssertNotNil(result.warning)
     }
 
+    func testBusyListRetriesSamePageOnceWithinBudget() async throws {
+        var cursors: [String?] = []
+        let listing = try await LocalGatewayClient.readThreadList(runtime: .agy, pageBudget: 2) { cursor in
+            cursors.append(cursor)
+            if cursors.count == 2 {
+                throw LocalGatewayError.requestRejected(code: -32080, reason: "history_request_in_flight", message: "")
+            }
+            var page: [String: Any] = [
+                "data": [["id": cursor ?? "first"]],
+                "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+            ]
+            if cursor == nil { page["nextCursor"] = "next" }
+            return page
+        }
+        XCTAssertEqual(cursors, [nil, "next", "next"])
+        XCTAssertEqual(listing.sessions.map(\.threadID), ["first", "next"])
+        XCTAssertFalse(listing.hasMore)
+        XCTAssertNil(listing.warning)
+    }
+
+    func testBusyListIsBoundedAndPolicyRefusalsAreNotRetriedOrMisreported() async {
+        for (reason, expectedAttempts) in [
+            ("history_request_in_flight", 2), ("history_budget_limited", 1), ("unknown", 1),
+        ] {
+            var calls = 0
+            do {
+                _ = try await LocalGatewayClient.readThreadList(runtime: .agy, pageBudget: 1) { _ in
+                    calls += 1
+                    throw LocalGatewayError.requestRejected(code: -32080, reason: reason, message: "private detail")
+                }
+                XCTFail("应报告请求被拒")
+            } catch {
+                XCTAssertEqual(calls, expectedAttempts)
+                XCTAssertFalse(error.localizedDescription.contains("重新启动"))
+                XCTAssertFalse(error.localizedDescription.contains("private detail"))
+            }
+        }
+    }
+
+    func testLeavingPageDuringBusyListStopsRetry() async {
+        var calls = 0
+        do {
+            _ = try await LocalGatewayClient.readThreadList(runtime: .codex, pageBudget: 1) { _ in
+                calls += 1
+                withUnsafeCurrentTask { $0?.cancel() }
+                throw LocalGatewayError.requestRejected(code: -32080, reason: "history_request_in_flight", message: "")
+            }
+            XCTFail("已取消的请求不应返回数据")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+            XCTAssertEqual(calls, 1)
+        }
+    }
+
     func testAntigravityDoesNotRetryUnresolvedPageForever() async throws {
         var calls = 0
         let listing = try await LocalGatewayClient.readThreadList(runtime: .agy, pageBudget: 1) { _ in

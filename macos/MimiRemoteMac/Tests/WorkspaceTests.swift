@@ -5,6 +5,39 @@ import XCTest
 
 @MainActor
 final class WorkspaceTests: XCTestCase {
+    func testOverviewWaitsForEnabledAssistantsWithoutBlockingAnAvailableOne() throws {
+        let host = HostStore.preview(.ready)
+        let status = try XCTUnwrap(host.status)
+        func update(codexEnabled: Bool, agyReady: Bool) {
+            let codex = AgentRuntimeStatus(
+                id: "codex", title: "Codex", enabled: codexEnabled, state: .unavailable,
+                authMode: nil, planType: nil, reason: "refresh_in_progress", rateLimits: nil
+            )
+            let agy = AgentRuntimeStatus(
+                id: "agy", title: "Antigravity", enabled: agyReady, state: agyReady ? .available : .disabled,
+                authMode: nil, planType: nil, reason: nil, rateLimits: nil
+            )
+            host.status = AgentStatus(
+                processOK: true, serviceOK: true, processError: nil, serviceError: nil, version: status.version,
+                endpoint: status.endpoint, configPath: "", projects: 0, doctorOK: true, doctor: status.doctor,
+                pairExpires: nil, runtimeStatus: AgentRuntimeStatusSnapshot(
+                    checkedAt: nil, runtimes: [codex, agy], refreshing: true
+                ),
+                moduleStatus: AgentModuleStatus(
+                    codexEnabled: codexEnabled, claudeEnabled: false, agyEnabled: agyReady,
+                    tailscaleEnabled: false, lanEnabled: true, tailscaleAvailable: false, lanAvailable: true
+                )
+            )
+        }
+        let header = OverviewHeader(store: host)
+        update(codexEnabled: true, agyReady: false)
+        XCTAssertEqual(header.step, .checkingAssistants)
+        update(codexEnabled: true, agyReady: true)
+        XCTAssertEqual(header.step, .pairing)
+        update(codexEnabled: false, agyReady: false)
+        XCTAssertEqual(header.step, .assistants)
+    }
+
     func testSymbolsAreAvailableAndDistinct() {
         let names = WorkspacePage.allCases.map(\.symbol)
         XCTAssertEqual(Set(names).count, 5)

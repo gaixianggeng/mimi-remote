@@ -6,15 +6,19 @@ struct OverviewHeader: View {
     @Environment(\.accessibilityReduceTransparency) private var opaque
     @ScaledMetric private var wide: CGFloat = 560
 
-    private enum NextStep {
-        case loading, permissions, connections, assistants, pairing
+    enum NextStep {
+        case loading, permissions, connections, checkingAssistants, assistants, pairing
     }
 
-    private var step: NextStep {
+    var step: NextStep {
         if store.lifecycle != .ready { return .loading }
         if store.owner != .homebrew && store.agentRegistrationState == .requiresApproval { return .permissions }
         if store.availablePairingNetworks.isEmpty { return .connections }
-        return store.canPair ? .pairing : .assistants
+        if store.canPair { return .pairing }
+        if HostModuleGroup.agents.modules.contains(where: {
+            store.moduleEnabled($0) && store.runtime(for: $0)?.reason == "refresh_in_progress"
+        }) { return .checkingAssistants }
+        return .assistants
     }
 
     private var message: String {
@@ -22,7 +26,11 @@ struct OverviewHeader: View {
         case .loading: return store.startingDetail ?? "正在检查后台服务和连接方式。"
         case .permissions: return "允许后台服务运行后，即可从移动设备访问。"
         case .connections: return "还没有可用的连接方式。"
-        case .assistants: return "请先启用一个助手并完成登录。"
+        case .checkingAssistants: return "正在检查已启用的助手…"
+        case .assistants:
+            return HostModuleGroup.agents.modules.contains(where: { store.moduleEnabled($0) })
+                ? "暂无可用于配对的助手，请检查助手状态。"
+                : "请先启用一个助手并完成登录。"
         case .pairing:
             let available = HostModuleGroup.connections.modules.filter { module in
                 guard let network = module.network else { return false }
@@ -34,7 +42,7 @@ struct OverviewHeader: View {
 
     @ViewBuilder private var action: some View {
         switch step {
-        case .loading: ProgressView().controlSize(.small)
+        case .loading, .checkingAssistants: ProgressView().controlSize(.small)
         case .permissions:
             Button("打开登录项设置…", systemImage: "gearshape") { store.openLoginItemsSettings() }
         case .connections:
