@@ -287,7 +287,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         }
         guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
         progressScan.restoreActive(fresh.activeAttempt?.turn, through: fresh.snapshotCursor)
-        var baseline = HarnessProgressFact.baseline(snapshot, turn: progressScan.latest)
+        var baseline = HarnessProgressFact.baseline(snapshot, turn: progressScan.latest, ordered: ordered)
         var teamHistory = HarnessTeamHistory(baseline: baseline)
         if let location = teamHistory?.prepend(ordered, parent: sessionID) {
             baseline.append(location)
@@ -573,6 +573,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         journal = current
         guard isNew else { return false }
         let event = progressScan.accept(event)
+        let refreshMembers = progressScan.deliveredMemberMessage
         let reconciliation = reconcile(event)
         publishAttemptRetirements(reconciliation.interruptedAttempts)
         if let seq = event.seq, let appliedDurableSequence, seq <= appliedDurableSequence {
@@ -583,7 +584,8 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
             pendingAssistantDurableBySeq[seq] = event
             return true
         }
-        publish(durableEvent: event, assistantMessageID: reconciliation.assistantMessageID)
+        publish(durableEvent: event, assistantMessageID: reconciliation.assistantMessageID,
+                refreshMembers: refreshMembers)
         if !reconciliation.interruptedAttempts.isEmpty {
             publishPendingAssistantDurables()
         }
@@ -602,7 +604,8 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
 
     private func publish(
         durableEvent event: HarnessDurableEvent,
-        assistantMessageID reconciledMessageID: MessageID? = nil
+        assistantMessageID reconciledMessageID: MessageID? = nil,
+        refreshMembers: Bool = false
     ) {
         guard let onEvent else { return }
         if let seq = event.seq {
@@ -611,11 +614,18 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         }
         let messageID = reconciledMessageID
             ?? event.seq.flatMap { settledAssistantMessageIDBySeq[$0] }
-        let projectedEvents = HarnessPresentationProjector.project(
+        var projectedEvents = HarnessPresentationProjector.project(
             durableEvent: event,
             sessionID: sessionID,
             assistantMessageID: messageID
         )
+        // Keep a single delivery and acknowledgement for the existing tool
+        // result. A snapshot replay already refreshes the directory as a batch.
+        if refreshMembers, case let .processItemCompleted(message, nil, metadata) = projectedEvents.first {
+            var hint = SessionContextSnapshot(sessionID: sessionID)
+            hint.refreshHarnessDirectory = true
+            projectedEvents[0] = .processItemCompleted(message, hint, metadata)
+        }
         if let seq = event.seq, !projectedEvents.isEmpty {
             pendingAppliedEventCountsBySeq[seq] = projectedEvents.count
             if event.type == HarnessWireEventType.turnStart, let turn = event.data?["turn"]?.intValue {

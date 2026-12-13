@@ -21,6 +21,8 @@ struct SessionContextSnapshot: Codable, Hashable {
     var progressChanges: [TurnProgressUpdate] = []
     var harnessFacts: [HarnessProgressFact] = []
     var harnessTeam: TurnPlanSnapshot?
+    // Transient hint on a live tool result. Never cache or serialize it.
+    var refreshHarnessDirectory = false
 
     enum CodingKeys: String, CodingKey {
         case sessionID = "session_id"
@@ -319,6 +321,7 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
     // Derived from the Claude bridge. Never a session address.
     var claude: ClaudeMemberExecution?
     var harnessMember = false
+    var harnessAddress: HarnessMemberAddress?
     var startsExecution = false
     var isHistory = false
     var id: String

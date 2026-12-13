@@ -79,7 +79,9 @@ private struct RelatedSessionContent: View {
             snapshot.canAcceptDirectInput = false
             return snapshot
         }
-        if let current { return current }
+        if let current, !initial.harnessMember || (current.harnessMember && current.harnessAddress == initial.harnessAddress) {
+            return current
+        }
         guard initial.harnessMember else { return initial }
         return SessionContextSubagent(id: "", status: "unavailable", canAcceptDirectInput: false)
     }
@@ -90,7 +92,7 @@ private struct RelatedSessionContent: View {
     @State private var measuredContentWidth: CGFloat?
 
     private var showsMemberDetails: Bool {
-        priorRun || sessionStore.usesLocalMemberDetails(relation, parent: parentSessionID, ancestors: ancestors)
+        initial.harnessMember || priorRun || sessionStore.usesLocalMemberDetails(relation, parent: parentSessionID, ancestors: ancestors)
     }
 
     private var childSession: AgentSession? {
@@ -145,6 +147,11 @@ private struct RelatedSessionContent: View {
                         } actions: {
                             Button(L10n.text("ui.retry")) { attempt += 1 }
                         }
+                    } else if relation.harnessMember && ancestors.isEmpty {
+                        HarnessMemberDetails(
+                            member: relation, parent: parentSessionID,
+                            context: contextStore, app: sessionStore.appStore
+                        )
                     } else if showsMemberDetails {
                         SwarmMemberDetails(member: relation)
                     } else {
@@ -246,7 +253,7 @@ private struct RelatedSessionContent: View {
 
     private func relatedFooter(tokens: ThemeTokens) -> some View {
         VStack(spacing: 0) {
-            if !isLoading && !didFailToLoad && !priorRun && ancestors.isEmpty && !relation.id.isEmpty {
+            if !isLoading && !didFailToLoad && !priorRun && !relation.harnessMember && ancestors.isEmpty && !relation.id.isEmpty {
                 SubagentApprovalCards(parent: parentSessionID, child: relation.id, contextStore: contextStore)
                     .padding(.horizontal, 12)
                 if (relation.liveInputCount ?? 0) > 0 && sessionStore.selectedSession?.pendingUserInput == nil {

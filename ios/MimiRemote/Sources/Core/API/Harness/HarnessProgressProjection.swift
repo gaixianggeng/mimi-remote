@@ -17,6 +17,12 @@ struct HarnessProgressFact: Hashable {
         let created: Int
         let label: String?
         let local: Bool
+        var mode: String? = nil
+        var journalSequence: Int? = nil
+
+        func matches(_ other: Child) -> Bool {
+            id == other.id && created == other.created && mode == other.mode && local == other.local
+        }
     }
 
     enum Payload: Hashable {
@@ -26,6 +32,7 @@ struct HarnessProgressFact: Hashable {
         case teamLocation(Task)
         case catalog(Child)
         case catalogSnapshot([Child])
+        case catalogUnavailable
         case settlement(SessionID, String)
     }
 
@@ -76,9 +83,13 @@ struct HarnessProgressFact: Hashable {
         let version = number(raw["version"])
         let name = CodexSubagentItemProjection.preview(raw["name"]?.stringValue)
         let label = CodexSubagentItemProjection.preview(raw["label"]?.stringValue)
+        if snapshot {
+            guard let mode, ["one-shot", "continuable", "external", "unknown"].contains(mode),
+                  mode != "continuable" || label != nil else { return nil }
+        }
         let known = snapshot || version == 0 || version == 1 || (version == 3 && mode == "continuable" && name != nil)
         let local = known && (mode == "one-shot" || (mode == "continuable" && label != nil))
-        return Child(id: key, created: created, label: local ? name ?? label : nil, local: local)
+        return Child(id: key, created: created, label: local ? name ?? label : nil, local: local, mode: local ? mode : nil)
     }
 
     static func event(_ event: HarnessDurableEvent, parent: String, turn: TurnID?) -> Self? {
@@ -111,17 +122,37 @@ struct HarnessProgressFact: Hashable {
         return Self(seq: seq, turn: turn, payload: payload)
     }
 
-    static func baseline(_ snapshot: HarnessSnapshot, turn: TurnID?) -> [Self] {
+    static func baseline(
+        _ snapshot: HarnessSnapshot, turn: TurnID?, ordered: [HarnessDurableEvent] = []
+    ) -> [Self] {
         guard let projections = snapshot.projections, let values = projections["values"],
               let seq = number(projections["asOfSeq"]), seq == snapshot.cursor else { return [] }
         var result: [Self] = []
         if let turn, let plan = checklist(values["todos"]) {
             result.append(.init(seq: seq, turn: turn, payload: .checklist(plan), snapshot: true))
         }
-        if let entries = values["subagentCatalog"]?.arrayValue {
-            let children = entries.compactMap { child($0, snapshot: true) }
-            let valid = children.count == entries.count && Set(children.map(\.id)).count == entries.count
-            result.append(.init(seq: seq, turn: nil, payload: .catalogSnapshot(valid ? children : []), snapshot: true))
+        if let raw = values["subagentCatalog"] {
+            let entries = raw.arrayValue ?? []
+            var children = entries.compactMap { child($0, snapshot: true) }
+            let sequenced = projections["kind"] == nil || projections["kind"]?.stringValue == "sequenced"
+            let valid = sequenced && raw.arrayValue != nil && children.count == entries.count
+                && Set(children.map(\.id)).count == entries.count
+            if valid, !children.isEmpty, values["agentTeam"]?["tasks"]?.arrayValue?.isEmpty == false {
+                // Follow can see an older catalog event than the requested
+                // message page. Carry only its sequence on a matching child.
+                var indices = Dictionary(uniqueKeysWithValues: children.indices.map { (children[$0].id, $0) })
+                for record in ordered.reversed() where record.type == "subagent/catalog" {
+                    guard let position = record.seq, position >= 0, position <= seq,
+                          let data = record.data, let key = id(data["childId"]),
+                          let index = indices.removeValue(forKey: key),
+                          let observed = child(data, snapshot: false),
+                          observed.local, children[index].matches(observed) else { continue }
+                    children[index].journalSequence = position
+                    if indices.isEmpty { break }
+                }
+            }
+            let payload: Payload = valid ? .catalogSnapshot(children) : .catalogUnavailable
+            result.append(.init(seq: seq, turn: nil, payload: payload, snapshot: true))
         }
         if let team = values["agentTeam"], team != .null {
             let rows = team["tasks"]?.arrayValue
@@ -234,10 +265,44 @@ struct HarnessProgressScan {
     private var liveChecklistTurn: Int?
     private var liveTeamTurn: Int?
     private var conflictingStep = false
+    private var memberMessages: [String: (turn: Int, step: Int?)] = [:]
+    private(set) var deliveredMemberMessage = false
+
+    // Sending to an idle continuable worker starts another run without a
+    // catalog change. Delivery warrants a directory check, never a status.
+    // Retain only tool call IDs for the current step, not recipients or text.
+    private mutating func observeMemberDelivery(_ record: HarnessDurableEvent) -> Bool {
+        switch record.type {
+        case HarnessWireEventType.turnStart, HarnessWireEventType.turnEnd,
+             HarnessWireEventType.stepStart, HarnessWireEventType.stepEnd:
+            if !memberMessages.isEmpty { memberMessages.removeAll() }
+        case HarnessWireEventType.toolCall:
+            guard let id = record.data?["callId"]?.stringValue, !id.isEmpty else { break }
+            if record.data?["name"]?.stringValue == "send_message",
+               let turn = HarnessProgressFact.number(record.data?["turn"]) {
+                memberMessages[id] = (turn, HarnessProgressFact.number(record.data?["step"]))
+            } else if !memberMessages.isEmpty {
+                memberMessages[id] = nil
+            }
+        case HarnessWireEventType.toolResult:
+            guard !memberMessages.isEmpty, let message = record.data?["message"],
+                  let id = message["source"]?["callId"]?.stringValue,
+                  let call = memberMessages.removeValue(forKey: id) else { break }
+            return call.turn == HarnessProgressFact.number(record.data?["turn"])
+                && call.step == HarnessProgressFact.number(record.data?["step"])
+                && message["source"]?["kind"]?.stringValue == "tool"
+                && message["toolCallId"]?.stringValue == id
+                && message["isError"]?.boolValue == false
+                && HarnessPresentationProjector.toolEntry(from: record)?.status == "completed"
+        default: break
+        }
+        return false
+    }
 
     mutating func restoreActive(_ turn: Int?, through cursor: Int? = nil) {
         if let cursor, cursor > (high ?? -1) {
             high = cursor
+            memberMessages.removeAll()
             liveChecklistTurn = nil
             liveTeamTurn = nil
         }
@@ -300,13 +365,16 @@ struct HarnessProgressScan {
     }
 
     mutating func accept(_ record: HarnessDurableEvent, progressTurns: [Int: Int]? = nil) -> HarnessDurableEvent {
+        deliveredMemberMessage = false
         guard let seq = record.seq, seq >= 0, high.map({ seq > $0 }) ?? true else { return record }
         if let high, seq - high > 1 {
             liveChecklistTurn = nil
             liveTeamTurn = nil
             conflictingStep = false
+            memberMessages.removeAll()
         }
         high = seq
+        deliveredMemberMessage = observeMemberDelivery(record)
         if record.type == HarnessWireEventType.turnStart {
             active = HarnessProgressFact.number(record.data?["turn"])
             liveTeamTurn = active

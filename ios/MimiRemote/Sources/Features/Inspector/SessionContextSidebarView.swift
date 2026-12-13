@@ -396,6 +396,7 @@ struct SessionContextSidebarView: View {
     }
 
     private func teamSection(_ team: TurnPlanSnapshot) -> some View {
+        let names = sessionStore.selectedSessionID.map { contextStore.memberNames(parent: $0) } ?? [:]
         let titles = team.steps.reduce(into: [String: String]()) { result, step in
             if let id = step.taskID { result[id] = step.title }
         }
@@ -405,8 +406,9 @@ struct SessionContextSidebarView: View {
                 let step = team.steps[index]
                 let titles = step.dependencies.compactMap { titles[$0] }.joined(separator: ", ")
                 let dependencies = titles.isEmpty ? nil : L10n.format("ui.turn_progress_depends", titles)
+                let owner = step.memberID.flatMap { names[$0] } ?? step.ownerLabel
                 ContextItemRow(symbolName: step.symbol, title: step.title,
-                               subtitle: [step.ownerLabel, dependencies].compactMap { $0 }.joined(separator: " · "),
+                               subtitle: [owner, dependencies].compactMap { $0 }.joined(separator: " · "),
                                badge: step.statusText)
             }
         }

@@ -585,6 +585,60 @@ final class HarnessSnapshotReplayTests: XCTestCase {
         ]))
     }
 
+    func testOnlyFreshConfirmedMemberDeliveryRequestsDirectoryWithoutAnotherAck() async throws {
+        func call(_ seq: Int, name: String = "send_message") -> HarnessDurableEvent {
+            .init(type: "tool/call", seq: seq, time: nil, data: .object([
+                "turn": .number(3), "step": .number(1), "name": .string(name), "callId": .string("call")
+            ]))
+        }
+        func result(_ seq: Int, id: String = "call", failed: Bool = false, turn: Int = 3) -> HarnessDurableEvent {
+            .init(type: "tool/result", seq: seq, time: nil, data: .object([
+                "turn": .number(Double(turn)), "step": .number(1), "message": .object([
+                    "role": .string("tool"), "toolCallId": .string(id), "isError": .bool(failed),
+                    "source": .object(["kind": .string("tool"), "callId": .string("call")])
+                ])
+            ]))
+        }
+        var acknowledged: [Int] = []
+        let opening = snapshot(cursor: 4, events: [call(1), result(2), call(3), result(4)])
+        let client = makeClient(snapshot: opening, coveredSequence: { _ in nil },
+            reportCoveredSequence: { _, seq in acknowledged.append(seq) }, reconcile: { _, _ in .init() })
+        var events: [AgentEvent] = []
+        client.onEvent = { events.append($0) }
+        client.connect(sessionID: sessionID, replayBufferedEvents: false)
+        defer { client.disconnect() }
+        await waitFor { client.journal?.hasOpenedSnapshot == true }
+        func hints() -> [SessionContextSnapshot] {
+            events.compactMap {
+                guard case .processItemCompleted(_, let context?, _) = $0, context.refreshHarnessDirectory else {
+                    return nil
+                }
+                return context
+            }
+        }
+        XCTAssertTrue(hints().isEmpty)
+        for event in events { client.acknowledgeAppliedEvent(event) }
+        for event in [call(5, name: "other"), result(6), call(7), result(8, failed: true),
+                      call(9), result(10, id: "mismatch"), call(11), result(12, turn: 4),
+                      call(13), result(15), call(16), turnEvent(type: "step/end", seq: 17, turn: 3),
+                      result(18), call(19)] {
+            XCTAssertTrue(client.apply(durableEvent: event))
+        }
+        XCTAssertTrue(hints().isEmpty)
+        for event in events { client.acknowledgeAppliedEvent(event) }
+        events.removeAll()
+        XCTAssertTrue(client.apply(durableEvent: result(20)))
+        XCTAssertFalse(client.apply(durableEvent: result(20)))
+        XCTAssertEqual(events.count, 1)
+        let hint = try XCTUnwrap(hints().first)
+        XCTAssertEqual(hint.sessionID, sessionID)
+        XCTAssertFalse(try JSONDecoder().decode(SessionContextSnapshot.self, from: JSONEncoder().encode(hint))
+            .refreshHarnessDirectory)
+        XCTAssertFalse(acknowledged.contains(20))
+        client.acknowledgeAppliedEvent(try XCTUnwrap(events.first))
+        XCTAssertEqual(acknowledged.filter { $0 == 20 }, [20])
+    }
+
     func testHarnessProgressUsesTheOriginalTurnAndAcknowledgesAfterApplication() async throws {
         let start = turnEvent(type: "turn/start", seq: 6, turn: 3)
         let user = messageEvent(type: "user/message", seq: 7, text: "Scope")
@@ -712,6 +766,41 @@ final class HarnessSnapshotReplayTests: XCTestCase {
             XCTAssertNil(team.turn)
             XCTAssertEqual(failed, broken)
         }
+    }
+
+    func testColdTeamOwnerUsesOnlyMatchingCatalogFromWiderFollow() throws {
+        let child: HarnessJSONValue = .object([
+            "id": .string("worker"), "createdAt": .number(10), "mode": .string("one-shot")
+        ])
+        let row: HarnessJSONValue = .object([
+            "revision": .number(2), "id": .string("A"), "subject": .string("Tests"),
+            "ownerId": .string("worker"), "status": .string("in_progress"), "blockedBy": .array([])
+        ])
+        let base = snapshot(cursor: 101, events: [])
+        let projection: HarnessJSONValue = .object(["asOfSeq": .number(101), "values": .object([
+            "subagentCatalog": .array([child]), "agentTeam": .object(["tasks": .array([row])])
+        ])])
+        let opening = HarnessSnapshot(type: base.type, header: base.header, cursor: 101, records: [],
+                                      hasMore: true, projections: projection, assistantStream: base.assistantStream)
+        func event(_ seq: Int, created: Double) -> HarnessDurableEvent {
+            HarnessDurableEvent(type: "subagent/catalog", seq: seq, time: nil, data: .object([
+                "version": .number(1), "childId": .string("worker"), "childCreatedAt": .number(created),
+                "mode": .string("one-shot")
+            ]))
+        }
+        func origin(_ records: [HarnessDurableEvent]) throws -> Int? {
+            let facts = HarnessProgressFact.baseline(opening, turn: nil, ordered: records)
+            guard case .catalogSnapshot(let children) = facts.first?.payload else {
+                XCTFail("missing catalog")
+                return nil
+            }
+            return try XCTUnwrap(children.first).journalSequence
+        }
+        let matching = event(43, created: 10)
+        XCTAssertEqual(try origin([matching]), 43)
+        XCTAssertNil(try origin([]))
+        XCTAssertNil(try origin([event(102, created: 10)]))
+        XCTAssertNil(try origin([matching, event(80, created: 20)]))
     }
 
     func testTeamLocationFollowsLastDeletionAcrossPagesAndWideOpening() async throws {
