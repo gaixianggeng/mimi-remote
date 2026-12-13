@@ -231,7 +231,7 @@ final class SessionContextStore: ObservableObject {
             var candidates = [parent]
             let provider = merged.environment?.runtimeProvider
             let attributed = updates.contains { row in
-                row.swarm != nil || row.liveApprovals?.first?.sourceMemberID != nil
+                row.swarm != nil || row.claude != nil || row.liveApprovals?.first?.sourceMemberID != nil
             }
             if !attributed && !parent.hasPrefix("codex_") && (provider == nil || provider == "codex") {
                 candidates.append("codex_" + parent)
@@ -291,7 +291,9 @@ final class SessionContextStore: ObservableObject {
 
     func resetMemberHistory(parent: SessionID, retiringConnection: Bool = false) {
         let key = scopedSessionID(for: parent)
-        turnProgress.resetHistory(for: key, retiringConnection: retiringConnection)
+        turnProgress.resetHistory(
+            for: key, retiringConnection: retiringConnection, restoresChecklist: providers[key] == "claude"
+        )
         guard var context = contextsBySessionID[key] else { return }
         var changed = false
         for index in context.subagents.indices {
@@ -299,7 +301,8 @@ final class SessionContextStore: ObservableObject {
                 context.subagents[index].historyPosition = nil
                 changed = true
             }
-            if retiringConnection, context.subagents[index].swarm != nil, !context.subagents[index].isHistory {
+            if retiringConnection, !context.subagents[index].isHistory,
+               context.subagents[index].swarm != nil || context.subagents[index].claude != nil {
                 context.subagents[index].isHistory = true
                 changed = true
             }

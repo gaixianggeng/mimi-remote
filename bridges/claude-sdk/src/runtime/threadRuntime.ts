@@ -11,6 +11,8 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import type { UserInput } from "@mimi/appserver-kit/protocol/codex/v2/UserInput.ts";
+import type { Plan } from "../claude/checklist.ts";
+import { ClaudeTaskProgress } from "../claude/taskProgress.ts";
 import { notificationTurnId } from "../claude/itemIds.ts";
 import { runsAsClaudeCommand } from "../claude/skillCommand.ts";
 import { claudeConfigDir } from "../claude/transcripts.ts";
@@ -32,6 +34,7 @@ import {
 } from "./turnHints.ts";
 
 export interface RuntimeHost {
+  previousTasks?(threadId: string): Promise<Plan | undefined>;
   publish(threadId: string, method: string, params: Record<string, unknown>): void;
   request(threadId: string, method: string, params: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
   claudeExecutable(): string;
@@ -105,6 +108,9 @@ function threadStatus(state: unknown): Record<string, unknown> | undefined {
 }
 
 export class ThreadRuntime {
+  readonly progress = new ClaudeTaskProgress((sourceTurnId, progress) => {
+    this.emit("thread/claudeProgress/updated", { threadId: this.threadId, sourceTurnId, progress });
+  });
   private query: Query | undefined;
   private input: InputQueue | undefined;
   private pump: Promise<void> | undefined;
@@ -468,7 +474,7 @@ export class ThreadRuntime {
         }
       })
       .catch(() => {});
-    this.pump = this.runPump(query, skillPlugin);
+    this.pump = this.runPump(query, skillPlugin, options.resume !== undefined);
   }
 
   /**
@@ -485,10 +491,19 @@ export class ThreadRuntime {
     }
   }
 
-  private async runPump(query: Query, skillPlugin: SkillPlugin | undefined): Promise<void> {
+  private async runPump(query: Query, skillPlugin: SkillPlugin | undefined, restoreTasks: boolean): Promise<void> {
     try {
       for await (const message of query) {
         if (message.type === "prompt_suggestion" && this.query !== query) continue;
+        // A resumed session may update an existing task before it lists any.
+        // Defer the single cached read until the first relevant main-chain use.
+        if (restoreTasks && message.type === "assistant" && !message.parent_tool_use_id
+            && this.progress.needsTaskState(message.message)) {
+          restoreTasks = false;
+          const plan = await this.host.previousTasks?.(this.threadId).catch(() => undefined);
+          if (this.query !== query) return;
+          this.progress.restoreTasks(plan);
+        }
         this.onMessage(message);
       }
     } catch (error) {
@@ -498,6 +513,7 @@ export class ThreadRuntime {
       if (this.query === query) {
         logger.debug("claude.exit", { thread: this.threadId, pid: this.pid ?? null, openTurns: this.openTurns().length });
         // 主动关闭时已按原因记过；剩下的是进程自己退出（崩溃或被结束）。
+        this.progress.stop();
         this.dropBackgroundTasks("exited");
         this.cliActive = false;
         this.continuation = undefined;
@@ -619,6 +635,7 @@ export class ThreadRuntime {
       id,
       this.threadId,
       this.emit,
+      this.progress,
       store ? (proposalId) => store.isTaskProposal(this.threadId, proposalId) : undefined,
     );
   }
@@ -627,16 +644,25 @@ export class ThreadRuntime {
     const record = message as unknown as Record<string, unknown>;
     this.trace(record);
     // 子代理内部的消息不进主时间线（历史侧同样只取主链）。
-    if (record.parent_tool_use_id) return;
+    if (record.parent_tool_use_id) {
+      if (!record.isReplay) this.progress.child(record);
+      return;
+    }
     switch (message.type) {
       case "stream_event":
         this.turnFor(record).onStreamEvent(record.event as Record<string, unknown>);
         return;
-      case "assistant":
-        this.turnFor(record).onAssistant(record.message as Record<string, unknown>, this.threadId);
+      case "assistant": {
+        const turn = this.turnFor(record);
+        if (!record.isReplay) this.progress.assistant(turn.id, record.message);
+        turn.onAssistant(record.message as Record<string, unknown>, this.threadId);
         return;
+      }
       case "user":
-        if (!record.isReplay) this.current?.onUserMessage(record.message as Record<string, unknown>);
+        if (!record.isReplay) {
+          this.progress.user(record.message, record.tool_use_result);
+          this.current?.onUserMessage(record.message as Record<string, unknown>);
+        }
         return;
       case "result": {
         this.suggestionTurnId = undefined;
@@ -704,6 +730,9 @@ export class ThreadRuntime {
         return;
       }
       case "system":
+        if (!record.isReplay && (!record.session_id || record.session_id === this.threadId)) {
+          this.progress.event(record, this.current?.id);
+        }
         if (record.subtype === "compact_boundary") this.turnFor(record).onCompactBoundary(String(record.uuid));
         else if (record.subtype === "init") {
           // 字段只在有终端专用命令时出现，缺省即为空。
@@ -759,6 +788,7 @@ export class ThreadRuntime {
         toolName,
         input,
         toolUseID: context.toolUseID,
+        member: this.progress.approval(context.agentID, context.toolUseID),
         // 会话授权建议可能增加可写目录或网络范围，受限档位只能批准本次调用。
         ...(this.settings.executionPolicy.type === "dangerFullAccess" && context.suggestions ? { suggestions: context.suggestions } : {}),
         ...(context.decisionReason ? { decisionReason: context.decisionReason } : {}),

@@ -258,6 +258,8 @@ struct SessionContextSubagent: Identifiable, Codable, Hashable {
     var agentPath: String?
     var assignment: String?
     var swarm: SwarmMemberSnapshot?
+    // Derived from the Claude bridge. Never a session address.
+    var claude: ClaudeMemberExecution?
     var startsExecution = false
     var isHistory = false
     var id: String
@@ -398,6 +400,31 @@ extension SessionContextSubagent {
         nickname = nickname ?? previous.nickname
         role = role ?? previous.role
         agentPath = agentPath ?? previous.agentPath
+        if let current = claude {
+            if let prior = previous.claude {
+                let sameTask = current.taskID != nil && current.taskID == prior.taskID
+                let later: Bool
+                let older: Bool
+                if sameTask, let nextRun = current.runID, let priorRun = prior.runID {
+                    later = priorRun.utf16.lexicographicallyPrecedes(nextRun.utf16)
+                    older = nextRun.utf16.lexicographicallyPrecedes(priorRun.utf16)
+                } else {
+                    later = false
+                    older = false
+                }
+                if older || (isHistory && !previous.isHistory && !later)
+                    || (!later && SubagentProductStatus.resolve(status: previous.status).isTerminal
+                        && status != previous.status) {
+                    claude = prior
+                    status = previous.status
+                    statusMessage = previous.statusMessage
+                    assignment = previous.assignment
+                    isHistory = previous.isHistory
+                }
+            }
+            return
+        }
+        claude = previous.claude
         let newDispatch = swarm?.dispatchID != nil && swarm?.dispatchID != previous.swarm?.dispatchID
         let backfill = isHistory && !previous.isHistory && previous.swarm != nil
         if backfill {

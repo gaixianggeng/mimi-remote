@@ -4032,7 +4032,7 @@ actor CodexAppServerSessionRuntime {
     }
 
     func handle(_ notification: CodexAppServerNotification) {
-        if notification.method == "_mimi/turn/promptSuggestion" {
+        if notification.method == "_mimi/turn/promptSuggestion" || notification.method == "thread/claudeProgress/updated" {
             // Mimi 的 Claude 扩展，不作为 Codex 原生能力，也不改变已完成回合的活动状态。
             if runtimeProvider == "claude", let event = projector.project(notification) { emit(event) }
             return
@@ -4111,7 +4111,7 @@ actor CodexAppServerSessionRuntime {
         if notification.method == "serverRequest/resolved" {
             // resolved 通知本身不区分 approval 和 requestUserInput/MCP form。必须根据本地挂起表
             // 投影对应的 resolved 事件，否则 MCP 表单已回答后补充信息卡仍会留在 UI。
-            for request in resolved.approvalRequests where swarmApprovalSource(request) == nil {
+            for request in resolved.approvalRequests where memberApprovalSource(request) == nil {
                 if let sessionID = approvalSessionID(for: request) {
                     let didResolve = emitApprovalResolved(
                         sessionID: sessionID,

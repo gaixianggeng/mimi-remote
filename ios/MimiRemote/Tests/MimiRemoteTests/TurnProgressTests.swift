@@ -263,17 +263,27 @@ extension TurnProgressTests {
         let samples: [(String, TurnPlanSnapshot?, [String])] = [
             ("plan", plan, []), ("parallel", nil, ["running", "running"]),
             ("approval", plan, ["running", "completed", "running", "waiting_for_approval"]),
-            ("failure", nil, ["failed", "cancelled"]), ("complete", nil, ["completed"])
+            ("failure", nil, ["failed", "cancelled"]), ("complete", nil, ["completed"]),
+            ("claude", .init(steps: [.init(title: "文档核对", status: "completed", taskID: "1", ownerLabel: "文档"),
+                                      .init(title: "回归测试", status: "inProgress", dependencies: ["1"])],
+                             isCompleteList: false), ["completed", "paused"])
         ]
         for (label, steps, statuses) in samples {
             let store = store()
-            let members = statuses.enumerated().map { i, status in
+            var members = statuses.enumerated().map { i, status in
                 SessionContextSubagent(
                     id: "m\(i)", parentThreadID: scope.sessionID,
                     nickname: i == 3 ? "文档" : "检查员", status: status,
                     statusMessage: status == "failed" ? "用例未通过" : nil,
                     assignment: i == 0 ? "核对会话恢复" : "检查记录"
                 )
+            }
+            if label == "claude" {
+                members[0].nickname = "文档"
+                members[0].assignment = "核对变更说明"
+                members[1].nickname = "测试"
+                members[1].assignment = "检查恢复流程"
+                members[1].claude = ClaudeMemberExecution(background: true, workerRestart: false)
             }
             apply(.init(turnID: "demo", plan: steps, members: members), to: store)
             let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "demo"))
@@ -410,5 +420,107 @@ extension TurnProgressTests {
         samples.name = "turn-progress-samples"
         samples.lifetime = .keepAlways
         add(samples)
+    }
+}
+
+extension TurnProgressTests {
+    private func claudeProgress(status: String, run: String) -> CodexAppServerJSONValue {
+        .object([
+            "members": .array([.object([
+                "id": .string("subagent-a"), "status": .string(status), "nickname": .string("review"),
+                "taskId": .string("task"), "runId": .string(run), "background": .bool(true)
+            ])]),
+            "checklist": .object([
+                "isCompleteList": .bool(false),
+                "plan": .array([.object([
+                    "taskId": .string("7"), "step": .string("verify"), "status": .string("inProgress"),
+                    "dependencies": .array([.string("6")]), "owner": .string("review")
+                ])])
+            ])
+        ])
+    }
+
+    func testClaudeWorkerProgressNeverReopensItsParentDuringDeferredReplay() async throws {
+        let store = store()
+        var projector = CodexAppServerEventProjector()
+        let reducer = EventReducer()
+        func notification(_ status: String, _ run: String) -> CodexAppServerNotification {
+            .init(method: "thread/claudeProgress/updated", params: .object([
+                "threadId": .string(scope.sessionID), "sourceTurnId": .string("origin"),
+                "progress": claudeProgress(status: status, run: run)
+            ]))
+        }
+        for active in [nil, "origin", "other"] as [String?] {
+            var parent = makeSession(id: scope.sessionID, projectID: "sample", title: "main",
+                                     status: active == nil ? "completed" : "running",
+                                     source: "claude", runtimeProvider: "claude")
+            parent.activeTurnID = active
+            let event = try XCTUnwrap(projector.project(notification("completed", "01")))
+            let replay = CodexAppServerBufferedEventReplay.stateOnly(
+                [event], currentSession: parent, pendingInteractionIDs: []
+            )
+            XCTAssertEqual(replay.count, 2)
+            guard case .sessionContext(let change, let metadata) = replay.last else { return XCTFail("missing final state") }
+            XCTAssertNil(metadata.turnID)
+            XCTAssertEqual(change.progressChanges.first?.turnID, "origin")
+            XCTAssertEqual(change.progressChanges.first?.detached, true)
+            let result = await reducer.reduce(event, fallbackSessionID: scope.sessionID, outputIdleClearDelay: 0)
+            XCTAssertTrue(result.messageMutations.isEmpty)
+            XCTAssertTrue(result.activeTurnMutations.isEmpty)
+            for (context, fallback) in result.contextUpdates { store.upsert(context, fallbackSessionID: fallback) }
+            let other = makeSession(id: "unrelated", projectID: "sample", title: "other",
+                                    status: "running", source: "claude", runtimeProvider: "claude")
+            let foreign = CodexAppServerBufferedEventReplay.stateOnly([event], currentSession: other, pendingInteractionIDs: [])
+            XCTAssertEqual(foreign.count, 1)
+        }
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "origin"))
+        XCTAssertEqual(slot.content.members.first?.status, .completed)
+        XCTAssertNil(store.turnProgress.layout(for: scope).latestLiveTurn)
+        XCTAssertEqual(slot.content.plan?.isCompleteList, false)
+        XCTAssertEqual(slot.content.plan?.steps.first?.dependencies, ["6"])
+        XCTAssertEqual(slot.content.taskTitles["7"], "verify")
+        XCTAssertEqual(slot.content.plan?.steps.first?.ownerLabel, "review")
+        XCTAssertNil(slot.content.plan?.steps.first?.memberID, "An owner name is not a session id")
+        for (status, run) in [("running", "02"), ("paused", "02"), ("failed", "01")] {
+            let event = try XCTUnwrap(projector.project(notification(status, run)))
+            guard case .sessionContext(let change, _) = event else { return XCTFail("missing progress") }
+            store.upsert(change, fallbackSessionID: nil)
+        }
+        XCTAssertEqual(slot.content.members.first?.status, .paused)
+        XCTAssertEqual(slot.content.members.first?.relation.claude?.background, true)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.claude?.runID, "02")
+        XCTAssertNil(store.context(for: "codex_" + scope.sessionID))
+        store.clearLiveApprovals(parent: scope.sessionID)
+        let update = try XCTUnwrap(claudeProgress(status: "completed", run: "02").objectValue)
+        let rows = ClaudeProgressProjection.members(update, parent: scope.sessionID, history: true)
+        apply(.init(turnID: "origin", plan: .init(steps: []), members: rows, isHistory: true), to: store)
+        XCTAssertNil(slot.content.plan)
+        XCTAssertEqual(slot.content.members.first?.status, .completed)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.subagents.first?.status, "completed")
+    }
+
+    func testClaudeSummaryPageRestoresChecklistWithoutToolItemsAndRespectsProvider() async throws {
+        for provider in ["claude", "codex"] {
+            let runtime = CodexAppServerSessionRuntime(endpoint: "http://localhost", token: "test", runtimeProvider: provider)
+            let context = await runtime.sessionContext(
+                from: ["id": .string(scope.sessionID), "turns": .array([.object([
+                    "id": .string("t"), "items": .array([]), "itemsView": .string("summary"),
+                    "claudeProgress": claudeProgress(status: "dispatched", run: "01")
+                ])])],
+                sessionID: scope.sessionID, cwd: "/project", status: "history", statusValue: nil, project: nil,
+                goal: nil, createdAt: nil, parentThreadID: nil, isSubagent: false
+            )
+            if provider == "codex" {
+                XCTAssertTrue(context.progressChanges.isEmpty)
+                XCTAssertTrue(context.subagents.isEmpty)
+                continue
+            }
+            let store = store()
+            store.upsert(context, fallbackSessionID: nil)
+            let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+            XCTAssertEqual(slot.content.members.first?.status, .dispatched)
+            XCTAssertEqual(slot.content.plan?.steps.first?.taskID, "7")
+            XCTAssertEqual(slot.content.members.first?.relation.canAcceptDirectInput, false)
+        }
     }
 }

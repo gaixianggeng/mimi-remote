@@ -111,7 +111,7 @@ struct ConversationTurnProgressCard: View {
         let visible = showsAllSteps ? plan.steps.count : min(plan.steps.count, 6)
         ForEach(0..<visible, id: \.self) { index in
             let step = plan.steps[index]
-            let owner = step.memberID.flatMap { presented.nameByID[$0] }
+            let owner = step.memberID.flatMap { presented.nameByID[$0] } ?? step.ownerLabel
             HStack(alignment: .firstTextBaseline, spacing: 9) {
                 Image(systemName: step.symbol)
                     .accessibilityHidden(true)
@@ -125,7 +125,8 @@ struct ConversationTurnProgressCard: View {
                         .font(themeStore.uiFont(.caption))
                         .foregroundStyle(tokens.secondaryText)
                     if !step.dependencies.isEmpty {
-                        Text(L10n.format("ui.turn_progress_depends", step.dependencies.joined(separator: ", ")))
+                        let dependencies = step.dependencies.map { presented.taskTitles[$0] ?? "#\($0)" }
+                        Text(L10n.format("ui.turn_progress_depends", dependencies.joined(separator: ", ")))
                             .font(themeStore.uiFont(.caption))
                             .foregroundStyle(tokens.secondaryText)
                     }
@@ -215,7 +216,7 @@ extension TurnProgressContent {
             var details = [L10n.format("ui.turn_progress_member_count", members.count)]
             let order: [SubagentProductStatus] = [
                 .awaitingApproval, .awaitingInput, .failed, .running, .dispatched,
-                .preparing, .unconfirmed, .parked, .stopped, .cancelled, .unavailable,
+                .preparing, .unconfirmed, .parked, .paused, .stopped, .cancelled, .unavailable,
                 .unknown, .closed, .completed
             ]
             for status in order {
@@ -250,7 +251,10 @@ extension TurnProgressContent.Member {
             let title = SubagentProductStatus.awaitingInput.localizedText
             labels.append(inputCount > 1 ? "\(title) \(inputCount)" : title)
         }
-        return labels.isEmpty ? status.localizedText : labels.joined(separator: " · ")
+        if labels.isEmpty { labels.append(status.localizedText) }
+        if relation.claude?.background == true { labels.append(L10n.text("ui.turn_progress_background")) }
+        if relation.claude?.workerRestart == true { labels.append(L10n.text("ui.turn_progress_restarted")) }
+        return labels.joined(separator: " · ")
     }
 }
 

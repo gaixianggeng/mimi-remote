@@ -739,3 +739,27 @@ func TestGatewaySubagentConflictingRPCNeverAnswersOrReplaysChangedCommand(t *tes
 		}
 	}
 }
+
+func TestClaudeMemberHandlesNeverGrantRelatedThreadReads(t *testing.T) {
+	const item = `{"type":"collabAgentToolCall","id":"call","senderThreadId":"allowed","receiverThreadIds":["subagent-call","other"]}`
+	policy, _ := newCodexInboundPolicyForTest(t)
+	policy.runtimeID = appServerRuntimeClaudeID
+	policy.allowRelatedThreadsFromNotification("item/started", json.RawMessage(`{"threadId":"allowed","item":`+item+"}"))
+	for _, id := range []string{"subagent-call", "other"} {
+		if _, ok := policy.allowedThread(id); ok {
+			t.Fatalf("live receiver granted a thread read for %s", id)
+		}
+	}
+	for _, ids := range [][]string{
+		receiverThreadIDsFromJSON(json.RawMessage(`{"turns":[{"items":[`+item+`]}]}`), "allowed"),
+		receiverThreadIDsFromJSON(json.RawMessage(`{"data":[{"items":[`+item+`]}]}`), "allowed"),
+		receiverThreadIDsFromItemEntries(json.RawMessage(`{"data":[{"turnId":"t","item":`+item+`}]}`), "t", "allowed"),
+	} {
+		if len(ids) != 2 {
+			t.Fatalf("fixture did not deliver both receivers: %v", ids)
+		}
+		if got := relatedThreadsForParent(ids, "allowed", "claude", "/project", "project"); len(got) != 0 {
+			t.Fatalf("history granted Claude member handles: %v", got)
+		}
+	}
+}

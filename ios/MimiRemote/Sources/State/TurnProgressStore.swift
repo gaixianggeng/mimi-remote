@@ -7,6 +7,7 @@ struct TurnPlanSnapshot: Hashable {
         let status: String
         var taskID: String?
         var memberID: String?
+        var ownerLabel: String?
         var dependencies: [String] = []
 
         var marker: String {
@@ -34,6 +35,7 @@ struct TurnPlanSnapshot: Hashable {
                 status: record["status"]?.stringValue ?? "unknown",
                 taskID: CodexSubagentItemProjection.validID(record["taskId"]?.stringValue),
                 memberID: CodexSubagentItemProjection.validID(record["memberThreadId"]?.stringValue),
+                ownerLabel: CodexSubagentItemProjection.preview(record["owner"]?.stringValue),
                 dependencies: record["dependencies"]?.arrayValue?.compactMap {
                     CodexSubagentItemProjection.validID($0.stringValue)
                 } ?? []
@@ -104,6 +106,7 @@ struct TurnProgressContent: Equatable {
     private(set) var counts: [SubagentProductStatus: Int] = [:]
     private(set) var attention: [Member] = []
     private(set) var completedSteps = 0
+    private(set) var taskTitles: [String: String] = [:]
 
     mutating func indexPresentation() {
         let names = members.map { $0.relation.displayName }
@@ -125,7 +128,13 @@ struct TurnProgressContent: Equatable {
         counts = totals
         nameByID = labels
         attention = waiting
-        completedSteps = plan?.steps.filter { $0.status == "completed" }.count ?? 0
+        var titles: [String: String] = [:]
+        completedSteps = 0
+        for step in plan?.steps ?? [] {
+            if step.status == "completed" { completedSteps += 1 }
+            if let id = step.taskID { titles[id] = titles[id] == nil ? step.title : "#\(id)" }
+        }
+        taskTitles = titles
     }
 
     var isEmpty: Bool { plan == nil && members.isEmpty }
@@ -142,6 +151,7 @@ final class TurnProgressSlot: ObservableObject {
     private var lastPlanRevision: ModelRevision?
     private var lastPlanSequence: EventSequence?
     private var hasLivePlan = false
+    private var acceptsRestoredPlan = false
     private var latestMemberSequence: [SessionID: EventSequence] = [:]
 
     private func publish(_ value: TurnProgressContent) {
@@ -151,7 +161,8 @@ final class TurnProgressSlot: ObservableObject {
         content = indexed
     }
 
-    func retireConnection() {
+    func retireConnection(restoresChecklist: Bool) {
+        acceptsRestoredPlan = restoresChecklist
         // Projector sequence numbers survive a transport replacement.
         var next = content
         for index in next.members.indices {
@@ -172,6 +183,7 @@ final class TurnProgressSlot: ObservableObject {
     ) {
         var next = content
         if let plan = update.plan, acceptsPlan(update) {
+            if !update.isHistory { acceptsRestoredPlan = false }
             if !update.isHistory && !hasLivePlan {
                 hasLivePlan = true
                 lastPlanRevision = nil
@@ -213,7 +225,7 @@ final class TurnProgressSlot: ObservableObject {
 
     private func acceptsPlan(_ update: TurnProgressUpdate) -> Bool {
         // History and live events use independent version spaces.
-        if update.isHistory && hasLivePlan { return false }
+        if update.isHistory && hasLivePlan { return acceptsRestoredPlan }
         if !update.isHistory && !hasLivePlan { return true }
         if let lastPlanRevision, let revision = update.revision, revision <= lastPlanRevision { return false }
         if let lastPlanSequence, let sequence = update.sequence, sequence <= lastPlanSequence { return false }
@@ -294,11 +306,11 @@ final class TurnProgressStore {
         layouts = layouts.filter { $0.key.profileID != profileID }
     }
 
-    func resetHistory(for scope: ScopedSessionID, retiringConnection: Bool) {
+    func resetHistory(for scope: ScopedSessionID, retiringConnection: Bool, restoresChecklist: Bool = false) {
         if retiringConnection {
             owners[scope] = nil
             if layouts[scope]?.latestLiveTurn != nil { layouts[scope]?.latestLiveTurn = nil }
-            for slot in slots[scope]?.values ?? [:].values { slot.retireConnection() }
+            for slot in slots[scope]?.values ?? [:].values { slot.retireConnection(restoresChecklist: restoresChecklist) }
         } else if let known = owners[scope] {
             for (id, owner) in known where owner.history {
                 slots[scope]?[owner.turn]?.refreshInteraction(for: id, current: nil)

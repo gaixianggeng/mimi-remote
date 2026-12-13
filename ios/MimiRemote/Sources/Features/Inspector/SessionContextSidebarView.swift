@@ -430,7 +430,8 @@ struct SessionContextSidebarView: View {
 
     private var memberSessions: [SessionID: AgentSession] {
         guard let session = sessionStore.selectedSession,
-              SessionRuntimePresentation(session: session).kind != .antigravity else { return [:] }
+              ![SessionRuntimePresentation.Kind.claude, .antigravity].contains(SessionRuntimePresentation(session: session).kind)
+        else { return [:] }
         return sessionStore.sessionsByID
     }
 
