@@ -53203,6 +53203,22 @@
         }
       }
     },
+    "ui.workspace_current_directory_inline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sessions in this directory only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅显示当前目录的会话"
+          }
+        }
+      }
+    },
     "ui.workspace_current_directory_sessions": {
       "localizations": {
         "en": {

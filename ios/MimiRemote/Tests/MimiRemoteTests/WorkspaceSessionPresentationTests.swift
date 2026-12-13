@@ -1060,3 +1060,96 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(cache.missCount, 5)
     }
 }
+
+@MainActor
+extension WorkspaceStripPresentationTests {
+    func testTabletDirectoryScopeAndContinuousRecentSessions() async throws {
+        let now = Date(timeIntervalSince1970: 1_785_105_600)
+        let sessions = [("整理项目笔记", 2), ("检查界面布局", 14), ("更新工作区设置", 16)].map { title, hours in
+            makeSession(
+                id: "recent-\(hours)", projectID: "demo", title: title,
+                status: SessionStatus.completed.rawValue, source: "codex", runtimeProvider: "codex",
+                updatedAt: now.addingTimeInterval(-Double(hours) * 3600)
+            )
+        }
+        XCTAssertEqual(WorkspaceSessionAgeBoundary.firstStaleIndex(in: sessions, now: now), 1)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+        let suite = "WorkspaceScopeLayout.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+
+        for (width, type) in [(CGFloat(850), DynamicTypeSize.large), (320, .accessibility3)] {
+            let height: CGFloat = type.isAccessibilitySize ? 640 : 360
+            let inlinePicker = WorkspaceStripLayout.usesInlineRuntimePicker(
+                viewportWidth: width, showsHostSwitcherInStrip: false,
+                hasBottomTabBar: false, dynamicTypeSize: type
+            )
+            let view = WorkspaceDetailView(
+                statusLine: EmptyView(), showsStatusLine: false, showsInlineRuntimePicker: inlinePicker,
+                recentSessions: sessions, unreadHistorySessionIDs: [], sessionLoadState: .loaded,
+                hasInitialSessionContent: true, canLoadMoreSessions: false, browseScope: .constant(.single(.codex)),
+                confirmedRuntimeProviders: ["codex"], onRetryUnavailable: { _ in false },
+                currentDate: { now }, onRefreshSessions: {}, onLoadMoreSessions: {},
+                onStartSession: { _ in }, onOpenSession: { _ in }
+            )
+            .environmentObject(store)
+            .environmentObject(theme)
+            .environment(\.workbenchHasCompactTabBar, width < 600)
+            .environment(\.compactWorkspaceWidth, width)
+            .environment(\.workspaceOpenAllSessions, {})
+            .environment(\.accessibilityEnabled, true)
+            .environment(\.dynamicTypeSize, type)
+            .environment(\.colorScheme, .dark)
+            .frame(width: width, height: height)
+            let host = UIHostingController(rootView: view)
+            host.safeAreaRegions = []
+            window.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+
+            func frame(_ id: String) -> CGRect? {
+                findAccessibilityElement(identifier: "workspace.\(id)", in: host.view)?.accessibilityFrame
+            }
+            let ready = await waitUntil(timeout: .seconds(4)) {
+                window.layoutIfNeeded()
+                host.view.layoutIfNeeded()
+                return frame("session.recent-16")?.isEmpty == false
+            }
+            XCTAssertTrue(ready)
+            let scope = try XCTUnwrap(frame("currentDirectorySessions"))
+            let link = try XCTUnwrap(frame("viewAllSessions"))
+            let first = try XCTUnwrap(frame("session.recent-2"))
+            XCTAssertGreaterThanOrEqual(link.height, 44)
+            XCTAssertLessThanOrEqual(link.maxY, first.minY)
+            if type.isAccessibilitySize {
+                XCTAssertGreaterThanOrEqual(link.minY, scope.maxY)
+                XCTAssertEqual(link.minX, scope.minX, accuracy: 1)
+            } else {
+                XCTAssertEqual(scope.midY, link.midY, accuracy: 1)
+                XCTAssertLessThan(scope.maxX, link.minX)
+                XCTAssertEqual(scope.minX, first.minX + SessionIndexRowDensity.table.horizontalPadding, accuracy: 1)
+                let second = try XCTUnwrap(frame("session.recent-14"))
+                let third = try XCTUnwrap(frame("session.recent-16"))
+                XCTAssertEqual(second.minY - first.maxY, third.minY - second.maxY, accuracy: 1)
+            }
+            let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "workspace-scope-\(Int(width))"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+}
