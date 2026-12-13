@@ -15,29 +15,23 @@ struct ConversationTurnProgressCard: View {
     @ObservedObject private var slot: TurnProgressSlot
     let canNavigate: Bool
     let turnID: TurnID?
-    @State private var memberLimit = MemberWindow.batch
     @State private var presented: TurnProgressContent
-    @State private var expanded: Bool?
-    @State private var showsAllSteps = false
 
     init(slot: TurnProgressSlot, canNavigate: Bool, turnID: TurnID? = nil) {
         self.turnID = turnID
         self.slot = slot
         self.canNavigate = canNavigate
         _presented = State(initialValue: slot.content)
-        _expanded = State(initialValue: slot.expansionOverride)
     }
 
     private var tokens: ThemeTokens { themeStore.tokens(for: colorScheme) }
-    private var isExpanded: Bool { expanded ?? presented.defaultExpanded }
+    private var isExpanded: Bool { slot.disclosure.expansionOverride ?? presented.defaultExpanded }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
                 willChangeLayout()
-                let next = !isExpanded
-                slot.expansionOverride = next
-                expanded = next
+                slot.disclosure.expansionOverride = !isExpanded
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "list.bullet.clipboard")
@@ -68,7 +62,7 @@ struct ConversationTurnProgressCard: View {
             }
             if isExpanded, let team = presented.team { steps(team, team: true) }
             let visible = isExpanded
-                ? MemberWindow.visible(presented.members, limit: memberLimit, status: \.displayStatus)
+                ? MemberWindow.visible(presented.members, limit: slot.disclosure.memberLimit, status: \.displayStatus)
                 : presented.attention
             if !visible.isEmpty {
                 Divider()
@@ -78,7 +72,19 @@ struct ConversationTurnProgressCard: View {
                     if isExpanded { PreviousExecutions(relation: member.relation) }
                 }
                 if isExpanded && visible.count < presented.members.count {
-                    MoreMembersButton(limit: $memberLimit, remaining: presented.members.count - visible.count)
+                    MoreMembersButton(limit: $slot.disclosure.memberLimit, remaining: presented.members.count - visible.count)
+                } else if !isExpanded, presented.hiddenFailures > 0 {
+                    Button {
+                        willChangeLayout()
+                        slot.disclosure.expansionOverride = true
+                    } label: {
+                        Text(L10n.format("ui.turn_progress_more_failures", presented.hiddenFailures))
+                            .font(themeStore.uiFont(.callout))
+                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("conversation.progress.failures")
                 }
             }
         }
@@ -121,6 +127,7 @@ struct ConversationTurnProgressCard: View {
                 .font(themeStore.uiFont(.callout))
                 .foregroundStyle(tokens.secondaryText)
         }
+        let showsAllSteps = team ? slot.disclosure.showsTeam : slot.disclosure.showsPlan
         let visible = showsAllSteps ? plan.steps.count : min(plan.steps.count, 6)
         ForEach(0..<visible, id: \.self) { index in
             let step = plan.steps[index]
@@ -152,7 +159,7 @@ struct ConversationTurnProgressCard: View {
         if plan.steps.count > 6 {
             Button {
                 willChangeLayout()
-                showsAllSteps.toggle()
+                slot.disclosure.toggleSteps(team: team)
             } label: {
                 Text(showsAllSteps ? L10n.text("ui.turn_progress_fewer_steps")
                      : L10n.format("ui.turn_progress_all_steps", plan.steps.count))
@@ -161,6 +168,7 @@ struct ConversationTurnProgressCard: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityIdentifier(team ? "conversation.progress.team.steps" : "conversation.progress.plan.steps")
         }
     }
 
@@ -250,12 +258,16 @@ extension TurnProgressContent {
             var details = [plan.isCompleteList
                 ? L10n.format("ui.turn_progress_completed_count", completedSteps, plan.steps.count)
                 : L10n.format("ui.turn_progress_known_steps", plan.steps.count)]
+            if failedSteps > 0 { details.append(L10n.format("ui.turn_progress_failed_steps", failedSteps)) }
             if planNeedsSync { details.append(L10n.text("ui.turn_progress_sync")) }
             labels.append(details.joined(separator: " · "))
             if planNeedsSync, let planUpdatedAt { labels.append(Self.lastUpdate(planUpdatedAt)) }
         }
         if let team {
-            labels.append(L10n.format("ui.turn_progress_team_count", team.steps.count))
+            var details = [L10n.format("ui.turn_progress_team_count", team.steps.count)]
+            if failedTeamSteps > 0 { details.append(L10n.format("ui.turn_progress_failed_steps", failedTeamSteps)) }
+            if !team.isCompleteList { details.append(L10n.text("ui.turn_progress_sync")) }
+            labels.append(details.joined(separator: " · "))
         }
         return labels.joined(separator: "\n")
     }
@@ -321,28 +333,6 @@ extension TurnPlanSnapshot.Step {
         case "cancelled", "canceled": return "xmark.circle"
         default: return "questionmark.circle"
         }
-    }
-}
-
-enum MemberWindow {
-    static let batch = 32
-
-    static func visible<Row>(
-        _ rows: [Row], limit: Int, status: (Row) -> SubagentProductStatus
-    ) -> [Row] {
-        guard rows.count > batch else { return rows }
-        var urgent: [Row] = []
-        var active: [Row] = []
-        var other: [Row] = []
-        for row in rows {
-            switch status(row) {
-            case .awaitingApproval, .awaitingInput, .failed: urgent.append(row)
-            case .running, .preparing, .dispatched:
-                if active.count < limit { active.append(row) }
-            default: if other.count < limit { other.append(row) }
-            }
-        }
-        return urgent + active + other.prefix(max(0, limit - active.count))
     }
 }
 

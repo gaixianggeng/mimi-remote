@@ -354,6 +354,9 @@ extension TurnProgressTests {
             ("history", nil, ["running", "completed"]),
             ("plan", plan, []), ("parallel", nil, ["running", "running"]),
             ("approval", plan, ["running", "completed", "running", "waiting_for_approval"]),
+            ("failure-batch", .init(steps: (1...9).map {
+                .init(title: "检查任务 \($0)", status: $0 == 9 ? "failed" : "completed")
+            }), Array(repeating: "failed", count: 1_000) + ["running", "running"]),
             ("failure", nil, ["failed", "cancelled"]), ("complete", nil, ["completed"]),
             ("claude", .init(steps: [.init(title: "文档核对", status: "completed", taskID: "1", ownerLabel: "文档"),
                                       .init(title: "回归测试", status: "inProgress", dependencies: ["1"])],
@@ -390,23 +393,35 @@ extension TurnProgressTests {
             if label == "approval" {
                 members[3].pendingApproval = .init(id: "review", title: "核对", kind: "command", count: 1)
             }
+            if label == "failure-batch" {
+                members[1_000].nickname = "校对员"
+                members[1_000].assignment = "核对译文"
+                members[1_000].liveInputCount = 1
+                members[1_001].nickname = "测试员"
+                members[1_001].assignment = "运行测试"
+                members[1_001].pendingApproval = .init(id: "verify", title: "运行测试", kind: "command", count: 1)
+            }
             let timestamp = label == "sync" ? Date(timeIntervalSince1970: 1_765_000_000) : nil
             apply(.init(turnID: "demo", plan: steps, members: members, timestamp: timestamp), to: store)
             if label == "sync" { store.clearLiveApprovals(parent: scope.sessionID) }
             let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "demo"))
+            let width: CGFloat = label == "failure-batch" ? 320 : 390
             for appearance in [ColorScheme.light, .dark] {
                 let card = ConversationTurnProgressCard(slot: slot, canNavigate: true)
                     .padding(16)
-                    .frame(width: 390)
+                    .frame(width: width)
                     .background(theme.tokens(for: appearance).conversationCanvasBackground)
                     .environmentObject(theme)
                     .environment(\.colorScheme, appearance)
-                    .environment(\.dynamicTypeSize, label == "approval" ? .accessibility1 : .large)
+                    .environment(\.dynamicTypeSize, ["approval", "failure-batch"].contains(label) ? .accessibility1 : .large)
                 let renderer = ImageRenderer(content: card)
                 renderer.scale = 2
                 let image = try XCTUnwrap(renderer.uiImage)
-                XCTAssertEqual(image.size.width, 390, accuracy: 1)
+                XCTAssertEqual(image.size.width, width, accuracy: 1)
                 XCTAssertGreaterThan(image.size.height, 85)
+                if label == "failure-batch" {
+                    XCTAssertLessThan(image.size.height, 650, "A collapsed card must not render the entire failure list")
+                }
                 let capture = XCTAttachment(image: image)
                 capture.name = "progress-\(label)-\(appearance == .dark ? "dark" : "light")"
                 capture.lifetime = .keepAlways
@@ -953,11 +968,76 @@ extension TurnProgressTests {
             + [.running, .failed, .awaitingInput, .awaitingApproval]
         let rows = Array(states.indices)
         let first = MemberWindow.visible(rows, limit: 32) { states[$0] }
-        XCTAssertEqual(Array(first.prefix(4)), [97, 98, 99, 96])
+        XCTAssertEqual(Array(first.prefix(4)), [98, 99, 97, 96])
         XCTAssertEqual(first.count, 35)
         XCTAssertEqual(MemberWindow.visible(rows, limit: 64) { states[$0] }.count, 67)
         XCTAssertEqual(Set(MemberWindow.visible(rows, limit: 128) { states[$0] }), Set(rows))
         XCTAssertEqual(MemberWindow.visible(Array(0..<1_000), limit: 32) { _ in .running }.count, 32)
+    }
+
+    func testManyFailuresKeepRequestsVisibleAndRevealEveryRowInStableBatches() {
+        let states = Array(repeating: SubagentProductStatus.failed, count: 1_000)
+            + Array(repeating: .running, count: 40) + [.completed, .awaitingInput, .awaitingApproval]
+        let rows = Array(states.indices)
+        var previous: [Int] = []
+        for limit in stride(from: 32, through: 1_056, by: 32) {
+            let visible = MemberWindow.visible(rows, limit: limit) { states[$0] }
+            XCTAssertEqual(Array(visible.prefix(5)), [1041, 1042, 0, 1, 2])
+            XCTAssertEqual(Array(visible.prefix(previous.count)), previous)
+            XCTAssertLessThanOrEqual(visible.count, limit + 5)
+            XCTAssertTrue(visible.contains(1_000))
+            XCTAssertTrue(visible.contains(3))
+            previous = visible
+        }
+        XCTAssertEqual(previous.count, rows.count)
+        XCTAssertEqual(Set(previous), Set(rows))
+    }
+
+    func testCollapsedFailuresUseBoundedPreviewAndAllActionableRequests() {
+        var content = TurnProgressContent()
+        content.members = (0..<1_002).map { i in
+            let relation = SessionContextSubagent(id: "m\(i)", parentThreadID: scope.sessionID,
+                                                  status: i < 1_000 ? "failed" : "running")
+            let status: SubagentProductStatus = i < 1_000 ? .failed : (i == 1_000 ? .awaitingInput : .awaitingApproval)
+            return .init(relation: relation, status: status, approvals: i == 1_001 ? 2 : 0,
+                         updatedAt: nil, inputCount: i == 1_000 ? 1 : 0)
+        }
+        content.indexPresentation()
+        XCTAssertEqual(content.attention.map(\.id), ["m1000", "m1001", "m0", "m1", "m2"])
+        XCTAssertEqual(content.hiddenFailures, 997)
+        XCTAssertEqual(content.counts[.failed], 1_000)
+        XCTAssertEqual(content.counts[.awaitingApproval], 2)
+        XCTAssertEqual(content.counts[.awaitingInput], 1)
+    }
+
+    func testTurnDisclosureSurvivesUpdatesAndSeparatesTeamPlanAndOtherTurns() throws {
+        let store = store()
+        var plan = TurnPlanSnapshot(steps: (0..<9).map { .init(title: "Task \($0)", status: $0 == 8 ? "failed" : "pending") })
+        apply(.init(turnID: "t", plan: plan), to: store)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        XCTAssertEqual(slot.content.failedSteps, 1)
+        XCTAssertTrue(slot.content.summary.contains(L10n.format("ui.turn_progress_failed_steps", 1)))
+        slot.disclosure.expansionOverride = true
+        slot.disclosure.memberLimit += MemberWindow.batch
+        slot.disclosure.toggleSteps(team: true)
+        XCTAssertFalse(slot.disclosure.showsPlan)
+        XCTAssertTrue(slot.disclosure.showsTeam)
+        slot.disclosure.toggleSteps(team: false)
+        slot.disclosure.toggleSteps(team: true)
+        let saved = slot.disclosure
+        plan = .init(steps: [.init(title: "New", status: "completed")])
+        apply(.init(turnID: "t", plan: plan), to: store)
+        apply(.init(turnID: "next", plan: plan), to: store)
+        let restored = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        XCTAssertEqual(restored.disclosure, saved)
+        XCTAssertEqual(restored.disclosure.memberLimit, 64)
+        XCTAssertTrue(restored.disclosure.showsPlan)
+        XCTAssertFalse(restored.disclosure.showsTeam)
+        XCTAssertEqual(restored.content.failedSteps, 0)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "next")?.disclosure, TurnProgressDisclosure())
+        store.turnProgress.remove(scope: scope)
+        apply(.init(turnID: "t", plan: plan), to: store)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "t")?.disclosure, TurnProgressDisclosure())
     }
 
     func testLateHigherSequenceFinishesOldCardOnly() throws {
