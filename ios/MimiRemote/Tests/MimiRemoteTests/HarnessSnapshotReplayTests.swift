@@ -690,6 +690,134 @@ final class HarnessSnapshotReplayTests: XCTestCase {
         XCTAssertEqual(page.sessions.map(\.id), ["valid"])
     }
 
+    func testTeamProjectionDoesNotBorrowTheOpeningTurnOrTrustPartialData() throws {
+        let base = snapshot(cursor: 12, events: [])
+        let row: HarnessJSONValue = .object([
+            "revision": .number(1), "id": .string("A"), "subject": .string("Review"),
+            "status": .string("pending"), "blockedBy": .array([])
+        ])
+        for broken in [false, true] {
+            let values: HarnessJSONValue = .object([
+                "todos": todos(12, titles: ["Checklist"]).data!["todos"]!,
+                "agentTeam": .object(["tasks": .array(broken ? [row, .null] : [row])])
+            ])
+            let opening = HarnessSnapshot(type: base.type, header: base.header, cursor: 12,
+                records: [], hasMore: true, projections: .object(["asOfSeq": .number(12), "values": values]),
+                assistantStream: base.assistantStream)
+            let facts = HarnessProgressFact.baseline(opening, turn: "h-turn-2")
+            XCTAssertEqual(facts.first?.turn, "h-turn-2")
+            guard let team = facts.last, case .teamSnapshot(_, let failed) = team.payload else {
+                return XCTFail("missing team observation")
+            }
+            XCTAssertNil(team.turn)
+            XCTAssertEqual(failed, broken)
+        }
+    }
+
+    func testMidTurnChecklistUsesOnlyConsistentContinuousEvidence() {
+        let todo = todos(11, titles: ["Check"])
+        let step = turnEvent(type: "step/start", seq: 10, turn: 7)
+        let end = turnEvent(type: "turn/end", seq: 12, turn: 7)
+        XCTAssertEqual(HarnessProgressScan.checklistTurns(in: [todo, end]), [11: 7])
+        XCTAssertEqual(HarnessProgressScan.checklistTurns(in: [step, todo]), [11: 7])
+        XCTAssertEqual(HarnessProgressScan.checklistTurns(in: [todo, turnEvent(type: "step/end", seq: 12, turn: 7)]), [11: 7])
+        let invalid: [[HarnessDurableEvent]] = [
+            [todo], [todo, turnEvent(type: "turn/start", seq: 12, turn: 8)],
+            [todo, turnEvent(type: "turn/end", seq: 13, turn: 7)],
+            [step, todo, turnEvent(type: "turn/end", seq: 12, turn: 8)],
+            [step, todo, todo], [turnEvent(type: "turn/start", seq: 9, turn: 6), todo]
+        ]
+        for records in invalid {
+            let turns = HarnessProgressScan.checklistTurns(in: records)
+            XCTAssertTrue(turns.isEmpty)
+            var scan = HarnessProgressScan()
+            let events = records.map { scan.accept($0, checklistTurns: turns) }
+            XCTAssertTrue(events.filter { $0.type == "todo/write" }.allSatisfy { $0.data?["turn"] == nil })
+        }
+    }
+
+    func testMidTurnOpeningRestoresBothCoveredAndUncoveredChecklists() async throws {
+        let first = todos(11, titles: ["Review"])
+        let second = todos(14, titles: ["Report"])
+        let opening = snapshot(cursor: 14, events: [
+            second, turnEvent(type: "turn/start", seq: 13, turn: 8),
+            turnEvent(type: "turn/end", seq: 12, turn: 7), first
+        ])
+        for covered in [nil, 11] as [Int?] {
+            var facts: [HarnessProgressFact] = []
+            let client = makeClient(snapshot: opening, coveredSequence: { _ in covered },
+                reportCoveredSequence: { _, _ in }, reconcile: { _, _ in .init() })
+            client.onEvent = { if case .sessionContext(let context, _) = $0 { facts += context.harnessFacts } }
+            client.connect(sessionID: sessionID, replayBufferedEvents: false)
+            defer { client.disconnect() }
+            await waitFor { client.journal?.hasOpenedSnapshot == true }
+            XCTAssertEqual(facts.map(\.seq), [11, 14])
+            XCTAssertEqual(facts.map(\.turn), ["h-turn-7", "h-turn-8"])
+        }
+    }
+
+    func testStepOnlyOpeningScopesLiveChecklistClearWithoutClaimingMembersOrCrossingGaps() async throws {
+        let step = turnEvent(type: "step/start", seq: 10, turn: 7)
+        let opening = snapshot(cursor: 11, events: [step, todos(11, titles: ["Review"])])
+        var facts: [HarnessProgressFact] = []
+        let client = makeClient(snapshot: opening, coveredSequence: { _ in nil },
+            reportCoveredSequence: { _, _ in }, reconcile: { _, _ in .init() })
+        client.onEvent = { if case .sessionContext(let context, _) = $0 { facts += context.harnessFacts } }
+        client.connect(sessionID: sessionID, replayBufferedEvents: false)
+        defer { client.disconnect() }
+        await waitFor { client.journal?.hasOpenedSnapshot == true }
+        XCTAssertTrue(client.apply(durableEvent: todos(12, titles: [])))
+        XCTAssertEqual(facts.map(\.seq), [11, 12])
+        XCTAssertEqual(facts.map(\.turn), ["h-turn-7", "h-turn-7"])
+        guard case .checklist(let cleared) = facts.last?.payload else { return XCTFail("missing clear") }
+        XCTAssertTrue(cleared.steps.isEmpty)
+        var scan = HarnessProgressScan()
+        _ = scan.accept(step)
+        XCTAssertNil(scan.active)
+        XCTAssertEqual(scan.latest, "h-turn-7")
+        XCTAssertNil(scan.accept(todos(13, titles: ["unknown"])).data?["turn"])
+        _ = scan.accept(turnEvent(type: "step/end", seq: 14, turn: 7))
+        _ = scan.accept(turnEvent(type: "step/start", seq: 15, turn: 8))
+        XCTAssertNil(scan.accept(todos(16, titles: ["conflict"])).data?["turn"])
+    }
+
+    func testMidTurnHistoryPageKeepsNewerWriteOrClearWhenOlderPageArrives() async throws {
+        func row(_ type: String, _ seq: Int, _ data: HarnessJSONValue) -> HarnessJSONValue {
+            .object(["type": .string("event"), "event": .object([
+                "type": .string(type), "seq": .number(Double(seq)), "data": data
+            ])])
+        }
+        for titles in [["Current"], []] {
+            let rpc = FakeHarnessRPCTransport()
+            let stream = FakeHarnessStreamTransport()
+            let recent = [
+                row("todo/write", 11, todos(11, titles: titles).data!),
+                row("turn/end", 12, .object(["turn": .number(7)])),
+                row("turn/start", 13, .object(["turn": .number(8)])),
+                row("todo/write", 14, todos(14, titles: ["Next"]).data!)
+            ]
+            let older = [
+                row("turn/start", 8, .object(["turn": .number(7)])),
+                row("todo/write", 9, todos(9, titles: ["Obsolete"]).data!)
+            ]
+            rpc.handler = { _ in .success(.object(["hasMore": .bool(true), "records": .array(recent.reversed())])) }
+            let api = HarnessSessionAPIClient(endpoint: "http://localhost", token: "fixture", rpc: rpc, stream: stream)
+            let page = try await loadLatestPage(api: api, stream: stream, snapshotCursor: 14)
+            let cursor = try XCTUnwrap(page.previousCursor)
+            rpc.handler = { _ in .success(.object(["hasMore": .bool(false), "records": .array(older)])) }
+            let previous = try await api.messagesPage(sessionID: sessionID, before: cursor, limit: nil, loadMode: .full)
+            let store = SessionContextStore()
+            store.activate(profileID: "host")
+            let key = ScopedSessionID(profileID: "host", sessionID: sessionID)
+            for part in [page, previous] {
+                store.upsert(try XCTUnwrap(part.context), fallbackSessionID: nil)
+                XCTAssertEqual(store.turnProgress.slot(for: key, turn: "h-turn-7")?.content.plan?.steps.first?.title, titles.first)
+                XCTAssertEqual(store.turnProgress.slot(for: key, turn: "h-turn-8")?.content.plan?.steps.first?.title, "Next")
+            }
+            await api.shutdownForHostSwitch()
+        }
+    }
+
     func testHistoryPageCarriesDurableTaskFactsWithoutExposingSettlementText() async throws {
         let rpc = FakeHarnessRPCTransport()
         let stream = FakeHarnessStreamTransport()

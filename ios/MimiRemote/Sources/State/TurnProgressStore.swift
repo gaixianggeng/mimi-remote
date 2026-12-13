@@ -168,6 +168,8 @@ struct TurnProgressContent: Equatable {
     private(set) var counts: [SubagentProductStatus: Int] = [:]
     private(set) var attention: [Member] = []
     private(set) var completedSteps = 0
+    private(set) var failedSteps = 0
+    private(set) var failedTeamSteps = 0
     private(set) var taskTitles: [String: String] = [:]
 
     mutating func indexPresentation() {
@@ -176,6 +178,7 @@ struct TurnProgressContent: Equatable {
         var labels: [String: String] = [:]
         var totals: [SubagentProductStatus: Int] = [:]
         var waiting: [Member] = []
+        var failures: [Member] = []
         for (index, member) in members.enumerated() {
             let name = names[index]
             labels[member.id] = grouped[name]?.count == 1 ? name : "\(name) #\(index + 1)"
@@ -186,18 +189,26 @@ struct TurnProgressContent: Equatable {
             } else {
                 totals[status, default: 0] += max(member.inputCount, 1)
             }
-            if [.awaitingApproval, .awaitingInput, .failed].contains(status) { waiting.append(member) }
+            switch status {
+            case .awaitingApproval, .awaitingInput: waiting.append(member)
+            case .failed where failures.count < MemberWindow.failurePreview: failures.append(member)
+            default: break
+            }
         }
         counts = totals
         nameByID = labels
-        attention = waiting
+        attention = waiting + failures
         var titles: [String: String] = [:]
         completedSteps = 0
+        failedSteps = 0
+        failedTeamSteps = 0
         for step in plan?.steps ?? [] {
             if step.status == "completed" { completedSteps += 1 }
+            if step.status == "failed" { failedSteps += 1 }
             if let id = step.taskID { titles[id] = titles[id] == nil ? step.title : "#\(id)" }
         }
         for step in team?.steps ?? [] {
+            if step.status == "failed" { failedTeamSteps += 1 }
             if let id = step.taskID { titles[id] = step.title }
         }
         taskTitles = titles
@@ -205,6 +216,60 @@ struct TurnProgressContent: Equatable {
 
     var isEmpty: Bool { plan == nil && team == nil && members.isEmpty }
     var defaultExpanded: Bool { members.count < SubagentStatusPresentation.collapseThreshold }
+    var hiddenFailures: Int { max(0, (counts[.failed] ?? 0) - MemberWindow.failurePreview) }
+}
+
+enum MemberWindow {
+    static let batch = 32
+    static let failurePreview = 3
+
+    static func visible<Row>(
+        _ rows: [Row], limit: Int, status: (Row) -> SubagentProductStatus
+    ) -> [Row] {
+        guard rows.count > 1 else { return rows }
+        var requests: [Row] = []
+        var failures: [Row] = []
+        var active: [Row] = []
+        var other: [Row] = []
+        for row in rows {
+            switch status(row) {
+            case .awaitingApproval, .awaitingInput: requests.append(row)
+            case .failed:
+                if failures.count < limit + failurePreview { failures.append(row) }
+            case .running, .preparing, .dispatched:
+                if active.count < limit { active.append(row) }
+            default: if other.count < limit { other.append(row) }
+            }
+        }
+        // Requests stay reachable even when a large batch failed. Keep a
+        // small failure preview alongside running work, page the rest.
+        var visible = requests
+        visible.append(contentsOf: failures.prefix(failurePreview))
+        let running = active.prefix(batch / 2)
+        visible.append(contentsOf: running)
+        var remaining = limit - running.count
+        let moreFailures = failures.dropFirst(failurePreview).prefix(remaining)
+        visible.append(contentsOf: moreFailures)
+        remaining -= moreFailures.count
+        let moreActive = active.dropFirst(running.count).prefix(remaining)
+        visible.append(contentsOf: moreActive)
+        visible.append(contentsOf: other.prefix(remaining - moreActive.count))
+        return visible
+    }
+}
+
+/// A timeline row may disappear while a member detail is open. Keep the
+/// reading position on its scoped turn, independent of runtime snapshots.
+struct TurnProgressDisclosure: Equatable {
+    var expansionOverride: Bool?
+    var memberLimit = MemberWindow.batch
+    var showsPlan = false
+    var showsTeam = false
+
+    mutating func toggleSteps(team: Bool) {
+        if team { showsTeam.toggle() }
+        else { showsPlan.toggle() }
+    }
 }
 
 /// One publisher per turn. The timeline does not subscribe to step text or
@@ -218,7 +283,7 @@ final class TurnProgressSlot: ObservableObject {
     }
 
     @Published private(set) var content = TurnProgressContent()
-    var expansionOverride: Bool?
+    @Published var disclosure = TurnProgressDisclosure()
     private var memberIndex: [SessionID: Int] = [:]
     private var lastPlanRevision: ModelRevision?
     private var lastPlanSequence: EventSequence?

@@ -135,12 +135,13 @@ struct HarnessProgressFact: Hashable {
             let payload: Payload = valid ? .catalogSnapshot(children) : .catalogUnavailable
             result.append(.init(seq: seq, turn: nil, payload: payload, snapshot: true))
         }
-        if let team = values["agentTeam"], let rows = team["tasks"]?.arrayValue {
-            let tasks = rows.compactMap(task)
-            if tasks.count == rows.count {
-                let frozen = team["failure"] != nil && team["failure"] != .null
-                result.append(.init(seq: seq, turn: turn, payload: .teamSnapshot(tasks, frozen: frozen), snapshot: true))
-            }
+        if let team = values["agentTeam"], team != .null {
+            let rows = team["tasks"]?.arrayValue
+            let tasks = rows?.compactMap(task) ?? []
+            let failed = rows?.count != tasks.count || (team["failure"] != nil && team["failure"] != .null)
+            // agentTeam spans multiple turns. The opening's active turn scopes
+            // todos only, and cannot move a previous team's work into it.
+            result.append(.init(seq: seq, turn: nil, payload: .teamSnapshot(tasks, frozen: failed), snapshot: true))
         }
         return result
     }
@@ -168,24 +169,95 @@ struct HarnessProgressScan {
     private(set) var active: Int?
     private(set) var latest: TurnID?
     private var high: Int?
+    private var liveChecklistTurn: Int?
+    private var conflictingStep = false
 
-    mutating func restoreActive(_ turn: Int?) {
+    mutating func restoreActive(_ turn: Int?, through cursor: Int? = nil) {
+        if let cursor, cursor > (high ?? -1) {
+            high = cursor
+            liveChecklistTurn = nil
+        }
         guard let turn, turn >= 0 else { return }
         active = turn
+        conflictingStep = false
+        liveChecklistTurn = turn
         latest = "h-turn-\(turn)"
     }
 
-    mutating func accept(_ record: HarnessDurableEvent) -> HarnessDurableEvent {
-        guard let seq = record.seq, high.map({ seq > $0 }) ?? true else { return record }
+    // session/page may cut either side of a turn. Only a contiguous segment
+    // with consistent native boundaries can supply a missing todo/write turn.
+    // Build the small index before accept() performs forward-only projection.
+    static func checklistTurns(in records: [HarnessDurableEvent]) -> [Int: Int] {
+        guard records.contains(where: { $0.type == "todo/write" }) else { return [:] }
+        var result: [Int: Int] = [:]
+        var pending: [Int] = []
+        var anchor: Int?
+        var invalid = false
+        var previous: Int?
+        func flush() {
+            if !invalid, let anchor {
+                for seq in pending { result[seq] = anchor }
+            }
+            pending.removeAll(keepingCapacity: true)
+            anchor = nil
+            invalid = false
+        }
+        for record in records {
+            guard let seq = record.seq, seq >= 0 else {
+                flush()
+                previous = nil
+                continue
+            }
+            if let previous, seq <= previous { return [:] }
+            if record.type == HarnessWireEventType.turnStart || previous.map({ seq - $0 > 1 }) == true {
+                flush()
+            }
+            previous = seq
+            switch record.type {
+            case HarnessWireEventType.turnStart, HarnessWireEventType.turnEnd,
+                 HarnessWireEventType.stepStart, HarnessWireEventType.stepEnd:
+                let turn = HarnessProgressFact.number(record.data?["turn"])
+                if turn == nil || (anchor != nil && anchor != turn) { invalid = true }
+                anchor = turn
+                if record.type == HarnessWireEventType.turnEnd { flush() }
+            case "todo/write":
+                if record.data?["turn"] == nil { pending.append(seq) }
+            default: break
+            }
+        }
+        flush()
+        return result
+    }
+
+    mutating func accept(_ record: HarnessDurableEvent, checklistTurns: [Int: Int]? = nil) -> HarnessDurableEvent {
+        guard let seq = record.seq, seq >= 0, high.map({ seq > $0 }) ?? true else { return record }
+        if let high, seq - high > 1 {
+            liveChecklistTurn = nil
+            conflictingStep = false
+        }
         high = seq
         if record.type == HarnessWireEventType.turnStart {
             active = HarnessProgressFact.number(record.data?["turn"])
+            liveChecklistTurn = active
+            conflictingStep = false
             latest = active.map { "h-turn-\($0)" }
+        } else if record.type == HarnessWireEventType.stepStart || record.type == HarnessWireEventType.stepEnd {
+            // A long turn may reopen inside a step with no active model attempt.
+            // This only restores its checklist, never group or member ownership.
+            let step = HarnessProgressFact.number(record.data?["turn"])
+            if step == nil || (liveChecklistTurn != nil && step != liveChecklistTurn) { conflictingStep = true }
+            liveChecklistTurn = conflictingStep ? nil : step
+            latest = liveChecklistTurn.map { "h-turn-\($0)" }
+        }
+        if record.type == "todo/write" {
+            return record.anchored(in: checklistTurns == nil ? liveChecklistTurn : checklistTurns?[seq])
         }
         let event = record.anchored(in: active)
         if record.type == HarnessWireEventType.turnEnd {
             latest = HarnessPresentationProjector.turnIdentity(from: record) ?? latest
             active = nil
+            liveChecklistTurn = nil
+            conflictingStep = false
         }
         return event
     }

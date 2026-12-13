@@ -354,6 +354,9 @@ extension TurnProgressTests {
             ("history", nil, ["running", "completed"]),
             ("plan", plan, []), ("parallel", nil, ["running", "running"]),
             ("approval", plan, ["running", "completed", "running", "waiting_for_approval"]),
+            ("failure-batch", .init(steps: (1...9).map {
+                .init(title: "检查任务 \($0)", status: $0 == 9 ? "failed" : "completed")
+            }), Array(repeating: "failed", count: 1_000) + ["running", "running"]),
             ("failure", nil, ["failed", "cancelled"]), ("complete", nil, ["completed"]),
             ("claude", .init(steps: [.init(title: "文档核对", status: "completed", taskID: "1", ownerLabel: "文档"),
                                       .init(title: "回归测试", status: "inProgress", dependencies: ["1"])],
@@ -390,23 +393,35 @@ extension TurnProgressTests {
             if label == "approval" {
                 members[3].pendingApproval = .init(id: "review", title: "核对", kind: "command", count: 1)
             }
+            if label == "failure-batch" {
+                members[1_000].nickname = "校对员"
+                members[1_000].assignment = "核对译文"
+                members[1_000].liveInputCount = 1
+                members[1_001].nickname = "测试员"
+                members[1_001].assignment = "运行测试"
+                members[1_001].pendingApproval = .init(id: "verify", title: "运行测试", kind: "command", count: 1)
+            }
             let timestamp = label == "sync" ? Date(timeIntervalSince1970: 1_765_000_000) : nil
             apply(.init(turnID: "demo", plan: steps, members: members, timestamp: timestamp), to: store)
             if label == "sync" { store.clearLiveApprovals(parent: scope.sessionID) }
             let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "demo"))
+            let width: CGFloat = label == "failure-batch" ? 320 : 390
             for appearance in [ColorScheme.light, .dark] {
                 let card = ConversationTurnProgressCard(slot: slot, canNavigate: true)
                     .padding(16)
-                    .frame(width: 390)
+                    .frame(width: width)
                     .background(theme.tokens(for: appearance).conversationCanvasBackground)
                     .environmentObject(theme)
                     .environment(\.colorScheme, appearance)
-                    .environment(\.dynamicTypeSize, label == "approval" ? .accessibility1 : .large)
+                    .environment(\.dynamicTypeSize, ["approval", "failure-batch"].contains(label) ? .accessibility1 : .large)
                 let renderer = ImageRenderer(content: card)
                 renderer.scale = 2
                 let image = try XCTUnwrap(renderer.uiImage)
-                XCTAssertEqual(image.size.width, 390, accuracy: 1)
+                XCTAssertEqual(image.size.width, width, accuracy: 1)
                 XCTAssertGreaterThan(image.size.height, 85)
+                if label == "failure-batch" {
+                    XCTAssertLessThan(image.size.height, 650, "A collapsed card must not render the entire failure list")
+                }
                 let capture = XCTAttachment(image: image)
                 capture.name = "progress-\(label)-\(appearance == .dark ? "dark" : "light")"
                 capture.lifetime = .keepAlways
@@ -962,6 +977,34 @@ extension TurnProgressTests {
         XCTAssertTrue(slot.content.members.isEmpty)
     }
 
+    func testDeepSeekPendingAssignmentsSurviveGapsWithoutFollowingAReusedID() throws {
+        for reused in [false, true] {
+            let store = store()
+            store.replaceHarnessDirectory(try harnessRows(), workspace: "w")
+            let first = Fact.Child(id: "member", created: 1, label: "Reviewer", local: true, mode: "one-shot")
+            let after = Fact.Child(id: first.id, created: 5, label: "Replacement", local: true, mode: first.mode)
+            let gap = task("inspect", 3, "in_progress")
+            let sibling = task("check", 1)
+            send([
+                .init(seq: 1, turn: "first", payload: .catalog(first)),
+                .init(seq: 3, turn: "t", payload: .teamChange(gap)),
+                .init(seq: 4, turn: "t", payload: .teamChange(sibling)),
+                .init(seq: 5, turn: nil, payload: .catalogSnapshot([reused ? after : first])),
+                .init(seq: 5, turn: nil, payload: .teamSnapshot([gap, sibling], frozen: true)),
+                .init(seq: 6, turn: nil, payload: .teamSnapshot([gap, sibling], frozen: false))
+            ], to: store)
+            let restored = try XCTUnwrap(store.context(for: scope.sessionID)?.harnessTeam)
+            XCTAssertEqual(restored.steps.map(\.taskID), ["inspect", "check"])
+            for step in restored.steps {
+                XCTAssertEqual(step.memberID, reused ? nil : "member")
+                XCTAssertEqual(step.ownerLabel, reused ? nil : "Reviewer")
+            }
+            send([.init(seq: 7, turn: "t", payload: .teamChange(task("new", 1)))], to: store)
+            let next = try XCTUnwrap(store.context(for: scope.sessionID)?.harnessTeam)
+            XCTAssertEqual(next.steps.last?.ownerLabel, reused ? "Replacement" : "Reviewer")
+        }
+    }
+
     func testDeepSeekTeamAssignmentsDoNotFollowAReusedMemberID() throws {
         let store = store()
         store.replaceHarnessDirectory(try harnessRows(siblings: true), workspace: "w")
@@ -1028,6 +1071,111 @@ extension TurnProgressTests {
         XCTAssertNil(store.context(for: scope.sessionID)?.harnessTeam)
     }
 
+    func testDeepSeekTeamGapWaitsForEveryObservedRevisionAndLeavesOrdinaryTurnsAlone() throws {
+        let store = store()
+        let first = task("A", 1)
+        let latest = task("A", 3, "completed")
+        let other = task("B", 1, "in_progress")
+        func snapshot(_ seq: Int, _ tasks: [Fact.Task], failed: Bool = false) {
+            send([.init(seq: seq, turn: "ordinary", payload: .teamSnapshot(tasks, frozen: failed))], to: store)
+        }
+        send([.init(seq: 1, turn: "first", payload: .teamChange(first))], to: store)
+        let original = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "first"))
+        snapshot(2, [first])
+        XCTAssertEqual(original.content.team?.steps.map(\.taskID), ["A"])
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "ordinary"))
+        send([
+            .init(seq: 3, turn: "next", payload: .teamChange(latest)),
+            .init(seq: 5, turn: "next", payload: .teamChange(other))
+        ], to: store)
+        snapshot(4, [latest])
+        snapshot(5, [first, other])
+        snapshot(5, [latest, latest])
+        snapshot(5, [latest, other], failed: true)
+        XCTAssertFalse(try XCTUnwrap(original.content.team?.isCompleteList))
+        XCTAssertEqual(original.content.team?.steps.map(\.status), ["pending"])
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "next"))
+        snapshot(5, [latest, other])
+        let next = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "next"))
+        XCTAssertTrue(original.content.isEmpty)
+        XCTAssertEqual(next.content.team?.steps.map(\.status), ["completed", "inProgress"])
+        XCTAssertTrue(try XCTUnwrap(next.content.team?.isCompleteList))
+        snapshot(6, [latest, other])
+        XCTAssertEqual(next.content.team?.steps.count, 2)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "ordinary"))
+        snapshot(7, [latest, task("B", 2, "completed")])
+        XCTAssertTrue(next.content.isEmpty)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.harnessTeam?.steps.last?.status, "completed")
+    }
+
+    func testDeepSeekExplicitDeletionSurvivesEmptyProjectionAndDelayedTaskReuse() {
+        let store = store()
+        send([
+            .init(seq: 1, turn: "first", payload: .teamChange(task("A", 1))),
+            .init(seq: 2, turn: "first", payload: .teamChange(task("A", 2, "deleted"))),
+            .init(seq: 3, turn: nil, payload: .teamSnapshot([], frozen: false)),
+            .init(seq: 4, turn: "next", payload: .teamChange(task("A", 1))),
+            .init(seq: 5, turn: nil, payload: .teamSnapshot([task("A", 1)], frozen: false))
+        ], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "next")?.content.team)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.harnessTeam?.steps.count, 0)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.harnessTeam?.isCompleteList, false)
+    }
+
+    func testDeepSeekGapDoesNotAnchorOtherUnseenChangesToTheLastKnownTurn() throws {
+        let store = store()
+        let changed = task("A", 3, "completed")
+        send([
+            .init(seq: 1, turn: "first", payload: .teamChange(task("A", 1))),
+            .init(seq: 2, turn: "first", payload: .teamChange(task("B", 1))),
+            .init(seq: 4, turn: "gap", payload: .teamChange(changed)),
+            .init(seq: 8, turn: nil, payload: .teamSnapshot([changed, task("B", 2, "completed")], frozen: false))
+        ], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "gap")?.content.team)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "first")?.content.team)
+        XCTAssertEqual(store.context(for: scope.sessionID)?.harnessTeam?.steps.map(\.status), ["completed", "completed"])
+    }
+
+    func testDeepSeekOnlyMatchingOlderTeamEventCanLocateAnUnscopedTask() throws {
+        let store = store()
+        let latest = task("A", 2, "completed")
+        send([.init(seq: 5, turn: nil, payload: .teamSnapshot([latest], frozen: false))], to: store)
+        send([.init(seq: 1, turn: "old", payload: .teamChange(task("A", 1)))], to: store)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "old"))
+        send([.init(seq: 3, turn: "current", payload: .teamChange(latest))], to: store)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "current")?.content.team?.steps.first?.status, "completed")
+        send([.init(seq: 6, turn: "next", payload: .teamSnapshot([], frozen: true))], to: store)
+        let stale = try XCTUnwrap(store.context(for: scope.sessionID)?.harnessTeam)
+        XCTAssertFalse(stale.isCompleteList)
+        XCTAssertEqual(stale.steps.map(\.taskID), ["A"])
+    }
+
+    func testDeepSeekGapRecoveryCoalescesAndBoundsTrailingRequests() async throws {
+        for mode in 0..<3 {
+            let store = store()
+            send([.init(seq: 3, turn: "t", payload: .teamChange(task("A", 3)))], to: store)
+            var calls = 0
+            let expected = mode == 2 ? 1 : 2
+            let finished = expectation(description: "bounded team refresh")
+            func recover() {
+                store.recoverHarnessTeam(for: scope.sessionID) {
+                    calls += 1
+                    if mode == 1 && calls == 1 {
+                        self.send([.init(seq: 4, turn: "t", payload: .teamChange(self.task("B", 1)))], to: store)
+                    }
+                    if calls == expected { finished.fulfill() }
+                    if mode == 2 { return .failed }
+                    return mode == 0 ? .joined : .loaded
+                }
+            }
+            for _ in 0..<30 { recover() }
+            await fulfillment(of: [finished], timeout: 2)
+            recover()
+            await Task.yield()
+            XCTAssertEqual(calls, expected)
+        }
+    }
+
     func testDeepSeekSnapshotAndOlderPageCanRecoverOnlyTheOriginalMember() throws {
         let store = store()
         store.replaceHarnessDirectory(try harnessRows(), workspace: "w")
@@ -1082,11 +1230,76 @@ extension TurnProgressTests {
             + [.running, .failed, .awaitingInput, .awaitingApproval]
         let rows = Array(states.indices)
         let first = MemberWindow.visible(rows, limit: 32) { states[$0] }
-        XCTAssertEqual(Array(first.prefix(4)), [97, 98, 99, 96])
+        XCTAssertEqual(Array(first.prefix(4)), [98, 99, 97, 96])
         XCTAssertEqual(first.count, 35)
         XCTAssertEqual(MemberWindow.visible(rows, limit: 64) { states[$0] }.count, 67)
         XCTAssertEqual(Set(MemberWindow.visible(rows, limit: 128) { states[$0] }), Set(rows))
         XCTAssertEqual(MemberWindow.visible(Array(0..<1_000), limit: 32) { _ in .running }.count, 32)
+    }
+
+    func testManyFailuresKeepRequestsVisibleAndRevealEveryRowInStableBatches() {
+        let states = Array(repeating: SubagentProductStatus.failed, count: 1_000)
+            + Array(repeating: .running, count: 40) + [.completed, .awaitingInput, .awaitingApproval]
+        let rows = Array(states.indices)
+        var previous: [Int] = []
+        for limit in stride(from: 32, through: 1_056, by: 32) {
+            let visible = MemberWindow.visible(rows, limit: limit) { states[$0] }
+            XCTAssertEqual(Array(visible.prefix(5)), [1041, 1042, 0, 1, 2])
+            XCTAssertEqual(Array(visible.prefix(previous.count)), previous)
+            XCTAssertLessThanOrEqual(visible.count, limit + 5)
+            XCTAssertTrue(visible.contains(1_000))
+            XCTAssertTrue(visible.contains(3))
+            previous = visible
+        }
+        XCTAssertEqual(previous.count, rows.count)
+        XCTAssertEqual(Set(previous), Set(rows))
+    }
+
+    func testCollapsedFailuresUseBoundedPreviewAndAllActionableRequests() {
+        var content = TurnProgressContent()
+        content.members = (0..<1_002).map { i in
+            let relation = SessionContextSubagent(id: "m\(i)", parentThreadID: scope.sessionID,
+                                                  status: i < 1_000 ? "failed" : "running")
+            let status: SubagentProductStatus = i < 1_000 ? .failed : (i == 1_000 ? .awaitingInput : .awaitingApproval)
+            return .init(relation: relation, status: status, approvals: i == 1_001 ? 2 : 0,
+                         updatedAt: nil, inputCount: i == 1_000 ? 1 : 0)
+        }
+        content.indexPresentation()
+        XCTAssertEqual(content.attention.map(\.id), ["m1000", "m1001", "m0", "m1", "m2"])
+        XCTAssertEqual(content.hiddenFailures, 997)
+        XCTAssertEqual(content.counts[.failed], 1_000)
+        XCTAssertEqual(content.counts[.awaitingApproval], 2)
+        XCTAssertEqual(content.counts[.awaitingInput], 1)
+    }
+
+    func testTurnDisclosureSurvivesUpdatesAndSeparatesTeamPlanAndOtherTurns() throws {
+        let store = store()
+        var plan = TurnPlanSnapshot(steps: (0..<9).map { .init(title: "Task \($0)", status: $0 == 8 ? "failed" : "pending") })
+        apply(.init(turnID: "t", plan: plan), to: store)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        XCTAssertEqual(slot.content.failedSteps, 1)
+        XCTAssertTrue(slot.content.summary.contains(L10n.format("ui.turn_progress_failed_steps", 1)))
+        slot.disclosure.expansionOverride = true
+        slot.disclosure.memberLimit += MemberWindow.batch
+        slot.disclosure.toggleSteps(team: true)
+        XCTAssertFalse(slot.disclosure.showsPlan)
+        XCTAssertTrue(slot.disclosure.showsTeam)
+        slot.disclosure.toggleSteps(team: false)
+        slot.disclosure.toggleSteps(team: true)
+        let saved = slot.disclosure
+        plan = .init(steps: [.init(title: "New", status: "completed")])
+        apply(.init(turnID: "t", plan: plan), to: store)
+        apply(.init(turnID: "next", plan: plan), to: store)
+        let restored = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        XCTAssertEqual(restored.disclosure, saved)
+        XCTAssertEqual(restored.disclosure.memberLimit, 64)
+        XCTAssertTrue(restored.disclosure.showsPlan)
+        XCTAssertFalse(restored.disclosure.showsTeam)
+        XCTAssertEqual(restored.content.failedSteps, 0)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "next")?.disclosure, TurnProgressDisclosure())
+        store.turnProgress.remove(scope: scope)
+        apply(.init(turnID: "t", plan: plan), to: store)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "t")?.disclosure, TurnProgressDisclosure())
     }
 
     func testLateHigherSequenceFinishesOldCardOnly() throws {
