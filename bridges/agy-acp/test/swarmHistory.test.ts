@@ -187,12 +187,16 @@ test("the roster follows its evidenced turn on both history paths, including fai
   }
 });
 
-test("a receiver without task evidence cannot lend its last result to a new invoke on cold read", async () => {
+test.each([
+  { first: "Original", second: "Retry", task: undefined },
+  { first: "Retry", second: "Retry", task: "Retry" },
+  { first: "x".repeat(256) + "A", second: "x".repeat(256) + "B", task: "x".repeat(256) + "…" },
+])("a receiver cannot lend an ambiguous result to a new invoke on cold read %p", async ({ first, second, task }) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "reused-worker-"));
   const file = path.join(dir, "example.jsonl");
   const receiver = { conversation_id: "worker" };
-  const rows: AgySwarmMember[] = [{ conversationId: "worker", name: "test", memberStatus: "completed", result: "Old" }];
-  const prompts = ["Original", "Retry"];
+  const rows: AgySwarmMember[] = [{ conversationId: "worker", name: "test", memberStatus: "completed", result: "Old", task }];
+  const prompts = [first, second];
   try {
     const steps = prompts.flatMap(prompt => [
       { type: "USER_INPUT", content: prompt },
@@ -207,7 +211,7 @@ test("a receiver without task evidence cannot lend its last result to a new invo
         rawInput: { prompt }, rawOutput: receiver } as const,
     ]), false, rows);
     for (const history of [turns, replay]) {
-      expect(worker(history)).toMatchObject({ memberStatus: "unknown", task: "Retry" });
+      expect(worker(history)).toMatchObject({ memberStatus: "unknown", task: task ?? second });
       expect(JSON.stringify(history[1])).not.toContain("Old");
     }
   } finally {

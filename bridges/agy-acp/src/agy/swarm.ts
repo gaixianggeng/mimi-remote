@@ -78,7 +78,9 @@ export type SwarmSnapshot = {
   members: AgySwarmMember[];
 };
 
-export function preview(value: unknown, limit = 256): string | undefined {
+export const TASK_PREVIEW_LIMIT = 256;
+
+export function preview(value: unknown, limit = TASK_PREVIEW_LIMIT): string | undefined {
   if (typeof value !== "string") return undefined;
   const text = value.trim();
   return text.length > limit ? text.slice(0, limit) + "…" : text || undefined;

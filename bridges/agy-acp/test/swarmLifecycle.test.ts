@@ -216,6 +216,61 @@ test("a late terminal for a prior task cannot settle, overwrite or release a reu
   expect(state(turn.snapshot(true))).toMatchObject({ memberStatus: "completed", result: "New" });
 });
 
+test("an identical or truncated retry cannot inherit a prior outcome even across intervening dispatches", () => {
+  for (const task of ["Check layout", "x".repeat(256) + "…"]) {
+    const turn = new LiveTurn("root:turn:2", "root", "/workspace", () => {});
+    const old = { conversationId: "worker", name: "review", memberStatus: "running", task } as const;
+    turn.seedKnownChildren([old]);
+    turn.onUpdate({ ...launch, rawInput: { ...launch.rawInput, task } });
+    turn.onUpdate(tool);
+    const stale = [{ ...old, memberStatus: "completed", result: "Previous answer" }] as const;
+    turn.registerKnownChildren(stale);
+    expect(turn.hasBackgroundWork()).toBe(true);
+    expect(state(turn.snapshot(true)).result).toBeUndefined();
+    turn.onUpdate(finish);
+    expect(turn.needsRosterConfirmation(stale)).toBe(true);
+    turn.onUpdate({ ...launch, toolCallId: "middle", rawInput: { ...launch.rawInput, task: "Other" } });
+    turn.onUpdate({ ...launch, toolCallId: "again", rawInput: { ...launch.rawInput, task } });
+    turn.registerKnownChildren(stale);
+    expect(state(turn.snapshot(true)).memberStatus).toBe("dispatched");
+    turn.endTracking("rosterUnavailable", new Set(["worker"]));
+    expect(state(turn.snapshot(true)).memberStatus).toBe("unknown");
+    expect(turn.hasBackgroundWork()).toBe(false);
+  }
+});
+
+test("a roster refresh between add and its receipt cannot replace the pre-launch task", () => {
+  const turn = new LiveTurn("root:turn:2", "root", "/workspace", () => {});
+  const old = { conversationId: "worker", name: "review", memberStatus: "running", task: "Old" } as const;
+  const row = { ...old, task: "Check layout" };
+  turn.seedKnownChildren([old]);
+  turn.onUpdate({ ...launch, rawOutput: undefined, status: "in_progress" });
+  turn.registerKnownChildren([row], "refresh");
+  turn.onUpdate({ ...launch, sessionUpdate: "tool_call_update" });
+  turn.onUpdate(tool);
+  turn.registerKnownChildren([{ ...row, memberStatus: "completed", result: "New" }]);
+  expect(turn.hasBackgroundWork()).toBe(false);
+  expect(state(turn.snapshot(true))).toMatchObject({ memberStatus: "completed", result: "New" });
+});
+
+test("approval discovery during add is not evidence of a prior dispatch", () => {
+  for (const early of [true, false]) {
+    const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
+    const row = { conversationId: "worker", name: "review", memberStatus: "running" } as const;
+    const done = [{ ...row, memberStatus: "completed", result: "First" }] as const;
+    turn.onUpdate({ ...launch, rawOutput: undefined, status: "in_progress" });
+    turn.registerKnownChildren([row], "refresh");
+    turn.noteMemberApproval("worker", "request", true);
+    turn.noteMemberApproval("worker", "request", false);
+    if (early) turn.registerKnownChildren(done, "refresh");
+    turn.onUpdate({ ...launch, sessionUpdate: "tool_call_update" });
+    turn.onUpdate(tool);
+    if (!early) turn.registerKnownChildren(done, "refresh");
+    expect(turn.hasBackgroundWork()).toBe(false);
+    expect(state(turn.snapshot(true))).toMatchObject({ memberStatus: "completed", result: "First", task: "Check layout" });
+  }
+});
+
 test("a fast worker can already be complete when the first roster identifies its buffered call", () => {
   const turn = new LiveTurn("root:turn:1", "root", "/workspace", () => {});
   turn.onUpdate({ ...launch, rawOutput: undefined });

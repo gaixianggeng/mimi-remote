@@ -11,12 +11,15 @@ import {
   parseAgyChildToolCallId,
   preview,
   swarmAddChildSessionIds,
+  TASK_PREVIEW_LIMIT,
   type AgySwarmMember,
   type MemberFacts,
   type MemberStatus,
 } from "./swarm.ts";
 
 type Activity = { title: string; status: string };
+type PriorTasks = Set<string | undefined>;
+type Observation = { row: AgySwarmMember; initial: AgySwarmMember; firstSeen: number };
 interface Member {
   facts: MemberFacts;
   approvals: Set<string>;
@@ -25,7 +28,7 @@ interface Member {
   launchOrder?: number;
   ordinary?: boolean;
   baseline?: AgySwarmMember;
-  reused?: boolean;
+  priorTasks?: PriorTasks;
   confirmed?: boolean;
 }
 
@@ -33,10 +36,14 @@ function terminal(status: MemberStatus): boolean {
   return status === "completed" || status === "failed" || status === "cancelled" || status === "stopped";
 }
 
-function matchesAssignment(facts: MemberFacts, row: AgySwarmMember, reused: boolean): boolean {
+function matchesAssignment(facts: MemberFacts, row: AgySwarmMember, prior?: PriorTasks): boolean {
   if (!facts.dispatchItemId) return true;
+  // A repeated or truncated preview cannot distinguish two launches. Do not
+  // close a current call from a stale members.json result in either replay path.
+  if (prior && (!facts.task || !row.task || facts.task.length > TASK_PREVIEW_LIMIT
+    || prior.has(undefined) || prior.has(facts.task))) return false;
   if (facts.task && row.task) return facts.task === row.task;
-  return !reused;
+  return true;
 }
 
 export type TrackingEnd = "interrupt" | "timeout" | "processExit" | "rosterUnavailable" | "failure";
@@ -47,7 +54,7 @@ export class SwarmTracker {
   private readonly members = new Map<string, Member>();
   private readonly endedTools = new Set<string>();
   private readonly launches = new Map<string, number>();
-  private readonly directory = new Map<string, AgySwarmMember>();
+  private readonly directory = new Map<string, Observation>();
   private readonly boardSources = new Map<string, { sender: string; dispatch?: string }>();
   private readonly waits = new Set<string>();
   private dirty = false;
@@ -64,7 +71,8 @@ export class SwarmTracker {
     for (const row of rows) {
       if (row.conversationId === this.root) continue;
       this.known.add(row.conversationId);
-      this.directory.set(row.conversationId, { ...row });
+      const initial = { ...row };
+      this.directory.set(row.conversationId, { row: initial, initial, firstSeen: 0 });
     }
   }
 
@@ -77,7 +85,7 @@ export class SwarmTracker {
   private member(id: string): Member {
     let entry = this.members.get(id);
     if (!entry) {
-      const baseline = this.directory.get(id);
+      const baseline = this.directory.get(id)?.row;
       entry = {
         facts: { memberStatus: "unknown", statusSource: "roster", role: baseline?.role, nickname: this.label(id) },
         baseline,
@@ -92,7 +100,7 @@ export class SwarmTracker {
   }
 
   label(id: string): string | undefined {
-    const name = this.directory.get(id)?.name;
+    const name = this.directory.get(id)?.row.name;
     return this.members.get(id)?.facts.nickname ?? (name && !name.startsWith("@") ? "@" + name : name);
   }
 
@@ -111,17 +119,21 @@ export class SwarmTracker {
       if (row.conversationId === this.root) continue;
       const id = row.conversationId;
       const prior = this.directory.get(id);
+      const current = { ...row };
+      const observation = {
+        row: current, initial: prior?.initial ?? current, firstSeen: prior?.firstSeen ?? this.launches.size,
+      };
       if (!this.members.has(id) && (prior || discovery === "refresh" || (discovery === "attach" && terminal(row.memberStatus)))) {
         this.known.add(id);
-        this.directory.set(id, { ...row });
+        this.directory.set(id, observation);
         continue;
       }
       const entry = this.member(id);
-      this.directory.set(id, { ...row });
+      this.directory.set(id, observation);
       const baseline = entry.baseline;
       const facts = entry.facts;
       entry.confirmed = false;
-      if (!matchesAssignment(facts, row, entry.reused === true)) continue;
+      if (!matchesAssignment(facts, row, entry.priorTasks)) continue;
       if (baseline) {
         if (baseline.memberStatus === row.memberStatus && (!row.task || row.task === baseline.task)
           && (!row.result || row.result === baseline.result)) continue;
@@ -179,14 +191,23 @@ export class SwarmTracker {
         }
         entry.launchOrder = order;
         const dispatch = dispatchFacts(state, id, ids.length === 1);
-        if (entry.facts.dispatchItemId !== state.toolCallId) {
+        const fresh = entry.facts.dispatchItemId !== state.toolCallId;
+        if (fresh) {
           entry.ordinary = !identity;
-          entry.baseline = this.directory.get(id);
-          entry.reused = !!entry.baseline || !!entry.facts.dispatchItemId;
+          // An approval can reveal this very worker between add and its
+          // receipt. Only an observation preceding the launch is a baseline.
+          const row = this.directory.get(id);
+          entry.baseline = row && row.firstSeen <= order ? row.initial : undefined;
+          if (entry.facts.dispatchItemId || entry.baseline) {
+            entry.priorTasks ??= new Set();
+            entry.priorTasks.add(entry.facts.dispatchItemId ? entry.facts.task : entry.baseline?.task);
+          }
           entry.confirmed = false;
         }
-        if (entry.facts.dispatchItemId !== state.toolCallId &&
-            (entry.facts.dispatchItemId || entry.facts.statusSource === "roster")) {
+        const taskChanged = dispatch.task && entry.facts.task && dispatch.task !== entry.facts.task;
+        const resetRoster = entry.facts.statusSource === "roster"
+          && (entry.baseline || entry.facts.memberStatus === "unknown" || taskChanged);
+        if (fresh && (entry.facts.dispatchItemId || resetRoster)) {
           // A second invoke can overlap the previous operation. Only its own
           // terminal tool event (or confirmed roster end) releases that work.
           entry.lastTool = undefined;
@@ -376,8 +397,8 @@ export function refreshHistoryRosters(
 ): Turn[] {
   if (!turns.length || (!unavailable && !rows.length)) return turns;
   const owner = new Map<string, number>();
-  const dispatched = new Set<string>();
-  const reused = new Set<string>();
+  const dispatched = new Map<string, string | undefined>();
+  const priorTasks = new Map<string, PriorTasks>();
   // The synthetic roster is always appended last by projectSwarmHistory.
   const rosters = turns.map((turn, index) => {
     const last = turn.items.at(-1);
@@ -385,8 +406,12 @@ export function refreshHistoryRosters(
     for (const item of turn.items) {
       if (item === last || item.type !== "collabAgentToolCall") continue;
       for (const id of item.receiverThreadIds) {
-        if (dispatched.has(id) || owner.has(id)) reused.add(id);
-        dispatched.add(id);
+        if (dispatched.has(id) || owner.has(id)) {
+          const prior = priorTasks.get(id) ?? new Set<string | undefined>();
+          prior.add(dispatched.get(id));
+          priorTasks.set(id, prior);
+        }
+        dispatched.set(id, (item.agentsStates[id] as MemberFacts | undefined)?.task);
       }
     }
     for (const id of last.receiverThreadIds) owner.set(id, index);
@@ -400,7 +425,7 @@ export function refreshHistoryRosters(
     const index = position ?? 0;
     const facts = rosters[index]?.agentsStates[row.conversationId] as MemberFacts | undefined;
     // An old snapshot can outlive a new dispatch of the same receiver.
-    if (facts && !matchesAssignment(facts, row, reused.has(row.conversationId))) continue;
+    if (facts && !matchesAssignment(facts, row, priorTasks.get(row.conversationId))) continue;
     const group = groups.get(index) ?? [];
     group.push(row);
     groups.set(index, group);
