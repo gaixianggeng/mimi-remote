@@ -770,6 +770,16 @@ struct WorkbenchLayout: Equatable {
         !usesCompactNavigation && !usesAttachedInspector
     }
 
+    /// 侧栏布局仍按宽度决策。大屏 iPad 竖屏只收起快捷菜单，Catalyst 窗口不受方向限制。
+    func showsSidebarHostSwitcher(isLandscapeWindow: Bool) -> Bool {
+        guard !usesCompactNavigation, !isPhone else { return false }
+#if targetEnvironment(macCatalyst)
+        return true
+#else
+        return !usesFloatingSidebarSurface || isLandscapeWindow
+#endif
+    }
+
     var usesCompactPhoneNavigationTypography: Bool {
         usesCompactNavigation && isPhone
     }

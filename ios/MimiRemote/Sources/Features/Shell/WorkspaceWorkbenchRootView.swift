@@ -143,9 +143,8 @@ struct WorkspaceWorkbenchRootView: View {
     @EnvironmentObject private var workspaceAppearanceStore: WorkspaceAppearanceStore
 
     let usesCompactNavigation: Bool
-    let isPhone: Bool
     var bottomContentMargin: CGFloat? = nil
-    let onManageConnections: () -> Void
+    let onConnectComputer: () -> Void
     let onOpenSession: (AgentSession) -> Void
     @Binding var browseScope: WorkspaceSessionBrowseScope
     var preferredRuntime: WorkspaceSessionRuntimeChoice = .codex
@@ -157,8 +156,7 @@ struct WorkspaceWorkbenchRootView: View {
             preferredRuntime: preferredRuntime,
             onStartSession: startSession,
             onOpenSession: onOpenSession,
-            manageConnections: manageConnections,
-            onConnectComputer: onManageConnections,
+            onConnectComputer: onConnectComputer,
             embedsNavigationStack: WorkspaceRootView.shouldEmbedNavigationStack(
                 usesCompactNavigation: usesCompactNavigation
             ),
@@ -182,11 +180,6 @@ struct WorkspaceWorkbenchRootView: View {
         sessionStore.sessionLibraryPriorityScope = sessionStore.workspaceDirectoryScopeKey(
             for: workspace, runtimeProvider: priorityProvider
         )
-    }
-
-    private var manageConnections: (() -> Void)? {
-        guard usesCompactNavigation, isPhone else { return nil }
-        return onManageConnections
     }
 
     private func startSession(

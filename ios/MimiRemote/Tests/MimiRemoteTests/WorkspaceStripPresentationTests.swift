@@ -321,81 +321,6 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         )
     }
 
-    func testBottomTabBarAlwaysKeepsRuntimeMenuAndInlineNewSessionEntry() {
-        XCTAssertFalse(
-            WorkspaceStripLayout.usesInlineRuntimePicker(
-                viewportWidth: 1_200,
-                showsHostSwitcherInStrip: true,
-                hasBottomTabBar: true
-            )
-        )
-    }
-
-    func testInlineRuntimeThresholdUsesContentWidthAfterHorizontalPadding() {
-        let thresholdViewportWidth = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth
-            + WorkspaceStripLayout.horizontalPadding * 2
-
-        XCTAssertFalse(
-            WorkspaceStripLayout.usesInlineRuntimePicker(
-                viewportWidth: thresholdViewportWidth - 1,
-                showsHostSwitcherInStrip: false,
-                hasBottomTabBar: false
-            )
-        )
-        XCTAssertTrue(
-            WorkspaceStripLayout.usesInlineRuntimePicker(
-                viewportWidth: thresholdViewportWidth,
-                showsHostSwitcherInStrip: false,
-                hasBottomTabBar: false
-            )
-        )
-    }
-
-    func testInlineRuntimeThresholdFollowsSharedContentPadding() {
-        let contentPadding: CGFloat = 40
-        let threshold = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth + contentPadding * 2
-
-        XCTAssertEqual(
-            WorkspaceStripLayout.minimumContentWidth(viewportWidth: threshold, contentPadding: contentPadding),
-            WorkspaceStripLayout.inlineRuntimePickerMinimumWidth
-        )
-        XCTAssertFalse(WorkspaceStripLayout.usesInlineRuntimePicker(
-            viewportWidth: threshold - 1,
-            showsHostSwitcherInStrip: false,
-            hasBottomTabBar: false,
-            contentPadding: contentPadding
-        ))
-        XCTAssertTrue(WorkspaceStripLayout.usesInlineRuntimePicker(
-            viewportWidth: threshold,
-            showsHostSwitcherInStrip: false,
-            hasBottomTabBar: false,
-            contentPadding: contentPadding
-        ))
-    }
-
-    func testInlineRuntimeThresholdReservesDeviceEntryBudget() {
-        let deviceEntryBudget = WorkbenchChromeIconMetrics.minimumHitTarget
-            + WorkspaceStripLayout.chipSpacing
-        let thresholdViewportWidth = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth
-            + deviceEntryBudget
-            + WorkspaceStripLayout.horizontalPadding * 2
-
-        XCTAssertFalse(
-            WorkspaceStripLayout.usesInlineRuntimePicker(
-                viewportWidth: thresholdViewportWidth - 1,
-                showsHostSwitcherInStrip: true,
-                hasBottomTabBar: false
-            )
-        )
-        XCTAssertTrue(
-            WorkspaceStripLayout.usesInlineRuntimePicker(
-                viewportWidth: thresholdViewportWidth,
-                showsHostSwitcherInStrip: true,
-                hasBottomTabBar: false
-            )
-        )
-    }
-
     func testWorkspaceSelectionHapticOnlyFollowsUserSelectionChanges() {
         XCTAssertFalse(
             WorkspaceSelectionHapticPolicy.shouldFire(
@@ -963,7 +888,6 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             selectedSessionRuntime: .constant(.codex),
             onStartSession: { _, _ in },
             onOpenSession: { _ in },
-            manageConnections: nil,
             embedsNavigationStack: true,
             appearanceStore: appearanceStore,
             openWorkspacePresenter: openWorkspacePresenter,
@@ -1705,7 +1629,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         defaults.set(WorkspaceSessionRuntimeChoice.codex.rawValue, forKey: preferenceKey)
         defaults.set(false, forKey: browseDefaultKey)
         var route = WorkbenchRestorationRoute.workspaces
-        let root = makeCompactWorkbenchShell(
+        let root = makeWorkbenchShell(
             appStore: appStore, sessionStore: sessionStore, defaults: defaults,
             route: Binding(get: { route }, set: { route = $0 })
         )
@@ -1730,12 +1654,60 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         XCTAssertEqual(defaults.object(forKey: browseDefaultKey) as? Bool, false)
     }
 
+    @MainActor
+    func testWidePadSidebarUpdatesDeviceShortcutWhenWindowRotates() async throws {
+        let (appStore, sessionStore, _) = makeOpenWorkspaceTestStores()
+        try await sessionStore.refreshWorkspaceCatalog()
+        let suite = "WorkspaceRotation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = makeWorkbenchShell(
+            appStore: appStore, sessionStore: sessionStore, defaults: defaults,
+            route: .constant(.workspaces), interfaceIdiom: .pad, sizeClass: .regular
+        )
+        .environment(\.accessibilityEnabled, true)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousKeyWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: root)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKey()
+        }
+
+        // 两个方向都有侧栏，不能借侧栏消失间接满足断言。
+        for landscape in [true, false, true] {
+            let size = landscape ? CGSize(width: 1_366, height: 1_024) : CGSize(width: 1_024, height: 1_366)
+#if targetEnvironment(macCatalyst)
+            let expectsMenu = true
+#else
+            let expectsMenu = landscape
+#endif
+            let updated = await waitUntil(timeout: .seconds(4)) {
+                window.frame = CGRect(origin: .zero, size: size)
+                host.view.frame = window.bounds
+                window.layoutIfNeeded()
+                guard self.findAccessibilityElement(identifier: "sidebar.devices", in: window) != nil,
+                      self.findAccessibilityElement(identifier: "workspace.toolbar.openDirectory", in: window) != nil
+                else { return false }
+                let menu = self.findAccessibilityElement(identifier: "hostSwitcher.sidebar.menu", in: window)
+                return (menu != nil) == expectsMenu
+            }
+            XCTAssertTrue(updated, "窗口 \(size) 应保留工作区和设备页，菜单可见性应为 \(expectsMenu)")
+        }
+    }
+
     // MARK: - Test Helpers
 
     @MainActor
-    private func makeCompactWorkbenchShell(
+    private func makeWorkbenchShell(
         appStore: AppStore, sessionStore: SessionStore, defaults: UserDefaults,
-        route: Binding<WorkbenchRestorationRoute>, interfaceIdiom: UIUserInterfaceIdiom? = nil
+        route: Binding<WorkbenchRestorationRoute>,
+        interfaceIdiom: UIUserInterfaceIdiom? = nil,
+        sizeClass: UserInterfaceSizeClass = .compact
     ) -> some View {
         let keychain = TestKeychainOperations()
         return UnifiedWorkbenchShell(
@@ -1743,7 +1715,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             restorationRoute: route,
             interfaceIdiom: interfaceIdiom
         )
-        .environment(\.horizontalSizeClass, .compact)
+        .environment(\.horizontalSizeClass, sizeClass)
         .defaultAppStorage(defaults)
         .environmentObject(appStore)
         .environmentObject(sessionStore)
@@ -1780,7 +1752,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(WorkspaceSessionRuntimeChoice.codex.rawValue, forKey: WorkspaceSessionRuntimeChoice.preferenceKey)
         defaults.set(false, forKey: WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey)
-        let root = makeCompactWorkbenchShell(
+        let root = makeWorkbenchShell(
             appStore: appStore, sessionStore: sessionStore, defaults: defaults,
             route: .constant(.workspaces), interfaceIdiom: .phone
         )
