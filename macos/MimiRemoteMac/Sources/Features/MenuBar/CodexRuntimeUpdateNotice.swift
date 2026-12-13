@@ -72,6 +72,7 @@ struct CodexRuntimeUpdateNotice: View {
     private func versionRow(_ title: String, _ version: String) -> some View {
         LabeledContent {
             Text(version).monospacedDigit().textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .trailing)
         } label: {
             Text(title).foregroundStyle(.secondary)
         }
@@ -85,7 +86,7 @@ struct CodexRuntimeUpdateNotice: View {
                 .font(.callout)
         }
         if let connections = versions.connections, connections.total > 0 {
-            Label("有 \(connections.total) 个共享连接。请先等当前任务完成。", systemImage: "person.2")
+            Label("有 \(connections.total) 个共享连接，操作时会短暂断开。", systemImage: "person.2")
                 .font(.callout)
                 .help("Mimi \(connections.mimi) 个，Codex \(connections.codex) 个，其他 \(connections.other) 个")
         } else if versions.connections == nil {
