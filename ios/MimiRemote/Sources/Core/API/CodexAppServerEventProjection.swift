@@ -979,7 +979,9 @@ extension CodexAppServerSessionRuntime {
         isSubagent: Bool?
     ) -> SessionContextSnapshot {
         let threadID = thread["id"]?.stringValue ?? sessionID
-        return SessionContextSnapshot(
+        var changes: [TurnProgressUpdate] = []
+        let members = contextSubagents(from: thread, status: status, changes: &changes)
+        var snapshot = SessionContextSnapshot(
             sessionID: sessionID,
             threadID: threadID,
             createdAt: createdAt,
@@ -998,9 +1000,11 @@ extension CodexAppServerSessionRuntime {
             goal: goal,
             tasks: contextTasks(from: thread),
             sources: contextSources(from: thread, project: project),
-            subagents: contextSubagents(from: thread, status: status),
+            subagents: members,
             updatedAt: Date()
         )
+        snapshot.progressChanges = changes
+        return snapshot
     }
 
     func projectFor(cwd: String, projects: [AgentProject]) -> AgentProject? {
@@ -1406,6 +1410,13 @@ extension CodexAppServerSessionRuntime {
         from thread: [String: CodexAppServerJSONValue],
         status: String
     ) -> [SessionContextSubagent] {
+        var changes: [TurnProgressUpdate] = []
+        return contextSubagents(from: thread, status: status, changes: &changes)
+    }
+
+    private func contextSubagents(
+        from thread: [String: CodexAppServerJSONValue], status: String, changes: inout [TurnProgressUpdate]
+    ) -> [SessionContextSubagent] {
         guard let id = CodexSubagentItemProjection.validID(thread["id"]?.stringValue) else { return [] }
         var result: [SessionContextSubagent] = []
         let spawn = CodexSubagentItemProjection.spawnSource(thread)
@@ -1421,8 +1432,26 @@ extension CodexAppServerSessionRuntime {
             ))
         }
         let turns = thread["turns"]?.arrayValue ?? []
-        let items = turns.lazy.flatMap { $0.objectValue?["items"]?.arrayValue ?? [] }.compactMap(\.objectValue)
-        result += historyMembers(items, parent: id)
+        var indices: [SessionID: Int] = [:]
+        for (index, turn) in turns.enumerated() {
+            guard let raw = turn.objectValue, let items = raw["items"]?.arrayValue, !items.isEmpty else { continue }
+            var rows = historyMembers(items.lazy.compactMap(\.objectValue), parent: id)
+            guard !rows.isEmpty else { continue }
+            for position in rows.indices {
+                rows[position].historyPosition = MemberHistoryPosition(page: 0, turn: index, offset: 0)
+                var member = rows[position]
+                if let prior = indices[member.id] {
+                    member.supplement(from: result[prior])
+                    result[prior] = member
+                } else {
+                    indices[member.id] = result.count
+                    result.append(member)
+                }
+            }
+            if let turnID = raw["id"]?.stringValue {
+                changes.append(TurnProgressUpdate(turnID: turnID, members: rows, isHistory: true))
+            }
+        }
         return result
     }
 

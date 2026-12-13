@@ -558,7 +558,7 @@ extension SessionStore {
                 loadMode: historyLoadedQualityBySessionID[session.id] == .summary ? .economy : .full
             )
             guard !Task.isCancelled, isCurrentContext() else { return }
-            ingestHistoryContext(page.context, fallbackSessionID: session.id)
+            ingestMemberHistory(page.context, sessionID: session.id, earlier: true)
             conversationStore.setHistory(
                 page.messages,
                 sessionID: session.id,

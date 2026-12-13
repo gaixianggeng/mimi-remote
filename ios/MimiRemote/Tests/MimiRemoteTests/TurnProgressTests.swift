@@ -1,0 +1,414 @@
+import SwiftUI
+import XCTest
+@testable import MimiRemote
+
+@MainActor
+final class TurnProgressTests: XCTestCase {
+    private let scope = ScopedSessionID(profileID: "one", sessionID: "parent")
+    private func message(_ role: ConversationMessage.Role, turn: String) -> ConversationMessage {
+        var message = ConversationMessage(role: role, content: "Sample")
+        message.turnID = turn
+        return message
+    }
+
+    private func store() -> SessionContextStore {
+        let store = SessionContextStore()
+        store.activate(profileID: scope.profileID)
+        return store
+    }
+
+    private func apply(_ update: TurnProgressUpdate, to store: SessionContextStore) {
+        var delta = SessionContextSnapshot(sessionID: scope.sessionID, subagents: update.members)
+        delta.progressChanges = [update]
+        store.upsert(delta, fallbackSessionID: nil)
+    }
+
+    func testPlanIsAnOrderedReplacementNotATranscriptAndEmptyClearsIt() async throws {
+        let store = store()
+        var projector = CodexAppServerEventProjector()
+        let reducer = EventReducer()
+        func send(_ plan: CodexAppServerJSONValue) async throws {
+            let notification = CodexAppServerNotification(method: "turn/plan/updated", params: .object([
+                "threadId": .string(scope.sessionID), "turnId": .string("turn"), "plan": plan
+            ]))
+            let event = try XCTUnwrap(projector.project(notification))
+            let output = await reducer.reduce(event, fallbackSessionID: scope.sessionID, outputIdleClearDelay: 0)
+            XCTAssertTrue(output.messageMutations.isEmpty)
+            for (delta, fallback) in output.contextUpdates { store.upsert(delta, fallbackSessionID: fallback) }
+        }
+        let steps: [CodexAppServerJSONValue] = (0..<12).map { i in
+            .object(["step": .string("step-\(i)"), "status": .string(i == 2 ? "completed" : "pending")])
+        }
+        try await send(.array(steps))
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "turn"))
+        XCTAssertEqual(slot.content.plan?.steps.count, 12)
+        XCTAssertEqual(slot.content.completedSteps, 1)
+        XCTAssertTrue(slot.content.members.isEmpty)
+        try await send(.array([steps[2], steps[1]]))
+        XCTAssertEqual(slot.content.plan?.steps.map(\.title), ["step-2", "step-1"])
+        XCTAssertEqual(store.turnProgress.layout(for: scope).turns, ["turn"])
+        try await send(.array([]))
+        XCTAssertTrue(slot.content.isEmpty)
+        XCTAssertTrue(store.turnProgress.layout(for: scope).turns.isEmpty)
+    }
+
+    func testIncompletePlanDoesNotEraseUsefulStateOrConvertOrdinaryText() throws {
+        XCTAssertNil(TurnPlanSnapshot.parse(nil, explanation: "plain"))
+        XCTAssertNil(TurnPlanSnapshot.parse(.array([.object(["step": .string("")])]), explanation: nil))
+        var projector = CodexAppServerEventProjector()
+        let event = projector.project(CodexAppServerNotification(method: "item/plan/delta", params: .object([
+            "threadId": .string(scope.sessionID), "turnId": .string("turn"), "itemId": .string("plan"),
+            "delta": .string("✓ Looks like a checklist")
+        ])))
+        guard case .messageCompleted(let message, _) = event else { return XCTFail("expected normal plan text") }
+        XCTAssertNil(message.turnPlan)
+        let store = store()
+        let current = TurnPlanSnapshot(steps: [.init(title: "latest", status: "pending")])
+        apply(.init(turnID: "turn", plan: current, revision: 3), to: store)
+        apply(.init(turnID: "turn", plan: .init(steps: []), revision: 2), to: store)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "turn")?.content.plan, current)
+    }
+
+    func testProgressInsertsOnceAndDoesNotDisturbPlainRowsOrSteering() {
+        let first = message(.user, turn: "one")
+        let reply = message(.assistant, turn: "one")
+        let second = message(.user, turn: "two")
+        let rows: [ConversationTimelineItem] = [.message(first), .message(reply), .message(second)]
+        let layout = TurnProgressLayout(turns: ["one", "hidden"])
+        let expected: [ConversationTimelineItem] = [.message(first), .progress("one"), .message(reply), .message(second)]
+        XCTAssertEqual(layout.insertingRows(in: rows, activeTurn: "two"), expected)
+        XCTAssertEqual(layout.insertingRows(in: expected, activeTurn: "two"), expected)
+        XCTAssertEqual(layout.insertingRows(in: [.message(reply)], activeTurn: nil), [.progress("one"), .message(reply)])
+        XCTAssertEqual(layout.insertingRows(in: [], activeTurn: "one"), [.progress("one")])
+        XCTAssertEqual(TurnProgressLayout().insertingRows(in: rows, activeTurn: "two"), rows)
+        XCTAssertTrue(ConversationTimelineItem.progress("one").anchorMessageIDs.isEmpty)
+    }
+
+    func testOnlyLayoutChangesInvalidateRowsAndScrollDefersInsertion() {
+        let source = ConversationTimelineSourceSnapshot(
+            scope: scope, messages: [message(.user, turn: "t"), message(.assistant, turn: "t")], versions: .init()
+        )
+        let cache = ConversationTimelineItemCache()
+        let plain = cache.snapshot(from: source)
+        let layout = TurnProgressLayout(turns: ["t"])
+        let suspended = cache.snapshot(from: source, progress: layout, suspendingUpdates: true)
+        XCTAssertEqual(suspended.rowIDs, plain.rowIDs)
+        let added = cache.snapshot(from: source, progress: layout)
+        XCTAssertEqual(added.rowIDs.count, plain.rowIDs.count + 1)
+        XCTAssertEqual(added.rowIDs[1], "progress:t")
+        XCTAssertFalse(added.changes.contains(.presentation), "A new card is not an explicit request to stop following.")
+        XCTAssertEqual(cache.snapshot(from: source, progress: layout).revision, added.revision)
+        XCTAssertEqual(cache.snapshot(from: source).rowIDs, plain.rowIDs)
+    }
+
+    func testOneHundredMembersDoNotRepublishOnDuplicateAndFourthCanNeedAttention() throws {
+        let store = store()
+        var rows = (0..<100).map { i in
+            SessionContextSubagent(id: "member-\(i)", parentThreadID: scope.sessionID,
+                                   nickname: "reviewer", status: i == 3 ? "failed" : "running")
+        }
+        apply(.init(turnID: "turn", members: rows), to: store)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "turn"))
+        XCTAssertFalse(slot.content.defaultExpanded)
+        XCTAssertEqual(slot.content.attention.map(\.id), ["member-3"])
+        XCTAssertNotEqual(slot.content.name(for: slot.content.members[0]), slot.content.name(for: slot.content.members[1]))
+        var publications = 0
+        let observation = slot.objectWillChange.sink { publications += 1 }
+        defer { observation.cancel() }
+        for i in 0..<1_000 { apply(.init(turnID: "turn", members: [rows[i % 100]], timestamp: Date()), to: store) }
+        XCTAssertEqual(publications, 0)
+        rows[0].status = "completed"
+        apply(.init(turnID: "turn", members: [rows[0]]), to: store)
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(slot.content.members.first?.status, .completed)
+        XCTAssertNil(store.turnProgress.slot(for: .init(profileID: "two", sessionID: scope.sessionID), turn: "turn"))
+        store.remove(profileID: scope.profileID)
+        XCTAssertTrue(store.turnProgress.layout(for: scope).turns.isEmpty)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "turn"))
+    }
+
+    func testInteractionFollowsOnlyItsMemberAndCannotLeakFromNewTurnToOld() throws {
+        let store = store()
+        let member = SessionContextSubagent(id: "child", parentThreadID: scope.sessionID, status: "running")
+        apply(.init(turnID: "new", members: [member]), to: store)
+        var old = member
+        old.status = "completed"
+        apply(.init(turnID: "old", members: [old], isHistory: true), to: store)
+        var incoming = SessionContextSubagent(id: "child", parentThreadID: scope.sessionID)
+        incoming.liveInputCount = 1
+        store.upsert(.init(sessionID: scope.sessionID, subagents: [incoming]), fallbackSessionID: nil)
+        let recent = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "new"))
+        XCTAssertEqual(recent.content.members.first?.status, .awaitingInput)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "old")?.content.members.first?.status, .completed)
+        store.clearLiveApprovals(parent: scope.sessionID)
+        XCTAssertEqual(recent.content.members.first?.status, .running)
+    }
+}
+
+extension TurnProgressTests {
+    func testReceiptBeforeUserAndResetNeverRevivesProgress() throws {
+        let store = store()
+        let conversation = ConversationStore()
+        conversation.turnProgress = store.turnProgress
+        conversation.activate(profileID: scope.profileID)
+        let member = SessionContextSubagent(id: "worker", parentThreadID: scope.sessionID, status: "running")
+        apply(.init(turnID: "now", members: [member]), to: store)
+        let old = ConversationTimelineItem.message(message(.assistant, turn: "old"))
+        let layout = store.turnProgress.layout(for: scope)
+        XCTAssertEqual(layout.insertingRows(in: [old], activeTurn: nil), [old, .progress("now")])
+        XCTAssertEqual(layout.insertingRows(in: [], activeTurn: nil), [.progress("now")])
+        apply(.init(turnID: "now", ended: true), to: store)
+        XCTAssertEqual(store.turnProgress.layout(for: scope).insertingRows(in: [old], activeTurn: nil), [old])
+        conversation.reset(sessionID: scope.sessionID)
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "now"))
+    }
+
+    func testHistoryDoesNotResurrectClearedPlanAndDetachedReplayKeepsItsOriginalTurn() async throws {
+        var projector = CodexAppServerEventProjector()
+        let event = projector.project(CodexAppServerNotification(method: "turn/plan/updated", params: .object([
+            "threadId": .string(scope.sessionID), "turnId": .string("history"),
+            "plan": .array([.object(["step": .string("old"), "status": .string("pending")])])
+        ])))
+        guard case .messageCompleted(let message, _) = event else { return XCTFail("missing snapshot") }
+        let metadata = AgentEventMetadata(seq: 9, sessionID: scope.sessionID, turnID: nil, itemID: "turn-plan",
+                                          messageID: nil, clientMessageID: nil, revision: 9, createdAt: nil)
+        let reducer = EventReducer()
+        let output = await reducer.reduce(.messageCompleted(message, metadata), fallbackSessionID: scope.sessionID,
+                                          outputIdleClearDelay: 0)
+        XCTAssertTrue(output.messageMutations.isEmpty)
+        XCTAssertTrue(output.activeTurnMutations.isEmpty)
+        let replay = try XCTUnwrap(output.contextUpdates.first?.0.progressChanges.first)
+        XCTAssertTrue(replay.detached)
+        XCTAssertEqual(replay.turnID, "history")
+        let store = store()
+        apply(replay, to: store)
+        XCTAssertEqual(store.turnProgress.layout(for: scope).turns, ["history"])
+        apply(.init(turnID: "history", plan: .init(steps: []), revision: 10), to: store)
+        store.clearLiveApprovals(parent: scope.sessionID)
+        apply(replay, to: store)
+        XCTAssertTrue(store.turnProgress.layout(for: scope).turns.isEmpty)
+        var newer = replay
+        newer.revision = 11
+        newer.sequence = 11
+        apply(newer, to: store)
+        XCTAssertEqual(store.turnProgress.layout(for: scope).turns, ["history"])
+        XCTAssertNil(store.turnProgress.layout(for: scope).latestLiveTurn)
+        newer.plan = .init(steps: [])
+        newer.revision = 12
+        newer.sequence = 12
+        apply(newer, to: store)
+        XCTAssertTrue(store.turnProgress.layout(for: scope).turns.isEmpty)
+    }
+
+    func testHistoryAndLateLiveOwnerCannotStealPendingInput() throws {
+        let store = store()
+        let row = SessionContextSubagent(id: "worker", parentThreadID: scope.sessionID, status: "running")
+        func sendQuestion() {
+            var input = SessionContextSubagent(id: row.id, parentThreadID: scope.sessionID)
+            input.liveInputCount = 1
+            store.upsert(.init(sessionID: scope.sessionID, subagents: [input]), fallbackSessionID: nil)
+        }
+        apply(.init(turnID: "latest", members: [row], sequence: 10), to: store)
+        apply(.init(turnID: "old", members: [row], sequence: 9), to: store)
+        sendQuestion()
+        XCTAssertEqual(store.turnProgress.layout(for: scope).latestLiveTurn, "latest")
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "latest")?.content.members.first?.status, .awaitingInput)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "old")?.content.members.first?.status, .running)
+        store.clearLiveApprovals(parent: scope.sessionID)
+        func page(_ turn: String, earlier: Bool) throws {
+            var history = row
+            history.isHistory = true
+            history.historyPosition = MemberHistoryPosition(page: 0, turn: earlier ? 90 : 0, offset: 0)
+            var context = SessionContextSnapshot(sessionID: scope.sessionID, subagents: [history])
+            context.progressChanges = [.init(turnID: turn, members: [history], isHistory: true)]
+            let prepared = try XCTUnwrap(store.prepareHistory(context, parent: scope.sessionID, earlier: earlier))
+            store.upsert(prepared, fallbackSessionID: nil)
+        }
+        try page("after-reconnect", earlier: false)
+        try page("earlier", earlier: true)
+        sendQuestion()
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "after-reconnect")?.content.members.first?.status, .awaitingInput)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "earlier")?.content.members.first?.status, .running)
+        try page("refreshed", earlier: false)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "refreshed")?.content.members.first?.status, .awaitingInput)
+        XCTAssertEqual(store.turnProgress.slot(for: scope, turn: "after-reconnect")?.content.members.first?.status, .running)
+    }
+
+    func testRuntimeAndInstallationChangesClearOldProgress() {
+        let store = store()
+        store.activate(profileID: scope.profileID, installationID: "original")
+        let row = SessionContextSubagent(id: "child", parentThreadID: scope.sessionID, status: "running")
+        func runtime(_ provider: String) {
+            store.upsert(.init(sessionID: scope.sessionID, environment: .init(runtimeProvider: provider)), fallbackSessionID: nil)
+        }
+        runtime("codex")
+        apply(.init(turnID: "t", members: [row]), to: store)
+        runtime("agy")
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "t"))
+        apply(.init(turnID: "t", members: [row]), to: store)
+        store.activate(profileID: scope.profileID, installationID: "replacement")
+        XCTAssertNil(store.turnProgress.slot(for: scope, turn: "t"))
+    }
+
+    func testLightAndDarkCardsForStructuredFixtures() throws {
+        let suite = "progress-appearance-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let plan = TurnPlanSnapshot(steps: [
+            .init(title: "确认任务范围", status: "completed"),
+            .init(title: "核对会话恢复", status: "inProgress", memberID: "m0"),
+            .init(title: "回顾变化并整理结果", status: "pending")
+        ])
+        let samples: [(String, TurnPlanSnapshot?, [String])] = [
+            ("plan", plan, []), ("parallel", nil, ["running", "running"]),
+            ("approval", plan, ["running", "completed", "running", "waiting_for_approval"]),
+            ("failure", nil, ["failed", "cancelled"]), ("complete", nil, ["completed"])
+        ]
+        for (label, steps, statuses) in samples {
+            let store = store()
+            let members = statuses.enumerated().map { i, status in
+                SessionContextSubagent(
+                    id: "m\(i)", parentThreadID: scope.sessionID,
+                    nickname: i == 3 ? "文档" : "检查员", status: status,
+                    statusMessage: status == "failed" ? "用例未通过" : nil,
+                    assignment: i == 0 ? "核对会话恢复" : "检查记录"
+                )
+            }
+            apply(.init(turnID: "demo", plan: steps, members: members), to: store)
+            let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "demo"))
+            for appearance in [ColorScheme.light, .dark] {
+                let card = ConversationTurnProgressCard(slot: slot, canNavigate: true)
+                    .padding(16)
+                    .frame(width: 390)
+                    .background(theme.tokens(for: appearance).conversationCanvasBackground)
+                    .environmentObject(theme)
+                    .environment(\.colorScheme, appearance)
+                    .environment(\.dynamicTypeSize, label == "approval" ? .accessibility1 : .large)
+                let renderer = ImageRenderer(content: card)
+                renderer.scale = 2
+                let image = try XCTUnwrap(renderer.uiImage)
+                XCTAssertEqual(image.size.width, 390, accuracy: 1)
+                XCTAssertGreaterThan(image.size.height, 85)
+                let capture = XCTAttachment(image: image)
+                capture.name = "progress-\(label)-\(appearance == .dark ? "dark" : "light")"
+                capture.lifetime = .keepAlways
+                add(capture)
+            }
+        }
+    }
+}
+
+extension TurnProgressTests {
+    func testChildSnapshotAndSimultaneousRequestsAreScopedToLatestTurn() throws {
+        let store = store()
+        let member = SessionContextSubagent(id: "child", parentThreadID: scope.sessionID, status: "running")
+        apply(.init(turnID: "t", members: [member]), to: store)
+        let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+        var request = SessionContextSubagent(id: member.id, parentThreadID: scope.sessionID)
+        request.liveInputCount = 2
+        request.pendingApproval = .init(id: "one", title: "Review", kind: "command", count: 1)
+        store.upsert(.init(sessionID: scope.sessionID, subagents: [request]), fallbackSessionID: nil)
+        XCTAssertEqual(slot.content.counts[.awaitingInput], 2)
+        XCTAssertEqual(slot.content.counts[.awaitingApproval], 1)
+        XCTAssertEqual(slot.content.attention.count, 1)
+        XCTAssertNil(slot.content.members.first?.relation.pendingApproval)
+        store.setSubagentPendingApproval(parentSessionID: scope.sessionID, childSessionID: member.id,
+                                          approval: nil, resolvedApprovalID: "one")
+        XCTAssertEqual(slot.content.counts[.awaitingInput], 2)
+        XCTAssertNil(slot.content.counts[.awaitingApproval])
+        var finished = member
+        finished.status = "completed"
+        finished.nickname = "Reviewer"
+        store.upsert(.init(sessionID: member.id, parentThreadID: scope.sessionID, isSubagent: true,
+                           subagents: [finished]), fallbackSessionID: nil)
+        XCTAssertEqual(slot.content.members.first?.status, .awaitingInput)
+        request.pendingApproval = nil
+        request.liveInputCount = 0
+        store.upsert(.init(sessionID: scope.sessionID, subagents: [request]), fallbackSessionID: nil)
+        XCTAssertEqual(slot.content.members.first?.status, .completed)
+        XCTAssertEqual(slot.content.members.first?.relation.nickname, "Reviewer")
+        XCTAssertTrue(store.turnProgress.layout(for: .init(profileID: "one", sessionID: "child")).turns.isEmpty)
+    }
+
+    func testNativeSwarmDispatchAndCodexActivitiesKeepSeparateTurnCounts() async throws {
+        let store = store()
+        var projector = CodexAppServerEventProjector()
+        let reducer = EventReducer()
+        func receive(_ turn: String, _ item: CodexSubagentItemProjection.Object) async throws {
+            let event = try XCTUnwrap(projector.project(.init(method: "item/completed", params: .object([
+                "threadId": .string(scope.sessionID), "turnId": .string(turn), "item": .object(item)
+            ]))))
+            let result = await reducer.reduce(event, fallbackSessionID: scope.sessionID, outputIdleClearDelay: 0)
+            for (context, fallback) in result.contextUpdates { store.upsert(context, fallbackSessionID: fallback) }
+        }
+        try await receive("first", [
+            "type": .string("collabAgentToolCall"), "tool": .string("spawnAgent"),
+            "id": .string("roster"), "status": .string("completed"),
+            "receiverThreadIds": .array([.string("worker"), .string("other"), .string("worker")]),
+            "agentsStates": .object([
+                "worker": .object(["memberStatus": .string("parked"), "statusSource": .string("roster"),
+                                   "pendingApprovalCount": .int(2), "dispatchItemId": .string("call")]),
+                "other": .object(["status": .string("running")])
+            ])
+        ])
+        let first = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "first"))
+        XCTAssertEqual(first.content.counts[.awaitingApproval], 2)
+        XCTAssertEqual(first.content.members.count, 2)
+        try await receive("second", [
+            "type": .string("subAgentActivity"), "id": .string("activity"), "kind": .string("started"),
+            "agentThreadId": .string("worker"), "message": .string("checking")
+        ])
+        XCTAssertNil(first.content.counts[.awaitingApproval])
+        XCTAssertEqual(first.content.counts[.parked], 1)
+        let second = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "second"))
+        XCTAssertEqual(second.content.members.first?.status, .running)
+    }
+
+    func testHistoryRevisionCannotBlockFirstLivePlan() throws {
+        let store = store()
+        let plan = TurnPlanSnapshot(steps: [.init(title: "old", status: "pending")])
+        apply(.init(turnID: "t", plan: plan, revision: 88, sequence: 90, isHistory: true), to: store)
+        apply(.init(turnID: "t", plan: .init(steps: []), revision: 1, sequence: 1), to: store)
+        XCTAssertTrue(store.turnProgress.layout(for: scope).turns.isEmpty)
+    }
+}
+
+extension TurnProgressTests {
+    func testSingleMemberWorkloadDoesNotRebuildRowsOrPublishDuplicateChanges() throws {
+        var rows = ["members,steps,iteration,duplicate_ns,change_ns"]
+        for count in [1, 3, 33, 100] {
+            let store = store()
+            var members = (0..<count).map {
+                SessionContextSubagent(id: "worker-\($0)", parentThreadID: scope.sessionID, status: "running")
+            }
+            let steps = (0..<(count < 10 ? 9 : 100)).map {
+                TurnPlanSnapshot.Step(title: "Step \($0)", status: "pending")
+            }
+            apply(.init(turnID: "t", plan: .init(steps: steps), members: members), to: store)
+            let slot = try XCTUnwrap(store.turnProgress.slot(for: scope, turn: "t"))
+            let original = store.turnProgress.layout(for: scope)
+            var publications = 0
+            let observation = slot.objectWillChange.sink { publications += 1 }
+            defer { observation.cancel() }
+            for iteration in 0..<1_000 {
+                let index = iteration % count
+                let before = DispatchTime.now().uptimeNanoseconds
+                apply(.init(turnID: "t", members: [members[index]]), to: store)
+                let middle = DispatchTime.now().uptimeNanoseconds
+                members[index].statusMessage = "Operation \(iteration)"
+                apply(.init(turnID: "t", members: [members[index]]), to: store)
+                let end = DispatchTime.now().uptimeNanoseconds
+                rows.append("\(count),\(steps.count),\(iteration),\(middle - before),\(end - middle)")
+            }
+            XCTAssertEqual(publications, 1_000)
+            XCTAssertEqual(store.turnProgress.layout(for: scope), original)
+            XCTAssertEqual(slot.content.members.count, count)
+            XCTAssertEqual(slot.content.plan?.steps.count, steps.count)
+        }
+        let samples = XCTAttachment(string: rows.joined(separator: "\n"))
+        samples.name = "turn-progress-samples"
+        samples.lifetime = .keepAlways
+        add(samples)
+    }
+}

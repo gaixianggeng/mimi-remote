@@ -5,10 +5,18 @@ final class SessionContextStore: ObservableObject {
     @Published private var activeProfileID = ""
     @Published private var contextsBySessionID: [ScopedSessionID: SessionContextSnapshot] = [:]
 
+    let turnProgress = TurnProgressStore()
+    private var historyOrdinals: [ScopedSessionID: Int] = [:]
+    private var installations: [String: String] = [:]
+    private var providers: [ScopedSessionID: String] = [:]
     private let maxTasks = 8
     private var memberIndices: [ScopedSessionID: [String: Int]] = [:]
 
-    func activate(profileID: String) {
+    func activate(profileID: String, installationID: String? = nil) {
+        if let installationID, !installationID.isEmpty {
+            if let previous = installations[profileID], previous != installationID { remove(profileID: profileID) }
+            installations[profileID] = installationID
+        }
         guard activeProfileID != profileID else {
             return
         }
@@ -16,6 +24,10 @@ final class SessionContextStore: ObservableObject {
     }
 
     func remove(profileID: String) {
+        turnProgress.remove(profileID: profileID)
+        installations[profileID] = nil
+        historyOrdinals = historyOrdinals.filter { $0.key.profileID != profileID }
+        providers = providers.filter { $0.key.profileID != profileID }
         memberIndices = memberIndices.filter { $0.key.profileID != profileID }
         let filteredContexts = contextsBySessionID.filter { $0.key.profileID != profileID }
         if filteredContexts.count != contextsBySessionID.count {
@@ -38,7 +50,32 @@ final class SessionContextStore: ObservableObject {
         var next = context
         next.sessionID = sessionID
         let scopedSessionID = scopedSessionID(for: sessionID)
+        if let provider = context.environment?.runtimeProvider, !provider.isEmpty {
+            if let previous = providers[scopedSessionID], previous != provider {
+                turnProgress.remove(scope: scopedSessionID)
+                memberIndices[scopedSessionID] = nil
+                historyOrdinals[scopedSessionID] = nil
+                contextsBySessionID[scopedSessionID] = nil
+            }
+            providers[scopedSessionID] = provider
+        }
+        next.progressChanges = []
         let merged = mergeContext(next, key: scopedSessionID)
+        if !context.progressChanges.isEmpty || !next.subagents.isEmpty {
+            let accepted = context.progressChanges.map { change in
+                guard !change.members.isEmpty else { return change }
+                var update = change
+                update.members = change.members.filter { row in
+                    guard let position = memberIndices[scopedSessionID]?[row.id] else { return false }
+                    return merged.subagents[position].parentThreadID == sessionID
+                }
+                return update
+            }
+            turnProgress.receive(accepted, for: scopedSessionID, interactions: next.subagents) { id in
+                guard let index = self.memberIndices[scopedSessionID]?[id] else { return nil }
+                return merged.subagents[index]
+            }
+        }
         guard contextsBySessionID[scopedSessionID] != merged else {
             return
         }
@@ -205,6 +242,13 @@ final class SessionContextStore: ObservableObject {
                     sessionID: candidate, threadID: parent, subagents: updates, updatedAt: merged.updatedAt
                 )
                 let next = mergeContext(update, key: key)
+                if candidate == parent {
+                    let childRows = updates.filter { $0.id == merged.sessionID && parent == merged.parentThreadID }
+                    turnProgress.receive([], for: key, interactions: childRows) { id in
+                        guard let index = self.memberIndices[key]?[id] else { return nil }
+                        return next.subagents[index]
+                    }
+                }
                 if contextsBySessionID[key] != next {
                     contextsBySessionID[key] = next
                 }
@@ -219,8 +263,35 @@ final class SessionContextStore: ObservableObject {
     // A new history read has a new ordinal space. Reconnect additionally
     // retires the previous connection's live status so the next snapshot can
     // settle work completed offline, even if there is no live replay.
+    func historyOrdinal(_ parent: SessionID) -> Int {
+        historyOrdinals[scopedSessionID(for: parent)] ?? 0
+    }
+
+    func prepareHistory(
+        _ context: SessionContextSnapshot?, parent: SessionID, earlier: Bool
+    ) -> SessionContextSnapshot? {
+        let key = scopedSessionID(for: parent)
+        if earlier {
+            historyOrdinals[key, default: 0] -= 1
+        } else {
+            historyOrdinals[key] = 0
+            resetMemberHistory(parent: parent)
+        }
+        guard var page = context, earlier, let ordinal = historyOrdinals[key] else { return context }
+        func assign(_ rows: inout [SessionContextSubagent]) {
+            for index in rows.indices {
+                guard let position = rows[index].historyPosition else { continue }
+                rows[index].historyPosition = MemberHistoryPosition(page: ordinal, turn: position.turn, offset: position.offset)
+            }
+        }
+        assign(&page.subagents)
+        for index in page.progressChanges.indices { assign(&page.progressChanges[index].members) }
+        return page
+    }
+
     func resetMemberHistory(parent: SessionID, retiringConnection: Bool = false) {
         let key = scopedSessionID(for: parent)
+        turnProgress.resetHistory(for: key, retiringConnection: retiringConnection)
         guard var context = contextsBySessionID[key] else { return }
         var changed = false
         for index in context.subagents.indices {
