@@ -765,7 +765,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             .environmentObject(theme)
             .environment(\.phoneConversationKeyboardVisible, keyboardVisible)
             .environment(\.dynamicTypeSize, type)
-            .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
             .environment(\.horizontalSizeClass, size.width < 600 ? .compact : .regular)
             .environment(\.colorScheme, scheme)
             .frame(width: size.width, height: size.height)
@@ -1207,7 +1206,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             .environmentObject(theme)
             .environment(\.colorScheme, .dark)
             .environment(\.horizontalSizeClass, .regular)
-            .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
             try await assertStabilizedConversationSnapshot(
                 of: view, size: CGSize(width: 744, height: 252), precision: 0.995,
                 scheme: .dark, named: label, warmUpRenderer: true
@@ -1465,7 +1463,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 detail.hidingTopScrollEdgeForSnapshot()
             }
         }
-            .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
             .environmentObject(sessionStore)
             .environmentObject(conversationStore)
             .environmentObject(themeStore)
