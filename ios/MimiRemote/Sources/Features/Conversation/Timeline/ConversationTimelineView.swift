@@ -2,6 +2,9 @@ import SwiftUI
 import UIKit
 
 struct ConversationTimelineView: View {
+#if DEBUG
+    static var testingRowObserver: ((String, ConversationTimelineScrollController) -> Void)?
+#endif
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var conversationStore: ConversationStore
     @EnvironmentObject private var themeStore: ThemeStore
@@ -78,7 +81,8 @@ struct ConversationTimelineView: View {
             isActive: isDetailActive
         )
         let timelineItems = timelineSnapshot.rows
-        let indexedItems = timelineItems.indices.lazy.map { (index: $0, item: timelineItems[$0]) }
+        let rowIDs = timelineSnapshot.rowIDs
+        let indexedItems = rowIDs.indices.lazy.map { (index: $0, id: rowIDs[$0]) }
         let timestampSeparators = timelineSnapshot.timestampSeparators
         let timelineListIdentity = ConversationTimelineListIdentity(
             scope: renderedScope,
@@ -154,6 +158,16 @@ struct ConversationTimelineView: View {
             tailStatus = nil
             incomingIdentity = .suspended
         }
+        let rowInput = ConversationTimelineRowInput(
+            list: timelineListIdentity,
+            revision: timelineSnapshot.revision,
+            layout: layout,
+            context: rowContext,
+            minHeight: defaultMinListRowHeight,
+            separatorSize: separatorSize,
+            themeVersion: themeStore.themeVersion,
+            colorScheme: colorScheme
+        )
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 // 用 List 替代 ScrollView + LazyVStack：行高是真实测量值、
@@ -176,21 +190,30 @@ struct ConversationTimelineView: View {
                                     .listRowInsets(layout.messageRowInsets)
                                     .listRowBackground(Color.clear)
                             }
-                            ForEach(indexedItems, id: \.item.id) { index, item in
-                                let timestamp = timestampSeparators[item.id]
-                                timelineListRow(
-                                    item,
-                                    insets: layout.timelineRowInsets(at: index, in: timelineItems, hasTimestamp: timestamp != nil),
-                                    provider: rowContext.provider,
-                                    activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
-                                    crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
-                                    skills: rowContext.skills,
-                                    timestampSeparator: timestamp,
-                                    repeatsTimestamp: ConversationTimestampSeparatorPolicy.repeatsCaption(
-                                        at: index, in: timelineItems, hasSeparator: timestamp != nil, calendar: calendar
-                                    ),
-                                    tokens: tokens
+                            // 用已发布快照的 ID 做列表标识与滚动目标，正文更新由快照版本驱动。
+                            ForEach(indexedItems, id: \.id) { index, id in
+                                let timestamp = timestampSeparators[id]
+                                let insets = layout.timelineRowInsets(
+                                    at: index, in: timelineItems, hasTimestamp: timestamp != nil
                                 )
+                                ConversationTimelineRowContent(item: timelineItems[index], input: rowInput) {
+                                    timelineListRow(
+                                        timelineItems[index],
+                                        insets: insets,
+                                        provider: rowContext.provider,
+                                        activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
+                                        crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
+                                        skills: rowContext.skills,
+                                        timestampSeparator: timestamp,
+                                        repeatsTimestamp: ConversationTimestampSeparatorPolicy.repeatsCaption(
+                                            at: index, in: timelineItems, hasSeparator: timestamp != nil, calendar: calendar
+                                        ),
+                                        tokens: tokens
+                                    )
+                                }
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(insets)
+                                .listRowBackground(Color.clear)
                             }
                             if let tailStatus {
                                 // 独立于 timelineItems 的尾部行：不参与条目 ID、历史锚点与分组投影，
@@ -350,6 +373,9 @@ struct ConversationTimelineView: View {
         repeatsTimestamp: Bool,
         tokens: ThemeTokens
     ) -> some View {
+#if DEBUG
+        let _ = Self.testingRowObserver?(item.id, scrollController)
+#endif
         Group {
             if let timestampSeparator {
                 VStack(spacing: ConversationMetrics.turnSpacing / 2) {
@@ -388,11 +414,6 @@ struct ConversationTimelineView: View {
             bindView: anchorViewBinder()
         ))
         .frame(minHeight: item.isActivityStep ? 0 : systemMinimumRowContentHeight(insets: insets))
-        .id(item.id)
-        // List 行属性必须位于自定义 modifier 外层，否则 SwiftUI 会恢复默认分隔线和 inset。
-        .listRowSeparator(.hidden)
-        .listRowInsets(insets)
-        .listRowBackground(Color.clear)
     }
 
     /// List 的系统最小行高包含行 inset，随系统版本和字号变化；这里读的是 List 外层的原值。
@@ -900,6 +921,45 @@ struct ConversationTimelineView: View {
         }
     }
 
+}
+
+private struct ConversationTimelineRowInput: Equatable {
+    let list: ConversationTimelineListIdentity
+    let revision: Int
+    let layout: ConversationLayout
+    let context: ConversationTimelineFrozenRowContext
+    let minHeight: CGFloat
+    let separatorSize: CGFloat
+    let themeVersion: Int
+    let colorScheme: ColorScheme
+}
+
+private struct ConversationTimelineRowContent<Row: View>: View {
+    let item: ConversationTimelineItem
+    let input: ConversationTimelineRowInput
+    let makeRow: () -> Row
+
+    var body: some View {
+        // 只有普通消息的输入完全来自已发布快照和行上下文。进度、问答和操作卡
+        // 还读取实时权限、展开状态等，不能以快照未变化为由跳过更新。
+        if case .message(let message) = item, message.activityPayload == nil {
+            MessageContent(id: message.id, input: input, makeRow: makeRow).equatable()
+        } else {
+            makeRow()
+        }
+    }
+
+    private struct MessageContent: View, Equatable {
+        let id: UUID
+        let input: ConversationTimelineRowInput
+        let makeRow: () -> Row
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id && lhs.input == rhs.input
+        }
+
+        var body: some View { makeRow() }
+    }
 }
 
 private struct ConversationTimelineListIdentity: Hashable {

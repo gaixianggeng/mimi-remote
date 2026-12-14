@@ -503,6 +503,15 @@ extension ConversationDataFlowTests {
     }
 
     func testHistoricalPrependKeepsCurrentViewportPosition() async throws {
+        // List 的预取行数随布局时机变化。增加 100 条离屏历史后，构建量也应小于原来的一页。
+        let pageSize = 48
+        for count in [pageSize, pageSize + 100] {
+            let evaluated = try await checkHistoricalPrepend(initialCount: count)
+            XCTAssertLessThan(evaluated, pageSize, "工作区变化不应提前构建整页历史的行视图")
+        }
+    }
+
+    private func checkHistoricalPrepend(initialCount: Int) async throws -> Int {
         let sessionID = "history-viewport-prepend"
         let appStore = makeIsolatedAppStore()
         let project = makeProject(id: "history-viewport-project")
@@ -532,7 +541,7 @@ extension ConversationDataFlowTests {
         client.resolveHistoryRequest(
             at: 0,
             with: HistoryMessagesPage(
-                messages: historyViewportMessages(range: 20..<68),
+                messages: historyViewportMessages(range: 20..<(20 + initialCount)),
                 previousCursor: "history-viewport-older",
                 hasMoreBefore: true
             )
@@ -549,6 +558,13 @@ extension ConversationDataFlowTests {
             .environmentObject(themeStore)
             .environment(\.colorScheme, .light)
         let host = UIHostingController(rootView: view)
+        var projectedRows = Set<String>()
+        weak var observedController: ConversationTimelineScrollController?
+        ConversationTimelineView.testingRowObserver = { id, controller in
+            projectedRows.insert(id)
+            observedController = controller
+        }
+        defer { ConversationTimelineView.testingRowObserver = nil }
         let markerViews = NSMapTable<NSUUID, UIView>.strongToWeakObjects()
         var selectedAnchor: (id: UUID, frame: CGRect)?
         ConversationTimelineViewport.testingViewObserver = { messageID, view in
@@ -579,6 +595,14 @@ extension ConversationDataFlowTests {
             minimumOffsetY,
             scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
         )
+        projectedRows.removeAll()
+        sessionStore.objectWillChange.send()
+        for _ in 0..<5 {
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        let evaluatedCount = projectedRows.count
+        print("history rows evaluated for unrelated store update: \(evaluatedCount) of \(initialCount)")
         let historicalOffsetY = minimumOffsetY + (maximumOffsetY - minimumOffsetY) * 0.45
         // 生产路径由拖动手势解除尾部跟随锁。测试直接操作 UIScrollView 时也要发送
         // 对应 delegate 生命周期，否则 SwiftUI 会把这次位移当成仍需贴尾的布局变化。
@@ -650,6 +674,28 @@ extension ConversationDataFlowTests {
             accuracy: 6,
             "prepend 后同一条原始消息在屏幕上的 minY 必须保持不变"
         )
+
+        // 使用真实的 ScrollViewProxy 定位前插的离屏行，防止移除重复 .id 后锚点失效。
+        let target = try XCTUnwrap(conversationStore.messages(for: sessionID).dropFirst(2).first)
+        let controller = try XCTUnwrap(observedController)
+        controller.revealItem(ConversationTimelineItem.message(target).id)
+        for _ in 0..<24 {
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        let targetView = try XCTUnwrap(markerViews.object(forKey: target.id as NSUUID))
+        XCTAssertTrue(targetView.isDescendant(of: scrollView))
+        XCTAssertTrue(targetView.convert(targetView.bounds, to: window).intersects(window.bounds))
+
+        projectedRows.removeAll()
+        themeStore.setFontScale(1.25)
+        let targetID = ConversationTimelineItem.message(target).id
+        for _ in 0..<24 where !projectedRows.contains(targetID) {
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        XCTAssertTrue(projectedRows.contains(targetID), "真实字号变化必须重新生成当前消息行")
+        return evaluatedCount
     }
 
     private func historyViewportMessages(range: Range<Int>) -> [CodexHistoryMessage] {
