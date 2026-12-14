@@ -335,7 +335,7 @@ struct ConversationMessageContent: View {
             .frame(maxWidth: .infinity, alignment: .trailing)
         } else {
             ForEach(Array(sources.enumerated()), id: \.offset) { index, source in
-                // 单图按图片实际渲染尺寸收缩媒体卡，并继续保持用户消息的右侧语义。
+                // 单图沿用统一缩略图画布，保持用户消息右对齐。
                 ConversationImagePreview(
                     source: source,
                     title: nil,

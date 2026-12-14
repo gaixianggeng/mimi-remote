@@ -814,7 +814,9 @@ struct ConversationTimelineView: View {
             "conversation_timeline_projection",
             metadata: "mode=\(measuredProjectionMode) projected=\(measuredMessageCount) rows=\(snapshot.rows.count)"
         )
-        guard scrollController.prepare(snapshot) else { return }
+        guard scrollController.prepare(
+            snapshot, canvas: UIColor(themeStore.tokens(for: colorScheme).conversationCanvasBackground)
+        ) else { return }
         if presentedSnapshot.scope != snapshot.scope {
             expandedActivityIDs.removeAll()
             expandedProcessMessageIDs.removeAll()

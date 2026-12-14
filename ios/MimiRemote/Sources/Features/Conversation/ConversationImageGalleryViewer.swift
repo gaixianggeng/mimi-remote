@@ -565,7 +565,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                 ) ?? DataURLImageDecoder.cachedImage(
                     cacheKey: item.source.id,
                     profileID: profileID,
-                    maxPixelSize: 1_600
+                    maxPixelSize: ConversationImagePreview.thumbnailPixels
                 )
             case .remoteURL:
                 cachedImage = RemoteURLImageLoader.cachedImage(
@@ -575,7 +575,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                 ) ?? RemoteURLImageLoader.cachedImage(
                     cacheKey: item.source.id,
                     profileID: profileID,
-                    maxPixelSize: 1_600
+                    maxPixelSize: ConversationImagePreview.thumbnailPixels
                 )
             case .localPath, .historyMedia, .unsupported:
                 // 文件必须先获得本次授权，缩略图和旧副本都不能作为首帧或分享内容。

@@ -596,6 +596,53 @@ extension ConversationDataFlowTests {
         }
     }
 
+    func testSelectedListRecoveryWithRealFourteenSecondDelay() async throws {
+        // 使用生产计时器，两个隔离存储同时等候。只替换传输，不快进时间或触碰共享网关。
+        let runs = [true, false].map { startsEmpty in
+            Task { @MainActor in
+                let project = makeProject(id: startsEmpty ? "empty" : "cached")
+                let old = makeSession(id: "old", projectID: project.id, title: "old", status: "history", source: "codex")
+                let new = makeSession(id: "new", projectID: project.id, title: "new", status: "history", source: "codex")
+                let client = SequencedSessionListClient(projects: [project], results: [
+                    .failure(sessionListPolicyError(retryAfterMs: 14_000)),
+                    .success(SessionsPage(sessions: [new]))
+                ])
+                let store = SessionStore(
+                    appStore: self.makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore(),
+                    clientFactory: { client }, webSocketFactory: { MockWebSocketClient() }
+                )
+                store.projects = [project]
+                store.selectedProjectID = project.id
+                if !startsEmpty { store.sessions = [old] }
+                await store.refreshSelectedProjectSessions(showLoading: startsEmpty)
+                let recovery = try XCTUnwrap(store.sessionListRecovery)
+                defer { recovery.task.cancel() }
+                let message = L10n.plural("ui.session_list_retry_seconds_count", count: 14)
+                XCTAssertEqual(store.statusMessage, message)
+                XCTAssertEqual(store.errorMessage, startsEmpty ? message : nil)
+                let start = try XCTUnwrap(client.pageCallTimes.first)
+                try await Task.sleep(for: .seconds(7))
+                await store.refreshSelectedProjectSessions(showLoading: false)
+                XCTAssertEqual(client.sessionsPageCallCount, 1)
+                XCTAssertEqual(store.filteredSessions.map(\.id), startsEmpty ? [] : [old.id])
+                XCTAssertEqual(store.sessionListRecovery?.id, recovery.id)
+                while store.sessionListRecovery != nil && ContinuousClock.now < start + .seconds(22) {
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                XCTAssertNil(store.sessionListRecovery)
+                let end = try XCTUnwrap(client.pageCallTimes.dropFirst().first)
+                XCTAssertEqual(client.sessionsPageCallCount, 2)
+                XCTAssertGreaterThanOrEqual(start.duration(to: end), .seconds(14))
+                XCTAssertLessThan(start.duration(to: end), .seconds(22))
+                XCTAssertTrue(store.filteredSessions.contains { $0.id == new.id })
+                XCTAssertNil(store.errorMessage)
+                XCTAssertNil(store.statusMessage)
+                XCTAssertNil(store.operationFeedback)
+            }
+        }
+        for run in runs { try await run.value }
+    }
+
     func testCooldownWaiterRejoinsRequestStartedDuringSleep() async throws {
         let project = makeProject(id: "rejoin")
         let client = BlockingSessionListRefreshClient(projects: [project], page: SessionsPage(sessions: []), blockOnCall: 1)

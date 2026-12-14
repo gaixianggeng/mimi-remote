@@ -146,7 +146,7 @@ final class ConversationTimelineScrollController {
 
     /// 必须在新 rows 交给 List 之前调用，旧可见消息仍可用于建立本次更新的阅读锚点。
     @discardableResult
-    func prepare(_ snapshot: ConversationTimelineSnapshot) -> Bool {
+    func prepare(_ snapshot: ConversationTimelineSnapshot, canvas: @autoclosure () -> UIColor = .systemBackground) -> Bool {
         guard let nextScope = snapshot.scope else { return false }
         if !isActive || scope != nextScope {
             reset(for: nextScope)
@@ -218,6 +218,17 @@ final class ConversationTimelineScrollController {
                 pending = .anchor
             } else {
                 captureAnchor(restoringRows: isHistoryAnchor ? snapshot.rows : nil)
+            }
+            // 摘要先插入，后续历史条目还会多次补齐，甚至只替换原来的占位行。
+            // 忽略用户主动展开和普通实时进度刷新，避免把过渡带进流式输出。
+            if snapshot.changes.containsHistoryChange,
+               !snapshot.changes.contains(.presentation),
+               structureChanged || !snapshot.changes.contains(.live),
+               let anchor, anchorFallbackItemID != nil {
+                // 原行短暂离屏时，定位命令不能排在媒体的延时任务之后。
+                pendingWork?.cancel()
+                pendingWork = nil
+                viewport.beginHistoryTransition(for: anchor, canvas: canvas())
             }
         }
         return true

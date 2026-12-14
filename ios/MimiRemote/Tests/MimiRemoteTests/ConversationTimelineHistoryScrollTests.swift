@@ -297,7 +297,7 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(becameReadableDuringStreaming, "不能等流式回复结束才显示首屏")
     }
 
-    func testImagePresentationWaitsForScrollingAndReentryUsesCachedHeight() async throws {
+    func testThumbnailFrameSurvivesDecodingDuringScrollAndCachedReentry() async throws {
         DataURLImageDecoder.removeAllCachedImagesForTesting()
         let appStore = makeIsolatedAppStore()
         let sessionStore = SessionStore(appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore())
@@ -316,25 +316,25 @@ extension ConversationDataFlowTests {
         defer { window.isHidden = true }
         host.view.layoutIfNeeded()
         let deadline = Date().addingTimeInterval(3)
-        while DataURLImageDecoder.cachedImage(cacheKey: source.id, profileID: sessionStore.mediaProfileScope, maxPixelSize: 1_600) == nil,
+        while DataURLImageDecoder.cachedImage(cacheKey: source.id, profileID: sessionStore.mediaProfileScope, maxPixelSize: ConversationImagePreview.thumbnailPixels) == nil,
               Date() < deadline {
             try await Task.sleep(for: .milliseconds(16))
         }
-        XCTAssertNotNil(DataURLImageDecoder.cachedImage(cacheKey: source.id, profileID: sessionStore.mediaProfileScope, maxPixelSize: 1_600))
+        XCTAssertNotNil(DataURLImageDecoder.cachedImage(cacheKey: source.id, profileID: sessionStore.mediaProfileScope, maxPixelSize: ConversationImagePreview.thumbnailPixels))
         for _ in 0..<4 {
             host.view.layoutIfNeeded()
             try await Task.sleep(for: .milliseconds(16))
         }
-        XCTAssertEqual(state.height, 120, accuracy: 1, "解码结束不能改变手势中的行高")
+        XCTAssertEqual(state.height, 208, accuracy: 1, "解码结束不能改变手势中的行高")
         XCTAssertEqual(state.layoutChanges, 0)
 
         state.scrolling = false
-        for _ in 0..<12 where state.height < 280 {
+        for _ in 0..<8 {
             host.view.layoutIfNeeded()
             try await Task.sleep(for: .milliseconds(16))
         }
-        XCTAssertEqual(state.height, 288, accuracy: 1)
-        XCTAssertEqual(state.layoutChanges, 1, "只在真正改变高度前请求保位")
+        XCTAssertEqual(state.height, 208, accuracy: 1)
+        XCTAssertEqual(state.layoutChanges, 0, "等高缩略图不触发滚动补偿")
 
         let reentry = ScrollMediaTestState()
         let secondHost = UIHostingController(rootView: ScrollMediaTestView(state: reentry, source: source, sessionStore: sessionStore))
@@ -343,21 +343,24 @@ extension ConversationDataFlowTests {
             secondHost.view.layoutIfNeeded()
             try await Task.sleep(for: .milliseconds(16))
         }
-        XCTAssertEqual(reentry.height, 288, accuracy: 1, "缓存图片重新出现时不能退回加载占位")
+        XCTAssertEqual(reentry.height, 208, accuracy: 1, "缓存图片重新出现时不能退回加载占位")
         XCTAssertEqual(reentry.layoutChanges, 0)
     }
 
-    func testFileImageReentrySharesLayoutOnlyWithinTheSameProfileAndWidth() {
-        let cache = ConversationImageLayoutCache()
-        func key(_ profile: String, _ width: CGFloat) -> ConversationImageLayoutCache.Key {
-            .init(media: .init(profileID: profile, resourceID: "thumbnail"),
-                  maximumHeight: 280, maximumWidth: width, fillsWidth: false)
+    func testThumbnailPlaceholderAndErrorHaveIdenticalBoundsAcrossLayouts() {
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        for (width, height, grid) in [(CGFloat(302), CGFloat(208), false), (600, 208, false), (144, 148, true)] {
+            for source in [ConversationImageSource.localPath("image.png"), .historyMedia(id: "image"),
+                           .remoteURL(URL(string: "https://example.com/test.png")!), .unsupported("invalid")] {
+                let card = ConversationImagePreview(
+                    source: source, title: nil, style: .make(role: .assistant, colorScheme: .light),
+                    maxHeight: height, showsCaption: false, fillsAvailableWidth: grid
+                ).environmentObject(store)
+                let size = UIHostingController(rootView: card).sizeThatFits(in: CGSize(width: width, height: 450))
+                XCTAssertEqual(size.width, min(width, 360), accuracy: 1)
+                XCTAssertEqual(size.height, height, accuracy: 1)
+            }
         }
-        let size = CGSize(width: 210, height: 288)
-        cache.record(size, for: key("one", 310))
-        XCTAssertEqual(cache.size(for: key("one", 310)), size)
-        XCTAssertNil(cache.size(for: key("two", 310)))
-        XCTAssertNil(cache.size(for: key("one", 470)))
     }
 
     func testMediaAnchorTracksParagraphInsideLongRowAndHonorsNativeCorrection() throws {

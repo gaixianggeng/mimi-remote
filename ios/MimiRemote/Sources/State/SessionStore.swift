@@ -560,8 +560,6 @@ final class SessionStore: ObservableObject {
     var isDrainingDeferredEventReducerOutputs = false
     var sortedAllSessions: [AgentSession] = []
     var sortedSessionsByProjectID: [String: [AgentSession]] = [:]
-    var previewSessionsByProjectID: [String: [AgentSession]] = [:]
-    var hiddenSessionCountByProjectID: [String: Int] = [:]
     @Published var sessionVisibleLimitByProjectID: [String: Int] = [:]
     var sessionListSnapshotsByProjectID: [String: ProjectSessionListSnapshot] = [:]
     var sessionPageCursorByProjectID: [String: String] = [:]

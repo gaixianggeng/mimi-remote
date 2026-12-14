@@ -3114,13 +3114,15 @@ extension SessionStore {
         guard let index = sessionIndexByID[id] else {
             return
         }
-        var next = sessions
-        let oldValue = next[index]
-        mutate(&next[index])
-        guard next[index] != oldValue else {
+        // 先在单条会话上合并。对数组元素取 inout 会在判等前复制整个共享数组。
+        var snapshot = sessions
+        var updated = snapshot[index]
+        mutate(&updated)
+        guard updated != snapshot[index] else {
             return
         }
-        sessions = next
+        snapshot[index] = updated
+        sessions = snapshot
     }
 
     func applyThreadGoal(

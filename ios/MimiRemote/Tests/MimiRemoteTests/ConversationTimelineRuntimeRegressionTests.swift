@@ -403,6 +403,11 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
                     break
                 }
             }
+            if selectedAnchor != nil {
+                let transition = scrollView.superview?.subviews.first { $0 is HistoryViewportTransition }
+                XCTAssertNotNil(transition, "重新挂载前不能显示与原文无关的历史页")
+                XCTAssertEqual(transition?.isUserInteractionEnabled, false)
+            }
             try await Task.sleep(for: .milliseconds(16))
         } while Date() < deadline
 
@@ -475,6 +480,8 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
             )
             try await Task.sleep(for: .milliseconds(16))
         }
+        XCTAssertFalse(scrollView.superview?.subviews.contains { $0 is HistoryViewportTransition } == true)
+
         var anchorItemCountByInput: [Int: Int] = [:]
         for record in commandRecorder.records where record.scope.sessionID == fixture.primarySessionID {
             if case .anchorItem = record.target {

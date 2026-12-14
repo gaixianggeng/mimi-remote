@@ -1683,7 +1683,8 @@ final class BlockingSessionListRefreshClient: SessionStoreAPIClient {
 final class SequencedSessionListClient: SessionStoreAPIClient {
     private let projectsResult: [AgentProject]
     private let results: [Result<SessionsPage, Error>]
-    private(set) var sessionsPageCallCount = 0
+    private(set) var pageCallTimes: [ContinuousClock.Instant] = []
+    var sessionsPageCallCount: Int { pageCallTimes.count }
 
     init(projects: [AgentProject], results: [Result<SessionsPage, Error>]) {
         self.projectsResult = projects
@@ -1700,7 +1701,7 @@ final class SequencedSessionListClient: SessionStoreAPIClient {
 
     func sessionsPage(projectID: String?, cursor: String?, limit: Int?) async throws -> SessionsPage {
         let index = min(sessionsPageCallCount, max(0, results.count - 1))
-        sessionsPageCallCount += 1
+        pageCallTimes.append(ContinuousClock.now)
         guard !results.isEmpty else {
             return SessionsPage(sessions: [])
         }

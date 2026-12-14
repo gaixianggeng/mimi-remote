@@ -7,6 +7,7 @@ private struct WorkspaceOpenAllSessionsKey: EnvironmentKey {
 extension EnvironmentValues {
     /// 紧凑导航没有侧栏，首帧可直接借用工作台已知的容器宽度。
     @Entry var compactWorkspaceWidth: CGFloat? = nil
+    @Entry var workspaceSessionRowsCovered = false
 
     var workspaceOpenAllSessions: (() -> Void)? {
         get { self[WorkspaceOpenAllSessionsKey.self] }
@@ -298,6 +299,7 @@ struct WorkspaceDetailView<StatusLine: View>: View {
     @Environment(\.compactWorkspaceWidth) private var compactWorkspaceWidth
     @Environment(\.workspaceSessionFabInsets) private var fabInsets
     @Environment(\.workbenchHasBottomTabBar) private var hasBottomTabBar
+    @Environment(\.workspaceSessionRowsCovered) private var workspaceSessionRowsCovered
     @Environment(\.workspaceOpenAllSessions) private var openAllSessions
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
@@ -357,7 +359,15 @@ struct WorkspaceDetailView<StatusLine: View>: View {
 
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
-                recentSessionsSection(rowDensity: rowDensity, tokens: tokens)
+                // 详情覆盖时保留滚动容器与上次呈现。返回时用最新的分组、未读和分页状态重建。
+                SessionListRenderBoundary(
+                    store: sessionStore,
+                    scope: sessionStore.appStore.activeHostScope,
+                    covered: workspaceSessionRowsCovered
+                ) {
+                    recentSessionsSection(rowDensity: rowDensity, tokens: tokens)
+                }
+                .equatable()
             }
             .padding(
                 .horizontal,

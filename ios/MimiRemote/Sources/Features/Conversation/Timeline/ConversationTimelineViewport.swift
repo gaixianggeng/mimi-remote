@@ -21,6 +21,8 @@ final class ConversationTimelineViewport {
         let minY: CGFloat
     }
 
+    private weak var historyTransition: HistoryViewportTransition?
+
     // 段落已保位后，若原生文本被回收，不能再用展开前的行顶把整段拉回。
     private var compensatedRow: (id: UUID, minY: CGFloat)?
 
@@ -251,7 +253,46 @@ final class ConversationTimelineViewport {
         return min(max(minimumOffsetY, maximumOffsetY), max(minimumOffsetY, corrected))
     }
 
+    /// 仅在历史插入或补齐时短暂保留原正文的合成画面。List 继续布局、挂载和响应触摸，
+    /// 不依赖估算高度，也不让“旧行已回收、代理还未找回”的中间页出现在屏幕上。
+    func beginHistoryTransition(for anchor: Anchor, canvas: UIColor) {
+        guard let list = scrollView as? UICollectionView, list.window != nil, !isUserScrolling,
+              let parent = list.superview, !list.bounds.isEmpty, list.numberOfSections > 0 else { return }
+        let oldCount = list.numberOfItems(inSection: 0)
+        let oldHeight = list.contentSize.height
+        let started = CACurrentMediaTime()
+        let transition: HistoryViewportTransition
+        if let historyTransition {
+            transition = historyTransition
+        } else {
+            guard let content = list.snapshotView(afterScreenUpdates: false) else { return }
+            transition = HistoryViewportTransition(frame: list.convert(list.bounds, to: parent))
+            transition.backgroundColor = canvas
+            transition.isUserInteractionEnabled = false
+            transition.accessibilityElementsHidden = true
+            content.frame = transition.bounds
+            transition.addSubview(content)
+            parent.insertSubview(transition, aboveSubview: list)
+            historyTransition = transition
+        }
+        transition.waitForLayout { [weak self, weak list, weak transition] in
+            guard let self, let list, let transition, let parent = transition.superview,
+                  list === self.scrollView, list.superview === parent, list.window != nil,
+                  transition.frame == list.convert(list.bounds, to: parent),
+                  !self.isUserScrolling else { return .cancel }
+            // 同行数的历史替换可能只改变高度。不要把旧布局的零偏差当成新布局已就绪。
+            guard list.numberOfSections > 0,
+                  list.numberOfItems(inSection: 0) != oldCount || list.contentSize.height != oldHeight
+                    || CACurrentMediaTime() - started >= 0.06,
+                  let target = self.correctedOffset(for: anchor),
+                  abs(target - list.contentOffset.y) < 1 else { return .waiting }
+            return .settled
+        }
+    }
+
     func releaseAnchor() {
+        historyTransition?.finish()
+        historyTransition = nil
         compensatedRow = nil
         for id in retainedIDs where !visibleIDs.contains(id) {
             frames.removeValue(forKey: id)
@@ -262,6 +303,8 @@ final class ConversationTimelineViewport {
     }
 
     func reset() {
+        historyTransition?.finish()
+        historyTransition = nil
         compensatedRow = nil
         scrollView = nil
         frames.removeAll()
@@ -286,6 +329,47 @@ final class ConversationTimelineViewport {
         }
         // List 回收行后不能用上一屏的异步 frame 冒充实际位置，否则不会按行 ID 找回原文。
         return scrollView is UICollectionView ? nil : frames[id]
+    }
+}
+
+/// 下一次触摸或会话切换立即结束，连续两帧稳定即可交还显示。
+@MainActor
+final class HistoryViewportTransition: UIView {
+    enum State { case waiting, settled, cancel }
+    private var check: (() -> State)?
+    private var link: CADisplayLink?
+    private var stableFrames = 0
+    private var deadline: CFTimeInterval = 0
+
+    func waitForLayout(_ check: @escaping () -> State) {
+        self.check = check
+        stableFrames = 0
+        guard link == nil else { return }
+        deadline = CACurrentMediaTime() + 0.25
+        let link = CADisplayLink(target: self, selector: #selector(checkFrame))
+        self.link = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    @objc private func checkFrame() {
+        guard window != nil, CACurrentMediaTime() < deadline, let check else {
+            finish()
+            return
+        }
+        switch check() {
+        case .waiting: stableFrames = 0
+        case .cancel: finish()
+        case .settled:
+            stableFrames += 1
+            if stableFrames == 2 { finish() }
+        }
+    }
+
+    func finish() {
+        link?.invalidate()
+        link = nil
+        check = nil
+        removeFromSuperview()
     }
 }
 

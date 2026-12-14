@@ -3820,26 +3820,7 @@ extension SessionStore {
         }
         sortedSessionsByProjectID = grouped
 
-        var previews: [String: [AgentSession]] = [:]
-        var hiddenCounts: [String: Int] = [:]
-        previews.reserveCapacity(grouped.count)
-        hiddenCounts.reserveCapacity(grouped.count)
-        for (projectID, projectSessions) in grouped {
-            let visibleSessions = sessionsIncludingDerivedReadOnlySupplements(
-                base: Self.lifecycleVisibleSessions(
-                    projectSessions,
-                    limit: Self.sessionPreviewLimit
-                ),
-                candidates: projectSessions
-            )
-            let hiddenCount = max(0, projectSessions.count - visibleSessions.count)
-            hiddenCounts[projectID] = hiddenCount
-            // 侧栏每次 body 计算都会读取可见会话。像 Litter 的派生模型一样提前保存预览窗口，
-            // 避免多个项目行在刷新时重复构造 prefix 数组。
-            previews[projectID] = visibleSessions
-        }
-        previewSessionsByProjectID = previews
-        hiddenSessionCountByProjectID = hiddenCounts
+        // 快照会按各项目当前窗口生成预览和隐藏数量，不再额外遍历一遍默认窗口。
         rebuildProjectSessionListSnapshots()
     }
 
@@ -3907,12 +3888,7 @@ extension SessionStore {
         base: [AgentSession],
         candidates: [AgentSession]
     ) -> [AgentSession] {
-        var visibleByID: [SessionID: AgentSession] = [:]
-        visibleByID.reserveCapacity(base.count + Self.derivedReadOnlyHistorySupplementLimit)
-        for session in base {
-            visibleByID[session.id] = session
-        }
-
+        guard !controlledGlobalSessionIDs.isEmpty else { return base }
         let supplements = candidates.lazy
             .filter {
                 !$0.isRunning
@@ -3921,9 +3897,8 @@ extension SessionStore {
             }
             .prefix(Self.derivedReadOnlyHistorySupplementLimit)
         var result = base
-        result.reserveCapacity(base.count + Self.derivedReadOnlyHistorySupplementLimit)
-        for session in supplements where visibleByID[session.id] == nil {
-            visibleByID[session.id] = session
+        // 最多三个候选，保留“先取前三条，再与窗口去重”的顺序。
+        for session in supplements where !result.contains(where: { $0.id == session.id }) {
             result.append(session)
         }
         return result
@@ -4192,7 +4167,9 @@ extension SessionStore {
         historySnapshotSeqBySessionID = historySnapshotSeqBySessionID.filter { validSessionIDs.contains($0.key) }
         historyReplayBoundaryBySessionID = historyReplayBoundaryBySessionID.filter { validSessionIDs.contains($0.key) }
         historyPageRequestTokenBySessionID = historyPageRequestTokenBySessionID.filter { validSessionIDs.contains($0.key) }
-        visibleHistoryLoadingSessionIDs.formIntersection(validSessionIDs)
+        if !visibleHistoryLoadingSessionIDs.isSubset(of: validSessionIDs) {
+            visibleHistoryLoadingSessionIDs.formIntersection(validSessionIDs)
+        }
         let staleHistoryLoadJobIDs = historyLoadJobsBySessionID.keys.filter { !validSessionIDs.contains($0) }
         for sessionID in staleHistoryLoadJobIDs {
             historyLoadJobsBySessionID[sessionID]?.task.cancel()
@@ -4212,7 +4189,9 @@ extension SessionStore {
             historyFirstPageInFlightByKey.removeValue(forKey: key)
         }
         historyFirstPageCacheByKey = historyFirstPageCacheByKey.filter { validSessionIDs.contains($0.key.sessionID) }
-        historySavingsNoticesBySessionID = historySavingsNoticesBySessionID.filter { validSessionIDs.contains($0.key) }
+        if historySavingsNoticesBySessionID.keys.contains(where: { !validSessionIDs.contains($0) }) {
+            historySavingsNoticesBySessionID = historySavingsNoticesBySessionID.filter { validSessionIDs.contains($0.key) }
+        }
         listProjectionBySessionID = listProjectionBySessionID.filter { validSessionIDs.contains($0.key) }
         recentActivityProjectionBySessionID = recentActivityProjectionBySessionID.filter { validSessionIDs.contains($0.key) }
         initialHistoryLoadingSessionIDs.formIntersection(validSessionIDs)

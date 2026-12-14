@@ -454,6 +454,11 @@ enum ConversationImageSource: Hashable, Identifiable {
 }
 
 struct ConversationImagePreview: View {
+    // 画廊单独加载大图。列表只解码一份适合 3x 屏幕的缩略图。
+    static let thumbnailPixels = 1_080
+    static let thumbnailHeight: CGFloat = 208
+    static let thumbnailWidth: CGFloat = 360
+
     @EnvironmentObject private var sessionStore: SessionStore
 
     let source: ConversationImageSource
@@ -520,35 +525,9 @@ struct ConversationImagePreview: View {
     }
 }
 
-// 文件预览每次仍需重新核权。仅记住已展示过的卡片尺寸，避免滑回时又从 120pt 开始布局。
-@MainActor
-final class ConversationImageLayoutCache {
-    static let shared = ConversationImageLayoutCache()
-
-    struct Key: Hashable {
-        let media: MediaRequestIdentity
-        let maximumHeight: CGFloat
-        let maximumWidth: CGFloat?
-        let fillsWidth: Bool
-    }
-
-    private var sizes: [Key: CGSize] = [:]
-
-    func size(for key: Key) -> CGSize? { sizes[key] }
-
-    func record(_ size: CGSize, for key: Key) {
-        guard size.width > 0, size.height > 0 else { return }
-        if sizes.count >= 128, sizes[key] == nil, let evicted = sizes.keys.first {
-            sizes.removeValue(forKey: evicted)
-        }
-        sizes[key] = size
-    }
-}
-
 private struct ConversationImagePreviewContent: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @Environment(\.conversationTimelineIsScrolling) private var isTimelineScrolling
-    @Environment(\.conversationMediaLayoutWillChange) private var mediaLayoutWillChange
     @Environment(\.conversationDeferredMedia) private var mediaReadyDuringScroll
     @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
     @Environment(\.conversationImageGalleryContext) private var galleryContext
@@ -557,8 +536,6 @@ private struct ConversationImagePreviewContent: View {
     @State private var localFileURL: URL?
     @State private var fallbackGalleryPresentation: ScopedImageGalleryPresentation?
     @State private var isLoadingLocalImage = false
-    @State private var reservedImageSize: CGSize?
-    private let layoutKey: ConversationImageLayoutCache.Key
     @State private var loadError: String?
     @State private var pendingResult: ImageLoadResult?
     @State private var retryGeneration = 0
@@ -609,28 +586,22 @@ private struct ConversationImagePreviewContent: View {
         self.contentSizedMaxWidth = contentSizedMaxWidth
         self.blockPath = blockPath
         self.galleryPresentationOverride = galleryPresentationOverride
-        let key = ConversationImageLayoutCache.Key(
-            media: MediaRequestIdentity(profileID: profileID, resourceID: source.id),
-            maximumHeight: maxHeight, maximumWidth: contentSizedMaxWidth, fillsWidth: fillsAvailableWidth
-        )
-        layoutKey = key
         let cachedImage: UIImage?
         switch source {
         case .dataURL:
             cachedImage = DataURLImageDecoder.cachedImage(
                 cacheKey: source.id,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
         case .remoteURL:
             cachedImage = RemoteURLImageLoader.cachedImage(
                 cacheKey: source.id,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
         case .localPath, .historyMedia:
             cachedImage = nil
-            _reservedImageSize = State(initialValue: ConversationImageLayoutCache.shared.size(for: key))
         case .unsupported:
             cachedImage = nil
         }
@@ -640,8 +611,18 @@ private struct ConversationImagePreviewContent: View {
     }
 
     var body: some View {
+        let card = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let surface = statusStyle ?? style
+        let width = min(ConversationImagePreview.thumbnailWidth, contentSizedMaxWidth ?? .infinity)
+        let height = min(ConversationImagePreview.thumbnailHeight, maxHeight)
         VStack(alignment: .leading, spacing: 6) {
-            content
+            // 只有容器参与行高计算。加载、失败、重试和预览共用同一画布，标题也不随图宽换行。
+            card.fill(surface.tableBackground)
+                .frame(minWidth: 0, maxWidth: fillsAvailableWidth ? .infinity : width)
+                .frame(height: height)
+                .overlay { content }
+                .clipShape(card)
+                .overlay { card.strokeBorder(surface.dividerColor, lineWidth: 1).allowsHitTesting(false) }
             if showsCaption, let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
                 Text(title)
                     .font(style.captionFont)
@@ -711,7 +692,7 @@ private struct ConversationImagePreviewContent: View {
                 Button {
                     openImageGallery()
                 } label: {
-                    imageView(Image(uiImage: image), sourceSize: image.size)
+                    imageView(image)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.text("ui.preview_picture"))
@@ -725,7 +706,7 @@ private struct ConversationImagePreviewContent: View {
                 Button {
                     openImageGallery()
                 } label: {
-                    imageView(Image(uiImage: image), sourceSize: image.size)
+                    imageView(image)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.text("ui.preview_picture"))
@@ -752,7 +733,7 @@ private struct ConversationImagePreviewContent: View {
             if let cached = DataURLImageDecoder.cachedImage(
                 cacheKey: expectedSourceID,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             ) {
                 if embeddedImage == nil { acceptImageResult(ImageLoadResult(image: cached)) }
                 return
@@ -762,7 +743,7 @@ private struct ConversationImagePreviewContent: View {
                 from: value,
                 cacheKey: expectedSourceID,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
             guard !Task.isCancelled,
                   source.id == expectedSourceID,
@@ -779,7 +760,7 @@ private struct ConversationImagePreviewContent: View {
             if let cached = RemoteURLImageLoader.cachedImage(
                 cacheKey: expectedSourceID,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             ) {
                 if embeddedImage == nil { acceptImageResult(ImageLoadResult(image: cached)) }
                 return
@@ -789,7 +770,7 @@ private struct ConversationImagePreviewContent: View {
                 from: url,
                 cacheKey: expectedSourceID,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
             guard !Task.isCancelled,
                   source.id == expectedSourceID,
@@ -817,7 +798,7 @@ private struct ConversationImagePreviewContent: View {
                 Button {
                     openImageGallery()
                 } label: {
-                    imageView(Image(uiImage: localImage), sourceSize: localImage.size)
+                    imageView(localImage)
                 }
                 .buttonStyle(.plain)
                 .disabled(localFileURL == nil)
@@ -846,7 +827,7 @@ private struct ConversationImagePreviewContent: View {
                 Button {
                     openImageGallery()
                 } label: {
-                    imageView(Image(uiImage: localImage), sourceSize: localImage.size)
+                    imageView(localImage)
                 }
                 .buttonStyle(.plain)
                 .disabled(localFileURL == nil)
@@ -865,70 +846,13 @@ private struct ConversationImagePreviewContent: View {
         }
     }
 
-    private func imageView(_ image: Image, sourceSize: CGSize? = nil) -> some View {
-        renderedImage(image, sourceSize: sourceSize)
-            // 单图与多图统一成中性媒体卡：4pt 内边距把图像从描边内缩，
-            // 白底截图不再顶死边框，圆角也能稳稳咬住内容，避免“图与框对不齐”。
+    private func imageView(_ image: UIImage) -> some View {
+        Image(uiImage: image)
+            .resizable()
+            .scaledToFit()
             .padding(4)
-            .background(
-                style.tableBackground,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(style.dividerColor, lineWidth: 1)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-                if filePlaceholderHeight != nil {
-                    ConversationImageLayoutCache.shared.record(size, for: layoutKey)
-                }
-            }
-    }
-
-    @ViewBuilder
-    private func renderedImage(_ image: Image, sourceSize: CGSize?) -> some View {
-        if let fittedSize = contentSizedImageSize(for: sourceSize) {
-            // 单图必须先得到明确的渲染尺寸，再添加背景和描边。只用 scaledToFit 会让
-            // Image 的像素缩小、布局视图却继续占满父容器，最终留下整行灰色空白。
-            image
-                .resizable()
-                .scaledToFit()
-                .frame(width: fittedSize.width, height: fittedSize.height)
-        } else {
-            image
-                .resizable()
-                .scaledToFit()
-                // 普通 Markdown 图片保持原有布局；用户多图消息继续使用统一宽度画布。
-                .frame(
-                    maxWidth: fillsAvailableWidth ? .infinity : nil,
-                    maxHeight: maxHeight,
-                    alignment: fillsAvailableWidth ? .center : contentAlignment
-                )
-        }
-    }
-
-    private func contentSizedImageSize(for sourceSize: CGSize?) -> CGSize? {
-        guard let contentSizedMaxWidth,
-              let sourceSize,
-              sourceSize.width > 0,
-              sourceSize.height > 0
-        else {
-            return nil
-        }
-
-        // 8pt 是媒体卡左右各 4pt 的内边距；小图不放大，避免低清附件被无意义拉伸。
-        let maximumImageWidth = max(1, contentSizedMaxWidth - 8)
-        let scale = min(
-            1,
-            maximumImageWidth / sourceSize.width,
-            maxHeight / sourceSize.height
-        )
-        return CGSize(
-            width: sourceSize.width * scale,
-            height: sourceSize.height * scale
-        )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .contentShape(Rectangle())
     }
 
     private var loadingPlaceholder: some View {
@@ -940,12 +864,6 @@ private struct ConversationImagePreviewContent: View {
                 .font(style.captionFont)
         }
         .foregroundStyle(resolvedStatusStyle.secondaryColor)
-        .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, minHeight: reservedImageSize?.height ?? 120)
-        .background(resolvedStatusStyle.tableBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(resolvedStatusStyle.dividerColor, lineWidth: 1)
-        }
     }
 
     private func fallback(_ title: String, detail: String, actionTitle: String? = nil) -> some View {
@@ -966,24 +884,8 @@ private struct ConversationImagePreviewContent: View {
             }
         }
         .padding(10)
-        .frame(
-            maxWidth: fillsAvailableWidth ? .infinity : nil,
-            minHeight: filePlaceholderHeight,
-            alignment: .leading
-        )
-        .background(resolvedStatusStyle.tableBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(resolvedStatusStyle.dividerColor, lineWidth: 1)
-        }
-    }
-
-    @MainActor
-    private var filePlaceholderHeight: CGFloat? {
-        switch source {
-        case .localPath, .historyMedia: 120
-        default: nil
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
     }
 
     private func loadFileImage() async {
@@ -1023,7 +925,7 @@ private struct ConversationImagePreviewContent: View {
                 fromFileURL: url,
                 cacheKey: url.absoluteString,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
             guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else {
                 return
@@ -1058,17 +960,14 @@ private struct ConversationImagePreviewContent: View {
             mediaReadyDuringScroll()
             return
         }
-        // 图片任务不受 List 投影冻结约束。将高度变化推迟到手势结束，并在改变状态前建锚。
         let previousImage = localImage ?? embeddedImage
         if previousImage == nil, !isLoadingLocalImage, result.image == nil, loadError == result.error {
             pendingResult = nil
             return
         }
-        if previousImage == nil || previousImage?.size != result.image?.size {
-            mediaLayoutWillChange()
-        }
-        // 保位由时间线按正文位置完成，避免 SwiftUI 在同一事务再用估计行高移动视口。
+        // 固定尺寸的预览不会推开正文。不为每张缩略图触发一次滚动补偿或过渡动画。
         var transaction = Transaction()
+        transaction.disablesAnimations = true
         transaction.scrollContentOffsetAdjustmentBehavior = .disabled
         withTransaction(transaction) { presentImage(result) }
     }
