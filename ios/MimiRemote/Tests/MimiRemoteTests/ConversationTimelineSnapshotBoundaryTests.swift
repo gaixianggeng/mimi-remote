@@ -507,11 +507,13 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         var rendered: [UInt64] = []
         func content(_ input: ConversationTimelineSourceSnapshot, active: Bool = true) -> some View {
             let identity: ConversationTimelineSnapshotIdentity = active ? .active(activeInput(input)) : .suspended
-            return Color.clear.modifier(ConversationTimelineInteraction(
-                controller: controller, store: store, input: identity, isPhone: true
-            ) {
-                if !controller.isInteracting { rendered.append(input.revision) }
-            })
+            return Color.clear.background {
+                ConversationTimelineInteraction(
+                    controller: controller, store: store, input: identity, isPhone: true
+                ) {
+                    if !controller.isInteracting { rendered.append(input.revision) }
+                }
+            }
         }
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)

@@ -301,14 +301,16 @@ struct ConversationTimelineView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .modifier(ConversationTimelineInteraction(
-                controller: scrollController,
-                store: sessionStore,
-                input: incomingIdentity,
-                isPhone: phoneKeyboardVisible != nil
-            ) {
-                publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
-            })
+            .background {
+                ConversationTimelineInteraction(
+                    controller: scrollController,
+                    store: sessionStore,
+                    input: incomingIdentity,
+                    isPhone: phoneKeyboardVisible != nil
+                ) {
+                    publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
+                }
+            }
             .onChange(of: timelineListIdentity, initial: true) { _, identity in
                 connectScrollCommands(proxy: proxy, epoch: identity.presentationGeneration)
             }
@@ -421,6 +423,7 @@ struct ConversationTimelineView: View {
                             || (sessionStore.relatedSessionSocketID == scope.sessionID && sessionStore.relatedSessionSocket != nil)),
                     turnID: turnID
                 )
+                .modifier(ConversationProgressScrollState(controller: scrollController))
                 .id(TurnProgressCardIdentity(scope: scope, turn: turnID))
             }
         case .message(let message) where message.activityPayload?.asyncQuestion != nil:
@@ -926,8 +929,17 @@ enum ConversationTimelineSnapshotIdentity: Equatable {
     case active(ConversationTimelinePresentationInput)
 }
 
-/// 滚动起停只更新依赖手势状态的子视图，避免整份 List 再构建行、重新挂载图片任务。
-struct ConversationTimelineInteraction: ViewModifier {
+/// 仅进度卡需要等待停稳再改变行高。避免让所有已显示的缩略图随手势反复挂载。
+private struct ConversationProgressScrollState: ViewModifier {
+    let controller: ConversationTimelineScrollController
+
+    func body(content: Content) -> some View {
+        content.environment(\.conversationTimelineIsScrolling, controller.isInteracting)
+    }
+}
+
+/// 独立观察手势，不把每次减速、停止写入整张 List 的环境。
+struct ConversationTimelineInteraction: View {
     let controller: ConversationTimelineScrollController
     let store: SessionStore
     let input: ConversationTimelineSnapshotIdentity
@@ -937,10 +949,12 @@ struct ConversationTimelineInteraction: ViewModifier {
     @State private var owner = UUID()
     @State private var pendingUpdate = false
 
-    func body(content: Content) -> some View {
+    var body: some View {
         let scrolling = input != .suspended && controller.isInteracting
-        content
-            .environment(\.conversationTimelineIsScrolling, scrolling)
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
             .onChange(of: isPhone && scrolling, initial: true) { _, active in
                 store.setConversationScrollActive(active, owner: owner)
             }
