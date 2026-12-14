@@ -427,6 +427,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         sessionStore.selectedSessionID = sessionID
 
         return ConversationView()
+            .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
             .hidingTopScrollEdgeForSnapshot()
             .environmentObject(sessionStore)
             .environmentObject(conversationStore)

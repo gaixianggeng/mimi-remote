@@ -5,6 +5,42 @@ import XCTest
 
 @MainActor
 final class ConversationTimelineProviderPresentationSnapshotTests: SimplifiedChineseSnapshotTestCase {
+    func testAssistantPortraitThumbnailInDarkConversation() async throws {
+        let dependencies = makeDependencies()
+        let store = dependencies.sessionStore
+        let tokens = dependencies.themeStore.tokens(for: .dark)
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 96, height: 208)).image { context in
+            UIColor.systemIndigo.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 96, height: 208))
+            UIColor.white.setFill()
+            context.fill(CGRect(x: 8, y: 12, width: 80, height: 184))
+        }
+        let data = try XCTUnwrap(image.pngData())
+        let url = "data:image/png;base64,\(data.base64EncodedString())"
+        let source = ConversationImageSource.markdown(url)
+        let decoded = await DataURLImageDecoder.image(
+            from: url, cacheKey: source.id, profileID: store.mediaProfileScope,
+            maxPixelSize: ConversationImagePreview.thumbnailPixels
+        )
+        XCTAssertNotNil(decoded)
+        let preview = VStack(alignment: .leading, spacing: 10) {
+            ConversationImagePreview(
+                source: source, title: "截图",
+                style: .make(role: .assistant, colorScheme: .dark, tokens: tokens)
+            )
+            Text("下方的正文").foregroundStyle(tokens.conversationPrimaryText)
+        }
+        .padding(16)
+        .background(tokens.conversationCanvasBackground)
+        .environmentObject(store)
+        .environment(\.colorScheme, .dark)
+        assertSnapshot(
+            of: preview,
+            as: .image(precision: 0.995, layout: .fixed(width: 392, height: 300),
+                       traits: UITraitCollection(displayScale: 2))
+        )
+    }
+
     func testThreeLayerConversationAcrossLayouts() async throws {
         pinSnapshotTimeZoneToShanghai()
         for (name, width, detailed, scheme) in [

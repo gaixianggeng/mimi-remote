@@ -608,18 +608,14 @@ private struct ConversationImagePreviewContent: View {
     }
 
     var body: some View {
-        let card = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let surface = statusStyle ?? style
         let width = min(ConversationImagePreview.thumbnailWidth, contentSizedMaxWidth ?? .infinity)
         let height = min(ConversationImagePreview.thumbnailHeight, maxHeight)
         VStack(alignment: .leading, spacing: 6) {
-            // 只有容器参与行高计算。加载、失败、重试和预览共用同一画布，标题也不随图宽换行。
-            card.fill(surface.tableBackground)
+            // 透明占位决定行高和图注宽度。图片按比例贴合消息边缘，网格内仍居中。
+            Color.clear
                 .frame(minWidth: 0, maxWidth: fillsAvailableWidth ? .infinity : width)
                 .frame(height: height)
-                .overlay { content }
-                .clipShape(card)
-                .overlay { card.strokeBorder(surface.dividerColor, lineWidth: 1).allowsHitTesting(false) }
+                .overlay(alignment: fillsAvailableWidth ? .center : contentAlignment) { content }
             if showsCaption, let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
                 Text(title)
                     .font(style.captionFont)
@@ -840,11 +836,15 @@ private struct ConversationImagePreviewContent: View {
     }
 
     private func imageView(_ image: UIImage) -> some View {
-        Image(uiImage: image)
+        let card = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let surface = statusStyle ?? style
+        return Image(uiImage: image)
             .resizable()
             .scaledToFit()
-            .padding(4)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(surface.tableBackground)
+            .clipShape(card)
+            .overlay { card.strokeBorder(surface.dividerColor, lineWidth: 1).allowsHitTesting(false) }
+            .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
     }
 
@@ -857,10 +857,13 @@ private struct ConversationImagePreviewContent: View {
                 .font(style.captionFont)
         }
         .foregroundStyle(resolvedStatusStyle.secondaryColor)
+        .padding(10)
+        .background(resolvedStatusStyle.tableBackground, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func fallback(_ title: String, detail: String, actionTitle: String? = nil) -> some View {
         let resolvedStatusStyle = statusStyle ?? style
+        let card = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return VStack(alignment: .leading, spacing: 6) {
             Label(title, systemImage: "photo")
                 .font(style.captionFont.weight(.semibold))
@@ -878,6 +881,9 @@ private struct ConversationImagePreviewContent: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(resolvedStatusStyle.tableBackground)
+        .clipShape(card)
+        .overlay { card.strokeBorder(resolvedStatusStyle.dividerColor, lineWidth: 1).allowsHitTesting(false) }
         .contentShape(Rectangle())
     }
 
