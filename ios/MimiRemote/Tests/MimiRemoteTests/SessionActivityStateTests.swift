@@ -253,7 +253,11 @@ final class SessionActivityStateTests: XCTestCase {
         var running = held
         running.status = SessionStatus.running.rawValue
         running.claudeOwner = busyOwner
+        let syncCount = store.historyReadSyncCountForTesting
         store.applyLiveSessionIndexUpdate(running)
+        XCTAssertEqual(store.historyReadSyncCountForTesting, syncCount + 1)
+        store.applyLiveSessionIndexUpdate(running)
+        XCTAssertEqual(store.historyReadSyncCountForTesting, syncCount + 1, "相同运行快照不能重复全表同步")
         let live = store.sessions.first { $0.id == held.id }
         XCTAssertEqual(live?.activityState, .running(.computer(busyOwner)))
         XCTAssertEqual(live?.canAcceptDirectInput, false)

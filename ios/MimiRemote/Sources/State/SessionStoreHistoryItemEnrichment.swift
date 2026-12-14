@@ -306,15 +306,15 @@ extension SessionStore {
         sessionID: SessionID,
         token: UUID
     ) async -> Bool {
-        guard work.retryCount < 3,
-              let failure = historyPolicyFailure(from: error) else {
-            return false
-        }
+        guard isCurrentHistoryItemEnrichment(sessionID: sessionID, token: token),
+              let failure = historyPolicyFailure(from: error) else { return false }
+        let delay = failure.retryAfterNanoseconds ?? historyPolicyRetryFallbackNanoseconds
+        recordGlobalHistoryCooldown(error, delay: delay)
+        guard work.retryCount < 3 else { return false }
         var continuation = work.continuation
         if failure.reason == "history_response_too_large", continuation.pageLimit > 1 {
             continuation = continuation.withPageLimit(Self.nextHistoryItemPageLimit(below: continuation.pageLimit))
         } else if failure.reason == "history_budget_limited" {
-            let delay = failure.retryAfterNanoseconds ?? historyPolicyRetryFallbackNanoseconds
             try? await Task.sleep(nanoseconds: delay)
             guard !Task.isCancelled else {
                 return false

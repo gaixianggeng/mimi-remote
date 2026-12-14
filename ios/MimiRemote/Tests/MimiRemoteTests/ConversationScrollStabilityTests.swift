@@ -175,6 +175,90 @@ final class ConversationScrollStabilityTests: XCTestCase {
         XCTAssertEqual(rig.commands.count, commandCount)
     }
 
+    func testSubsequentHistoryEnrichmentProtectsSameCountRowsWithoutBlockingLiveUpdates() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.beginLoadingEarlierHistory()
+        let marker = rig.addMarker(id: rig.messages[0].id)
+        rig.publish(changes: .historyPrepend)
+        rig.advance(by: .milliseconds(300))
+        rig.publish(changes: .historyEnrichment)
+        XCTAssertEqual(rig.historyTransitions, 2, "摘要后的条目补齐需要独立保护")
+        marker.frame.origin.y += 60
+        rig.report(offset: 1_200, height: 2_060)
+        rig.drain()
+        XCTAssertEqual(marker.convert(marker.bounds, to: nil).minY, 100, accuracy: 1)
+        rig.publish(changes: [.live, .historyEnrichment])
+        rig.publish(changes: [.presentation, .historyReplacement])
+        XCTAssertEqual(rig.historyTransitions, 2)
+        rig.controller.phaseChanged(.tracking)
+        rig.publish(changes: .historyEnrichment)
+        XCTAssertEqual(rig.historyTransitions, 2)
+    }
+
+    func testPendingMediaCapturesTextBeforeIdleReestimatesRows() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.phaseChanged(.tracking)
+        rig.report(offset: 500)
+        let marker = rig.addMarker(y: 966)
+        rig.controller.mediaReadyDuringScroll()
+        rig.controller.phaseChanged(.decelerating)
+        XCTAssertTrue(rig.commands.isEmpty)
+        rig.controller.phaseChanged(.idle)
+        // 失败卡和占位卡同高，但 List 解冻时先回写了一个临时 offset。
+        rig.report(offset: 184)
+        rig.controller.mediaLayoutWillChange()
+        rig.advance(by: .milliseconds(100))
+        XCTAssertEqual(rig.commands.map(\.target), [.offset(500)])
+        XCTAssertEqual(marker.convert(marker.bounds, to: nil).minY, 466, accuracy: 1)
+    }
+
+    func testMediaUsesSettledLayoutAndCancelsOnNewGesture() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.beginLoadingEarlierHistory()
+        let marker = rig.addMarker()
+        rig.controller.mediaLayoutWillChange()
+        for (index, delta) in [214, -281, 168].enumerated() {
+            marker.frame.origin.y = 1_300 + CGFloat(delta)
+            rig.report(offset: 1_200, height: 2_500 + CGFloat(index))
+            rig.advance(by: .milliseconds(16))
+        }
+        XCTAssertTrue(rig.commands.isEmpty)
+        rig.advance(by: .milliseconds(50))
+        XCTAssertEqual(rig.commands.map(\.target), [.offset(1_368)])
+        rig.controller.mediaLayoutWillChange()
+        marker.frame.origin.y += 150
+        rig.controller.phaseChanged(.tracking)
+        rig.advance(by: .milliseconds(300))
+        XCTAssertEqual(rig.commands.count, 1)
+    }
+
+    func testHistoryBurstAndMediaRetainPositionAcrossCellRecycling() throws {
+        let rig = ScrollRig()
+        let window = try mount(rig.scrollView)
+        defer { window.isHidden = true }
+        rig.controller.beginLoadingEarlierHistory()
+        rig.report(offset: 0)
+        let original = rig.messages[0].id
+        let marker = rig.addMarker(y: 178, id: original)
+        rig.publish(changes: .historyPrepend)
+        marker.removeFromSuperview()
+        _ = rig.addMarker(y: 126)
+        rig.controller.mediaLayoutWillChange()
+        rig.publish(changes: .historyEnrichment)
+        rig.report(offset: 0, height: 6_000)
+        rig.drain()
+        XCTAssertEqual(rig.commands.map(\.target), [.anchorItem(rig.snapshot.rowIDs[0])])
+        _ = rig.addMarker(y: 3_178, id: original)
+        rig.drain()
+        XCTAssertEqual(rig.scrollView.contentOffset.y, 3_000, accuracy: 0.5)
+    }
+
     func testReusedNativeMarkerCannotStandInForAnOldMessage() throws {
         let rig = ScrollRig()
         let window = try mount(rig.scrollView)
@@ -775,6 +859,7 @@ private final class ScrollRig {
     let markerID = UUID()
     var commands: [ConversationTimelineScrollCommand] = []
     private var revision = 0
+    private(set) var historyTransitions = 0
     private(set) var snapshot = ConversationTimelineSnapshot.empty
 
     init(connect shouldConnect: Bool = true, startsEmpty: Bool = false) {
@@ -818,8 +903,13 @@ private final class ScrollRig {
             scope: scope, rows: rows, rowIDs: rows.map(\.id), tail: nil,
             changes: changes, revision: revision
         )
-        controller.prepare(snapshot)
+        controller.prepare(snapshot, canvas: transitionCanvas())
         controller.snapshotWasPublished()
+    }
+
+    private func transitionCanvas() -> UIColor {
+        historyTransitions += 1
+        return .systemBackground
     }
 
     func connect() {

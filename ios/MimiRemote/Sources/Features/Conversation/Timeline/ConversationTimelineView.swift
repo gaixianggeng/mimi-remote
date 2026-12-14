@@ -2,6 +2,9 @@ import SwiftUI
 import UIKit
 
 struct ConversationTimelineView: View {
+#if DEBUG
+    static var testingRowObserver: ((String, ConversationTimelineScrollController) -> Void)?
+#endif
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var conversationStore: ConversationStore
     @EnvironmentObject private var themeStore: ThemeStore
@@ -78,7 +81,8 @@ struct ConversationTimelineView: View {
             isActive: isDetailActive
         )
         let timelineItems = timelineSnapshot.rows
-        let indexedItems = timelineItems.indices.lazy.map { (index: $0, item: timelineItems[$0]) }
+        let rowIDs = timelineSnapshot.rowIDs
+        let indexedItems = rowIDs.indices.lazy.map { (index: $0, id: rowIDs[$0]) }
         let timestampSeparators = timelineSnapshot.timestampSeparators
         let timelineListIdentity = ConversationTimelineListIdentity(
             scope: renderedScope,
@@ -108,7 +112,6 @@ struct ConversationTimelineView: View {
                     scope: scope,
                     revision: source.revision,
                     progress: sessionStore.contextStore.turnProgress.layout(for: scope),
-                    isInteracting: scrollController.isInteracting,
                     provider: timelineProvider,
                     showsDetailedTranscript: showsDetailedTranscript,
                     expandedProcessMessageIDs: expandedProcessMessageIDs,
@@ -155,6 +158,16 @@ struct ConversationTimelineView: View {
             tailStatus = nil
             incomingIdentity = .suspended
         }
+        let rowInput = ConversationTimelineRowInput(
+            list: timelineListIdentity,
+            revision: timelineSnapshot.revision,
+            layout: layout,
+            context: rowContext,
+            minHeight: defaultMinListRowHeight,
+            separatorSize: separatorSize,
+            themeVersion: themeStore.themeVersion,
+            colorScheme: colorScheme
+        )
         return ScrollViewReader { proxy in
             ZStack(alignment: .bottom) {
                 // 用 List 替代 ScrollView + LazyVStack：行高是真实测量值、
@@ -177,21 +190,30 @@ struct ConversationTimelineView: View {
                                     .listRowInsets(layout.messageRowInsets)
                                     .listRowBackground(Color.clear)
                             }
-                            ForEach(indexedItems, id: \.item.id) { index, item in
-                                let timestamp = timestampSeparators[item.id]
-                                timelineListRow(
-                                    item,
-                                    insets: layout.timelineRowInsets(at: index, in: timelineItems, hasTimestamp: timestamp != nil),
-                                    provider: rowContext.provider,
-                                    activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
-                                    crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
-                                    skills: rowContext.skills,
-                                    timestampSeparator: timestamp,
-                                    repeatsTimestamp: ConversationTimestampSeparatorPolicy.repeatsCaption(
-                                        at: index, in: timelineItems, hasSeparator: timestamp != nil, calendar: calendar
-                                    ),
-                                    tokens: tokens
+                            // 用已发布快照的 ID 做列表标识与滚动目标，正文更新由快照版本驱动。
+                            ForEach(indexedItems, id: \.id) { index, id in
+                                let timestamp = timestampSeparators[id]
+                                let insets = layout.timelineRowInsets(
+                                    at: index, in: timelineItems, hasTimestamp: timestamp != nil
                                 )
+                                ConversationTimelineRowContent(item: timelineItems[index], input: rowInput) {
+                                    timelineListRow(
+                                        timelineItems[index],
+                                        insets: insets,
+                                        provider: rowContext.provider,
+                                        activeUserDeliveryMessageID: rowContext.activeUserDeliveryMessageID,
+                                        crossSessionOriginMessageID: rowContext.crossSessionOriginMessageID,
+                                        skills: rowContext.skills,
+                                        timestampSeparator: timestamp,
+                                        repeatsTimestamp: ConversationTimestampSeparatorPolicy.repeatsCaption(
+                                            at: index, in: timelineItems, hasSeparator: timestamp != nil, calendar: calendar
+                                        ),
+                                        tokens: tokens
+                                    )
+                                }
+                                .listRowSeparator(.hidden)
+                                .listRowInsets(insets)
+                                .listRowBackground(Color.clear)
                             }
                             if let tailStatus {
                                 // 独立于 timelineItems 的尾部行：不参与条目 ID、历史锚点与分组投影，
@@ -275,6 +297,7 @@ struct ConversationTimelineView: View {
                     }
                 }
                 .onScrollPhaseChange { _, phase in
+                    guard isPhoneDetailActive else { return }
                     scrollController.phaseChanged(phase, epoch: timelineListIdentity.presentationGeneration)
                 }
 
@@ -301,11 +324,15 @@ struct ConversationTimelineView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .onChange(of: incomingIdentity, initial: true) { _, _ in
-                guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
-                    return
+            .background {
+                ConversationTimelineInteraction(
+                    controller: scrollController,
+                    store: sessionStore,
+                    input: incomingIdentity,
+                    isPhone: phoneKeyboardVisible != nil
+                ) {
+                    publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
                 }
-                publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
             }
             .onChange(of: timelineListIdentity, initial: true) { _, identity in
                 connectScrollCommands(proxy: proxy, epoch: identity.presentationGeneration)
@@ -326,8 +353,8 @@ struct ConversationTimelineView: View {
                 timestampFormattingGeneration &+= 1
             }
             .environment(\.conversationMediaLayoutWillChange, scrollController.mediaLayoutWillChange)
+            .environment(\.conversationDeferredMedia, scrollController.mediaReadyDuringScroll)
             .environment(\.conversationBindAnchorView, anchorViewBinder())
-            .environment(\.conversationTimelineIsScrolling, scrollController.isInteracting)
             .onDisappear {
                 scrollController.invalidate()
             }
@@ -346,6 +373,9 @@ struct ConversationTimelineView: View {
         repeatsTimestamp: Bool,
         tokens: ThemeTokens
     ) -> some View {
+#if DEBUG
+        let _ = Self.testingRowObserver?(item.id, scrollController)
+#endif
         Group {
             if let timestampSeparator {
                 VStack(spacing: ConversationMetrics.turnSpacing / 2) {
@@ -384,11 +414,6 @@ struct ConversationTimelineView: View {
             bindView: anchorViewBinder()
         ))
         .frame(minHeight: item.isActivityStep ? 0 : systemMinimumRowContentHeight(insets: insets))
-        .id(item.id)
-        // List 行属性必须位于自定义 modifier 外层，否则 SwiftUI 会恢复默认分隔线和 inset。
-        .listRowSeparator(.hidden)
-        .listRowInsets(insets)
-        .listRowBackground(Color.clear)
     }
 
     /// List 的系统最小行高包含行 inset，随系统版本和字号变化；这里读的是 List 外层的原值。
@@ -419,6 +444,7 @@ struct ConversationTimelineView: View {
                             || (sessionStore.relatedSessionSocketID == scope.sessionID && sessionStore.relatedSessionSocket != nil)),
                     turnID: turnID
                 )
+                .modifier(ConversationProgressScrollState(controller: scrollController))
                 .id(TurnProgressCardIdentity(scope: scope, turn: turnID))
             }
         case .message(let message) where message.activityPayload?.asyncQuestion != nil:
@@ -813,7 +839,9 @@ struct ConversationTimelineView: View {
             "conversation_timeline_projection",
             metadata: "mode=\(measuredProjectionMode) projected=\(measuredMessageCount) rows=\(snapshot.rows.count)"
         )
-        guard scrollController.prepare(snapshot) else { return }
+        guard scrollController.prepare(
+            snapshot, canvas: UIColor(themeStore.tokens(for: colorScheme).conversationCanvasBackground)
+        ) else { return }
         if presentedSnapshot.scope != snapshot.scope {
             expandedActivityIDs.removeAll()
             expandedProcessMessageIDs.removeAll()
@@ -895,6 +923,45 @@ struct ConversationTimelineView: View {
 
 }
 
+private struct ConversationTimelineRowInput: Equatable {
+    let list: ConversationTimelineListIdentity
+    let revision: Int
+    let layout: ConversationLayout
+    let context: ConversationTimelineFrozenRowContext
+    let minHeight: CGFloat
+    let separatorSize: CGFloat
+    let themeVersion: Int
+    let colorScheme: ColorScheme
+}
+
+private struct ConversationTimelineRowContent<Row: View>: View {
+    let item: ConversationTimelineItem
+    let input: ConversationTimelineRowInput
+    let makeRow: () -> Row
+
+    var body: some View {
+        // 只有普通消息的输入完全来自已发布快照和行上下文。进度、问答和操作卡
+        // 还读取实时权限、展开状态等，不能以快照未变化为由跳过更新。
+        if case .message(let message) = item, message.activityPayload == nil {
+            MessageContent(id: message.id, input: input, makeRow: makeRow).equatable()
+        } else {
+            makeRow()
+        }
+    }
+
+    private struct MessageContent: View, Equatable {
+        let id: UUID
+        let input: ConversationTimelineRowInput
+        let makeRow: () -> Row
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.id == rhs.id && lhs.input == rhs.input
+        }
+
+        var body: some View { makeRow() }
+    }
+}
+
 private struct ConversationTimelineListIdentity: Hashable {
     let scope: ScopedSessionID
     let hasTimelineContent: Bool
@@ -905,7 +972,6 @@ struct ConversationTimelinePresentationInput: Equatable {
     let scope: ScopedSessionID
     let revision: UInt64
     var progress: TurnProgressLayout = .init()
-    let isInteracting: Bool
     let provider: ConversationTimelineProvider
     let showsDetailedTranscript: Bool
     let expandedProcessMessageIDs: Set<UUID>
@@ -921,6 +987,56 @@ struct ConversationTimelinePresentationInput: Equatable {
 enum ConversationTimelineSnapshotIdentity: Equatable {
     case suspended
     case active(ConversationTimelinePresentationInput)
+}
+
+/// 仅进度卡需要等待停稳再改变行高。避免让所有已显示的缩略图随手势反复挂载。
+private struct ConversationProgressScrollState: ViewModifier {
+    let controller: ConversationTimelineScrollController
+
+    func body(content: Content) -> some View {
+        content.environment(\.conversationTimelineIsScrolling, controller.isInteracting)
+    }
+}
+
+/// 独立观察手势，不把每次减速、停止写入整张 List 的环境。
+struct ConversationTimelineInteraction: View {
+    let controller: ConversationTimelineScrollController
+    let store: SessionStore
+    let input: ConversationTimelineSnapshotIdentity
+    let isPhone: Bool
+    let publish: () -> Void
+
+    @State private var owner = UUID()
+    @State private var pendingUpdate = false
+
+    var body: some View {
+        let scrolling = input != .suspended && controller.isInteracting
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: isPhone && scrolling, initial: true) { _, active in
+                store.setConversationScrollActive(active, owner: owner)
+            }
+            .onChange(of: input, initial: true) { _, _ in publishIfActive() }
+            .onChange(of: scrolling) { _, active in
+                if !active && pendingUpdate { publishIfActive() }
+            }
+            .onDisappear {
+                store.setConversationScrollActive(false, owner: owner)
+            }
+    }
+
+    private func publishIfActive() {
+        guard input != .suspended else {
+            pendingUpdate = false
+            controller.endInteractionForHiddenTimeline()
+            return
+        }
+        // 与缓存层在同一时刻读取手势状态。换会话仍能发布首屏，同会话的变化停稳后重放。
+        pendingUpdate = controller.isInteracting
+        publish()
+    }
 }
 
 struct ConversationTimelineFrozenRowContext: Equatable {

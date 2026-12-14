@@ -24,6 +24,28 @@ final class MessageTextSelectionTests: XCTestCase {
         }
     }
 
+    func testRepeatedTextMeasurementReusesOnlyCurrentWidthAndDocument() {
+        let view = MessageTextView()
+        let body = String(repeating: "文字和表格同时进入屏幕。", count: 15)
+        view.apply(content: .provisionalStreamingParagraph(body), style: style)
+        let initial = view.measuredSize(width: 300, fillsWidth: true)
+        for _ in 0..<12 {
+            XCTAssertEqual(view.measuredSize(width: 300, fillsWidth: true), initial)
+        }
+        XCTAssertEqual(view.measurementCountForTesting, 1)
+        let narrow = view.measuredSize(width: 140, fillsWidth: true)
+        XCTAssertGreaterThan(narrow.height, initial.height)
+        view.apply(content: .provisionalStreamingParagraph(body + body), style: style)
+        XCTAssertGreaterThan(view.measuredSize(width: 140, fillsWidth: true).height, narrow.height)
+        view.apply(content: .plain("短"), style: style)
+        XCTAssertLessThan(view.measuredSize(width: 140, fillsWidth: true).height, narrow.height)
+        XCTAssertLessThan(view.measuredSize(width: 140, fillsWidth: false).width, 140)
+        XCTAssertEqual(view.measurementCountForTesting, 5)
+        view.textContainer.size.width = 90
+        _ = view.measuredSize(width: 140, fillsWidth: false)
+        XCTAssertEqual(view.measurementCountForTesting, 6)
+    }
+
     func testRepeatedContentKeepsSelectionAndStyleChangesStillRebuildText() throws {
         let view = MessageTextView()
         let content = MessageTextContent.markdown(MarkdownParser.shared.parse("正文 **重点** 与[链接](https://example.com)。").blocks)

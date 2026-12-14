@@ -300,13 +300,13 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             from: landscapeImage,
             cacheKey: ConversationImageSource.markdown(landscapeImage).id,
             profileID: appStore.notificationRoutingProfileID,
-            maxPixelSize: 1_600
+            maxPixelSize: ConversationImagePreview.thumbnailPixels
         )
         _ = await DataURLImageDecoder.image(
             from: portraitImage,
             cacheKey: ConversationImageSource.markdown(portraitImage).id,
             profileID: appStore.notificationRoutingProfileID,
-            maxPixelSize: 1_600
+            maxPixelSize: ConversationImagePreview.thumbnailPixels
         )
         let history = [
             CodexHistoryMessage(
@@ -454,14 +454,14 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 snapshotImage(size: imageSize, accent: accent),
                 cacheKey: imageSource.id,
                 profileID: appStore.notificationRoutingProfileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
         } else {
             _ = await DataURLImageDecoder.image(
                 from: imageURL,
                 cacheKey: imageSource.id,
                 profileID: appStore.notificationRoutingProfileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
         }
 
@@ -2105,8 +2105,11 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
     }
 
     private func snapshotImage(size: CGSize, accent: UIColor) -> UIImage {
-        UIGraphicsImageRenderer(size: size).image { context in
-            UIColor.systemBackground.setFill()
+        // 用例固定为浅色。图片在挂入 SwiftUI 前绘制，不应继承模拟器当前的深色外观。
+        let light = UITraitCollection(userInterfaceStyle: .light)
+        let accent = accent.resolvedColor(with: light)
+        return UIGraphicsImageRenderer(size: size).image { context in
+            UIColor.systemBackground.resolvedColor(with: light).setFill()
             context.fill(CGRect(origin: .zero, size: size))
             accent.withAlphaComponent(0.16).setFill()
             context.fill(CGRect(x: 12, y: 12, width: size.width - 24, height: size.height - 24))

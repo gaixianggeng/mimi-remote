@@ -581,6 +581,9 @@ extension SessionStore {
             setErrorMessage(nil, sessionID: session.id)
         } catch {
             guard !Task.isCancelled, isCurrentContext() else { return }
+            if let failure = historyPolicyFailure(from: error) {
+                recordGlobalHistoryCooldown(error, delay: failure.retryAfterNanoseconds ?? historyPolicyRetryFallbackNanoseconds)
+            }
             if case HarnessTransportError.continuityLost = error {
                 // 首屏刷新失败也可能已经换了原生读取基线；只重建一次首屏 cursor，
                 // 保留已显示正文，下一次用户翻页再沿新上下文继续，避免递归重试。

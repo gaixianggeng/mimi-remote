@@ -297,7 +297,7 @@ extension ConversationDataFlowTests {
         XCTAssertTrue(becameReadableDuringStreaming, "不能等流式回复结束才显示首屏")
     }
 
-    func testImagePresentationWaitsForScrollingAndReentryUsesCachedHeight() async throws {
+    func testThumbnailFrameSurvivesDecodingDuringScrollAndCachedReentry() async throws {
         DataURLImageDecoder.removeAllCachedImagesForTesting()
         let appStore = makeIsolatedAppStore()
         let sessionStore = SessionStore(appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore())
@@ -307,6 +307,9 @@ extension ConversationDataFlowTests {
         }
         let data = try XCTUnwrap(image.pngData())
         let source = ConversationImageSource.markdown("data:image/png;base64,\(data.base64EncodedString())")
+        let diagnostics = ConversationScrollDiagnostics.shared
+        diagnostics.start()
+        defer { diagnostics.stop() }
         let state = ScrollMediaTestState()
         let host = UIHostingController(rootView: ScrollMediaTestView(state: state, source: source, sessionStore: sessionStore))
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -316,26 +319,30 @@ extension ConversationDataFlowTests {
         defer { window.isHidden = true }
         host.view.layoutIfNeeded()
         let deadline = Date().addingTimeInterval(3)
-        while DataURLImageDecoder.cachedImage(cacheKey: source.id, profileID: sessionStore.mediaProfileScope, maxPixelSize: 1_600) == nil,
+        while DataURLImageDecoder.cachedImage(cacheKey: source.id, profileID: sessionStore.mediaProfileScope, maxPixelSize: ConversationImagePreview.thumbnailPixels) == nil,
               Date() < deadline {
             try await Task.sleep(for: .milliseconds(16))
         }
-        XCTAssertNotNil(DataURLImageDecoder.cachedImage(cacheKey: source.id, profileID: sessionStore.mediaProfileScope, maxPixelSize: 1_600))
+        XCTAssertNotNil(DataURLImageDecoder.cachedImage(cacheKey: source.id, profileID: sessionStore.mediaProfileScope, maxPixelSize: ConversationImagePreview.thumbnailPixels))
         for _ in 0..<4 {
             host.view.layoutIfNeeded()
             try await Task.sleep(for: .milliseconds(16))
         }
-        XCTAssertEqual(state.height, 120, accuracy: 1, "解码结束不能改变手势中的行高")
+        XCTAssertEqual(state.height, 208, accuracy: 1, "解码结束不能改变手势中的行高")
         XCTAssertEqual(state.layoutChanges, 0)
 
+        XCTAssertEqual(diagnostics.export().components(separatedBy: " media_present ").count - 1, 1,
+                       "等高预览应在滚动中就绪即显示，不能等松手才集中换图")
         state.scrolling = false
-        for _ in 0..<12 where state.height < 280 {
+        for _ in 0..<8 {
             host.view.layoutIfNeeded()
             try await Task.sleep(for: .milliseconds(16))
         }
-        XCTAssertEqual(state.height, 288, accuracy: 1)
-        XCTAssertEqual(state.layoutChanges, 1, "只在真正改变高度前请求保位")
+        XCTAssertEqual(state.height, 208, accuracy: 1)
+        XCTAssertEqual(state.layoutChanges, 0, "等高缩略图不触发滚动补偿")
 
+        XCTAssertEqual(diagnostics.export().components(separatedBy: " media_present ").count - 1, 1,
+                       "松手不应重复提交已显示的预览")
         let reentry = ScrollMediaTestState()
         let secondHost = UIHostingController(rootView: ScrollMediaTestView(state: reentry, source: source, sessionStore: sessionStore))
         window.rootViewController = secondHost
@@ -343,8 +350,114 @@ extension ConversationDataFlowTests {
             secondHost.view.layoutIfNeeded()
             try await Task.sleep(for: .milliseconds(16))
         }
-        XCTAssertEqual(reentry.height, 288, accuracy: 1, "缓存图片重新出现时不能退回加载占位")
+        XCTAssertEqual(reentry.height, 208, accuracy: 1, "缓存图片重新出现时不能退回加载占位")
         XCTAssertEqual(reentry.layoutChanges, 0)
+    }
+
+    func testScrollingFileThumbnailsReauthorizeAndDisplayBeforeIdle() async throws {
+        let path = "/fixture/\(UUID().uuidString).png"
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 20)).image { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 40, height: 20))
+        }
+        let data = try XCTUnwrap(image.pngData())
+        let payload = FileReadResponse(path: path, name: "fixture.png", contentType: "image/png",
+                                       size: Int64(data.count), contentBase64: data.base64EncodedString())
+        let client = MockSessionStoreClient(projects: [], sessions: [],
+                                            fileReadResults: [path: .success(payload)],
+                                            historyMediaResults: ["fixture": .success(payload)])
+        let denied = MockSessionStoreClient(projects: [], sessions: [], fileReadResults: [
+            path: .failure(AgentAPIError.server(status: 403, message: "denied"))
+        ])
+        var active = client
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+                                 logStore: LogStore(), clientFactory: { active })
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let diagnostics = ConversationScrollDiagnostics.shared
+        defer {
+            diagnostics.stop()
+            window.isHidden = true
+        }
+        func show(_ source: ConversationImageSource, denied: Bool = false) async throws {
+            diagnostics.start()
+            let state = ScrollMediaTestState()
+            let host = UIHostingController(rootView: ScrollMediaTestView(state: state, source: source, sessionStore: store))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            let deadline = Date().addingTimeInterval(2)
+            while !diagnostics.export().contains(" media_present "), Date() < deadline {
+                host.view.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(16))
+            }
+            let entries = diagnostics.export().split(whereSeparator: { $0.isNewline }).filter { $0.contains(" media_present ") }
+            XCTAssertEqual(entries.count, 1)
+            XCTAssertEqual(entries.first?.contains("width=0 height=0"), denied)
+            XCTAssertEqual(state.height, 208, accuracy: 1)
+            XCTAssertEqual(state.layoutChanges, 0)
+            window.rootViewController = nil
+        }
+        try await show(.localPath(path))
+        try await show(.localPath(path))
+        try await show(.historyMedia(id: "fixture"))
+        try await show(.historyMedia(id: "fixture"))
+        XCTAssertEqual(client.requestedFileReadPaths, [path, path])
+        XCTAssertEqual(client.requestedHistoryMediaIDs, ["fixture", "fixture"])
+        active = denied
+        try await show(.localPath(path), denied: true)
+        XCTAssertEqual(denied.requestedFileReadPaths, [path])
+    }
+
+    func testThumbnailPlaceholderAndErrorHaveIdenticalBoundsAcrossLayouts() {
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        for (width, height, grid) in [(CGFloat(302), CGFloat(208), false), (600, 208, false), (144, 148, true)] {
+            for source in [ConversationImageSource.localPath("image.png"), .historyMedia(id: "image"),
+                           .remoteURL(URL(string: "https://example.com/test.png")!), .unsupported("invalid")] {
+                let card = ConversationImagePreview(
+                    source: source, title: nil, style: .make(role: .assistant, colorScheme: .light),
+                    maxHeight: height, showsCaption: false, fillsAvailableWidth: grid
+                ).environmentObject(store)
+                let size = UIHostingController(rootView: card).sizeThatFits(in: CGSize(width: width, height: 450))
+                XCTAssertEqual(size.width, min(width, 360), accuracy: 1)
+                XCTAssertEqual(size.height, height, accuracy: 1)
+            }
+        }
+    }
+
+    func testMediaAnchorTracksParagraphInsideLongRowAndHonorsNativeCorrection() throws {
+        let viewport = ConversationTimelineViewport()
+        let scroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 390, height: 700))
+        let window = try mountHistoryViewport(scroll)
+        defer { window.isHidden = true }
+        scroll.contentSize = CGSize(width: 390, height: 4000)
+        scroll.contentOffset.y = 900
+        viewport.bind(scroll)
+        let cell = UICollectionViewCell(frame: CGRect(x: 0, y: 300, width: 390, height: 1600))
+        scroll.addSubview(cell)
+        let marker = UIView(frame: cell.bounds)
+        let text = MessageTextView()
+        text.frame = CGRect(x: 20, y: 810, width: 350, height: 110)
+        let previous = UIView(frame: CGRect(x: 0, y: 500, width: 390, height: 420))
+        scroll.addSubview(previous)
+        let previousID = UUID()
+        viewport.bindAnchorView([previousID], previous)
+        viewport.updateAnchorFrame([previousID], previous.convert(previous.bounds, to: nil))
+        let edge = MessageTextView()
+        edge.frame = CGRect(x: 20, y: 600, width: 350, height: 105)
+        cell.contentView.addSubview(edge)
+        cell.contentView.addSubview(marker)
+        cell.contentView.addSubview(text)
+        let id = UUID()
+        viewport.bindAnchorView([id], marker)
+        viewport.updateAnchorFrame([id], marker.convert(marker.bounds, to: nil))
+        let anchor = try XCTUnwrap(viewport.captureVisibleAnchor(preferText: true))
+        XCTAssertEqual(anchor.candidates.first?.id, id)
+        text.frame.origin.y += 168
+        XCTAssertEqual(viewport.correctedOffset(for: anchor), 1068)
+        scroll.contentOffset.y += 168
+        XCTAssertEqual(viewport.correctedOffset(for: anchor), 1068, "List 已保位，不二次补偿")
+        text.removeFromSuperview()
+        XCTAssertEqual(viewport.correctedOffset(for: anchor), 1068, "原文已回收，回退到校正后的消息位置")
     }
 
     func testHistoryAnchorIgnoresDisappearedFrameStillInsideViewport() throws {
@@ -390,6 +503,15 @@ extension ConversationDataFlowTests {
     }
 
     func testHistoricalPrependKeepsCurrentViewportPosition() async throws {
+        // List 的预取行数随布局时机变化。增加 100 条离屏历史后，构建量也应小于原来的一页。
+        let pageSize = 48
+        for count in [pageSize, pageSize + 100] {
+            let evaluated = try await checkHistoricalPrepend(initialCount: count)
+            XCTAssertLessThan(evaluated, pageSize, "工作区变化不应提前构建整页历史的行视图")
+        }
+    }
+
+    private func checkHistoricalPrepend(initialCount: Int) async throws -> Int {
         let sessionID = "history-viewport-prepend"
         let appStore = makeIsolatedAppStore()
         let project = makeProject(id: "history-viewport-project")
@@ -419,7 +541,7 @@ extension ConversationDataFlowTests {
         client.resolveHistoryRequest(
             at: 0,
             with: HistoryMessagesPage(
-                messages: historyViewportMessages(range: 20..<68),
+                messages: historyViewportMessages(range: 20..<(20 + initialCount)),
                 previousCursor: "history-viewport-older",
                 hasMoreBefore: true
             )
@@ -436,6 +558,13 @@ extension ConversationDataFlowTests {
             .environmentObject(themeStore)
             .environment(\.colorScheme, .light)
         let host = UIHostingController(rootView: view)
+        var projectedRows = Set<String>()
+        weak var observedController: ConversationTimelineScrollController?
+        ConversationTimelineView.testingRowObserver = { id, controller in
+            projectedRows.insert(id)
+            observedController = controller
+        }
+        defer { ConversationTimelineView.testingRowObserver = nil }
         let markerViews = NSMapTable<NSUUID, UIView>.strongToWeakObjects()
         var selectedAnchor: (id: UUID, frame: CGRect)?
         ConversationTimelineViewport.testingViewObserver = { messageID, view in
@@ -466,6 +595,14 @@ extension ConversationDataFlowTests {
             minimumOffsetY,
             scrollView.contentSize.height - scrollView.bounds.height + scrollView.adjustedContentInset.bottom
         )
+        projectedRows.removeAll()
+        sessionStore.objectWillChange.send()
+        for _ in 0..<5 {
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        let evaluatedCount = projectedRows.count
+        print("history rows evaluated for unrelated store update: \(evaluatedCount) of \(initialCount)")
         let historicalOffsetY = minimumOffsetY + (maximumOffsetY - minimumOffsetY) * 0.45
         // 生产路径由拖动手势解除尾部跟随锁。测试直接操作 UIScrollView 时也要发送
         // 对应 delegate 生命周期，否则 SwiftUI 会把这次位移当成仍需贴尾的布局变化。
@@ -537,6 +674,28 @@ extension ConversationDataFlowTests {
             accuracy: 6,
             "prepend 后同一条原始消息在屏幕上的 minY 必须保持不变"
         )
+
+        // 使用真实的 ScrollViewProxy 定位前插的离屏行，防止移除重复 .id 后锚点失效。
+        let target = try XCTUnwrap(conversationStore.messages(for: sessionID).dropFirst(2).first)
+        let controller = try XCTUnwrap(observedController)
+        controller.revealItem(ConversationTimelineItem.message(target).id)
+        for _ in 0..<24 {
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        let targetView = try XCTUnwrap(markerViews.object(forKey: target.id as NSUUID))
+        XCTAssertTrue(targetView.isDescendant(of: scrollView))
+        XCTAssertTrue(targetView.convert(targetView.bounds, to: window).intersects(window.bounds))
+
+        projectedRows.removeAll()
+        themeStore.setFontScale(1.25)
+        let targetID = ConversationTimelineItem.message(target).id
+        for _ in 0..<24 where !projectedRows.contains(targetID) {
+            host.view.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(16))
+        }
+        XCTAssertTrue(projectedRows.contains(targetID), "真实字号变化必须重新生成当前消息行")
+        return evaluatedCount
     }
 
     private func historyViewportMessages(range: Range<Int>) -> [CodexHistoryMessage] {

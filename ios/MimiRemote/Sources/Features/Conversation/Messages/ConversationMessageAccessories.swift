@@ -95,6 +95,7 @@ struct FileReferencePreviewStrip: View {
                 maxHeight: isSingle ? 240 : 148,
                 showsCaption: false,
                 fillsAvailableWidth: !isSingle,
+                contentAlignment: isSingle ? .leading : .topLeading,
                 contentSizedMaxWidth: isSingle ? min(availableWidth, 360) : nil,
                 galleryPresentationOverride: imageGallery.presentation(forFilePath: reference.path)
             )

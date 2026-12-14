@@ -2070,6 +2070,9 @@ extension SessionStore {
     /// 把会话快照归并到本机已读水位。初次见到的旧历史直接建立已读基线，避免升级后
     /// 所有旧会话一起亮点；只有观察到运行结束或稳定完成版本前进时才产生未读。
     func synchronizeHistoryReadStates() {
+        #if DEBUG
+        historyReadSyncCountForTesting += 1
+        #endif
         var next = historyReadStateBySessionID
         var didChange = false
         // 同一份 sessions 快照里的完成共享观察时间，避免循环顺序制造虚假的先后关系。
@@ -2163,8 +2166,7 @@ extension SessionStore {
                 profileID: appStore.notificationRoutingProfileID
             )
         }
-        publishUnreadHistorySessionIDs(from: next)
-        publishHistoryCompletionObservedAtBySessionID(from: next)
+        publishHistoryIndicators(from: next)
     }
 
     func isHistorySessionUnread(_ session: AgentSession) -> Bool {
@@ -2198,7 +2200,7 @@ extension SessionStore {
             historyReadStateBySessionID,
             profileID: appStore.notificationRoutingProfileID
         )
-        publishUnreadHistorySessionIDs(from: historyReadStateBySessionID)
+        publishHistoryIndicators(from: historyReadStateBySessionID)
     }
 
     /// “标为未读”回退的是持久化 completion 已读水位，而不是直接修改派生 Set。
@@ -2222,38 +2224,20 @@ extension SessionStore {
             historyReadStateBySessionID,
             profileID: appStore.notificationRoutingProfileID
         )
-        publishUnreadHistorySessionIDs(from: historyReadStateBySessionID)
+        publishHistoryIndicators(from: historyReadStateBySessionID)
     }
 
-    private func publishUnreadHistorySessionIDs(
-        from states: [SessionID: SessionHistoryReadState]
-    ) {
-        let visibleUnreadIDs = Set(sessions.lazy.compactMap { session -> SessionID? in
-            guard !session.isRunning,
-                  !session.isLocalDraft,
-                  states[session.id]?.isUnread == true else {
-                return nil
-            }
-            return session.id
-        })
-        setUnreadHistorySessionIDs(visibleUnreadIDs)
-    }
-
-    private func publishHistoryCompletionObservedAtBySessionID(
-        from states: [SessionID: SessionHistoryReadState]
-    ) {
-        var visibleCompletionDates: [SessionID: Date] = [:]
-        visibleCompletionDates.reserveCapacity(sessions.count)
-        for session in sessions {
-            guard !session.isRunning,
-                  !session.isLocalDraft,
-                  let observedAt = states[session.id]?.completionObservedAt else {
-                continue
-            }
-            // 数据合并层理论上已按 ID 去重；这里仍使用下标覆盖，避免异常重复快照触发字典构造崩溃。
-            visibleCompletionDates[session.id] = observedAt
+    private func publishHistoryIndicators(from states: [SessionID: SessionHistoryReadState]) {
+        // 用归并完成后的同一份水位生成两种标记，重复 ID 也以最终状态为准。
+        var unread = Set<SessionID>()
+        var completed: [SessionID: Date] = [:]
+        for session in sessions where !session.isRunning && !session.isLocalDraft {
+            guard let state = states[session.id] else { continue }
+            if state.isUnread { unread.insert(session.id) }
+            if let date = state.completionObservedAt { completed[session.id] = date }
         }
-        setHistoryCompletionObservedAtBySessionID(visibleCompletionDates)
+        setUnreadHistorySessionIDs(unread)
+        setHistoryCompletionObservedAtBySessionID(completed)
     }
 
     private func normalizedCompletionTurnID(_ value: TurnID?) -> TurnID? {
@@ -2526,6 +2510,8 @@ extension SessionStore {
     func handleWorkspaceLoadFailure(
         workspace: AgentWorkspace,
         error: Error,
+        runtime: String? = nil,
+        consistency: SessionListConsistency = .fastIndexed,
         reportForeground: Bool = true,
         canApplyAfterAvailabilityCheck: () -> Bool = { true }
     ) async {
@@ -2538,7 +2524,7 @@ extension SessionStore {
             return
         }
         if let policyFailure = sessionListPolicyFailure(from: error) {
-            registerSessionListCooldown(policyFailure, for: workspace)
+            // 在底层请求失败时已登记一次截止时间，合并请求的各个等待者不重复延长。
             let message = L10n.plural(
                 "ui.session_list_retry_seconds_count",
                 count: policyFailure.retryAfterSeconds
@@ -2552,6 +2538,12 @@ extension SessionStore {
                 // 已有列表时继续展示旧数据，同时给出准确等待时间；不能让旧缓存看起来像已刷新成功。
                 setStatusMessage(message)
                 setErrorMessage(nil)
+            }
+            if let runtime, !isConnectionWarmUpActive || !sessions(forProjectID: workspace.id).isEmpty {
+                scheduleSessionListRecovery(
+                    workspace: workspace, runtime: runtime, consistency: consistency,
+                    message: message, failure: policyFailure
+                )
             }
             return
         }
@@ -2944,11 +2936,14 @@ extension SessionStore {
         observedWorkspaceSessionFirstPageAdvancedPagesByKey = [:]
         workspaceDirectorySessionIDsByKey = [:]
         workspaceCreatedSessionIDsByKey = [:]
+        sessionListRecovery?.task.cancel()
+        sessionListRecovery = nil
         sessionListCooldownUntilByBudgetKey = [:]
         sessionLibraryIndexRefreshJob?.task.cancel()
         sessionLibraryIndexRefreshJob = nil
         lastSessionLibraryIndexRefreshAt = nil
         deferredSessionLibraryCommits.removeAll()
+        scrollingConversationOwners.removeAll()
         isWorkspaceHorizontalScrollActive = false
         sessionListReconciliationTasksByProjectID.values.forEach { $0.cancel() }
         sessionListReconciliationTasksByProjectID = [:]
@@ -3104,13 +3099,15 @@ extension SessionStore {
         guard let index = sessionIndexByID[id] else {
             return
         }
-        var next = sessions
-        let oldValue = next[index]
-        mutate(&next[index])
-        guard next[index] != oldValue else {
+        // 先在单条会话上合并。对数组元素取 inout 会在判等前复制整个共享数组。
+        var snapshot = sessions
+        var updated = snapshot[index]
+        mutate(&updated)
+        guard updated != snapshot[index] else {
             return
         }
-        sessions = next
+        snapshot[index] = updated
+        sessions = snapshot
     }
 
     func applyThreadGoal(

@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 import Combine
 @testable import MimiRemote
@@ -6,6 +7,113 @@ import Combine
 /// 所有观察它的界面（包括没显示的 Tab）整体重算，所以这里约束发布次数，而不只是最终数据。
 @MainActor
 final class SessionStorePublishBudgetTests: XCTestCase {
+    func testCoveredWorkspaceReusesRowsOnlyUntilReturnOrStoreChange() {
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        let scope = store.appStore.activeHostScope
+        func rows(_ covered: Bool, _ text: String) -> SessionListRenderBoundary<Text> {
+            SessionListRenderBoundary(store: store, scope: scope, covered: covered) { Text(text) }
+        }
+        XCTAssertFalse(EnvironmentValues().workspaceSessionRowsCovered)
+        XCTAssertEqual(rows(true, "old"), rows(true, "new"))
+        XCTAssertNotEqual(rows(true, "old"), rows(false, "new"))
+        XCTAssertNotEqual(rows(false, "old"), rows(false, "new"))
+        let switched = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        XCTAssertNotEqual(rows(true, "old"), SessionListRenderBoundary(store: switched, scope: scope, covered: true) {
+            Text("new")
+        })
+    }
+
+    func testConversationScrollingDefersDiscoveryUntilLastOwnerAndNeverDelaysRevocation() {
+        let app = makeIsolatedAppStore()
+        let store = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore())
+        let first = UUID()
+        let second = UUID()
+        let row = makeBudgetSession("found", projectID: "project", source: "codex")
+        func deliver(_ rows: [AgentSession], revoked: Set<SessionID> = []) {
+            let ids = Set(rows.map(\.id))
+            store.commitOrDeferControlledGlobalSessions(
+                rows, ids: ids, revokedSessionIDs: revoked, settledControlledGlobalIDs: ids,
+                hostScope: app.activeHostScope, generation: app.connectionGeneration
+            )
+        }
+        store.setConversationScrollActive(true, owner: first)
+        store.setConversationScrollActive(true, owner: second)
+        deliver([row])
+        store.setConversationScrollActive(false, owner: first)
+        store.setConversationScrollActive(false, owner: first)
+        XCTAssertTrue(store.sessions.isEmpty, "另一个可见页面仍在惯性滚动")
+        store.setConversationScrollActive(false, owner: second)
+        XCTAssertEqual(store.sessions.map(\.id), [row.id])
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
+
+        store.setConversationScrollActive(true, owner: first)
+        deliver([row])
+        deliver([], revoked: [row.id])
+        XCTAssertTrue(store.sessions.isEmpty)
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
+        store.setConversationScrollActive(false, owner: first)
+        XCTAssertFalse(store.controlledGlobalSessionIDs.contains(row.id))
+        XCTAssertTrue(store.sessions.isEmpty)
+
+        store.setConversationScrollActive(true, owner: first)
+        deliver([row])
+        store.settlePreviousDiscoveryBeforeRefresh()
+        XCTAssertTrue(store.controlledGlobalSessionIDs.contains(row.id))
+        deliver([])
+        XCTAssertFalse(store.controlledGlobalSessionIDs.contains(row.id), "保留目录行时也应同步撤销全局资格")
+        XCTAssertNotNil(store.sessionsByID[row.id])
+        store.setConversationScrollActive(false, owner: first)
+    }
+
+    func testRepeatedSingleSessionMutationsOnlyCommitRealChanges() {
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        let rows = (0..<100).map {
+            makeSession(id: "row-\($0)", projectID: "test", title: "old", status: "history", source: "codex")
+        }
+        store.sessions = rows
+        var publications = 0
+        let token = store.$sessions.dropFirst().sink { _ in publications += 1 }
+        defer { token.cancel() }
+        let id = rows[50].id
+        for _ in 0..<20 {
+            store.updateSession(id) { $0.title = "old" }
+        }
+        XCTAssertEqual(publications, 0)
+        store.updateSession(id) { $0.title = "new" }
+        store.updateSession(id) { $0.title = "new" }
+        XCTAssertEqual(publications, 1)
+        XCTAssertEqual(store.sessionsByID[id]?.title, "new")
+        var expected = rows
+        expected[50].title = "new"
+        XCTAssertEqual(store.sessions, expected)
+    }
+
+    func testReindexOnlyPublishesHistoryStateWhenSessionDisappears() {
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        let session = makeSession(id: "kept", projectID: "test", title: "test", status: "history", source: "codex")
+        store.sessions = [session]
+        store.visibleHistoryLoadingSessionIDs = [session.id]
+        store.historySavingsNoticesBySessionID = [
+            session.id: HistorySavingsNotice(sessionID: session.id, kind: .loadingFull, message: "loading")
+        ]
+        var loading = 0
+        var notices = 0
+        let first = store.$visibleHistoryLoadingSessionIDs.dropFirst().sink { _ in loading += 1 }
+        let second = store.$historySavingsNoticesBySessionID.dropFirst().sink { _ in notices += 1 }
+        defer {
+            first.cancel()
+            second.cancel()
+        }
+        store.rebuildSessionIndexes()
+        XCTAssertEqual(loading, 0)
+        XCTAssertEqual(notices, 0)
+        store.sessions = []
+        XCTAssertEqual(loading, 1)
+        XCTAssertEqual(notices, 1)
+        XCTAssertTrue(store.visibleHistoryLoadingSessionIDs.isEmpty)
+        XCTAssertTrue(store.historySavingsNoticesBySessionID.isEmpty)
+    }
+
     func testControlledGlobalDiscoveryPublishesFirstPagesAndBackfillInTwoBatches() async {
         let project = makeProject(id: "proj_publish_budget")
         let codexPages: [String: SessionsPage] = [
@@ -180,6 +288,8 @@ final class SessionStorePublishBudgetTests: XCTestCase {
             .store(in: &cancellables)
         WorkspaceSwipeSignpost.resetCounters()
 
+        let owner = UUID()
+        store.setConversationScrollActive(true, owner: owner)
         store.setWorkspaceHorizontalScrollActive(true)
         await store.refreshSessionLibraryIndex()
 
@@ -189,8 +299,9 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         XCTAssertEqual(store.sessions.map(\.id), [revokedGlobal.id], "拖动期间不改写现有列表")
 
         store.setWorkspaceHorizontalScrollActive(false)
-
-        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty, "停稳后延迟队列必须清空")
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty, "工作区停稳后不能因会话仍在滚动而延后撤权")
+        XCTAssertFalse(store.controlledGlobalSessionIDs.contains(revokedGlobal.id))
+        store.setConversationScrollActive(false, owner: owner)
         XCTAssertEqual(
             Set(store.sessions.map(\.id)),
             [keptDir.id, discoveredGlobal.id],
@@ -222,6 +333,7 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         )
         store.recentWorkspaces = [workspace]
 
+        store.setConversationScrollActive(true, owner: UUID())
         store.setWorkspaceHorizontalScrollActive(true)
         await store.refreshSessionLibraryIndex()
         XCTAssertFalse(store.deferredSessionLibraryCommits.isEmpty)
@@ -234,6 +346,7 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         store.setWorkspaceHorizontalScrollActive(false)
 
         XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
+        XCTAssertTrue(store.scrollingConversationOwners.isEmpty)
         XCTAssertTrue(store.sessions.isEmpty, "切 Host 后旧延迟批次不得落地污染新 Host")
     }
 

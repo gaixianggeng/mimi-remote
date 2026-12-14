@@ -1240,6 +1240,11 @@ struct UnifiedWorkbenchShell: View {
             preferredRuntime: preferredRuntime,
             browseSelection: workspaceBrowseSelection
         )
+        .environment(
+            \.workspaceSessionRowsCovered,
+            layout.isPhone && layout.usesCompactNavigation
+                && navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation) != nil
+        )
         .environment(\.workspaceOpenAllSessions, {
             allSessionsRequestID = UUID()
             open(.sessions, layout: layout)

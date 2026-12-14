@@ -986,9 +986,47 @@ extension SessionStore {
         }
     }
 
-    /// 拖动停稳后按收集顺序落库所有仍在当前 Host/代次内的会话库批次。
+    func setConversationScrollActive(_ active: Bool, owner: UUID) {
+        if active {
+            scrollingConversationOwners.insert(owner)
+        } else if scrollingConversationOwners.remove(owner) != nil {
+            flushDeferredSessionLibraryCommitsIfIdle()
+        }
+    }
+
+    private var isSessionLibraryScrolling: Bool {
+        isWorkspaceHorizontalScrollActive || !scrollingConversationOwners.isEmpty
+    }
+
+    /// 工作区停稳时，不能让仍在滚动的会话继续拖延原本已能处理的撤权。
     func flushDeferredSessionLibraryCommitsIfIdle() {
-        guard !isWorkspaceHorizontalScrollActive, !deferredSessionLibraryCommits.isEmpty else {
+        guard !isWorkspaceHorizontalScrollActive else { return }
+        if !scrollingConversationOwners.isEmpty {
+            guard deferredSessionLibraryCommits.contains(where: { commit in
+                guard case let .controlledGlobal(_, _, revoked, settled, _, _) = commit else { return false }
+                return removesGlobalAccess(revoked: revoked, settled: settled)
+            }) else { return }
+        }
+        flushDeferredSessionLibraryCommits()
+    }
+
+    private func removesGlobalAccess(revoked: Set<SessionID>, settled: Set<SessionID>?) -> Bool {
+        // 某行即使保留目录来源，也可能已经失去全局发现资格。
+        !revoked.isEmpty || settled.map { !controlledGlobalSessionIDs.isSubset(of: $0) } == true
+    }
+
+    func settlePreviousDiscoveryBeforeRefresh() {
+        // 极长的连续滚动可能跨过下一轮刷新。先结算上一轮，再取本轮撤权基线。
+        guard !isWorkspaceHorizontalScrollActive, !scrollingConversationOwners.isEmpty,
+              deferredSessionLibraryCommits.contains(where: {
+                  if case .controlledGlobal = $0 { return true }
+                  return false
+              }) else { return }
+        flushDeferredSessionLibraryCommits()
+    }
+
+    private func flushDeferredSessionLibraryCommits() {
+        guard !deferredSessionLibraryCommits.isEmpty else {
             return
         }
         let pending = deferredSessionLibraryCommits
@@ -1044,7 +1082,7 @@ extension SessionStore {
         }
     }
 
-    /// 目录阶段批量提交：若正处于工作区横向拖动期则暂缓至停稳，否则立刻一次合并写入 `sessions`。
+    /// 目录阶段批量提交：若正处于列表或会话滚动期则暂缓至停稳，否则立刻一次合并写入 `sessions`。
     func commitOrDeferSessionLibraryDirectoryBatch(
         _ entries: [SessionLibraryDirectoryBatchEntry],
         hostScope: HostScope,
@@ -1057,7 +1095,7 @@ extension SessionStore {
               appStore.connectionGeneration == generation else {
             return
         }
-        if isWorkspaceHorizontalScrollActive {
+        if isSessionLibraryScrolling {
             var queuedEntries = entries
             // 停稳前旧页仍可能失效。把已到的候选页按顺序放入同一批，停稳时逐页校验并一次发布。
             if settlement == .firstUsablePage,
@@ -1234,7 +1272,11 @@ extension SessionStore {
               appStore.connectionGeneration == generation else {
             return
         }
-        if isWorkspaceHorizontalScrollActive {
+        // 详情滚动只推迟后台列表刷新。撤权仍按原时序处理，先消费旧批次以免其事后回填。
+        if !isWorkspaceHorizontalScrollActive,
+           removesGlobalAccess(revoked: revokedSessionIDs, settled: settledControlledGlobalIDs) {
+            flushDeferredSessionLibraryCommits()
+        } else if isSessionLibraryScrolling {
             let commit = DeferredSessionLibraryCommit.controlledGlobal(
                 discovered: discovered,
                 ids: ids,
