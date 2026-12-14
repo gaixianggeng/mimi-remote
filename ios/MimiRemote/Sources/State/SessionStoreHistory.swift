@@ -1697,7 +1697,8 @@ extension SessionStore {
                 await handleWorkspaceLoadFailure(
                     workspace: workspace,
                     error: error,
-                    runtime: runtime ?? "codex", consistency: consistency,
+                    runtime: runtime,
+                    consistency: consistency,
                     reportForeground: canReportForeground()
                 )
             }

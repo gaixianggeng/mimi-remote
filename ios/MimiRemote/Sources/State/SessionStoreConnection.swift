@@ -2510,7 +2510,7 @@ extension SessionStore {
     func handleWorkspaceLoadFailure(
         workspace: AgentWorkspace,
         error: Error,
-        runtime: String = "codex",
+        runtime: String? = nil,
         consistency: SessionListConsistency = .fastIndexed,
         reportForeground: Bool = true,
         canApplyAfterAvailabilityCheck: () -> Bool = { true }
@@ -2539,7 +2539,7 @@ extension SessionStore {
                 setStatusMessage(message)
                 setErrorMessage(nil)
             }
-            if !isConnectionWarmUpActive || !sessions(forProjectID: workspace.id).isEmpty {
+            if let runtime, !isConnectionWarmUpActive || !sessions(forProjectID: workspace.id).isEmpty {
                 scheduleSessionListRecovery(
                     workspace: workspace, runtime: runtime, consistency: consistency,
                     message: message, failure: policyFailure

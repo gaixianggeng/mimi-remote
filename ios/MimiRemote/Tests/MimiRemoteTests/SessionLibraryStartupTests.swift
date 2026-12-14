@@ -551,6 +551,33 @@ actor InitialLibrarySleepGate {
 
 @MainActor
 extension ConversationDataFlowTests {
+    func testFirstLoadRetriesTheDiscoveredRuntimeWithoutForegroundPreparation() async throws {
+        let project = makeProject(id: "discovered-runtime")
+        let client = MockSessionStoreClient(
+            projects: [project], sessions: [],
+            workspaceSessionsError: [project.id: sessionListPolicyError(retryAfterMs: 14_000)],
+            runtimeChannelAvailability: ["claude": true]
+        )
+        let appStore = makeIsolatedAppStore()
+        let store = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            recentWorkspaceStore: makeRecentWorkspaceStore(
+                workspaces: [AgentWorkspace(project: project)], endpoint: appStore.endpoint
+            ),
+            clientFactory: { client }
+        )
+        store.selectedProjectID = project.id
+        store.lastSessionLibraryIndexRefreshAt = Date()
+        defer { store.sessionListRecovery?.task.cancel() }
+
+        await store.refreshAll(autoAttach: true)
+
+        XCTAssertEqual(client.requestedWorkspaceRuntimes, ["claude"])
+        let retry = try XCTUnwrap(store.sessionListRecovery)
+        XCTAssertEqual(retry.projectID, project.id)
+        XCTAssertEqual(retry.runtime, "claude")
+    }
+
     func testSelectedListRecoversAfterFourteenSecondsWithoutManualRefresh() async throws {
         for startsEmpty in [true, false] {
             let project = makeProject(id: "cooldown")
