@@ -522,13 +522,12 @@ struct ConversationImagePreview: View {
         )
         // Profile 改变时重建媒体叶子状态，旧 Mac 的 UIImage/预览状态不会闪现在新 Mac。
         .id(identity)
+        .id(sessionStore.appStore.activeHostScope)
     }
 }
 
 private struct ConversationImagePreviewContent: View {
     @EnvironmentObject private var sessionStore: SessionStore
-    @Environment(\.conversationTimelineIsScrolling) private var isTimelineScrolling
-    @Environment(\.conversationDeferredMedia) private var mediaReadyDuringScroll
     @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
     @Environment(\.conversationImageGalleryContext) private var galleryContext
     @State private var embeddedImage: UIImage?
@@ -537,11 +536,9 @@ private struct ConversationImagePreviewContent: View {
     @State private var fallbackGalleryPresentation: ScopedImageGalleryPresentation?
     @State private var isLoadingLocalImage = false
     @State private var loadError: String?
-    @State private var pendingResult: ImageLoadResult?
     @State private var retryGeneration = 0
 
     private struct ImageLoadResult {
-        let id = UUID()
         let image: UIImage?
         var fileURL: URL?
         var error: String?
@@ -639,13 +636,7 @@ private struct ConversationImagePreviewContent: View {
             .presentationBackground(.clear)
         }
         .task(id: ImageLoadAttempt(media: mediaRequestIdentity, retry: retryGeneration)) {
-            pendingResult = nil
             await loadSourceIfNeeded()
-        }
-        // 请求可能跨越手势起止，必须在最新的视图环境里决定是否可以发布。
-        .onChange(of: pendingResult?.id) { _, _ in publishPendingImage() }
-        .onChange(of: isTimelineScrolling) { _, scrolling in
-            if !scrolling { publishPendingImage() }
         }
     }
 
@@ -729,13 +720,14 @@ private struct ConversationImagePreviewContent: View {
         let expectedSourceID = source.id
         switch source {
         case .dataURL(let value, _):
+            guard embeddedImage == nil else { return }
             loadError = nil
             if let cached = DataURLImageDecoder.cachedImage(
                 cacheKey: expectedSourceID,
                 profileID: profileID,
                 maxPixelSize: ConversationImagePreview.thumbnailPixels
             ) {
-                if embeddedImage == nil { acceptImageResult(ImageLoadResult(image: cached)) }
+                acceptImageResult(ImageLoadResult(image: cached))
                 return
             }
             HostSwitchSignpost.event("first_media_request")
@@ -756,13 +748,14 @@ private struct ConversationImagePreviewContent: View {
                 HostSwitchSignpost.event("first_media_decoded")
             }
         case .remoteURL(let url):
+            guard embeddedImage == nil else { return }
             loadError = nil
             if let cached = RemoteURLImageLoader.cachedImage(
                 cacheKey: expectedSourceID,
                 profileID: profileID,
                 maxPixelSize: ConversationImagePreview.thumbnailPixels
             ) {
-                if embeddedImage == nil { acceptImageResult(ImageLoadResult(image: cached)) }
+                acceptImageResult(ImageLoadResult(image: cached))
                 return
             }
             HostSwitchSignpost.event("first_media_request")
@@ -889,6 +882,7 @@ private struct ConversationImagePreviewContent: View {
     }
 
     private func loadFileImage() async {
+        let host = sessionStore.appStore.activeHostScope
         let isHistory: Bool
         let target: String
         switch source {
@@ -918,16 +912,20 @@ private struct ConversationImagePreviewContent: View {
             } else {
                 url = try await sessionStore.previewImageFile(path: target, variant: .preview).url
             }
-            guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else {
+            guard !Task.isCancelled, sessionStore.appStore.activeHostScope == host,
+                  sessionStore.mediaProfileScope == profileID else {
                 return
             }
+            // 先由主机重新授权。落盘 URL 包含内容摘要，同图回到屏幕时无需再次解码和替换。
+            if localImage != nil, localFileURL == url { return }
             let image = await DataURLImageDecoder.image(
                 fromFileURL: url,
                 cacheKey: url.absoluteString,
                 profileID: profileID,
                 maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
-            guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else {
+            guard !Task.isCancelled, sessionStore.appStore.activeHostScope == host,
+                  sessionStore.mediaProfileScope == profileID else {
                 return
             }
             acceptImageResult(ImageLoadResult(
@@ -941,7 +939,8 @@ private struct ConversationImagePreviewContent: View {
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else { return }
+            guard !Task.isCancelled, sessionStore.appStore.activeHostScope == host,
+                  sessionStore.mediaProfileScope == profileID else { return }
             acceptImageResult(ImageLoadResult(
                 image: nil,
                 error: isHistory ? userFacingHistoryMediaError(error) : userFacingPreviewError(error)
@@ -950,22 +949,11 @@ private struct ConversationImagePreviewContent: View {
     }
 
     private func acceptImageResult(_ result: ImageLoadResult) {
-        pendingResult = result
+        guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else { return }
+        if localImage == nil, embeddedImage == nil, !isLoadingLocalImage,
+           result.image == nil, loadError == result.error { return }
+        // 预览固定在同一画布内。就绪时只改一次叶子状态，松手时无需再批量换图或捕获锚点。
         ConversationScrollDiagnostics.shared.record("media_ready", "decoded=\(result.image != nil)")
-    }
-
-    private func publishPendingImage() {
-        guard let result = pendingResult, sessionStore.mediaProfileScope == profileID else { return }
-        if isTimelineScrolling {
-            mediaReadyDuringScroll()
-            return
-        }
-        let previousImage = localImage ?? embeddedImage
-        if previousImage == nil, !isLoadingLocalImage, result.image == nil, loadError == result.error {
-            pendingResult = nil
-            return
-        }
-        // 固定尺寸的预览不会推开正文。不为每张缩略图触发一次滚动补偿或过渡动画。
         var transaction = Transaction()
         transaction.disablesAnimations = true
         transaction.scrollContentOffsetAdjustmentBehavior = .disabled
@@ -982,7 +970,6 @@ private struct ConversationImagePreviewContent: View {
         }
         isLoadingLocalImage = false
         loadError = result.error
-        pendingResult = nil
         ConversationScrollDiagnostics.shared.record("media_present", "width=\(Int(result.image?.size.width ?? 0)) height=\(Int(result.image?.size.height ?? 0))")
     }
 

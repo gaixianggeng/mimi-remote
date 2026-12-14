@@ -128,13 +128,32 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
     private var codeBackgrounds: [UIView] = []
     private var codeLabels: [UILabel] = []
     private var codeCopyButtons: [UIButton] = []
-    private lazy var messageMenu = UIEditMenuInteraction(delegate: self)
+    private struct Measurement {
+        let width: CGFloat
+        let fillsWidth: Bool
+        let containerSize: CGSize
+        let size: CGSize
+    }
+
+    private var measurement: Measurement?
+    // 表格的一屏可能有几十个原生文本视图。菜单和选区手势等实际使用时再安装。
+    private lazy var messageMenu: UIEditMenuInteraction = {
+        let menu = UIEditMenuInteraction(delegate: self)
+        addInteraction(menu)
+        return menu
+    }()
     private lazy var messagePress = UILongPressGestureRecognizer(target: self, action: #selector(showMessageMenu(_:)))
     private lazy var linkTap = UITapGestureRecognizer(target: self, action: #selector(openTappedLink(_:)))
-    private lazy var outsideTap = UITapGestureRecognizer(target: self, action: #selector(dismissSelection))
+    private lazy var outsideTap: UITapGestureRecognizer = {
+        let tap = UITapGestureRecognizer(target: self, action: #selector(dismissSelection))
+        tap.cancelsTouchesInView = false
+        tap.delegate = self
+        return tap
+    }()
 
     #if DEBUG
     private(set) var provisionalAppendCountForTesting = 0
+    private(set) var measurementCountForTesting = 0
     #endif
 
     init() {
@@ -154,12 +173,9 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         textContainerInset = .zero
         textContainer.lineFragmentPadding = 0
         delegate = self
-        addInteraction(messageMenu)
         addGestureRecognizer(messagePress)
         addGestureRecognizer(linkTap)
         linkTap.require(toFail: messagePress)
-        outsideTap.cancelsTouchesInView = false
-        outsideTap.delegate = self
         accessibilityIdentifier = "conversation.message.text"
         accessibilityCustomActions = [
             UIAccessibilityCustomAction(name: L10n.text("ui.copy")) { [weak self] _ in
@@ -206,6 +222,7 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
         let bytes = updated.utf8
         let suffixStart = bytes.index(bytes.startIndex, offsetBy: prefixByteCount)
         guard let boundary = suffixStart.samePosition(in: updated) else { return false }
+        measurement = nil
         textStorage.append(style.unformattedMarkdownParagraph(String(updated[boundary...])))
         invalidateIntrinsicContentSize()
         setNeedsLayout()
@@ -216,11 +233,15 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
     }
 
     func apply(_ updated: MessageTextDocument, style: MessageTextStyle) {
+        measurement = nil
         renderedContent = nil
-        messageStyle = style
-        tintColor = style.linkColor
-        linkTextAttributes = [.foregroundColor: style.linkColor]
-        if style.markdown.underlinesLinks { linkTextAttributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+        if messageStyle != style {
+            messageStyle = style
+            tintColor = style.linkColor
+            var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: style.linkColor]
+            if style.markdown.underlinesLinks { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+            linkTextAttributes = attributes
+        }
         let preserved = isSelectingMessageText
             ? MessageTextSelectionPolicy.preservedRange(selectedRange, previous: textStorage.string, updated: updated.text.string)
             : nil
@@ -238,7 +259,23 @@ final class MessageTextView: UITextView, UITextViewDelegate, UIEditMenuInteracti
     }
 
     func measuredSize(width: CGFloat, fillsWidth: Bool) -> CGSize {
-        textContainer.size = CGSize(width: width, height: .greatestFiniteMagnitude)
+        // 同一轮预布局和显示经常提出相同宽度。只保留当前文档最近一次的实测值，
+        // 短提问试排可能改变容器宽度，UIKit 重新排版后也要按实际容器校验。
+        if let measurement, measurement.width == width, measurement.fillsWidth == fillsWidth,
+           measurement.containerSize == textContainer.size {
+            return measurement.size
+        }
+        #if DEBUG
+        measurementCountForTesting += 1
+        #endif
+        let size = measureDocument(width: width, fillsWidth: fillsWidth)
+        measurement = Measurement(width: width, fillsWidth: fillsWidth, containerSize: textContainer.size, size: size)
+        return size
+    }
+
+    private func measureDocument(width: CGFloat, fillsWidth: Bool) -> CGSize {
+        let target = CGSize(width: width, height: .greatestFiniteMagnitude)
+        if textContainer.size != target { textContainer.size = target }
         layoutManager.ensureLayout(for: textContainer)
         let used = layoutManager.usedRect(for: textContainer)
         if !fillsWidth, let balanced = balancedPromptSize(originalBounds: used) {

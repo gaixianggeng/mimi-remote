@@ -108,7 +108,6 @@ struct ConversationTimelineView: View {
                     scope: scope,
                     revision: source.revision,
                     progress: sessionStore.contextStore.turnProgress.layout(for: scope),
-                    isInteracting: scrollController.isInteracting,
                     provider: timelineProvider,
                     showsDetailedTranscript: showsDetailedTranscript,
                     expandedProcessMessageIDs: expandedProcessMessageIDs,
@@ -275,6 +274,7 @@ struct ConversationTimelineView: View {
                     }
                 }
                 .onScrollPhaseChange { _, phase in
+                    guard isPhoneDetailActive else { return }
                     scrollController.phaseChanged(phase, epoch: timelineListIdentity.presentationGeneration)
                 }
 
@@ -301,12 +301,14 @@ struct ConversationTimelineView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
-            .onChange(of: incomingIdentity, initial: true) { _, _ in
-                guard ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: isPhoneDetailActive) else {
-                    return
-                }
+            .modifier(ConversationTimelineInteraction(
+                controller: scrollController,
+                store: sessionStore,
+                input: incomingIdentity,
+                isPhone: phoneKeyboardVisible != nil
+            ) {
                 publishTimelineSource(source, provider: timelineProvider, activeTurn: activeTurn)
-            }
+            })
             .onChange(of: timelineListIdentity, initial: true) { _, identity in
                 connectScrollCommands(proxy: proxy, epoch: identity.presentationGeneration)
             }
@@ -328,7 +330,6 @@ struct ConversationTimelineView: View {
             .environment(\.conversationMediaLayoutWillChange, scrollController.mediaLayoutWillChange)
             .environment(\.conversationDeferredMedia, scrollController.mediaReadyDuringScroll)
             .environment(\.conversationBindAnchorView, anchorViewBinder())
-            .environment(\.conversationTimelineIsScrolling, scrollController.isInteracting)
             .onDisappear {
                 scrollController.invalidate()
             }
@@ -908,7 +909,6 @@ struct ConversationTimelinePresentationInput: Equatable {
     let scope: ScopedSessionID
     let revision: UInt64
     var progress: TurnProgressLayout = .init()
-    let isInteracting: Bool
     let provider: ConversationTimelineProvider
     let showsDetailedTranscript: Bool
     let expandedProcessMessageIDs: Set<UUID>
@@ -924,6 +924,45 @@ struct ConversationTimelinePresentationInput: Equatable {
 enum ConversationTimelineSnapshotIdentity: Equatable {
     case suspended
     case active(ConversationTimelinePresentationInput)
+}
+
+/// 滚动起停只更新依赖手势状态的子视图，避免整份 List 再构建行、重新挂载图片任务。
+struct ConversationTimelineInteraction: ViewModifier {
+    let controller: ConversationTimelineScrollController
+    let store: SessionStore
+    let input: ConversationTimelineSnapshotIdentity
+    let isPhone: Bool
+    let publish: () -> Void
+
+    @State private var owner = UUID()
+    @State private var pendingUpdate = false
+
+    func body(content: Content) -> some View {
+        let scrolling = input != .suspended && controller.isInteracting
+        content
+            .environment(\.conversationTimelineIsScrolling, scrolling)
+            .onChange(of: isPhone && scrolling, initial: true) { _, active in
+                store.setConversationScrollActive(active, owner: owner)
+            }
+            .onChange(of: input, initial: true) { _, _ in publishIfActive() }
+            .onChange(of: scrolling) { _, active in
+                if !active && pendingUpdate { publishIfActive() }
+            }
+            .onDisappear {
+                store.setConversationScrollActive(false, owner: owner)
+            }
+    }
+
+    private func publishIfActive() {
+        guard input != .suspended else {
+            pendingUpdate = false
+            controller.endInteractionForHiddenTimeline()
+            return
+        }
+        // 与缓存层在同一时刻读取手势状态。换会话仍能发布首屏，同会话的变化停稳后重放。
+        pendingUpdate = controller.isInteracting
+        publish()
+    }
 }
 
 struct ConversationTimelineFrozenRowContext: Equatable {

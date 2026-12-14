@@ -503,6 +503,9 @@ final class SessionStore: ObservableObject {
     /// 本地完成的凭据：只让落后的 running 快照让路，不挡住电脑端随后开始的新一轮（#805）。
     var locallyCompletedSessionMarks: [SessionID: SessionLocalCompletionMark] = [:]
     var locallyCompletedGoalThreadIDs: Set<SessionID> = []
+    #if DEBUG
+    var historyReadSyncCountForTesting = 0
+    #endif
     var historyReadStateBySessionID: [SessionID: SessionHistoryReadState] = [:]
     var sessionArchiveMutationToken: UInt64 = 0
     var sessionArchiveMutationsByKey: [ScopedSessionID: SessionArchiveMutation] = [:]
@@ -595,7 +598,9 @@ final class SessionStore: ObservableObject {
     var sessionLibraryPriorityScope: WorkspaceDirectorySessionScopeKey?
     /// 工作区横向分页是否处于活跃拖动/减速期（非 `@Published`，避免滚动起停触发全量广播）。
     var isWorkspaceHorizontalScrollActive = false
-    /// 横向拖动期间暂缓落库的会话库目录与全局发现批次（停稳后按序提交，切 Host 时丢弃）。
+    /// 每个手机详情页独立登记，旧页退出不能提前结束新页的滚动。与工作区横滑共用延迟队列。
+    var scrollingConversationOwners: Set<UUID> = []
+    /// 滚动期间暂缓落库的会话库目录与全局发现批次（停稳后按序提交，切 Host 时丢弃）。
     var deferredSessionLibraryCommits: [DeferredSessionLibraryCommit] = []
     var sessionSearchTask: Task<Void, Never>?
     var sessionSearchLoadMoreTask: Task<Void, Never>?

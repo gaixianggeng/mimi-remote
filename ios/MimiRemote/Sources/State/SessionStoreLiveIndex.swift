@@ -113,8 +113,7 @@ extension SessionStore {
                 clearRuntimeActivity(sessionID: incoming.id)
             }
             contextStore.updateStatus(sessionID: incoming.id, status: incoming.status)
-            // 运行 → 空闲在这里被观察到，才会按既有规则产生未读与"刚完成"。
-            synchronizeHistoryReadStates()
+            // sessions 提交时 rebuildSessionIndexes 已同步完成与未读，批内也由最终提交统一处理。
             if wasRunning, sessionsByID[incoming.id]?.isRunning == false {
                 // 与有页面订阅的会话一样，回合结束后补一次列表对账，取回服务端的权威时间与摘要。
                 scheduleSessionListReconciliation(projectID: existing.projectID)

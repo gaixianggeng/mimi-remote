@@ -478,6 +478,94 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         XCTAssertEqual(pad.symbolName, "arrow.down")
     }
 
+    private func activeInput(_ source: ConversationTimelineSourceSnapshot) -> ConversationTimelinePresentationInput {
+        ConversationTimelinePresentationInput(
+            scope: source.scope,
+            revision: source.revision,
+            provider: .codex,
+            showsDetailedTranscript: false,
+            expandedProcessMessageIDs: [],
+            collapsedProcessMessageIDs: [],
+            activeTurn: nil,
+            timestampFormattingGeneration: 0,
+            localeIdentifier: "zh_Hans_CN",
+            hourCycle: .zeroToTwentyThree,
+            calendarIdentifier: .gregorian,
+            timeZoneIdentifier: "Asia/Shanghai"
+        )
+    }
+
+    func testPhoneGestureOnlyReplaysDeferredInputAndReleasesLibraryOnExit() async throws {
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
+        let source = ConversationStore()
+        source.activate(profileID: "profile")
+        source.appendUser("原文", sessionID: "thread")
+        let controller = ConversationTimelineScrollController()
+        let cache = ConversationTimelineItemCache()
+        let first = source.timelineSource(for: "thread")
+        XCTAssertTrue(controller.prepare(cache.snapshot(from: first)))
+        var rendered: [UInt64] = []
+        func content(_ input: ConversationTimelineSourceSnapshot, active: Bool = true) -> some View {
+            let identity: ConversationTimelineSnapshotIdentity = active ? .active(activeInput(input)) : .suspended
+            return Color.clear.modifier(ConversationTimelineInteraction(
+                controller: controller, store: store, input: identity, isPhone: true
+            ) {
+                if !controller.isInteracting { rendered.append(input.revision) }
+            })
+        }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: content(first))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        func settle() async throws {
+            for _ in 0..<3 {
+                host.view.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(16))
+            }
+        }
+        try await settle()
+        controller.phaseChanged(.tracking)
+        try await settle()
+        XCTAssertEqual(store.scrollingConversationOwners.count, 1)
+        controller.phaseChanged(.idle)
+        try await settle()
+        XCTAssertTrue(store.scrollingConversationOwners.isEmpty)
+        XCTAssertEqual(rendered, [first.revision], "空手势不应重放相同快照")
+
+        controller.phaseChanged(.tracking)
+        try await settle()
+        source.appendUser("新内容", sessionID: "thread")
+        let next = source.timelineSource(for: "thread")
+        host.rootView = content(next)
+        controller.phaseChanged(.decelerating)
+        try await settle()
+        XCTAssertEqual(rendered, [first.revision])
+        XCTAssertEqual(store.scrollingConversationOwners.count, 1)
+        controller.phaseChanged(.idle)
+        try await settle()
+        XCTAssertEqual(rendered, [first.revision, next.revision])
+
+        controller.phaseChanged(.tracking)
+        try await settle()
+        XCTAssertEqual(store.scrollingConversationOwners.count, 1)
+        host.rootView = content(next, active: false)
+        try await settle()
+        XCTAssertFalse(controller.isInteracting)
+        XCTAssertTrue(store.scrollingConversationOwners.isEmpty)
+        host.rootView = content(next)
+        try await settle()
+        XCTAssertEqual(rendered, [first.revision, next.revision, next.revision])
+        XCTAssertTrue(store.scrollingConversationOwners.isEmpty)
+        controller.phaseChanged(.tracking)
+        try await settle()
+        XCTAssertEqual(store.scrollingConversationOwners.count, 1)
+        window.rootViewController = nil
+        try await settle()
+        XCTAssertTrue(store.scrollingConversationOwners.isEmpty)
+    }
+
     func testBackgroundTabGateFreezesProjectionAndFlushesLatestSnapshotOnForegroundReturn() throws {
         let store = ConversationStore()
         store.activate(profileID: "profile")
@@ -494,24 +582,6 @@ final class ConversationTimelineSnapshotBoundaryTests: XCTestCase {
         )
 
         let initialSource = store.timelineSource(for: sessionID)
-        let activeInput = { (source: ConversationTimelineSourceSnapshot) -> ConversationTimelinePresentationInput in
-            ConversationTimelinePresentationInput(
-                scope: source.scope,
-                revision: source.revision,
-                isInteracting: false,
-                provider: .codex,
-                showsDetailedTranscript: false,
-                expandedProcessMessageIDs: [],
-                collapsedProcessMessageIDs: [],
-                activeTurn: nil,
-                timestampFormattingGeneration: 0,
-                localeIdentifier: "zh_Hans_CN",
-                hourCycle: .zeroToTwentyThree,
-                calendarIdentifier: .gregorian,
-                timeZoneIdentifier: "Asia/Shanghai"
-            )
-        }
-
         XCTAssertTrue(ConversationTimelineForegroundGate.shouldPublishSnapshot(isActive: true))
         let initialIdentity = ConversationTimelineForegroundGate.snapshotIdentity(
             isActive: true,

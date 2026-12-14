@@ -1189,6 +1189,7 @@ extension SessionStore {
 #endif
         // 后台没有可用的 Runtime bundle；被取消的遍历也不算刷新过，回前台的轮询才会从首页重走（#792）。
         guard appStore.activeHostScope == hostScope, !isAppInBackground else { return }
+        settlePreviousDiscoveryBeforeRefresh()
         let generation = appStore.connectionGeneration
         var succeededRequestCount = 0
         defer {

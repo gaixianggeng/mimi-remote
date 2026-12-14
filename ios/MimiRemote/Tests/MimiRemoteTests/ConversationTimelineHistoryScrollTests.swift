@@ -307,6 +307,9 @@ extension ConversationDataFlowTests {
         }
         let data = try XCTUnwrap(image.pngData())
         let source = ConversationImageSource.markdown("data:image/png;base64,\(data.base64EncodedString())")
+        let diagnostics = ConversationScrollDiagnostics.shared
+        diagnostics.start()
+        defer { diagnostics.stop() }
         let state = ScrollMediaTestState()
         let host = UIHostingController(rootView: ScrollMediaTestView(state: state, source: source, sessionStore: sessionStore))
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -328,6 +331,8 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(state.height, 208, accuracy: 1, "解码结束不能改变手势中的行高")
         XCTAssertEqual(state.layoutChanges, 0)
 
+        XCTAssertEqual(diagnostics.export().components(separatedBy: " media_present ").count - 1, 1,
+                       "等高预览应在滚动中就绪即显示，不能等松手才集中换图")
         state.scrolling = false
         for _ in 0..<8 {
             host.view.layoutIfNeeded()
@@ -336,6 +341,8 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(state.height, 208, accuracy: 1)
         XCTAssertEqual(state.layoutChanges, 0, "等高缩略图不触发滚动补偿")
 
+        XCTAssertEqual(diagnostics.export().components(separatedBy: " media_present ").count - 1, 1,
+                       "松手不应重复提交已显示的预览")
         let reentry = ScrollMediaTestState()
         let secondHost = UIHostingController(rootView: ScrollMediaTestView(state: reentry, source: source, sessionStore: sessionStore))
         window.rootViewController = secondHost
@@ -345,6 +352,60 @@ extension ConversationDataFlowTests {
         }
         XCTAssertEqual(reentry.height, 208, accuracy: 1, "缓存图片重新出现时不能退回加载占位")
         XCTAssertEqual(reentry.layoutChanges, 0)
+    }
+
+    func testScrollingFileThumbnailsReauthorizeAndDisplayBeforeIdle() async throws {
+        let path = "/fixture/\(UUID().uuidString).png"
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 40, height: 20)).image { context in
+            UIColor.systemBlue.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 40, height: 20))
+        }
+        let data = try XCTUnwrap(image.pngData())
+        let payload = FileReadResponse(path: path, name: "fixture.png", contentType: "image/png",
+                                       size: Int64(data.count), contentBase64: data.base64EncodedString())
+        let client = MockSessionStoreClient(projects: [], sessions: [],
+                                            fileReadResults: [path: .success(payload)],
+                                            historyMediaResults: ["fixture": .success(payload)])
+        let denied = MockSessionStoreClient(projects: [], sessions: [], fileReadResults: [
+            path: .failure(AgentAPIError.server(status: 403, message: "denied"))
+        ])
+        var active = client
+        let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+                                 logStore: LogStore(), clientFactory: { active })
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let diagnostics = ConversationScrollDiagnostics.shared
+        defer {
+            diagnostics.stop()
+            window.isHidden = true
+        }
+        func show(_ source: ConversationImageSource, denied: Bool = false) async throws {
+            diagnostics.start()
+            let state = ScrollMediaTestState()
+            let host = UIHostingController(rootView: ScrollMediaTestView(state: state, source: source, sessionStore: store))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            let deadline = Date().addingTimeInterval(2)
+            while !diagnostics.export().contains(" media_present "), Date() < deadline {
+                host.view.layoutIfNeeded()
+                try await Task.sleep(for: .milliseconds(16))
+            }
+            let entries = diagnostics.export().split(whereSeparator: { $0.isNewline }).filter { $0.contains(" media_present ") }
+            XCTAssertEqual(entries.count, 1)
+            XCTAssertEqual(entries.first?.contains("width=0 height=0"), denied)
+            XCTAssertEqual(state.height, 208, accuracy: 1)
+            XCTAssertEqual(state.layoutChanges, 0)
+            window.rootViewController = nil
+        }
+        try await show(.localPath(path))
+        try await show(.localPath(path))
+        try await show(.historyMedia(id: "fixture"))
+        try await show(.historyMedia(id: "fixture"))
+        XCTAssertEqual(client.requestedFileReadPaths, [path, path])
+        XCTAssertEqual(client.requestedHistoryMediaIDs, ["fixture", "fixture"])
+        active = denied
+        try await show(.localPath(path), denied: true)
+        XCTAssertEqual(denied.requestedFileReadPaths, [path])
     }
 
     func testThumbnailPlaceholderAndErrorHaveIdenticalBoundsAcrossLayouts() {

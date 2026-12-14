@@ -9,6 +9,7 @@ struct ConversationTurnProgressCard: View {
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.conversationTimelineIsScrolling) private var scrolling
+    @Environment(\.conversationDeferredMedia) private var deferLayout
     @Environment(\.phoneConversationDetailIsActive) private var detailActive
     @Environment(\.conversationMediaLayoutWillChange) private var willChangeLayout
     @Environment(\.openSubagentSession) private var openMember
@@ -106,7 +107,12 @@ struct ConversationTurnProgressCard: View {
         let revocable = presented.team != nil || presented.members.first?.relation.harnessMember == true
         let syncChanged = slot.content.planNeedsSync != presented.planNeedsSync
             || slot.content.counts[.awaitingSync] != presented.counts[.awaitingSync]
-        guard (revocable || syncChanged || (detailActive && !scrolling)), slot.content != presented else { return }
+        guard slot.content != presented else { return }
+        guard revocable || syncChanged || (detailActive && !scrolling) else {
+            // 只有松手后确实可能改变行高的内容才需要提前记住正文位置。
+            if detailActive && scrolling { deferLayout() }
+            return
+        }
         willChangeLayout()
         presented = slot.content
     }

@@ -364,7 +364,7 @@ final class ConversationTimelineScrollController {
             let wasInteracting = isInteracting
             let reachedTail = (viewport.metrics ?? metrics).map { abs($0.maximumOffsetY - $0.contentOffsetY) <= 4 } ?? false
             if wasInteracting, hasDeferredMedia, !reachedTail, mode == .readingHistory, pending == nil {
-                // 改写 isInteracting 就会触发 List 重估。仅有待发布图片时，趁原文还在屏幕上先记录它。
+                // 改写 isInteracting 就会触发 List 重估。有待展开的进度卡时，趁原文还在屏幕上先记录它。
                 beginInput()
                 isMediaAnchor = true
                 captureAnchor()
@@ -481,7 +481,16 @@ final class ConversationTimelineScrollController {
         beginInput()
     }
 
+    // 切换标签页或离开时原生列表未必再发 idle。只清手势状态，不为隐藏页发送滚动命令。
+    func endInteractionForHiddenTimeline() {
+        isInteracting = false
+        interactionStartOffset = nil
+        hasDeferredMedia = false
+        ownsAnimation = false
+    }
+
     func invalidate() {
+        endInteractionForHiddenTimeline()
         cancelPending()
         releaseAnchor()
         execute = nil

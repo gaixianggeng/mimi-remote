@@ -23,6 +23,48 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         })
     }
 
+    func testConversationScrollingDefersDiscoveryUntilLastOwnerAndNeverDelaysRevocation() {
+        let app = makeIsolatedAppStore()
+        let store = SessionStore(appStore: app, conversationStore: ConversationStore(), logStore: LogStore())
+        let first = UUID()
+        let second = UUID()
+        let row = makeBudgetSession("found", projectID: "project", source: "codex")
+        func deliver(_ rows: [AgentSession], revoked: Set<SessionID> = []) {
+            let ids = Set(rows.map(\.id))
+            store.commitOrDeferControlledGlobalSessions(
+                rows, ids: ids, revokedSessionIDs: revoked, settledControlledGlobalIDs: ids,
+                hostScope: app.activeHostScope, generation: app.connectionGeneration
+            )
+        }
+        store.setConversationScrollActive(true, owner: first)
+        store.setConversationScrollActive(true, owner: second)
+        deliver([row])
+        store.setConversationScrollActive(false, owner: first)
+        store.setConversationScrollActive(false, owner: first)
+        XCTAssertTrue(store.sessions.isEmpty, "另一个可见页面仍在惯性滚动")
+        store.setConversationScrollActive(false, owner: second)
+        XCTAssertEqual(store.sessions.map(\.id), [row.id])
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
+
+        store.setConversationScrollActive(true, owner: first)
+        deliver([row])
+        deliver([], revoked: [row.id])
+        XCTAssertTrue(store.sessions.isEmpty)
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
+        store.setConversationScrollActive(false, owner: first)
+        XCTAssertFalse(store.controlledGlobalSessionIDs.contains(row.id))
+        XCTAssertTrue(store.sessions.isEmpty)
+
+        store.setConversationScrollActive(true, owner: first)
+        deliver([row])
+        store.settlePreviousDiscoveryBeforeRefresh()
+        XCTAssertTrue(store.controlledGlobalSessionIDs.contains(row.id))
+        deliver([])
+        XCTAssertFalse(store.controlledGlobalSessionIDs.contains(row.id), "保留目录行时也应同步撤销全局资格")
+        XCTAssertNotNil(store.sessionsByID[row.id])
+        store.setConversationScrollActive(false, owner: first)
+    }
+
     func testRepeatedSingleSessionMutationsOnlyCommitRealChanges() {
         let store = SessionStore(appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore())
         let rows = (0..<100).map {
@@ -246,6 +288,8 @@ final class SessionStorePublishBudgetTests: XCTestCase {
             .store(in: &cancellables)
         WorkspaceSwipeSignpost.resetCounters()
 
+        let owner = UUID()
+        store.setConversationScrollActive(true, owner: owner)
         store.setWorkspaceHorizontalScrollActive(true)
         await store.refreshSessionLibraryIndex()
 
@@ -255,8 +299,9 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         XCTAssertEqual(store.sessions.map(\.id), [revokedGlobal.id], "拖动期间不改写现有列表")
 
         store.setWorkspaceHorizontalScrollActive(false)
-
-        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty, "停稳后延迟队列必须清空")
+        XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty, "工作区停稳后不能因会话仍在滚动而延后撤权")
+        XCTAssertFalse(store.controlledGlobalSessionIDs.contains(revokedGlobal.id))
+        store.setConversationScrollActive(false, owner: owner)
         XCTAssertEqual(
             Set(store.sessions.map(\.id)),
             [keptDir.id, discoveredGlobal.id],
@@ -288,6 +333,7 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         )
         store.recentWorkspaces = [workspace]
 
+        store.setConversationScrollActive(true, owner: UUID())
         store.setWorkspaceHorizontalScrollActive(true)
         await store.refreshSessionLibraryIndex()
         XCTAssertFalse(store.deferredSessionLibraryCommits.isEmpty)
@@ -300,6 +346,7 @@ final class SessionStorePublishBudgetTests: XCTestCase {
         store.setWorkspaceHorizontalScrollActive(false)
 
         XCTAssertTrue(store.deferredSessionLibraryCommits.isEmpty)
+        XCTAssertTrue(store.scrollingConversationOwners.isEmpty)
         XCTAssertTrue(store.sessions.isEmpty, "切 Host 后旧延迟批次不得落地污染新 Host")
     }
 
