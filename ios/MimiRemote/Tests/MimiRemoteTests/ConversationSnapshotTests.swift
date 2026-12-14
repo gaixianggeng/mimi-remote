@@ -427,7 +427,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         sessionStore.selectedSessionID = sessionID
 
         return ConversationView()
-            .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
             .hidingTopScrollEdgeForSnapshot()
             .environmentObject(sessionStore)
             .environmentObject(conversationStore)
@@ -766,7 +765,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             .environmentObject(theme)
             .environment(\.phoneConversationKeyboardVisible, keyboardVisible)
             .environment(\.dynamicTypeSize, type)
-            .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
             .environment(\.horizontalSizeClass, size.width < 600 ? .compact : .regular)
             .environment(\.colorScheme, scheme)
             .frame(width: size.width, height: size.height)
@@ -1208,7 +1206,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
             .environmentObject(theme)
             .environment(\.colorScheme, .dark)
             .environment(\.horizontalSizeClass, .regular)
-            .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
             try await assertStabilizedConversationSnapshot(
                 of: view, size: CGSize(width: 744, height: 252), precision: 0.995,
                 scheme: .dark, named: label, warmUpRenderer: true
@@ -1466,7 +1463,6 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 detail.hidingTopScrollEdgeForSnapshot()
             }
         }
-            .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
             .environmentObject(sessionStore)
             .environmentObject(conversationStore)
             .environmentObject(themeStore)
@@ -1685,8 +1681,8 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
         .padding(16)
         .environmentObject(themeStore)
         .environment(\.colorScheme, .dark)
-        .background(themeStore.tokens(for: .dark).background)
         .frame(width: 744, height: 190)
+        .background(themeStore.tokens(for: .dark).background)
 
         assertSnapshot(
             of: view,
@@ -2086,7 +2082,7 @@ final class ConversationSnapshotTests: SimplifiedChineseSnapshotTestCase {
 
         return NavigationStack {
             SessionListView(
-                manageConnections: hasBottomTabBar ? {} : nil,
+                isPhone: hasBottomTabBar,
                 prefersTableDensity: prefersTable,
                 // 与生产布局一致：iPhone / iPad mini 竖屏使用紧凑导航，宽屏才显示完整搜索框。
                 usesCompactNavigation: width < WorkbenchSidebarSurfaceMetrics.minimumContainerWidth,

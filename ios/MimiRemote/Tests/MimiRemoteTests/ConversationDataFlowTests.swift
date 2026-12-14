@@ -2815,7 +2815,9 @@ final class ConversationDataFlowTests: XCTestCase {
             activeTurnID: "turn_initial"
         )
         let firstApproval = ApprovalSummary(id: "approval_first", title: "第一次", kind: "command", count: 1)
-        let lastApproval = ApprovalSummary(id: "approval_last", title: "最后一次", kind: "command", count: 2)
+        let lastApproval = ApprovalSummary(
+            id: "approval_last", title: "最后一次", kind: "command", count: 2, owningSessionID: sessionID
+        )
         let firstInput = AgentUserInputRequest(
             id: "input_first",
             threadID: sessionID,
@@ -2908,7 +2910,8 @@ final class ConversationDataFlowTests: XCTestCase {
             id: "approval_reentrant",
             title: "重入审批",
             kind: "command",
-            count: 1
+            count: 1,
+            owningSessionID: sessionID
         )
         store.sessions = [session]
 
@@ -2983,7 +2986,8 @@ final class ConversationDataFlowTests: XCTestCase {
             id: "approval_publisher_reentrant",
             title: "发布期间审批",
             kind: "command",
-            count: 1
+            count: 1,
+            owningSessionID: sessionID
         )
         store.sessions = [session]
 

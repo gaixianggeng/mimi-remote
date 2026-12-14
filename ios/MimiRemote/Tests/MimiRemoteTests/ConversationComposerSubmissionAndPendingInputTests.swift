@@ -439,7 +439,6 @@ extension ConversationDataFlowTests {
                 .environmentObject(theme)
                 .environment(\.phoneConversationKeyboardVisible, keyboard)
                 .environment(\.horizontalSizeClass, .compact)
-                .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
                 .defaultAppStorage(defaults)
                 .frame(width: 374, height: 360)
         }
@@ -507,7 +506,6 @@ extension ConversationDataFlowTests {
                 .environmentObject(theme)
                 .environment(\.dynamicTypeSize, type)
                 .environment(\.horizontalSizeClass, width < 600 ? .compact : .regular)
-                .environment(\.composerClipboardImageMetadata, { (hasImages: false, changeCount: 0) })
                 .defaultAppStorage(defaults)
                 .frame(width: width, height: 400)
         }
@@ -1677,6 +1675,34 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
         XCTAssertEqual(size.height, ConversationMetrics.hitTarget, accuracy: 0.5)
     }
 
+    func testExpandedPhoneStatusFitsItsContentUntilSpaceRunsOut() throws {
+        let owner = ClaudeSessionOwner(entrypoint: "cli", kind: "interactive", status: "busy", pid: nil)
+        let suite = "PhoneStatusHeight.\(UUID().uuidString)"
+        let theme = ThemeStore(defaults: try XCTUnwrap(UserDefaults(suiteName: suite)))
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+
+        func height(limit: CGFloat) -> CGFloat {
+            var tray = makeTray(
+                ownershipNotice: SessionOwnershipNotice(sessionID: "held", owner: owner),
+                usage: CodexUsageDisplaySummary.make(
+                    rateLimit: RateLimitSummary(limitName: "Gemini", primaryUsedPercent: 90)
+                ),
+                usesPhoneLayout: true,
+                isGoalExpanded: true
+            )
+            tray.phoneDetailHeightLimit = limit
+            return UIHostingController(rootView: tray.environmentObject(theme))
+                .sizeThatFits(in: CGSize(width: 358, height: 700)).height
+        }
+
+        let header = ConversationMetrics.hitTarget + ConversationMetrics.composerSpacing
+        let short = height(limit: 220)
+        XCTAssertGreaterThanOrEqual(short, header + 2 * ConversationMetrics.hitTarget)
+        XCTAssertLessThan(short, header + 220)
+        XCTAssertEqual(height(limit: 300), short, accuracy: 0.5, "屏幕变高不应给短详情增加留白")
+        XCTAssertEqual(height(limit: 72), header + 72, accuracy: 0.5, "键盘上方空间紧张时仅限高详情")
+    }
+
     func testPhoneStatusRowLeavesTheModelInTheToolbar() {
         let themeStore = ThemeStore()
         let owner = ClaudeSessionOwner(entrypoint: "claude-desktop", kind: "interactive", status: "running", pid: 4242)
@@ -1752,6 +1778,46 @@ final class ComposerStatusTrayBehaviorTests: XCTestCase {
             onClearGoal: {},
             onToggleGoalExpanded: {}
         )
+    }
+}
+
+extension ConversationSnapshotTests {
+    func testExpandedPhoneComposerWithOwnershipAndUsageWithoutKeyboard() async throws {
+        // 固定英文以覆盖换行，并避免依赖模拟器是否已安装中文字体。
+        UserDefaults.standard.set(AppLanguage.english.rawValue, forKey: AppLanguage.preferenceKey)
+        let suite = "PhoneStatus.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        theme.mode = .dark
+        // 只比较内容布局，避免不同系统的玻璃折射改变整张卡片的底色。
+        theme.interfaceStyle = .classic
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+        var session = makeSession(
+            id: "held", projectID: "demo", title: "Demo", status: "running", source: "claude"
+        )
+        session.canAcceptDirectInput = false
+        session.claudeOwner = ClaudeSessionOwner(entrypoint: "cli", kind: "interactive", status: "busy", pid: nil)
+        session.rateLimit = RateLimitSummary(limitName: "Gemini", primaryUsedPercent: 90)
+        store.sessions = [session]
+        store.selectedSessionID = session.id
+
+        let size = CGSize(width: 390, height: 500)
+        let view = ComposerView(availableWidth: 374, initialGoalStatusExpanded: true)
+            .environmentObject(store)
+            .environmentObject(theme)
+            .environment(\.themeInterfaceStyle, theme.interfaceStyle)
+            .environment(\.colorScheme, .dark)
+            .environment(\.horizontalSizeClass, .compact)
+            .environment(\.phoneConversationKeyboardVisible, false)
+            .environment(\.phoneConversationAvailableHeight, 700)
+            .defaultAppStorage(defaults)
+            .padding(8)
+            .frame(width: size.width, height: size.height, alignment: .bottom)
+            .background(theme.tokens(for: .dark).background)
+        try await assertStabilizedConversationSnapshot(of: view, size: size, scheme: .dark, warmUpRenderer: true)
     }
 }
 

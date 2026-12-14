@@ -23,6 +23,7 @@ struct UnifiedWorkbenchShell: View {
     @StateObject var settingsNavigation = SettingsNavigationState()
     @StateObject var settingsQRCodeScanner = ConnectionQRCodeScannerPresentation()
     @State private var lastCompactNavigation: Bool?
+    @State private var isLandscapeWindow = false
     @State var settingsModalHasCompactWidth: Bool?
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @SceneStorage("workbench.floatingSidebarVisible") private var storedFloatingSidebarVisible = true
@@ -231,7 +232,16 @@ struct UnifiedWorkbenchShell: View {
             WorkbenchSizeTransitionObserver(gate: layoutModeCommitGate)
                 .accessibilityHidden(true)
         }
-        .background(tokens.background.ignoresSafeArea())
+        .background {
+            // 只测量整个窗口。键盘或顶部横幅压缩正文时，竖屏侧栏不应误显示设备菜单。
+            tokens.background
+                .onGeometryChange(for: Bool.self) { proxy in
+                    proxy.size.width > proxy.size.height
+                } action: { isLandscape in
+                    isLandscapeWindow = isLandscape
+                }
+                .ignoresSafeArea()
+        }
         .safeAreaInset(edge: .top, spacing: 0) {
             if appStore.requiresRePairing {
                 credentialsInvalidBanner(tokens: tokens)
@@ -913,14 +923,15 @@ struct UnifiedWorkbenchShell: View {
             )
             .fixedSize()
 
-            HostSwitcherMenu(
-                presentation: .sidebar,
-                usesCondensedSidebarMetrics: usesFloatingChrome,
-                manageConnections: {
-                    open(.me, layout: layout)
-                }
-            )
-            .layoutPriority(1)
+            if layout.showsSidebarHostSwitcher(isLandscapeWindow: isLandscapeWindow) {
+                HostSwitcherMenu(
+                    usesCondensedSidebarMetrics: usesFloatingChrome,
+                    manageConnections: {
+                        openConnectionSettings(layout: layout)
+                    }
+                )
+                .layoutPriority(1)
+            }
         }
         .frame(width: constrainedWidth, alignment: .leading)
     }
@@ -1167,11 +1178,7 @@ struct UnifiedWorkbenchShell: View {
         layout: WorkbenchLayout,
         bottomContentMargin: CGFloat? = nil
     ) -> some View {
-        let manageConnections: (() -> Void)? = layout.usesCompactNavigation && layout.isPhone
-            ? { openConnectionSettings(layout: layout) }
-            : nil
-
-        return SessionListView(
+        SessionListView(
             allSessionsRequestID: $allSessionsRequestID,
             onNewSession: { source in
                 presentSheet(.newSession, source: source)
@@ -1183,10 +1190,10 @@ struct UnifiedWorkbenchShell: View {
                 // 首次使用空态与侧栏共用同一路由，紧凑布局切 Tab，宽屏切换详情列。
                 open(.workspaces, layout: layout)
             },
-            manageConnections: manageConnections,
             onConnectComputer: {
                 openConnectionSettings(layout: layout)
             },
+            isPhone: layout.isPhone,
             prefersTableDensity: layout.prefersSessionTableDensity,
             usesCompactNavigation: layout.usesCompactNavigation,
             visibleSessionID: navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation),
@@ -1211,9 +1218,8 @@ struct UnifiedWorkbenchShell: View {
         )
         return WorkspaceWorkbenchRootView(
             usesCompactNavigation: layout.usesCompactNavigation,
-            isPhone: layout.isPhone,
             bottomContentMargin: bottomContentMargin,
-            onManageConnections: {
+            onConnectComputer: {
                 openConnectionSettings(layout: layout)
             },
             onOpenSession: { session in

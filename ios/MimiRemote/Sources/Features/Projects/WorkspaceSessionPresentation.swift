@@ -225,14 +225,29 @@ enum WorkspaceSessionPresentation {
     }
 }
 
-/// 工作区与会话列表共用分组间距，保留工作区标题下方的留白。
+/// 工作区的状态分组和时间分界共用一套标题布局。
 enum WorkspaceSessionRowMetrics {
-    /// 小节标题与上一段最后一行之间的留白。它必须明显大于行内间距，
-    /// 因为扁平列表里分组边界完全由这段留白表达，没有卡片边缘可依。
     static let sectionBoundarySpacing = ConversationMetrics.sectionSpacing
-    /// 小节标题到它所辖第一行之间的留白，明显小于 `sectionBoundarySpacing`，
-    /// 标题才会被读成"属于下面这段"而不是浮在两段中间。
     static let sectionHeaderBottomSpacing: CGFloat = 6
+
+    static func sectionHeaderInsets(
+        rowDensity: SessionIndexRowDensity,
+        showsRuntime: Bool,
+        isPhone: Bool,
+        isFirst: Bool
+    ) -> EdgeInsets {
+        // iPhone 对齐会话行第一个可见元素。图标在前导槽内居中，单通道筛选时没有这个槽。
+        let leading = isPhone && showsRuntime
+            ? rowDensity.horizontalPadding + SessionIndexRowDensity.runtimeIconInset
+            : rowDensity.titleInset(showsRuntime: showsRuntime)
+        let spacing: CGFloat = isPhone ? 10 : sectionBoundarySpacing
+        return EdgeInsets(
+            top: isFirst ? 0 : spacing,
+            leading: leading,
+            bottom: isPhone ? 2 : sectionHeaderBottomSpacing,
+            trailing: rowDensity.horizontalPadding
+        )
+    }
 }
 
 /// 新建会话按钮浮在列表右下角。它不再与筛选器并排，因此可以画得比原来的 36pt 更实体；

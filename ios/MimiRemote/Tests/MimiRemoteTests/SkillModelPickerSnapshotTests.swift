@@ -286,7 +286,7 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         XCTAssertEqual(ModelReasoningGridCatalog.effortTitle(.ultra), "Ultra")
     }
 
-    func testNarrowListTracksSelectedModelOutsideFirstThreeRows() {
+    func testAccessibilityListTracksSelectedModelOutsideFirstThreeRows() {
         let fourth = CodexAppServerModelOption(
             id: "other", title: "Other", supportedReasoningEfforts: ["medium", "high"]
         )
@@ -296,8 +296,24 @@ final class SkillModelPickerSnapshotTests: SimplifiedChineseSnapshotTestCase {
         XCTAssertFalse(grid.models.contains { $0.id == fourth.id })
         XCTAssertEqual(grid.listModel(for: selection, options: catalog)?.id, fourth.id)
         XCTAssertNil(grid.listModel(for: selection, options: codex56SnapshotModels))
-        XCTAssertGreaterThan(grid.minimumGridWidth, 320)
-        XCTAssertLessThanOrEqual(grid.minimumGridWidth, 390)
+    }
+
+    func testPhoneGridFitsFourEffortsAndPreservesExtraColumns() {
+        let codex = ModelReasoningGridCatalog.layout(runtimeProvider: "codex", options: codex56SnapshotModels)
+        let claude = ModelReasoningGridCatalog.layout(runtimeProvider: "claude", options: claudeCatalogSnapshotModels)
+        for grid in [codex, claude] {
+            XCTAssertEqual(grid.modelRowCount, 3)
+            XCTAssertEqual(grid.effortColumnCount, 4)
+            XCTAssertEqual(grid.minimumGridWidth, 320)
+        }
+
+        let model = CodexAppServerModelOption(
+            id: "five-efforts", title: "Five efforts", runtimeProvider: "agy",
+            supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"]
+        )
+        let widerGrid = ModelReasoningGridCatalog.layout(runtimeProvider: "agy", options: [model])
+        XCTAssertEqual(widerGrid.effortColumnCount, 5)
+        XCTAssertEqual(widerGrid.minimumGridWidth, 364)
     }
 
     func testModelPickerContentHeightTracksVisibleModelRows() {

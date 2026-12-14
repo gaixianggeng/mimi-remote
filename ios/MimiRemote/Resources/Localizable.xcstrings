@@ -6616,40 +6616,6 @@
         }
       }
     },
-    "ui.clipboard_has_image": {
-      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Image on clipboard"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "剪贴板里有一张图片"
-          }
-        }
-      }
-    },
-    "ui.clipboard_image_unreadable": {
-      "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Couldn’t read the image on the clipboard."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法读取剪贴板里的图片。"
-          }
-        }
-      }
-    },
     "ui.close": {
       "comment": "User-facing UI text. Keep this stable semantic key; never use catalog values for protocol fields or log parsing.",
       "localizations": {
@@ -53199,6 +53165,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "猪八戒"
+          }
+        }
+      }
+    },
+    "ui.workspace_current_directory_inline": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sessions in this directory only"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "仅显示当前目录的会话"
           }
         }
       }

@@ -687,15 +687,14 @@ extension ConversationDataFlowTests {
     }
 
     func testCompactWorkspaceStripReservesWholeNeighborsBeforeAndAfterMeasurement() {
-        // 手机首帧仅知道扣除页面边距的宽度，后续滚动区测量已扣过两枚固定按钮。
+        // 手机首帧仅知道扣除页面边距的宽度，后续滚动区测量只扣除目录按钮和间距。
         let contentWidth: CGFloat = 375 - 32 - 20
-        let viewport = contentWidth - 2 * (WorkbenchChromeIconMetrics.minimumHitTarget + WorkspaceStripLayout.compactControlSpacing)
+        let viewport = contentWidth - WorkbenchChromeIconMetrics.minimumHitTarget - WorkspaceStripLayout.compactControlSpacing
         func limit(_ measured: CGFloat) -> CGFloat? {
             WorkspaceStripLayout.compactNameWidthLimit(
                 projectCount: 3,
                 viewportWidth: measured,
-                contentWidth: contentWidth,
-                showsHostSwitcher: true
+                contentWidth: contentWidth
             )
         }
 
@@ -704,6 +703,36 @@ extension ConversationDataFlowTests {
         XCTAssertEqual(limit(0), limit(viewport))
         XCTAssertEqual(limit(viewport), viewport - expanded - 2 * neighbor)
         XCTAssertEqual(limit(180), 180 - expanded - neighbor)
+    }
+
+    func testPhoneWorkspaceSectionHeadersAlignWithFirstVisibleRowContent() {
+        let density = SessionIndexRowDensity.compact
+        let all = WorkspaceSessionRowMetrics.sectionHeaderInsets(
+            rowDensity: density, showsRuntime: true, isPhone: true, isFirst: false
+        )
+        let iconLeading = density.horizontalPadding + (density.stateGutterWidth - SessionIndexRowDensity.runtimeIconSize) / 2
+        XCTAssertEqual(all.leading, iconLeading)
+        XCTAssertLessThan(all.top, WorkspaceSessionRowMetrics.sectionBoundarySpacing)
+        XCTAssertLessThan(all.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
+        XCTAssertGreaterThan(all.top, all.bottom)
+
+        let filtered = WorkspaceSessionRowMetrics.sectionHeaderInsets(
+            rowDensity: density, showsRuntime: false, isPhone: true, isFirst: true
+        )
+        XCTAssertEqual(filtered.leading, density.horizontalPadding)
+        XCTAssertEqual(filtered.top, 0)
+        XCTAssertEqual(filtered.bottom, all.bottom)
+    }
+
+    func testTabletWorkspaceSectionHeadersKeepTitleAlignmentEvenInSplitView() {
+        for density in [SessionIndexRowDensity.compact, .table] {
+            let insets = WorkspaceSessionRowMetrics.sectionHeaderInsets(
+                rowDensity: density, showsRuntime: true, isPhone: false, isFirst: false
+            )
+            XCTAssertEqual(insets.leading, density.titleInset(showsRuntime: true))
+            XCTAssertEqual(insets.top, WorkspaceSessionRowMetrics.sectionBoundarySpacing)
+            XCTAssertEqual(insets.bottom, WorkspaceSessionRowMetrics.sectionHeaderBottomSpacing)
+        }
     }
 
     func testWorkspaceDetailUsesCompactContainerWidthUntilPageReportsItsOwnWidth() {
@@ -1058,5 +1087,164 @@ extension ConversationDataFlowTests {
             timeZone: shanghai
         )
         XCTAssertEqual(cache.missCount, 5)
+    }
+}
+
+@MainActor
+extension WorkspaceStripPresentationTests {
+    func testTabletDirectoryScopeAndContinuousRecentSessions() async throws {
+        let now = Date(timeIntervalSince1970: 1_785_105_600)
+        let sessions = [("整理项目笔记", 2), ("检查界面布局", 14), ("更新工作区设置", 16)].map { title, hours in
+            makeSession(
+                id: "recent-\(hours)", projectID: "demo", title: title,
+                status: SessionStatus.completed.rawValue, source: "codex", runtimeProvider: "codex",
+                updatedAt: now.addingTimeInterval(-Double(hours) * 3600)
+            )
+        }
+        XCTAssertEqual(WorkspaceSessionAgeBoundary.firstStaleIndex(in: sessions, now: now), 1)
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(), logStore: LogStore()
+        )
+        let suite = "WorkspaceScopeLayout.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let theme = ThemeStore(defaults: defaults)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previous = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previous?.makeKey()
+        }
+
+        for (width, type) in [(CGFloat(850), DynamicTypeSize.large), (320, .accessibility3)] {
+            let height: CGFloat = type.isAccessibilitySize ? 640 : 360
+            let inlinePicker = WorkspaceStripLayout.usesInlineRuntimePicker(
+                viewportWidth: width,
+                hasBottomTabBar: false, dynamicTypeSize: type
+            )
+            let view = WorkspaceDetailView(
+                statusLine: EmptyView(), showsStatusLine: false, showsInlineRuntimePicker: inlinePicker,
+                recentSessions: sessions, unreadHistorySessionIDs: [], sessionLoadState: .loaded,
+                hasInitialSessionContent: true, canLoadMoreSessions: false, browseScope: .constant(.single(.codex)),
+                confirmedRuntimeProviders: ["codex"], onRetryUnavailable: { _ in false },
+                currentDate: { now }, onRefreshSessions: {}, onLoadMoreSessions: {},
+                onStartSession: { _ in }, onOpenSession: { _ in }
+            )
+            .environmentObject(store)
+            .environmentObject(theme)
+            .environment(\.workbenchHasCompactTabBar, width < 600)
+            .environment(\.compactWorkspaceWidth, width)
+            .environment(\.workspaceOpenAllSessions, {})
+            .environment(\.accessibilityEnabled, true)
+            .environment(\.dynamicTypeSize, type)
+            .environment(\.colorScheme, .dark)
+            .frame(width: width, height: height)
+            let host = UIHostingController(rootView: view)
+            host.safeAreaRegions = []
+            window.frame = CGRect(x: 0, y: 0, width: width, height: height)
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+
+            func frame(_ id: String) -> CGRect? {
+                findAccessibilityElement(identifier: "workspace.\(id)", in: host.view)?.accessibilityFrame
+            }
+            let ready = await waitUntil(timeout: .seconds(4)) {
+                window.layoutIfNeeded()
+                host.view.layoutIfNeeded()
+                return frame("session.recent-16")?.isEmpty == false
+            }
+            XCTAssertTrue(ready)
+            let scope = try XCTUnwrap(frame("currentDirectorySessions"))
+            let link = try XCTUnwrap(frame("viewAllSessions"))
+            let first = try XCTUnwrap(frame("session.recent-2"))
+            XCTAssertGreaterThanOrEqual(link.height, 44)
+            XCTAssertLessThanOrEqual(link.maxY, first.minY)
+            if type.isAccessibilitySize {
+                XCTAssertGreaterThanOrEqual(link.minY, scope.maxY)
+                XCTAssertEqual(link.minX, scope.minX, accuracy: 1)
+            } else {
+                XCTAssertEqual(scope.midY, link.midY, accuracy: 1)
+                XCTAssertLessThan(scope.maxX, link.minX)
+                XCTAssertEqual(scope.minX, first.minX + SessionIndexRowDensity.table.horizontalPadding, accuracy: 1)
+                let second = try XCTUnwrap(frame("session.recent-14"))
+                let third = try XCTUnwrap(frame("session.recent-16"))
+                XCTAssertEqual(second.minY - first.maxY, third.minY - second.maxY, accuracy: 1)
+            }
+            let image = UIGraphicsImageRenderer(bounds: host.view.bounds).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+            let attachment = XCTAttachment(image: image)
+            attachment.name = "workspace-scope-\(Int(width))"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+}
+
+// 工作区顶部筛选器与新建按钮的可用宽度。
+extension WorkspaceStripPresentationTests {
+    func testBottomTabBarAlwaysKeepsRuntimeMenuAndInlineNewSessionEntry() {
+        XCTAssertFalse(
+            WorkspaceStripLayout.usesInlineRuntimePicker(
+                viewportWidth: 1_200,
+                hasBottomTabBar: true
+            )
+        )
+    }
+
+    func testInlineRuntimeThresholdUsesContentWidthAfterHorizontalPadding() {
+        let thresholdViewportWidth = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth
+            + WorkspaceStripLayout.horizontalPadding * 2
+
+        XCTAssertFalse(
+            WorkspaceStripLayout.usesInlineRuntimePicker(
+                viewportWidth: thresholdViewportWidth - 1,
+                hasBottomTabBar: false
+            )
+        )
+        XCTAssertTrue(
+            WorkspaceStripLayout.usesInlineRuntimePicker(
+                viewportWidth: thresholdViewportWidth,
+                hasBottomTabBar: false
+            )
+        )
+    }
+
+    func testInlineRuntimeThresholdFollowsSharedContentPadding() {
+        let contentPadding: CGFloat = 40
+        let threshold = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth + contentPadding * 2
+
+        XCTAssertEqual(
+            WorkspaceStripLayout.minimumContentWidth(viewportWidth: threshold, contentPadding: contentPadding),
+            WorkspaceStripLayout.inlineRuntimePickerMinimumWidth
+        )
+        XCTAssertFalse(WorkspaceStripLayout.usesInlineRuntimePicker(
+            viewportWidth: threshold - 1,
+            hasBottomTabBar: false,
+            contentPadding: contentPadding
+        ))
+        XCTAssertTrue(WorkspaceStripLayout.usesInlineRuntimePicker(
+            viewportWidth: threshold,
+            hasBottomTabBar: false,
+            contentPadding: contentPadding
+        ))
+    }
+
+    func testInlineRuntimePickerUsesFullWidthWithoutReservingADeviceButton() {
+        // 额外启用一个 Runtime 后，刚好够用的宽度也能容纳筛选器。
+        let threshold = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth(enabledRuntimeCount: 3)
+            + WorkspaceStripLayout.horizontalPadding * 2
+        XCTAssertTrue(WorkspaceStripLayout.usesInlineRuntimePicker(
+            viewportWidth: threshold,
+            hasBottomTabBar: false,
+            enabledRuntimeCount: 3
+        ))
+        XCTAssertFalse(WorkspaceStripLayout.usesInlineRuntimePicker(
+            viewportWidth: threshold - 1,
+            hasBottomTabBar: false,
+            enabledRuntimeCount: 3
+        ))
     }
 }

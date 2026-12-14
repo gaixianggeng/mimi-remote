@@ -38,6 +38,9 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
                 "--debug-seed-ui"
             ]
         }
+        if name.contains("testModelGridKeepsDragDestination") {
+            app.launchArguments += ["--debug-open-conversation", "--debug-seed-store-ui"]
+        }
         if name.contains("testMCPToolApprovalShowsScopedTrustActions") {
             app.launchArguments.append("--debug-seed-mcp-approval-ui")
         }
@@ -492,6 +495,34 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         }
     }
 
+    func testIPadHostSwitcherFollowsRotationWithoutLeavingWorkspace() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "仅 iPad 有横屏侧栏")
+        try rotate(to: .landscapeLeft)
+        try skipUnlessRegularWorkbenchWidth("设备快捷切换")
+        try relaunchDirectlyIntoWorkspaces()
+        try enterWorkbenchIfNeeded()
+        let menu = app.descendant(identifier: "hostSwitcher.sidebar.menu")
+        let workspace = app.descendant(identifier: "workspace.card.debug-sample-app")
+        XCTAssertTrue(menu.waitForExistence(timeout: 8))
+        XCTAssertTrue(workspace.waitForExistence(timeout: 8))
+
+        try rotate(to: .portrait)
+        XCTAssertTrue(menu.waitForNonExistence(timeout: 8))
+        XCTAssertFalse(app.descendant(identifier: "hostSwitcher.toolbar.menu").exists)
+        XCTAssertTrue(workspace.waitForExistence(timeout: 8))
+        let devices = app.descendant(identifier: app.frame.width >= 860 ? "sidebar.devices" : "compactTab.devices")
+        XCTAssertTrue(devices.waitForExistence(timeout: 8), "隐藏快捷入口时必须保留设备页")
+
+        try rotate(to: .landscapeRight)
+        XCTAssertTrue(menu.waitForExistence(timeout: 8))
+        XCTAssertTrue(workspace.waitForExistence(timeout: 8))
+        menu.tap()
+        let manage = firstExistingButton(labels: ["管理连接", "Manage Connections"], timeout: 6)
+        XCTAssertNotNil(manage)
+        manage?.tap()
+        XCTAssertTrue(app.descendant(identifier: "settings.devices.page").waitForExistence(timeout: 8))
+    }
+
     func testInspectorPresentationSurvivesIPadRotation() throws {
         try XCTSkipUnless(
             UIDevice.current.userInterfaceIdiom == .pad,
@@ -834,6 +865,44 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
         XCTAssertTrue(app.buttons["Tailcat"].exists, "连接测速应支持 Tailcat")
     }
 
+    func testModelGridKeepsDragDestination() throws {
+        let model = app.descendant(identifier: "composer.model")
+        XCTAssertTrue(model.waitForExistence(timeout: 10))
+        model.tap()
+
+        func cells(_ effort: String) -> XCUIElementQuery {
+            app.buttons.matching(NSPredicate(format: "label ENDSWITH %@", ", " + effort))
+        }
+        let first = cells("Medium").firstMatch
+        let neighbor = cells("High").firstMatch
+        let diagonal = cells("Extra High").element(boundBy: 1)
+        XCTAssertTrue(first.waitForExistence(timeout: 5))
+        first.tap()
+        XCTAssertTrue(first.isSelected)
+
+        func drag(_ from: XCUIElement, to target: XCUIElement, startX: CGFloat = 0.5, endX: CGFloat = 0.5) {
+            from.coordinate(withNormalizedOffset: CGVector(dx: startX, dy: 0.5)).press(
+                forDuration: 0.1,
+                thenDragTo: target.coordinate(withNormalizedOffset: CGVector(dx: endX, dy: 0.5)),
+                withVelocity: .fast, thenHoldForDuration: 0
+            )
+            XCTAssertTrue(target.isSelected, "拖选松手后应保留落点：\(target.label)")
+        }
+        // 刚越过分界线就松手，仍在起点按钮的触摸容错范围内。
+        drag(first, to: neighbor, startX: 0.75, endX: 0.15)
+        drag(neighbor, to: first)
+        drag(first, to: diagonal)
+        first.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(
+            forDuration: 0.1,
+            thenDragTo: first.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: -0.6))
+        )
+        XCTAssertTrue(diagonal.isSelected, "拖出宫格取消时应保留上一次选择")
+        dismissPresentedMenuOrPopover()
+        model.tap()
+        XCTAssertTrue(diagonal.waitForExistence(timeout: 5))
+        XCTAssertTrue(diagonal.isSelected, "重开后仍应显示实际提交的模型与强度")
+    }
+
     func testComposerPlanGoalAndModelMenusSurviveRotationWithoutCrash() throws {
         try openComposerIfNeeded()
 
@@ -1083,20 +1152,12 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
     func testWorkspaceKeepsGitInCardMenuOnlyAndHostSwitcherUsable() throws {
         try relaunchDirectlyIntoWorkspaces()
 
-        let toolbarHostSwitcher = app.descendant(identifier: "hostSwitcher.toolbar.menu")
-        if UIDevice.current.userInterfaceIdiom == .pad && app.frame.width < 860 {
-            XCTAssertFalse(toolbarHostSwitcher.exists)
-            let devices = app.descendant(identifier: "compactTab.devices")
-            XCTAssertTrue(devices.waitForExistence(timeout: 8))
-            devices.tap()
-            XCTAssertTrue(app.descendant(identifier: "settings.devices.page").waitForExistence(timeout: 8))
-            app.descendant(identifier: "compactTab.workspaces").tap()
-        } else {
-            let sidebarHostSwitcher = app.descendant(identifier: "hostSwitcher.sidebar.menu")
-            let hostSwitcher = toolbarHostSwitcher.waitForExistence(timeout: 3)
-                ? toolbarHostSwitcher
-                : sidebarHostSwitcher
-            XCTAssertTrue(hostSwitcher.waitForExistence(timeout: 10), "工作区应保留当前布局对应的主机切换入口")
+        XCTAssertFalse(app.descendant(identifier: "hostSwitcher.toolbar.menu").exists)
+        let hostSwitcher = app.descendant(identifier: "hostSwitcher.sidebar.menu")
+        let hasSidebar = UIDevice.current.userInterfaceIdiom == .pad && app.frame.width >= 860
+        if hasSidebar && app.frame.width > app.frame.height {
+            try enterWorkbenchIfNeeded()
+            XCTAssertTrue(hostSwitcher.waitForExistence(timeout: 10), "横屏侧栏应保留主机切换入口")
             assertMinimumTouchTarget(hostSwitcher, named: "工作区主机切换入口")
             hostSwitcher.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap()
             let checkHostStatus = firstExistingButton(labels: ["检查主机状态", "Check Host Status"], timeout: 6)
@@ -1107,6 +1168,12 @@ final class MimiRemotePhysicalSmokeUITests: XCTestCase {
             if let checkHostStatus {
                 XCTAssertTrue(checkHostStatus.waitForNonExistence(timeout: 5), "主机菜单应能关闭")
             }
+        } else {
+            try openMacConnection()
+            XCTAssertFalse(hostSwitcher.exists)
+            let workspaces = app.descendant(identifier: hasSidebar ? "sidebar.workspaces" : "compactTab.workspaces")
+            XCTAssertTrue(workspaces.waitForExistence(timeout: 8))
+            workspaces.tap()
         }
 
         let openDirectory = app.descendant(identifier: "workspace.toolbar.openDirectory")
