@@ -611,11 +611,11 @@ private struct ConversationImagePreviewContent: View {
         let width = min(ConversationImagePreview.thumbnailWidth, contentSizedMaxWidth ?? .infinity)
         let height = min(ConversationImagePreview.thumbnailHeight, maxHeight)
         VStack(alignment: .leading, spacing: 6) {
-            // 透明占位决定行高和图注宽度。图片按比例贴合消息边缘，网格内仍居中。
+            // 透明占位决定行高和图注宽度，缩略图按所在消息或文件网格的对齐方式显示。
             Color.clear
                 .frame(minWidth: 0, maxWidth: fillsAvailableWidth ? .infinity : width)
                 .frame(height: height)
-                .overlay(alignment: fillsAvailableWidth ? .center : contentAlignment) { content }
+                .overlay(alignment: contentAlignment) { content }
             if showsCaption, let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
                 Text(title)
                     .font(style.captionFont)

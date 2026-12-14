@@ -327,6 +327,7 @@ struct ConversationMessageContent: View {
                         maxHeight: 208,
                         showsCaption: false,
                         fillsAvailableWidth: true,
+                        contentAlignment: .center,
                         galleryPresentationOverride: context.presentation(forRawIndex: index)
                     )
                     .frame(height: 220, alignment: .center)
