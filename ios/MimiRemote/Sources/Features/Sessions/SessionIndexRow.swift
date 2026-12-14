@@ -533,6 +533,7 @@ struct SessionIndexRow: View {
     @ScaledMetric(relativeTo: .footnote) private var metadataPointSize = ConversationMetrics.metadataSize
     @ScaledMetric(relativeTo: .footnote) private var timestampPointSize: CGFloat = 13
     @ScaledMetric(relativeTo: .footnote) private var statusIconPointSize: CGFloat = 10
+    @ScaledMetric(relativeTo: .subheadline) private var computerIconPointSize: CGFloat = 14
 
     let session: AgentSession
     let foregroundActivity: SessionForegroundActivity?
@@ -694,22 +695,40 @@ struct SessionIndexRow: View {
         // 两者叠在一起会读成"状态变了"；选中只留背景填充。
     }
 
+    private enum TitleMetadata {
+        case timestamp
+        case statusText
+        case computerIcon
+    }
+
+    private var titleMetadata: TitleMetadata {
+        guard isSessionLibrary else { return .timestamp }
+        let status = self.status
+        guard shouldShowStatusLabel(status) else { return .timestamp }
+        // 运行和待确认也使用同一电脑符号，须保留具体状态文案。
+        if status.tone == .neutral && status.staysVisibleInList && status.systemImage == "desktopcomputer" {
+            return .computerIcon
+        }
+        return .statusText
+    }
+
     @ViewBuilder
     private func titleBlock(tokens: ThemeTokens) -> some View {
         let hasBadge = session.cwdMissing == true
+        let metadata = titleMetadata
         let canMoveMetadata = isSessionLibrary && (
-            shouldShowStatusLabel || isArchived || reminder != nil || isObserving ||
-                (showsWorkspacePin && isPinned) || dynamicTypeSize.isAccessibilitySize
+            metadata == .statusText || isArchived || reminder != nil || isObserving ||
+                (showsWorkspacePin && isPinned) || (metadata == .timestamp && dynamicTypeSize.isAccessibilitySize)
         )
         if hasBadge || canMoveMetadata {
             // 用标题和状态的实际宽度判断，父行展开按钮和子行缩进都会改变可用空间。
             ViewThatFits(in: .horizontal) {
-                titleLine(tokens: tokens, showsCwdMissingBadge: hasBadge)
+                titleLine(tokens: tokens, metadata: metadata, showsCwdMissingBadge: hasBadge)
                 VStack(alignment: .leading, spacing: density.contentSpacing) {
-                    titleLine(tokens: tokens, showsCwdMissingBadge: false, showsMetadata: !canMoveMetadata)
+                    titleLine(tokens: tokens, metadata: metadata, showsCwdMissingBadge: false, showsMetadata: !canMoveMetadata)
                     if canMoveMetadata {
                         HStack(alignment: .firstTextBaseline, spacing: 7) {
-                            trailingMetadata(tokens: tokens)
+                            trailingMetadata(tokens: tokens, metadata: metadata)
                         }
                     }
                     if hasBadge {
@@ -718,16 +737,20 @@ struct SessionIndexRow: View {
                 }
             }
         } else {
-            titleLine(tokens: tokens, showsCwdMissingBadge: false)
+            titleLine(tokens: tokens, metadata: metadata, showsCwdMissingBadge: false)
         }
     }
 
     private func titleLine(
         tokens: ThemeTokens,
+        metadata: TitleMetadata,
         showsCwdMissingBadge: Bool,
         showsMetadata: Bool = true
     ) -> some View {
-        HStack(alignment: dynamicTypeSize.isAccessibilitySize ? .top : .firstTextBaseline, spacing: 7) {
+        let alignment: VerticalAlignment = metadata == .computerIcon
+            ? VerticalAlignment(TitleCenter.self)
+            : (dynamicTypeSize.isAccessibilitySize ? .top : .firstTextBaseline)
+        return HStack(alignment: alignment, spacing: 7) {
             if isPinned && !isSessionLibrary {
                 SessionPinnedBadge(compact: true)
             }
@@ -764,20 +787,32 @@ struct SessionIndexRow: View {
             }
 
             if showsMetadata {
-                trailingMetadata(tokens: tokens)
+                trailingMetadata(tokens: tokens, metadata: metadata)
+            }
+            // 即使置顶、提醒等标记换行，电脑图标也始终留在标题首行末尾。
+            if metadata == .computerIcon {
+                let status = self.status
+                Image(systemName: status.systemImage)
+                    .font(themeStore.uiFont(size: computerIconPointSize))
+                    .foregroundStyle(tokens.conversationSecondaryText)
+                    .fixedSize()
+                    .accessibilityLabel(status.title)
             }
         }
     }
 
     @ViewBuilder
-    private func trailingMetadata(tokens: ThemeTokens) -> some View {
+    private func trailingMetadata(tokens: ThemeTokens, metadata: TitleMetadata) -> some View {
         if isSessionLibrary {
             stableStateIcons(tokens: tokens)
         }
-        if isSessionLibrary && shouldShowStatusLabel {
+        switch metadata {
+        case .statusText:
             animatedStatusLabel(tokens: tokens)
-        } else {
+        case .timestamp:
             timestamp(tokens: tokens)
+        case .computerIcon:
+            EmptyView()
         }
     }
 
@@ -1030,7 +1065,7 @@ struct SessionIndexRow: View {
     @ViewBuilder
     private func animatedStatusLabel(tokens: ThemeTokens) -> some View {
         ZStack(alignment: .trailing) {
-            if shouldShowStatusLabel {
+            if shouldShowStatusLabel(status) {
                 statusLabel(tokens: tokens)
                     .id(status)
                     .transition(.opacity)
@@ -1089,7 +1124,7 @@ struct SessionIndexRow: View {
     ///
     /// 历史列表里绝大多数行都是完成态，逐行写一遍"完成"等于把默认值念 15 遍——
     /// 恒定即无信息。需要人处理的等待与失败、以及仍在跑的活动态才值得占位置。
-    private var shouldShowStatusLabel: Bool {
+    private func shouldShowStatusLabel(_ status: AgentSessionDisplayStatus) -> Bool {
         Self.showsStatusLabel(
             status: status,
             sessionStatus: session.status,
