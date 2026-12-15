@@ -40,6 +40,23 @@ bash "$HOME/.local/share/mimi-remote/install-linux-tray.sh" uninstall
 
 托盘二进制、图标、桌面/自启动入口和安装助手使用同一快照回滚。升级失败会恢复原文件；首次安装的前一状态是“无托盘”。托盘日志为 `~/.local/share/mimi-remote/tray.log`。主安装器不修改桌面栏、Hyprland 或网络配置。
 
+## 界面语言 / Language
+
+托盘和管理终端依次读取 `LC_ALL`、`LC_MESSAGES`、`LANG` 中首个非空的值。中文区域设置使用中文，其他环境（包括 `C` 和未设置区域的环境）使用英文。可用 `MIMI_TRAY_LANG=zh` 或 `MIMI_TRAY_LANG=en` 单独指定显示语言。已有托盘实例时，先退出托盘再重新启动即可，无需重启 agentd。原始日志、诊断报告和用户自定义名称保留原文。
+
+The Linux tray and management terminal use Chinese for Chinese locales and English otherwise. The phone's language setting is independent. To try English in the current terminal without changing the running tray, use
+
+```bash
+MIMI_TRAY_LANG=en "$HOME/.local/bin/mimi-remote-tray" --terminal status
+```
+
+To switch the running tray, quit the tray and start a new instance in your desktop session. This leaves the host service running. Use `zh` for Chinese or omit the override to follow the desktop locale.
+
+```bash
+"$HOME/.local/bin/mimi-remote-tray" --quit
+MIMI_TRAY_LANG=en "$HOME/.local/bin/mimi-remote-tray" --show
+```
+
 ## 在托盘中复制配对链接
 
 在 **生成并复制配对链接** 下选择 Tailscale、内置连接（Tailcat）或同一局域网。托盘会为所选网络生成短期链接，并把 agentd 返回的 `pair_url` 交给剪贴板。Tailcat 需要先在服务管理中启用。**复制连接地址** 单独提供服务地址。
