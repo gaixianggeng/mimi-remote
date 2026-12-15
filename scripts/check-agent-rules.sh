@@ -204,7 +204,8 @@ for doc in "${agent_docs[@]+"${agent_docs[@]}"}"; do
 done
 
 # 5. 本地构建脚本的 DerivedData 走仓库外共享缓存；确需例外时在脚本里写明原因。
-if derived_data_findings="$(ruby -ropen3 - "$in_git" 2>/dev/null <<'RUBY'
+scan_derived_data_paths() {
+  ruby -ropen3 - "$1" 2>/dev/null <<'RUBY'
 option = /(?<![\w-])-derivedDataPath(?![\w-])/
 if ARGV.fetch(0) == "true"
   matches, status = Open3.capture2("git", "grep", "--untracked", "-IlzF", "--", "-derivedDataPath", "--", ".")
@@ -260,7 +261,9 @@ paths.sort.uniq.each do |path|
   puts path if invalid
 end
 RUBY
-)"; then
+}
+
+if derived_data_findings="$(scan_derived_data_paths "$in_git")"; then
   while IFS= read -r script; do
     [[ -n "$script" ]] || continue
     fail "${script} 传入 -derivedDataPath 但没有使用 bash ./scripts/development-cache-path.sh <组件> 的输出。其他合法来源须在脚本中加注释“development-cache 例外：<原因>”。"

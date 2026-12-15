@@ -142,5 +142,5 @@
 
 - **逐层验证**。Codex 从 `appserver_subagent_discovery_test.go` 和 `appserver_gateway_inbound_policy_test.go` 补分页、作用域与重连。agy 从 `swarm.test.ts` 补活动、名单和回放。Claude 从 `backgroundTasks.test.ts`、历史和沙箱用例补前后台与受限行为。DeepSeek 从 `harness_native_rpc_test.go`、`harness_native_stream_test.go` 及 iOS 的 `HarnessSessionDirectoryTests`、`HarnessInteractionStoreTests` 补可见性和重投。每个渠道至少有一条真实脱敏事件从桥接走到界面，并与历史重放结果比对。
 - **界面**。定向 XCTest 与快照统一走 `bash ./scripts/ios-dev.sh`，固定 iPad Pro 13-inch (M5)。按两张 PR 原清单分别拍真机浅色和深色。共同五态为运行、待审批、完成、失败、取消，另拍三人及以上的收起和展开、父子审批对照、子页审批、重连、agy 后台保活。新增主会话画面补纯计划、混合任务、待输入、断线、结果未知和无可读详情。检查 iPhone 紧凑布局、iPad 检查器、横竖切换、长名称、大字号、VoiceOver 与中英文。
-- **提交前**。在最终改动后按[分层验证](../operations/agent-guides/verification.md)选择同模式的计划和执行。仅展示变化通常 quick，改变权限、重连或并发语义的分支按 full 规则核对覆盖。失败只重跑受影响项。修改后重新确认当前提交的 PR Gate 与评审讨论。
+- **提交前**。在最终改动后按[本地验证](../../CONTRIBUTING.md#本地验证)选择同模式的计划和执行。仅展示变化通常 quick，改变权限、重连或并发语义的分支按 full 规则核对覆盖。失败只重跑受影响项。修改后重新确认当前提交的 PR Gate 与评审讨论。
 - **交付记录**。每个渠道记录受检提交、运行时版本、入口、复现序列、实际结果、CI 链接、真机截图、未覆盖项和设计结论。截图及原始样本先留本机，公开内容脱敏。分开记录「自动化通过」「真实运行验证」「设计验收」。能力未证实的项目保留未完成标记。
