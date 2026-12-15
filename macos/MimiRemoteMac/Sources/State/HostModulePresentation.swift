@@ -99,7 +99,7 @@ extension HostStore {
     }
     func pairingUnavailableReason(for selection: PairingNetwork) -> String {
         if !(codexEnabled || claudeEnabled || agyEnabled || deepSeekEnabled) {
-            return "全部 AI 编程助手已关闭。请先启用至少一个助手。"
+            return "AI 编程代理已全部关闭。请在「代理」中启用至少一个。"
         }
         switch selection {
         case .localNetwork:

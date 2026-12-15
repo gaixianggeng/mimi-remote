@@ -535,6 +535,17 @@ struct AgentAPIClient {
         )
     }
 
+    /// 仅同步当前客户端的会话展示范围。旧服务缺少此接口时不阻断工作台。
+    func sendSessionScope(_ scope: MimiClientPresence.SessionScope) async throws {
+        struct Response: Decodable { let ok: Bool }
+        guard let client = MimiClientPresence.snapshot(token: token), client.scope == scope else { return }
+        try Task.checkCancellation()
+        let _: Response = try await request(
+            path: "/api/client/session-scope", method: "POST", headers: client.headers,
+            body: scope.encoded(), timeout: 4
+        )
+    }
+
     func health(timeout: TimeInterval = 20) async throws -> HealthResponse {
         try await request(
             path: "/healthz",

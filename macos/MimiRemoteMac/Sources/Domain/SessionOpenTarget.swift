@@ -65,6 +65,7 @@ enum SessionOpenTarget: Hashable, Sendable {
 
     /// 已支持的桌面版始终列出。只支持终端接手、且未检测到终端时，仍提供系统终端。
     static func candidates(for runtime: SessionRuntime, installedBundleIDs: Set<String>) -> [SessionOpenTarget] {
+        guard runtime.supportsTerminalHandoff else { return [] }
         let terminals = TerminalApp.allCases
             .filter { installedBundleIDs.contains($0.bundleID) }
             .map(SessionOpenTarget.terminal)
@@ -86,6 +87,7 @@ enum SessionOpenTarget: Hashable, Sendable {
     func unavailableReason(for session: DesktopSession, installedBundleIDs: Set<String>) -> String? {
         switch self {
         case .codexDesktop:
+            guard session.runtime == .codex else { return "只有 Codex 会话能在 Codex 桌面版打开。" }
             return installedBundleIDs.contains(bundleID) ? nil : "没有找到 Codex 桌面版。"
         case .terminal:
             return DesktopSessionActions.terminalUnavailableReason(for: session)

@@ -8,6 +8,123 @@ import XCTest
 /// 用例走真实的切换预热（version + config + 网关 initialize），只把 REST 与网关传输换成假主机。
 @MainActor
 final class HostSwitchSlowHandshakeTests: XCTestCase {
+    func testUpgradeKeepsSavedHostAndResidentSessionWhenAddingClientPresence() async throws {
+        let suite = "HostUpgrade.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let primary = ConnectionProfile(
+            id: "desk", displayName: "Desk", endpoint: "http://desk.local:8787",
+            lastSuccessfulAt: nil, installationID: "desk-installation"
+        )
+        let other = ConnectionProfile(
+            id: "other", displayName: "Other", endpoint: "http://other.local:8787", lastSuccessfulAt: nil
+        )
+        // 覆盖前已保存两台电脑，单机时代的旧地址和凭据都不属于当前电脑。
+        defaults.set(try JSONEncoder().encode([other, primary]), forKey: "agentd.connectionProfiles.v1")
+        defaults.set(primary.id, forKey: "agentd.activeConnectionProfileID.v1")
+        defaults.set(other.endpoint, forKey: "agentd.endpoint")
+        let keychain = TestKeychainOperations(itemData: Data("unused".utf8))
+        let original = UUID().uuidString
+        keychain.setData(Data(original.utf8), account: "agentd-profile.desk")
+        keychain.setData(Data("different".utf8), account: "agentd-profile.other")
+        let sessionKey = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        defaults.set(sessionKey, forKey: "appServer.gatewaySessionKey")
+        CodexAppServerSessionRuntime.storeGatewayLastSeenSequence(
+            17, endpoint: primary.endpoint, gatewaySession: "\(sessionKey)-claude",
+            runtimeProvider: "claude", defaults: defaults
+        )
+
+        // 首次读旧格式、再次读现有格式，覆盖正常启动和解锁恢复。
+        for status: OSStatus? in [nil, errSecInteractionNotAllowed, errSecNotAvailable] {
+            keychain.forcedCopyStatus = status
+            let store = AppStore(defaults: defaults, tokenStore: TokenStore(keychain: keychain), prefersLocalConnection: false)
+            XCTAssertEqual(store.activeConnectionProfileID, primary.id)
+            XCTAssertEqual(store.endpoint, primary.endpoint)
+            XCTAssertEqual(store.activeHostScope.installationID, primary.installationID)
+            XCTAssertEqual(store.needsStartupCredentialRecovery, status != nil)
+            if status != nil {
+                XCTAssertNil(store.authenticatedCredentialFingerprint)
+                XCTAssertFalse(store.hasNoConfiguredHost)
+                keychain.forcedCopyStatus = nil
+                try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
+                    appStore: store, scope: ForegroundCredentialRestoreScope(store)
+                ) {}
+            }
+            XCTAssertTrue(store.isConfigured)
+            XCTAssertFalse(store.needsStartupCredentialRecovery)
+            XCTAssertFalse(store.requiresRePairing)
+            XCTAssertEqual(store.token, original)
+            for runtime in ["codex", "agy", "claude"] {
+                let url = try CodexAppServerSessionRuntime.gatewayURL(
+                    endpoint: store.connectionEndpoint, sessionID: "", runtimeProvider: runtime, defaults: defaults
+                )
+                let request = URLSessionCodexAppServerTransport.makeConnectRequest(url: url, token: store.token)
+                let query = URLComponents(url: try XCTUnwrap(request.url), resolvingAgainstBaseURL: false)?.queryItems
+                XCTAssertEqual(query?.first { $0.name == "session" }?.value, "\(sessionKey)-\(runtime)")
+                XCTAssertEqual(query?.first { $0.name == "last_seen" }?.value, runtime == "claude" ? "17" : nil)
+                XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(original)")
+                XCTAssertNotNil(request.value(forHTTPHeaderField: "X-Mimi-Client-Platform"))
+                XCTAssertNotNil(request.value(forHTTPHeaderField: "X-Mimi-Client-Instance"))
+            }
+        }
+        XCTAssertEqual(keychain.updateCallCount + keychain.addCallCount + keychain.deleteCallCount, 0)
+    }
+
+    func testLockedUpgradeRestoresOnlyTheSelectedComputersBuiltInRoute() async throws {
+        let suite = "HostUpgrade.Route.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let keychain = TestKeychainOperations()
+        let tokens = TokenStore(keychain: keychain)
+        let profiles = [
+            ConnectionProfile(id: "a", displayName: "A", endpoint: "http://a.local:8787",
+                              lastSuccessfulAt: nil, connectionRoute: .customTailcat),
+            ConnectionProfile(id: "b", displayName: "B", endpoint: "http://b.local:8787",
+                              lastSuccessfulAt: nil, connectionRoute: .managedTailcat)
+        ]
+        defaults.set(try JSONEncoder().encode(profiles), forKey: "agentd.connectionProfiles.v2")
+        defaults.set("b", forKey: "agentd.activeConnectionProfileID.v1")
+        try tokens.saveTailcatExperimentPrivateKey("fixture-key")
+        try tokens.saveTailcatExperimentAddress("tailcat:unused")
+        for profile in profiles {
+            try tokens.save("fixture-\(profile.id)", profileID: profile.id)
+            try tokens.saveTailcatAddress("tailcat:\(profile.id)", profileID: profile.id)
+        }
+        keychain.forcedCopyStatus = errSecInteractionNotAllowed
+        let store = AppStore(defaults: defaults, tokenStore: tokens, prefersLocalConnection: false)
+        let endpoint = "http://127.0.0.1:49152"
+        let runtime = TailcatExperimentRuntimeStub(startResults: [.success(endpoint)])
+        let controller = TailcatExperimentController(
+            appStore: store, defaults: defaults, tokenStore: tokens, runtime: runtime,
+            bridge: .init(isAvailable: true, generatePrivateKey: {
+                XCTFail("恢复不得重新生成密钥")
+                return ""
+            }, publicKey: { _ in "nodekey:fixture" })
+        )
+        XCTAssertTrue(controller.isEnabled)
+        XCTAssertTrue(controller.address.isEmpty)
+        XCTAssertNil(store.authenticatedCredentialFingerprint)
+        XCTAssertNotEqual(store.connectionEndpoint, profiles[1].endpoint)
+        keychain.forcedCopyStatus = nil
+        try await store.restoreCredentialsForForeground()
+        // 凭据已恢复，线路地址仍短暂不可读时，不能用全局地址或其它电脑的地址代替。
+        keychain.forcedCopyStatus = errSecNotAvailable
+        let blocked = await controller.recoverRouteFromForeground(appStore: store, refreshPathDiagnosticAfterPreparation: false)
+        XCTAssertFalse(blocked)
+        XCTAssertTrue(controller.hasDeferredStartupRoute)
+        XCTAssertTrue(controller.address.isEmpty)
+        keychain.forcedCopyStatus = nil
+        let ready = await controller.recoverRouteFromForeground(appStore: store, refreshPathDiagnosticAfterPreparation: false)
+        XCTAssertTrue(ready)
+        XCTAssertFalse(controller.hasDeferredStartupRoute)
+        XCTAssertEqual(controller.address, "tailcat:b")
+        XCTAssertEqual(store.token, "fixture-b")
+        XCTAssertEqual(store.connectionEndpoint, endpoint)
+        XCTAssertEqual(store.activeConnectionProfile?.connectionRoute, .managedTailcat)
+        XCTAssertEqual(try tokens.loadTailcatExperimentAddress(), "tailcat:unused")
+        XCTAssertEqual(try tokens.loadTailcatAddress(profileID: "a"), "tailcat:a")
+    }
+
     func testForegroundCredentialErrorAfterBackgroundIsRetired() async throws {
         let fixture = try await makeHostSwitchFixture(testName: "RetiredForegroundRead")
         defer { fixture.tearDown() }

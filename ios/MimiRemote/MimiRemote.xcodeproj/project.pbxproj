@@ -609,6 +609,7 @@
 		D580319401BF56735B9D8077 /* testSessionRuntimeIconsAndPreviewInDarkIPadConversationRows.1.png in Resources */ = {isa = PBXBuildFile; fileRef = 7D0FEFED8FB88FA08B2094A3 /* testSessionRuntimeIconsAndPreviewInDarkIPadConversationRows.1.png */; };
 		D5AA4075288D152A1CF59B35 /* HarnessInteractionStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 67879676943D43DB57897DC3 /* HarnessInteractionStore.swift */; };
 		D681218B9C336370B3C784B7 /* WorkspaceAppearancePickers.swift in Sources */ = {isa = PBXBuildFile; fileRef = A15CA396BC1238F85AAB82FC /* WorkspaceAppearancePickers.swift */; };
+		D6D57AB6CF5986EC8A4A77B5 /* MimiClientPresence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9166EA44B9422D14F4FAF0F1 /* MimiClientPresence.swift */; };
 		D6D632D45E8487C3DEAC4429 /* NewSessionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = E992D8F1A54C9726692225BA /* NewSessionSheet.swift */; };
 		D73EA322ED4525E2FB0C2223 /* NotificationTitleCacheWriter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89D03086051BFC860D79B9BC /* NotificationTitleCacheWriter.swift */; };
 		D88751DB6F0658A5CBA25580 /* SessionStorePromptSuggestions.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC79A5141DD74F0E57892DCE /* SessionStorePromptSuggestions.swift */; };
@@ -1171,6 +1172,7 @@
 		90B4F01C1DB4F089FA088FD7 /* HarnessPresentationProjectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HarnessPresentationProjectorTests.swift; sourceTree = "<group>"; };
 		9143CBABCA38B2E316A221BB /* testModelPickerAdaptiveWidthAndAccessibilityLayouts.accessibility3.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = testModelPickerAdaptiveWidthAndAccessibilityLayouts.accessibility3.png; sourceTree = "<group>"; };
 		9145366BE7345CD146DFA0AE /* AnsiCleaner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnsiCleaner.swift; sourceTree = "<group>"; };
+		9166EA44B9422D14F4FAF0F1 /* MimiClientPresence.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MimiClientPresence.swift; sourceTree = "<group>"; };
 		916B544178F75C2E4E0FA763 /* testSessionRuntimeIconAndUnreadIndicatorCombinations.dark.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = testSessionRuntimeIconAndUnreadIndicatorCombinations.dark.png; sourceTree = "<group>"; };
 		91BA7011F99F49B437A5ACEF /* MimiRemote.storekit */ = {isa = PBXFileReference; path = MimiRemote.storekit; sourceTree = "<group>"; };
 		92444A5195A09282BC3D0F6F /* ConversationTimelineProviderPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationTimelineProviderPresentationTests.swift; sourceTree = "<group>"; };
@@ -2013,6 +2015,7 @@
 				FD7E14A8B39BFA1C4D7C4D88 /* ManagedConnectionDeviceAPIClient.swift */,
 				BFC8F89BF1B2CDD9984B85B7 /* ManagedConnectionEntitlementAPIClient.swift */,
 				0F61AFF194ED42377F56DF80 /* ManagedConnectionEventAPIClient.swift */,
+				9166EA44B9422D14F4FAF0F1 /* MimiClientPresence.swift */,
 				0DC37B6428C9B13EBAC6233C /* WorkspaceGitAPIClient.swift */,
 				0F7615FFF9737ACCB53CEB78 /* WorkspaceHostAPIClient.swift */,
 				C04DFC2DA8F03B48B16D9DAC /* Harness */,
@@ -3492,6 +3495,7 @@
 				A25126A1F8EBFD0F9142EE62 /* MessageSelectableText.swift in Sources */,
 				3B0E963BB2856F7CDD36EB67 /* MessageStore.swift in Sources */,
 				7A80CFAA479914E76AEFC097 /* MessageTextDocument.swift in Sources */,
+				D6D57AB6CF5986EC8A4A77B5 /* MimiClientPresence.swift in Sources */,
 				AADCBC7617C842DC51799171 /* MimiInteractionFeedback.swift in Sources */,
 				E158B34D71964DBF782D1DDF /* MimiRemoteApp.swift in Sources */,
 				E371BD850B9F36B47EC3BB3D /* MimiTailcatBridge.m in Sources */,

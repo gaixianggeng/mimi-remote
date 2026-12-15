@@ -45,6 +45,7 @@ type Router struct {
 	installationID string
 	upgrader       websocket.Upgrader
 	monitor        *relayMonitor
+	clients        connectedClientRegistry
 	historyMedia   *appServerHistoryMediaStore
 	historyOutput  *appServerHistoryMediaStore
 	fileUploads    *fileUploadStore
@@ -345,6 +346,7 @@ func NewRouterWithInstallationIDAndOptions(
 	coreAuth := auth.NewWithOptions(cfg.Auth.Token, false, auth.Options{})
 	mux.Handle("/api/local/pair/issue", coreAuth.Middleware(http.HandlerFunc(r.localPairIssue)))
 	mux.Handle("/api/readyz", coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.readyz))))
+	mux.Handle(clientSessionScopePath, coreAuth.Middleware(protocolCompatibilityMiddleware(http.HandlerFunc(r.reportClientSessionScope))))
 	mux.Handle("/api/version", authed(http.HandlerFunc(r.versionHandler)))
 	mux.Handle("/api/doctor", authed(http.HandlerFunc(r.doctorHandler)))
 	mux.Handle("/api/diagnostics/relay", authed(http.HandlerFunc(r.relayDiagnosticsHandler)))
@@ -545,7 +547,7 @@ func redactedRequestURI(u *url.URL) string {
 	query := next.Query()
 	for key := range query {
 		switch strings.ToLower(key) {
-		case "token", "access_token", "authorization", "pair_sig":
+		case "token", "access_token", "authorization", "pair_sig", "session":
 			query.Set(key, "<redacted>")
 		}
 	}

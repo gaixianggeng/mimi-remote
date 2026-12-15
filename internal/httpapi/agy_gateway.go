@@ -1069,6 +1069,7 @@ func (r *Router) appServerAgyGatewayWS(w http.ResponseWriter, req *http.Request)
 		}
 	}
 
+	defer r.trackConnectedClient(req, appServerRuntimeAgyID)()
 	monitor := r.monitor.startGatewayConnection(requestRemoteHost(req), req.Host, "agy:"+filepath.Base(bin), time.Since(start))
 	done := make(chan string, 3)
 	var clientWriteMu sync.Mutex

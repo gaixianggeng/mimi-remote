@@ -42,7 +42,8 @@ func (f *FrontDoor) checkIdleBackend(ctx context.Context, stop, confirmed bool) 
 		return fmt.Errorf("无法确认私有 Codex backend 已空闲：%w", err)
 	}
 	defer conn.Close()
-	if err := conn.Initialize(ctx); err != nil {
+	result, err := initializeWebSocketResult(ctx, conn.conn)
+	if err != nil {
 		return fmt.Errorf("初始化私有 Codex backend 失败：%w", err)
 	}
 	pid, uid, err := conn.PeerIdentity()
@@ -87,7 +88,7 @@ func (f *FrontDoor) checkIdleBackend(ctx context.Context, stop, confirmed bool) 
 	if !stop {
 		return nil
 	}
-	if err := canGracefullyDrainFrontDoorOrphan(ctx, process); err != nil {
+	if err := f.verifyBackendDrain(ctx, process, result); err != nil {
 		return fmt.Errorf("无法确认私有 Codex backend 的安全退出语义：%w", err)
 	}
 	if err := check(); err != nil {
@@ -137,4 +138,20 @@ func (f *FrontDoor) checkIdleBackend(ctx context.Context, stop, confirmed bool) 
 		case <-ticker.C:
 		}
 	}
+}
+
+// 升级可能已经替换或移除磁盘上的程序。私有后台的版本、目录和进程身份必须来自
+// 同一条仍然打开的连接，不能拿安装版本代替运行版本。孤立进程仍走原文件校验。
+func (f *FrontDoor) verifyBackendDrain(ctx context.Context, process sharedLocalRepairProcess, result InitializeResult) error {
+	if err := validateExpectedBackendCodexHome(f.backendHome, result.CodexHome, f.options.BackendCodexHome != ""); err != nil {
+		return err
+	}
+	if result.CodexHome == "" || f.backendHome == "" {
+		return canGracefullyDrainFrontDoorOrphan(ctx, process)
+	}
+	version, err := frontDoorProductVersion(result.UserAgent)
+	if err != nil || CompareCodexVersions(version, MinimumCodexVersion) < 0 {
+		return errors.New("无法确认运行中的 Codex 支持安全退出")
+	}
+	return nil
 }

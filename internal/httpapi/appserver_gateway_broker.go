@@ -1064,6 +1064,7 @@ func (r *Router) serveAttachedCodexGatewayBroker(req *http.Request, client *webs
 		return false
 	}
 	configureGatewayReadConn(client)
+	defer r.trackConnectedClient(req, appServerRuntimeCodexID)()
 	log.Printf("codex gateway broker reattached session=%s pending=%d", sanitizeGatewayDiagnostic(key), broker.pendingCount())
 	r.runCodexGatewayBrokerClient(req.Context(), broker, client, &clientWriteMu, sink, monitor)
 	return true

@@ -463,6 +463,11 @@ struct MimiRemoteApp: App {
     }
 
     init() {
+        #if targetEnvironment(macCatalyst)
+        MimiClientPresence.configure(.mac)
+        #else
+        MimiClientPresence.configure(UIDevice.current.userInterfaceIdiom == .pad ? .ipad : .iphone)
+        #endif
         let appStore = AppStore()
         let conversationStore = ConversationStore()
         let logStore = LogStore()

@@ -1,9 +1,11 @@
 import Foundation
 
-/// 电脑端会话窗口列出的两类会话（#991）。
+/// 可读取会话的助手。列出会话与将会话交给其他 App 是两项独立的能力。
 enum SessionRuntime: String, CaseIterable, Identifiable, Sendable {
     case codex
     case claude
+    case agy
+    case deepseek
 
     var id: String { rawValue }
 
@@ -11,13 +13,23 @@ enum SessionRuntime: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .codex: "Codex"
         case .claude: "Claude"
+        case .agy: "Antigravity"
+        case .deepseek: "DeepSeek"
         }
     }
 
-    /// 要读取的助手。只有拿到服务明确报告的开关时才按它过滤：状态刷新的间隙里开关会暂时缺失，
-    /// 缺失时按「已关闭」处理会让列表时有时无（#991 实机走查）。真关闭时网关会返回明确原因。
+    var module: HostModuleID {
+        switch self {
+        case .codex: .codex
+        case .claude: .claude
+        case .agy: .agy
+        case .deepseek: .deepseek
+        }
+    }
+
+    /// 旧版服务在状态刷新间隙可能缺失模块开关，保留原有的两路发现行为（#991）。
     static func enabled(in modules: AgentModuleStatus?) -> [SessionRuntime] {
-        guard let modules else { return allCases }
+        guard let modules else { return [.codex, .claude] }
         return allCases.filter { $0.isEnabled(in: modules) }
     }
 
@@ -25,22 +37,42 @@ enum SessionRuntime: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .codex: modules.codexEnabled
         case .claude: modules.claudeEnabled
+        case .agy: modules.agyEnabled
+        case .deepseek: false // Harness 的开关来自独立配置和运行时快照。
         }
+    }
+
+    @MainActor
+    static func enabled(for host: HostStore) -> [SessionRuntime] {
+        let modules = host.status?.moduleStatus
+        var enabled = Self.enabled(in: modules)
+        if modules == nil {
+            if !host.codexEnabled { enabled.removeAll { $0 == .codex } }
+            if host.claudeConfiguration != nil || host.runtime(for: .claude) != nil, !host.claudeEnabled {
+                enabled.removeAll { $0 == .claude }
+            }
+            if host.agyEnabled { enabled.append(.agy) }
+        }
+        if host.deepSeekEnabled { enabled.append(.deepseek) }
+        return enabled
     }
 
     var brandMark: RuntimeBrandMark {
         switch self {
         case .codex: .openAI
         case .claude: .claude
+        case .agy: .antigravity
+        case .deepseek: .deepSeek
         }
     }
 
-    /// 对应助手的独立桌面版去处；仅支持终端交接的运行时返回 nil。
+    /// 与 agentd handoff-command 支持的运行时保持一致。
+    var supportsTerminalHandoff: Bool {
+        self == .codex || self == .claude
+    }
+
     var desktopOpenTarget: SessionOpenTarget? {
-        switch self {
-        case .codex: .codexDesktop
-        case .claude: nil
-        }
+        self == .codex ? .codexDesktop : nil
     }
 
     var openTargetPreferenceKey: String {
@@ -65,6 +97,7 @@ struct DesktopSession: Identifiable, Equatable, Sendable {
         case claudeDesktop
         case claudeTerminal
         case otherClaudeProcess
+        case agyDesktop
     }
 
     let threadID: String
@@ -76,7 +109,7 @@ struct DesktopSession: Identifiable, Equatable, Sendable {
     let activity: Activity
     let holder: Holder?
 
-    /// 两个 runtime 的会话 ID 各自生成，合并列表时要带上 runtime 才唯一。
+    /// 各个 runtime 的会话 ID 各自生成，合并列表时要带上 runtime 才唯一。
     var id: String { runtime.rawValue + ":" + threadID }
 
     func matches(_ query: String) -> Bool {
@@ -105,11 +138,11 @@ enum DesktopSessionParser {
 
     static func session(from thread: [String: Any], runtime: SessionRuntime) -> DesktopSession? {
         guard let id = nonEmpty(thread["id"] as? String), !isSubagent(thread) else { return nil }
-        let cwd = nonEmpty(thread["cwd"] as? String) ?? ""
+        let missingDirectory = runtime == .agy && thread["cwdMissing"] as? Bool == true
+        let cwd = missingDirectory ? "" : (nonEmpty(thread["cwd"] as? String) ?? "")
         let annotation = thread["mimiRemote"] as? [String: Any]
         let projectName = nonEmpty(annotation?["projectName"] as? String)
-            ?? nonEmpty(URL(fileURLWithPath: cwd).lastPathComponent)
-            ?? ""
+            ?? (cwd.isEmpty ? "" : URL(fileURLWithPath: cwd).lastPathComponent)
         return DesktopSession(
             threadID: id,
             runtime: runtime,
@@ -175,6 +208,12 @@ enum DesktopSessionParser {
             let entrypoint = owner["entrypoint"] as? String ?? ""
             if entrypoint.hasPrefix("claude-desktop") { return .claudeDesktop }
             return entrypoint == "cli" ? .claudeTerminal : .otherClaudeProcess
+        case .agy:
+            // Antigravity 适配器复用 claudeOwner 描述外部进程，不代表当前在使用 Claude。
+            let owner = thread["claudeOwner"] as? [String: Any]
+            return owner?["entrypoint"] as? String == "desktop" ? .agyDesktop : nil
+        case .deepseek:
+            return nil
         }
     }
 
@@ -247,10 +286,12 @@ enum DesktopSessionActions {
             case .claudeDesktop: return "Claude 桌面版正在使用这条会话。"
             case .claudeTerminal: return "这条会话已经在终端里打开。"
             case .otherClaudeProcess: return "电脑上另一个 Claude 正在使用这条会话。"
-            case .otherCodexProcess, nil: break
+            case .otherCodexProcess, .agyDesktop, nil: break
             }
             // Claude 没有多写入方保护：Mimi 发现终端接手会让出进程，正在跑的回合会被打断。
             return session.activity == .idle || session.activity == .failed ? nil : "这一轮结束后才能在终端继续。"
+        case .agy, .deepseek:
+            return "暂不支持在终端继续 \(session.runtime.title) 会话。"
         }
     }
 }

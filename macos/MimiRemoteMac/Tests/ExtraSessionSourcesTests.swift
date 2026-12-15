@@ -1,0 +1,422 @@
+import Foundation
+import XCTest
+@testable import MimiRemoteMac
+
+final class ExtraSessionSourcesTests: XCTestCase {
+    @MainActor
+    func testEnabledSourcesFollowModuleAndHarnessSettingsWithoutChangingLegacyFallback() async throws {
+        XCTAssertEqual(SessionRuntime.enabled(in: nil), [.codex, .claude])
+        let host = HostStore.preview(.ready)
+        let modules = AgentModuleStatus(
+            codexEnabled: false, claudeEnabled: false, agyEnabled: true,
+            tailscaleEnabled: false, lanEnabled: true, tailscaleAvailable: false, lanAvailable: true
+        )
+        host.status = AgentStatus(
+            processOK: true, serviceOK: true, processError: nil, serviceError: nil, version: "1",
+            endpoint: "http://mimi-demo.local", configPath: "", projects: 0, doctorOK: true,
+            doctor: try XCTUnwrap(host.status?.doctor), pairExpires: nil, moduleStatus: modules
+        )
+        host.deepSeekConfiguration = DeepSeekConfigurationResult(
+            enabled: true, available: true, discovered: true, baseURL: nil, message: "", restartRequired: false
+        )
+        XCTAssertEqual(SessionRuntime.enabled(for: host), [.agy, .deepseek])
+        XCTAssertEqual(SessionRuntime.enabled(for: host).map(\.module), [.agy, .deepseek])
+        host.deepSeekConfiguration = nil
+        XCTAssertEqual(SessionRuntime.enabled(for: host), [.agy])
+    }
+
+    func testAntigravityUsesAuthorizedPagesAndDoesNotMislabelExternalOwnership() async throws {
+        var cursors: [String?] = []
+        let result = try await LocalGatewayClient.readThreadList(runtime: .agy, pageBudget: 2) { cursor in
+            cursors.append(cursor)
+            if cursor == nil {
+                return [
+                    "data": [["id": "t1", "name": "第一条", "cwd": "/Demo/Atlas"]],
+                    "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "same_page_retry"],
+                    "nextCursor": "retry",
+                ]
+            }
+            if cursor == "retry" {
+                return [
+                    "data": [["id": "t1", "name": "重复"]],
+                    "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+                    "nextCursor": "next",
+                ]
+            }
+            return [
+                "data": [
+                    ["id": "child", "parentThreadId": "t1"],
+                    ["id": "t2", "preview": "第二条\n内容", "status": ["type": "active"],
+                     "claudeOwner": ["entrypoint": "desktop"], "cwd": "/Demo/lost", "cwdMissing": true],
+                ] as [[String: Any]],
+                "listMeta": ["schemaVersion": 1, "complete": false, "pageDisposition": "advance"],
+            ]
+        }
+        XCTAssertEqual(cursors, [nil, "retry", "next"])
+        XCTAssertEqual(result.sessions.map(\.id), ["agy:t1", "agy:t2"])
+        XCTAssertEqual(result.sessions.map(\.title), ["第一条", "第二条"])
+        XCTAssertEqual(result.sessions.first?.projectName, "Atlas")
+        XCTAssertEqual(result.sessions.last?.holder, .agyDesktop)
+        XCTAssertEqual(result.sessions.last?.activity, .running)
+        XCTAssertEqual(result.sessions.last?.cwd, "")
+        XCTAssertEqual(result.sessions.last?.projectName, "")
+        XCTAssertFalse(result.hasMore)
+        XCTAssertNotNil(result.warning)
+    }
+
+    func testBusyListRetriesSamePageOnceWithinBudget() async throws {
+        var cursors: [String?] = []
+        let listing = try await LocalGatewayClient.readThreadList(runtime: .agy, pageBudget: 2) { cursor in
+            cursors.append(cursor)
+            if cursors.count == 2 {
+                throw LocalGatewayError.requestRejected(code: -32080, reason: "history_request_in_flight", message: "")
+            }
+            var page: [String: Any] = [
+                "data": [["id": cursor ?? "first"]],
+                "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "advance"],
+            ]
+            if cursor == nil { page["nextCursor"] = "next" }
+            return page
+        }
+        XCTAssertEqual(cursors, [nil, "next", "next"])
+        XCTAssertEqual(listing.sessions.map(\.threadID), ["first", "next"])
+        XCTAssertFalse(listing.hasMore)
+        XCTAssertNil(listing.warning)
+    }
+
+    func testBusyListIsBoundedAndPolicyRefusalsAreNotRetriedOrMisreported() async {
+        for (reason, expectedAttempts) in [
+            ("history_request_in_flight", 2), ("history_budget_limited", 1), ("unknown", 1),
+        ] {
+            var calls = 0
+            do {
+                _ = try await LocalGatewayClient.readThreadList(runtime: .agy, pageBudget: 1) { _ in
+                    calls += 1
+                    throw LocalGatewayError.requestRejected(code: -32080, reason: reason, message: "private detail")
+                }
+                XCTFail("应报告请求被拒")
+            } catch {
+                XCTAssertEqual(calls, expectedAttempts)
+                XCTAssertFalse(error.localizedDescription.contains("重新启动"))
+                XCTAssertFalse(error.localizedDescription.contains("private detail"))
+            }
+        }
+    }
+
+    func testLeavingPageDuringBusyListStopsRetry() async {
+        var calls = 0
+        do {
+            _ = try await LocalGatewayClient.readThreadList(runtime: .codex, pageBudget: 1) { _ in
+                calls += 1
+                withUnsafeCurrentTask { $0?.cancel() }
+                throw LocalGatewayError.requestRejected(code: -32080, reason: "history_request_in_flight", message: "")
+            }
+            XCTFail("已取消的请求不应返回数据")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+            XCTAssertEqual(calls, 1)
+        }
+    }
+
+    func testAntigravityDoesNotRetryUnresolvedPageForever() async throws {
+        var calls = 0
+        let listing = try await LocalGatewayClient.readThreadList(runtime: .agy, pageBudget: 1) { _ in
+            calls += 1
+            return [
+                "data": [["id": "t1"]],
+                "listMeta": ["schemaVersion": 1, "complete": true, "pageDisposition": "same_page_retry"],
+                "nextCursor": "same-page",
+            ]
+        }
+        XCTAssertEqual(calls, 2)
+        XCTAssertEqual(listing.sessions.count, 1)
+        XCTAssertNotNil(listing.warning)
+        XCTAssertFalse(listing.hasMore)
+    }
+
+    func testHarnessSendsNativeGlobalListWithoutCursorOrDirectory() throws {
+        let request = try LocalGatewayClient().harnessListRequest(port: 9001, token: "fixture", rpcID: "example")
+        XCTAssertEqual(request.url?.absoluteString, "http://127.0.0.1:9001/api/harness/rpc")
+        XCTAssertEqual(request.httpMethod, "POST")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture")
+        XCTAssertFalse(request.httpShouldHandleCookies)
+        let json = try JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody))
+        let object = try XCTUnwrap(json as? [String: Any])
+        XCTAssertEqual(Set(object.keys), ["rpcId", "method", "args"])
+        XCTAssertEqual(object["rpcId"] as? String, "example")
+        XCTAssertEqual(object["method"] as? String, "session/list")
+        let args = try XCTUnwrap(object["args"] as? [String: Any])
+        XCTAssertEqual(Array(args.keys), ["_request"])
+        XCTAssertEqual((args["_request"] as? [String: Any])?.count, 0)
+    }
+
+    func testHarnessParsesNativeSummaryAndIgnoresDuplicateAndChildSessions() throws {
+        let body = #"""
+        {"type":"server-response","rpcId":"example","result":{"ok":true,"value":{"items":[
+            {"sessionId":"t1","cwd":"/Demo/Notes","running":true,"updatedAt":1710000000333,
+             "projections":{"values":{"title":" 更新笔记 "}}},
+            {"sessionId":"t1","cwd":"/Demo/Older"},
+            {"sessionId":"t2","parentSessionId":"t1"},
+            {"sessionId":"t3","origin":"subagent"},
+            {"sessionId":"t4","blank":true},
+            {"sessionId":"t5","updatedAt":2000}
+        ]}}}
+        """#
+        let listing = try LocalGatewayClient.decodeHarnessListing(data: Data(body.utf8), status: 200, rpcID: "example")
+        XCTAssertEqual(listing.sessions.map(\.id), ["deepseek:t1", "deepseek:t5"])
+        XCTAssertEqual(listing.sessions.first?.title, "更新笔记")
+        XCTAssertEqual(listing.sessions.first?.activity, .running)
+        XCTAssertEqual(listing.sessions.first?.projectName, "Notes")
+        XCTAssertEqual(listing.sessions.last?.title, DesktopSessionParser.untitled)
+        XCTAssertEqual(listing.sessions.last?.updatedAt, Date(timeIntervalSince1970: 2))
+        XCTAssertFalse(listing.hasMore)
+        XCTAssertNil(listing.warning)
+    }
+
+    func testHarnessKeepsEmptyListDistinctFromFailureAndNeverEchoesUpstreamDetails() throws {
+        let success = #"{"type":"server-response","rpcId":"example","result":{"ok":true,"value":{"items":[]}}}"#
+        let result = try LocalGatewayClient.decodeHarnessListing(data: Data(success.utf8), status: 200, rpcID: "example")
+        XCTAssertTrue(result.sessions.isEmpty)
+        for (status, body) in [
+            (403, success), (404, success), (503, success),
+            (200, success.replacingOccurrences(of: "example", with: "other")),
+            (200, success.replacingOccurrences(of: "items", with: "threads")),
+            (200, success.replacingOccurrences(of: "[]", with: #"[{"sessionId":" "}]"#)),
+            (200, #"{"type":"server-response","rpcId":"example","result":{"ok":false,"error":{"message":"private detail"}}}"#),
+        ] {
+            XCTAssertThrowsError(try LocalGatewayClient.decodeHarnessListing(data: Data(body.utf8), status: status, rpcID: "example")) {
+                XCTAssertFalse($0.localizedDescription.contains("private detail"))
+            }
+        }
+    }
+
+    func testListingSupportDoesNotImplyTerminalOrDesktopHandoff() {
+        let installed = Set([SessionOpenTarget.codexDesktopBundleID, TerminalApp.terminal.bundleID])
+        for runtime in [SessionRuntime.agy, .deepseek] {
+            let session = DesktopSession(
+                threadID: "row", runtime: runtime, title: "样例", projectName: "Atlas", cwd: "/Demo/Atlas",
+                updatedAt: nil, activity: .idle, holder: nil
+            )
+            XCTAssertFalse(runtime.supportsTerminalHandoff)
+            XCTAssertNil(runtime.desktopOpenTarget)
+            XCTAssertTrue(SessionOpenTarget.candidates(for: runtime, installedBundleIDs: installed).isEmpty)
+            XCTAssertNotNil(SessionOpenTarget.codexDesktop.unavailableReason(for: session, installedBundleIDs: installed))
+            XCTAssertNotNil(SessionOpenTarget.terminal(.terminal).unavailableReason(for: session, installedBundleIDs: installed))
+        }
+    }
+}
+
+/// 只在测试的临时 URLSession 拦截请求，不接触本机正在运行的后台服务。
+private final class SessionAccessProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url, url.host == "127.0.0.1", url.path == "/api/pair/local",
+              request.httpMethod == "POST", request.timeoutInterval > 25,
+              request.value(forHTTPHeaderField: "X-Mimi-Local-Pairing") == "1",
+              request.value(forHTTPHeaderField: "Accept") == "application/vnd.mimi.onboarding.v1+json",
+              request.value(forHTTPHeaderField: "Authorization") == nil else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let status: Int
+        let data: String
+        switch url.port {
+        case 4001:
+            client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+            return
+        case 4002:
+            status = 503
+            data = #"{"error":{"code":"probe_timeout"}}"#
+        case 4003:
+            status = 503
+            data = #"{"error":{"code":"no_enabled_assistant"}}"#
+        case 4004:
+            status = 403
+            data = #"{"error":{"code":"probe_timeout"}}"#
+        case 4005:
+            client?.urlProtocol(self, didFailWithError: URLError(.cannotConnectToHost))
+            return
+        default:
+            status = 200
+            data = #"{"token":"fixture"}"#
+        }
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(data.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+@MainActor
+final class SessionAccessTests: XCTestCase {
+    private let endpoint = "http://127.0.0.1:8787"
+
+    private actor Source: DesktopSessionSource {
+        private(set) var preparations = 0
+        private var failure: LocalGatewayError?
+
+        func fail(with error: LocalGatewayError?) {
+            failure = error
+        }
+
+        func prepareList(port: Int) async throws -> DesktopSessionReader {
+            preparations += 1
+            if let failure { throw failure }
+            return { runtime, _ in
+                let session = DesktopSession(
+                    threadID: "row", runtime: runtime, title: runtime.title, projectName: "Project",
+                    cwd: "", updatedAt: nil, activity: .idle, holder: nil
+                )
+                return DesktopSessionListing(sessions: [session], hasMore: true)
+            }
+        }
+    }
+
+    func testCheckAllowsFullServerBudgetAndDistinguishesTimeoutRejectionAndConnectionFailure() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SessionAccessProtocol.self]
+        let session = URLSession(configuration: configuration)
+        defer { session.invalidateAndCancel() }
+        let client = LocalGatewayClient(session: session, requestTimeout: 5)
+        let token = try await client.claimToken(port: 4000)
+        XCTAssertEqual(token, "fixture")
+        for port in 4001...4005 {
+            do {
+                _ = try await client.claimToken(port: port)
+                XCTFail("不应允许读取")
+            } catch let error as LocalGatewayError {
+                switch (port, error) {
+                case (4001, .accessCheckTimedOut), (4002, .accessCheckTimedOut), (4003, .assistantNotReady),
+                     (4004, .claimRejected), (4005, .connectionFailed): break
+                default: XCTFail("错误类型不符合预期 \(port) \(error)")
+                }
+            }
+        }
+    }
+
+    func testOneCheckForAllAssistantsAndRefreshTimeoutPreservesListSelectionAndSearch() async throws {
+        let source = Source()
+        let store = SessionsStore(source: source)
+        await store.reload(endpoint: endpoint, runtimes: SessionRuntime.allCases)
+        let requests = await source.preparations
+        XCTAssertEqual(requests, 1)
+        XCTAssertEqual(store.sessions.count, 4)
+        let priorRows = store.sessions
+        store.choose(.codex)
+        store.query = "Project"
+        let selection = try XCTUnwrap(priorRows.first { $0.runtime == .codex })
+        store.select(selection.id)
+        store.scrollAnchor = selection.id
+        await source.fail(with: .accessCheckTimedOut)
+        await store.reload(endpoint: endpoint, runtimes: SessionRuntime.allCases)
+        XCTAssertEqual(store.phase, .loaded)
+        XCTAssertEqual(store.sessions, priorRows)
+        XCTAssertEqual(store.selectedSession, selection)
+        XCTAssertEqual(store.scrollAnchor, selection.id)
+        XCTAssertTrue(store.isShowingDetail)
+        XCTAssertEqual(store.query, "Project")
+        XCTAssertTrue(store.filteredHasMore)
+        XCTAssertNotNil(store.refreshNotice)
+        XCTAssertFalse(store.isRefreshing)
+        XCTAssertFalse(store.isCheckingAccess)
+        await source.fail(with: nil)
+        await store.reload(endpoint: endpoint, runtimes: SessionRuntime.allCases)
+        XCTAssertNil(store.refreshNotice)
+        XCTAssertEqual(store.selectedSession, selection)
+    }
+
+    func testTimeoutNeverRestoresOtherHostOrHidesRejection() async {
+        let source = Source()
+        let store = SessionsStore(source: source)
+        await source.fail(with: .accessCheckTimedOut)
+        await store.reload(endpoint: endpoint, runtimes: [.codex])
+        guard case .failed(let message) = store.phase else { return XCTFail("首次检查超时应可重试") }
+        XCTAssertTrue(message.contains("超时"))
+        XCTAssertFalse(message.contains("连不上"))
+        for (target, error) in [
+            ("http://127.0.0.1:9000", LocalGatewayError.accessCheckTimedOut),
+            (endpoint, .claimRejected("拒绝")),
+            (endpoint, .assistantNotReady)
+        ] {
+            await source.fail(with: nil)
+            await store.reload(endpoint: endpoint, runtimes: [.codex])
+            XCTAssertEqual(store.sessions.count, 1)
+            await source.fail(with: error)
+            await store.reload(endpoint: target, runtimes: [.codex])
+            XCTAssertTrue(store.sessions.isEmpty)
+            XCTAssertNil(store.refreshNotice)
+            XCTAssertEqual(store.needsAssistantCheck, error == .assistantNotReady)
+        }
+    }
+
+    func testManualRecheckCanUseFreshEvidenceBeforeSlowSiblingFinishes() async throws {
+        let gate = AsyncStream.makeStream(of: Void.self)
+        defer { gate.continuation.finish() }
+        var completed = false
+        var checks = 0
+        let result = try await SessionsStore.prepareAfterRecheck(earlyCheckAfter: .zero) {
+            for await _ in gate.stream { break }
+            completed = true
+        } prepare: {
+            checks += 1
+            XCTAssertFalse(completed)
+            gate.continuation.yield()
+            return { _, _ in DesktopSessionListing(sessions: [], hasMore: false) }
+        }
+        XCTAssertTrue(completed)
+        XCTAssertEqual(checks, 1)
+        _ = try await result(.codex, 1)
+    }
+
+    func testEarlyCheckCanWaitForQueuedRefreshButNeverRetriesDenial() async {
+        for firstError in [LocalGatewayError.assistantNotReady, .claimRejected("拒绝")] {
+            let gate = AsyncStream.makeStream(of: Void.self)
+            defer { gate.continuation.finish() }
+            var completed = false
+            var checks = 0
+            do {
+                _ = try await SessionsStore.prepareAfterRecheck(earlyCheckAfter: .zero) {
+                    for await _ in gate.stream { break }
+                    completed = true
+                } prepare: {
+                    checks += 1
+                    if checks == 1 {
+                        gate.continuation.yield()
+                        throw firstError
+                    }
+                    XCTAssertTrue(completed)
+                    return { _, _ in DesktopSessionListing(sessions: [], hasMore: false) }
+                }
+                XCTAssertEqual(firstError, .assistantNotReady)
+                XCTAssertEqual(checks, 2)
+            } catch {
+                XCTAssertEqual(error as? LocalGatewayError, .claimRejected("拒绝"))
+                XCTAssertEqual(checks, 1)
+            }
+        }
+    }
+
+    func testManualRetryRechecksAssistantOnlyWhenRequested() async {
+        let host = HostStore.preview(.ready)
+        let source = Source()
+        let store = SessionsStore(source: source)
+        let sequence = host.statusRequestSequence
+        await source.fail(with: .assistantNotReady)
+        await store.loadForDisplay(host, recentOnly: false)
+        XCTAssertTrue(store.needsAssistantCheck)
+        XCTAssertEqual(host.statusRequestSequence, sequence)
+        await source.fail(with: nil)
+        await store.reloadFromHost(host)
+        XCTAssertEqual(host.statusRequestSequence, sequence + 1)
+        XCTAssertFalse(store.needsAssistantCheck)
+        XCTAssertEqual(store.phase, .loaded)
+        await store.reloadFromHost(host)
+        XCTAssertEqual(host.statusRequestSequence, sequence + 1)
+    }
+}

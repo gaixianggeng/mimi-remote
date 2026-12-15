@@ -130,6 +130,7 @@ struct RootView: View {
     @State private var needsTailcatRecoveryAfterBackground = false
     @State private var foregroundResumeTask: Task<Void, Never>?
     @State private var foregroundResume = ForegroundResumeTracker()
+    @State private var unlockDuringRecovery = false
     /// 恢复失败的提示每条通知只弹一次；用户反复切前后台不该被同一条通知反复打断。
     @State private var lastResumeFailureAlertDeliveryID: String?
     @State private var workbenchPresentation = RootWorkbenchPresentation()
@@ -150,6 +151,10 @@ struct RootView: View {
         Group {
             if showsWorkbench {
                 appShell
+            } else if appStore.needsStartupCredentialRecovery && !isInitialSetupScannerPresented &&
+                        (foregroundResume.isInFlight || foregroundResume.lastOutcome == nil) {
+                // 旧单机凭据还没读完，先不要提示首次配对。
+                ProgressView(L10n.text("ui.connecting"))
             } else {
                 SettingsView(
                     isInitialSetup: true,
@@ -220,6 +225,13 @@ struct RootView: View {
 #if !targetEnvironment(macCatalyst)
             guard !appStore.hasNoConfiguredHost else { return }
 #endif
+            // 已有配对但启动时钥匙串不可用。沿用前台恢复流程，避免用空凭据探测，
+            // 同时保留上次会话，等原电脑的列表可用后再恢复选择。
+            if needsStartupRecovery {
+                deferredStartupSelectionRevision = startupRouteRevision
+                resumeAfterUnlockIfNeeded()
+                return
+            }
             // 预热窗口必须早于 Tailcat 选路和第一次 preflight：冷启动的首个探测在隧道
             // 建好之前几乎必然失败，而那只是过程，不能让首屏先渲染成运行时不可用。
             // bootstrap 和它内部的退避重试各自再持有一份，窗口一直开到这条启动链路走完。
@@ -321,6 +333,13 @@ struct RootView: View {
             }
             await sessionStore.pollSelectedProjectSessionsWhileVisible()
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            if needsStartupRecovery && foregroundResume.isInFlight {
+                unlockDuringRecovery = true
+                return
+            }
+            resumeAfterUnlockIfNeeded()
+        }
         .onChange(of: scenePhase) { _, phase in
             // 先登记前台状态再决定是否恢复：闸门读的是这份镜像，保证“场景已激活”和
             // “恢复进行中”在同一次回调里一起生效，中间没有可被提前放行的帧。
@@ -332,6 +351,7 @@ struct RootView: View {
             case .ignore:
                 return
             case .cancel:
+                unlockDuringRecovery = false
                 sessionStore.cancelMimiRelay()
                 foregroundResumeTask?.cancel()
                 foregroundResumeTask = nil
@@ -354,12 +374,17 @@ struct RootView: View {
             }
             AppDiagnostics.record(stage: .lifecycle, result: .received, reason: .foreground)
             AppDiagnosticsSettingsController.shared.refreshForForeground()
-            beginForegroundRecovery()
+            if needsStartupRecovery {
+                resumeAfterUnlockIfNeeded()
+            } else {
+                beginForegroundRecovery()
+            }
         }
         .onChange(of: sessionStore.selectedSession) { _, session in
             persistSessionRestoreSnapshotIfNeeded(session)
         }
         .onChange(of: appStore.activeConnectionProfileID) { _, profileID in
+            unlockDuringRecovery = false
             foregroundResumeTask?.cancel()
             foregroundResumeTask = nil
             if let generation = foregroundResume.inFlightGeneration {
@@ -419,8 +444,19 @@ struct RootView: View {
         )
     }
 
+    private var needsStartupRecovery: Bool {
+        appStore.needsStartupCredentialRecovery ||
+            (appStore.isConfigured && tailcatExperimentController.hasDeferredStartupRoute)
+    }
+
+    private func resumeAfterUnlockIfNeeded() {
+        guard scenePhase == .active, UIApplication.shared.isProtectedDataAvailable,
+              needsStartupRecovery, !foregroundResume.isInFlight else { return }
+        beginForegroundRecovery()
+    }
+
     private func beginForegroundRecovery() {
-        let shouldRecoverTailcat = needsTailcatRecoveryAfterBackground
+        let shouldRecoverTailcat = needsTailcatRecoveryAfterBackground || needsStartupRecovery
         let generation = foregroundResume.begin()
         let credentialScope = ForegroundCredentialRestoreScope(appStore)
         foregroundResumeTask = Task {
@@ -435,6 +471,10 @@ struct RootView: View {
                     profileID: profileID
                 ) {
                     foregroundResumeTask = nil
+                    if unlockDuringRecovery {
+                        unlockDuringRecovery = false
+                        resumeAfterUnlockIfNeeded()
+                    }
                 }
             }
             outcome = await performForegroundResume(

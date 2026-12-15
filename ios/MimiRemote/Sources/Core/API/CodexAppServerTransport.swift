@@ -182,11 +182,17 @@ final class URLSessionCodexAppServerTransport: CodexAppServerTransport {
         self.maximumMessageSize = max(1, maximumMessageSize)
     }
 
-    func connect(url: URL, token: String) async throws {
+    static func makeConnectRequest(url: URL, token: String) -> URLRequest {
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         MimiProtocolContract.applyClientHeaders(to: &request)
+        MimiClientPresence.apply(to: &request, token: token)
+        return request
+    }
+
+    func connect(url: URL, token: String) async throws {
+        let request = Self.makeConnectRequest(url: url, token: token)
         credentialFingerprint = connectionCredentialFingerprint(token)
         let nextTask = session.webSocketTask(with: request)
         WebSocketMessageLimits.apply(to: nextTask, maximumMessageSize: maximumMessageSize)

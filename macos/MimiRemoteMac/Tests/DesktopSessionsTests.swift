@@ -157,8 +157,10 @@ final class SessionsStoreTests: XCTestCase {
     private struct FakeSource: DesktopSessionSource {
         var results: [SessionRuntime: Result<DesktopSessionListing, LocalGatewayError>]
 
-        func listSessions(runtime: SessionRuntime, port: Int, pageBudget: Int) async throws -> DesktopSessionListing {
-            try results[runtime, default: .failure(.invalidResponse)].get()
+        func prepareList(port: Int) async throws -> DesktopSessionReader {
+            { runtime, _ in
+                try self.results[runtime, default: .failure(.invalidResponse)].get()
+            }
         }
     }
 
@@ -167,6 +169,91 @@ final class SessionsStoreTests: XCTestCase {
             DesktopSession(threadID: $0, runtime: runtime, title: $0, projectName: "p", cwd: "/p",
                            updatedAt: Date(), activity: .idle, holder: nil)
         }, hasMore: hasMore)
+    }
+
+    func testOverviewUsesMostRecentSessionsAcrossRuntimesAndFocusingClearsHiddenFilters() async throws {
+        let store = SessionsStore.demo
+        let scope = SessionScope(host: SessionRuntime.allCases, clients: [])
+        let newest = store.recent(for: scope)
+        XCTAssertEqual(newest.count, 3)
+        XCTAssertEqual(newest.map(\.runtime), [.codex, .claude, .codex])
+        store.filter = .claude
+        store.query = "没有匹配的搜索"
+        XCTAssertEqual(store.recent(for: scope), newest)
+        XCTAssertTrue(store.visibleSections.isEmpty)
+
+        let target = try XCTUnwrap(newest.first)
+        store.focus(target)
+        XCTAssertEqual(store.query, "")
+        XCTAssertEqual(store.filter, .all)
+        XCTAssertEqual(store.selectedSession, target)
+        XCTAssertEqual(store.scrollAnchor, target.id)
+        XCTAssertTrue(store.isShowingDetail)
+
+        store.toggleDetail()
+        XCTAssertFalse(store.isShowingDetail)
+        XCTAssertEqual(store.selectedSession, target)
+        store.toggleDetail()
+        XCTAssertEqual(store.selectedSession, target)
+        XCTAssertTrue(store.isShowingDetail)
+        store.showAll()
+        XCTAssertNil(store.selectedSession)
+        XCTAssertNil(store.scrollAnchor)
+        XCTAssertFalse(store.isShowingDetail)
+    }
+
+    func testFilteredRefreshKeepsLocationButHiddenAndRemovedSessionsCannotBeOpened() async throws {
+        let store = SessionsStore(source: FakeSource(results: [
+            .codex: .success(listing(.codex, ids: ["shared"])),
+            .claude: .success(listing(.claude, ids: ["shared"])),
+        ]))
+        let endpoint = "http://127.0.0.1:8787"
+        await store.reload(endpoint: endpoint, runtimes: [.codex, .claude])
+        let codex = try XCTUnwrap(store.sessions.first(where: { $0.runtime == .codex }))
+        store.focus(codex)
+        store.query = "sha"
+        store.filter = .codex
+        store.scrollAnchor = codex.id
+        await store.reload(endpoint: endpoint, runtimes: [.codex, .claude])
+        XCTAssertEqual(store.query, "sha")
+        XCTAssertEqual(store.filter, .codex)
+        XCTAssertEqual(store.scrollAnchor, codex.id)
+        XCTAssertEqual(store.selectedSession, codex)
+        XCTAssertTrue(store.isShowingDetail)
+
+        store.filter = .claude
+        XCTAssertFalse(store.isShowingDetail)
+        XCTAssertNil(store.selectedSession)
+        store.select(codex.id)
+        XCTAssertFalse(store.isShowingDetail)
+
+        store.focus(codex)
+        await store.reload(endpoint: endpoint, runtimes: [.claude])
+        XCTAssertNil(store.selectedSession)
+        XCTAssertFalse(store.isShowingDetail)
+        XCTAssertNil(store.scrollAnchor)
+        store.focus(codex)
+        XCTAssertFalse(store.isShowingDetail)
+        XCTAssertEqual(store.sessions.first?.runtime, .claude)
+    }
+
+    func testOverviewRefreshRejectsStoppedServiceEvenWithPreviousStatus() async {
+        let host = HostStore.preview(.ready)
+        let store = SessionsStore.demo
+        XCTAssertTrue(store.isDemo)
+        await store.reloadFromHost(host)
+        XCTAssertEqual(store.phase, .loaded)
+        XCTAssertEqual(store.recent(for: host.sessionScope).count, 3)
+        host.lifecycle = .stopped
+        XCTAssertNotNil(host.status)
+        await store.reloadFromHost(host)
+        XCTAssertEqual(host.lifecycle, .stopped)
+        XCTAssertTrue(store.sessions.isEmpty)
+        if case .failed = store.phase {
+            XCTAssertFalse(store.isRefreshing)
+        } else {
+            XCTFail("已停服时不能继续显示旧会话。")
+        }
     }
 
     func testMergesRuntimesAndFilters() async {
@@ -184,7 +271,9 @@ final class SessionsStoreTests: XCTestCase {
         XCTAssertEqual(store.visibleSections.flatMap(\.sessions).map(\.threadID), ["k2"])
         store.query = "nothing"
         XCTAssertTrue(store.isEmptyAfterFiltering)
-        XCTAssertTrue(store.hasMore, "筛选后为空时仍要能继续读取更早的会话")
+        XCTAssertFalse(store.filteredHasMore)
+        store.choose(.codex)
+        XCTAssertTrue(store.filteredHasMore, "当前助手有更多历史时可继续读取")
     }
 
     func testEmptyFirstPagesStillOfferMore() async {
@@ -306,6 +395,8 @@ final class SessionsStoreTests: XCTestCase {
         emptyClaudeStore.filter = .claude
         XCTAssertEqual(emptyClaudeStore.emptyState, .noSessions(.claude, hasMore: false))
         emptyClaudeStore.query = "login"
+        XCTAssertEqual(emptyClaudeStore.emptyState, .noMatches(hasMore: false))
+        emptyClaudeStore.choose(.all)
         XCTAssertEqual(emptyClaudeStore.emptyState, .noMatches(hasMore: true))
 
         // 3. Claude 读取失败（Codex 正常）：切换到 Claude 时由空状态直接展示失败原因，顶部提示条不重复展示。
@@ -439,13 +530,15 @@ final class SessionRuntimeSelectionTests: XCTestCase {
 @MainActor
 final class SessionsStoreOutcomeTests: XCTestCase {
     private struct SlowClaudeSource: DesktopSessionSource {
-        func listSessions(runtime: SessionRuntime, port: Int, pageBudget: Int) async throws -> DesktopSessionListing {
-            // 后到的一路也必须进入结果（#991：Release 构建里 Claude 后返回时被丢掉）。
-            if runtime == .claude { try await Task.sleep(for: .milliseconds(80)) }
-            return DesktopSessionListing(sessions: [DesktopSession(
-                threadID: runtime.rawValue, runtime: runtime, title: runtime.rawValue, projectName: "p", cwd: "/p",
-                updatedAt: Date(), activity: .idle, holder: nil
-            )], hasMore: false)
+        func prepareList(port: Int) async throws -> DesktopSessionReader {
+            { runtime, _ in
+                // 后到的一路也必须进入结果（#991：Release 构建里 Claude 后返回时被丢掉）。
+                if runtime == .claude { try await Task.sleep(for: .milliseconds(80)) }
+                return DesktopSessionListing(sessions: [DesktopSession(
+                    threadID: runtime.rawValue, runtime: runtime, title: runtime.rawValue, projectName: "p", cwd: "/p",
+                    updatedAt: Date(), activity: .idle, holder: nil
+                )], hasMore: false)
+            }
         }
     }
 

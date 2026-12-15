@@ -4,8 +4,7 @@ import UniformTypeIdentifiers
 
 struct DiagnosticsView: View {
     let store: HostStore
-    @Environment(\.openSettings) private var openSettings
-    @Environment(\.openWindow) private var openWindow
+    @State private var logsSelected = false
     @State private var diagnosticsStore: DiagnosticsStore?
     @State private var expandsDoctorDetails = false
 
@@ -25,12 +24,28 @@ struct DiagnosticsView: View {
 
             Divider()
 
-            HSplitView {
-                checksPane
-                    .frame(minWidth: 340)
-
-                DiagnosticLogsPane(store: store)
-                    .frame(minWidth: 420)
+            GeometryReader { proxy in
+                if proxy.size.width >= 790 {
+                    HSplitView {
+                        checksPane.frame(minWidth: 340)
+                        DiagnosticLogsPane(store: store).frame(minWidth: 420)
+                    }
+                } else {
+                    VStack(spacing: 0) {
+                        Picker("显示", selection: $logsSelected) {
+                            Text("检查").tag(false)
+                            Text("日志").tag(true)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .padding(10)
+                        if logsSelected {
+                            DiagnosticLogsPane(store: store)
+                        } else {
+                            checksPane
+                        }
+                    }
+                }
             }
 
             if let fixes = diagnosticsStore?.appliedFixes, !fixes.isEmpty {
@@ -69,6 +84,7 @@ struct DiagnosticsView: View {
         }
         .onChange(of: store.requestedDiagnosticsFocus) { _, focus in
             guard focus != nil else { return }
+            logsSelected = false
             store.requestedDiagnosticsFocus = nil
             Task { await diagnosticsStore?.runPreflight() }
         }
@@ -182,8 +198,7 @@ struct DiagnosticsView: View {
         if let diagnosticsStore { return diagnosticsStore }
         let created = DiagnosticsStore(
             dependencies: .live(hostStore: store, openDashboard: {
-                openWindow(id: AppWindow.dashboard.rawValue)
-                activateApplication()
+                store.workspace.navigate(.overview)
             }) { target in
                 handleOpenSettings(target)
             },
@@ -208,26 +223,16 @@ struct DiagnosticsView: View {
         case .dateTime:
             store.openDateTimeSettings()
         case .assistants:
-            store.requestedSettingsSection = .assistants
-            openSettings()
-            activateApplication()
+            store.workspace.navigate(.assistants)
         case .managedConnection:
-            store.requestedSettingsSection = .connections
-            openSettings()
-            activateApplication()
+            store.workspace.reveal(.tailcat)
         case .connections:
-            openWindow(id: AppWindow.pairing.rawValue)
-            activateApplication()
+            store.workspace.navigate(.connections)
         case .hostRecovery, .windowsFirewall, .windowsNetworkProfile:
             break
         }
     }
 
-    private func activateApplication() {
-        DispatchQueue.main.async {
-            NSApplication.shared.activate(ignoringOtherApps: true)
-        }
-    }
 }
 
 private struct HostRecoveryReadOnlyCard: View {

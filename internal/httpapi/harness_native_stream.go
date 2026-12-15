@@ -199,6 +199,7 @@ func (r *Router) harnessNativeStreamHandler(w http.ResponseWriter, req *http.Req
 		return
 	}
 	defer r.harnessNative.release(session)
+	defer r.trackConnectedClient(req, connectedHarnessRuntime)()
 	session.serve(ctx)
 }
 
