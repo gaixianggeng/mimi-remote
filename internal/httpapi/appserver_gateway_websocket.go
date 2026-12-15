@@ -17,6 +17,14 @@ func (r *Router) proxyAppServerGateway(ctx context.Context, client *websocket.Co
 	configureGatewayReadConn(client)
 	configureGatewayReadConn(upstream)
 	policy := newAppServerGatewayPolicy(r, "codex")
+	if r != nil && r.codexWriterLocks != nil {
+		policy.attachCodexExternalWatcher(ctx, r.codexWriterLocks, func(payload []byte) {
+			if ctx.Err() != nil {
+				return
+			}
+			_ = writeWebSocketFrame(client, &clientWriteMu, websocket.TextMessage, payload)
+		})
+	}
 	defer policy.close()
 
 	go func() {
@@ -216,6 +224,9 @@ func copyWebSocketFrames(ctx context.Context, from *websocket.Conn, to *websocke
 				decision.releasePins(0)
 			}
 			policyErr := decision.policyErr
+			if policyErr.resetConnection {
+				return "ambiguous_server_request"
+			}
 			monitor.recordPolicyError("upstream_to_client", policy.runtimeID, payload, policyErr, policyDuration)
 			if policyErr.historyResponseBlocked {
 				monitor.recordHistoryResponseBlocked(len(payload), payload)

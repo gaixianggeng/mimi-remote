@@ -35,6 +35,7 @@ type harnessNativeStreamStub struct {
 	muxStatus int
 	// beforeRPCReply 可阻塞目录授权，验证连接关闭会取消仍在执行的请求。
 	beforeRPCReply func(*http.Request)
+	projection     func(map[string]any) any
 
 	mu        sync.Mutex
 	opened    []map[string]any
@@ -137,6 +138,9 @@ func (stub *harnessNativeStreamStub) serve() *httptest.Server {
 		}
 		var envelope map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&envelope)
+		if method == "session/projections" && stub.projection != nil {
+			value = stub.projection(envelope["payload"].(map[string]any)["args"].(map[string]any))
+		}
 		if stub.beforeRPCReply != nil {
 			stub.beforeRPCReply(r)
 		}
@@ -340,7 +344,7 @@ func TestHarnessNativeStreamFollowRejectsSubagentAddress(t *testing.T) {
 	})
 	frame := readHarnessNativeFrame(t, conn)
 	if frame["type"] != harnessclient.CarrierError {
-		t.Fatalf("首版只开放 session 形态，得到 %v", frame)
+		t.Fatalf("缺少模式和创建时间必须拒绝，得到 %v", frame)
 	}
 	if opens, _ := stub.upstreamTouches(); opens != 0 {
 		t.Fatalf("被拒的订阅不得触达上游，得到 %d 次", opens)

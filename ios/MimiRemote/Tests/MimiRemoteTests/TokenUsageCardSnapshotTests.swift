@@ -7,16 +7,11 @@ import XCTest
 /// Token 使用量卡片只展示多运行时配额环（或单窗口进度条）。
 /// 这里只拍卡片本体，覆盖双/三运行时圆环、纯 Gemini 两环、单窗口进度条、空态及深色模式。
 @MainActor
-final class TokenUsageCardSnapshotTests: XCTestCase {
+final class TokenUsageCardSnapshotTests: SimplifiedChineseSnapshotTestCase {
     /// iPhone 15/17 Pro 竖屏下卡片的实际可用宽度：屏宽 393 减去列表左右各 16。
     private let compactCardWidth: CGFloat = 361
     /// iPad detail 列下卡片的宽屏展示宽度。
     private let regularCardWidth: CGFloat = 700
-
-    override func setUpWithError() throws {
-        try super.setUpWithError()
-        try SnapshotTestEnvironment.requireFixedSimulator()
-    }
 
     func testMultiAgentRingsOnCompactWidth() {
         assertCard(
@@ -93,6 +88,46 @@ final class TokenUsageCardSnapshotTests: XCTestCase {
         )
     }
 
+    func testNoSupportedUsageSourceShowsExplanation() {
+        assertCard(
+            named: "no-usage-source",
+            includesCodex: false, includesClaude: false, includesAgy: false, width: 288
+        )
+    }
+
+    func testDistinctWindowResetsAtAccessibilitySize() {
+        let display = CodexUsageWindowsDisplay(
+            displayName: "Gemini",
+            creditText: "",
+            windows: [
+                Self.window(
+                    kind: .primary, durationMinutes: 300, label: "5h", progress: 0.955,
+                    providerName: "Gemini", resetText: "19:45 重置"
+                ),
+                Self.window(
+                    kind: .secondary, durationMinutes: 10_080, label: "7d", progress: 0.29,
+                    providerName: "Gemini", resetText: "8/16 09:30 重置"
+                )
+            ],
+            hasLiveData: true
+        )
+        assertCard(
+            named: "gemini-distinct-resets-accessibility",
+            agyDisplay: display,
+            includesCodex: false,
+            includesClaude: false,
+            includesAgy: true,
+            width: compactCardWidth,
+            dynamicTypeSize: .accessibility2
+        )
+        assertCard(
+            named: "gemini-narrow-accessibility",
+            agyDisplay: display,
+            includesCodex: false, includesClaude: false, includesAgy: true,
+            width: 288, dynamicTypeSize: .accessibility3
+        )
+    }
+
     func testMultiAgentRingsInDarkAppearance() {
         assertCard(
             named: "multi-agent-compact-dark",
@@ -106,15 +141,16 @@ final class TokenUsageCardSnapshotTests: XCTestCase {
 
     private func assertCard(
         named name: String,
-        codexDisplay: CodexUsageWindowsDisplay = codexDisplay,
-        claudeDisplay: CodexUsageWindowsDisplay = claudeDisplay,
-        agyDisplay: CodexUsageWindowsDisplay = agyDisplay,
+        codexDisplay: CodexUsageWindowsDisplay? = nil,
+        claudeDisplay: CodexUsageWindowsDisplay? = nil,
+        agyDisplay: CodexUsageWindowsDisplay? = nil,
         includesCodex: Bool = true,
         includesClaude: Bool = true,
         includesAgy: Bool = false,
         isRefreshing: Bool = false,
         width: CGFloat,
         colorScheme: ColorScheme = .light,
+        dynamicTypeSize: DynamicTypeSize = .large,
         file: StaticString = #file,
         testName: String = #function,
         line: UInt = #line
@@ -123,17 +159,17 @@ final class TokenUsageCardSnapshotTests: XCTestCase {
         let themeDefaults = UserDefaults(suiteName: themeDefaultsSuite)!
         themeDefaults.removePersistentDomain(forName: themeDefaultsSuite)
         // 固定 frame 宽度不会改变 iPad 继承的 trait；快照必须显式模拟目标尺寸类别。
-        let horizontalSizeClass: UserInterfaceSizeClass = width == compactCardWidth
+        let horizontalSizeClass: UserInterfaceSizeClass = width < regularCardWidth
             ? .compact
             : .regular
 
         let themeStore = ThemeStore(defaults: themeDefaults)
         let view = AccountTokenUsageCard(
-            codexDisplay: codexDisplay,
-            claudeDisplay: claudeDisplay,
+            codexDisplay: codexDisplay ?? Self.codexDisplay,
+            claudeDisplay: claudeDisplay ?? Self.claudeDisplay,
             includesCodex: includesCodex,
             includesClaude: includesClaude,
-            agyDisplay: agyDisplay,
+            agyDisplay: agyDisplay ?? Self.agyDisplay,
             includesAgy: includesAgy,
             isRefreshing: isRefreshing,
             onRefresh: {}
@@ -141,6 +177,7 @@ final class TokenUsageCardSnapshotTests: XCTestCase {
         .environmentObject(themeStore)
         .environment(\.colorScheme, colorScheme)
         .environment(\.horizontalSizeClass, horizontalSizeClass)
+        .environment(\.dynamicTypeSize, dynamicTypeSize)
         .frame(width: width)
         .fixedSize(horizontal: false, vertical: true)
         // 「我的」页里这张卡的底色由所在分组给出（#615），快照补上同一块卡片底色。
@@ -204,7 +241,8 @@ final class TokenUsageCardSnapshotTests: XCTestCase {
         durationMinutes: Int,
         label: String,
         progress: Double,
-        providerName: String
+        providerName: String,
+        resetText: String = "8/12 18:12 重置"
     ) -> CodexUsageWindowDisplay {
         CodexUsageWindowDisplay(
             kind: kind,
@@ -214,8 +252,7 @@ final class TokenUsageCardSnapshotTests: XCTestCase {
             usedPercentText: "\(Int((progress * 100).rounded()))%",
             progress: progress,
             resetDate: nil,
-            // 重置时间会和窗口名同排一行；留空的话这条布局就没有基线守着。
-            resetText: "8/12 18:12 重置",
+            resetText: resetText,
             isNearLimit: progress >= CodexUsageWindowDisplay.nearLimitThreshold,
             isExhausted: false,
             providerName: providerName

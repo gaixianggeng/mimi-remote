@@ -158,9 +158,17 @@ func (search *agyGlobalListSearch) cursorAt(row threadListStageACandidate, inclu
 }
 
 func (search *agyGlobalListSearch) matchesThread(fields map[string]json.RawMessage) bool {
+	if search.term == "" {
+		return true
+	}
 	var name, preview string
 	_ = json.Unmarshal(fields["name"], &name)
-	_ = json.Unmarshal(fields["preview"], &preview)
+	var searchPreview *string
+	if raw, ok := fields["searchPreview"]; ok && json.Unmarshal(raw, &searchPreview) == nil && searchPreview != nil {
+		preview = *searchPreview
+	} else {
+		_ = json.Unmarshal(fields["preview"], &preview)
+	}
 	return strings.Contains(adapterThreadListSearchLower(name+"\n"+preview), search.term)
 }
 

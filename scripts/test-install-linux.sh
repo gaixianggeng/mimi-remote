@@ -7,7 +7,7 @@ trap 'rm -rf "$TEST_DIR"' EXIT
 
 HOME="$TEST_DIR/home"
 export HOME
-unset AGENTD_CONFIG XDG_CONFIG_HOME
+unset AGENTD_CONFIG XDG_CONFIG_HOME XDG_DATA_HOME
 mkdir -p "$HOME" "$TEST_DIR/bin" "$TEST_DIR/state"
 
 export FAKE_SYSTEMCTL_ENABLED="$TEST_DIR/state/enabled"
@@ -602,11 +602,13 @@ done
 
 # 正常卸载先停用 user service，删除当前/上一版安装文件，但完整保留配置目录。
 printf '%s\n' "$TEST_SECRET" >"$HOME/.config/mimi-remote/app-server-ws-token"
-mkdir -p "$HOME/.config/mimi-remote/local-state"
+mkdir -p "$HOME/.config/mimi-remote/local-state" "$HOME/.local/share/mimi-remote/icons"
 printf '%s\n' 'keep-local-state' >"$HOME/.config/mimi-remote/local-state/state.json"
 uninstall_output="$(bash "$HOME/.local/share/mimi-remote/install-linux.sh" uninstall 2>&1)"
 grep -Fq 'Mimi Remote Linux uninstall 完成' <<<"$uninstall_output"
 grep -Fq "已保留配置和 Token：$HOME/.config/mimi-remote" <<<"$uninstall_output"
+grep -Fq '不会停止独立运行的 Codex App Server' <<<"$uninstall_output"
+grep -Fq 'installer.lock' <<<"$uninstall_output"
 grep -Fq 'rm -rf -- "$HOME/.config/mimi-remote"' <<<"$uninstall_output"
 [[ ! -e "$HOME/.local/bin/agentd" ]]
 [[ ! -e "$HOME/.local/bin/agentd.previous" ]]
@@ -616,6 +618,8 @@ grep -Fq 'rm -rf -- "$HOME/.config/mimi-remote"' <<<"$uninstall_output"
 [[ ! -e "$HOME/.config/systemd/user/mimi-remote.service" ]]
 [[ ! -e "$HOME/.config/systemd/user/mimi-remote.service.previous" ]]
 [[ ! -e "$HOME/.local/share/mimi-remote/install-linux.sh" ]]
+[[ ! -e "$HOME/.local/share/mimi-remote/icons" ]]
+[[ -f "$HOME/.local/share/mimi-remote/installer.lock" ]]
 [[ ! -e "$FAKE_SYSTEMCTL_ACTIVE" ]]
 [[ ! -e "$FAKE_SYSTEMCTL_ENABLED" ]]
 [[ -f "$HOME/.config/mimi-remote/config.json" ]]
@@ -626,11 +630,15 @@ grep -Fq 'disable mimi-remote.service' "$FAKE_SYSTEMCTL_LOG"
 grep -Fq 'daemon-reload' "$FAKE_SYSTEMCTL_LOG"
 
 # helper 已删除时仍可从 Release 包再运行，无安装文件应幂等成功。
-second_uninstall_output="$(bash "$release_123/scripts/install-linux.sh" uninstall 2>&1)"
+alternate_data="$TEST_DIR/custom data"
+mkdir -p "$alternate_data/mimi-remote/icons"
+printf '%s\n' 'keep-custom-icon' >"$alternate_data/mimi-remote/icons/custom.svg"
+second_uninstall_output="$(XDG_DATA_HOME="$alternate_data" bash "$release_123/scripts/install-linux.sh" uninstall 2>&1)"
 grep -Fq '已处于未安装状态' <<<"$second_uninstall_output"
 grep -Fq "已保留配置和 Token：$HOME/.config/mimi-remote" <<<"$second_uninstall_output"
 [[ -f "$HOME/.config/mimi-remote/config.json" ]]
 [[ "$(<"$HOME/.config/mimi-remote/app-server-ws-token")" == "$TEST_SECRET" ]]
+[[ "$(<"$alternate_data/mimi-remote/icons/custom.svg")" == 'keep-custom-icon' ]]
 
 # 验证 packaging/systemd/mimi-remote.service 中 ExecStartPre 的 POSIX 语法与非阻断暂存绑定校验（#1163）。
 service_template="$ROOT_DIR/packaging/systemd/mimi-remote.service"

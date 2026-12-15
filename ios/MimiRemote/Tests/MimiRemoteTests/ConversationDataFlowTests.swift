@@ -1030,6 +1030,9 @@ final class ConversationDataFlowTests: XCTestCase {
 #endif
         let longSessionID = "tail-race-long"
         let shortSessionID = "tail-race-short"
+        let scrollDiagnostics = ConversationScrollDiagnostics.shared
+        scrollDiagnostics.start()
+        defer { scrollDiagnostics.stop() }
         let appStore = makeIsolatedAppStore()
         let conversationStore = ConversationStore()
         conversationStore.activate(profileID: appStore.activeHostScope.profileID)
@@ -1093,7 +1096,18 @@ final class ConversationDataFlowTests: XCTestCase {
             in: host.view,
             timeout: 8
         )
-        XCTAssertLessThanOrEqual(distanceFromBottom(scrollView), 4)
+        let distance = distanceFromBottom(scrollView)
+        let isReadable = scrollView.window === window
+            && isViewEffectivelyVisible(scrollView, within: host.view)
+            && !conversationTimelineIsStabilizing(in: host.view)
+        if distance > 4 || !isReadable {
+            let attachment = XCTAttachment(string: scrollDiagnostics.export())
+            attachment.name = "Timeline tail handoff trace"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        XCTAssertLessThanOrEqual(distance, 4)
+        XCTAssertTrue(isReadable, "The final tail must be in the current window and uncovered")
     }
 
     func testTimestampCaptionMarksFallbackTimes() {
@@ -2083,13 +2097,26 @@ final class ConversationDataFlowTests: XCTestCase {
         let messages = Array((0..<12).map(command)) + [commentary] + Array((12..<20).map(command))
 
         let collapsed = ConversationTimelineItemBuilder.items(from: messages)
-        XCTAssertEqual(collapsed.count, 1)
+        XCTAssertEqual(collapsed.count, 3)
+        guard case .processGroup(let beforeGroup) = collapsed[0],
+              case .message(let collapsedCommentary) = collapsed[1],
+              case .processGroup(let afterGroup) = collapsed[2] else {
+            return XCTFail("默认折叠态应保留阶段文字汇报，并将其前后命令分别收起")
+        }
+        XCTAssertFalse(beforeGroup.isExpanded)
+        XCTAssertEqual(beforeGroup.messages.count, 12)
+        XCTAssertEqual(collapsedCommentary.id, commentary.id)
+        XCTAssertFalse(afterGroup.isExpanded)
+        XCTAssertEqual(afterGroup.messages.count, 8)
+
         let items = ConversationTimelineItemBuilder.items(from: messages, showsDetailedTranscript: true)
-        XCTAssertEqual(items.count, 22)
-        guard case .processMessage(let visibleCommentary) = items[13] else { return XCTFail("说明必须保留原始顺序") }
+        XCTAssertEqual(items.count, 23)
+        guard case .processGroup = items[0],
+              case .message(let visibleCommentary) = items[13],
+              case .processGroup = items[14] else { return XCTFail("说明必须保留原始顺序") }
         XCTAssertTrue(items[1..<13].allSatisfy { if case .activity = $0 { return true }; return false })
         XCTAssertEqual(visibleCommentary.id, commentary.id)
-        XCTAssertTrue(items[14...].allSatisfy { if case .activity = $0 { return true }; return false })
+        XCTAssertTrue(items[15...].allSatisfy { if case .activity = $0 { return true }; return false })
     }
 
     func testExpandedProcessPreservesCommentaryPositionWhileTurnContinues() {
@@ -2122,7 +2149,7 @@ final class ConversationDataFlowTests: XCTestCase {
 
         let items = ConversationTimelineItemBuilder.items(from: [command, commentary], showsDetailedTranscript: true)
         XCTAssertEqual(items.count, 3)
-        guard case .processGroup = items[0], case .activity = items[1], case .processMessage = items[2] else {
+        guard case .processGroup = items[0], case .activity = items[1], case .message = items[2] else {
             return XCTFail("展开后命令与说明仍按顺序显示")
         }
     }
@@ -2788,7 +2815,9 @@ final class ConversationDataFlowTests: XCTestCase {
             activeTurnID: "turn_initial"
         )
         let firstApproval = ApprovalSummary(id: "approval_first", title: "第一次", kind: "command", count: 1)
-        let lastApproval = ApprovalSummary(id: "approval_last", title: "最后一次", kind: "command", count: 2)
+        let lastApproval = ApprovalSummary(
+            id: "approval_last", title: "最后一次", kind: "command", count: 2, owningSessionID: sessionID
+        )
         let firstInput = AgentUserInputRequest(
             id: "input_first",
             threadID: sessionID,
@@ -2881,7 +2910,8 @@ final class ConversationDataFlowTests: XCTestCase {
             id: "approval_reentrant",
             title: "重入审批",
             kind: "command",
-            count: 1
+            count: 1,
+            owningSessionID: sessionID
         )
         store.sessions = [session]
 
@@ -2956,7 +2986,8 @@ final class ConversationDataFlowTests: XCTestCase {
             id: "approval_publisher_reentrant",
             title: "发布期间审批",
             kind: "command",
-            count: 1
+            count: 1,
+            owningSessionID: sessionID
         )
         store.sessions = [session]
 

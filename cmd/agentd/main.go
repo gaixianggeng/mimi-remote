@@ -42,6 +42,8 @@ var managedServicePlatform = runtime.GOOS
 
 const serveHTTPDrainTimeout = 5 * time.Second
 
+const agentdCommands = "preflight、up、setup、start、restart、stop、status、logs、pair、tailcat、network、workspace、runtime、repair-codex-session、handoff-command、codex-front、serve、doctor、diagnostics、check-config、version"
+
 func main() {
 	if onboardingJSONCommand(os.Args) {
 		log.SetOutput(io.Discard)
@@ -56,6 +58,12 @@ func run(args []string) error {
 }
 
 func runCommand(args []string, stdout, stderr, notice io.Writer) error {
+	if len(args) == 2 && (args[1] == "help" || isCommandHelpFlag(args[1])) {
+		fmt.Fprintln(stdout, "用法：agentd <命令> [选项]")
+		fmt.Fprintln(stdout, "可用命令："+agentdCommands)
+		fmt.Fprintln(stdout, "查看子命令选项：agentd <命令> --help")
+		return nil
+	}
 	cmd := "serve"
 	if len(args) > 1 && !strings.HasPrefix(args[1], "-") {
 		cmd = args[1]
@@ -117,8 +125,12 @@ func runCommand(args []string, stdout, stderr, notice io.Writer) error {
 	case "serve":
 		return runServe(args)
 	default:
-		return fmt.Errorf("未知命令 %q，可用命令：preflight、up、setup、start、restart、stop、status、logs、pair、tailcat、network、workspace、runtime、repair-codex-session、handoff-command、codex-front、serve、doctor、diagnostics、check-config、version", cmd)
+		return fmt.Errorf("未知命令 %q，可用命令：%s", cmd, agentdCommands)
 	}
+}
+
+func isCommandHelpFlag(arg string) bool {
+	return arg == "-h" || arg == "-help" || arg == "--help"
 }
 
 func runSetup(args []string) error {
@@ -539,7 +551,10 @@ func runStatusWithWriters(args []string, stdout, stderr io.Writer) error {
 	}
 	var runtimeStatusCh chan runtimeStatusResult
 	if *refreshRuntime && !serviceStatus.Ready() {
-		return fmt.Errorf("强制刷新运行时状态失败：%w", serviceStatus.ReadyErr)
+		return statusReadinessError{
+			message: "强制刷新运行时状态失败：" + publicStatusError(serviceStatus.ReadyErr, result.Token),
+			cause:   serviceStatus.ReadyErr,
+		}
 	}
 	if *includeRuntime && serviceStatus.Ready() {
 		runtimeStatusCh = make(chan runtimeStatusResult, 1)
@@ -559,30 +574,24 @@ func runStatusWithWriters(args []string, stdout, stderr io.Writer) error {
 	if networkStatusCh != nil {
 		networkStatus = <-networkStatusCh
 	}
-	doctorResults := doctor.Results{
-		OK:      false,
-		Version: version,
-		Checks: []doctor.Check{{
-			Name:    "service-readiness",
-			OK:      false,
-			Level:   "error",
-			Message: "agentd readyz 暂不可用或版本不匹配",
-			Fix:     "运行 agentd logs 查看服务与 Codex app-server 状态",
-		}},
+	logAdvice := "查看启动此实例的终端，或查看 --log-file 指定的文件或重定向的日志"
+	if managed {
+		logAdvice = "运行 agentd logs 查看服务与 Codex app-server 状态"
 	}
+	readinessCheck := doctor.Check{
+		Name:    "service-readiness",
+		Level:   "error",
+		Message: "agentd readyz 暂不可用或版本不匹配",
+		Fix:     logAdvice,
+	}
+	doctorResults := doctor.Results{Version: version, Checks: []doctor.Check{readinessCheck}}
 	if serviceStatus.ReadinessResults != nil {
 		doctorResults = *serviceStatus.ReadinessResults
 	}
 	if !serviceStatus.Ready() && doctorResults.OK {
 		// 失败 HTTP 理论上会携带 ok=false；若旧服务返回了矛盾结构，仍以探测结果为准。
 		doctorResults.OK = false
-		doctorResults.Checks = append(doctorResults.Checks, doctor.Check{
-			Name:    "service-readiness",
-			OK:      false,
-			Level:   "error",
-			Message: "agentd readyz 暂不可用或版本不匹配",
-			Fix:     "运行 agentd logs 查看服务与 Codex app-server 状态",
-		})
+		doctorResults.Checks = append(doctorResults.Checks, readinessCheck)
 	}
 	if check := networkPolicyDoctorCheck(networkStatus); check.Name != "" {
 		doctorResults.OK = false
@@ -642,8 +651,12 @@ func runStatusWithWriters(args []string, stdout, stderr io.Writer) error {
 	} else {
 		fmt.Fprintf(stdout, "  %-23s 查看配对前提与修复命令\n", pairingCmds.cmd("status", "--pairing"))
 	}
-	fmt.Fprintln(stdout, "  agentd doctor --fix     自动检查并修复常见问题")
-	fmt.Fprintln(stdout, "  agentd logs             查看最近日志")
+	fmt.Fprintf(stdout, "  %-23s 自动检查并修复常见问题\n", pairingCmds.cmd("doctor", "--fix"))
+	if managed {
+		fmt.Fprintln(stdout, "  agentd logs             查看最近日志")
+	} else {
+		fmt.Fprintln(stdout, "  "+logAdvice)
+	}
 	return nil
 }
 
@@ -726,6 +739,14 @@ func printServiceStatus(w io.Writer, status agentServiceStatus, token string) {
 		fmt.Fprintf(w, "后台服务就绪：否（%s）\n", publicStatusError(status.ReadyErr, token))
 	}
 }
+
+type statusReadinessError struct {
+	message string
+	cause   error
+}
+
+func (e statusReadinessError) Error() string { return e.message }
+func (e statusReadinessError) Unwrap() error { return e.cause }
 
 func publicStatusError(err error, secrets ...string) string {
 	if err == nil {

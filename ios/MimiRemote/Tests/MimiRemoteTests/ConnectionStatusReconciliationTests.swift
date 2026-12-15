@@ -140,6 +140,187 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertEqual(draft.measuredRouteGeneration, store.connectionGeneration)
     }
 
+    func testVisibleLANProbeClearsStaleLatencyAndRecoversDeviceHeadline() async throws {
+        let (appStore, sessionStore) = try makeLANDeviceStores()
+        let draft = ConnectionSettingsDraft()
+        let originalStatus = appStore.connectionStatus
+        let originalEndpoint = appStore.connectionEndpoint
+        var displayed: [ConnectionStatus] = []
+        var latencies: [Int?] = []
+        var intervals: [Duration] = []
+        var requestCount = 0
+
+        await DeviceLANRouteProbeTarget.pollWhileVisible(sleep: { duration in
+            intervals.append(duration)
+            if intervals.count == 3 { throw CancellationError() }
+        }) {
+            requestCount += 1
+            await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+                await FallbackRouteProbe.measureLAN {
+                    if requestCount == 2 { throw URLError(.cannotConnectToHost) }
+                }.map(DeviceRouteMeasurement.fallback)
+            }
+            let sample = draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore)
+            displayed.append(DeviceConnectionPresentation(
+                appStore: appStore, sessionStore: sessionStore, phase: .settled, lanRouteProbe: sample
+            ).status)
+            latencies.append(sample?.httpMillis)
+        }
+
+        XCTAssertEqual(intervals, [.seconds(30), .seconds(30), .seconds(30)])
+        XCTAssertEqual(displayed, [originalStatus, .failed(L10n.text("ui.route_probe_failed")), originalStatus])
+        XCTAssertEqual(latencies.map { $0 != nil }, [true, false, true])
+        XCTAssertEqual(appStore.connectionStatus, originalStatus)
+        XCTAssertEqual(appStore.connectionEndpoint, originalEndpoint)
+        XCTAssertFalse(appStore.requiresRePairing)
+    }
+
+    func testLANHealthDoesNotTreatCredentialsOrConfigurationAsReachabilityFailure() async throws {
+        let (appStore, sessionStore) = try makeLANDeviceStores()
+        let draft = ConnectionSettingsDraft()
+        let originalStatus = appStore.connectionStatus
+        let errors: [Error] = [
+            AgentAPIError.server(status: 401, message: ""),
+            AgentAPIError.server(status: 403, message: ""),
+            AgentAPIError.invalidEndpoint
+        ]
+        for error in errors {
+            await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore, manual: true) {
+                await FallbackRouteProbe.measureLAN { throw error }.map(DeviceRouteMeasurement.fallback)
+            }
+            let sample = try XCTUnwrap(draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore))
+            XCTAssertFalse(sample.succeeded)
+            XCTAssertFalse(sample.isReachabilityFailure)
+            XCTAssertNil(sample.httpMillis)
+            XCTAssertEqual(DeviceConnectionPresentation(
+                appStore: appStore, sessionStore: sessionStore, phase: .settled, lanRouteProbe: sample
+            ).status, originalStatus)
+        }
+        let cancelled = await FallbackRouteProbe.measureLAN { throw URLError(.cancelled) }
+        XCTAssertNil(cancelled)
+        XCTAssertFalse(appStore.requiresRePairing)
+
+        // 公共健康请求通过也不能覆盖已经确定的网关验证失败。
+        appStore.connectionStatus = .failed("gateway unavailable")
+        await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+            await FallbackRouteProbe.measureLAN {}.map(DeviceRouteMeasurement.fallback)
+        }
+        XCTAssertNil(draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore))
+        XCTAssertEqual(appStore.connectionStatus, .failed("gateway unavailable"))
+    }
+
+    func testLateLANProbeCannotOverwriteAnEndpointChangeOrNewLiveSocket() async throws {
+        let (appStore, sessionStore) = try makeLANDeviceStores()
+        let draft = ConnectionSettingsDraft()
+        let originalStatus = appStore.connectionStatus
+        func startFailedProbe(_ gate: TailcatLocalProbeGate) -> Task<Void, Never> {
+            Task {
+                await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+                    _ = await gate.probe()
+                    return await FallbackRouteProbe.measureLAN {
+                        throw URLError(.cannotConnectToHost)
+                    }.map(DeviceRouteMeasurement.fallback)
+                }
+            }
+        }
+
+        let scope = ConnectionProbeScope(appStore)
+        let revision = appStore.connectionStatusRevision
+        let endpointGate = TailcatLocalProbeGate()
+        let oldEndpoint = startFailedProbe(endpointGate)
+        await endpointGate.waitForProbe()
+        appStore.activeRouteEndpoint = "http://192.168.0.11:8787"
+        XCTAssertEqual(ConnectionProbeScope(appStore), scope)
+        XCTAssertEqual(appStore.connectionStatusRevision, revision)
+        await endpointGate.finish(false)
+        await oldEndpoint.value
+        XCTAssertNil(draft.fallbackRouteProbe, "同一档案切换端点也要丢弃旧端点的结果")
+
+        let socketGate = TailcatLocalProbeGate()
+        let oldSocket = startFailedProbe(socketGate)
+        await socketGate.waitForProbe()
+        sessionStore.webSocket = MockWebSocketClient()
+        sessionStore.connectedHostScope = appStore.activeHostScope
+        sessionStore.connectedCredentialFingerprint = appStore.authenticatedCredentialFingerprint
+        sessionStore.webSocketConnectionGeneration += 1
+        sessionStore.webSocketStatus = .connected
+        await socketGate.finish(false)
+        await oldSocket.value
+        XCTAssertNil(draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore))
+        XCTAssertEqual(appStore.connectionStatus, originalStatus)
+
+        // 同一个旧 socket 一直标为 connected，并不是本轮探测期间获得的新证据。
+        await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+            await FallbackRouteProbe.measureLAN {
+                throw URLError(.cannotConnectToHost)
+            }.map(DeviceRouteMeasurement.fallback)
+        }
+        XCTAssertEqual(draft.currentLANRouteProbe(
+            appStore: appStore, sessionStore: sessionStore
+        )?.isReachabilityFailure, true)
+    }
+
+    func testManualLANProbeSupersedesCancelledAutomaticProbe() async throws {
+        let (appStore, sessionStore) = try makeLANDeviceStores()
+        let draft = ConnectionSettingsDraft()
+        let automaticGate = TailcatLocalProbeGate()
+        let manualGate = TailcatLocalProbeGate()
+        let automatic = Task {
+            await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+                _ = await automaticGate.probe()
+                return .fallback(FallbackRouteProbe(
+                    checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: nil, succeeded: false,
+                    isReachabilityFailure: true
+                ))
+            }
+        }
+        await automaticGate.waitForProbe()
+        XCTAssertFalse(draft.isManuallyProbingRoute)
+
+        let manual = Task {
+            await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore, manual: true) {
+                _ = await manualGate.probe()
+                return .fallback(FallbackRouteProbe(
+                    checkedAt: Date(), pathKind: nil, relayRegion: nil, httpMillis: 21, succeeded: true
+                ))
+            }
+        }
+        try await waitUntil { draft.isManuallyProbingRoute }
+        await automaticGate.finish(false)
+        await manualGate.waitForProbe()
+        XCTAssertNil(draft.fallbackRouteProbe, "取消的自动结果不能覆盖开始等待的手动请求")
+        await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore) {
+            XCTFail("周期探测不能取代手动请求")
+            return nil
+        }
+        await manualGate.finish(true)
+        await automatic.value
+        await manual.value
+        XCTAssertFalse(draft.isManuallyProbingRoute)
+        XCTAssertEqual(draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore)?.httpMillis, 21)
+    }
+
+    private func makeLANDeviceStores() throws -> (AppStore, SessionStore) {
+        let suiteName = "LANDeviceConnection.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+        let profile = ConnectionProfile(
+            id: "test-lan", displayName: "Mac", endpoint: "http://192.168.0.10:8787",
+            lastSuccessfulAt: nil, connectionRoute: .lan
+        )
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("token", profileID: profile.id)
+        let appStore = AppStore(defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: false)
+        appStore.connectionStatus = .connected("already verified")
+        let sessionStore = SessionStore(
+            appStore: appStore, conversationStore: ConversationStore(), logStore: LogStore(),
+            networkPathStatusSource: StaticNetworkPathStatusSource(.satisfied)
+        )
+        return (appStore, sessionStore)
+    }
+
     func testCancelledPreflightKeepsPreviousStatusInsteadOfIdle() async throws {
         let suiteName = "ConnectionStatusReconciliationTests.CancelledPreflight.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -198,19 +379,276 @@ final class ConnectionStatusReconciliationTests: XCTestCase {
         XCTAssertNil(store.lastError)
     }
 
+    func testCancelledIPFallbackPreservesConfiguredDNSCredentialRejection() async throws {
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                throw URLError(.cancelled)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertFalse(connected)
+        XCTAssertTrue(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.lastError, ConnectionTerminationStatus.credentialsInvalid.message)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testCancelledIPFallbackPreservesConfiguredDNSInstallationMismatch() async throws {
+        let fixture = try makeConfiguredDNSPreflight(
+            versionProbe: { endpoint, _, _ in
+                VersionResponse(
+                    name: "agentd", version: "test",
+                    installationID: endpoint == Self.savedDirectEndpoint ? "test-installation" : "other-installation"
+                )
+            },
+            probe: { endpoint, _, _ in
+                if endpoint == Self.savedDirectEndpoint {
+                    throw CodexAppServerConnectionError.transport(URLError(.cancelled))
+                }
+            }
+        )
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        let mismatch = ConnectionProfileError.installationIdentityMismatch(profileName: "Saved phone host")
+        XCTAssertFalse(connected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.connectionStatus, .failed(mismatch.localizedDescription))
+        XCTAssertEqual(fixture.store.lastError, mismatch.localizedDescription)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testFirstConfiguredProbeCancellationKeepsPreviousStateWithoutIPFallback() async throws {
+        let fixture = try makeConfiguredDNSPreflight { _, _, _ in
+            throw CodexAppServerConnectionError.transport(URLError(.cancelled))
+        }
+        fixture.store.connectionStatus = .failed("previous error")
+        fixture.store.lastError = "previous error"
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertFalse(connected)
+        XCTAssertEqual(fixture.store.connectionStatus, .failed("previous error"))
+        XCTAssertEqual(fixture.store.lastError, "previous error")
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Array(Self.savedPreflightEndpoints.prefix(1)))
+    }
+
+    func testCancelledIPFallbackDiscardsEarlierRejectionAfterNewLiveConnection() async throws {
+        let fallback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                _ = await fallback.probe()
+                throw URLError(.cancelled)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await fallback.waitForProbe()
+        fixture.store.markLiveConnectionEstablished()
+        await fallback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertTrue(fixture.store.connectionStatus.isConnected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertNil(fixture.store.lastError)
+    }
+
+    func testCancelledIPFallbackDiscardsEarlierRejectionAfterHostReplacement() async throws {
+        let fallback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                _ = await fallback.probe()
+                throw URLError(.cancelled)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await fallback.waitForProbe()
+        let replacementEndpoint = "http://100.64.0.2:8787"
+        _ = try await fixture.store.commitConnectionSettings(PreparedConnectionSettings(
+            endpoint: replacementEndpoint, token: "replacement-token",
+            profileTarget: .newProfile(id: "replacement", displayName: "Replacement")
+        ))
+        await fallback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertEqual(fixture.store.activeConnectionProfileID, "replacement")
+        XCTAssertEqual(fixture.store.connectionEndpoint, replacementEndpoint)
+        XCTAssertTrue(fixture.store.connectionStatus.isConnected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertNil(fixture.store.lastError)
+    }
+
+    func testSuccessfulIPFallbackCanRecoverFromConfiguredDNSCredentialRejection() async throws {
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint != Self.savedDirectEndpoint {
+                throw AgentAPIError.credentialsInvalid(
+                    status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+                )
+            }
+        }
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertTrue(connected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.connectionEndpoint, Self.savedDirectEndpoint)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testPreflightTaskCancellationPreservesCurrentDNSCredentialRejection() async throws {
+        let dns = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { _, token, _ in
+            _ = await dns.probe()
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await dns.waitForProbe()
+        preflight.cancel()
+        await dns.finish(true)
+
+        _ = await preflight.value
+        XCTAssertTrue(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.lastError, ConnectionTerminationStatus.credentialsInvalid.message)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Array(Self.savedPreflightEndpoints.prefix(1)))
+    }
+
+    func testPreflightTaskCancellationKeepsDNSRejectionWhenIPFailsTransiently() async throws {
+        let fallback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight { endpoint, token, _ in
+            if endpoint == Self.savedDirectEndpoint {
+                _ = await fallback.probe()
+                throw URLError(.timedOut)
+            }
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await fallback.waitForProbe()
+        preflight.cancel()
+        await fallback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertTrue(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.lastError, ConnectionTerminationStatus.credentialsInvalid.message)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, Self.savedPreflightEndpoints)
+    }
+
+    func testPreflightTaskCancellationIgnoresUnrelatedLoopbackCredentialRejection() async throws {
+        let loopback = TailcatLocalProbeGate()
+        let fixture = try makeConfiguredDNSPreflight(prefersLocalConnection: true) { _, token, _ in
+            _ = await loopback.probe()
+            throw AgentAPIError.credentialsInvalid(
+                status: 401, credentialFingerprint: connectionCredentialFingerprint(token)
+            )
+        }
+        fixture.store.connectionStatus = .connected("previous route")
+        let preflight = Task { await fixture.store.preflightConnection(force: true) }
+        await loopback.waitForProbe()
+        preflight.cancel()
+        await loopback.finish(true)
+
+        _ = await preflight.value
+        XCTAssertEqual(fixture.store.connectionStatus, .connected("previous route"))
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertNil(fixture.store.lastError)
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, [Self.optionalLoopbackEndpoint])
+    }
+
+    func testWrappedCancellationFromOptionalLoopbackDoesNotBlockSavedDNS() async throws {
+        let fixture = try makeConfiguredDNSPreflight(prefersLocalConnection: true) { endpoint, _, _ in
+            if endpoint == Self.optionalLoopbackEndpoint {
+                throw CodexAppServerConnectionError.transport(URLError(.cancelled))
+            }
+        }
+
+        let connected = await fixture.store.preflightConnection(force: true)
+
+        XCTAssertTrue(connected)
+        XCTAssertFalse(fixture.store.requiresRePairing)
+        XCTAssertEqual(fixture.store.connectionEndpoint, Self.savedPreflightEndpoints[0])
+        let endpoints = await fixture.recorder.endpoints()
+        XCTAssertEqual(endpoints, [Self.optionalLoopbackEndpoint, Self.savedPreflightEndpoints[0]])
+    }
+
+    private static let optionalLoopbackEndpoint = "http://127.0.0.1:8787"
+    private static let savedDirectEndpoint = "http://100.64.0.1:8787"
+    private static let savedPreflightEndpoints = ["http://saved-host.fixture.ts.net:8787", savedDirectEndpoint]
+
+    private func makeConfiguredDNSPreflight(
+        prefersLocalConnection: Bool = false,
+        versionProbe: ConnectionRouteVersionProbe? = nil,
+        probe: @escaping ConnectionRouteProbe
+    ) throws -> (store: AppStore, recorder: ConnectionRouteProbeRecorder) {
+        let suite = "DNSPreflight.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let profile = ConnectionProfile(
+            id: "saved-host", displayName: "Saved phone host", endpoint: Self.savedDirectEndpoint,
+            tailscaleDNSName: "saved-host.fixture.ts.net", lastSuccessfulAt: nil, installationID: "test-installation"
+        )
+        XCTAssertEqual(profile.connectionCandidates, Self.savedPreflightEndpoints)
+        defaults.set(try JSONEncoder().encode([profile]), forKey: "agentd.connectionProfiles.v2")
+        defaults.set(profile.id, forKey: "agentd.activeConnectionProfileID.v1")
+        let tokenStore = TokenStore(keychain: TestKeychainOperations())
+        try tokenStore.save("fixture-token", profileID: profile.id)
+        let recorder = ConnectionRouteProbeRecorder()
+        let store = AppStore(
+            defaults: defaults, tokenStore: tokenStore, prefersLocalConnection: prefersLocalConnection,
+            localAgentProbe: { _, _ in },
+            routeProbe: { endpoint, token, timeout in
+                await recorder.record(endpoint)
+                try await probe(endpoint, token, timeout)
+            },
+            routeVersionProbe: versionProbe
+        )
+        XCTAssertEqual(store.authenticatedCredentialFingerprint, connectionCredentialFingerprint("fixture-token"))
+        return (store, recorder)
+    }
+
     func testCancelledAutomaticConnectionTestKeepsConnectedStatus() async throws {
         let store = makeIsolatedAppStore()
         store.endpoint = "http://100.64.0.1:8787"
         store.token = "test-token"
         store.connectionStatus = .connected("Tailscale")
+        let previousReport = ConnectionTestReport(
+            startedAt: .distantPast,
+            totalMillis: 45,
+            stages: [.init(kind: .health, durationMillis: 45, status: .succeeded)]
+        )
+        store.lastConnectionTestReport = previousReport
+        store.lastConnectionTestDurationMillis = previousReport.totalMillis
+        store.recentConnectionTestReports = [previousReport]
 
-        // 任务先取消再执行：URLSession 会以 cancelled 结束，不能被当成连接失败发布。
         let connectionTest = Task { await store.testConnection(endpoint: store.endpoint, token: store.token) }
         connectionTest.cancel()
-        await connectionTest.value
+        guard case .cancelled = await connectionTest.value else {
+            return XCTFail("未开始的测速应返回取消")
+        }
 
         XCTAssertEqual(store.connectionStatus, .connected("Tailscale"))
         XCTAssertNil(store.lastError)
+        XCTAssertEqual(store.lastConnectionTestReport, previousReport)
+        XCTAssertEqual(store.lastConnectionTestDurationMillis, previousReport.totalMillis)
+        XCTAssertEqual(store.recentConnectionTestReports, [previousReport])
     }
 
     func testLiveWebSocketConnectionPromotesStaleFailedStatus() async throws {

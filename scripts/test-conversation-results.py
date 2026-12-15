@@ -41,6 +41,7 @@ record = {"scheme": os.environ.get("SCHEME", ""), "args": args}
 with Path(os.environ["FAKE_ARGS"]).open("a", encoding="utf-8") as handle:
     handle.write(json.dumps(record) + "\\n")
 if os.environ.get("FAKE_WAIT") == "1":
+    Path(os.environ["FAKE_READY"]).touch()
     time.sleep(30)
 if record["scheme"] == "MimiRemotePhysicalUITests":
     sys.exit(int(os.environ.get("FAKE_UI_STATUS", os.environ.get("FAKE_STATUS", "0"))))
@@ -58,7 +59,9 @@ sys.exit(int(os.environ.get("FAKE_STATUS", "0")))
         self.tmp = self.root / "temporary results"
         self.tmp.mkdir()
         self.args_file = self.root / "arguments.json"
+        self.ready_file = self.root / "fake ready"
         self.env = dict(os.environ, TMPDIR=str(self.tmp), FAKE_ARGS=str(self.args_file),
+                        FAKE_READY=str(self.ready_file),
                         PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
         self.command = ["bash", str(scripts / RUNNER.name), "--ios-only"]
 
@@ -172,10 +175,11 @@ sys.exit(int(os.environ.get("FAKE_STATUS", "0")))
                                    start_new_session=True)
         try:
             deadline = time.monotonic() + 5
-            while not self.args_file.exists() and time.monotonic() < deadline:
+            # The fake child signals readiness after installing its handler and flushing its record.
+            while not self.ready_file.exists() and time.monotonic() < deadline:
                 self.assertIsNone(process.poll())
                 time.sleep(0.01)
-            self.assertTrue(self.args_file.exists(), "fake test did not start")
+            self.assertTrue(self.ready_file.exists(), "fake test did not become ready")
             # This process group contains only our copied runner and fake build child.
             os.killpg(process.pid, sig)
             output, _ = process.communicate(timeout=5)

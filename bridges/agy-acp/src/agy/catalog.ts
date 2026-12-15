@@ -15,20 +15,25 @@ import {
 } from "./env.ts";
 import { directoryExists, normalizeNativeCwd, type GitRepoIndex } from "./git.ts";
 import { updatesToTurns } from "./history.ts";
+import { cursorOrigin, registerOrigins, type CursorOrigins } from "./cursorOrigins.ts";
 import { parseTurnOrdinal, type AgyOverlay, type PersistedToolMapping, type TurnAttemptRecord, type TurnOutcomeRecord } from "./overlay.ts";
-import { toolItemFingerprint, toolItemOutputFingerprint } from "./tools.ts";
+import { readAgySwarmRoster, type AgySwarmMember, type SwarmSnapshot } from "./swarm.ts";
+import { refreshHistoryRosters, remapSwarmReferences, restoreInterruptedMembers } from "./swarmTracker.ts";
+import { agyPlanSnapshot, toolItemFingerprint, toolItemOutputFingerprint } from "./tools.ts";
 import {
   areNativeToolsProvablySerial,
   copyNativeToolStepLifecycle,
   copyNativeTranscriptTurnMeta,
   getNativeTranscriptTurnMeta,
   inspectTranscriptActivity,
+  readTranscriptFirstUserPreview,
   readTranscriptTurns,
   resolveTranscriptPath,
   snapshotTranscriptState,
   snapshotTranscriptStateDetailed,
   type OwnTurnTranscriptWatermark,
   type TranscriptActivityInfo,
+  type TranscriptFirstUserPreviewResult,
   type TranscriptSnapshotResult,
   type TranscriptTurnSnapshot,
 } from "./transcript.ts";
@@ -106,6 +111,7 @@ export type OtherListDiagnostic =
   | { status: "failed"; error: string; elapsedMs: number };
 
 export interface AgySessionBackend {
+  swarmRoster?(sessionId: string, origin: AgySessionOrigin): Promise<SwarmSnapshot>;
   listSummaries(): Promise<AgyListSummariesResult>;
   loadReplay(sessionId: string, cwd: string, origin: AgySessionOrigin): Promise<AcpSessionUpdate[]>;
   resolveSessionOrigin(sessionId: string): Promise<AgySessionOrigin | null>;
@@ -125,7 +131,9 @@ export interface AgySessionBackend {
     transcriptPath: string,
     running: boolean,
     holderActive: boolean,
+    members?: readonly AgySwarmMember[],
   ): Promise<Turn[]>;
+  readTranscriptFirstUserPreview?(transcriptPath: string): Promise<TranscriptFirstUserPreviewResult>;
 }
 
 async function statSizeAndMtime(targetPath: string | undefined): Promise<{ size: number; mtimeMs: number } | undefined> {
@@ -428,8 +436,16 @@ export function createAcpSessionBackend(
       return snapshotTranscriptStateDetailed(sessionId, origin, env());
     },
 
-    loadTranscriptTurns(sessionId: string, cwd: string, transcriptPath: string, running: boolean, holderActive: boolean) {
-      return readTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive);
+    swarmRoster(sessionId, origin) {
+      return readAgySwarmRoster({ rootSessionId: sessionId, origin, env: env() });
+    },
+
+    loadTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members) {
+      return readTranscriptTurns(sessionId, cwd, transcriptPath, running, holderActive, members);
+    },
+
+    readTranscriptFirstUserPreview(transcriptPath: string) {
+      return readTranscriptFirstUserPreview(transcriptPath);
     },
   };
 }
@@ -448,8 +464,27 @@ export interface CatalogDeps {
   inMemorySessions?: () => ReadonlyMap<string, { cwd: string; createdAt: number; updatedAt: number; title: string | null }>;
 }
 
+interface RecordPreviewMeta {
+  readonly hasOverlayPreview: boolean;
+  readonly transcriptPath?: string;
+  readonly revision?: string;
+}
+
+interface CachedTranscriptPreview {
+  readonly transcriptPath: string;
+  readonly revision: string;
+  readonly preview: string | null;
+}
+
+const TRANSCRIPT_PREVIEW_CACHE_LIMIT = 512;
+const MAX_CONCURRENT_TRANSCRIPT_PREVIEW_READS = 8;
+
 export class AgyCatalog {
   private cachedList: { at: number; result: AgyListSummariesResult } | undefined;
+  private readonly recordPreviewMeta = new WeakMap<SessionRecord, RecordPreviewMeta>();
+  private readonly previewCache = new Map<string, CachedTranscriptPreview>();
+  private activePreviewReads = 0;
+  private readonly previewReadWaiters: Array<() => void> = [];
 
   constructor(
     private readonly deps: CatalogDeps,
@@ -458,6 +493,71 @@ export class AgyCatalog {
 
   invalidate(): void {
     this.cachedList = undefined;
+  }
+
+  /**
+   * 仅为列表当页条目补充首条原生用户消息预览：
+   * - 优先保留已有 `overlay.preview`；
+   * - 缺失时按 transcript revision（path+size+mtime）查缓存，未命中才做有界头部读取；
+   * - 文件缺失、损坏或读取异常时静默回退到现有 preview（标题）。
+   */
+  async resolveListPreview(record: SessionRecord): Promise<string> {
+    const meta = this.recordPreviewMeta.get(record);
+    if (!meta || meta.hasOverlayPreview) {
+      return record.preview;
+    }
+    if (!meta.transcriptPath || !meta.revision) {
+      this.previewCache.delete(record.id);
+      return record.preview;
+    }
+    const cached = this.previewCache.get(record.id);
+    if (cached && cached.transcriptPath === meta.transcriptPath && cached.revision === meta.revision) {
+      this.previewCache.delete(record.id);
+      this.previewCache.set(record.id, cached);
+      return cached.preview || record.preview;
+    }
+    const reader = this.deps.backend.readTranscriptFirstUserPreview;
+    if (!reader) {
+      return record.preview;
+    }
+    // 各页共享文件读取额度。缓存命中不排队，冷读取依次接手空出的额度。
+    if (this.activePreviewReads < MAX_CONCURRENT_TRANSCRIPT_PREVIEW_READS) {
+      this.activePreviewReads += 1;
+    } else {
+      await new Promise<void>((resolve) => {
+        this.previewReadWaiters.push(resolve);
+      });
+    }
+    let result: TranscriptFirstUserPreviewResult;
+    try {
+      result = await reader(meta.transcriptPath);
+    } catch {
+      return record.preview;
+    } finally {
+      const next = this.previewReadWaiters.shift();
+      if (next) {
+        next();
+      } else {
+        this.activePreviewReads -= 1;
+      }
+    }
+    if (result.kind === "error") {
+      return record.preview;
+    }
+    const extracted = result.kind === "found" ? result.preview.trim() || null : null;
+    this.previewCache.delete(record.id);
+    if (this.previewCache.size >= TRANSCRIPT_PREVIEW_CACHE_LIMIT) {
+      const oldestKey = this.previewCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.previewCache.delete(oldestKey);
+      }
+    }
+    this.previewCache.set(record.id, {
+      transcriptPath: meta.transcriptPath,
+      revision: meta.revision,
+      preview: extracted,
+    });
+    return extracted || record.preview;
   }
 
   async externalActivity(
@@ -710,8 +810,9 @@ export class AgyCatalog {
     const cwdMissing = Boolean(cwd) && !(await checkDirExists(cwd));
     const gitInfo = cwd && !cwdMissing ? await this.deps.git.inspect(cwd) : { branch: null };
     const title = overlay?.customTitle?.trim() || mem?.title?.trim() || summary.title?.trim() || null;
-    const preview = overlay?.preview?.trim() || title || "";
-    return {
+    const overlayPreview = overlay?.preview?.trim() || "";
+    const preview = overlayPreview || title || "";
+    const record: SessionRecord = {
       id: summary.sessionId,
       cwd,
       cwdMissing,
@@ -724,15 +825,31 @@ export class AgyCatalog {
       archived: this.deps.overlay.isArchived(summary.sessionId),
       origin,
     };
+    this.recordPreviewMeta.set(record, {
+      hasOverlayPreview: Boolean(overlayPreview),
+      ...(disk?.transcriptPath ? { transcriptPath: disk.transcriptPath, revision: disk.signature } : {}),
+    });
+    return record;
   }
 }
 
 const HISTORY_CACHE_LIMIT = 8;
 
 export class AgyHistoryStore {
+  readonly cursorOrigin = cursorOrigin;
   private readonly cache = new Map<
     string,
-    { revision: string; running: boolean; holderActive: boolean; nativeTurnCount: number; maxTurnOrdinal: number; turns: Turn[] }
+    {
+      revision: string;
+      membership: string;
+      rosterRevision: string;
+      swarmHistory?: Turn[];
+      running: boolean;
+      holderActive: boolean;
+      nativeTurnCount: number;
+      maxTurnOrdinal: number;
+      turns: Turn[];
+    }
   >();
 
   constructor(
@@ -787,24 +904,33 @@ export class AgyHistoryStore {
     if (live) return live;
     const record = await this.catalog.get(sessionId);
     if (!record) return [];
-    const disk = await this.backend.diskRevision?.(sessionId, record.origin);
-    const revision = disk?.signature ?? `u:${record.updatedAt}`;
+    const [disk, roster] = await Promise.all([
+      this.backend.diskRevision?.(sessionId, record.origin),
+      this.backend.swarmRoster?.(sessionId, record.origin),
+    ]);
+    const revision = JSON.stringify([record.origin, record.cwd, disk?.signature ?? record.updatedAt]);
     const cached = this.cache.get(sessionId);
-    if (cached && cached.revision === revision && cached.running === running && cached.holderActive === holderActive) {
-      return cached.turns;
-    }
+    const sameHistory = cached && cached.revision === revision && cached.running === running && cached.holderActive === holderActive;
+    // 同一历史版本读到半写文件时，保留原生身份和已经分流的工具，暂不确认活跃状态。
+    const unavailable = roster?.availability !== "available";
+    const members = roster?.members ?? [];
+    const membership = sameHistory && unavailable ? cached.membership : JSON.stringify(members.map((row) => row.conversationId).sort());
+    const rosterRevision = unavailable ? "unavailable" : JSON.stringify(members);
+    if (sameHistory && cached.rosterRevision === rosterRevision) return cached.turns;
 
     let nativeTurns: Turn[];
-    if (disk?.transcriptPath && this.backend.loadTranscriptTurns) {
-      nativeTurns = await this.backend.loadTranscriptTurns(sessionId, record.cwd, disk.transcriptPath, running, holderActive);
+    const previous = sameHistory && membership === cached.membership ? cached.swarmHistory : undefined;
+    if (previous?.length) {
+      nativeTurns = refreshHistoryRosters(sessionId, previous, members, unavailable, copyNativeTranscriptTurnMeta);
+    } else if (disk?.transcriptPath && this.backend.loadTranscriptTurns) {
+      nativeTurns = await this.backend.loadTranscriptTurns(sessionId, record.cwd, disk.transcriptPath, running, holderActive, members);
     } else {
       const updates = await this.backend.loadReplay(sessionId, record.cwd, record.origin);
-      nativeTurns = updatesToTurns(sessionId, record.cwd, updates, running || holderActive);
+      nativeTurns = updatesToTurns(sessionId, record.cwd, updates, running || holderActive, members);
     }
     const nativeTurnCount = nativeTurns.length;
-    let turns = this.applyKnownTurnOutcomes(sessionId, nativeTurns);
-    turns = this.applyKnownToolMappings(sessionId, turns);
-    turns = this.attachKnownClientIds(turns);
+    const { turns, origins } = this.projectHistory(sessionId, nativeTurns);
+    registerOrigins(turns, origins);
 
     let maxTurnOrdinal = nativeTurnCount;
     for (const turn of turns) {
@@ -812,13 +938,24 @@ export class AgyHistoryStore {
     }
 
     this.cache.delete(sessionId);
-    this.cache.set(sessionId, { revision, running, holderActive, nativeTurnCount, maxTurnOrdinal, turns });
+    this.cache.set(sessionId, {
+      revision, membership, rosterRevision, running, holderActive, nativeTurnCount, maxTurnOrdinal, turns,
+      swarmHistory: members.length || previous ? nativeTurns : undefined,
+    });
     while (this.cache.size > HISTORY_CACHE_LIMIT) {
       const first = this.cache.keys().next().value;
       if (!first) break;
       this.cache.delete(first);
     }
     return turns;
+  }
+
+  /** 磁盘读取与新 ACP 的回放使用同一套身份、终态与工具映射，不额外请求历史。 */
+  projectHistory(sessionId: string, nativeTurns: Turn[]): { turns: Turn[]; origins: CursorOrigins } {
+    const origins: CursorOrigins = new Map();
+    let turns = this.applyKnownTurnOutcomes(sessionId, nativeTurns, origins);
+    turns = this.applyKnownToolMappings(sessionId, turns);
+    return { turns: this.attachKnownClientIds(turns), origins };
   }
 
   private attachKnownClientIds(turns: Turn[]): Turn[] {
@@ -838,12 +975,12 @@ export class AgyHistoryStore {
     });
   }
 
-  private applyKnownTurnOutcomes(sessionId: string, turns: Turn[]): Turn[] {
+  private applyKnownTurnOutcomes(sessionId: string, turns: Turn[], origins?: CursorOrigins): Turn[] {
     const attempts = this.turnAttemptsForSession?.(sessionId) ?? [];
     let resolvedTurns = turns;
     let attemptControlledIds = new Set<string>();
     if (attempts.length > 0) {
-      const merged = mergeTurnsWithAttempts(sessionId, turns, attempts);
+      const merged = mergeTurnsWithAttempts(sessionId, turns, attempts, origins);
       resolvedTurns = merged.turns;
       attemptControlledIds = merged.attemptControlledIds;
     }
@@ -1040,6 +1177,7 @@ function rewriteTurnId(turn: Turn, targetTurnId: string): Turn {
     items: turn.items.map((item) => {
       if (!item.id.startsWith(oldPrefix)) return item;
       const cloned = { ...item, id: `${targetTurnId}:${item.id.slice(oldPrefix.length)}` };
+      remapSwarmReferences(cloned, oldPrefix, targetTurnId + ":");
       copyNativeToolStepLifecycle(item, cloned);
       return cloned;
     }),
@@ -1093,6 +1231,7 @@ function mergeSameIdVisibleItem(
   nativeItem: Turn["items"][number],
   synthItem: Turn["items"][number],
 ): Turn["items"][number] {
+  if (nativeItem.type === "collabAgentToolCall") return restoreInterruptedMembers(nativeItem, synthItem);
   if (nativeItem.type === "agentMessage" && synthItem.type === "agentMessage") {
     const fuller = preferFullerStreamedText(nativeItem.text, synthItem.text);
     if (fuller !== undefined) {
@@ -1108,6 +1247,10 @@ function mergeSameIdVisibleItem(
     return nativeItem;
   }
   if (nativeItem.type === "plan" && synthItem.type === "plan") {
+    // ACP replaces whole plans, including an empty or shorter one. Never mix
+    // the native structured snapshot with an older synthetic Markdown prefix.
+    if ("agyPlan" in nativeItem) return nativeItem;
+    if ("agyPlan" in synthItem && synthItem.text === nativeItem.text) return synthItem;
     const fuller = preferFullerStreamedText(nativeItem.text, synthItem.text);
     if (fuller !== undefined) {
       return { ...nativeItem, text: fuller };
@@ -1228,6 +1371,19 @@ function applyAttemptOutcome(turn: Turn, attempt: TurnAttemptRecord): Turn {
   }
 
   if (attempt.status === "completed") {
+    // The native transcript omits ACP plans. Only restore on a verified prompt
+    // hash + original user step, and never supersede a newer native snapshot.
+    if (attempt.planEntries && attempt.promptHash && attempt.nativeUserStepIndex !== undefined
+      && attempt.nativeUserStepIndex === getNativeTranscriptTurnMeta(turn)?.userStepIndex
+      && !mergedBase.items.some(item => item.type === "plan")) {
+      const snapshot = agyPlanSnapshot(attempt.planEntries);
+      if (snapshot) {
+        const item = { ...snapshot, id: mergedBase.id + ":plan" };
+        const restored = { ...mergedBase, items: [...mergedBase.items, item] };
+        copyNativeTranscriptTurnMeta(mergedBase, restored);
+        return restored;
+      }
+    }
     return mergedBase;
   }
   if (attempt.status === "failed") {
@@ -1306,6 +1462,11 @@ function isCandidateVisiblePrefixOfAttempt(candidate: Turn, attempt: TurnAttempt
       if (!normNative || !normSynth.startsWith(normNative)) return false;
       matchedAnyTextPrefix = true;
     } else if (item.type === "plan" && synthItem.type === "plan") {
+      if ("agyPlan" in item || "agyPlan" in synthItem) {
+        if (!("agyPlan" in item && "agyPlan" in synthItem)
+          || JSON.stringify(item.agyPlan) !== JSON.stringify(synthItem.agyPlan)) return false;
+        continue;
+      }
       const normNative = normalizeComparableText(item.text);
       const normSynth = normalizeComparableText(synthItem.text);
       if (!normNative || !normSynth.startsWith(normNative)) return false;
@@ -1342,6 +1503,7 @@ function mergeTurnsWithAttempts(
   sessionId: string,
   nativeTurns: readonly Turn[],
   attempts: readonly TurnAttemptRecord[],
+  origins?: CursorOrigins,
 ): { turns: Turn[]; attemptControlledIds: Set<string> } {
   const finishedAttempts = attempts.filter((entry) => entry.status !== "inProgress");
   if (finishedAttempts.length === 0) {
@@ -1382,6 +1544,7 @@ function mergeTurnsWithAttempts(
     }
     const uniqueId = allocateUniqueTurnId();
     usedIds.add(uniqueId);
+    origins?.set(uniqueId, { native: turn.id });
     out.push(rewriteTurnId(turn, uniqueId));
   };
 
@@ -1473,6 +1636,7 @@ function mergeTurnsWithAttempts(
         usedIds.add(synth.id);
         attemptControlledIds.add(synth.id);
         advanceOrdinalPast(synth.id);
+        origins?.set(synth.id, { attempt: attempt.attemptId });
         out.push(synth);
       }
       continue;
@@ -1485,6 +1649,7 @@ function mergeTurnsWithAttempts(
     usedIds.add(uniqueApplied.id);
     attemptControlledIds.add(uniqueApplied.id);
     advanceOrdinalPast(uniqueApplied.id);
+    origins?.set(uniqueApplied.id, { native: candidate!.id, attempt: attempt.attemptId });
     out.push(uniqueApplied);
     nativeIdx += 1;
   }

@@ -3,6 +3,8 @@ import { mkdtemp, mkdir, readFile, rm, utimes, writeFile } from "node:fs/promise
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import type { ThreadTurnsListResponse } from "@mimi/appserver-kit/protocol/codex/v2/ThreadTurnsListResponse.ts";
+import type { ThreadItemsListResponse } from "@mimi/appserver-kit/protocol/codex/v2/ThreadItemsListResponse.ts";
 import { serveConnection } from "@mimi/appserver-kit/server/connection.ts";
 import { SessionRegistry } from "@mimi/appserver-kit/session/registry.ts";
 import { AgyOverlay } from "../src/agy/overlay.ts";
@@ -533,6 +535,104 @@ describe("mimi-agy-adapter round6 fixes (B10)", () => {
       });
     } finally {
       await cold.close();
+    }
+  });
+
+  test.each(["replay", "transcript"])("history cursors survive %s, live turns and settlement", async (source) => {
+    const priorFailure = source === "transcript";
+    const threadId = "cold-replay";
+    await writeFile(path.join(fakeHome, ".gemini", "antigravity-cli", "conversations", `${threadId}.db`), "db");
+    const overlay = new AgyOverlay(path.join(stateDir, "overlay.json"));
+    if (priorFailure) {
+      const failed = await overlay.reserveTurnAttempt(threadId, {
+        minTurnOrdinal: 1, afterPersistedTurnCount: 0, promptText: "never persisted",
+      });
+      await overlay.recordSession(threadId, { turnAttemptUpdate: {
+        ...failed, status: "failed", persisted: false,
+        syntheticTurn: {
+          id: failed.turnId, rootTurnId: null, status: "failed", itemsView: "full",
+          items: [{ type: "plan", id: `${failed.turnId}:plan`, text: "early failure" }],
+          startedAt: null, completedAt: null, durationMs: null, error: null,
+        },
+      } });
+    }
+    const local = await overlay.reserveTurnAttempt(threadId, {
+      minTurnOrdinal: 1, afterPersistedTurnCount: 0, promptText: "local",
+    });
+    await overlay.recordSession(threadId, { turnAttemptUpdate: { ...local, status: "completed", persisted: true } });
+    await overlay.flush();
+
+    // The transcript case also puts an unpersisted attempt before the native turns.
+    const persist = async (prompts: string[]) => {
+      if (source !== "transcript") return;
+      const dir = path.join(fakeHome, ".gemini", "antigravity-cli", "brain", threadId, ".system_generated", "logs");
+      await mkdir(dir, { recursive: true });
+      const lines = prompts.flatMap((prompt, i) => [
+        { step_index: 2 * i, type: "USER_INPUT", content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>` },
+        { step_index: 2 * i + 1, type: "PLANNER_RESPONSE", content: `${prompt} reply` },
+      ]);
+      const file = path.join(dir, "transcript_full.jsonl");
+      await writeFile(file, lines.map((line) => JSON.stringify({ ...line, status: "DONE" })).join("\n") + "\n");
+      const old = new Date(Date.now() - 300_000);
+      await utimes(file, old, old);
+    };
+    await persist(["local", "external"]);
+
+    const release = Promise.withResolvers<void>();
+    const world = new FakeAgyWorld({
+      sessions: [{
+        sessionId: threadId, cwd: workspaceDir, title: "replay", updatedAt: new Date().toISOString(),
+        modeId: "default", model: "gemini-4-carbon", thoughtLevel: "medium",
+        replayUpdates: [
+          { sessionUpdate: "user_message_chunk", content: { type: "text", text: "local" } },
+          { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "local reply" } },
+          { sessionUpdate: "user_message_chunk", content: { type: "text", text: "external" } },
+          { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "external reply" } },
+        ],
+      }],
+      onPrompt: async ({ emitUpdate }) => {
+        await release.promise;
+        await persist(["local", "external", "next"]);
+        emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "next reply" } });
+        return { stopReason: "end_turn" };
+      },
+    });
+    const harness = await createHarness(world);
+    const turns = (limit: number, cursor?: string | null, sortDirection = "asc") =>
+      harness.rpc<ThreadTurnsListResponse>("thread/turns/list", { threadId, limit, cursor, sortDirection });
+    const items = (limit: number, cursor?: string | null, sortDirection = "asc") =>
+      harness.rpc<ThreadItemsListResponse>("thread/items/list", { threadId, limit, cursor, sortDirection });
+    try {
+      const cold = await turns(priorFailure ? 2 : 1);
+      const coldItems = await items(priorFailure ? 3 : 2);
+      expect(cold.data.at(-1)?.id).toBe(local.turnId);
+      expect(coldItems.data.at(-1)?.item).toMatchObject({ text: "local reply" });
+
+      const { turn } = await harness.rpc<{ turn: { id: string } }>("turn/start", {
+        threadId, input: [{ type: "text", text: "next", text_elements: [] }],
+      });
+      expect(turn.id).toBe(`${threadId}:turn:${priorFailure ? 4 : 3}`);
+      const live = await turns(2, cold.nextCursor);
+      expect(live.data.map((t) => t.status)).toEqual(["completed", "inProgress"]);
+      expect(live.data.at(-1)?.id).toBe(turn.id);
+      expect((await items(2, coldItems.nextCursor)).data[1]?.item).toMatchObject({ text: "external reply" });
+      expect((await turns(1, cold.backwardsCursor, "desc")).data[0]?.id).toBe(cold.data[0]?.id);
+
+      const reissued = await turns(priorFailure ? 2 : 1);
+      const reissuedItems = await items(priorFailure ? 3 : 2);
+      const livePage = await turns(1, null, "desc");
+      const liveItems = await items(1, null, "desc");
+      release.resolve();
+      await waitIdle(harness.notifications);
+      expect((await turns(1, reissued.nextCursor)).data[0]?.id).toBe(live.data[0]!.id);
+      expect((await items(2, reissuedItems.nextCursor)).data[1]?.item).toMatchObject({ text: "external reply" });
+      expect((await turns(2, livePage.nextCursor, "desc")).data.map((t) => t.id)).toEqual([
+        live.data[0]!.id, local.turnId,
+      ]);
+      expect((await items(1, liveItems.nextCursor, "desc")).data[0]?.item).toMatchObject({ text: "external reply" });
+    } finally {
+      release.resolve();
+      await harness.close();
     }
   });
 

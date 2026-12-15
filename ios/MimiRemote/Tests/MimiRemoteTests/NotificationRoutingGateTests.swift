@@ -218,11 +218,11 @@ final class NotificationRoutingGateTests: XCTestCase {
         XCTAssertTrue(appStore.isCredentialMemorySuspended)
 
         let reconcileGate = AsyncTestGate()
-        let originGeneration = appStore.credentialLifecycleGeneration
+        let scope = ForegroundCredentialRestoreScope(appStore)
         let foregroundTask = Task { @MainActor in
             try await ForegroundResumeLifecycleAction.restoreForegroundCredentials(
                 appStore: appStore,
-                expectedLifecycleGeneration: originGeneration
+                scope: scope
             ) {
                 await reconcileGate.enterAndWait()
             }

@@ -185,16 +185,21 @@ func parseAgentStatus(payload []byte) (agentStatus, error) {
 }
 
 func (s agentStatus) lifecycleTitle() string {
+	return s.lifecycleLabel("运行正常", "服务需要处理", "服务已停止")
+}
+
+// 共用状态判断，避免不同语言下网络策略异常时显示不同的服务状态。
+func (s agentStatus) lifecycleLabel(running, attention, stopped string) string {
 	networkPolicyOK := s.NetworkStatus == nil ||
 		!s.NetworkStatus.PolicyChecked ||
 		s.NetworkStatus.PolicyOK
 	switch {
 	case s.ServiceOK && s.DoctorOK && networkPolicyOK:
-		return "运行正常"
+		return running
 	case s.ProcessOK:
-		return "服务需要处理"
+		return attention
 	default:
-		return "服务已停止"
+		return stopped
 	}
 }
 

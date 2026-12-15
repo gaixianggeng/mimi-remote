@@ -300,7 +300,12 @@ enum FilePreviewErrorPresentation {
         if case AgentAPIError.server(let status, _) = error, status == 413 {
             return L10n.text("ui.the_file_is_too_large_and_preview_is")
         }
-        return error.localizedDescription
+        let failure = UserFacingError(error)
+        if failure.category == .offline {
+            // 预览失败后用户可以重新打开文件，离线提示对应主动重试。
+            return L10n.text("ui.connection_diagnosis_no_network")
+        }
+        return failure.message
     }
 
     private static func message(for error: FileAccessAPIError) -> String {
@@ -527,6 +532,17 @@ struct AgentAPIClient {
             path: "/api/tailcat/node-ownership-proof", method: "POST",
             body: JSONEncoder().encode(Body(challengeId: challenge.challengeId, challengePublicKey: challenge.challengePublicKey,
                 macTailcatPublicKey: macKey, pairingMacTailcatPublicKey: pairingMacKey))
+        )
+    }
+
+    /// 仅同步当前客户端的会话展示范围。旧服务缺少此接口时不阻断工作台。
+    func sendSessionScope(_ scope: MimiClientPresence.SessionScope) async throws {
+        struct Response: Decodable { let ok: Bool }
+        guard let client = MimiClientPresence.snapshot(token: token), client.scope == scope else { return }
+        try Task.checkCancellation()
+        let _: Response = try await request(
+            path: "/api/client/session-scope", method: "POST", headers: client.headers,
+            body: scope.encoded(), timeout: 4
         )
     }
 
@@ -870,7 +886,7 @@ struct AgentAPIClient {
             let ticket: String
             let expiresAt: String
             let platform: String
-            let supportsHolderWaiting = true
+            let terminalOnly = true
             let supportsDeepSeekMessages = true
 
             enum CodingKeys: String, CodingKey {
@@ -878,7 +894,7 @@ struct AgentAPIClient {
                 case ticket
                 case expiresAt = "expires_at"
                 case platform
-                case supportsHolderWaiting = "supports_holder_waiting"
+                case terminalOnly = "terminal_only"
                 case supportsDeepSeekMessages = "supports_deepseek_messages"
             }
         }
@@ -890,7 +906,15 @@ struct AgentAPIClient {
             expiresAt: formatter.string(from: expiresAt),
             platform: platform
         ))
-        return try await request(path: "/api/push/devices", method: "POST", body: body)
+        let response: PushDeviceRegistrationResponse = try await request(
+            path: "/api/push/devices", method: "POST", body: body
+        )
+        guard response.terminalOnly == true else {
+            // 旧版主机可能忽略新字段。不能把仍会推送审批的登记报告为成功。
+            try await unregisterPushDevice(deviceID: deviceID)
+            throw AgentAPIError.invalidResponse
+        }
+        return response
     }
 
     func unregisterPushDevice(deviceID: String) async throws {

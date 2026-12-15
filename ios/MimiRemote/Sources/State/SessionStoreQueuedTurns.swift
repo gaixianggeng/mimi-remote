@@ -351,7 +351,10 @@ extension SessionStore {
         // dispatching + awaitingStart 已能阻止重复派发。只有 accepted 回调或 turn/started
         // 才能证明上游接收，派发窗口内不再乐观伪造 running。
         freshEmptyHistorySignatureBySessionID.removeValue(forKey: session.id)
-        setStatusMessage(L10n.text("ui.the_queued_message_has_been_sent_waiting_for"))
+        setStatusMessage(L10n.format(
+            "ui.the_queued_message_has_been_sent_waiting_for",
+            SessionRuntimePresentation(session: session).title
+        ))
     }
 
     func markQueuedTurnWaitingAfterDefiniteFailure(

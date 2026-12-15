@@ -18,14 +18,20 @@ struct UnifiedWorkbenchShell: View {
 
     @Binding var showingInspector: Bool
     @Binding var restorationRoute: WorkbenchRestorationRoute
+    var interfaceIdiom: UIUserInterfaceIdiom? = nil
     @State var navigationState = WorkbenchNavigationState()
     @StateObject var settingsNavigation = SettingsNavigationState()
     @StateObject var settingsQRCodeScanner = ConnectionQRCodeScannerPresentation()
     @State private var lastCompactNavigation: Bool?
+    @State private var isLandscapeWindow = false
     @State var settingsModalHasCompactWidth: Bool?
     @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @SceneStorage("workbench.floatingSidebarVisible") private var storedFloatingSidebarVisible = true
-    @SceneStorage("workbench.compactSelectedTab.v1") var storedCompactSelectedTabRawValue = ""
+    /// 仅供升级后首启一次性读取旧版 `@SceneStorage` 值并迁移至 `compactSelectedTabStorage`；
+    /// 运行期永不回写，也不在 `body` 读取，避免切 Tab 触发第二轮 Shell 失效。
+    @SceneStorage(CompactSelectedTabPersistenceBox.defaultStorageKey)
+    private var legacySceneStoredCompactTabRawValue = ""
+    @State var compactSelectedTabStorage = CompactSelectedTabPersistenceBox()
     @State private var floatingSidebarPresentation = FloatingSidebarPresentationState()
     @State private var floatingSidebarRenderedProgress = FloatingSidebarRenderedProgressTracker(
         initialValue: FloatingSidebarVisibility.open.progress
@@ -54,15 +60,18 @@ struct UnifiedWorkbenchShell: View {
     @AppStorage(WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey)
     private var defaultShowAllWorkspaceRuntimes = false
     @State private var workspaceRuntimeSelection = WorkspaceRuntimeSelectionState()
-    @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionState()
+    @State private var workspaceBrowseSelection = WorkspaceBrowseSelectionBox()
+    @State private var allSessionsRequestID: UUID?
     @State var sessionHistory = WorkbenchSessionHistory()
     @State var isSessionJumpPanelPresented = false
+    @State var sidebarShortcutCache = WorkbenchSidebarShortcutCache()
 
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let scope = sessionScopeSync
 
         GeometryReader { proxy in
-            let interfaceIdiom = UIDevice.current.userInterfaceIdiom
+            let interfaceIdiom = interfaceIdiom ?? UIDevice.current.userInterfaceIdiom
             let makeLayout = { (keepsCompactNavigation: Bool?) in
                 WorkbenchLayout(
                     containerWidth: proxy.size.width,
@@ -146,7 +155,6 @@ struct UnifiedWorkbenchShell: View {
                 if !appStore.canEnterWorkbench && !appStore.hasNoConfiguredHost && !didApplyDebugLaunchRoute {
                     openConnectionSettings(layout: layout)
                 }
-                synchronizeSidebarLifecycle()
             }
             .task(id: pendingRelaySetupTaskID) {
                 applyPendingRelaySetup(layout: layout)
@@ -154,11 +162,15 @@ struct UnifiedWorkbenchShell: View {
             .task(id: pendingManagedConnectionRouteTaskID) {
                 applyPendingManagedConnectionRoute(layout: layout)
             }
-            .onChange(of: sidebarLifecycleObservations) { _, _ in
-                synchronizeSidebarLifecycle()
+            .onChange(
+                of: sidebarLifecycleInput(usesCompactNavigation: layout.usesCompactNavigation),
+                initial: true
+            ) { _, input in
+                guard input.usesCompactNavigation == (lastCompactNavigation ?? layout.usesCompactNavigation),
+                      input.hostScope == appStore.activeHostScope else { return }
+                sidebarHighlightCoordinator.synchronize(input)
             }
             .onChange(of: appStore.activeHostScope.profileID) { _, _ in
-                synchronizeSidebarLifecycle()
                 workspaceRuntimeSelection.reset()
                 workspaceBrowseSelection.reset()
                 // 会话 ID 只在同一台电脑内唯一，换电脑后旧历史不能再用于 ⌘[ / ⌘]。
@@ -217,11 +229,21 @@ struct UnifiedWorkbenchShell: View {
             }
         }
         .environment(\.composerLayoutHandoff, composerLayoutHandoff)
+        .task(id: scope) { await synchronizeSessionScope(scope) }
         .background {
             WorkbenchSizeTransitionObserver(gate: layoutModeCommitGate)
                 .accessibilityHidden(true)
         }
-        .background(tokens.background.ignoresSafeArea())
+        .background {
+            // 只测量整个窗口。键盘或顶部横幅压缩正文时，竖屏侧栏不应误显示设备菜单。
+            tokens.background
+                .onGeometryChange(for: Bool.self) { proxy in
+                    proxy.size.width > proxy.size.height
+                } action: { isLandscape in
+                    isLandscapeWindow = isLandscape
+                }
+                .ignoresSafeArea()
+        }
         .safeAreaInset(edge: .top, spacing: 0) {
             if appStore.requiresRePairing {
                 credentialsInvalidBanner(tokens: tokens)
@@ -903,14 +925,15 @@ struct UnifiedWorkbenchShell: View {
             )
             .fixedSize()
 
-            HostSwitcherMenu(
-                presentation: .sidebar,
-                usesCondensedSidebarMetrics: usesFloatingChrome,
-                manageConnections: {
-                    open(.me, layout: layout)
-                }
-            )
-            .layoutPriority(1)
+            if layout.showsSidebarHostSwitcher(isLandscapeWindow: isLandscapeWindow) {
+                HostSwitcherMenu(
+                    usesCondensedSidebarMetrics: usesFloatingChrome,
+                    manageConnections: {
+                        openConnectionSettings(layout: layout)
+                    }
+                )
+                .layoutPriority(1)
+            }
         }
         .frame(width: constrainedWidth, alignment: .leading)
     }
@@ -953,7 +976,7 @@ struct UnifiedWorkbenchShell: View {
                 }
             }
         }
-        .sessionRowActions(session)
+        .sessionRowActions(session, hostScope: appStore.activeHostScope)
         // 竖线对齐行首的状态标记；子行缩进后，它的状态标记正好落在父行图标下方。
         .sessionHierarchyRow(row, expansion: sessionStore.sessionHierarchyExpansion, guideX: 14, contentInset: 8)
         .sessionRowSwipeActions(session)
@@ -972,7 +995,7 @@ struct UnifiedWorkbenchShell: View {
             session: session,
             kind: kind,
             isSelected: navigationState.selection == .session(session.id),
-            isRecentlyCompleted: sidebarHighlightCoordinator.highlightedSessionID == session.id,
+            isRecentlyCompleted: sidebarHighlightCoordinator.isHighlighted(session.id, in: appStore.activeHostScope),
             completionObservedAt: sessionStore.historyCompletionObservedAtBySessionID[session.id],
             // 各分区只在组头显示项目头像；运行分区同时隐藏后续同项目的重复状态菊花。
             // 派生子会话例外：它们挂在父会话下，自己的运行状态必须看得见。
@@ -984,7 +1007,8 @@ struct UnifiedWorkbenchShell: View {
                         projectID: session.projectID
                     )
                 : nil,
-            runtimeActivitySnapshot: sessionStore.runtimeActivitySnapshot(for: session.id)
+            runtimeActivitySnapshot: sessionStore.runtimeActivitySnapshot(for: session.id),
+            memberSlot: appStore.memberIndex.presentationSlot(for: session)
         )
     }
 
@@ -997,7 +1021,8 @@ struct UnifiedWorkbenchShell: View {
             sessions: chronologicallySortedSessions,
             pinnedIDs: sessionStore.pinnedSessionIDs,
             completionObservedAtByID: sessionStore.historyCompletionObservedAtBySessionID,
-            now: now
+            now: now,
+            members: appStore.memberIndex.groups
         )
     }
 
@@ -1008,19 +1033,22 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
-    private var sidebarLifecycleObservations: [SessionLifecycleObservation] {
-        sessionStore.sessions.map { session in
-            SessionLifecycleObservation(
-                session: session,
-                foregroundActivity: sessionStore.foregroundActivity(for: session.id)
-            )
+    private func sidebarLifecycleInput(usesCompactNavigation: Bool) -> SessionSidebarLifecycleInput {
+        let hostScope = appStore.activeHostScope
+        let observations = WorkbenchShellSidebarComputationPolicy.sidebarLifecycleObservations(
+            usesCompactNavigation: usesCompactNavigation
+        ) {
+            sessionStore.sessions.map { session in
+                SessionLifecycleObservation(
+                    session: session,
+                    foregroundActivity: sessionStore.foregroundActivity(for: session.id)
+                )
+            }
         }
-    }
-
-    private func synchronizeSidebarLifecycle() {
-        sidebarHighlightCoordinator.observe(
-            profileID: appStore.activeHostScope.profileID,
-            observations: sidebarLifecycleObservations
+        return SessionSidebarLifecycleInput(
+            usesCompactNavigation: usesCompactNavigation,
+            hostScope: hostScope,
+            observations: observations
         )
     }
 
@@ -1152,11 +1180,8 @@ struct UnifiedWorkbenchShell: View {
         layout: WorkbenchLayout,
         bottomContentMargin: CGFloat? = nil
     ) -> some View {
-        let manageConnections: (() -> Void)? = layout.usesCompactNavigation && layout.isPhone
-            ? { openConnectionSettings(layout: layout) }
-            : nil
-
-        return SessionListView(
+        SessionListView(
+            allSessionsRequestID: $allSessionsRequestID,
             onNewSession: { source in
                 presentSheet(.newSession, source: source)
             },
@@ -1167,10 +1192,10 @@ struct UnifiedWorkbenchShell: View {
                 // 首次使用空态与侧栏共用同一路由，紧凑布局切 Tab，宽屏切换详情列。
                 open(.workspaces, layout: layout)
             },
-            manageConnections: manageConnections,
             onConnectComputer: {
                 openConnectionSettings(layout: layout)
             },
+            isPhone: layout.isPhone,
             prefersTableDensity: layout.prefersSessionTableDensity,
             usesCompactNavigation: layout.usesCompactNavigation,
             visibleSessionID: navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation),
@@ -1182,22 +1207,60 @@ struct UnifiedWorkbenchShell: View {
         )
     }
 
+    private var preferredWorkspaceRuntime: WorkspaceSessionRuntimeChoice {
+        WorkspaceSessionRuntimeChoice.resolvedPreferred(
+            preferredRawValue: preferredWorkspaceRuntimeRawValue,
+            enabledRawValue: enabledWorkspaceRuntimesRawValue
+        )
+    }
+
+    private var resolvedWorkspaceScope: WorkspaceSessionBrowseScope {
+        workspaceRuntimeSelection.resolvedBrowseScope(
+            preferredRuntime: preferredWorkspaceRuntime,
+            defaultShowAllRuntimes: defaultShowAllWorkspaceRuntimes,
+            availableRuntimeProviders: sessionStore.confirmedRuntimeProviders,
+            enabledRuntimes: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledWorkspaceRuntimesRawValue)
+        )
+    }
+
+    private struct SessionScopeSync: Equatable {
+        let host: HostScope
+        let generation: Int
+        let enabled: [WorkspaceSessionRuntimeChoice]
+        let selection: WorkspaceSessionBrowseScope
+    }
+
+    private var sessionScopeSync: SessionScopeSync? {
+        guard scenePhase == .active, appStore.connectionStatus.isConnected,
+              !appStore.isCredentialMemorySuspended, !appStore.requiresRePairing else { return nil }
+        return SessionScopeSync(
+            host: appStore.activeHostScope,
+            generation: appStore.connectionGeneration,
+            enabled: WorkspaceSessionRuntimeChoice.enabledRuntimes(from: enabledWorkspaceRuntimesRawValue),
+            selection: resolvedWorkspaceScope
+        )
+    }
+
+    private func synchronizeSessionScope(_ input: SessionScopeSync?) async {
+        guard let input, !Task.isCancelled, input == sessionScopeSync,
+              let token = try? appStore.client().token,
+              let scope = MimiClientPresence.rememberScope(
+                  token: token, enabled: input.enabled.map(\.runtimeProvider), selection: input.selection.id
+              ) else { return }
+        await MimiClientPresence.synchronize(scope) {
+            guard input == sessionScopeSync, let client = try? appStore.client(), client.token == token else { return nil }
+            return client
+        }
+    }
+
     func workspaces(
         layout: WorkbenchLayout,
         bottomContentMargin: CGFloat? = nil
     ) -> some View {
-        let preferredRuntime = WorkspaceSessionRuntimeChoice.resolvedPreferred(
-            preferredRawValue: preferredWorkspaceRuntimeRawValue,
-            enabledRawValue: enabledWorkspaceRuntimesRawValue
-        )
-        let enabledSet = WorkspaceSessionRuntimeChoice.enabledRuntimeSet(
-            from: enabledWorkspaceRuntimesRawValue
-        )
-        return WorkspaceWorkbenchRootView(
+        WorkspaceWorkbenchRootView(
             usesCompactNavigation: layout.usesCompactNavigation,
-            isPhone: layout.isPhone,
             bottomContentMargin: bottomContentMargin,
-            onManageConnections: {
+            onConnectComputer: {
                 openConnectionSettings(layout: layout)
             },
             onOpenSession: { session in
@@ -1205,19 +1268,21 @@ struct UnifiedWorkbenchShell: View {
                 openSession(session, source: .workspaces, layout: layout)
             },
             browseScope: Binding(
-                get: {
-                    workspaceRuntimeSelection.resolvedBrowseScope(
-                        preferredRuntime: preferredRuntime,
-                        defaultShowAllRuntimes: defaultShowAllWorkspaceRuntimes,
-                        availableRuntimeProviders: sessionStore.availableRuntimeProviders,
-                        enabledRuntimes: enabledSet
-                    )
-                },
+                get: { resolvedWorkspaceScope },
                 set: { workspaceRuntimeSelection.setBrowseScope($0) }
             ),
-            preferredRuntime: preferredRuntime,
-            browseSelection: $workspaceBrowseSelection
+            preferredRuntime: preferredWorkspaceRuntime,
+            browseSelection: workspaceBrowseSelection
         )
+        .environment(
+            \.workspaceSessionRowsCovered,
+            layout.isPhone && layout.usesCompactNavigation
+                && navigationState.visibleSessionID(usesCompactNavigation: layout.usesCompactNavigation) != nil
+        )
+        .environment(\.workspaceOpenAllSessions, {
+            allSessionsRequestID = UUID()
+            open(.sessions, layout: layout)
+        })
     }
 
     private func detailedTranscriptMenuToggle(_ selection: Binding<Bool>) -> some View {
@@ -1248,6 +1313,7 @@ struct UnifiedWorkbenchShell: View {
             Divider()
             SessionActionMenuContent(
                 session: session,
+                hostScope: appStore.activeHostScope,
                 presentation: $sessionActionPresentation
             )
         }
@@ -1419,6 +1485,7 @@ struct UnifiedWorkbenchShell: View {
                                         Divider()
                                         SessionActionMenuContent(
                                             session: session,
+                                            hostScope: appStore.activeHostScope,
                                             presentation: $sessionActionPresentation
                                         )
                                     } label: {
@@ -1467,10 +1534,11 @@ struct UnifiedWorkbenchShell: View {
             shouldHideTabBar: shouldHideTabBar || hidesTabBarForRelatedSession,
             isActiveDetail: isDetailActiveOnScreen
         ))
-        .sessionActionSheets(presentation: $sessionActionPresentation)
+        .sessionActionSheets(presentation: $sessionActionPresentation, appStore: appStore)
         .environment(
             \.openSubagentSession,
             OpenSubagentSessionAction { subagent in
+                if subagent.displayedTurn != nil, sessionStore.presentMemberQuestion(subagent, fromProgress: true) { return }
                 openRelatedSubagent(subagent, layout: layout)
             }
         )
@@ -1616,7 +1684,9 @@ struct UnifiedWorkbenchShell: View {
         restoresCompactTab: Bool = false
     ) {
         let preferredCompactTab = restoresCompactTab && layout.usesPhoneIntegratedBottomChrome
-            ? CompactWorkbenchTab(rawValue: storedCompactSelectedTabRawValue)
+            ? compactSelectedTabStorage.restoredTab(
+                legacyRawValue: legacySceneStoredCompactTabRawValue
+            )
             : nil
         applyNavigation(
             .synchronize(restorationRoute, preferredCompactTab: preferredCompactTab),
@@ -1666,6 +1736,10 @@ struct UnifiedWorkbenchShell: View {
         transaction.disablesAnimations = true
         withTransaction(transaction) {
             lastCompactNavigation = layout.usesCompactNavigation
+            // 即使两次换树落在同一轮渲染，也要按每次实际提交暂停或重建观察基线。
+            sidebarHighlightCoordinator.synchronize(
+                sidebarLifecycleInput(usesCompactNavigation: layout.usesCompactNavigation)
+            )
             handleLayoutModeChange(
                 usesCompactNavigation: layout.usesCompactNavigation,
                 layout: layout

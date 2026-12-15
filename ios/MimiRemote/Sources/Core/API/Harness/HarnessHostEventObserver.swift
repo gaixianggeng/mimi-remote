@@ -44,6 +44,7 @@ final class HarnessHostEventObserver {
     private let runtime: HarnessSessionRuntime
     private let interactionStore: HarnessInteractionStore
     private let recovery: HarnessRecoveryCoordinator
+    private let frameDecoder: HarnessFrameDecoder
 
     /// `$events` 订阅的 streamId。整个宿主只有这一个。
     private(set) var eventsStreamID: String?
@@ -60,11 +61,13 @@ final class HarnessHostEventObserver {
     init(
         runtime: HarnessSessionRuntime,
         interactionStore: HarnessInteractionStore,
-        recovery: HarnessRecoveryCoordinator
+        recovery: HarnessRecoveryCoordinator,
+        frameDecoder: HarnessFrameDecoder = HarnessFrameDecoder()
     ) {
         self.runtime = runtime
         self.interactionStore = interactionStore
         self.recovery = recovery
+        self.frameDecoder = frameDecoder
     }
 
     /// 开始观察。幂等：已经在观察时不重复开订阅。
@@ -200,14 +203,14 @@ final class HarnessHostEventObserver {
             )
             try checkObservationCurrent(lease)
             switch frame {
-            case .value(let value) where value.type == HarnessWireFrame.ready:
+            case .ready:
                 return
-            case .value(let value):
-                try apply(value)
             case .carrierError(let remote):
                 throw HarnessTransportError.carrier(remote)
             case .carrierEnd:
                 throw HarnessTransportError.closed
+            default:
+                try apply(frame)
             }
         }
     }
@@ -225,44 +228,40 @@ final class HarnessHostEventObserver {
             )
             try checkObservationCurrent(lease)
             switch frame {
-            case .value(let value):
-                try apply(value)
             case .carrierError(let remote):
                 throw HarnessTransportError.carrier(remote)
             case .carrierEnd:
                 throw HarnessTransportError.closed
+            default:
+                try apply(frame)
             }
         }
         throw CancellationError()
     }
 
-    /// 从 runtime 的有界邮箱取一帧。读 socket 仍由 runtime 的唯一 reader 完成。
+    /// 从 runtime 的有界邮箱事件驱动取一帧，并交由后台 actor 脱离主线程解码。
     private func nextFrame(
         streamID: String,
         runtimeGeneration: UInt64,
         lease: UInt64
-    ) async throws -> HarnessStreamFrame {
-        while isCurrent(lease: lease), !Task.isCancelled {
+    ) async throws -> HarnessFrameDecoder.DecodedHostEventFrame {
+        try checkObservationCurrent(lease)
+        switch try await runtime.nextFrame(streamID: streamID, expectedGeneration: runtimeGeneration) {
+        case .frame(let carrier):
+            try checkObservationCurrent(lease)
+            let decoded = try await frameDecoder.decodeHostEvent(carrier: carrier)
+            try checkObservationCurrent(lease)
+            return decoded
+        case .continuityLost:
             // 丢帧检查与页面 follow 同等重要：待处理集合的状态完整性依赖**每一帧**。
             // 漏掉一条 waterfall 会让用户看不到一次授权请求；漏掉一条 cancel 或回执
             // 会让卡片停在错误状态。因此这里不能"继续消费一个已经不完整的状态"，
             // 必须如实失败并让上层重开订阅。
-            if await runtime.droppedFrameCount(streamID: streamID) > 0 {
-                throw HarnessTransportError.continuityLost("dropped frames on \(streamID)")
-            }
-            if let carrier = await runtime.pollFrame(streamID: streamID) {
-                guard let decoded = try HarnessCarrierDecoder.decode(frame: carrier) else {
-                    // 无 streamId 的帧无法归属。如实失败并让上层重开，不静默吞掉。
-                    throw HarnessTransportError.malformedResponse("unattributable Harness carrier frame")
-                }
-                return decoded.frame
-            }
-            guard await runtime.isConnectionCurrent(runtimeGeneration) else {
-                throw HarnessTransportError.closed
-            }
-            try await Task.sleep(for: .milliseconds(10))
+            throw HarnessTransportError.continuityLost("dropped frames on \(streamID)")
+        case .closed:
+            try checkObservationCurrent(lease)
+            throw HarnessTransportError.closed
         }
-        throw CancellationError()
     }
 
     private func isCurrent(lease: UInt64) -> Bool {
@@ -275,18 +274,17 @@ final class HarnessHostEventObserver {
 
     // MARK: - 帧处理
 
-    /// 处理一帧 `$events` 值。
+    /// 处理一帧已离主线程解码的 `$events` 帧。
     ///
     /// 不做会话归属过滤——**这是这一层与页面客户端的根本区别**。瀑布按事件自身的
     /// `agentId` 归属（契约 §2.8：Harness 的 agent 注册表 id 等于会话 id），
     /// 登记与展示都按那个身份走，而不是按"当前打开的是哪个会话"。
-    private func apply(_ value: HarnessStreamValue) throws {
-        switch value.type {
-        case HarnessWireFrame.ready:
+    private func apply(_ frame: HarnessFrameDecoder.DecodedHostEventFrame) throws {
+        switch frame {
+        case .ready, .ignored, .carrierError, .carrierEnd:
             return
 
-        case HarnessWireFrame.waterfall:
-            let waterfall = try Self.decode(HarnessWaterfallRequest.self, from: value.raw, label: "waterfall")
+        case .waterfall(let waterfall):
             if let validation = HarnessInteractionAnswer.validate(waterfall: waterfall) {
                 throw HarnessTransportError.unsupportedInteraction(validation.localizedMessage)
             }
@@ -313,9 +311,8 @@ final class HarnessHostEventObserver {
                 ? HarnessInteractionProjection.approvalRequest(context, request: request)
                 : HarnessInteractionProjection.questionRequest(context, request: request))
 
-        case HarnessWireFrame.cancel:
-            guard let eventID = value.raw["eventId"]?.stringValue?.trimmedNonEmpty,
-                  let generation = runtimeGeneration else {
+        case .cancel(let eventID):
+            guard let generation = runtimeGeneration else {
                 throw HarnessTransportError.malformedResponse("interaction cancel is missing eventId")
             }
             let existing = interactionStore.interaction(eventID: eventID)
@@ -332,12 +329,8 @@ final class HarnessHostEventObserver {
                 isQuestion: existing.isQuestion
             ))
 
-        case HarnessWireFrame.responded:
+        case .responded(let value):
             applyRespondAck(value)
-
-        default:
-            // `$events` 还携带目录提示等 emit；它们不属于会话时间线。
-            return
         }
     }
 
@@ -408,17 +401,547 @@ final class HarnessHostEventObserver {
             ?? value.raw["error"]?["code"]?.stringValue?.trimmedNonEmpty
             ?? L10n.text("harness.interaction_response_rejected")
     }
+}
 
-    private static func decode<T: Decodable>(
+// MARK: - 离主线程帧解码器（PR-2b）
+
+/// 脱离 `@MainActor` 执行的 Harness 帧解码器。
+///
+/// 使用独立 `actor`（运行在 Swift 并发协作线程池，而非主线程），
+/// 将载体判别与 `HarnessJSONValue` → 强类型 DTO 解码全部移出主线程，
+/// 同时以 `HarnessJSONValueDecoder` 直接解码，消除 `JSONEncoder` → `JSONDecoder` 二次编解码。
+actor HarnessFrameDecoder {
+    enum DecodedHostEventFrame {
+        case ready
+        case waterfall(HarnessWaterfallRequest)
+        case cancel(eventID: String)
+        case responded(HarnessStreamValue)
+        case ignored
+        case carrierError(HarnessRemoteError)
+        case carrierEnd
+    }
+
+    enum DecodedFollowFrame {
+        case durableEvent(HarnessDurableEvent)
+        case assistantStream(HarnessAssistantStreamFrame)
+        case carrierError(HarnessRemoteError)
+        case carrierEnd
+    }
+
+    enum DecodedFollowBatchItem {
+        case frame(DecodedFollowFrame)
+        case failure(Error)
+    }
+
+    private let onDecodeInvocation: (@Sendable () -> Void)?
+
+    init(onDecodeInvocation: (@Sendable () -> Void)? = nil) {
+        self.onDecodeInvocation = onDecodeInvocation
+    }
+
+    func decodeHostEvent(carrier: HarnessCarrierFrame) throws -> DecodedHostEventFrame {
+        onDecodeInvocation?()
+        guard let decoded = try HarnessCarrierDecoder.decode(frame: carrier) else {
+            throw HarnessTransportError.malformedResponse("unattributable Harness carrier frame")
+        }
+        switch decoded.frame {
+        case .carrierError(let remote):
+            return .carrierError(remote)
+        case .carrierEnd:
+            return .carrierEnd
+        case .value(let value):
+            switch value.type {
+            case HarnessWireFrame.ready:
+                return .ready
+            case HarnessWireFrame.waterfall:
+                let waterfall = try HarnessJSONValueDecoder.decode(
+                    HarnessWaterfallRequest.self,
+                    from: value.raw,
+                    label: "waterfall"
+                )
+                return .waterfall(waterfall)
+            case HarnessWireFrame.cancel:
+                guard let eventID = value.raw["eventId"]?.stringValue?.trimmedNonEmpty else {
+                    throw HarnessTransportError.malformedResponse("interaction cancel is missing eventId")
+                }
+                return .cancel(eventID: eventID)
+            case HarnessWireFrame.responded:
+                return .responded(value)
+            default:
+                return .ignored
+            }
+        }
+    }
+
+    func decodeOpeningSnapshot(carrier: HarnessCarrierFrame) throws -> HarnessSnapshot {
+        onDecodeInvocation?()
+        guard let decoded = try HarnessCarrierDecoder.decode(frame: carrier) else {
+            throw HarnessTransportError.malformedResponse("unattributable Harness carrier frame")
+        }
+        switch decoded.frame {
+        case .value(let value) where value.type == HarnessWireFrame.snapshot:
+            return try HarnessJSONValueDecoder.decode(
+                HarnessSnapshot.self,
+                from: value.raw,
+                label: "opening snapshot"
+            )
+        case .value(let value):
+            throw HarnessTransportError.malformedResponse(
+                "session/follow first frame is \(value.type), expected snapshot"
+            )
+        case .carrierError(let remote):
+            throw HarnessTransportError.carrier(remote)
+        case .carrierEnd:
+            throw HarnessTransportError.closed
+        }
+    }
+
+    func decodeFollowBatch(carriers: [HarnessCarrierFrame]) -> [DecodedFollowBatchItem] {
+        onDecodeInvocation?()
+        return carriers.map { carrier in
+            do {
+                return .frame(try decodeFollowCarrier(carrier))
+            } catch {
+                return .failure(error)
+            }
+        }
+    }
+
+    private func decodeFollowCarrier(_ carrier: HarnessCarrierFrame) throws -> DecodedFollowFrame {
+        guard let decoded = try HarnessCarrierDecoder.decode(frame: carrier) else {
+            throw HarnessTransportError.malformedResponse("unattributable Harness carrier frame")
+        }
+        switch decoded.frame {
+        case .carrierError(let remote):
+            return .carrierError(remote)
+        case .carrierEnd:
+            return .carrierEnd
+        case .value(let value):
+            switch value.type {
+            case HarnessWireFrame.durableEvent:
+                guard let event = value.raw["event"] else {
+                    throw HarnessTransportError.malformedResponse("durable frame is missing event")
+                }
+                return .durableEvent(try HarnessJSONValueDecoder.decode(
+                    HarnessDurableEvent.self,
+                    from: event,
+                    label: "durable event"
+                ))
+            case HarnessWireFrame.assistantStream:
+                guard let nested = value.raw["frame"], nested.objectValue != nil else {
+                    throw HarnessTransportError.malformedResponse("assistant-stream frame is missing")
+                }
+                return .assistantStream(try HarnessJSONValueDecoder.decode(
+                    HarnessAssistantStreamFrame.self,
+                    from: nested,
+                    label: "assistant-stream frame"
+                ))
+            default:
+                throw HarnessTransportError.malformedResponse(
+                    "unsupported session/follow value: \(value.type)"
+                )
+            }
+        }
+    }
+}
+
+// MARK: - 直接从 HarnessJSONValue 解码（消除二次 JSON 编解码）
+
+/// 直接遍历 `HarnessJSONValue` 的 `Swift.Decoder`，无需先 `JSONEncoder().encode` 再 `JSONDecoder().decode`。
+struct HarnessJSONValueDecoder: Decoder {
+    let value: HarnessJSONValue
+    let codingPath: [CodingKey]
+    let userInfo: [CodingUserInfoKey: Any] = [:]
+
+    static func decode<T: Decodable>(
         _ type: T.Type,
         from value: HarnessJSONValue,
         label: String
     ) throws -> T {
         do {
-            let data = try JSONEncoder().encode(value)
-            return try JSONDecoder().decode(T.self, from: data)
+            if type == HarnessJSONValue.self, let direct = value as? T {
+                return direct
+            }
+            return try T(from: HarnessJSONValueDecoder(value: value, codingPath: []))
         } catch {
             throw HarnessTransportError.malformedResponse("\(label) is invalid: \(error)")
+        }
+    }
+
+    func container<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
+        guard case .object(let object) = value else {
+            throw DecodingError.typeMismatch(
+                [String: Any].self,
+                DecodingError.Context(
+                    codingPath: codingPath,
+                    debugDescription: "Expected JSON object"
+                )
+            )
+        }
+        return KeyedDecodingContainer(KeyedContainer<Key>(object: object, codingPath: codingPath))
+    }
+
+    func unkeyedContainer() throws -> UnkeyedDecodingContainer {
+        guard case .array(let array) = value else {
+            throw DecodingError.typeMismatch(
+                [Any].self,
+                DecodingError.Context(
+                    codingPath: codingPath,
+                    debugDescription: "Expected JSON array"
+                )
+            )
+        }
+        return UnkeyedContainer(array: array, codingPath: codingPath)
+    }
+
+    func singleValueContainer() throws -> SingleValueDecodingContainer {
+        SingleValueContainer(value: value, codingPath: codingPath)
+    }
+
+    private struct IndexKey: CodingKey {
+        let stringValue: String
+        let intValue: Int?
+
+        init(stringValue: String) {
+            self.stringValue = stringValue
+            self.intValue = nil
+        }
+
+        init(intValue: Int) {
+            self.stringValue = "Index \(intValue)"
+            self.intValue = intValue
+        }
+    }
+
+    private struct SingleValueContainer: SingleValueDecodingContainer {
+        let value: HarnessJSONValue
+        let codingPath: [CodingKey]
+
+        func decodeNil() -> Bool {
+            if case .null = value { return true }
+            return false
+        }
+
+        func decode(_ type: Bool.Type) throws -> Bool {
+            guard case .bool(let flag) = value else {
+                throw typeMismatch(type)
+            }
+            return flag
+        }
+
+        func decode(_ type: String.Type) throws -> String {
+            guard case .string(let text) = value else {
+                throw typeMismatch(type)
+            }
+            return text
+        }
+
+        func decode(_ type: Double.Type) throws -> Double {
+            try decodeDouble(for: type)
+        }
+
+        func decode(_ type: Float.Type) throws -> Float {
+            let number = try decodeDouble(for: type)
+            let result = Float(number)
+            guard result.isFinite else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(
+                        codingPath: codingPath,
+                        debugDescription: "Number \(number) cannot be represented as Float"
+                    )
+                )
+            }
+            return result
+        }
+
+        func decode(_ type: Int.Type) throws -> Int { try decodeInteger(type) }
+        func decode(_ type: Int8.Type) throws -> Int8 { try decodeInteger(type) }
+        func decode(_ type: Int16.Type) throws -> Int16 { try decodeInteger(type) }
+        func decode(_ type: Int32.Type) throws -> Int32 { try decodeInteger(type) }
+        func decode(_ type: Int64.Type) throws -> Int64 { try decodeInteger(type) }
+        func decode(_ type: UInt.Type) throws -> UInt { try decodeInteger(type) }
+        func decode(_ type: UInt8.Type) throws -> UInt8 { try decodeInteger(type) }
+        func decode(_ type: UInt16.Type) throws -> UInt16 { try decodeInteger(type) }
+        func decode(_ type: UInt32.Type) throws -> UInt32 { try decodeInteger(type) }
+        func decode(_ type: UInt64.Type) throws -> UInt64 { try decodeInteger(type) }
+
+        func decode<T: Decodable>(_ type: T.Type) throws -> T {
+            if type == HarnessJSONValue.self, let direct = value as? T {
+                return direct
+            }
+            if type == [HarnessJSONValue].self, case .array(let array) = value, let direct = array as? T {
+                return direct
+            }
+            if type == [String: HarnessJSONValue].self, case .object(let dict) = value, let direct = dict as? T {
+                return direct
+            }
+            return try T(from: HarnessJSONValueDecoder(value: value, codingPath: codingPath))
+        }
+
+        private func decodeDouble<T>(for type: T.Type) throws -> Double {
+            guard case .number(let number) = value else {
+                throw typeMismatch(type)
+            }
+            guard number.isFinite else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(
+                        codingPath: codingPath,
+                        debugDescription: "Non-finite number \(number) is not valid JSON"
+                    )
+                )
+            }
+            return number
+        }
+
+        private func decodeInteger<T: FixedWidthInteger>(_ type: T.Type) throws -> T {
+            let number = try decodeDouble(for: type)
+            guard number.rounded(.towardZero) == number,
+                  let exact = T(exactly: number) else {
+                throw DecodingError.dataCorrupted(
+                    DecodingError.Context(
+                        codingPath: codingPath,
+                        debugDescription: "Number \(number) cannot be represented as \(type)"
+                    )
+                )
+            }
+            return exact
+        }
+
+        private func typeMismatch<T>(_ type: T.Type) -> DecodingError {
+            DecodingError.typeMismatch(
+                type,
+                DecodingError.Context(
+                    codingPath: codingPath,
+                    debugDescription: "Expected \(type) value"
+                )
+            )
+        }
+    }
+
+    private struct KeyedContainer<Key: CodingKey>: KeyedDecodingContainerProtocol {
+        let object: [String: HarnessJSONValue]
+        let codingPath: [CodingKey]
+
+        var allKeys: [Key] {
+            object.keys.compactMap(Key.init(stringValue:))
+        }
+
+        func contains(_ key: Key) -> Bool {
+            object[key.stringValue] != nil
+        }
+
+        func decodeNil(forKey key: Key) throws -> Bool {
+            let entry = try requireEntry(forKey: key)
+            if case .null = entry { return true }
+            return false
+        }
+
+        func decode(_ type: Bool.Type, forKey key: Key) throws -> Bool {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: String.Type, forKey key: Key) throws -> String {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: Double.Type, forKey key: Key) throws -> Double {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: Float.Type, forKey key: Key) throws -> Float {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: Int.Type, forKey key: Key) throws -> Int {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: Int8.Type, forKey key: Key) throws -> Int8 {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: Int16.Type, forKey key: Key) throws -> Int16 {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: Int32.Type, forKey key: Key) throws -> Int32 {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: Int64.Type, forKey key: Key) throws -> Int64 {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: UInt.Type, forKey key: Key) throws -> UInt {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: UInt8.Type, forKey key: Key) throws -> UInt8 {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: UInt16.Type, forKey key: Key) throws -> UInt16 {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: UInt32.Type, forKey key: Key) throws -> UInt32 {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode(_ type: UInt64.Type, forKey key: Key) throws -> UInt64 {
+            try single(forKey: key).decode(type)
+        }
+
+        func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T {
+            let entry = try requireEntry(forKey: key)
+            if type == HarnessJSONValue.self, let direct = entry as? T {
+                return direct
+            }
+            return try T(from: HarnessJSONValueDecoder(value: entry, codingPath: codingPath + [key]))
+        }
+
+        func nestedContainer<NestedKey: CodingKey>(
+            keyedBy type: NestedKey.Type,
+            forKey key: Key
+        ) throws -> KeyedDecodingContainer<NestedKey> {
+            let entry = try requireEntry(forKey: key)
+            return try HarnessJSONValueDecoder(value: entry, codingPath: codingPath + [key])
+                .container(keyedBy: type)
+        }
+
+        func nestedUnkeyedContainer(forKey key: Key) throws -> UnkeyedDecodingContainer {
+            let entry = try requireEntry(forKey: key)
+            return try HarnessJSONValueDecoder(value: entry, codingPath: codingPath + [key])
+                .unkeyedContainer()
+        }
+
+        func superDecoder() throws -> Decoder {
+            let key = IndexKey(stringValue: "super")
+            return HarnessJSONValueDecoder(
+                value: object[key.stringValue] ?? .null,
+                codingPath: codingPath + [key]
+            )
+        }
+
+        func superDecoder(forKey key: Key) throws -> Decoder {
+            HarnessJSONValueDecoder(
+                value: object[key.stringValue] ?? .null,
+                codingPath: codingPath + [key]
+            )
+        }
+
+        private func requireEntry(forKey key: Key) throws -> HarnessJSONValue {
+            guard let entry = object[key.stringValue] else {
+                throw DecodingError.keyNotFound(
+                    key,
+                    DecodingError.Context(
+                        codingPath: codingPath,
+                        debugDescription: "No value associated with key \(key.stringValue)"
+                    )
+                )
+            }
+            return entry
+        }
+
+        private func single(forKey key: Key) throws -> SingleValueContainer {
+            SingleValueContainer(
+                value: try requireEntry(forKey: key),
+                codingPath: codingPath + [key]
+            )
+        }
+    }
+
+    private struct UnkeyedContainer: UnkeyedDecodingContainer {
+        let array: [HarnessJSONValue]
+        let codingPath: [CodingKey]
+        var currentIndex: Int = 0
+
+        var count: Int? { array.count }
+        var isAtEnd: Bool { currentIndex >= array.count }
+
+        mutating func decodeNil() throws -> Bool {
+            let entry = try requireCurrent()
+            if case .null = entry {
+                currentIndex += 1
+                return true
+            }
+            return false
+        }
+
+        mutating func decode(_ type: Bool.Type) throws -> Bool { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: String.Type) throws -> String { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: Double.Type) throws -> Double { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: Float.Type) throws -> Float { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: Int.Type) throws -> Int { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: Int8.Type) throws -> Int8 { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: Int16.Type) throws -> Int16 { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: Int32.Type) throws -> Int32 { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: Int64.Type) throws -> Int64 { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: UInt.Type) throws -> UInt { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: UInt8.Type) throws -> UInt8 { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: UInt16.Type) throws -> UInt16 { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: UInt32.Type) throws -> UInt32 { try nextSingle { try $0.decode(type) } }
+        mutating func decode(_ type: UInt64.Type) throws -> UInt64 { try nextSingle { try $0.decode(type) } }
+
+        mutating func decode<T: Decodable>(_ type: T.Type) throws -> T {
+            let entry = try requireCurrent()
+            let result: T
+            if type == HarnessJSONValue.self, let direct = entry as? T {
+                result = direct
+            } else {
+                let path = codingPath + [IndexKey(intValue: currentIndex)]
+                result = try T(from: HarnessJSONValueDecoder(value: entry, codingPath: path))
+            }
+            currentIndex += 1
+            return result
+        }
+
+        mutating func nestedContainer<NestedKey: CodingKey>(
+            keyedBy type: NestedKey.Type
+        ) throws -> KeyedDecodingContainer<NestedKey> {
+            let entry = try requireCurrent()
+            let path = codingPath + [IndexKey(intValue: currentIndex)]
+            let container = try HarnessJSONValueDecoder(value: entry, codingPath: path)
+                .container(keyedBy: type)
+            currentIndex += 1
+            return container
+        }
+
+        mutating func nestedUnkeyedContainer() throws -> UnkeyedDecodingContainer {
+            let entry = try requireCurrent()
+            let path = codingPath + [IndexKey(intValue: currentIndex)]
+            let container = try HarnessJSONValueDecoder(value: entry, codingPath: path)
+                .unkeyedContainer()
+            currentIndex += 1
+            return container
+        }
+
+        mutating func superDecoder() throws -> Decoder {
+            let entry = try requireCurrent()
+            let path = codingPath + [IndexKey(intValue: currentIndex)]
+            currentIndex += 1
+            return HarnessJSONValueDecoder(value: entry, codingPath: path)
+        }
+
+        private func requireCurrent() throws -> HarnessJSONValue {
+            guard !isAtEnd else {
+                throw DecodingError.valueNotFound(
+                    Any.self,
+                    DecodingError.Context(
+                        codingPath: codingPath + [IndexKey(intValue: currentIndex)],
+                        debugDescription: "Unkeyed container is at end"
+                    )
+                )
+            }
+            return array[currentIndex]
+        }
+
+        private mutating func nextSingle<T>(_ body: (SingleValueContainer) throws -> T) throws -> T {
+            let entry = try requireCurrent()
+            let path = codingPath + [IndexKey(intValue: currentIndex)]
+            let result = try body(SingleValueContainer(value: entry, codingPath: path))
+            currentIndex += 1
+            return result
         }
     }
 }

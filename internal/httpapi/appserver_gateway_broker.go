@@ -264,6 +264,9 @@ func (r *Router) registerCodexGatewayBrokerWithEvictionHook(
 		}
 		if policy != nil {
 			policy.currentSinkGen = broker.activeSinkGen.Load
+			if r.codexWriterLocks != nil {
+				policy.attachCodexExternalWatcher(brokerCtx, r.codexWriterLocks, broker.sendSyntheticNotification)
+			}
 		}
 		if r.codexBrokers == nil {
 			r.codexBrokers = map[string]*codexGatewayBroker{}
@@ -523,6 +526,9 @@ func (b *codexGatewayBroker) detach(sink *codexGatewaySink) {
 		return
 	}
 	b.mu.Unlock()
+	if b.policy != nil {
+		b.policy.clearCodexExternalWatches()
+	}
 
 	log.Printf("codex gateway broker detached session=%s pending=%d", sanitizeGatewayDiagnostic(b.key), b.pendingCount())
 	// 审批「到达时用户在看」不等于「用户一直会看」。带着未应答的审批走开是这个
@@ -587,6 +593,20 @@ func (b *codexGatewayBroker) currentSink() *codexGatewaySink {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.sink
+}
+
+func (b *codexGatewayBroker) sendSyntheticNotification(payload []byte) {
+	if b == nil || len(payload) == 0 {
+		return
+	}
+	b.mu.Lock()
+	sink := b.sink
+	closed := b.closed
+	b.mu.Unlock()
+	if closed || sink == nil || sink.conn == nil {
+		return
+	}
+	_ = writeWebSocketFrame(sink.conn, sink.writeMu, websocket.TextMessage, payload)
 }
 
 func (b *codexGatewayBroker) acceptsClientFrame(sink *codexGatewaySink) bool {
@@ -687,6 +707,10 @@ func (b *codexGatewayBroker) handleUpstreamFrame(messageType int, payload []byte
 
 	if decision.policyErr != nil {
 		policyErr := decision.policyErr
+		if policyErr.resetConnection {
+			b.close("ambiguous_server_request")
+			return true
+		}
 		targetGen := decision.targetSinkGen
 		if targetGen == 0 {
 			targetGen = policyErr.targetSinkGen
@@ -868,7 +892,7 @@ func (b *codexGatewayBroker) observeLifecycle(messageType int, payload []byte) {
 		b.retireActiveTurnsLocked(threadID, turnID)
 		pruned := b.prunePendingLocked()
 		// 单一回合结束后，新回合的审批仍可能在等待。
-		if b.threadHasActiveTurnLocked(threadID) {
+		if b.threadHasActiveTurnLocked(threadID) || b.hasPendingForThreadLocked(threadID) {
 			for _, requestID := range pruned {
 				b.router.resolveApprovalNotifications("codex", b.key, requestID)
 			}
@@ -1040,6 +1064,7 @@ func (r *Router) serveAttachedCodexGatewayBroker(req *http.Request, client *webs
 		return false
 	}
 	configureGatewayReadConn(client)
+	defer r.trackConnectedClient(req, appServerRuntimeCodexID)()
 	log.Printf("codex gateway broker reattached session=%s pending=%d", sanitizeGatewayDiagnostic(key), broker.pendingCount())
 	r.runCodexGatewayBrokerClient(req.Context(), broker, client, &clientWriteMu, sink, monitor)
 	return true
@@ -1102,30 +1127,18 @@ func (r *Router) runCodexGatewayBrokerClient(
 	monitor.finish(reason)
 }
 
-// resolvedServerRequestIDs 取出 serverRequest/resolved 指向的请求 id。
-// 上游在不同版本里用过几种字段名，这里全部接受但只保留能解析出的那些。
+// Explicit RPC identity wins over the display alias used by legacy notifications.
 func resolvedServerRequestIDs(params json.RawMessage) []string {
+	if keys := gatewayResolutionRequestKeys(params); len(keys) > 0 {
+		return keys
+	}
 	var body struct {
-		RequestID  json.RawMessage `json:"requestId"`
-		RequestID2 json.RawMessage `json:"request_id"`
-		ID         json.RawMessage `json:"id"`
 		ApprovalID json.RawMessage `json:"approvalId"`
 	}
-	if json.Unmarshal(params, &body) != nil {
-		return nil
-	}
-	seen := map[string]struct{}{}
-	ids := []string{}
-	for _, raw := range []json.RawMessage{body.RequestID, body.RequestID2, body.ID, body.ApprovalID} {
-		key := gatewayRequestIDKey(rawMessagePointer(raw))
-		if key == "" {
-			continue
+	if json.Unmarshal(params, &body) == nil {
+		if key := gatewayRequestIDKey(rawMessagePointer(body.ApprovalID)); key != "" {
+			return []string{key}
 		}
-		if _, duplicate := seen[key]; duplicate {
-			continue
-		}
-		seen[key] = struct{}{}
-		ids = append(ids, key)
 	}
-	return ids
+	return nil
 }

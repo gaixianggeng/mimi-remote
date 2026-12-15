@@ -16,15 +16,19 @@ extension SessionStore {
 
     /// 会话库不跟随 selectedProjectID 过滤；根侧栏和会话页始终看到同一份跨工作区轻量索引。
     var sessionLibrarySessions: [AgentSession] {
-        let merged = sessionsIncludingRemoteSearch(sessions.filter(isListableSession))
-        // 规划 Tab 必须直接依赖当前 pinnedSessionIDs 生成顺序，避免只有切换 Tab
-        // 触发整页重建后才看到置顶结果；搜索补入的远端会话也使用同一排序口径。
-        return sessionsMatchingSearch(sortedSessionsForList(merged))
+        cachedSessionLibrarySessions {
+            let merged = sessionsIncludingRemoteSearch(sessions.filter(isListableSession))
+            // 规划 Tab 必须直接依赖当前 pinnedSessionIDs 生成顺序，避免只有切换 Tab
+            // 触发整页重建后才看到置顶结果；搜索补入的远端会话也使用同一排序口径。
+            return sessionsMatchingSearch(sortedSessionsForList(merged))
+        }
     }
 
     /// 具体工作区和侧栏使用目录查询确认过的投影；全部会话保留受控全局发现的结果。
     var openedWorkspaceSessionLibrarySessions: [AgentSession] {
-        sessionLibrarySessions.compactMap(sessionAlignedToOpenedWorkspace)
+        cachedOpenedWorkspaceSessionLibrarySessions {
+            sessionLibrarySessions.compactMap(sessionAlignedToOpenedWorkspace)
+        }
     }
 
     func sessionAlignedToOpenedWorkspace(_ item: AgentSession) -> AgentSession? {

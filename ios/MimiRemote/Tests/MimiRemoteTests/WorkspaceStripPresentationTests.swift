@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import UIKit
 import XCTest
@@ -320,81 +321,6 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         )
     }
 
-    func testBottomTabBarAlwaysKeepsRuntimeMenuAndInlineNewSessionEntry() {
-        XCTAssertFalse(
-            WorkspaceStripLayout.usesInlineRuntimePicker(
-                viewportWidth: 1_200,
-                showsHostSwitcherInStrip: true,
-                hasBottomTabBar: true
-            )
-        )
-    }
-
-    func testInlineRuntimeThresholdUsesContentWidthAfterHorizontalPadding() {
-        let thresholdViewportWidth = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth
-            + WorkspaceStripLayout.horizontalPadding * 2
-
-        XCTAssertFalse(
-            WorkspaceStripLayout.usesInlineRuntimePicker(
-                viewportWidth: thresholdViewportWidth - 1,
-                showsHostSwitcherInStrip: false,
-                hasBottomTabBar: false
-            )
-        )
-        XCTAssertTrue(
-            WorkspaceStripLayout.usesInlineRuntimePicker(
-                viewportWidth: thresholdViewportWidth,
-                showsHostSwitcherInStrip: false,
-                hasBottomTabBar: false
-            )
-        )
-    }
-
-    func testInlineRuntimeThresholdFollowsSharedContentPadding() {
-        let contentPadding: CGFloat = 40
-        let threshold = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth + contentPadding * 2
-
-        XCTAssertEqual(
-            WorkspaceStripLayout.minimumContentWidth(viewportWidth: threshold, contentPadding: contentPadding),
-            WorkspaceStripLayout.inlineRuntimePickerMinimumWidth
-        )
-        XCTAssertFalse(WorkspaceStripLayout.usesInlineRuntimePicker(
-            viewportWidth: threshold - 1,
-            showsHostSwitcherInStrip: false,
-            hasBottomTabBar: false,
-            contentPadding: contentPadding
-        ))
-        XCTAssertTrue(WorkspaceStripLayout.usesInlineRuntimePicker(
-            viewportWidth: threshold,
-            showsHostSwitcherInStrip: false,
-            hasBottomTabBar: false,
-            contentPadding: contentPadding
-        ))
-    }
-
-    func testInlineRuntimeThresholdReservesDeviceEntryBudget() {
-        let deviceEntryBudget = WorkbenchChromeIconMetrics.minimumHitTarget
-            + WorkspaceStripLayout.chipSpacing
-        let thresholdViewportWidth = WorkspaceStripLayout.inlineRuntimePickerMinimumWidth
-            + deviceEntryBudget
-            + WorkspaceStripLayout.horizontalPadding * 2
-
-        XCTAssertFalse(
-            WorkspaceStripLayout.usesInlineRuntimePicker(
-                viewportWidth: thresholdViewportWidth - 1,
-                showsHostSwitcherInStrip: true,
-                hasBottomTabBar: false
-            )
-        )
-        XCTAssertTrue(
-            WorkspaceStripLayout.usesInlineRuntimePicker(
-                viewportWidth: thresholdViewportWidth,
-                showsHostSwitcherInStrip: true,
-                hasBottomTabBar: false
-            )
-        )
-    }
-
     func testWorkspaceSelectionHapticOnlyFollowsUserSelectionChanges() {
         XCTAssertFalse(
             WorkspaceSelectionHapticPolicy.shouldFire(
@@ -543,6 +469,87 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     }
 
     // MARK: - #1107 打开文件夹手动路径草稿保留回归测试
+
+    @MainActor
+    func testDismissingOpenWorkspaceSheetIgnoresLateResolution() async throws {
+        await verifyDismissedWorkspaceResolution(lateError: nil)
+        await verifyDismissedWorkspaceResolution(lateError: URLError(.timedOut))
+    }
+
+    @MainActor
+    private func verifyDismissedWorkspaceResolution(lateError: Error?) async {
+        let target = AgentWorkspace(project: makeProject(id: "dismissed-workspace-target"))
+        let response = DirectoryListResponse(path: target.path, parentPath: nil, entries: [], truncated: false)
+        let request = InitialLibrarySleepGate()
+        defer { Task { await request.release() } }
+        let (appStore, store, client) = makeOpenWorkspaceTestStores(
+            directoryListResults: ["": .success(response)],
+            resolveWorkspaceHandler: { _ in
+                await request.wait(0)
+                if let lateError { throw lateError }
+                return target
+            }
+        )
+        let presenter = OpenWorkspaceSheetPresenter()
+        let model = OpenWorkspaceSheetModel()
+        var opened: [String] = []
+        let selection = store.selectedProjectID
+        let originalWorkspaces = store.recentWorkspaces
+        struct Host: View {
+            @ObservedObject var presenter: OpenWorkspaceSheetPresenter
+            let onOpened: (String) -> Void
+
+            var body: some View {
+                Color.clear.sheet(item: $presenter.presentation) {
+                    OpenWorkspaceSheet(model: $0.model, onOpened: onOpened)
+                }
+            }
+        }
+        presenter.present(model: model)
+        let view = Host(presenter: presenter, onOpened: { opened.append($0) })
+            .environmentObject(appStore)
+            .environmentObject(store)
+            .environmentObject(ThemeStore())
+        let testWindow = makePhoneTestWindow(rootView: view)
+        defer { testWindow.tearDown() }
+        let window = testWindow.window
+        let openID = "workspace.open.current"
+        let openButtonReady = await waitUntil(timeout: .seconds(4)) {
+            guard let sheet = window.rootViewController?.presentedViewController?.view,
+                  let open = self.findAccessibilityElement(identifier: openID, in: sheet) else { return false }
+            return model.browsePath == target.path && !open.accessibilityTraits.contains(.notEnabled)
+        }
+        guard openButtonReady,
+              activateAccessibilityElement(identifier: openID, in: window.rootViewController?.presentedViewController?.view) else {
+            return XCTFail("Expected an enabled open button in the visible workspace sheet")
+        }
+        guard await waitUntil(timeout: .seconds(3), condition: { client.requestedResolvePaths == [target.path] }) else {
+            return XCTFail("Expected the open action to start resolving the directory")
+        }
+        await request.waitUntilStarted()
+        guard let sheet = window.rootViewController?.presentedViewController,
+              let controller = sheet.presentationController else { return XCTFail("Expected the visible workspace sheet") }
+        XCTAssertTrue(
+            sheet.isModalInPresentation || controller.delegate?.presentationControllerShouldDismiss?(controller) == false,
+            "The active resolver must be protected from a swipe that starts before selection commits"
+        )
+        let cancelID = "workspace.open.cancel"
+        let cancel = findAccessibilityElement(identifier: cancelID, in: sheet.view)
+        XCTAssertEqual(cancel?.accessibilityTraits.contains(.notEnabled), false, "Cancel must remain available before commit")
+        guard activateAccessibilityElement(identifier: cancelID, in: sheet.view) else {
+            return XCTFail("Expected the toolbar Cancel to dismiss the pending request")
+        }
+        await request.release()
+        guard await waitUntil(timeout: .seconds(3), condition: { window.rootViewController?.presentedViewController == nil }) else {
+            return XCTFail("Expected the system sheet to dismiss while resolution was pending")
+        }
+        let finished = await waitUntil(timeout: .seconds(3)) { !model.isOpening }
+        XCTAssertTrue(finished)
+        XCTAssertEqual(store.selectedProjectID, selection)
+        XCTAssertEqual(store.recentWorkspaces, originalWorkspaces)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertTrue(opened.isEmpty)
+    }
 
     @MainActor
     func testOpenWorkspaceSheetModelPreservesTypedPathAcrossDirectoryBrowseAndSessionStoreRefreshes() async throws {
@@ -733,7 +740,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
                 && window.rootViewController?.presentedViewController?.view != nil
                 && recorder.createdModels.first?.value?.browsePath == "/Users/me"
         }
-        XCTAssertTrue(firstPresented, "首次 OpenWorkspaceSheet 应当完成呈现并加载根目录")
+        guard firstPresented else { return XCTFail("首次 OpenWorkspaceSheet 应当完成呈现并加载根目录") }
 
         let firstRecord = try XCTUnwrap(recorder.createdModels.first, "首次呈现后应当记录已创建的 model")
         var temporarilyRetainedFirstModel: OpenWorkspaceSheetModel? = firstRecord.value
@@ -781,7 +788,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
                 && window.rootViewController?.presentedViewController?.view != nil
                 && recorder.createdModels.dropFirst().first?.value?.browsePath == "/Users/me"
         }
-        XCTAssertTrue(secondPresented, "再次打开的 OpenWorkspaceSheet 应当完成呈现")
+        guard secondPresented else { return XCTFail("再次打开的 OpenWorkspaceSheet 应当完成呈现") }
         do {
             let secondModel = try XCTUnwrap(
                 recorder.createdModels.dropFirst().first?.value,
@@ -842,7 +849,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             project: AgentProject(id: "proj-finance", name: "finance", path: "/Users/me/finance"),
             lastOpenedAt: Date()
         )
-        let (appStore, sessionStore, _) = makeOpenWorkspaceTestStores(
+        let (appStore, sessionStore, client) = makeOpenWorkspaceTestStores(
             projectCount: 2,
             sessionCount: 2,
             openedWorkspaces: true,
@@ -881,7 +888,6 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             selectedSessionRuntime: .constant(.codex),
             onStartSession: { _, _ in },
             onOpenSession: { _ in },
-            manageConnections: nil,
             embedsNavigationStack: true,
             appearanceStore: appearanceStore,
             openWorkspacePresenter: openWorkspacePresenter,
@@ -983,8 +989,9 @@ final class WorkspaceStripPresentationTests: XCTestCase {
                 && openWorkspacePresenter.presentation != nil
                 && OpenWorkspaceSheetModel.liveInstanceCountForTesting > baselineLiveModelCount
         }
-        XCTAssertTrue(firstSheetReady, "生产 WorkspaceRootView 弹出的 Sheet 应当完成初始目录加载")
-        XCTAssertTrue(recordPresentedModel(), "首次弹出 Sheet 应记录新的 OpenWorkspaceSheetModel 实例")
+        guard firstSheetReady, recordPresentedModel() else {
+            return XCTFail("首次 OpenWorkspaceSheet 应当完成加载并记录新模型")
+        }
         XCTAssertNotNil(observedModels.last?.value, "Sheet 呈现期间当前模型弱引用应保持存活")
 
         // 模拟 Sheet 打开期间 SessionStore 轮询触发父层重绘。
@@ -1020,6 +1027,12 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         }
         XCTAssertTrue(submitReady, "粘贴有效路径后提交按钮应当可用")
 
+        let refresh = InitialLibrarySleepGate()
+        defer { Task { await refresh.release() } }
+        client.workspacePageHandler = { workspace, _ in
+            if workspace.id == openedWorkspace.id { await refresh.wait(0) }
+            return SessionsPage(sessions: [])
+        }
         XCTAssertTrue(
             activateAccessibilityElement(
                 identifier: "workspace.open.manualPath.submit",
@@ -1027,6 +1040,14 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             ),
             "激活提交按钮应触发打开目录"
         )
+
+        let committedOpen = await waitUntil(timeout: .seconds(3)) {
+            observedModels.last?.value?.isOpenCommitted == true && sessionStore.selectedProjectID == openedWorkspace.id
+        }
+        XCTAssertTrue(committedOpen, "An open committed before its page refresh must block interactive dismissal")
+        XCTAssertEqual(observedModels.last?.value?.cancelOpenBeforeCommit(), false)
+        XCTAssertFalse(selectedWorkspaceChanges.contains(openedWorkspace.id), "The presenter still awaits the open result")
+        await refresh.release()
 
         let submittedAndReleased = await waitUntil(timeout: .seconds(4)) {
             selectedWorkspaceChanges.contains("proj-finance")
@@ -1071,8 +1092,9 @@ final class WorkspaceStripPresentationTests: XCTestCase {
                     && openWorkspacePresenter.presentation != nil
                     && OpenWorkspaceSheetModel.liveInstanceCountForTesting > baselineLiveModelCount
             }
-            XCTAssertTrue(presented, "第 \(attempt) 次打开的 Sheet 应当完成呈现")
-            XCTAssertTrue(recordPresentedModel(), "第 \(attempt) 次打开应记录新的 OpenWorkspaceSheetModel 实例")
+            guard presented, recordPresentedModel() else {
+                return XCTFail("第 \(attempt) 次打开的 Sheet 应当完成呈现并记录新模型")
+            }
             XCTAssertNotNil(observedModels.last?.value, "第 \(attempt) 次 Sheet 呈现期间当前模型弱引用应保持存活")
 
             // 在 Sheet 打开期间触发父层刷新，取消后不再触发任何额外刷新，验证不会滞留最后一次 model。
@@ -1149,6 +1171,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             ]
         )
         let themeStore = ThemeStore(defaults: UserDefaults(suiteName: "OpenWorkspaceSheetTest.\(UUID().uuidString)")!)
+        themeStore.codeFontPreset = .menlo
 
         final class SheetPresenterState: ObservableObject {
             @Published var presentation: OpenWorkspaceSheetPresentation?
@@ -1202,6 +1225,8 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             findLiveManualPathTextField(in: window),
             "展开手动输入路径后应当挂载稳定输入框"
         )
+        XCTAssertEqual(initialTextField.font?.fontName, "Menlo-Regular")
+        XCTAssertEqual(initialTextField.attributedPlaceholder?.attribute(.font, at: 0, effectiveRange: nil) as? UIFont, initialTextField.font)
         if let submitBeforePaste = findAccessibilityElement(
             identifier: "workspace.open.manualPath.submit",
             in: window.rootViewController?.presentedViewController?.view
@@ -1225,6 +1250,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         XCTAssertEqual(initialTextField.text, "/Users/me/finance")
         XCTAssertTrue(presentation.model.canOpenTypedPath)
 
+        themeStore.codeFontPreset = .systemMono
         // 连续触发父层观察到的 SessionStore 轮询更新与目录刷新，验证输入框内容不被清空。
         for tick in 0..<3 {
             sessionStore.sessions.append(
@@ -1260,6 +1286,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         XCTAssertGreaterThan(liveFieldAfterBrowse.alpha, 0.01)
         XCTAssertGreaterThan(liveFieldAfterBrowse.bounds.height, 0)
         XCTAssertEqual(liveFieldAfterBrowse.text, "/Users/me/finance")
+        XCTAssertEqual(liveFieldAfterBrowse.font, UIFont.monospacedSystemFont(ofSize: themeStore.scaledFontSize(13), weight: .regular))
 
         // 触发一次真实的折叠卸载再展开重建，确保替换后的新 UITextField 仍可见地显示已粘贴路径且提交按钮可点。
         presentation.model.isManualPathExpanded = false
@@ -1348,7 +1375,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
                         OpenWorkspaceManualPathTextField(
                             placeholder: state.placeholder,
                             text: $state.text,
-                            fontSize: 13,
+                            font: .monospacedSystemFont(ofSize: 13, weight: .regular),
                             textColor: .label,
                             placeholderColor: .secondaryLabel,
                             onFocusChange: { _ in },
@@ -1580,159 +1607,181 @@ final class WorkspaceStripPresentationTests: XCTestCase {
 
     @MainActor
     func testCompactPhoneWorkspacesTabClearsBottomTabBarForBothSessionsAndSuggestions() async throws {
-        // 分别测工作区详情页（25 条会话）与候选项目列表（20 个项目）在底部 Tab 栏下的实际滚动底部留白。
-        let detailWithTabMargin = try await measureWorkspaceBottomScrollExtent(
-            openedWorkspaces: true,
-            bottomContentMargin: 118,
-            hasBottomTabBar: true
-        )
-        let detailWithRegularMargin = try await measureWorkspaceBottomScrollExtent(
-            openedWorkspaces: true,
-            bottomContentMargin: WorkbenchPageLayout.regularPadding,
-            hasBottomTabBar: true
-        )
-        XCTAssertGreaterThan(detailWithTabMargin.tabBarMinY, 700)
-        XCTAssertGreaterThanOrEqual(
-            detailWithTabMargin.totalBottomScrollExtent - detailWithRegularMargin.totalBottomScrollExtent,
-            80,
-            "工作区详情页必须把 bottomContentMargin (118pt) 真正作用到垂直滚动容器底部"
-        )
-        XCTAssertGreaterThanOrEqual(
-            detailWithTabMargin.adjustedBottomInset,
-            detailWithTabMargin.tabBarHeight,
-            "工作区详情页垂直滚动容器的底部安全区/边距不得小于系统 Tab 栏高度"
+        let sessionGap = try await measureWorkspaceBottomGap(openedWorkspaces: true, lastElementID: "workspace.session.sess-18")
+        let suggestionGap = try await measureWorkspaceBottomGap(openedWorkspaces: false, lastElementID: "workspace.suggestions.footer")
+        // The production phone shell leaves about 104 pt here. Allow safe-area differences without hiding a missing or doubled inset.
+        for (page, gap) in [("Sessions", sessionGap), ("Suggestions", suggestionGap)] {
+            XCTAssertGreaterThanOrEqual(gap, 80, "\(page): the bottom content must clear the tab bar with its normal inset")
+            XCTAssertLessThanOrEqual(gap, 128, "\(page): the bottom content should stay near the tab bar")
+        }
+    }
+
+    @MainActor
+    func testCodexDirectoryScopeLinkOpensUnfilteredSessions() async throws {
+        let (appStore, sessionStore, _) = makeOpenWorkspaceTestStores()
+        try await sessionStore.refreshWorkspaceCatalog()
+        await sessionStore.refreshAppServerModelOptions()
+        let suite = "WorkspaceDirectoryScopeTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferenceKey = WorkspaceSessionRuntimeChoice.preferenceKey
+        let browseDefaultKey = WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey
+        defaults.set(WorkspaceSessionRuntimeChoice.codex.rawValue, forKey: preferenceKey)
+        defaults.set(false, forKey: browseDefaultKey)
+        var route = WorkbenchRestorationRoute.workspaces
+        let root = makeWorkbenchShell(
+            appStore: appStore, sessionStore: sessionStore, defaults: defaults,
+            route: Binding(get: { route }, set: { route = $0 })
         )
 
-        let suggestionsWithTabMargin = try await measureWorkspaceBottomScrollExtent(
-            openedWorkspaces: false,
-            bottomContentMargin: 118,
-            hasBottomTabBar: true
+        let testWindow = makePhoneTestWindow(rootView: root)
+        defer { testWindow.tearDown() }
+        let buttonID = "workspace.viewAllSessions"
+        let showsScopeLink = await waitUntil(timeout: .seconds(4)) {
+            testWindow.enforcePhoneBoundsAndLayout()
+            return self.findAccessibilityElement(identifier: buttonID, in: testWindow.window) != nil
+        }
+        XCTAssertTrue(showsScopeLink)
+        XCTAssertNotNil(findAccessibilityElement(identifier: "workspace.currentDirectorySessions", in: testWindow.window))
+        sessionStore.sessionSearchQuery = "previous session filter"
+        XCTAssertTrue(activateAccessibilityElement(identifier: buttonID, in: testWindow.window))
+        let clearedFilters = await waitUntil(timeout: .seconds(4)) {
+            testWindow.enforcePhoneBoundsAndLayout()
+            return route == .sessions && sessionStore.sessionSearchQuery.isEmpty
+        }
+        XCTAssertTrue(clearedFilters)
+        XCTAssertEqual(defaults.string(forKey: preferenceKey), WorkspaceSessionRuntimeChoice.codex.rawValue)
+        XCTAssertEqual(defaults.object(forKey: browseDefaultKey) as? Bool, false)
+    }
+
+    @MainActor
+    func testWidePadSidebarUpdatesDeviceShortcutWhenWindowRotates() async throws {
+        let (appStore, sessionStore, _) = makeOpenWorkspaceTestStores()
+        try await sessionStore.refreshWorkspaceCatalog()
+        let suite = "WorkspaceRotation.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let root = makeWorkbenchShell(
+            appStore: appStore, sessionStore: sessionStore, defaults: defaults,
+            route: .constant(.workspaces), interfaceIdiom: .pad, sizeClass: .regular
         )
-        let suggestionsWithRegularMargin = try await measureWorkspaceBottomScrollExtent(
-            openedWorkspaces: false,
-            bottomContentMargin: WorkbenchPageLayout.regularPadding,
-            hasBottomTabBar: true
-        )
-        XCTAssertGreaterThan(suggestionsWithTabMargin.tabBarMinY, 700)
-        XCTAssertGreaterThanOrEqual(
-            suggestionsWithTabMargin.totalBottomScrollExtent - suggestionsWithRegularMargin.totalBottomScrollExtent,
-            80,
-            "工作区候选项目列表必须把 bottomContentMargin (118pt) 作用到 ScrollView 底部，避免最后几行被 Tab 栏遮挡"
-        )
-        XCTAssertGreaterThanOrEqual(
-            suggestionsWithTabMargin.adjustedBottomInset,
-            suggestionsWithTabMargin.tabBarHeight,
-            "工作区候选项目列表的底部安全区/边距不得小于系统 Tab 栏高度"
-        )
+        .environment(\.accessibilityEnabled, true)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousKeyWindow = scene.keyWindow
+        let window = UIWindow(windowScene: scene)
+        let host = UIHostingController(rootView: root)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousKeyWindow?.makeKey()
+        }
+
+        // 两个方向都有侧栏，不能借侧栏消失间接满足断言。
+        for landscape in [true, false, true] {
+            let size = landscape ? CGSize(width: 1_366, height: 1_024) : CGSize(width: 1_024, height: 1_366)
+#if targetEnvironment(macCatalyst)
+            let expectsMenu = true
+#else
+            let expectsMenu = landscape
+#endif
+            let updated = await waitUntil(timeout: .seconds(4)) {
+                window.frame = CGRect(origin: .zero, size: size)
+                host.view.frame = window.bounds
+                window.layoutIfNeeded()
+                guard self.findAccessibilityElement(identifier: "sidebar.devices", in: window) != nil,
+                      self.findAccessibilityElement(identifier: "workspace.toolbar.openDirectory", in: window) != nil
+                else { return false }
+                let menu = self.findAccessibilityElement(identifier: "hostSwitcher.sidebar.menu", in: window)
+                return (menu != nil) == expectsMenu
+            }
+            XCTAssertTrue(updated, "窗口 \(size) 应保留工作区和设备页，菜单可见性应为 \(expectsMenu)")
+        }
     }
 
     // MARK: - Test Helpers
 
-    private struct MeasuredScrollBottomExtent {
-        let tabBarMinY: CGFloat
-        let tabBarHeight: CGFloat
-        let adjustedBottomInset: CGFloat
-        let totalBottomScrollExtent: CGFloat
+    @MainActor
+    private func makeWorkbenchShell(
+        appStore: AppStore, sessionStore: SessionStore, defaults: UserDefaults,
+        route: Binding<WorkbenchRestorationRoute>,
+        interfaceIdiom: UIUserInterfaceIdiom? = nil,
+        sizeClass: UserInterfaceSizeClass = .compact
+    ) -> some View {
+        let keychain = TestKeychainOperations()
+        return UnifiedWorkbenchShell(
+            showingInspector: .constant(false),
+            restorationRoute: route,
+            interfaceIdiom: interfaceIdiom
+        )
+        .environment(\.horizontalSizeClass, sizeClass)
+        .defaultAppStorage(defaults)
+        .environmentObject(appStore)
+        .environmentObject(sessionStore)
+        .environmentObject(sessionStore.conversationStore)
+        .environmentObject(sessionStore.logStore)
+        .environmentObject(SessionContextStore())
+        .environmentObject(ThemeStore(defaults: defaults))
+        .environmentObject(WorkspaceAppearanceStore(defaults: defaults))
+        .environmentObject(SessionNotificationResponseAdapter())
+        .environmentObject(HostStatusStore())
+        .environmentObject(TailcatExperimentController(appStore: appStore))
+        .environmentObject(LockScreenApprovalStore(
+            defaults: defaults,
+            ticketStore: PushTicketStore(keychain: keychain),
+            identityStore: PushInstallationIdentityStore(keychain: keychain)
+        ))
+        .environmentObject(ManagedConnectionEntitlementStore(
+            storeKit: LiveManagedConnectionStoreKitClient(),
+            entitlementAPI: LiveManagedConnectionEntitlementAPIClient()
+        ))
     }
 
     @MainActor
-    private func measureWorkspaceBottomScrollExtent(
-        openedWorkspaces: Bool,
-        bottomContentMargin: CGFloat,
-        hasBottomTabBar: Bool
-    ) async throws -> MeasuredScrollBottomExtent {
+    private func measureWorkspaceBottomGap(openedWorkspaces: Bool, lastElementID: String) async throws -> CGFloat {
         let (appStore, sessionStore, _) = makeOpenWorkspaceTestStores(
-            projectCount: openedWorkspaces ? 3 : 20,
-            sessionCount: openedWorkspaces ? 25 : 0,
+            projectCount: openedWorkspaces ? 1 : 20,
+            sessionCount: openedWorkspaces ? 19 : 0,
             openedWorkspaces: openedWorkspaces
         )
         try await sessionStore.refreshWorkspaceCatalog()
         await sessionStore.refreshAppServerModelOptions()
-
         let suite = "WorkspaceTabInsetTest.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        let themeStore = ThemeStore(defaults: defaults)
-        let appearanceStore = WorkspaceAppearanceStore(defaults: defaults)
-
-        var catalogRefreshFinished = false
-        let rootView = TabView {
-            NavigationStack {
-                WorkspaceRootView(
-                    selectedSessionRuntime: .constant(.codex),
-                    onStartSession: { _, _ in },
-                    onOpenSession: { _ in },
-                    manageConnections: nil,
-                    embedsNavigationStack: false,
-                    appearanceStore: appearanceStore,
-                    initialWorkspaceID: openedWorkspaces ? "proj-0" : nil,
-                    bottomContentMargin: bottomContentMargin,
-                    onCatalogRefreshEvent: { _, isFinished in
-                        if isFinished {
-                            catalogRefreshFinished = true
-                        }
-                    }
-                )
-            }
-            .tabItem { Label("工作区", systemImage: "folder") }
-        }
-        .environmentObject(appStore)
-        .environmentObject(sessionStore)
-        .environmentObject(themeStore)
-        .environmentObject(appearanceStore)
-        .environment(\.workbenchBottomChromeClearance, bottomContentMargin)
-        .environment(\.workbenchHasCompactTabBar, true)
-        .environment(\.workbenchHasBottomTabBar, hasBottomTabBar)
-        .environment(\.horizontalSizeClass, .compact)
-
-        let testWindow = makePhoneTestWindow(rootView: rootView)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(WorkspaceSessionRuntimeChoice.codex.rawValue, forKey: WorkspaceSessionRuntimeChoice.preferenceKey)
+        defaults.set(false, forKey: WorkspaceSessionBrowseScope.defaultShowAllRuntimesPreferenceKey)
+        let root = makeWorkbenchShell(
+            appStore: appStore, sessionStore: sessionStore, defaults: defaults,
+            route: .constant(.workspaces), interfaceIdiom: .phone
+        )
+        let testWindow = makePhoneTestWindow(rootView: root)
         defer { testWindow.tearDown() }
         let window = testWindow.window
-
-        // 等待 WorkspaceRootView 的 .task 目录刷新（期间候选页会短暂显示无 UIScrollView 的加载态）
-        // 与首帧布局完成，再测量 Tab 栏与主垂直滚动容器，避免固定延时在高负载下竞态。
-        let layoutReady = await waitUntil(timeout: .seconds(4)) {
+        var bottomGap: CGFloat?
+        _ = await waitUntil(timeout: .seconds(4)) {
             testWindow.enforcePhoneBoundsAndLayout()
-            guard catalogRefreshFinished else { return false }
-            let views = self.allDescendantViews(in: window)
-            let hasTabBar = views.contains {
-                guard let tabBar = $0 as? UITabBar else { return false }
-                return !tabBar.isHidden && tabBar.alpha > 0.01 && tabBar.bounds.height > 0
+            let views = self.allDescendantViews(in: window).filter { !$0.isHidden && $0.alpha > 0.01 }
+            guard let tabBar = views.compactMap({ $0 as? UITabBar }).first,
+                  let scroll = views.compactMap({ $0 as? UIScrollView })
+                    .filter({ $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height })
+                    .max(by: { $0.contentSize.height < $1.contentSize.height }) else { return false }
+            let bottom = max(-scroll.adjustedContentInset.top,
+                             scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom)
+            if abs(scroll.contentOffset.y - bottom) > 0.5 {
+                scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: bottom), animated: false)
+                return false
             }
-            let hasVerticalScrollView = views.contains {
-                guard let scrollView = $0 as? UIScrollView else { return false }
-                return !scrollView.isHidden
-                    && scrollView.alpha > 0.01
-                    && scrollView.bounds.height > 200
-                    && scrollView.contentSize.height > scrollView.bounds.height
-            }
-            return hasTabBar && hasVerticalScrollView
+            guard let last = self.findAccessibilityElement(identifier: lastElementID, in: window),
+                  last.accessibilityFrame.height > 0 else { return false }
+            let barFrame = tabBar.convert(tabBar.bounds, to: window)
+            guard barFrame.minY > 700 else { return false }
+            let lastFrame = window.convert(last.accessibilityFrame, from: window.screen.coordinateSpace)
+            bottomGap = barFrame.minY - lastFrame.maxY
+            return true
         }
-        XCTAssertTrue(layoutReady, "工作区页应当完成目录刷新并渲染底部 Tab 栏与主垂直滚动容器")
-        try? await Task.sleep(for: .milliseconds(50))
-        testWindow.enforcePhoneBoundsAndLayout()
-
-        let allViews = allDescendantViews(in: window)
-        let tabBar = try XCTUnwrap(
-            allViews.compactMap { $0 as? UITabBar }.first { !$0.isHidden && $0.alpha > 0.01 },
-            "紧凑布局下应当渲染底部 UITabBar"
-        )
-        let tabBarFrame = tabBar.convert(tabBar.bounds, to: window)
-
-        let verticalScrollView = try XCTUnwrap(
-            allViews
-                .compactMap { $0 as? UIScrollView }
-                .filter { !$0.isHidden && $0.alpha > 0.01 && $0.bounds.height > 200 && $0.contentSize.height > $0.bounds.height }
-                .max(by: { $0.contentSize.height < $1.contentSize.height }),
-            "应当找到工作区页的主垂直滚动容器"
-        )
-
-        return MeasuredScrollBottomExtent(
-            tabBarMinY: tabBarFrame.minY,
-            tabBarHeight: tabBarFrame.height,
-            adjustedBottomInset: verticalScrollView.adjustedContentInset.bottom,
-            totalBottomScrollExtent: verticalScrollView.contentSize.height + verticalScrollView.adjustedContentInset.bottom
-        )
+        return try XCTUnwrap(bottomGap, "Expected the phone tab bar and last workspace element: \(lastElementID)")
     }
 
     @MainActor
@@ -1741,7 +1790,8 @@ final class WorkspaceStripPresentationTests: XCTestCase {
         sessionCount: Int = 2,
         openedWorkspaces: Bool = true,
         directoryListResults: [String: Result<DirectoryListResponse, Error>] = [:],
-        resolveResults: [String: Result<AgentWorkspace, Error>] = [:]
+        resolveResults: [String: Result<AgentWorkspace, Error>] = [:],
+        resolveWorkspaceHandler: ((String) async throws -> AgentWorkspace)? = nil
     ) -> (AppStore, SessionStore, MockSessionStoreClient) {
         let suite = "WorkspaceStripPresentationTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -1799,6 +1849,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
             workspaceSessions: workspaceSessions,
             workspacePages: workspacePages,
             resolveResults: resolveResults,
+            resolveWorkspaceHandler: resolveWorkspaceHandler,
             directoryListResults: directoryListResults,
             runtimeChannelAvailability: ["codex": true, "claude": true]
         )
@@ -1965,7 +2016,7 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     }
 
     @MainActor
-    private func findAccessibilityElement(identifier: String, in root: UIView?) -> NSObject? {
+    func findAccessibilityElement(identifier: String, in root: UIView?) -> NSObject? {
         guard let root else { return nil }
         var visited = Set<ObjectIdentifier>()
 
@@ -2021,7 +2072,379 @@ final class WorkspaceStripPresentationTests: XCTestCase {
     }
 
     @MainActor
-    private func waitUntil(
+    func testWorkspacePagerTransitionStateIsolatesDistantChipSlotsFromObservationInvalidation() {
+        final class CounterBox: @unchecked Sendable {
+            var counts: [Int: Int] = [:]
+            var armedIndices: Set<Int> = []
+            var parentSlotLookupInvalidations = 0
+        }
+
+        let state = WorkspacePagerTransitionState()
+        let counters = CounterBox()
+        let slots: [WorkspaceChipTransitionSlot] = withObservationTracking {
+            (0..<10).map { state.slot(for: $0) }
+        } onChange: {
+            counters.parentSlotLookupInvalidations += 1
+        }
+
+        // 先落到第 0 页，所有槽位完成首帧初始化；远端槽位（index >= 4）已钳制在衰减底值。
+        state.update(pagePosition: 0.0)
+        XCTAssertEqual(counters.parentSlotLookupInvalidations, 0, "读取 slot(for:) 不应让父视图订阅 pagePosition 变更")
+        XCTAssertEqual(slots[0].selectionProgress, 1.0)
+        XCTAssertEqual(slots[1].selectionProgress, 0.0)
+        XCTAssertEqual(slots[5].selectionProgress, 0.0)
+        XCTAssertEqual(
+            slots[5].clampedVisualDistance,
+            WorkspacePagerTransition.maxEffectiveVisualDistance(restingNameDisclosure: 0)
+        )
+
+        func ensureTrackingSlot(_ index: Int) {
+            guard counters.armedIndices.insert(index).inserted else { return }
+            withObservationTracking {
+                _ = slots[index].selectionProgress
+                _ = slots[index].clampedVisualDistance
+            } onChange: {
+                counters.armedIndices.remove(index)
+                counters.counts[index, default: 0] += 1
+            }
+        }
+
+        // 拖动 0.0 -> 0.3：index 0/1/2 处于波形衰减范围内应收到通知，index 5/8 应保持零失效。
+        for step in [CGFloat(0.1), 0.2, 0.3] {
+            for idx in [0, 1, 2, 5, 8] {
+                ensureTrackingSlot(idx)
+            }
+            state.update(pagePosition: step)
+        }
+        XCTAssertEqual(counters.counts[0], 3, "当前页胶囊应逐帧更新")
+        XCTAssertEqual(counters.counts[1], 3, "目标相邻胶囊应逐帧更新")
+        XCTAssertEqual(counters.counts[2], 3, "波形衰减区胶囊应随距离平滑更新")
+        XCTAssertEqual(counters.counts[5, default: 0], 0, "超出衰减截止距离的远端胶囊不应被无效失效")
+        XCTAssertEqual(counters.counts[8, default: 0], 0, "更远端胶囊不应被无效失效")
+
+        // 宽屏 restingNameDisclosure = 1.0 时衰减截止距离收敛到 2.0，拖动 0.3 -> 0.8 期间 index 3 也保持零失效。
+        state.update(restingNameDisclosure: 1.0)
+        counters.counts.removeAll()
+        for step in [CGFloat(0.45), 0.65, 0.8] {
+            for idx in [0, 1, 3, 5] {
+                ensureTrackingSlot(idx)
+            }
+            state.update(pagePosition: step)
+        }
+        XCTAssertEqual(counters.counts[0], 3)
+        XCTAssertEqual(counters.counts[1], 3)
+        XCTAssertEqual(counters.counts[3, default: 0], 0, "宽屏截止距离 2.0 之外的胶囊不应失效")
+        XCTAssertEqual(counters.counts[5, default: 0], 0)
+
+        // 当滑动进入 index 5 邻域（4.4），此前唯一挂载的观察者应准确唤醒 1 次并同步进度。
+        counters.counts.removeAll()
+        ensureTrackingSlot(5)
+        state.update(pagePosition: 4.4)
+        XCTAssertEqual(counters.counts[5], 1)
+        XCTAssertEqual(slots[5].selectionProgress ?? -1, 0.4, accuracy: 0.0001)
+        XCTAssertEqual(slots[5].clampedVisualDistance ?? -1, 0.6, accuracy: 0.0001)
+
+        // 置空 pagePosition 复位全部槽位，且裁剪后旧索引不再保留。
+        state.update(pagePosition: nil)
+        XCTAssertNil(slots[5].selectionProgress)
+        XCTAssertNil(slots[5].clampedVisualDistance)
+        state.pruneSlots(keepingCount: 3)
+        XCTAssertFalse(state.slot(for: 5) === slots[5], "pruneSlots 后越界索引应释放旧槽位实例")
+    }
+
+    func testWorkspacePagerTransitionClampedOpacityMatchesUnclampedFormula() {
+        for disclosure in [CGFloat(0), 0.25, 0.5, 0.75, 1.0] {
+            let maxDistance = WorkspacePagerTransition.maxEffectiveVisualDistance(
+                restingNameDisclosure: disclosure
+            )
+            let floor = 0.42 + 0.26 * Double(disclosure)
+            for rawDistanceStep in 0...100 {
+                let rawDistance = CGFloat(rawDistanceStep) * 0.1
+                let expected = max(floor, 1 - Double(rawDistance) * 0.16)
+                let clamped = WorkspacePagerTransition.clampedVisualDistance(
+                    projectIndex: 0,
+                    pagePosition: rawDistance,
+                    maxVisualDistance: maxDistance
+                )
+                let actual = WorkspacePagerTransition.chipOpacity(
+                    visualDistance: clamped,
+                    restingNameDisclosure: disclosure
+                )
+                XCTAssertEqual(
+                    actual,
+                    expected,
+                    accuracy: 1e-12,
+                    "钳制距离后的透明度必须与原公式逐点一致（disclosure=\(disclosure), d=\(rawDistance)）"
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testWorkspaceProjectChipIconExclusionsMatchesOtherProjectAssignmentsAndClearsWhenPoolExhausted() {
+        let suite = "WorkspaceChipIconExclusions.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let appearanceStore = WorkspaceAppearanceStore(defaults: defaults)
+        let profileID = "profile-a"
+        let projectIDs = ["p-0", "p-1", "p-2"]
+
+        appearanceStore.setCustomCharacterID("sun-wukong", style: .journey, profileID: profileID, projectID: "p-0")
+        appearanceStore.setCustomCharacterID("zhu-bajie", style: .journey, profileID: profileID, projectID: "p-1")
+        appearanceStore.setCustomCharacterID("white-bone-demon", style: .journey, profileID: profileID, projectID: "p-2")
+
+        let excludedCharsForP0 = WorkspaceProjectChipIconExclusions.unavailableCharacterIDs(
+            for: "p-0",
+            allProjectIDs: projectIDs,
+            style: .journey,
+            profileID: profileID,
+            appearanceStore: appearanceStore
+        )
+        XCTAssertEqual(excludedCharsForP0, ["zhu-bajie", "white-bone-demon"])
+        XCTAssertFalse(excludedCharsForP0.contains("sun-wukong"))
+
+        appearanceStore.setCustomEmoji("🚀", profileID: profileID, projectID: "p-0")
+        appearanceStore.setCustomEmoji("🔥", profileID: profileID, projectID: "p-1")
+        appearanceStore.setCustomEmoji("🌟", profileID: profileID, projectID: "p-2")
+
+        let excludedEmojiForP0 = WorkspaceProjectChipIconExclusions.unavailableEmoji(
+            for: "p-0",
+            allProjectIDs: projectIDs,
+            profileID: profileID,
+            appearanceStore: appearanceStore
+        )
+        XCTAssertEqual(excludedEmojiForP0, ["🔥", "🌟"])
+        XCTAssertFalse(excludedEmojiForP0.contains("🚀"))
+
+        // 项目数量超过内置池容量时不再禁用任何选项，与原有语义一致。
+        let overflowCharacterProjects = (0...(WorkspaceAppearanceStore.characters(for: .journey).count + 1))
+            .map { "char-overflow-\($0)" }
+        XCTAssertTrue(
+            WorkspaceProjectChipIconExclusions.unavailableCharacterIDs(
+                for: overflowCharacterProjects[0],
+                allProjectIDs: overflowCharacterProjects,
+                style: .journey,
+                profileID: profileID,
+                appearanceStore: appearanceStore
+            ).isEmpty
+        )
+        let overflowEmojiProjects = (0...(WorkspaceAppearanceStore.builtInEmoji.count + 1))
+            .map { "emoji-overflow-\($0)" }
+        XCTAssertTrue(
+            WorkspaceProjectChipIconExclusions.unavailableEmoji(
+                for: overflowEmojiProjects[0],
+                allProjectIDs: overflowEmojiProjects,
+                profileID: profileID,
+                appearanceStore: appearanceStore
+            ).isEmpty
+        )
+    }
+
+    func testWorkspaceStripChipChromePolicySelectsGlassContainerAndMaterialModes() {
+        XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(isSelected: true), .fullGlass)
+        XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(isSelected: false), .lightweightBackdrop)
+        XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(selectionProgress: 0), .lightweightBackdrop)
+        XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(selectionProgress: 0.0005), .lightweightBackdrop)
+        XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(selectionProgress: 0.25), .fullGlass)
+        XCTAssertEqual(WorkspaceStripChipChromePolicy.surfaceMode(selectionProgress: 1.0), .fullGlass)
+
+        XCTAssertTrue(
+            WorkspaceStripChipChromePolicy.usesGlassEffectContainer(
+                interfaceStyle: .glass,
+                reduceTransparency: false,
+                increasedContrast: false,
+                supportsLiquidGlass: true
+            ),
+            "iOS 26+ 玻璃模式应使用 GlassEffectContainer 包裹顶栏胶囊"
+        )
+        XCTAssertFalse(
+            WorkspaceStripChipChromePolicy.usesGlassEffectContainer(
+                interfaceStyle: .classic,
+                reduceTransparency: false,
+                increasedContrast: false,
+                supportsLiquidGlass: true
+            )
+        )
+        XCTAssertFalse(
+            WorkspaceStripChipChromePolicy.usesGlassEffectContainer(
+                interfaceStyle: .glass,
+                reduceTransparency: true,
+                increasedContrast: false,
+                supportsLiquidGlass: true
+            )
+        )
+        XCTAssertFalse(
+            WorkspaceStripChipChromePolicy.usesGlassEffectContainer(
+                interfaceStyle: .glass,
+                reduceTransparency: false,
+                increasedContrast: true,
+                supportsLiquidGlass: true
+            )
+        )
+        XCTAssertFalse(
+            WorkspaceStripChipChromePolicy.usesGlassEffectContainer(
+                interfaceStyle: .glass,
+                reduceTransparency: false,
+                increasedContrast: false,
+                supportsLiquidGlass: false
+            )
+        )
+    }
+
+    @MainActor
+    func testRefreshOwnerCancelsPreviousSelectedPageEvenWhenAdjacentWhileRetainingInWindowPrefetch() async {
+        let owner = WorkspaceSessionRefreshOwner()
+        let hostScope = HostScope(profileID: "host-a", installationID: "inst-a", generation: 1)
+        func makeKey(_ id: String, runtime: String = "codex") -> WorkspaceSessionPresentationKey {
+            WorkspaceSessionPresentationKey(
+                hostScope: hostScope,
+                workspaceID: id,
+                workspacePath: "/code/\(id)",
+                runtimeProvider: runtime
+            )
+        }
+
+        let keyPrev = makeKey("ws-1")      // 上一选中页（切到 ws-2 后仍位于 index - 1）
+        let keyNext = makeKey("ws-2")      // 独立邻页预取（切到 ws-2 后成为新选中页，应保留并复用）
+        let keyOut = makeKey("ws-0")       // 离开 [index-1, index+1] 窗口的旧邻页预取（应取消）
+        let keyOtherRuntime = makeKey("ws-2", runtime: "claude") // 不同 runtime 的预取（应取消）
+
+        var cancelledByID: [String: Bool] = [:]
+        var executionCounts: [WorkspaceSessionPresentationKey: Int] = [:]
+        let allStarted = expectation(description: "all four tasks started")
+        allStarted.expectedFulfillmentCount = 4
+
+        final class GateBox: @unchecked Sendable {
+            var release = false
+        }
+        let gate = GateBox()
+
+        func launch(
+            key: WorkspaceSessionPresentationKey,
+            kind: WorkspaceSessionRefreshOwner.RefreshKind,
+            label: String
+        ) -> Task<Void, Never> {
+            Task { @MainActor in
+                await owner.refresh(key: key, kind: kind, reuseInFlight: true) {
+                    executionCounts[key, default: 0] += 1
+                    allStarted.fulfill()
+                    while !gate.release && !Task.isCancelled {
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                    cancelledByID[label] = Task.isCancelled
+                }
+            }
+        }
+
+        let tPrev = launch(key: keyPrev, kind: .selectedPage, label: "prev-selected")
+        let tNext = launch(key: keyNext, kind: .neighborPrefetch, label: "next-prefetch")
+        let tOut = launch(key: keyOut, kind: .neighborPrefetch, label: "out-prefetch")
+        let tOtherRuntime = launch(key: keyOtherRuntime, kind: .neighborPrefetch, label: "other-runtime-prefetch")
+        await fulfillment(of: [allStarted], timeout: 2.0)
+
+        // 从 ws-1 切到 ws-2：即使 ws-1 处于新选中页邻域 [index-1, index+1] 内，上一选中页刷新也必须被取消。
+        let cancelledKeys = owner.cancelForSelectionChange(
+            previousWorkspaceID: "ws-1",
+            retainingPrefetchKeys: [keyNext, makeKey("ws-3")]
+        )
+        let cancelledSet = Set(cancelledKeys)
+        XCTAssertTrue(cancelledSet.contains(keyPrev), "上一选中页刷新绝不可按邻域距离保留")
+        XCTAssertTrue(cancelledSet.contains(keyOut), "离开窗口的旧邻页预取必须取消")
+        XCTAssertTrue(cancelledSet.contains(keyOtherRuntime), "不同 runtime 的预取必须取消")
+        XCTAssertFalse(cancelledSet.contains(keyNext), "新选中页命中的独立邻页预取应保留在途")
+
+        await tPrev.value
+        await tOut.value
+        await tOtherRuntime.value
+        XCTAssertEqual(cancelledByID["prev-selected"], true)
+        XCTAssertEqual(cancelledByID["out-prefetch"], true)
+        XCTAssertEqual(cancelledByID["other-runtime-prefetch"], true)
+
+        // 新选中页 ws-2 发起非强刷同 key 请求：应复用在途预取而不重复启动，并升级为 .selectedPage。
+        let reusedWaiter = Task { @MainActor in
+            await owner.refresh(key: keyNext, kind: .selectedPage, reuseInFlight: true) {
+                executionCounts[keyNext, default: 0] += 1
+            }
+        }
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(executionCounts[keyNext], 1, "同 key 非强刷必须复用在途任务，不得重复启动")
+
+        // 随后用户再次从 ws-2 切走至 ws-3：已升级为 .selectedPage 的 ws-2 必须被取消（即使 ws-2 在 ws-3 邻域内）。
+        let secondCancelled = owner.cancelForSelectionChange(
+            previousWorkspaceID: "ws-2",
+            retainingPrefetchKeys: [keyNext, makeKey("ws-3")]
+        )
+        XCTAssertEqual(secondCancelled, [keyNext], "升级为选中页后的任务在再次切页时必须被取消")
+        gate.release = true
+        await tNext.value
+        await reusedWaiter.value
+        XCTAssertEqual(cancelledByID["next-prefetch"], true)
+    }
+
+    @MainActor
+    func testRefreshOwnerManualForceRestartReplacesInFlightAndDeactivateCancelsAll() async {
+        let owner = WorkspaceSessionRefreshOwner()
+        let hostScope = HostScope(profileID: "host-a", installationID: "inst-a", generation: 1)
+        let key = WorkspaceSessionPresentationKey(
+            hostScope: hostScope,
+            workspaceID: "ws-1",
+            workspacePath: "/code/ws-1",
+            runtimeProvider: "codex"
+        )
+        let prefetchKey = WorkspaceSessionPresentationKey(
+            hostScope: hostScope,
+            workspaceID: "ws-2",
+            workspacePath: "/code/ws-2",
+            runtimeProvider: "codex"
+        )
+
+        let firstStarted = expectation(description: "first refresh started")
+        var firstWasCancelled = false
+        let firstTask = Task { @MainActor in
+            await owner.refresh(key: key, kind: .selectedPage, reuseInFlight: true) {
+                firstStarted.fulfill()
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                firstWasCancelled = true
+            }
+        }
+        await fulfillment(of: [firstStarted], timeout: 2.0)
+
+        // 手动强刷（reuseInFlight: false, allowsCancelledWaiter: true）必须取消并替换在途任务。
+        var secondExecuted = false
+        await owner.refresh(
+            key: key,
+            kind: .selectedPage,
+            reuseInFlight: false,
+            allowsCancelledWaiter: true
+        ) {
+            secondExecuted = true
+        }
+        await firstTask.value
+        XCTAssertTrue(firstWasCancelled, "手动强刷应取消同 key 旧任务")
+        XCTAssertTrue(secondExecuted, "手动强刷应执行新请求")
+
+        // 离开页面 deactivate() 必须彻底取消独立邻页预取。
+        let prefetchStarted = expectation(description: "prefetch started")
+        var prefetchCancelled = false
+        let prefetchTask = Task { @MainActor in
+            await owner.refresh(key: prefetchKey, kind: .neighborPrefetch, reuseInFlight: true) {
+                prefetchStarted.fulfill()
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                prefetchCancelled = true
+            }
+        }
+        await fulfillment(of: [prefetchStarted], timeout: 2.0)
+        owner.deactivate()
+        await prefetchTask.value
+        XCTAssertTrue(prefetchCancelled, "页面离开时邻页预取也必须彻底取消")
+    }
+
+    @MainActor
+    func waitUntil(
         timeout: Duration,
         pollInterval: Duration = .milliseconds(25),
         condition: () -> Bool

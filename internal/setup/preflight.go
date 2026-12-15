@@ -80,9 +80,19 @@ func InspectPreflight(parent context.Context, o PreflightOptions, p PreflightPro
 	}
 	r.Configured, r.WorkspaceConfirmed = snapshot.Configured, snapshot.Confirmed
 	cfg := snapshot.Config
-	complete := func(id, code string) {
+	complete := func(id, code string, hint codexPreflightHint) {
 		row := &r.Checks[indices[id]]
 		row.finish(&r, code)
+		if id == "assistant_codex" {
+			switch {
+			case hint == codexPreflightLoginUnknown && code == "runtime_probe_failed":
+				row.Detail = preflightCodexLoginUnknownDetail
+			case hint == codexPreflightAPIKeyUnverified && code == "":
+				row.Detail = preflightCodexAPIKeyDetail
+			case hint == codexPreflightAPIKeyUnverified && code == "assistant_disabled":
+				row.Detail = preflightCodexAPIKeyDetail + " " + row.Detail
+			}
+		}
 		if row.ID == "service_daemon" && code == "pair_host_unreachable" {
 			row.Detail = "后台服务已响应，但本机就绪检查未通过。请检查后台服务后重试。"
 		}
@@ -102,7 +112,7 @@ func InspectPreflight(parent context.Context, o PreflightOptions, p PreflightPro
 		r.Checks[indices["config_store"]].ConfigPath = "<配置目录>/config.json"
 		r.Checks[indices["config_store"]].RecoveryPath = snapshot.RecoveryPath
 	}
-	complete("config_store", code)
+	complete("config_store", code, codexPreflightNoHint)
 	home, _ := os.UserHomeDir()
 	scan, scanValid := proposedRoot(o.ScanRoot, cfg.ScanRoots, filepath.Join(home, "code"))
 	browse, browseValid := proposedRoot(o.BrowseRoot, cfg.BrowseRoots, scan)
@@ -149,7 +159,7 @@ func InspectPreflight(parent context.Context, o PreflightOptions, p PreflightPro
 	if pair && roots.code == "" && (!r.WorkspaceConfirmed || len(cfg.ScanRoots) == 0 || len(cfg.BrowseRoots) == 0) {
 		roots.code = "workspace_confirmation_required"
 	}
-	complete("workspace_root", roots.code)
+	complete("workspace_root", roots.code, codexPreflightNoHint)
 
 	var host PreflightHost
 	serviceCode := "service_not_running"
@@ -179,14 +189,14 @@ func InspectPreflight(parent context.Context, o PreflightOptions, p PreflightPro
 			}
 		}
 	}
-	complete("service_daemon", serviceCode)
+	complete("service_daemon", serviceCode, codexPreflightNoHint)
 	for _, row := range r.Checks {
 		if row.Group == "permission" {
 			code := "permission_unobserved"
 			if row.ID == "permission_folder_access" && host.FolderDenied {
 				code = "permission_folder_denied"
 			}
-			complete(row.ID, code)
+			complete(row.ID, code, codexPreflightNoHint)
 		}
 	}
 	type result struct {
@@ -237,12 +247,12 @@ func InspectPreflight(parent context.Context, o PreflightOptions, p PreflightPro
 		if row.Enabled != nil {
 			code = projectMember(row, res.observation, o, cfg, r.Configured, host)
 		}
-		complete(res.id, code)
+		complete(res.id, code, res.observation.codexAccountHint)
 		if row.Enabled != nil {
 			aggregate := row.Group + "_any"
 			if r.Checks[indices[aggregate]].State == "checking" {
 				if ready, code := r.aggregate(row.Group); ready {
-					complete(aggregate, code)
+					complete(aggregate, code, codexPreflightNoHint)
 				}
 			}
 		}

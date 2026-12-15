@@ -6,6 +6,162 @@ import XCTest
 final class CodexAppServerHistoryFeedbackTests: XCTestCase {
     private let sessionID = "thread-history-feedback"
 
+    func testReentryShowsCompletedStepsOnceAndContinuesLiveTurn() async throws {
+        for fullReplay in [true, false] {
+            let turnID = "live-reentry"
+            let (runtime, page, transport) = try await readActiveHistorySnapshot(turnID: turnID, prefix: "")
+            let socket = CodexAppServerSessionWebSocketClient(runtime: runtime)
+            let fixture = makeFixture(socket: socket)
+            let store = fixture.store
+            defer { store.disconnectWebSocket() }
+            store.updateSession(sessionID) {
+                $0.status = "running"
+                $0.activeTurnID = turnID
+            }
+            store.applyHistoryFirstPage(page, sessionID: sessionID)
+            let session = try XCTUnwrap(store.selectedSession)
+            var observedPhases: [ConversationLiveStatus.Phase] = []
+            var observedCommands: [String] = []
+            let observe = {
+                let source = fixture.conversationStore.timelineSource(for: self.sessionID)
+                let frame = store.timelineFrame(for: self.sessionID, source: source)
+                if let phase = frame?.status?.phase { observedPhases.append(phase) }
+                if let command = frame?.source.messages.first(where: { $0.kind == .commandSummary }) {
+                    observedCommands.append(command.activityPayload?.status ?? "")
+                }
+            }
+            let observer = fixture.conversationStore.objectWillChange.sink { observe() }
+            let sessionObserver = store.objectWillChange.sink { observe() }
+            defer {
+                observer.cancel()
+                sessionObserver.cancel()
+            }
+
+            if fullReplay {
+                // 列表重开但历史读取失败时，仍需接收离开期间的全部积压。
+                await emitCommand(turnID, status: "inProgress", into: runtime)
+                await emitCommand(turnID, status: "completed", output: "任务完成", into: runtime)
+            }
+            store.connectWebSocket(session, replayBufferedEvents: fullReplay)
+            let resume = try await waitForFakeAppServerRequest(transport, method: "thread/resume")
+            if !fullReplay {
+                // 前台恢复已读历史，步骤发生在该快照和订阅就绪之间。
+                await emitCommand(turnID, status: "inProgress", into: runtime)
+                await emitCommand(turnID, status: "completed", output: "任务完成", into: runtime)
+            }
+            await emitDelta(turnID, text: "当前进展", into: runtime)
+            transportResponse(transport, id: resume.id, result: #"""
+            {"thread":{"id":"\#(sessionID)","cwd":"/tmp/history-feedback","source":"appServer",
+                       "status":{"type":"active"},"turns":[{"id":"\#(turnID)","status":"inProgress","items":[]}]}}
+            """#)
+            let messages = try await waitForConversationMessages(in: fixture.conversationStore, sessionID: sessionID) {
+                store.openingTimeline == nil && $0.last?.content == "当前进展"
+            }
+            observe()
+            XCTAssertFalse(observedPhases.contains(.runningCommand), "fullReplay=\(fullReplay), \(observedPhases)")
+            XCTAssertEqual(observedPhases.last, .replying)
+            XCTAssertEqual(Set(observedCommands), ["completed"])
+            XCTAssertEqual(messages.compactMap(\.activityPayload).map(\.status), ["completed"])
+
+            await emitDelta(turnID, text: "继续", into: runtime)
+            _ = try await waitForConversationMessages(in: fixture.conversationStore, sessionID: sessionID) {
+                $0.filter { $0.role == .assistant }.map(\.content) == ["当前进展继续"]
+            }
+        }
+    }
+
+    func testReopeningCodexListensBeforeReadingAndKeepsOnlyUncoveredDeltas() async throws {
+        let turnID = "running-reopen"
+        let (runtime, page, transport) = try await readActiveHistorySnapshot(turnID: turnID, prefix: "A", provider: "codex")
+        let socket = CodexAppServerSessionWebSocketClient(runtime: runtime)
+        let fixture = makeFixture(socket: socket, client: CodexAppServerSessionAPIClient(runtime: runtime), provider: "codex")
+        let store = fixture.store
+        defer { store.disconnectWebSocket() }
+        store.updateSession(sessionID) {
+            $0.status = "running"
+            $0.activeTurnID = turnID
+        }
+        let session = try XCTUnwrap(store.selectedSession)
+        store.applyHistoryFirstPage(page, sessionID: sessionID)
+        store.returnToSessionList()
+        store.takeOverSession(session)
+        XCTAssertTrue(store.hasCachedRunningTurn(session))
+        let context = await runtime.contextsBySessionID[sessionID]
+        XCTAssertTrue(context?.session.isRunning == true, "恢复前远端仍需监听")
+        let previous = await transport.sentMessages().count
+        await store.selectSession(session)
+        XCTAssertEqual(store.resumingTurnSessionID, sessionID)
+        XCTAssertTrue(store.canControlSession(session))
+        let resume = try await waitForFakeAppServerRequest(transport, method: "thread/resume", after: previous)
+        // 非空 turns 会让模拟传输自动回答下一次首屏请求。这里只恢复监听，
+        // 等 B 到达后再手动返回唯一的首屏 AB。
+        transportResponse(transport, id: resume.id, result: #"""
+        {"thread":{"id":"\#(sessionID)","cwd":"/tmp/history-feedback","source":"appServer","status":{"type":"active"},"turns":[]}}
+        """#)
+        let read = try await waitForFakeAppServerRequest(transport, method: "thread/turns/list", after: previous)
+        await emitDelta(turnID, text: "B", into: runtime)
+        XCTAssertEqual(fixture.conversationStore.messages(for: sessionID).map(\.content), ["A"])
+        XCTAssertEqual(store.historyReplayBoundaryBySessionID[sessionID], page.replayBoundary)
+        transportResponse(transport, id: read.id, result: #"""
+        {"data":[{"id":"\#(turnID)","status":"inProgress","itemsView":"full","items":[
+            {"id":"message-\#(turnID)","type":"agentMessage","text":"AB"}]}],"nextCursor":null}
+        """#)
+        let recovered = try await waitForConversationMessages(in: fixture.conversationStore, sessionID: sessionID) {
+            store.webSocketStatus == .connected && store.openingTimeline == nil && $0.last?.content == "AB"
+        }
+        XCTAssertEqual(recovered.map(\.content), ["AB"])
+        XCTAssertEqual(store.historyLoadedQualityBySessionID[sessionID], .full)
+        let boundary = try XCTUnwrap(store.historyReplayBoundaryBySessionID[sessionID])
+        XCTAssertNotEqual(boundary, page.replayBoundary)
+        let requests = try await transport.sentMessages().dropFirst(previous).map(decodeAppServerRequest)
+        let recoveryMethods = requests.map(\.method).filter {
+            ["thread/resume", "thread/turns/list", "thread/items/list"].contains($0)
+        }
+        XCTAssertEqual(recoveryMethods, ["thread/resume", "thread/turns/list"])
+        await emitDelta(turnID, text: "C", into: runtime)
+        _ = try await waitForConversationMessages(in: fixture.conversationStore, sessionID: sessionID) {
+            $0.filter { $0.role == .assistant }.map(\.content) == ["ABC"]
+        }
+    }
+
+    func testPreparedSubscriptionReplaysAllPendingTextIfHistoryFails() async throws {
+        let turnID = "reopen-without-history"
+        let runtime = makeRuntime()
+        await seedThread(in: runtime)
+        await runtime.handle(turnStarted(turnID))
+        await emitDelta(turnID, text: "离开期间", into: runtime)
+        let attachment = await runtime.attachEventsDeferringStateReplay(sessionID: sessionID)
+        await emitDelta(turnID, text: "恢复期间", into: runtime)
+        await runtime.completeDeferredStateReplay(sessionID: sessionID, token: attachment.token, replayPolicy: .all)
+        await emitDelta(turnID, text: "新进展", into: runtime)
+        await runtime.finishAttachedEventStreams(sessionID: sessionID)
+        let text = await collectAssistantText(attachment.events)
+        XCTAssertEqual(text, "离开期间恢复期间新进展")
+    }
+
+    func testHistoryCanFinishCommandThatWasRunningWhenLeaving() async throws {
+        let fixture = makeFixture()
+        let runtime = makeRuntime()
+        let turnID = "live-missed-completion"
+        await seedThread(in: runtime)
+        await runtime.handle(turnStarted(turnID))
+        await emitCommand(turnID, status: "inProgress", into: runtime)
+        for event in await runtime.bufferedEvents(sessionID: sessionID, replayPolicy: .all) {
+            await fixture.store.applyRuntimeEvent(event, lease: fixture.lease, sendsNotification: false)
+        }
+        let running = try XCTUnwrap(fixture.conversationStore.messages(for: sessionID).last)
+        XCTAssertTrue(running.activityPayload?.isInProgress == true)
+        let completed = CodexHistoryMessage(
+            id: try XCTUnwrap(running.stableID), role: "system", kind: .commandSummary, content: running.content,
+            activityPayload: ConversationActivityPayload(category: .runCommand, displayTitle: "命令", status: "completed"),
+            createdAt: running.createdAt, turnID: turnID, itemID: running.itemID, turnLifecycle: .inProgress
+        )
+        fixture.store.applyHistoryFirstPage(HistoryMessagesPage(messages: [completed]), sessionID: sessionID)
+        let updated = fixture.conversationStore.messages(for: sessionID)
+        XCTAssertEqual(updated.map(\.id), [running.id])
+        XCTAssertEqual(updated.first?.activityPayload?.status, "completed")
+    }
+
     func testOpeningCompletedHistoryStaysSilentAndNextLiveTurnCompletesOnce() async throws {
         let fixture = makeFixture()
         defer { fixture.store.disconnectWebSocket() }
@@ -359,19 +515,20 @@ final class CodexAppServerHistoryFeedbackTests: XCTestCase {
 
     private func readActiveHistorySnapshot(
         turnID: String,
-        prefix: String
+        prefix: String,
+        provider: String = "claude"
     ) async throws -> (CodexAppServerSessionRuntime, HistoryMessagesPage, FakeCodexAppServerTransport) {
         let transport = FakeCodexAppServerTransport()
         let project = AgentProject(id: "history-feedback", name: "History", path: "/tmp/history-feedback")
         let runtime = CodexAppServerSessionRuntime(
             endpoint: "http://127.0.0.1:8787",
             token: "test-token",
-            runtimeProvider: "claude",
+            runtimeProvider: provider,
             transportFactory: { transport },
             configProvider: {
                 makeDirectAppServerConfig(project: project,
-                                          allowedMethods: ["initialize", "initialized", "thread/turns/list"],
-                                          channels: [makeClaudeChannelMetadata()])
+                                          allowedMethods: ["initialize", "initialized", "thread/turns/list", "thread/resume"],
+                                          channels: [provider == "codex" ? makeCodexChannelMetadata() : makeClaudeChannelMetadata()])
             }
         )
         await seedThread(in: runtime)
@@ -394,7 +551,11 @@ final class CodexAppServerHistoryFeedbackTests: XCTestCase {
         let lease: HostSessionLease
     }
 
-    private func makeFixture(socket: MockWebSocketClient? = nil) -> Fixture {
+    private func makeFixture(
+        socket: (any SessionWebSocketClient)? = nil,
+        client: (any SessionStoreAPIClient)? = nil,
+        provider: String = "claude"
+    ) -> Fixture {
         let appStore = makeIsolatedAppStore()
         if socket != nil { appStore.token = "test-token" }
         let conversationStore = ConversationStore()
@@ -403,7 +564,7 @@ final class CodexAppServerHistoryFeedbackTests: XCTestCase {
             appStore: appStore,
             conversationStore: conversationStore,
             logStore: logStore,
-            clientFactory: { MockSessionStoreClient(projects: [], sessions: []) },
+            clientFactory: { client ?? MockSessionStoreClient(projects: [], sessions: []) },
             webSocketFactory: { socket ?? MockWebSocketClient() }
         )
         store.sessions = [makeSession(
@@ -411,8 +572,8 @@ final class CodexAppServerHistoryFeedbackTests: XCTestCase {
             projectID: "history-feedback",
             title: "历史反馈回归",
             status: "completed",
-            source: "claude",
-            runtimeProvider: "claude",
+            source: provider,
+            runtimeProvider: provider,
             resumeID: sessionID
         )]
         store.selectedSessionID = sessionID

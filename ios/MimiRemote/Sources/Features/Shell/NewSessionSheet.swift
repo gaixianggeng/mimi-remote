@@ -3,6 +3,7 @@ import SwiftUI
 /// 新会话配置独立于工作台路由实现，避免主 Shell 同时承担创建表单职责。
 struct NewSessionSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var appStore: AppStore
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var themeStore: ThemeStore
     @Environment(\.colorScheme) private var colorScheme
@@ -14,15 +15,35 @@ struct NewSessionSheet: View {
     @AppStorage(WorkspaceSessionRuntimeChoice.enabledRuntimesPreferenceKey)
     private var enabledRuntimesRawValue = WorkspaceSessionRuntimeChoice.defaultEnabledRuntimesRawValue
     @State private var selectedWorkspaceID = ""
-    @State private var isCreating = false
+    @State private var creationHostScope: HostScope?
     @State private var didLeaveSheetForCreation = false
     @State private var creationErrorMessage: String?
+    @State private var runtimeRetryCount = 0
+    @State private var runtimeCheck: (request: RuntimeCheckRequest, result: SessionStore.RuntimeAvailabilityCheck)?
+
+    struct RuntimeCheckRequest: Equatable {
+        let hostScope: HostScope
+        let credentialGeneration: UInt64
+        let canCheck: Bool
+        let retryCount: Int
+
+        @MainActor
+        init(sessionStore: SessionStore, retryCount: Int) {
+            hostScope = sessionStore.appStore.activeHostScope
+            credentialGeneration = sessionStore.appStore.credentialLifecycleGeneration
+            canCheck = sessionStore.canCheckRuntimeAvailability && !sessionStore.sidebarProjects.isEmpty
+            self.retryCount = retryCount
+        }
+    }
 
     let onCreated: (SessionID) -> Void
     let onOpenWorkspaces: () -> Void
 
+    private var isCreating: Bool { creationHostScope != nil }
+
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
+        let request = runtimeCheckRequest
 
         NavigationStack {
             Group {
@@ -102,12 +123,14 @@ struct NewSessionSheet: View {
         }
         .onAppear {
             synchronizeWorkspaceSelection()
-            normalizeRuntimeSelection()
+        }
+        .task(id: request) {
+            await checkRuntimeAvailability(request)
         }
         .onChange(of: sessionStore.sidebarProjects.map(\.id)) { _, _ in
             synchronizeWorkspaceSelection()
         }
-        .onChange(of: sessionStore.availableRuntimeProviders) { _, _ in
+        .onChange(of: runtimeChoices) { _, _ in
             normalizeRuntimeSelection()
         }
         .onChange(of: preferredRuntimeRawValue) { _, newValue in
@@ -121,7 +144,7 @@ struct NewSessionSheet: View {
             normalizeRuntimeSelection()
         }
         .onChange(of: sessionStore.selectedSessionID) { _, sessionID in
-            guard isCreating,
+            guard creationHostScope == appStore.activeHostScope,
                   let sessionID,
                   sessionID.hasPrefix("local:") else { return }
             leaveSheetForCreatedSession(sessionID)
@@ -168,6 +191,7 @@ struct NewSessionSheet: View {
 
     private func runtimeSection(tokens: ThemeTokens) -> some View {
         let choices = runtimeChoices
+        let check = runtimeCheck?.request == runtimeCheckRequest ? runtimeCheck?.result : nil
 
         return VStack(alignment: .leading, spacing: 12) {
             sectionHeader(
@@ -176,7 +200,10 @@ struct NewSessionSheet: View {
                 tokens: tokens
             )
 
-            if choices.count > 1 {
+            if check == nil {
+                ProgressView(L10n.text("ui.checking_agent_availability"))
+                    .accessibilityIdentifier("newSession.runtimeLoading")
+            } else if choices.count > 1 {
                 Picker(L10n.text("ui.runtime"), selection: $lastRuntimeID) {
                     ForEach(choices) { choice in
                         Text(runtimeTitle(for: choice))
@@ -196,9 +223,11 @@ struct NewSessionSheet: View {
                         Text(runtimeTitle(for: onlyChoice))
                             .font(themeStore.uiFont(.body, weight: .semibold))
                             .foregroundStyle(tokens.primaryText)
-                        Text(L10n.text("ui.the_only_runtime_currently_available"))
-                            .font(themeStore.uiFont(.caption))
-                            .foregroundStyle(tokens.tertiaryText)
+                        if allEnabledRuntimesObserved {
+                            Text(L10n.text("ui.the_only_runtime_currently_available"))
+                                .font(themeStore.uiFont(.caption))
+                                .foregroundStyle(tokens.tertiaryText)
+                        }
                     }
 
                     Spacer(minLength: 8)
@@ -216,12 +245,26 @@ struct NewSessionSheet: View {
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityIdentifier("newSession.runtime")
-            } else {
+            } else if allEnabledRuntimesObserved {
                 Label(unavailableRuntimeMessage, systemImage: "exclamationmark.triangle")
                     .font(themeStore.uiFont(.callout, weight: .medium))
                     .foregroundStyle(tokens.warning)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("newSession.runtimeUnavailable")
+            }
+
+            if check != nil {
+                if !allEnabledRuntimesObserved {
+                    Label(L10n.text("ui.agent_availability_check_failed"), systemImage: "exclamationmark.triangle")
+                        .font(themeStore.uiFont(.callout))
+                        .foregroundStyle(tokens.warning)
+                        .accessibilityIdentifier("newSession.runtimeCheckFailed")
+                }
+                if choices.isEmpty || !allEnabledRuntimesObserved {
+                    Button(L10n.text("ui.retry")) { runtimeRetryCount += 1 }
+                        .disabled(isCreating)
+                        .accessibilityIdentifier("newSession.runtimeRetry")
+                }
             }
 
             Text(L10n.text("ui.cannot_be_switched_during_runtime_after_creation"))
@@ -384,16 +427,18 @@ struct NewSessionSheet: View {
     }
 
     private func createSession() async {
-        guard let project = selectedProject,
+        guard !isCreating, let project = selectedProject,
               let choice = runtimeChoices.first(where: { $0.rawValue == lastRuntimeID })
                 ?? runtimeChoices.first else { return }
-        isCreating = true
+        let hostScope = appStore.activeHostScope
+        creationHostScope = hostScope
         creationErrorMessage = nil
-        defer { isCreating = false }
+        defer { creationHostScope = nil }
         // 创建前再次按当前通道能力校验，避免 Sheet 打开期间通道状态变化造成错误路由。
         lastWorkspaceID = project.id
         await sessionStore.startNewSession(in: project, runtimeProvider: choice.runtimeProvider)
-        guard let sessionID = sessionStore.selectedSessionID else {
+        guard appStore.activeHostScope == hostScope else { return }
+        guard let sessionID = sessionStore.selectedSessionID, sessionID.hasPrefix("local:") else {
             creationErrorMessage = sessionStore.userFacingErrorMessage ?? L10n.text("ui.creation_failed_please_try_again_later")
             return
         }
@@ -401,12 +446,43 @@ struct NewSessionSheet: View {
     }
 
     private var runtimeChoices: [WorkspaceSessionRuntimeChoice] {
-        WorkspaceSessionRuntimeChoice.available(
-            runtimeProviders: sessionStore.availableRuntimeProviders,
-            enabledRuntimes: WorkspaceSessionRuntimeChoice.enabledRuntimeSet(
-                from: enabledRuntimesRawValue
-            )
+        WorkspaceSessionRuntimeChoice.confirmedAvailable(
+            runtimeProviders: Set(observedRuntimeAvailability.filter(\.value).keys),
+            enabledRuntimes: enabledRuntimes
         )
+    }
+
+    private var enabledRuntimes: Set<WorkspaceSessionRuntimeChoice> {
+        WorkspaceSessionRuntimeChoice.enabledRuntimeSet(from: enabledRuntimesRawValue)
+    }
+
+    private var allEnabledRuntimesObserved: Bool {
+        let observed = observedRuntimeAvailability
+        return enabledRuntimes.allSatisfy { observed[$0.runtimeProvider] != nil }
+    }
+
+    private var observedRuntimeAvailability: [String: Bool] {
+        guard let runtimeCheck, runtimeCheck.request == runtimeCheckRequest,
+              case .checked(let observation) = runtimeCheck.result else { return [:] }
+        return sessionStore.runtimeAvailability(since: observation)
+    }
+
+    private var runtimeCheckRequest: RuntimeCheckRequest {
+        RuntimeCheckRequest(sessionStore: sessionStore, retryCount: runtimeRetryCount)
+    }
+
+    private func checkRuntimeAvailability(_ request: RuntimeCheckRequest) async {
+        guard !Task.isCancelled, request == runtimeCheckRequest else { return }
+        runtimeCheck = nil
+        guard request.canCheck else { return }
+        let result = await sessionStore.checkRuntimeAvailability(expectedHostScope: request.hostScope, now: Date())
+        guard !Task.isCancelled, request == runtimeCheckRequest else { return }
+        switch result {
+        case .cancelledOrStale:
+            break
+        case .failed, .checked:
+            runtimeCheck = (request, result)
+        }
     }
 
     private func leaveSheetForCreatedSession(_ sessionID: SessionID) {

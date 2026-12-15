@@ -1,101 +1,216 @@
 import AppKit
 import SwiftUI
 
-/// 电脑端会话窗口（#991）：找到手机上用过的会话，后续在这里一键交给桌面版。
-/// 列表与手机端一致，只展示和查找，不显示聊天内容。
+/// 会话页沿用已有的桌面版和终端交接。详情仅展示列表元数据，不读取消息内容。
 struct SessionsWindowView: View {
     let host: HostStore
-    @State private var store: SessionsStore
+    @Bindable var store: SessionsStore
     @State private var installedApps: Set<String> = []
+    @State private var runtimeToEnable: SessionRuntime?
+    @State private var copiedID: String?
+    @FocusState private var listFocused: Bool
+    @FocusState private var searchFocused: Bool
+    @ScaledMetric private var splitThreshold: CGFloat = 660
+
     /// Codex 和 Claude 各记各的「打开」去处，因为两边的桌面版不同。
     @AppStorage("sessions.openTarget.codex") private var codexOpenTarget = ""
     @AppStorage("sessions.openTarget.claude") private var claudeOpenTarget = ""
     @AppStorage("sessions.codexSharedHintMuted") private var codexSharedHintMuted = false
     /// 桌面版没在运行时无从判断接没接共用服务，沿用上一次看到的结果。
     @AppStorage("sessions.codexDesktopSharedSeen") private var codexDesktopSharedSeen = false
-    @State private var showsSharedSetup = false
 
-    /// store 只在测试与预览里注入；默认读本机服务。
-    @MainActor
-    init(host: HostStore, store: SessionsStore? = nil) {
+    init(host: HostStore, store: SessionsStore) {
         self.host = host
-        _store = State(initialValue: store ?? SessionsStore())
+        self.store = store
     }
 
     var body: some View {
-        // 筛选放在内容顶部常驻显示。放在工具栏时，搜索框获得焦点后会变宽，
-        // 把筛选和刷新挤进溢出菜单（#991 实机走查）。
+        GeometryReader { geometry in
+            if geometry.size.width >= splitThreshold {
+                HSplitView {
+                    sessionBrowser
+                        .frame(minWidth: 346)
+                    if store.isShowingDetail, let session = store.selectedSession {
+                        sessionDetail(session, compact: false)
+                            .frame(minWidth: 276, idealWidth: 298, maxWidth: 360)
+                    }
+                }
+            } else if store.isShowingDetail, let session = store.selectedSession {
+                sessionDetail(session, compact: true)
+            } else {
+                sessionBrowser
+            }
+        }
+        .navigationTitle("会话")
+        .toolbar {
+            if enabledRuntimes.contains(.codex) {
+                ToolbarItem {
+                    Button {
+                        host.workspace.sheet = .codexSetup
+                    } label: {
+                        Label("连接 Codex 桌面版", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(store.isDemo)
+                    .help("设置本机 SSH，让 Codex 桌面版和手机共享同一条会话")
+                    .accessibilityIdentifier("sessions.codexSharedSetup")
+                }
+            }
+            ToolbarItem {
+                Button {
+                    Task { await reload() }
+                } label: {
+                    Label("刷新会话", systemImage: "arrow.clockwise")
+                }
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(store.isRefreshing)
+                .help("刷新会话列表（⌘R）")
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    if store.isShowingDetail {
+                        hideDetail()
+                    } else {
+                        store.toggleDetail()
+                    }
+                } label: {
+                    Label(detailActionTitle, systemImage: "sidebar.right")
+                }
+                .disabled(store.visibleSections.isEmpty)
+                .help(detailActionTitle)
+                .accessibilityIdentifier("sessions.toggleDetail")
+            }
+        }
+        .task { refreshInstalledApps() }
+        .onExitCommand {
+            if store.isShowingDetail, !searchFocused, host.workspace.sheet == nil {
+                hideDetail()
+            }
+        }
+        .alert(
+            "没能完成",
+            isPresented: Binding(get: { store.actionError != nil }, set: { if !$0 { store.actionError = nil } })
+        ) {
+            Button("好") { store.actionError = nil }
+        } message: {
+            Text(store.actionError ?? "")
+        }
+        .confirmationDialog(
+            "启用\(runtimeToEnable?.title ?? "代理")？",
+            isPresented: Binding(get: { runtimeToEnable != nil }, set: { if !$0 { runtimeToEnable = nil } }),
+            titleVisibility: .visible,
+            presenting: runtimeToEnable
+        ) { runtime in
+            Button("启用 \(runtime.title)") { Task { await enableRuntime(runtime) } }
+            Button("取消", role: .cancel) {}
+        } message: { _ in
+            Text("启用代理会重新加载服务，其他设备上正在进行的会话可能短暂中断。")
+        }
+    }
+
+    private var detailActionTitle: String {
+        store.isShowingDetail ? "收起会话详情" : "显示会话详情"
+    }
+
+    private func hideDetail() {
+        if let id = store.selectedID { store.scrollAnchor = id }
+        store.select(nil)
+        listFocused = true
+    }
+
+    /// 搜索字段只出现在列表上。筛选单独常驻，避免搜索扩展后工具栏溢出。
+    private var sessionBrowser: some View {
         VStack(spacing: 0) {
             filterBar
             noticeBar
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .frame(minWidth: 560, minHeight: 420)
-            .navigationTitle("会话")
-            .toolbar {
-                ToolbarItem {
-                    Button {
-                        showsSharedSetup = true
-                    } label: {
-                        Label("连接 Codex 桌面版", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                    .help("一键配置本机 SSH，让 Codex 桌面版和手机实时共享同一条会话")
-                    .accessibilityIdentifier("sessions.codexSharedSetup")
-                }
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        Task { await manualReload() }
-                    } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
-                    }
-                    .keyboardShortcut("r", modifiers: .command)
-                    .disabled(store.isRefreshing)
-                    .help("刷新会话列表（⌘R）")
-                }
-            }
-            .searchable(text: $store.query, placement: .toolbar, prompt: "搜索会话或项目")
-            .task(id: loadKey) { await reload() }
-            .alert(
-                "没能完成",
-                isPresented: Binding(get: { store.actionError != nil }, set: { if !$0 { store.actionError = nil } })
-            ) {
-                Button("好") { store.actionError = nil }
-            } message: {
-                Text(store.actionError ?? "")
-            }
-            .sheet(isPresented: $showsSharedSetup) {
-                CodexSharedSetupView(coordinator: .shared)
-            }
+        .searchable(text: $store.query, placement: .toolbar, prompt: "搜索会话或项目")
+        .searchFocused($searchFocused)
     }
 
     private var filterBar: some View {
-        HStack(spacing: 12) {
-            Picker("助手", selection: $store.filter) {
-                ForEach(SessionsStore.RuntimeFilter.allCases) { filter in
-                    Text(filter.title).tag(filter)
+        let scope = host.sessionScope
+        let choices = scope.available
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                if choices.count > 1 {
+                    ViewThatFits(in: .horizontal) {
+                        runtimePicker(choices).pickerStyle(.segmented).fixedSize()
+                        runtimePicker(choices).pickerStyle(.menu)
+                    }
+                } else if let runtime = choices.first {
+                    RuntimeBrandMarkIcon(mark: runtime.brandMark, size: 16)
+                    Text(runtime.title).fontWeight(.medium)
                 }
+                Spacer(minLength: 0)
+                if store.phase == .loaded {
+                    Text("\(store.visibleSections.reduce(0) { $0 + $1.sessions.count }) 条")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                if store.isRefreshing, store.phase == .loaded { ProgressView().controlSize(.small) }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-            .accessibilityIdentifier("sessions.filter")
-            Spacer(minLength: 0)
-            if store.isRefreshing, store.phase == .loaded {
-                ProgressView()
-                    .controlSize(.small)
+            if host.workspace.presence.state == .unavailable {
+                Label(scope.sourceCount > 0 ? "同步暂时不可用，沿用上次的代理选择。" : "App 选择暂不可用，显示本机已启用的代理。",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.secondary)
+            } else if scope.sourceCount > 0 {
+                HStack {
+                    Label(scope.sourceCount > 1 ? "合并 \(scope.sourceCount) 个 App 的代理范围" : "使用 App 勾选的代理",
+                          systemImage: "ipad.and.iphone")
+                        .font(.callout).foregroundStyle(.secondary)
+                    Spacer(minLength: 4)
+                    if choices.count > 1 {
+                        Toggle("跟随 App", isOn: Binding(
+                            get: { store.followsApp },
+                            set: { follow in
+                                if follow { store.follow(scope) } else { store.choose(store.filter) }
+                            }
+                        ))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .help("跟随 App 的当前筛选。多端选择不同时显示全部，手动筛选只影响本机。")
+                    }
+                }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 8)
+        .padding(.vertical, 10)
         .overlay(alignment: .bottom) { Divider() }
+    }
+
+    private func runtimePicker(_ choices: [SessionRuntime]) -> some View {
+        Picker("代理", selection: Binding(
+            get: { store.filter },
+            set: { store.choose($0) }
+        )) {
+            Text("全部").tag(SessionsStore.RuntimeFilter.all)
+            ForEach(choices) { runtime in
+                Text(runtime.title).tag(SessionsStore.RuntimeFilter(runtime))
+            }
+        }
+        .labelsHidden()
+        .accessibilityLabel("按代理筛选会话")
+        .accessibilityIdentifier("sessions.filter")
     }
 
     /// 读取失败的说明放在内容外面：列表为空或搜索无结果时也要看得到原因。
     @ViewBuilder
     private var noticeBar: some View {
-        if store.phase == .loaded, !store.visibleNotices.isEmpty {
+        if store.phase == .loaded, let notice = store.refreshNotice {
+            HStack {
+                Label(notice, systemImage: "clock.arrow.circlepath")
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("重试") { Task { await reload() } }
+                    .disabled(store.isRefreshing)
+            }
+            .font(.callout)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .accessibilityIdentifier("sessions.stale")
+        } else if store.phase == .loaded, !store.visibleNotices.isEmpty {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(store.visibleNotices, id: \.self) { notice in
                     Label(notice, systemImage: "exclamationmark.triangle")
@@ -115,7 +230,7 @@ struct SessionsWindowView: View {
     private var content: some View {
         switch store.phase {
         case .idle, .loading:
-            ProgressView("正在读取会话…")
+            ProgressView(store.progressTitle)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .failed(let message):
             ContentUnavailableView {
@@ -123,11 +238,22 @@ struct SessionsWindowView: View {
             } description: {
                 Text(message)
             } actions: {
-                Button("重试") { Task { await manualReload() } }
+                if SessionsStore.endpoint(for: host) == nil {
+                    Button("查看服务状态") { host.workspace.navigate(.overview) }
+                } else if store.needsAssistantCheck {
+                    Button("重新检查代理") { Task { await reload() } }
+                    Button("管理代理") { host.workspace.navigate(.assistants) }
+                } else if enabledRuntimes.isEmpty {
+                    Button("管理代理") { host.workspace.navigate(.assistants) }
+                } else {
+                    Button("重试") { Task { await reload() } }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .loaded:
-            if let emptyState = store.emptyState {
+            if store.waitingForFilteredSource && store.visibleSections.isEmpty {
+                ProgressView(store.progressTitle)
+            } else if let emptyState = store.emptyState {
                 emptyStateView(emptyState)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -147,14 +273,14 @@ struct SessionsWindowView: View {
             } description: {
                 Text(presentation.description)
             } actions: {
-                HStack(spacing: 8) {
+                VStack(spacing: 8) {
                     Button(isUpdating ? "正在启用…" : presentation.primaryButtonTitle) {
-                        Task { await enableRuntime(runtime) }
+                        runtimeToEnable = runtime
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(isUpdating || !host.canChangeModule(runtime == .claude ? .claude : .codex))
+                    .disabled(store.isDemo || isUpdating || !host.canChangeModule(runtime.module))
 
-                    if presentation.showsClaudeLoginActions {
+                    if presentation.showsClaudeLoginActions, !store.isDemo {
                         Button("复制登录命令") {
                             let pasteboard = NSPasteboard.general
                             pasteboard.clearContents()
@@ -174,13 +300,13 @@ struct SessionsWindowView: View {
             } description: {
                 Text(message)
             } actions: {
-                Button("重试") { Task { await manualReload() } }
+                Button("重试") { Task { await reload() } }
             }
         case .noSessions(let runtime, let hasMore):
             // 空页也可能带着后续页（子任务或网关裁掉的条目占满了前几页），
             // 所以空状态里同样要能继续加载，不能把唯一的入口藏起来。
             let title = runtime.map { "还没有 \($0.title) 会话" } ?? "还没有会话"
-            let runtimeText = runtime?.title ?? "Codex 或 Claude"
+            let runtimeText = runtime?.title ?? "代理"
             ContentUnavailableView {
                 Label(title, systemImage: "bubble.left.and.bubble.right")
             } description: {
@@ -196,46 +322,215 @@ struct SessionsWindowView: View {
             } description: {
                 Text(hasMore
                     ? "已读取的会话里没有匹配的，更早的会话还没有读取。"
-                    : "换个关键词或助手试试。")
+                    : "换个关键词或代理试试。")
             } actions: {
+                Button("清除搜索和筛选") { store.showAll() }
                 if hasMore { loadMoreButton }
             }
         }
     }
 
     private var sessionList: some View {
-        List {
-            ForEach(store.visibleSections) { section in
-                Section(section.title) {
-                    ForEach(section.sessions) { session in
-                        SessionRow(session: session) {
-                            openControl(for: session)
+        ScrollViewReader { proxy in
+            List(selection: Binding<String?>(
+                get: { store.isShowingDetail ? store.selectedID : nil },
+                set: { store.select($0) }
+            )) {
+                ForEach(store.visibleSections) { section in
+                    Section(section.title) {
+                        ForEach(section.sessions) { session in
+                            SessionRow(session: session) {
+                                openControl(for: session)
+                            }
+                            .tag(session.id)
+                            .id(session.id)
+                            .contextMenu { sessionMenu(for: session) }
+                            .onGeometryChange(for: Bool.self) { geometry in
+                                let frame = geometry.frame(in: .named("sessions.viewport"))
+                                return frame.minY <= 32 && frame.maxY > 32
+                            } action: { atTop in
+                                if atTop { store.scrollAnchor = session.id }
+                            }
                         }
-                        .contextMenu { sessionMenu(for: session) }
                     }
                 }
+                if store.filteredHasMore && !store.isRefreshing {
+                    loadMoreButton
+                        .buttonStyle(.borderless)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                }
             }
-            if store.hasMore {
-                loadMoreButton
-                    .buttonStyle(.borderless)
+            .listStyle(.inset)
+            .coordinateSpace(name: "sessions.viewport")
+            .focused($listFocused)
+            .accessibilityIdentifier("sessions.list")
+            .onAppear {
+                if let anchor = store.scrollAnchor {
+                    proxy.scrollTo(anchor, anchor: .top)
+                }
+            }
+            .onChange(of: store.isShowingDetail) { _, showing in
+                if let id = store.selectedID { proxy.scrollTo(id) }
+                if !showing, !searchFocused { listFocused = true }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if store.filter.includes(.claude), store.sessions.contains(where: { $0.runtime == .claude }) {
+                    Text("Claude 桌面版和终端不会同步已打开的会话。换到另一处继续前，请先关闭原窗口。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                        .background(.bar)
+                }
+            }
+        }
+    }
+
+    private func sessionDetail(_ session: DesktopSession, compact: Bool) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                if compact {
+                    Button { hideDetail() } label: {
+                        Label("返回会话列表", systemImage: "chevron.backward")
+                    }
+                    .keyboardShortcut(.cancelAction)
+                } else {
+                    Text("会话详情").font(.headline)
+                    Spacer()
+                    Button { hideDetail() } label: {
+                        Label("收起会话详情", systemImage: "xmark")
+                            .labelStyle(.iconOnly)
+                    }
+                    .keyboardShortcut(searchFocused ? nil : .cancelAction)
+                    .help("收起会话详情（Esc）")
+                }
+                if compact { Spacer() }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack {
+                        RuntimeBrandMarkIcon(mark: session.runtime.brandMark, size: 20)
+                        Text(session.runtime.title).font(.headline)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(session.title)
+                            .font(.title3.weight(.semibold))
+                            .textSelection(.enabled)
+                        if !session.projectName.isEmpty {
+                            Label(session.projectName, systemImage: "folder")
+                        }
+                        if let date = session.updatedAt {
+                            Text("更新于 \(date.formatted(date: .abbreviated, time: .shortened))")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(SessionRowBadge.badges(for: session), id: \.self) { badge in
+                            Text(badge.title)
+                                .foregroundStyle(badge.isWarning ? Color.orange : Color.secondary)
+                        }
+                    }
+                    Divider()
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("继续会话").font(.headline)
+                        if !session.runtime.supportsTerminalHandoff {
+                            Text("\(session.runtime.title) 目前支持在 Mac 查看会话信息。请在原 App 中继续对话。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        } else if store.isDemo {
+                            Text("演示模式下不会打开本机应用。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(candidates(for: session), id: \.self) { target in
+                            handoffButton(target, for: session)
+                        }
+                        if session.runtime == .codex, !codexDesktopSharedSeen {
+                            Button("连接 Codex 桌面版…") { host.workspace.sheet = .codexSetup }
+                                .disabled(store.isDemo)
+                        }
+                        if store.workingSessionID == session.id {
+                            ProgressView("正在打开…").controlSize(.small)
+                        }
+                    }
+                    Divider()
+                    if !session.cwd.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("项目目录").font(.headline)
+                            Text(session.cwd)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                            Button("在访达中显示项目") { revealProject(session) }
+                                .disabled(store.isDemo)
+                        }
+                    }
+                    Button {
+                        copySessionID(session)
+                    } label: {
+                        if copiedID == session.id {
+                            Label("已复制会话 ID", systemImage: "checkmark")
+                        } else {
+                            Label("复制会话 ID", systemImage: "doc.on.doc")
+                        }
+                    }
+                    .disabled(store.isDemo)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(18)
+            }
+            .id(session.id)
+        }
+        .task(id: copiedID) {
+            guard copiedID != nil else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { copiedID = nil }
+        }
+    }
+
+    private func handoffButton(_ target: SessionOpenTarget, for session: DesktopSession) -> some View {
+        let reason = target.unavailableReason(for: session, installedBundleIDs: installedApps)
+        let title = target == .codexDesktop ? "在 Codex 桌面版打开" : "在\(target.title)继续"
+        let primary = reason == nil && target == preferredTarget(for: session)
+        return VStack(alignment: .leading, spacing: 4) {
+            let button = Button {
+                open(session, with: target, remember: true)
+            } label: {
+                Label(title, systemImage: target == .codexDesktop ? "macwindow" : "terminal")
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
             }
-        }
-        .listStyle(.inset)
-        .accessibilityIdentifier("sessions.list")
-        .safeAreaInset(edge: .bottom) {
-            if store.sessions.contains(where: { $0.runtime == .claude }) {
-                // Claude 桌面版、终端各自只在打开时读一次记录，互不同步（#991 实机发现，属上游行为）。
-                Text("同一条 Claude 会话在桌面版、终端等多处打开时，各处不会互相同步，旧窗口里继续发消息会让记录分叉。换到另一处继续前，先关掉原来那处；回到原来那处时重新打开这条会话。")
-                    .font(.caption)
+            .disabled(store.isDemo || reason != nil || store.workingSessionID != nil)
+            if primary {
+                button.buttonStyle(.borderedProminent)
+            } else {
+                button.buttonStyle(.bordered)
+            }
+            if let reason {
+                Text(reason)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
-                    .background(.bar)
             }
         }
+    }
+
+    private func copySessionID(_ session: DesktopSession) {
+        guard !store.isDemo else { return }
+        let board = NSPasteboard.general
+        board.clearContents()
+        if board.setString(session.threadID, forType: .string) {
+            copiedID = session.id
+        } else {
+            store.actionError = "无法复制会话 ID，请重试。"
+        }
+    }
+
+    private func revealProject(_ session: DesktopSession) {
+        guard !store.isDemo, !session.cwd.isEmpty else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: session.cwd)])
     }
 
     private func candidates(for session: DesktopSession) -> [SessionOpenTarget] {
@@ -243,9 +538,11 @@ struct SessionsWindowView: View {
     }
 
     private func storedOpenTarget(for runtime: SessionRuntime) -> String {
-        switch runtime {
+        if store.isDemo { return "" }
+        return switch runtime {
         case .codex: codexOpenTarget
         case .claude: claudeOpenTarget
+        case .agy, .deepseek: ""
         }
     }
 
@@ -253,6 +550,7 @@ struct SessionsWindowView: View {
         switch runtime {
         case .codex: codexOpenTarget = value
         case .claude: claudeOpenTarget = value
+        case .agy, .deepseek: break
         }
     }
 
@@ -279,7 +577,7 @@ struct SessionsWindowView: View {
                 Label {
                     Text(target.buttonTitle(for: session))
                 } icon: {
-                    if let icon = SessionOpenApps.icon(for: target) { Image(nsImage: icon) }
+                    if !store.isDemo, let icon = SessionOpenApps.icon(for: target) { Image(nsImage: icon) }
                 }
                 .labelStyle(.titleAndIcon)
             } primaryAction: {
@@ -288,13 +586,14 @@ struct SessionsWindowView: View {
             .menuStyle(.button)
             .controlSize(.small)
             .fixedSize()
-            .disabled(store.workingSessionID != nil)
+            .disabled(store.isDemo || store.workingSessionID != nil)
             .help(reason ?? "用 \(target.title) 打开这条会话。")
             .accessibilityIdentifier("sessions.open.\(session.id)")
         }
     }
 
     private func open(_ session: DesktopSession, with target: SessionOpenTarget, remember: Bool) {
+        guard !store.isDemo, enabledRuntimes.contains(session.runtime) else { return }
         if let reason = target.unavailableReason(for: session, installedBundleIDs: installedApps) {
             store.actionError = reason
             return
@@ -323,7 +622,7 @@ struct SessionsWindowView: View {
             switch CodexSharedHint.present() {
             case .cancel: return
             case .showGuide:
-                showsSharedSetup = true
+                host.workspace.sheet = .codexSetup
                 return
             case .openAnyway(let mute):
                 codexSharedHintMuted = mute
@@ -334,7 +633,7 @@ struct SessionsWindowView: View {
 
     private var loadMoreButton: some View {
         Button(store.isRefreshing ? "正在读取…" : "加载更早的会话") {
-            Task { await store.loadMore(endpoint: host.status?.endpoint, runtimes: enabledRuntimes) }
+            Task { await store.loadMore(endpoint: SessionsStore.endpoint(for: host), runtimes: enabledRuntimes) }
         }
         .disabled(store.isRefreshing)
         .accessibilityIdentifier("sessions.loadMore")
@@ -350,65 +649,43 @@ struct SessionsWindowView: View {
                 Label {
                     Text(reason.map { "\(target.title)（\($0.trimmingCharacters(in: CharacterSet(charactersIn: "。")))）" } ?? target.title)
                 } icon: {
-                    if let icon = SessionOpenApps.icon(for: target) { Image(nsImage: icon) }
+                    if !store.isDemo, let icon = SessionOpenApps.icon(for: target) { Image(nsImage: icon) }
                 }
             }
-            .disabled(reason != nil)
+            .disabled(store.isDemo || reason != nil || store.workingSessionID != nil)
         }
         if session.runtime == .codex, !codexDesktopSharedSeen {
-            Button("让 Codex 桌面版和手机同时使用…") { showsSharedSetup = true }
+            Button("让 Codex 桌面版和手机同时使用…") { host.workspace.sheet = .codexSetup }
+                .disabled(store.isDemo)
         }
         Divider()
-        Button("复制会话 ID") {
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(session.threadID, forType: .string)
-        }
+        Button("复制会话 ID") { copySessionID(session) }
+            .disabled(store.isDemo)
         if !session.cwd.isEmpty {
-            Button("在访达中显示项目") {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: session.cwd)])
-            }
+            Button("在访达中显示项目") { revealProject(session) }
+                .disabled(store.isDemo)
         }
     }
 
     private var enabledRuntimes: [SessionRuntime] {
-        SessionRuntime.enabled(in: host.status?.moduleStatus)
+        host.sessionScope.available
     }
 
-    /// 服务地址或已启用的助手变化时重新加载。
-    private var loadKey: String {
-        let endpoint = host.status?.processOK == true ? (host.status?.endpoint ?? "") : ""
-        return endpoint + "|" + enabledRuntimes.map(\.rawValue).joined(separator: ",")
+    private func refreshInstalledApps() {
+        installedApps = store.isDemo
+            ? [SessionOpenTarget.codexDesktopBundleID, TerminalApp.terminal.bundleID]
+            : SessionOpenApps.installedBundleIDs()
     }
 
     private func reload() async {
-        installedApps = SessionOpenApps.installedBundleIDs()
-        let endpoint = host.status?.processOK == true ? host.status?.endpoint : nil
-        await store.reload(endpoint: endpoint, runtimes: enabledRuntimes)
-    }
-
-    private func manualReload() async {
-        if let runtime = store.filter.singleRuntime,
-           runtime == .claude,
-           !enabledRuntimes.contains(.claude),
-           host.claudeConfiguration?.preference != .disabled,
-           host.canChangeModule(.claude)
-        {
-            await enableRuntime(.claude)
-            return
-        }
-        await host.refreshIfNeeded()
-        await reload()
+        refreshInstalledApps()
+        await store.reloadFromHost(host)
     }
 
     private func enableRuntime(_ runtime: SessionRuntime) async {
-        switch runtime {
-        case .codex:
-            await host.setCodexEnabled(true)
-        case .claude:
-            await host.setClaudeEnabled(true)
-        }
-        await reload()
+        let module = runtime.module
+        guard !store.isDemo, !host.moduleEnabled(module), host.canChangeModule(module) else { return }
+        await host.setModule(module, enabled: true)
     }
 }
 
@@ -451,6 +728,13 @@ struct RuntimeDisabledPresentation: Equatable {
                 showsClaudeLoginActions: signedOut,
                 loginCommand: loginCommand
             )
+        case .agy, .deepseek:
+            return RuntimeDisabledPresentation(
+                title: "\(runtime.title) 尚未启用",
+                description: "请在「代理」中检查连接和启用状态。",
+                primaryButtonTitle: "启用 \(runtime.title)",
+                showsClaudeLoginActions: false, loginCommand: ""
+            )
         case .codex:
             let errorText = host.codexError?.trimmingCharacters(in: .whitespacesAndNewlines)
             let guidance = MenuRuntimePresentation.codexUnavailableGuidance(for: host.runtime(for: .codex))
@@ -478,32 +762,28 @@ private struct SessionRow<Actions: View>: View {
     @ViewBuilder let actions: () -> Actions
 
     var body: some View {
-        HStack(spacing: 10) {
-            RuntimeBrandMarkIcon(mark: session.runtime.brandMark, size: 18)
-            VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 12) {
+            RuntimeBrandMarkIcon(mark: session.runtime.brandMark, size: 22)
+                .accessibilityLabel(session.runtime.title)
+            VStack(alignment: .leading, spacing: 4) {
                 Text(session.title)
+                    .font(.body.weight(.medium))
                     .lineLimit(1)
-                    .truncationMode(.tail)
                 Text(subtitle)
-                    .font(.caption)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                let badges = SessionRowBadge.badges(for: session)
+                if !badges.isEmpty {
+                    Text(badges.map(\.title).joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            Spacer(minLength: 12)
-            ForEach(SessionRowBadge.badges(for: session), id: \.self) { badge in
-                Text(badge.title)
-                    .font(.caption)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .foregroundStyle(badge.isWarning ? Color.orange : Color.secondary)
-                    .background(
-                        (badge.isWarning ? Color.orange : Color.secondary).opacity(0.12),
-                        in: Capsule()
-                    )
-            }
+            Spacer(minLength: 0)
             actions()
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, 6)
         .contentShape(Rectangle())
         // 行内有按钮，不能合并成一个无障碍元素，否则按钮读不到也点不到。
         .accessibilityElement(children: .contain)
@@ -529,6 +809,7 @@ enum SessionRowBadge: Hashable {
         case .activity(.failed): "出错"
         case .activity(.idle): ""
         case .holder(.otherCodexProcess), .holder(.otherClaudeProcess): "电脑上已打开"
+        case .holder(.agyDesktop): "Antigravity 桌面版已打开"
         case .holder(.claudeDesktop): "Claude 桌面版已打开"
         case .holder(.claudeTerminal): "终端里已打开"
         }

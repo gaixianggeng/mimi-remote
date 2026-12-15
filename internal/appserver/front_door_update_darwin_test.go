@@ -97,6 +97,31 @@ func TestFrontDoorRuntimeUpdateSafetyAndVerification(t *testing.T) {
 	}
 }
 
+func TestFrontDoorBackendDrainRequiresLiveIdentityAndSupportedVersion(t *testing.T) {
+	home := shortSharedLocalCodexHome(t)
+	other := shortSharedLocalCodexHome(t)
+	door := &FrontDoor{backendHome: home, options: SharedLocalOptions{BackendCodexHome: home}}
+	for _, tc := range []struct {
+		name, home, agent string
+		ok                bool
+	}{
+		{"running CLI", home, "codex/0.162.0", true},
+		{"desktop", home, "Codex Desktop/0.173.0-alpha.4.1 (Mac OS 27.2.0; arm64)", true},
+		{"wrong home", other, "codex/0.162.0", false},
+		{"omitted private home", "", "codex/0.162.0", false},
+		{"old process", home, "codex/0.148.0", false},
+		{"invalid version", home, "codex/unknown (Mac OS 27.2.0)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := InitializeResult{CodexHome: tc.home, UserAgent: tc.agent}
+			err := door.verifyBackendDrain(context.Background(), sharedLocalRepairProcess{}, result)
+			if (err == nil) != tc.ok {
+				t.Fatalf("unexpected drain eligibility: %v", err)
+			}
+		})
+	}
+}
+
 func TestFrontDoorRuntimeVersionLegacyHomeCompatibility(t *testing.T) {
 	home := shortSharedLocalCodexHome(t)
 	otherHome := shortSharedLocalCodexHome(t)

@@ -220,7 +220,7 @@ extension SessionStore {
             writerConflictForkAvailabilityByLease[lease] = .failed
             writerConflictForkErrorByLease[lease] = L10n.format(
                 "ui.writer_conflict_fork_check_failed_value",
-                error.localizedDescription
+                UserFacingError(error).message
             )
         }
     }

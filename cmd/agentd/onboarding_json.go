@@ -29,6 +29,12 @@ func commandExit(args []string, stdout, stderr io.Writer) int {
 	if err == nil {
 		return 0
 	}
+	if !asJSON && len(args) > 1 && errors.Is(err, flag.ErrHelp) {
+		switch args[1] {
+		case "preflight", "network", "tailcat":
+			return 0
+		}
+	}
 	if asJSON {
 		diagnostic := commandDiagnostic(args, err)
 		_ = json.NewEncoder(stdout).Encode(struct {

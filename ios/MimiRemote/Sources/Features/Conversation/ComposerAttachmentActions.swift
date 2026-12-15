@@ -201,11 +201,9 @@ extension ComposerView {
     ) {
         switch result {
         case .failure(let error):
-            let nsError = error as NSError
-            guard nsError.code != NSUserCancelledError else {
-                return
+            if let message = Self.filePickerFailureMessage(error) {
+                attachmentErrorMessage = message
             }
-            attachmentErrorMessage = error.localizedDescription
         case .success(let urls):
             guard sessionStore.appStore.isCurrentCapabilityLease(request.capabilityLease) else {
                 attachmentErrorMessage = MobileFileUploadError.hostChanged.localizedDescription
@@ -228,6 +226,14 @@ extension ComposerView {
                 sessionStore?.storeCompletedFileUpload(attachment, for: scope)
             }
         }
+    }
+
+    static func filePickerFailureMessage(_ error: Error) -> String? {
+        guard (error as NSError).code != NSUserCancelledError else {
+            return nil
+        }
+        // 文件提供程序可能返回内部路径或技术细节；这里只给用户可执行的恢复建议。
+        return L10n.text("ui.file_picker_failed_select_again_or_check_access")
     }
 
     func hasFileAttachment(for scope: ComposerDraftScopeKey) -> Bool {
@@ -294,12 +300,11 @@ extension ComposerView {
         }
 
         return try await withCheckedThrowingContinuation { continuation in
-            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, error in
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                 if let data {
                     continuation.resume(returning: data)
-                } else if let error {
-                    continuation.resume(throwing: error)
                 } else {
+                    // 整批读取失败时，输入框会直接显示首个错误，不能透出提供程序的内部描述。
                     continuation.resume(throwing: PhotoLibraryPickerError.unreadableImage)
                 }
             }

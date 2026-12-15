@@ -71,7 +71,7 @@ func newLinuxNotifier(conn *dbus.Conn, dispatch, show func(string), quit func())
 		"OverlayIconName": "", "OverlayIconPixmap": []trayPixmap{},
 		"AttentionIconName": "mimi-remote-attention-symbolic", "AttentionIconPixmap": linuxTrayPixmap(linuxTraySnapshot{}),
 		"AttentionMovieName": "", "ItemIsMenu": true, "Menu": trayMenuPath,
-		"ToolTip": trayTooltip{"", []trayPixmap{}, "Mimi Remote", "等待服务状态"},
+		"ToolTip": trayTooltip{"", []trayPixmap{}, "Mimi Remote", linuxText("等待服务状态", "Checking service status…")},
 	}
 	props := map[string]*prop.Prop{}
 	for key, value := range values {
@@ -111,7 +111,7 @@ func (n *linuxNotifier) publish(s linuxTraySnapshot) {
 		state = "NeedsAttention"
 	}
 	n.properties.SetMust(notifierInterface, "Status", state)
-	n.properties.SetMust(notifierInterface, "ToolTip", trayTooltip{"", []trayPixmap{}, "Mimi Remote", redactTrayText(s.title() + "\nTailcat · " + s.tailcatTitle() + "\n" + s.Error + "\n" + s.UIError)})
+	n.properties.SetMust(notifierInterface, "ToolTip", trayTooltip{"", []trayPixmap{}, "Mimi Remote", redactTrayText(s.title() + linuxText("\nTailcat · ", "\nTailcat — ") + s.tailcatTitle() + "\n" + s.Error + "\n" + s.UIError)})
 	_ = n.conn.Emit(notifierPath, notifierInterface+".NewIcon")
 	_ = n.conn.Emit(notifierPath, notifierInterface+".NewToolTip")
 	_ = n.conn.Emit(notifierPath, notifierInterface+".NewStatus", state)

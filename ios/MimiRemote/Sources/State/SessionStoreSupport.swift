@@ -123,9 +123,20 @@ struct WorkspaceSessionFirstPageCompletion: Equatable {
     /// 仅记录当前权威 cursor 链实际扫描过的有序 ID；不能用整个工作区缓存冒充权威种子。
     let scannedSessionIDs: [SessionID]
     let completedAt: Date
+    /// 仅观测：当前权威首屏 cursor 链累计实际推进的远端页数（`.samePageRetry` 不计入；不参与业务判等）。
+    var observedAdvancedPageCount: Int = 0
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.consistency == rhs.consistency
+            && lhs.isPresentationWindowComplete == rhs.isPresentationWindowComplete
+            && lhs.continuationCursor == rhs.continuationCursor
+            && lhs.scannedSessionIDs == rhs.scannedSessionIDs
+            && lhs.completedAt == rhs.completedAt
+    }
 }
 
 struct SessionListFirstPageResult {
+    var isStale = false
     let page: SessionsPage
     let runtimeProvider: String
     let requestedCursor: String?
@@ -193,9 +204,9 @@ enum SessionListDiagnostics {
 }
 
 struct SessionListBudgetKey: Hashable {
-    let profileID: String
-    let connectionGeneration: Int
-    let cwd: String
+    let scope: HostScope
+    let runtime: String
+    let cwd: String?
 }
 
 struct SessionListFirstPageInFlight {
@@ -204,15 +215,6 @@ struct SessionListFirstPageInFlight {
     let traversalControl: SessionListFirstPageTraversalControl
     let requestLineage: UUID
     var fillsPresentationWindow: Bool = true
-}
-
-@MainActor
-final class SessionListFirstPageTraversalControl {
-    private(set) var shouldContinue = true
-
-    func stopAfterCurrentPage() {
-        shouldContinue = false
-    }
 }
 
 struct SessionListFirstPageCacheEntry {
@@ -1159,7 +1161,8 @@ struct UserNotificationSessionReminderScheduler: SessionReminderScheduling {
         route: SessionNotificationRoute
     ) async throws {
 		guard MessageNotificationPreferences.isEnabled(in: defaults) else { return }
-		// 自动事件只读取权限；首次授权由前台连接流程负责。
+		guard notification.kind != .approval else { return }
+		// 自动事件只读取权限，首次授权由用户主动触发。
         let granted = try await authorization.authorize(requestIfNeeded: false)
         guard granted, MessageNotificationPreferences.isEnabled(in: defaults) else {
             return
@@ -1168,7 +1171,7 @@ struct UserNotificationSessionReminderScheduler: SessionReminderScheduling {
         let content = UNMutableNotificationContent()
         content.title = notification.title
         content.body = notification.body
-        content.sound = .default
+        content.sound = notification.kind == .failed ? .default : nil
         content.userInfo = notification.notificationUserInfo(route: route)
 
         let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
@@ -1875,9 +1878,22 @@ extension SessionStore {
     func sessionPreparedForStorage(_ incoming: AgentSession) -> AgentSession {
         // SSH 与 Windows 主机的列表不带占用字段（nil 表示不知道），未解除的 writer 拒绝不能被它冲掉。
         // 网关明确回 false 时以网关为准。
-        var incoming = incoming
+        var incoming = sessionPreservingHarnessModel(incoming)
         if incoming.writerHeldElsewhere == nil, hasActiveWriterConflict(sessionID: incoming.id) {
             incoming.writerHeldElsewhere = true
+        }
+        if incoming.canAcceptDirectInput == true || incoming.writerHeldElsewhere == false {
+            incoming.externalSyncState = nil
+        } else if incoming.externalSyncState == nil,
+                  incoming.isExternallyHeldOnComputer,
+                  let existingSync = sessionsByID[incoming.id]?.externalSyncState {
+            // 常规 thread/list 刷新不携带外部同步进度字段；保留已有活跃态与 revision，但清除瞬时 reason。
+            incoming.externalSyncState = ExternalSessionSyncState(
+                activity: existingSync.activity,
+                transcriptRevision: existingSync.transcriptRevision,
+                transcriptUpdatedAt: existingSync.transcriptUpdatedAt,
+                lastSyncReason: nil
+            )
         }
         let ownershipPreserved = sessionPreservingSubagentOwnership(incoming)
         let preserved = sessionPreservingLocalCompletedGoal(

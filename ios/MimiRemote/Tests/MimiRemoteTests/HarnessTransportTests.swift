@@ -547,6 +547,144 @@ final class HarnessTransportTests: XCTestCase {
         }
     }
 
+    func testSessionScopeSharesLatestRevisionAcrossPOSTAndWebSockets() async throws {
+        HarnessRPCStubURLProtocol.reset()
+        HarnessRPCStubURLProtocol.responder = { _ in (200, Data(#"{"ok":true}"#.utf8)) }
+        let session = HarnessTransportSession.make(protocolClasses: [HarnessRPCStubURLProtocol.self])
+        defer {
+            session.invalidateAndCancel()
+            HarnessRPCStubURLProtocol.reset()
+        }
+        let token = UUID().uuidString
+        let client = AgentAPIClient(endpoint: "http://127.0.0.1:8787", token: token, session: session)
+        let initial = try XCTUnwrap(MimiClientPresence.rememberScope(
+            token: token, enabled: ["codex", "claude"], selection: "all"
+        ))
+        let latest = try XCTUnwrap(MimiClientPresence.rememberScope(
+            token: token, enabled: ["agy", "deepseek"], selection: "deepseek"
+        ))
+        XCTAssertGreaterThan(initial.revision, 0)
+        XCTAssertGreaterThan(latest.revision, initial.revision)
+        let url = try XCTUnwrap(URL(string: "ws://127.0.0.1:8787/api/app-server/ws?runtime=agy"))
+        let gateway = URLSessionCodexAppServerTransport.makeConnectRequest(url: url, token: token)
+        let harness = URLSessionHarnessStreamTransport(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.test")), token: token
+        ).makeConnectRequest()
+        let expected = #"{"enabled":["agy","deepseek"],"revision":\#(latest.revision),"selection":"deepseek"}"#
+        for request in [gateway, harness] {
+            XCTAssertEqual(request.value(forHTTPHeaderField: "X-Mimi-Session-Scope"), expected)
+        }
+
+        try await client.sendSessionScope(initial)
+        try await client.sendSessionScope(latest)
+        let requests = HarnessRPCStubURLProtocol.recordedRequests()
+        XCTAssertEqual(requests.count, 1)
+        let post = try XCTUnwrap(requests.first)
+        XCTAssertEqual(post.url?.path, "/api/client/session-scope")
+        XCTAssertEqual(post.httpMethod, "POST")
+        XCTAssertEqual(post.value(forHTTPHeaderField: "Authorization"), "Bearer \(token)")
+        XCTAssertEqual(post.httpBody, Data(expected.utf8))
+        for name in ["X-Mimi-Client-Instance", "X-Mimi-Client-Platform"] {
+            XCTAssertEqual(try XCTUnwrap(post.value(forHTTPHeaderField: name)), gateway.value(forHTTPHeaderField: name))
+        }
+    }
+
+    @MainActor
+    func testSessionScopeRetriesTransientErrorsOnlyForCurrentHost() async throws {
+        HarnessRPCStubURLProtocol.reset()
+        let session = HarnessTransportSession.make(protocolClasses: [HarnessRPCStubURLProtocol.self])
+        defer {
+            session.invalidateAndCancel()
+            HarnessRPCStubURLProtocol.reset()
+        }
+        let token = UUID().uuidString
+        let client = AgentAPIClient(endpoint: "http://127.0.0.1:8787", token: token, session: session)
+        let scope = try XCTUnwrap(MimiClientPresence.rememberScope(
+            token: token, enabled: ["codex"], selection: "codex"
+        ))
+        XCTAssertEqual(MimiClientPresence.rememberScope(token: token, enabled: ["codex"], selection: "codex"), scope)
+        HarnessRPCStubURLProtocol.responder = { _ in
+            if HarnessRPCStubURLProtocol.recordedRequests().count == 1 { return (503, Data()) }
+            return (200, Data(#"{"ok":true}"#.utf8))
+        }
+        await MimiClientPresence.synchronize(scope) { client }
+        let requests = HarnessRPCStubURLProtocol.recordedRequests()
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertEqual(requests.first?.httpBody, requests.last?.httpBody)
+
+        HarnessRPCStubURLProtocol.reset()
+        HarnessRPCStubURLProtocol.responder = { _ in (502, Data()) }
+        await MimiClientPresence.synchronize(scope) {
+            HarnessRPCStubURLProtocol.recordedRequests().isEmpty ? client : nil
+        }
+        XCTAssertEqual(HarnessRPCStubURLProtocol.recordedRequests().count, 1)
+        for status in [401, 403, 404] {
+            HarnessRPCStubURLProtocol.reset()
+            HarnessRPCStubURLProtocol.responder = { _ in (status, Data()) }
+            await MimiClientPresence.synchronize(scope) { client }
+            XCTAssertEqual(HarnessRPCStubURLProtocol.recordedRequests().count, 1)
+        }
+    }
+
+    func testSessionScopeIsolatedByHostAndRejectsDisabledSelection() throws {
+        let first = UUID().uuidString
+        let second = UUID().uuidString
+        let original = try XCTUnwrap(MimiClientPresence.rememberScope(
+            token: first, enabled: ["codex", "claude"], selection: "all"
+        ))
+        XCTAssertEqual(original.selection, "all")
+        XCTAssertNil(MimiClientPresence.snapshot(token: second)?.scope)
+        XCTAssertNil(MimiClientPresence.rememberScope(token: first, enabled: ["codex"], selection: "agy"))
+        XCTAssertNil(MimiClientPresence.rememberScope(token: first, enabled: [], selection: "all"))
+        let other = try XCTUnwrap(MimiClientPresence.rememberScope(
+            token: second, enabled: ["agy"], selection: "agy"
+        ))
+        XCTAssertEqual(MimiClientPresence.snapshot(token: first)?.scope, original)
+        XCTAssertEqual(MimiClientPresence.snapshot(token: second)?.scope, other)
+    }
+
+    func testWebSocketPresenceGroupsRuntimesAndReconnectsPerHost() throws {
+        let token = "pairing-token-fixture"
+        let gateway = try XCTUnwrap(URL(string: "ws://127.0.0.1:8787/api/app-server/ws?runtime=claude"))
+        let codex = URLSessionCodexAppServerTransport.makeConnectRequest(url: gateway, token: token)
+        let reconnect = URLSessionCodexAppServerTransport.makeConnectRequest(url: gateway, token: token)
+        let harness = URLSessionHarnessStreamTransport(
+            baseURL: try XCTUnwrap(URL(string: "https://relay.example.test")), token: token
+        ).makeConnectRequest()
+        let other = URLSessionCodexAppServerTransport.makeConnectRequest(url: gateway, token: "other-host")
+        let field = "X-Mimi-Client-Instance"
+        let platformField = "X-Mimi-Client-Platform"
+        let instance = try XCTUnwrap(codex.value(forHTTPHeaderField: field))
+        let platform = try XCTUnwrap(codex.value(forHTTPHeaderField: platformField))
+        XCTAssertNotNil(UUID(uuidString: instance))
+        XCTAssertTrue(["iphone", "ipad", "mac"].contains(platform))
+        XCTAssertEqual(reconnect.value(forHTTPHeaderField: field), instance)
+        XCTAssertEqual(harness.value(forHTTPHeaderField: field), instance)
+        XCTAssertEqual(harness.value(forHTTPHeaderField: platformField), platform)
+        XCTAssertNotEqual(try XCTUnwrap(other.value(forHTTPHeaderField: field)), instance)
+        XCTAssertEqual(codex.url, gateway)
+        XCTAssertEqual(codex.value(forHTTPHeaderField: "Authorization"), "Bearer \(token)")
+        XCTAssertEqual(
+            codex.value(forHTTPHeaderField: MimiProtocolContract.clientRevisionHeader),
+            String(MimiProtocolContract.currentRevision)
+        )
+    }
+
+    func testWebSocketPresenceOmitsHeadersOutsideAuthenticatedMimiChannels() throws {
+        for (address, token) in [
+            ("ws://127.0.0.1:8787/api/app-server/ws", ""),
+            ("ws://127.0.0.1:8787/api/harness/rpc", "fixture"),
+            ("ws://public.example.test/api/app-server/ws", "fixture"),
+            ("wss://user@public.example.test/api/app-server/ws", "fixture")
+        ] {
+            let request = URLSessionCodexAppServerTransport.makeConnectRequest(
+                url: try XCTUnwrap(URL(string: address)), token: token
+            )
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Mimi-Client-Instance"))
+            XCTAssertNil(request.value(forHTTPHeaderField: "X-Mimi-Client-Platform"))
+        }
+    }
+
     /// 流通道的握手请求同样只打原生路径，且不带 Cookie。
     func testStreamConnectRequestTargetsNativePathOnly() throws {
         let transport = URLSessionHarnessStreamTransport(
@@ -1142,6 +1280,277 @@ final class HarnessTransportTests: XCTestCase {
         XCTAssertEqual(openIDs, ["s1", "s2"])
         XCTAssertEqual(stream.sentFrames.count, 2)
         XCTAssertEqual(stream.connectCount, 1, "同一连接的多个订阅共用一条链路")
+    }
+
+    // MARK: - 21. 事件驱动取帧与续体生命周期（PR-2a）
+
+    /// 空缓冲挂起等待时，到达帧按 FIFO 顺序唤醒等待者，且唤醒后无遗留续体。
+    func testNextFrameWakesParkedWaiterInFIFOOrder() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = HarnessSessionRuntime(
+            configuration: makeConfiguration(),
+            transports: HarnessSessionRuntime.TransportPair(rpc: FakeHarnessRPCTransport(), stream: stream)
+        )
+        let generation = try await runtime.connect()
+        try await runtime.openStream(
+            streamID: "s1",
+            endpoint: HarnessWireEndpoint.events,
+            expectedGeneration: generation
+        )
+
+        let waitTask = Task {
+            try await runtime.nextFrame(streamID: "s1", expectedGeneration: generation)
+        }
+        let parked = await waitUntil { await runtime.pendingWaiterCount(streamID: "s1") == 1 }
+        XCTAssertTrue(parked, "空缓冲时 nextFrame 应挂起等待而非轮询")
+
+        stream.push(itemFrame(streamID: "s1", seq: 1))
+        stream.push(itemFrame(streamID: "s1", seq: 2))
+        stream.push(itemFrame(streamID: "s1", seq: 3))
+
+        let first = try await waitTask.value
+        guard case .frame(let firstFrame) = first else {
+            return XCTFail("首帧应按到达唤醒，实际 \(first)")
+        }
+        XCTAssertEqual(firstFrame.value?["seq"]?.intValue, 1)
+
+        var sequences = [1]
+        for _ in 0..<2 {
+            let delivery = try await runtime.nextFrame(streamID: "s1", expectedGeneration: generation)
+            guard case .frame(let frame) = delivery else {
+                return XCTFail("后续帧应按 FIFO 顺序交付，实际 \(delivery)")
+            }
+            sequences.append(frame.value?["seq"]?.intValue ?? -1)
+        }
+        XCTAssertEqual(sequences, [1, 2, 3])
+        let remainingWaiters = await runtime.totalPendingWaiterCount()
+        XCTAssertEqual(remainingWaiters, 0)
+        await runtime.shutdown()
+    }
+
+    /// 慢消费者导致缓冲溢出时，事件驱动接口必须返回 continuityLost 而非跳过缺口继续拼接。
+    func testNextFrameReportsContinuityLostOnSlowConsumerOverflow() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = HarnessSessionRuntime(
+            configuration: makeConfiguration(bufferCapacity: 2),
+            transports: HarnessSessionRuntime.TransportPair(rpc: FakeHarnessRPCTransport(), stream: stream)
+        )
+        let generation = try await runtime.connect()
+        try await runtime.openStream(
+            streamID: "s1",
+            endpoint: HarnessWireEndpoint.events,
+            expectedGeneration: generation
+        )
+
+        for seq in 0..<5 {
+            stream.push(itemFrame(streamID: "s1", seq: seq))
+        }
+        let overflowed = await waitUntil { await runtime.droppedFrameCount(streamID: "s1") == 3 }
+        XCTAssertTrue(overflowed)
+
+        let delivery = try await runtime.nextFrame(streamID: "s1", expectedGeneration: generation)
+        guard case .continuityLost(let dropped) = delivery else {
+            return XCTFail("溢出后必须返回 continuityLost，实际 \(delivery)")
+        }
+        XCTAssertEqual(dropped, 3)
+        await runtime.shutdown()
+    }
+
+    /// 退订必须唤醒挂起的等待者返回 closed，且不泄漏续体。
+    func testNextFrameWakesWithClosedOnCancelStream() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = HarnessSessionRuntime(
+            configuration: makeConfiguration(),
+            transports: HarnessSessionRuntime.TransportPair(rpc: FakeHarnessRPCTransport(), stream: stream)
+        )
+        let generation = try await runtime.connect()
+        try await runtime.openStream(
+            streamID: "s1",
+            endpoint: HarnessWireEndpoint.events,
+            expectedGeneration: generation
+        )
+
+        let waitTask = Task {
+            try await runtime.nextFrame(streamID: "s1", expectedGeneration: generation)
+        }
+        let parked = await waitUntil { await runtime.pendingWaiterCount(streamID: "s1") == 1 }
+        XCTAssertTrue(parked)
+
+        await runtime.cancelStream(streamID: "s1")
+        let delivery = try await waitTask.value
+        guard case .closed = delivery else {
+            return XCTFail("退订后等待者必须收到 closed，实际 \(delivery)")
+        }
+        let remainingWaiters = await runtime.totalPendingWaiterCount()
+        XCTAssertEqual(remainingWaiters, 0)
+        await runtime.shutdown()
+    }
+
+    /// 切 host / teardown 必须唤醒旧代次等待者，且旧代次不能偷读新代次同名 streamID 的帧。
+    func testNextFrameWakesWithClosedOnHostSwitchAndRejectsStaleGeneration() async throws {
+        let oldStream = FakeHarnessStreamTransport()
+        let newStream = FakeHarnessStreamTransport()
+        let runtime = HarnessSessionRuntime(
+            configuration: makeConfiguration(endpoint: "http://127.0.0.1:8787"),
+            transports: HarnessSessionRuntime.TransportPair(rpc: FakeHarnessRPCTransport(), stream: oldStream)
+        )
+        let oldGeneration = try await runtime.connect()
+        try await runtime.openStream(
+            streamID: "s1",
+            endpoint: HarnessWireEndpoint.events,
+            expectedGeneration: oldGeneration
+        )
+
+        let oldWaitTask = Task {
+            try await runtime.nextFrame(streamID: "s1", expectedGeneration: oldGeneration)
+        }
+        let parked = await waitUntil { await runtime.pendingWaiterCount(streamID: "s1") == 1 }
+        XCTAssertTrue(parked)
+
+        await runtime.switchHost(
+            to: makeConfiguration(endpoint: "http://127.0.0.1:9999"),
+            transports: HarnessSessionRuntime.TransportPair(rpc: FakeHarnessRPCTransport(), stream: newStream)
+        )
+        let oldDelivery = try await oldWaitTask.value
+        guard case .closed = oldDelivery else {
+            return XCTFail("切 host 后旧代次等待者必须收到 closed，实际 \(oldDelivery)")
+        }
+
+        let newGeneration = try await runtime.connect()
+        try await runtime.openStream(
+            streamID: "s1",
+            endpoint: HarnessWireEndpoint.events,
+            expectedGeneration: newGeneration
+        )
+        newStream.push(itemFrame(streamID: "s1", seq: 42))
+        let buffered = await waitUntil { await runtime.bufferedFrameCount(streamID: "s1") == 1 }
+        XCTAssertTrue(buffered)
+
+        // 用旧 generation 尝试读取同名 streamID 必须被租约拦下。
+        let staleRead = try await runtime.nextFrame(streamID: "s1", expectedGeneration: oldGeneration)
+        guard case .closed = staleRead else {
+            return XCTFail("旧 generation 不得读走新代次订阅的帧，实际 \(staleRead)")
+        }
+        let freshRead = try await runtime.nextFrame(streamID: "s1", expectedGeneration: newGeneration)
+        guard case .frame(let freshFrame) = freshRead else {
+            return XCTFail("新 generation 必须仍能读到自己的帧，实际 \(freshRead)")
+        }
+        XCTAssertEqual(freshFrame.value?["seq"]?.intValue, 42)
+        await runtime.shutdown()
+    }
+
+    /// 调用方任务取消必须立刻抛出 CancellationError 并清掉挂起续体。
+    func testNextFrameCancellationThrowsAndCleansUpWaiter() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = HarnessSessionRuntime(
+            configuration: makeConfiguration(),
+            transports: HarnessSessionRuntime.TransportPair(rpc: FakeHarnessRPCTransport(), stream: stream)
+        )
+        let generation = try await runtime.connect()
+        try await runtime.openStream(
+            streamID: "s1",
+            endpoint: HarnessWireEndpoint.events,
+            expectedGeneration: generation
+        )
+
+        let waitTask = Task {
+            try await runtime.nextFrame(streamID: "s1", expectedGeneration: generation)
+        }
+        let parked = await waitUntil { await runtime.pendingWaiterCount(streamID: "s1") == 1 }
+        XCTAssertTrue(parked)
+
+        waitTask.cancel()
+        do {
+            _ = try await waitTask.value
+            XCTFail("取消后的 nextFrame 必须抛出 CancellationError")
+        } catch is CancellationError {
+            // 预期路径
+        }
+        let drained = await waitUntil { await runtime.totalPendingWaiterCount() == 0 }
+        XCTAssertTrue(drained, "取消后不得残留挂起续体")
+        await runtime.shutdown()
+    }
+
+    /// carrier end 必须先交付给挂起等待者，随后退役订阅并在后续读取返回 closed。
+    func testNextFrameDeliversCarrierEndThenRetiresSubscription() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = HarnessSessionRuntime(
+            configuration: makeConfiguration(),
+            transports: HarnessSessionRuntime.TransportPair(rpc: FakeHarnessRPCTransport(), stream: stream)
+        )
+        let generation = try await runtime.connect()
+        try await runtime.openStream(
+            streamID: "s1",
+            endpoint: HarnessWireEndpoint.events,
+            expectedGeneration: generation
+        )
+
+        let waitTask = Task {
+            try await runtime.nextFrame(streamID: "s1", expectedGeneration: generation)
+        }
+        let parked = await waitUntil { await runtime.pendingWaiterCount(streamID: "s1") == 1 }
+        XCTAssertTrue(parked)
+
+        stream.push(HarnessCarrierFrame(
+            type: HarnessWireCarrier.end,
+            streamId: "s1",
+            value: nil,
+            error: nil
+        ))
+        let terminal = try await waitTask.value
+        guard case .frame(let endFrame) = terminal else {
+            return XCTFail("carrier end 必须先交付给等待者，实际 \(terminal)")
+        }
+        XCTAssertEqual(endFrame.type, HarnessWireCarrier.end)
+
+        let afterEnd = try await runtime.nextFrame(streamID: "s1", expectedGeneration: generation)
+        guard case .closed = afterEnd else {
+            return XCTFail("end 交付后订阅应已退役，实际 \(afterEnd)")
+        }
+        let remainingWaiters = await runtime.totalPendingWaiterCount()
+        XCTAssertEqual(remainingWaiters, 0)
+        await runtime.shutdown()
+    }
+
+    /// 批量事件驱动取帧：已到达的突发帧单次按 FIFO 排空，空时挂起等待新帧唤醒。
+    func testNextFrameBatchDrainsBufferedBurstInOrderAndWakesWhenEmpty() async throws {
+        let stream = FakeHarnessStreamTransport()
+        let runtime = HarnessSessionRuntime(
+            configuration: makeConfiguration(),
+            transports: HarnessSessionRuntime.TransportPair(rpc: FakeHarnessRPCTransport(), stream: stream)
+        )
+        let generation = try await runtime.connect()
+        try await runtime.openStream(
+            streamID: "s1",
+            endpoint: HarnessWireEndpoint.sessionFollow,
+            expectedGeneration: generation
+        )
+
+        for seq in 1...4 {
+            stream.push(itemFrame(streamID: "s1", seq: seq))
+        }
+        let buffered = await waitUntil { await runtime.bufferedFrameCount(streamID: "s1") == 4 }
+        XCTAssertTrue(buffered)
+
+        let batch = try await runtime.nextFrameBatch(streamID: "s1", expectedGeneration: generation)
+        guard case .frames(let frames) = batch else {
+            return XCTFail("应一次排空突发帧，实际 \(batch)")
+        }
+        XCTAssertEqual(frames.compactMap { $0.value?["seq"]?.intValue }, [1, 2, 3, 4])
+
+        let waitTask = Task {
+            try await runtime.nextFrameBatch(streamID: "s1", expectedGeneration: generation)
+        }
+        let parked = await waitUntil { await runtime.pendingWaiterCount(streamID: "s1") == 1 }
+        XCTAssertTrue(parked)
+
+        stream.push(itemFrame(streamID: "s1", seq: 5))
+        let woke = try await waitTask.value
+        guard case .frames(let wokeFrames) = woke else {
+            return XCTFail("空缓冲等待批量取帧应在新帧到达时唤醒，实际 \(woke)")
+        }
+        XCTAssertEqual(wokeFrames.compactMap { $0.value?["seq"]?.intValue }, [5])
+        await runtime.shutdown()
     }
 
     // MARK: - 工具

@@ -89,8 +89,17 @@ extension HostStore {
                             creditBalance: nil
                         )
                     ),
+                    AgentRuntimeStatus(id: "agy", title: "Antigravity", enabled: true, state: .available,
+                                       authMode: nil, planType: nil, reason: nil, rateLimits: nil),
+                    AgentRuntimeStatus(id: "deepseek", title: "DeepSeek", enabled: true, state: .connected,
+                                       authMode: nil, planType: nil, reason: nil, rateLimits: nil),
                 ]
-            )
+            ),
+            moduleStatus: AgentModuleStatus(
+                codexEnabled: true, claudeEnabled: true, agyEnabled: true, tailscaleEnabled: true,
+                lanEnabled: true, tailscaleAvailable: false, lanAvailable: true
+            ),
+            moduleStatusState: .available
         )
         let previewExpiresAt = ISO8601DateFormatter().string(from: Date().addingTimeInterval(5 * 60))
         let agent = AgentCommandClient(
@@ -100,6 +109,9 @@ extension HostStore {
             readiness: { status },
             statusAt: { _ in status },
             doctor: { _ in DoctorFixResults(fixes: [], results: doctor) },
+            codexRuntimeVersions: {
+                CodexRuntimeVersions(installedVersion: "0.146", runningVersion: "0.146", updateAvailable: false)
+            },
             configureClaude: { preference, restoreEnabled in
                 let enabled = restoreEnabled ?? (preference != .disabled)
                 return ClaudeConfigurationResult(
@@ -131,6 +143,10 @@ extension HostStore {
                     expiresAt: previewExpiresAt,
                     warnings: network == .localNetwork ? ["局域网配对仅适用于与这台 Mac 位于同一局域网的设备"] : []
                 )
+            },
+            tailcatStatus: {
+                TailcatStatus(enabled: true, running: true, version: nil, derpMapURL: nil,
+                              pairedDeviceCount: 3, error: nil)
             },
             version: { status.version },
             diagnosticsStatus: {
@@ -187,6 +203,7 @@ extension HostStore {
                 exportLines: { [#"{"stage":"request","outcome":"failed","operation":"status"}"#] }
             )
         )
+        store.workspace.prepareDemo()
         store.lifecycle = lifecycle
         if lifecycle != .notConfigured {
             store.status = status

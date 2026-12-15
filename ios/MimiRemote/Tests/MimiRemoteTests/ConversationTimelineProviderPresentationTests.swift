@@ -2,40 +2,54 @@ import XCTest
 @testable import MimiRemote
 
 final class ConversationTimelineProviderPresentationTests: XCTestCase {
-    func testActiveTurnExpandsBothProvidersUntilSessionFinishes() throws {
+    func testActiveTurnCollapsesProcessByDefaultUntilManuallyExpanded() throws {
         var read = makeActivity(id: "read", turnID: "turn", category: .runCommand, title: "读取")
         read.turnLifecycle = .inProgress
+        var commentary = makeMessage(id: "commentary", turnID: "turn", role: .assistant, kind: .commentary, content: "正在核对配置")
+        commentary.turnLifecycle = .inProgress
         var final = makeMessage(id: "final", turnID: "turn", role: .assistant, kind: .message, content: "完成说明")
         final.turnLifecycle = .inProgress
         for provider in [ConversationTimelineProvider.codex, .claude] {
             let cache = ConversationTimelineItemCache()
-            let running = cache.snapshot(from: [read, final], provider: provider, activeTurn: .init(id: "turn"))
+            let running = cache.snapshot(from: [read, commentary, final], provider: provider, activeTurn: .init(id: "turn"))
             XCTAssertEqual(running.rows.count, 3)
-            XCTAssertTrue(try group(in: running.rows[0]).isExpanded, "final 已确认也要等本轮结束")
-            XCTAssertEqual(try activity(in: running.rows[1]).id, read.id)
-            // 会话状态可以先于消息 lifecycle 更新；没有新消息也必须重建投影。
-            let finished = cache.snapshot(from: [read, final], provider: provider)
-            XCTAssertEqual(finished.rows.count, 2)
-            XCTAssertFalse(try group(in: finished.rows[0]).isExpanded)
-            XCTAssertEqual(try message(in: finished.rows[1]).id, final.id)
+            XCTAssertFalse(try group(in: running.rows[0]).isExpanded, "进行中轮次的过程步骤一律默认收起")
+            XCTAssertEqual(try message(in: running.rows[1]).id, commentary.id, "阶段性文字汇报保持直接展示")
+            XCTAssertEqual(try message(in: running.rows[2]).id, final.id)
+
+            // 用户手动展开后，即使收到新流式步骤或本轮结束也不重置展开态。
+            let expanded = cache.snapshot(
+                from: [read, commentary, final],
+                provider: provider,
+                expandedProcessMessageIDs: [read.id],
+                activeTurn: .init(id: "turn")
+            )
+            XCTAssertTrue(try group(in: expanded.rows[0]).isExpanded)
+            XCTAssertEqual(try activity(in: expanded.rows[1]).id, read.id)
+            let finished = cache.snapshot(
+                from: [read, commentary, final],
+                provider: provider,
+                expandedProcessMessageIDs: [read.id]
+            )
+            XCTAssertTrue(try group(in: finished.rows[0]).isExpanded)
             XCTAssertTrue(finished.changes.contains(.live))
-            XCTAssertTrue(finished.changes.contains(.historyReplacement))
-            XCTAssertFalse(finished.changes.contains(.presentation), "自动收起不能打断贴底跟随")
         }
     }
 
-    func testExplicitCompletionCollapsesBeforeSessionStatusCatchesUp() throws {
+    func testExplicitCompletionKeepsProcessCollapsedAndUpdatesLifecycle() throws {
         var process = makeActivity(id: "read", turnID: "turn", category: .toolCall, title: "读取")
         process.turnLifecycle = .inProgress
         let cache = ConversationTimelineItemCache()
-        _ = cache.snapshot(from: [process], activeTurn: .init(id: "turn"))
+        let running = cache.snapshot(from: [process], activeTurn: .init(id: "turn"))
+        XCTAssertFalse(try group(in: running.rows[0]).isExpanded)
+        XCTAssertEqual(try group(in: running.rows[0]).lifecycle, .inProgress)
         process.turnLifecycle = .completed
         let finished = cache.snapshot(from: [process], activeTurn: .init(id: "turn"))
         XCTAssertFalse(try group(in: finished.rows[0]).isExpanded)
-        XCTAssertTrue(finished.changes.contains(.historyReplacement))
+        XCTAssertEqual(try group(in: finished.rows[0]).lifecycle, .completed)
     }
 
-    func testAutomaticExpansionOnlyTouchesLatestUserTurn() throws {
+    func testActiveTurnCollapsesBothOldAndCurrentUserTurnByDefault() throws {
         var old = makeActivity(id: "old", turnID: "old", category: .toolCall, title: "旧过程")
         old.turnLifecycle = .inProgress
         var user = makeMessage(id: "user", turnID: "new", role: .user, kind: .message, content: "继续")
@@ -44,40 +58,61 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
         current.turnLifecycle = .inProgress
         let rows = ConversationTimelineItemBuilder.items(from: [old, user, current], activeTurn: .init(id: "new"))
         XCTAssertFalse(try group(in: rows[0]).isExpanded)
-        XCTAssertTrue(try group(in: rows[2]).isExpanded)
-        let nextTurn = ConversationTimelineItemBuilder.items(from: [old, user, current], activeTurn: .init(id: "next"))
-        XCTAssertFalse(try group(in: nextTurn[2]).isExpanded)
+        XCTAssertFalse(try group(in: rows[2]).isExpanded)
+        let manual = ConversationTimelineItemBuilder.items(
+            from: [old, user, current],
+            expandedProcessMessageIDs: [current.id],
+            activeTurn: .init(id: "new")
+        )
+        XCTAssertFalse(try group(in: manual[0]).isExpanded)
+        XCTAssertTrue(try group(in: manual[2]).isExpanded)
         let sending = ConversationTimelineItemBuilder.items(from: [old, user], activeTurn: .init(id: nil))
         XCTAssertFalse(try group(in: sending[0]).isExpanded)
     }
 
-    func testManualCollapseSurvivesLiveUpdatesAndDetailedMode() throws {
+    func testManualExpansionSurvivesLiveUpdatesAndDetailedMode() throws {
         var first = makeActivity(id: "first", turnID: "turn", category: .thinking, title: "思考")
         first.turnLifecycle = .inProgress
         var next = makeActivity(id: "next", turnID: "turn", category: .toolCall, title: "读取")
         next.turnLifecycle = .inProgress
         let cache = ConversationTimelineItemCache()
-        _ = cache.snapshot(from: [first], activeTurn: .init(id: "turn"))
-        let collapsed = cache.snapshot(from: [first], collapsedProcessMessageIDs: [first.id], activeTurn: .init(id: "turn"))
-        XCTAssertFalse(try group(in: collapsed.rows[0]).isExpanded)
-        XCTAssertTrue(collapsed.changes.contains(.presentation))
-        let detailed = cache.snapshot(from: [first, next], showsDetailedTranscript: true,
-                                      collapsedProcessMessageIDs: [first.id], activeTurn: .init(id: "turn"))
+        let initial = cache.snapshot(from: [first], activeTurn: .init(id: "turn"))
+        XCTAssertFalse(try group(in: initial.rows[0]).isExpanded)
+        let manuallyOpened = cache.snapshot(
+            from: [first],
+            expandedProcessMessageIDs: [first.id],
+            activeTurn: .init(id: "turn")
+        )
+        XCTAssertTrue(try group(in: manuallyOpened.rows[0]).isExpanded)
+        XCTAssertTrue(manuallyOpened.changes.contains(.presentation))
+        // 流式追加新过程步骤后，手动展开态不被重置。
+        let streamed = cache.snapshot(
+            from: [first, next],
+            expandedProcessMessageIDs: [first.id],
+            activeTurn: .init(id: "turn")
+        )
+        XCTAssertTrue(try group(in: streamed.rows[0]).isExpanded)
+        XCTAssertEqual(streamed.rows.count, 3)
+        let detailed = cache.snapshot(
+            from: [first, next],
+            showsDetailedTranscript: true,
+            activeTurn: .init(id: "turn")
+        )
         XCTAssertTrue(try group(in: detailed.rows[0]).isExpanded)
-        let restored = cache.snapshot(from: [first, next], collapsedProcessMessageIDs: [first.id], activeTurn: .init(id: "turn"))
+        let restored = cache.snapshot(from: [first, next], activeTurn: .init(id: "turn"))
         XCTAssertFalse(try group(in: restored.rows[0]).isExpanded)
         let manuallyReopened = cache.snapshot(from: [first, next], expandedProcessMessageIDs: [first.id])
-        XCTAssertTrue(try group(in: manuallyReopened.rows[0]).isExpanded, "手动重开后完成仍保持展开")
+        XCTAssertTrue(try group(in: manuallyReopened.rows[0]).isExpanded, "手动展开后完成仍保持展开")
     }
 
-    func testWaitingInteractionsAndErrorsRemainVisibleAcrossAutomaticCollapse() throws {
+    func testWaitingInteractionsAndErrorsRemainVisibleWhileProcessStaysCollapsed() throws {
         var process = makeActivity(id: "read", turnID: "turn", category: .toolCall, title: "读取")
         process.turnLifecycle = .inProgress
         for kind in [MessageKind.approval, .userInput, .error] {
             var prompt = makeMessage(id: "prompt", turnID: "turn", role: .system, kind: kind, content: "需要你处理")
             prompt.turnLifecycle = nil
             let active = ConversationTimelineItemBuilder.items(from: [process, prompt], activeTurn: .init(id: "turn"))
-            XCTAssertTrue(try group(in: active[0]).isExpanded)
+            XCTAssertFalse(try group(in: active[0]).isExpanded)
             XCTAssertEqual(try message(in: XCTUnwrap(active.last)).id, prompt.id)
             let finished = ConversationTimelineItemBuilder.items(from: [process, prompt])
             XCTAssertEqual(try message(in: XCTUnwrap(finished.last)).id, prompt.id)
@@ -90,7 +125,7 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
         }
     }
 
-    func testLegacyActiveProcessStaysOpenWhileFinalTextArrives() throws {
+    func testLegacyActiveProcessStaysCollapsedByDefaultWhileFinalTextArrives() throws {
         var process = makeActivity(id: "legacy", turnID: "", category: .toolCall, title: "读取")
         process.turnID = nil
         process.turnLifecycle = nil
@@ -98,12 +133,13 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
         final.turnID = nil
         final.turnLifecycle = nil
         let active = ConversationTimelineItemBuilder.items(from: [process, final], activeTurn: .init(id: nil))
-        XCTAssertTrue(try group(in: active[0]).isExpanded)
+        XCTAssertFalse(try group(in: active[0]).isExpanded)
+        XCTAssertEqual(try message(in: active[1]).id, final.id)
         let finished = ConversationTimelineItemBuilder.items(from: [process, final])
         XCTAssertFalse(try group(in: finished[0]).isExpanded)
     }
 
-    func testKnownActiveTurnExpandsMissingMessageTurnIDAndRespectsCompletion() throws {
+    func testKnownActiveTurnKeepsMissingMessageTurnIDCollapsedUnlessManuallyExpanded() throws {
         var old = makeActivity(id: "old", turnID: "", category: .toolCall, title: "旧过程")
         old.turnID = nil
         old.turnLifecycle = nil
@@ -118,33 +154,38 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
             let cache = ConversationTimelineItemCache()
             let messages = [old, user, process, final]
             let active = cache.snapshot(from: messages, provider: provider, activeTurn: .init(id: "turn"))
-            XCTAssertFalse(try group(in: active.rows[0]).isExpanded, "历史过程不能借用当前轮次展开")
-            XCTAssertTrue(try group(in: active.rows[2]).isExpanded, "会话有 ID、过程无 ID 也要自动展开")
+            XCTAssertFalse(try group(in: active.rows[0]).isExpanded)
+            XCTAssertFalse(try group(in: active.rows[2]).isExpanded)
+            XCTAssertEqual(try message(in: active.rows[3]).id, final.id)
             let manual = cache.snapshot(from: messages, provider: provider,
-                                        collapsedProcessMessageIDs: [process.id], activeTurn: .init(id: "turn"))
-            XCTAssertFalse(try group(in: manual.rows[2]).isExpanded)
+                                        expandedProcessMessageIDs: [process.id], activeTurn: .init(id: "turn"))
+            XCTAssertTrue(try group(in: manual.rows[2]).isExpanded)
             let finished = cache.snapshot(from: messages, provider: provider)
             XCTAssertFalse(try group(in: finished.rows[2]).isExpanded)
-            var completedFinal = final
-            completedFinal.turnLifecycle = .completed
-            let completed = cache.snapshot(from: [old, user, process, completedFinal], provider: provider,
-                                           activeTurn: .init(id: "turn"))
-            XCTAssertFalse(try group(in: completed.rows[2]).isExpanded, "完成消息先到时不能等待会话状态更新")
         }
     }
 
-    func testAutomaticCompletionWaitsForScrollInteractionAndPreservesManualState() throws {
+    func testScrollInteractionFreezesUpdatesAndPreservesManualExpansion() throws {
         var process = makeActivity(id: "read", turnID: "turn", category: .toolCall, title: "读取")
         process.turnLifecycle = .inProgress
         let cache = ConversationTimelineItemCache()
-        let running = cache.snapshot(from: [process], activeTurn: .init(id: "turn"))
-        let frozen = cache.snapshot(from: [process], activeTurn: .init(id: "turn"), suspendingUpdates: true)
+        let running = cache.snapshot(
+            from: [process],
+            expandedProcessMessageIDs: [process.id],
+            activeTurn: .init(id: "turn")
+        )
+        let frozen = cache.snapshot(
+            from: [process],
+            expandedProcessMessageIDs: [process.id],
+            activeTurn: .init(id: "turn"),
+            suspendingUpdates: true
+        )
         XCTAssertEqual(frozen.revision, running.revision)
         XCTAssertTrue(try group(in: frozen.rows[0]).isExpanded)
         let finishing = cache.snapshot(from: [process], suspendingUpdates: true)
         XCTAssertEqual(finishing.revision, running.revision)
         XCTAssertEqual(finishing.rowIDs, running.rowIDs)
-        XCTAssertTrue(try group(in: finishing.rows[0]).isExpanded, "滚动期间不能因 turn 结束删除过程子行")
+        XCTAssertTrue(try group(in: finishing.rows[0]).isExpanded, "滚动期间不能突然删除过程子行")
         let finished = cache.snapshot(from: [process])
         XCTAssertFalse(try group(in: finished.rows[0]).isExpanded)
         let pinned = cache.snapshot(from: [process], expandedProcessMessageIDs: [process.id], activeTurn: .init(id: "turn"))
@@ -210,11 +251,10 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
         let activeTurn = ConversationTimelineActiveTurn(id: "turn")
         let cache = ConversationTimelineItemCache()
         let initial = cache.snapshot(from: [user, process], activeTurn: activeTurn)
-        XCTAssertTrue(try group(in: initial.rows[1]).isExpanded)
+        XCTAssertFalse(try group(in: initial.rows[1]).isExpanded)
 
         let guided = cache.snapshot(from: [user, process, steer], activeTurn: activeTurn)
         XCTAssertFalse(try group(in: guided.rows[1]).isExpanded)
-        XCTAssertTrue(guided.changes.contains(.historyReplacement))
         XCTAssertEqual(guided.rows, ConversationTimelineItemBuilder.items(from: [user, process, steer], activeTurn: activeTurn))
 
         _ = cache.snapshot(from: [user, process, steer, reply], activeTurn: activeTurn)
@@ -225,7 +265,7 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
         XCTAssertEqual(failed.rows, ConversationTimelineItemBuilder.items(from: messages, activeTurn: activeTurn))
     }
 
-    func testScrollingPublishesCompletionWhileDeferringConcurrentHistoryStructure() throws {
+    func testScrollingDefersConcurrentHistoryStructureAndExpansionChange() throws {
         let scope = ScopedSessionID(profileID: "profile", sessionID: "session")
         var user = makeMessage(id: "user", turnID: "current", role: .user, kind: .message, content: "继续")
         user.turnLifecycle = nil
@@ -237,6 +277,7 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
         let cache = ConversationTimelineItemCache()
         let initial = cache.snapshot(
             from: .init(scope: scope, messages: [user, process], versions: initialVersions),
+            expandedProcessMessageIDs: [process.id],
             activeTurn: .init(id: "current")
         )
         XCTAssertTrue(try group(in: initial.rows[1]).isExpanded)
@@ -265,19 +306,20 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
         XCTAssertTrue(afterScroll.changes.contains(.historyEnrichment))
     }
 
-    func testDefaultProvidersCollapseProcessAndKeepFinalAndFileEntry() throws {
+    func testDefaultProvidersCollapseProcessAndKeepCommentaryFinalAndFileEntry() throws {
         let narrative = makeMessage(id: "progress", turnID: "turn", role: .assistant, kind: .commentary, content: "检查中")
         let read = makeActivity(id: "read", turnID: "turn", category: .runCommand, title: "读取", commandKind: .exploration)
         let edit = makeActivity(id: "edit", turnID: "turn", category: .editFile, title: "修改", content: "full patch")
         let final = makeMessage(id: "final", turnID: "turn", role: .assistant, kind: .message, content: "完成")
         for provider in [ConversationTimelineProvider.codex, .claude] {
             let rows = ConversationTimelineItemBuilder.items(from: [narrative, read, edit, final], provider: provider)
-            XCTAssertEqual(rows.count, 3)
-            let process = try group(in: rows[0])
-            XCTAssertEqual(process.messages.map(\.id), [narrative.id, read.id, edit.id])
+            XCTAssertEqual(rows.count, 4)
+            XCTAssertEqual(try message(in: rows[0]).id, narrative.id, "阶段性文字汇报直接留在主时间线")
+            let process = try group(in: rows[1])
+            XCTAssertEqual(process.messages.map(\.id), [read.id, edit.id])
             XCTAssertFalse(process.isExpanded)
-            XCTAssertEqual(try message(in: rows[1]).id, final.id)
-            guard case .fileChanges(let files) = rows[2] else { return XCTFail("需要单一文件结果入口") }
+            XCTAssertEqual(try message(in: rows[2]).id, final.id)
+            guard case .fileChanges(let files) = rows[3] else { return XCTFail("需要单一文件结果入口") }
             XCTAssertEqual(files.messageIDs, [edit.id])
             XCTAssertEqual(files.firstActivityID, ConversationTimelineItem.activityID(for: edit))
         }
@@ -295,7 +337,8 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
         for provider in [ConversationTimelineProvider.codex, .claude] {
             let cache = ConversationTimelineItemCache()
             let live = cache.snapshot(from: [read, plan], provider: provider, activeTurn: .init(id: "turn"))
-            XCTAssertEqual(try message(in: live.rows[2]).content, body)
+            XCTAssertFalse(try group(in: live.rows[0]).isExpanded)
+            XCTAssertEqual(try message(in: live.rows[1]).content, body)
 
             var completedRead = read
             completedRead.turnLifecycle = .completed
@@ -320,19 +363,28 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
         XCTAssertEqual(try group(in: rows[0]).messages.map(\.id), [read.id, checklist.id])
     }
 
-    func testExpandedProcessKeepsNarrativeOrderWithoutAnotherBatchLevel() throws {
+    func testCommentaryRemainsVisibleBetweenCollapsedAndExpandedProcessGroups() throws {
         let first = makeActivity(id: "read", turnID: "turn", category: .runCommand, title: "读取", commandKind: .exploration)
         let progress = makeMessage(id: "progress", turnID: "turn", role: .assistant, kind: .commentary, content: "继续")
         let second = makeActivity(id: "search", turnID: "turn", category: .runCommand, title: "搜索", commandKind: .exploration)
         for provider in [ConversationTimelineProvider.codex, .claude] {
-            let rows = ConversationTimelineItemBuilder.items(from: [first, progress, second], provider: provider,
-                                                            expandedProcessMessageIDs: [first.id])
-            XCTAssertEqual(rows.count, 4)
-            XCTAssertTrue(try group(in: rows[0]).isExpanded)
-            XCTAssertEqual(try activity(in: rows[1]).id, first.id)
-            guard case .processMessage(let visibleProgress) = rows[2] else { return XCTFail("说明保持原始位置") }
-            XCTAssertEqual(visibleProgress.id, progress.id)
-            XCTAssertEqual(try activity(in: rows[3]).id, second.id)
+            let collapsed = ConversationTimelineItemBuilder.items(from: [first, progress, second], provider: provider)
+            XCTAssertEqual(collapsed.count, 3)
+            XCTAssertFalse(try group(in: collapsed[0]).isExpanded)
+            XCTAssertEqual(try message(in: collapsed[1]).id, progress.id)
+            XCTAssertFalse(try group(in: collapsed[2]).isExpanded)
+
+            let expanded = ConversationTimelineItemBuilder.items(
+                from: [first, progress, second],
+                provider: provider,
+                expandedProcessMessageIDs: [first.id, second.id]
+            )
+            XCTAssertEqual(expanded.count, 5)
+            XCTAssertTrue(try group(in: expanded[0]).isExpanded)
+            XCTAssertEqual(try activity(in: expanded[1]).id, first.id)
+            XCTAssertEqual(try message(in: expanded[2]).id, progress.id)
+            XCTAssertTrue(try group(in: expanded[3]).isExpanded)
+            XCTAssertEqual(try activity(in: expanded[4]).id, second.id)
         }
     }
 
@@ -505,14 +557,17 @@ final class ConversationTimelineProviderPresentationTests: XCTestCase {
         let answer = makeMessage(id: "answer", turnID: "", role: .assistant, kind: .message, content: "你好")
         XCTAssertEqual(ConversationTimelineItemBuilder.items(from: [answer]).count, 1)
         var progress = makeMessage(id: "progress", turnID: "", role: .assistant, kind: .commentary, content: "检查")
+        var thought = makeActivity(id: "thought", turnID: "", category: .thinking, title: "思考")
         var command = makeActivity(id: "cmd", turnID: "", category: .runCommand, title: "命令")
         progress.turnID = nil
+        thought.turnID = nil
         command.turnID = nil
         let user = makeMessage(id: "user", turnID: "", role: .user, kind: .message, content: "另一个问题")
-        let rows = ConversationTimelineItemBuilder.items(from: [progress, command, answer, user, progress])
-        XCTAssertEqual(rows.count, 4)
-        XCTAssertEqual(try group(in: rows[0]).messages.count, 2)
-        XCTAssertEqual(try group(in: rows[3]).messages.count, 1)
+        let rows = ConversationTimelineItemBuilder.items(from: [progress, thought, command, answer, user, thought])
+        XCTAssertEqual(rows.count, 5)
+        XCTAssertEqual(try message(in: rows[0]).id, progress.id)
+        XCTAssertEqual(try group(in: rows[1]).messages.count, 2)
+        XCTAssertEqual(try group(in: rows[4]).messages.count, 1)
     }
 
     func testFileEntrySurvivesMissingFinalAndTargetsOnlyThisTurn() throws {

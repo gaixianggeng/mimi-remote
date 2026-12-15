@@ -40,10 +40,20 @@ func TestPreflightFileCredentialMetadata(t *testing.T) {
 		{"other mode", "apikey", valid, false}, {"absent", "", "", false},
 	} {
 		t.Run("codex/"+tc.name, func(t *testing.T) {
-			if currentCodexFileAccount(codex(tc.mode, tc.token), now) != tc.ok {
+			if (codexFileAccount(codex(tc.mode, tc.token), now) == "connected") != tc.ok {
 				t.Error("unexpected file evidence")
 			}
 		})
+	}
+	for _, tc := range []struct{ document, want string }{
+		{`{"auth_mode":"apikey","OPENAI_API_KEY":"fixture-only"}`, PreflightCodexAPIKeyUnverified},
+		{`{"auth_mode":"apikey","OPENAI_API_KEY":" "}`, ""},
+		{`{"auth_mode":"apikey","OPENAI_API_KEY":null}`, ""},
+		{`{"auth_mode":"chatgpt","OPENAI_API_KEY":"fixture-only"}`, ""},
+	} {
+		if got := codexFileAccount([]byte(tc.document), now); got != tc.want {
+			t.Errorf("unexpected API key evidence %q, want %q", got, tc.want)
+		}
 	}
 	claude := func(token string, expires int64, scopes []string) []byte {
 		return fixtureJSON(map[string]any{"claudeAiOauth": map[string]any{"accessToken": token, "expiresAt": expires, "scopes": scopes}})

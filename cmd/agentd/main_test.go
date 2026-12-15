@@ -1156,6 +1156,10 @@ func TestStatusOnlyRequestsRuntimeWhenExplicitlyEnabled(t *testing.T) {
 	}
 	clearAgentdEnvForMainTest(t)
 	const token = "status-runtime-opt-in-token-0123456789"
+	previousVersion := version
+	version = "2.1.0"
+	t.Cleanup(func() { version = previousVersion })
+	var readyReply atomic.Value
 	var runtimeRequests atomic.Int32
 	var runtimeRefreshRequests atomic.Int32
 	var runtimeFailure atomic.Int32
@@ -1166,6 +1170,10 @@ func TestStatusOnlyRequestsRuntimeWhenExplicitlyEnabled(t *testing.T) {
 		case "/api/readyz":
 			if req.Header.Get("Authorization") != "Bearer "+token {
 				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			if reply, _ := readyReply.Load().(string); reply != "" {
+				_, _ = io.WriteString(w, reply)
 				return
 			}
 			_ = json.NewEncoder(w).Encode(doctor.Results{
@@ -1275,6 +1283,56 @@ func TestStatusOnlyRequestsRuntimeWhenExplicitlyEnabled(t *testing.T) {
 		}); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("forced runtime failure mode %d = %v, want substring %q", mode, err, want)
 		}
+	}
+	for _, tc := range []struct {
+		name, reply, reason, serverVersion string
+	}{
+		{"incompatible_readyz_version", `{"ok":true,"version":"2.0.0"}`, "运行中的 agentd 版本", "2.0.0"},
+		{"malformed_readyz_reply", `{`, "readyz 响应不是有效 JSON", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			readyReply.Store(tc.reply)
+			base := []string{"agentd", "status", "--config", configPath, "--json"}
+			var stdout, stderr bytes.Buffer
+			if code := commandExit(base, &stdout, &stderr); code != 0 || stderr.Len() != 0 {
+				t.Fatalf("普通状态应成功输出 JSON，退出码 %d", code)
+			}
+			var status struct {
+				ServiceOK     *bool  `json:"service_ok"`
+				ServiceError  string `json:"service_error"`
+				ServerVersion string `json:"server_version"`
+			}
+			if err := json.Unmarshal(stdout.Bytes(), &status); err != nil {
+				t.Fatal(err)
+			}
+			if status.ServiceOK == nil || *status.ServiceOK || status.ServerVersion != tc.serverVersion ||
+				!strings.Contains(status.ServiceError, tc.reason) || strings.Contains(status.ServiceError, "Homebrew") {
+				t.Fatalf("普通状态必须保留就绪和版本字段及安全原因：%+v", status)
+			}
+			stdout.Reset()
+			args := append(base, "--runtime", "--runtime-refresh")
+			if code := commandExit(args, &stdout, &stderr); code != 1 || stdout.Len() != 0 {
+				t.Fatalf("强制刷新失败应保持退出码 1 和空 stdout，实际为 %d / %d 字节", code, stdout.Len())
+			}
+			message := stderr.String()
+			if !strings.Contains(message, tc.reason) {
+				t.Errorf("强制刷新错误缺少就绪失败原因 %q", tc.reason)
+			}
+			for _, wrong := range []string{"Homebrew", "agentd restart", "agentd logs"} {
+				if strings.Contains(message, wrong) {
+					t.Errorf("强制刷新错误仍包含指向其他实例的 %q", wrong)
+				}
+			}
+			if strings.Contains(message, token) {
+				t.Error("强制刷新错误不得泄露服务凭据")
+			}
+			err := runStatusWithWriters(args[1:], io.Discard, io.Discard)
+			var diagnostic *onboardingCommandError
+			if !errors.As(err, &diagnostic) || diagnostic.code != "service_version_mismatch" ||
+				diagnostic.step != "service_daemon" || !diagnostic.configured {
+				t.Error("强制刷新错误必须保留就绪诊断类型")
+			}
+		})
 	}
 	server.Close()
 	if _, _, err := captureMainCommandOutput(t, func() error {

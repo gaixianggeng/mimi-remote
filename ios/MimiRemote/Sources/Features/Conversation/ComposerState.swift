@@ -218,6 +218,7 @@ enum ComposerModelSelectionCompatibility {
 }
 
 struct ComposerModelSelectionSnapshot: Equatable {
+    var harnessModelSource: CodexAppServerTurnOptions.HarnessComposerModelSource?
     var runtimeProvider: String?
     var model: String?
     var modelProvider: String?
@@ -225,6 +226,7 @@ struct ComposerModelSelectionSnapshot: Equatable {
     var serviceTier: String?
 
     init(options: CodexAppServerTurnOptions) {
+        harnessModelSource = options.harnessComposerModelSource
         runtimeProvider = options.runtimeProvider
         model = ComposerModelSelectionCompatibility.modelID(options.model, runtimeProvider: options.runtimeProvider)
         modelProvider = options.modelProvider
@@ -233,6 +235,7 @@ struct ComposerModelSelectionSnapshot: Equatable {
     }
 
     func apply(to options: inout CodexAppServerTurnOptions) {
+        options.harnessComposerModelSource = harnessModelSource
         options.runtimeProvider = runtimeProvider
         // 恢复时也做兼容处理，覆盖目录刷新前已经留在会话缓存里的快照。
         options.model = ComposerModelSelectionCompatibility.modelID(model, runtimeProvider: runtimeProvider)
@@ -410,8 +413,15 @@ enum DefaultModelPreferences {
         for runtimeProvider: String,
         allOptions: [CodexAppServerModelOption],
         defaults: UserDefaults = .standard,
+        session: AgentSession? = nil,
         to options: inout CodexAppServerTurnOptions
     ) {
+        let isDeepSeek = RuntimeFeatureSupport.isDeepSeek(runtimeProvider)
+        if isDeepSeek, let session, !session.isLocalDraft {
+            options.useHarnessSessionModel(session.harnessModelSelection)
+            return
+        }
+        defer { options.harnessComposerModelSource = isDeepSeek ? .draftDefault : nil }
         guard let selection = resolvedSelection(
             for: runtimeProvider,
             allOptions: allOptions,
@@ -950,6 +960,17 @@ struct ComposerState {
         // 自定义档案消失时不能只清 ID；底层 sandbox 可能仍是完全访问默认值，
         // 下一次提交会因此升级为无审批。明确回退到受控工作区和用户审批。
         applyPermissionMode(.requestApproval, sessionIsRunning: sessionIsRunning)
+    }
+
+    mutating func applyAdvancedTurnOptions(_ draft: CodexAppServerTurnOptions) {
+        // 只改非模型字段或清空高级选项时，继续显示面板打开后收到的会话投影。
+        let currentModel = modelSelectionSnapshot()
+        updateTurnOptions {
+            $0 = draft
+            if draft.harnessComposerModelSource == .session {
+                currentModel.apply(to: &$0)
+            }
+        }
     }
 
     mutating func updateTurnOptions(_ update: (inout CodexAppServerTurnOptions) -> Void) {

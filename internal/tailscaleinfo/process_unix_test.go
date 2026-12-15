@@ -70,7 +70,7 @@ func TestHistorySyncSelfTestFailsOnEitherStub(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, response := range []string{"echo 100.64.0.1", "STUB_IP:-100.64.0.2"} {
+	for _, response := range []string{"echo 100.64.0.1", "STUB_IP=100.64.0.2 tailscale_ipv4"} {
 		t.Run(response, func(t *testing.T) {
 			changed := strings.Replace(string(source), response, strings.Replace(response, "100.64.0.", "100.65.0.", 1), 1)
 			if changed == string(source) {
@@ -87,5 +87,13 @@ func TestHistorySyncSelfTestFailsOnEitherStub(t *testing.T) {
 				t.Fatalf("bad stub response: %v, %s", err, out)
 			}
 		})
+	}
+}
+
+func TestHistorySyncSelfTestIgnoresInheritedStubIP(t *testing.T) {
+	t.Setenv("STUB_IP", "192.0.2.1")
+	cmd := exec.Command("bash", "../../scripts/history-sync-regression.sh", "--self-test")
+	if out, err := cmd.CombinedOutput(); err != nil || !strings.Contains(string(out), "discovery passed") {
+		t.Fatalf("self-test with inherited STUB_IP: %v, %s", err, out)
 	}
 }

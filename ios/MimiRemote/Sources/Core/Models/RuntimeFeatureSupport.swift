@@ -68,22 +68,32 @@ enum RuntimeFeatureSupport {
             && steerProviders.contains(CodexAppServerSessionRuntime.normalizedRuntimeProvider(provider))
     }
 
+    static func requiresDeepSeekFullAccess(_ options: CodexAppServerTurnOptions) -> Bool {
+        // 继承既有线程设置不改变权限；显式只读/工作区档位必须拒绝，不能自动提升。
+        isDeepSeek(options.runtimeProvider)
+            && !options.preservesThreadPermissionSettings
+            && (options.sandboxMode != .dangerFullAccess || options.permissionProfileID?.isEmpty == false)
+    }
+
     static func isDeepSeek(_ provider: String?) -> Bool {
         CodexAppServerSessionRuntime.normalizedRuntimeProvider(provider) == "deepseek"
     }
 
-    static func submissionError(for payload: CodexAppServerTurnPayload) -> String? {
+    static func inheritsHarnessModel(_ options: CodexAppServerTurnOptions, for session: AgentSession?) -> Bool {
+        guard let session, !session.isLocalDraft, isDeepSeek(session.runtimeProvider ?? session.source) else { return false }
+        return options.model?.trimmedNonEmpty == nil && options.modelProvider?.trimmedNonEmpty == nil
+    }
+
+    static func submissionError(for payload: CodexAppServerTurnPayload, session: AgentSession? = nil) -> String? {
         guard isDeepSeek(payload.options.runtimeProvider) else { return nil }
         let options = payload.options
-        // 继承既有线程设置不改变权限；显式只读/工作区档位必须拒绝，不能自动提升。
-        if !options.preservesThreadPermissionSettings,
-           options.sandboxMode != .dangerFullAccess || options.permissionProfileID?.isEmpty == false {
+        if requiresDeepSeekFullAccess(options) {
             return L10n.text("ui.deepseek_requires_full_access")
         }
         if payload.input.contains(where: { if case .text = $0 { return false }; return true }) {
             return L10n.text("ui.deepseek_text_only")
         }
-        if !payload.isEmpty, options.model?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+        if !payload.isEmpty, options.model?.trimmedNonEmpty == nil, !inheritsHarnessModel(options, for: session) {
             return L10n.text("ui.deepseek_models_unavailable")
         }
         return nil

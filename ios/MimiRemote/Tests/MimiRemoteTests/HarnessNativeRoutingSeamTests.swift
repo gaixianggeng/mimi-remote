@@ -188,6 +188,104 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         XCTAssertTrue(codexSent.isEmpty, "DeepSeek 分发不得触碰 Codex 通道")
     }
 
+    func testAutomaticNativeListsSkipAbsentAndDisabledConfiguration() async {
+        let configurations = [
+            (includeChannel: false, channel: makeNativeChannel(enabled: false)),
+            (includeChannel: true, channel: makeNativeChannel(enabled: false)),
+            (includeChannel: true, channel: makeNativeChannel(enabled: true, gatewayAvailable: false))
+        ]
+        for (includeChannel, channel) in configurations {
+            let harness = FakeHarnessSessionClient()
+            let transport = FakeCodexAppServerTransport()
+            let client = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: makeBundle(
+                codexTransport: transport,
+                harness: harness,
+                nativeChannel: channel,
+                includeNativeChannel: includeChannel
+            ))
+            let workspace = AgentWorkspace(project: AgentProject(id: "seam", name: "Seam", path: "/tmp/seam"))
+            let readRequests: [() async throws -> SessionsPage] = [
+                { try await client.controlledGlobalSessionsPage(runtimeProvider: "deepseek", cursor: nil, limit: 50) },
+                { try await client.sessionsPage(workspace: workspace, runtimeProvider: "deepseek", cursor: nil,
+                                                limit: nil, consistency: .fastIndexed) }
+            ]
+
+            for _ in 0..<2 {
+                for read in readRequests {
+                    do {
+                        _ = try await read()
+                        XCTFail("跳过不能被记录为已成功取得空目录")
+                    } catch {
+                        XCTAssertEqual(error as? HarnessNativeUnavailableError, .directoryNotConfigured)
+                    }
+                }
+            }
+
+            XCTAssertEqual(harness.sessionsPageCallCount, 0)
+            XCTAssertEqual(harness.channelAvailableCallCount, 0)
+            let upstream = await transport.sentMessages()
+            XCTAssertTrue(upstream.isEmpty)
+        }
+    }
+
+    func testAutomaticNativeListsReadEnabledConfigurationWithoutHealthProbe() async throws {
+        let harness = FakeHarnessSessionClient()
+        harness.sessionsPageResult = .success(SessionsPage(sessions: [makeSession(id: "native-a", runtime: "deepseek")]))
+        let transport = FakeCodexAppServerTransport()
+        let client = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: makeBundle(
+            codexTransport: transport,
+            harness: harness
+        ))
+        let workspace = AgentWorkspace(project: AgentProject(id: "seam", name: "Seam", path: "/tmp/seam"))
+
+        let global = try await client.controlledGlobalSessionsPage(
+            runtimeProvider: "deepseek", cursor: nil, limit: 50
+        )
+        let directory = try await client.sessionsPage(
+            workspace: workspace, runtimeProvider: "deepseek", cursor: nil, limit: nil, consistency: .fastIndexed
+        )
+
+        XCTAssertEqual(global.sessions.map(\.id), ["native-a"])
+        XCTAssertEqual(directory.sessions.map(\.id), ["native-a"])
+        XCTAssertEqual(harness.sessionsPageCallCount, 2)
+        XCTAssertEqual(harness.channelAvailableCallCount, 0)
+        let upstream = await transport.sentMessages()
+        XCTAssertTrue(upstream.isEmpty)
+    }
+
+    func testAutomaticNativeListPreservesUpgradeAndConfigurationFailures() async {
+        let incompatible = FakeHarnessSessionClient()
+        let incompatibleClient = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: makeBundle(
+            harness: incompatible,
+            nativeChannel: makeNativeChannel(enabled: true, protocolName: "unsupported_fixture")
+        ))
+        do {
+            _ = try await incompatibleClient.controlledGlobalSessionsPage(runtimeProvider: "deepseek", cursor: nil, limit: 50)
+            XCTFail("协议不兼容必须保留升级错误")
+        } catch {
+            XCTAssertEqual(error as? HarnessNativeUnavailableError, .agentdUpgradeRequired)
+        }
+        XCTAssertEqual(incompatible.sessionsPageCallCount, 0)
+        XCTAssertEqual(incompatible.channelAvailableCallCount, 0)
+
+        let unknown = FakeHarnessSessionClient()
+        let unknownClient = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: makeBundle(
+            harness: unknown, configurationError: .invalidResponse
+        ))
+        let workspace = AgentWorkspace(project: AgentProject(id: "seam", name: "Seam", path: "/tmp/seam"))
+        do {
+            _ = try await unknownClient.sessionsPage(
+                workspace: workspace, runtimeProvider: "deepseek", cursor: nil, limit: nil, consistency: .fastIndexed
+            )
+            XCTFail("无法取得完整配置时必须保留读取错误")
+        } catch AgentAPIError.invalidResponse {
+        } catch {
+            XCTFail("意外的配置错误：\(error)")
+        }
+        XCTAssertEqual(unknown.sessionsPageCallCount, 0)
+        XCTAssertEqual(unknown.channelAvailableCallCount, 0)
+    }
+
     func testNativeCreateSelectsModelAndQueuesPromptWithoutCodexFallback() async throws {
         let fake = FakeHarnessSessionClient()
         let codexTransport = FakeCodexAppServerTransport()
@@ -332,6 +430,28 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
 
     // MARK: - 单 runtime 失败隔离
 
+    func testDisabledNativeChannelDoesNotProbeOrSearchDuringAggregateSearch() async throws {
+        let harness = FakeHarnessSessionClient()
+        let transport = FakeCodexAppServerTransport()
+        let client = CodexAppServerRuntimeRoutingSessionAPIClient(bundle: makeBundle(
+            codexTransport: transport,
+            harness: harness,
+            nativeChannel: makeNativeChannel(enabled: false)
+        ))
+
+        let task = Task { try await client.searchSessions(query: "q", cursor: nil, limit: 50) }
+        try await initialize(transport)
+        let request = try await waitForFakeAppServerRequest(transport, method: "thread/search")
+        transportResponse(transport, id: request.id,
+                          result: #"{"data":[{"thread":{"id":"codex-hit","cwd":"/tmp/seam"},"snippet":"codex"}],"nextCursor":null}"#)
+
+        let page = try await task.value
+        XCTAssertEqual(page.sessions.map(\.id), ["codex-hit"])
+        XCTAssertTrue(page.unavailableRuntimeProviders.isEmpty)
+        XCTAssertEqual(harness.channelAvailableCallCount, 0)
+        XCTAssertEqual(harness.searchCallCount, 0)
+    }
+
     func testCodexSearchFailureStillReturnsNativeResults() async throws {
         let fake = FakeHarnessSessionClient()
         fake.searchResult = .success(ThreadSearchPage(results: [
@@ -351,6 +471,7 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         let page = try await task.value
         XCTAssertEqual(page.sessions.map(\.id), ["native-hit"])
         XCTAssertEqual(page.unavailableRuntimeProviders, ["codex"])
+        XCTAssertEqual(fake.channelAvailableCallCount, 1)
         XCTAssertEqual(fake.searchCallCount, 1)
     }
 
@@ -761,11 +882,13 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         codexTransport: FakeCodexAppServerTransport = FakeCodexAppServerTransport(),
         harness: HarnessSessionClient? = nil,
         nativeChannel: CodexAppServerChannelMetadata? = nil,
-        includeCodexChannel: Bool = true
+        includeCodexChannel: Bool = true,
+        includeNativeChannel: Bool = true,
+        configurationError: AgentAPIError? = nil
     ) -> AppServerRuntimeBundle {
         let project = AgentProject(id: "seam", name: "Seam", path: "/tmp/seam")
         let methods = ["initialize", "initialized", "model/list", "thread/search"]
-        var channels = [nativeChannel ?? makeNativeChannel(enabled: true)]
+        var channels = includeNativeChannel ? [nativeChannel ?? makeNativeChannel(enabled: true)] : []
         if includeCodexChannel {
             channels.insert(makeCodexChannel(methods: methods), at: 0)
         }
@@ -780,7 +903,10 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
                 token: "fixture",
                 runtimeProvider: provider,
                 transportFactory: { transport },
-                configProvider: { config }
+                configProvider: {
+                    if let configurationError { throw configurationError }
+                    return config
+                }
             )
         }
         return AppServerRuntimeBundle(
@@ -800,21 +926,23 @@ final class HarnessNativeRoutingSeamTests: XCTestCase {
         )
     }
 
-    private func makeNativeChannel(
-        enabled: Bool,
-        type: String = "harness_native",
-        protocolName: String = AppServerRuntimeBundle.nativeHarnessProtocol
-    ) -> CodexAppServerChannelMetadata {
-        CodexAppServerChannelMetadata(
-            id: "deepseek", runtimeID: "deepseek", title: "DeepSeek Harness", provider: "deepseek",
-            type: type, protocolName: protocolName, enabled: enabled,
-            gatewayWSURL: "ws://127.0.0.1:7777/api/harness/ws",
-            gatewayAvailable: true, managed: false, experimental: false, lifecycle: "shared_native_client",
-            bridge: nil,
-            methods: ["session/list", "session/follow", "session/page", "session/prompt"],
-            capabilities: ["history": true, "streaming": true, "approval": true]
-        )
-    }
+}
+
+func makeNativeChannel(
+    enabled: Bool,
+    type: String = "harness_native",
+    protocolName: String = AppServerRuntimeBundle.nativeHarnessProtocol,
+    gatewayAvailable: Bool = true
+) -> CodexAppServerChannelMetadata {
+    CodexAppServerChannelMetadata(
+        id: "deepseek", runtimeID: "deepseek", title: "DeepSeek Harness", provider: "deepseek",
+        type: type, protocolName: protocolName, enabled: enabled,
+        gatewayWSURL: "ws://127.0.0.1:7777/api/harness/ws",
+        gatewayAvailable: gatewayAvailable, managed: false, experimental: false, lifecycle: "shared_native_client",
+        bridge: nil,
+        methods: ["session/list", "session/follow", "session/page", "session/prompt"],
+        capabilities: ["history": true, "streaming": true, "approval": true]
+    )
 }
 
 private actor HarnessProbeForbiddenTransportState {

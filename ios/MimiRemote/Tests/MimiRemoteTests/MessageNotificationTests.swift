@@ -18,6 +18,43 @@ final class MessageNotificationTests: XCTestCase {
         }
     }
 
+    func testFirstConnectionNeverAsksForPermissionOrRegisters() async throws {
+        var undecided = true
+        var checks = 0
+        let fixture = try Fixture(permissionUndetermined: { undecided }, requestAuthorization: {
+            checks += 1
+            return true
+        })
+        defer { fixture.close() }
+        for _ in 0..<2 {
+            await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+            XCTAssertEqual(fixture.store.status, .permissionRequired)
+        }
+        XCTAssertEqual(checks, 0)
+        XCTAssertEqual(NotificationFlowURLProtocol.count("POST /api/push/devices"), 0)
+        undecided = false
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        XCTAssertTrue(fixture.store.isEnabled)
+    }
+
+    func testUnsupportedHostRetiresOldRegistrationUntilUpgrade() async throws {
+        let fixture = try Fixture()
+        defer { fixture.close() }
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        NotificationFlowURLProtocol.hasSupport = false
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        XCTAssertEqual(fixture.store.status, .hostUpdateRequired)
+        XCTAssertFalse(fixture.store.isEnabled)
+        XCTAssertTrue(fixture.store.notificationsEnabled)
+        XCTAssertEqual(NotificationFlowURLProtocol.count("DELETE /api/push/devices"), 1)
+        XCTAssertEqual(fixture.store.registeredProfileID, "computer-a")
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-b")
+        XCTAssertEqual(NotificationFlowURLProtocol.count("DELETE /api/push/devices"), 1)
+        NotificationFlowURLProtocol.hasSupport = true
+        await fixture.store.synchronize(client: fixture.client, profileID: "computer-a")
+        XCTAssertTrue(fixture.store.isEnabled)
+    }
+
     func testOfficialServiceRegistersAutomaticallyAndRepeatedSyncDoesNotRegisterAgain() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }
@@ -258,7 +295,7 @@ final class MessageNotificationTests: XCTestCase {
         let session: URLSession
         let keychain: TestKeychainOperations
 
-        init(requestAuthorization: @escaping () async throws -> Bool = { true }) throws {
+        init(permissionUndetermined: (() async -> Bool)? = nil, requestAuthorization: @escaping () async throws -> Bool = { true }) throws {
             suite = "MessageNotificationTests.\(UUID().uuidString)"
             defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
             NotificationFlowURLProtocol.reset()
@@ -273,7 +310,7 @@ final class MessageNotificationTests: XCTestCase {
                 identityStore: PushInstallationIdentityStore(keychain: keychain),
                 clearNotificationTitleCache: {},
                 providerClientFactory: { PushProviderClient(baseURL: $0, session: transport) },
-                requestAuthorization: requestAuthorization
+                permissionUndetermined: permissionUndetermined, requestAuthorization: requestAuthorization
             )
             store.handleDeviceToken(Data([0x12, 0x34]))
             client = AgentAPIClient(endpoint: "https://computer.example", token: "test", session: session)
@@ -313,6 +350,11 @@ private final class NotificationFlowURLProtocol: URLProtocol {
     private static let lock = NSLock()
     private static var log: [String] = []
     private static var failures = Set<String>()
+    private static var supported = true
+    static var hasSupport: Bool {
+        get { lock.withLock { supported } }
+        set { lock.withLock { supported = newValue } }
+    }
     private static var provider = PushProviderClient.defaultBaseURL
     static var requests: [String] { lock.withLock { log } }
     static func count(_ request: String) -> Int { requests.filter { $0 == request }.count }
@@ -320,7 +362,7 @@ private final class NotificationFlowURLProtocol: URLProtocol {
     static func clearFailures() { lock.withLock { failures.removeAll() } }
     static func setProvider(_ value: String) { lock.withLock { provider = value } }
     static func reset() {
-        lock.withLock { log = []; failures = []; provider = PushProviderClient.defaultBaseURL }
+        lock.withLock { log = []; failures = []; supported = true; provider = PushProviderClient.defaultBaseURL }
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -334,9 +376,9 @@ private final class NotificationFlowURLProtocol: URLProtocol {
         let body: String
         switch key {
         case "GET /api/push/status":
-            body = #"{"enabled":true,"provider_configured":true,"provider_url":"\#(provider)"}"#
+            body = #"{"enabled":true,"provider_configured":true,"supports_terminal_only":\#(Self.hasSupport),"provider_url":"\#(provider)"}"#
         case "POST /api/push/devices":
-            body = #"{"device_id":"dev","expires_at":"2099-01-01T00:00:00Z","needs_refresh":false}"#
+            body = #"{"device_id":"dev","expires_at":"2099-01-01T00:00:00Z","needs_refresh":false,"terminal_only":true}"#
         case "DELETE /api/push/devices":
             body = #"{"removed":true}"#
         case let value where value.hasSuffix("/v1/ticket"):

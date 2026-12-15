@@ -20,6 +20,60 @@ final class OnboardingFlowTests: XCTestCase {
 
     // MARK: - Single-flight cancellation, late response discard & NDJSON streaming
 
+    func testChecklistStopsShowingPendingChecksAfterFailureAndResumesOnRetry() async throws {
+        let firstCheck = OnboardingGate()
+        let retry = OnboardingGate()
+        let calls = CallCounter()
+        let report = try Self.makeMacSetupReport(
+            configured: false,
+            scanRoot: "/fixture/workspace",
+            browseRoot: "/fixture/workspace",
+            claudeReady: true
+        )
+        let completed = try XCTUnwrap(report.checks.first { $0.id == .assistantClaude })
+        let pending = OnboardingCheck(id: .assistantCodex, state: .checking, detail: "正在检查。", blocking: false)
+        var deps = Self.makeDependencies()
+        deps.preflight = { _, _ in
+            if calls.increment() == 1 {
+                await firstCheck.wait()
+                throw AgentClientError.embeddedBinaryMissing
+            }
+            await retry.wait()
+            return report
+        }
+        let store = OnboardingStore(dependencies: deps)
+        let view = OnboardingChecklistStepView(store: store)
+
+        let firstAttempt = Task { await store.runPreflight(stage: .setup) }
+        await firstCheck.waitUntilWaiting()
+        XCTAssertTrue(view.displaysPendingChecks)
+        XCTAssertEqual(view.visibleCheck(pending)?.id, pending.id)
+        firstCheck.resume()
+        await firstAttempt.value
+
+        XCTAssertTrue(store.checks.isEmpty)
+        XCTAssertFalse(view.displaysPendingChecks)
+        XCTAssertNil(view.visibleCheck(pending))
+        XCTAssertEqual(view.visibleCheck(completed)?.id, completed.id)
+        XCTAssertTrue(view.summaryCaption.contains("重新检查"))
+        XCTAssertFalse(view.summaryCaption.contains("启动后台服务"))
+        XCTAssertEqual(store.preflightError?.code, "embedded_binary_missing")
+        XCTAssertEqual(store.preflightError?.primaryAction, .openURL(.desktop))
+        XCTAssertFalse(store.canProceedFromEnvironmentCheck)
+
+        let secondAttempt = Task { await store.runPreflight(stage: .setup) }
+        await retry.waitUntilWaiting()
+        XCTAssertTrue(view.displaysPendingChecks)
+        XCTAssertNil(store.preflightError)
+        retry.resume()
+        await secondAttempt.value
+
+        XCTAssertFalse(view.displaysPendingChecks)
+        XCTAssertNil(store.preflightError)
+        XCTAssertEqual(view.visibleCheck(store.check(for: .assistantClaude))?.state, .ok)
+        XCTAssertTrue(store.canProceedFromEnvironmentCheck)
+    }
+
     func testSingleFlightCancelsInFlightPreflightAndDiscardsLateResponsesAndProgress() async throws {
         let firstGate = OnboardingGate()
         let report1 = try Self.makeMacSetupReport(

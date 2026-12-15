@@ -731,7 +731,7 @@ private struct ProjectSessionRows: View {
                 .onTapGesture {
                     Task { await sessionStore.selectSession(session) }
                 }
-                .sessionRowActions(session)
+                .sessionRowActions(session, hostScope: sessionStore.appStore.activeHostScope)
                 .sessionHierarchyRow(row, expansion: sessionStore.sessionHierarchyExpansion, guideX: 13, contentInset: 10)
                 .padding(.leading, 30)
                 .sidebarListRow()

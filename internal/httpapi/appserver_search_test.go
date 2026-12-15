@@ -1145,6 +1145,171 @@ func TestAppServerGatewayThreadSearchRejectsMalformedResponse(t *testing.T) {
 	}
 }
 
+func TestAgySearchUnifiedScopeAndInternalFieldStripping(t *testing.T) {
+	newRows := func(projectDir string) []map[string]any {
+		return []map[string]any{
+			{
+				"id":            "native-only",
+				"cwd":           projectDir,
+				"name":          "原生正文标题",
+				"preview":       "仅原生首条正文词 UNIQUE_NATIVE_TOKEN",
+				"searchPreview": "原生正文标题",
+				"updatedAt":     50,
+			},
+			{
+				"id":            "empty-base-native",
+				"cwd":           projectDir,
+				"name":          "",
+				"preview":       "空基线原生词 EMPTY_BASE_NATIVE_TOKEN",
+				"searchPreview": "",
+				"updatedAt":     40,
+			},
+			{
+				"id":            "title-match",
+				"cwd":           projectDir,
+				"name":          "标题命中词 MATCH_TITLE_TOKEN",
+				"preview":       "标题命中会话的原生正文",
+				"searchPreview": "标题命中词 MATCH_TITLE_TOKEN",
+				"updatedAt":     30,
+			},
+			{
+				"id":            "overlay-match",
+				"cwd":           projectDir,
+				"name":          "普通标题",
+				"preview":       "覆盖预览命中词 MATCH_OVERLAY_TOKEN",
+				"searchPreview": "覆盖预览命中词 MATCH_OVERLAY_TOKEN",
+				"updatedAt":     20,
+			},
+			{
+				"id":        "legacy-adapter",
+				"cwd":       projectDir,
+				"name":      "旧适配器标题",
+				"preview":   "旧适配器预览词 LEGACY_PREVIEW_TOKEN",
+				"updatedAt": 10,
+			},
+			{
+				"id":            "null-search-preview",
+				"cwd":           projectDir,
+				"name":          "空值兼容标题",
+				"preview":       "空值兼容预览词 NULL_FALLBACK_TOKEN",
+				"searchPreview": nil,
+				"updatedAt":     5,
+			},
+		}
+	}
+
+	assertNoSearchPreviewLeaked := func(t *testing.T, payload []byte) []map[string]any {
+		t.Helper()
+		var envelope struct {
+			Result struct {
+				Data []map[string]any `json:"data"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(payload, &envelope); err != nil {
+			t.Fatalf("failed to unmarshal thread/list response: %v", err)
+		}
+		for _, item := range envelope.Result.Data {
+			if _, leaked := item["searchPreview"]; leaked {
+				t.Fatalf("internal field searchPreview must not leak to client: %v", item)
+			}
+		}
+		return envelope.Result.Data
+	}
+
+	t.Run("global search matches searchPreview instead of enriched preview and strips internal field", func(t *testing.T) {
+		for idx, tc := range []struct {
+			term        string
+			wantIDs     []string
+			wantPreview string
+		}{
+			{term: "UNIQUE_NATIVE_TOKEN"},
+			{term: "EMPTY_BASE_NATIVE_TOKEN"},
+			{term: "MATCH_TITLE_TOKEN", wantIDs: []string{"title-match"}, wantPreview: "标题命中会话的原生正文"},
+			{term: "MATCH_OVERLAY_TOKEN", wantIDs: []string{"overlay-match"}, wantPreview: "覆盖预览命中词 MATCH_OVERLAY_TOKEN"},
+			{term: "LEGACY_PREVIEW_TOKEN", wantIDs: []string{"legacy-adapter"}, wantPreview: "旧适配器预览词 LEGACY_PREVIEW_TOKEN"},
+			{term: "NULL_FALLBACK_TOKEN", wantIDs: []string{"null-search-preview"}, wantPreview: "空值兼容预览词 NULL_FALLBACK_TOKEN"},
+		} {
+			t.Run(tc.term, func(t *testing.T) {
+				policy, projectDir, _ := newThreadSearchPolicy(t)
+				policy.runtimeID = appServerRuntimeAgyID
+				id := idx + 1
+				if _, err := submitThreadListSearch(t, policy, id, map[string]any{
+					"searchTerm": tc.term,
+					"sortKey":    "updated_at",
+					"limit":      10,
+				}); err != nil {
+					t.Fatal(err.message)
+				}
+				decision := observeAgySearchPage(t, policy, id, nil, nil, newRows(projectDir)...)
+				assertAgySearchPage(t, decision, tc.wantIDs...)
+				items := assertNoSearchPreviewLeaked(t, decision.forwardPayload)
+				if tc.wantPreview != "" {
+					if len(items) != 1 || items[0]["preview"] != tc.wantPreview {
+						t.Fatalf("expected preview %q, got %v", tc.wantPreview, items)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("scoped search and non-search lists strip searchPreview before forwarding to client", func(t *testing.T) {
+		policy, projectDir, _ := newThreadSearchPolicy(t)
+		policy.runtimeID = appServerRuntimeAgyID
+		rows := newRows(projectDir)
+
+		// 1) 指定目录搜索：仅原生正文词适配器过滤后返回空；标题与 overlay 命中返回对应行且剥离 searchPreview。
+		if _, err := submitThreadListSearch(t, policy, 1, map[string]any{
+			"cwd": projectDir, "searchTerm": "UNIQUE_NATIVE_TOKEN", "sortKey": "updated_at", "limit": 10,
+		}); err != nil {
+			t.Fatal(err.message)
+		}
+		assertAgySearchPage(
+			t,
+			policy.observeUpstreamFrameDecision(websocket.TextMessage, []byte(`{"id":1,"result":{"data":[],"nextCursor":null,"listMeta":null}}`)),
+		)
+
+		if _, err := submitThreadListSearch(t, policy, 2, map[string]any{
+			"cwd": projectDir, "searchTerm": "MATCH_TITLE_TOKEN", "sortKey": "updated_at", "limit": 10,
+		}); err != nil {
+			t.Fatal(err.message)
+		}
+		scopedTitle := observeAgySearchPage(t, policy, 2, nil, nil, rows[2])
+		assertAgySearchPage(t, scopedTitle, "title-match")
+		titleItems := assertNoSearchPreviewLeaked(t, scopedTitle.forwardPayload)
+		if len(titleItems) != 1 || titleItems[0]["preview"] != "标题命中会话的原生正文" {
+			t.Fatalf("scoped search response lost enriched preview: %v", titleItems)
+		}
+
+		if _, err := submitThreadListSearch(t, policy, 3, map[string]any{
+			"cwd": projectDir, "searchTerm": "MATCH_OVERLAY_TOKEN", "sortKey": "updated_at", "limit": 10,
+		}); err != nil {
+			t.Fatal(err.message)
+		}
+		scopedOverlay := observeAgySearchPage(t, policy, 3, nil, nil, rows[3])
+		assertAgySearchPage(t, scopedOverlay, "overlay-match")
+		assertNoSearchPreviewLeaked(t, scopedOverlay.forwardPayload)
+
+		// 2) 非搜索的普通单目录与全局列表同样剥离 searchPreview。
+		if _, err := submitThreadListSearch(t, policy, 4, map[string]any{
+			"cwd": projectDir, "sortKey": "updated_at", "limit": 10,
+		}); err != nil {
+			t.Fatal(err.message)
+		}
+		scopedPlain := observeAgySearchPage(t, policy, 4, nil, nil, rows[0], rows[2])
+		assertAgySearchPage(t, scopedPlain, "native-only", "title-match")
+		assertNoSearchPreviewLeaked(t, scopedPlain.forwardPayload)
+
+		if _, err := submitThreadListSearch(t, policy, 5, map[string]any{
+			"sortKey": "updated_at", "limit": 10,
+		}); err != nil {
+			t.Fatal(err.message)
+		}
+		globalPlain := observeAgySearchPage(t, policy, 5, nil, nil, rows[0], rows[2])
+		assertAgySearchPage(t, globalPlain, "native-only", "title-match")
+		assertNoSearchPreviewLeaked(t, globalPlain.forwardPayload)
+	})
+}
+
 func newThreadSearchPolicy(t *testing.T) (*appServerGatewayPolicy, string, string) {
 	t.Helper()
 	cfg, registry, _, projectDir := appServerGatewayBaseFixture(t)

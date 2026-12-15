@@ -55,10 +55,12 @@ func (p *appServerGatewayPolicy) observeLiveActivityNotification(frame *appServe
 		return
 	}
 	var params struct {
-		ThreadID  string `json:"threadId"`
-		TurnID    string `json:"turnId"`
-		WillRetry bool   `json:"willRetry"`
-		Turn      struct {
+		ThreadID            string `json:"threadId"`
+		TurnID              string `json:"turnId"`
+		WillRetry           bool   `json:"willRetry"`
+		ExternalSyncReason  string `json:"externalSyncReason"`
+		WriterHeldElsewhere *bool  `json:"writerHeldElsewhere"`
+		Turn                struct {
 			ID     string `json:"id"`
 			Status string `json:"status"`
 		} `json:"turn"`
@@ -95,6 +97,13 @@ func (p *appServerGatewayPolicy) observeLiveActivityNotification(frame *appServe
 	case "thread/closed":
 		engine.ThreadClosed(runtime, threadID)
 	case "thread/status/changed":
+		reason := strings.TrimSpace(params.ExternalSyncReason)
+		if reason == "transcript_growth" {
+			return
+		}
+		if runtime == appServerRuntimeCodexID && (reason != "" || params.WriterHeldElsewhere != nil) {
+			return
+		}
 		statusType, waiting := liveActivityThreadStatus(params.Status)
 		engine.ThreadStatus(runtime, threadID, statusType, waiting)
 	}

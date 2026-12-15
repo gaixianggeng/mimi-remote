@@ -1,17 +1,10 @@
 import CryptoKit
 import Foundation
+import Security
 
 extension AppStore {
     func runtimeIdentity(endpoint: String, token: String) -> String {
         "\(endpoint)\n\(token)"
-    }
-
-    /// 每个宿主只由 `runtimeBundle` 创建一份原生客户端。
-    ///
-    /// Debug 与正式构建使用同一实现。用户启用状态来自 Mac 模块写入的 agentd 配置，
-    /// 能力来自 config channel，健康状态再由原生 RPC 探测。
-    var nativeHarnessFactory: HarnessSessionClientFactory {
-        HarnessSessionAPIClient.liveFactory
     }
 
     /// 当前宿主使用的原生 Harness 客户端；未注入原生通道时为 `nil`。
@@ -22,7 +15,8 @@ extension AppStore {
     /// 必须走 `runtimeBundle` 取**同一个** bundle：另建一个会得到第二条 runtime
     /// （连接、代次、pending 表都各一份），于是"宿主级订阅"其实订在另一条连接上。
     func nativeHarnessClientForActiveHost() -> HarnessSessionClient? {
-        guard let endpoint = try? Self.validatedEndpoint(connectionEndpoint) else { return nil }
+        guard isConfigured, !isCredentialMemorySuspended,
+              let endpoint = try? Self.validatedEndpoint(connectionEndpoint) else { return nil }
         return runtimeBundle(endpoint: endpoint, token: token).harness
     }
 
@@ -224,6 +218,12 @@ extension AppStore {
         hasPendingKeychainRecovery || (isCredentialMemorySuspended && !connectionProfiles.isEmpty)
     }
 
+    /// 仅恢复已选中的档案或仍无档案的单机连接。不能凭列表顺序选另一台电脑。
+    var needsStartupCredentialRecovery: Bool {
+        hasPendingKeychainRecovery && !isConfigured && !requiresRePairing &&
+            (activeConnectionProfile != nil || connectionProfiles.isEmpty)
+    }
+
     /// 显式“未连接电脑”谓词（禁止使用 `!isConfigured` 替代）。
     ///
     /// 仅在本地宿主状态已加载完成、已保存电脑档案为 0、且不存在 Keychain 恢复路径或有效旧版单主机凭据时为 `true`，
@@ -278,6 +278,12 @@ extension AppStore {
                 } else {
                     initialActiveProfileID = nil
                 }
+            } catch TokenStoreError.loadFailed(let status)
+                where status == errSecInteractionNotAllowed || status == errSecNotAvailable {
+                // 覆盖升级后可能先于解锁启动。保留已校验的档案和对应地址，
+                // 让前台恢复只读取该档案的钥匙串项，读成功前仍不允许联网。
+                initialEndpoint = activeProfile.endpoint
+                hasPendingKeychainRecovery = true
             } catch {
                 if (error as? TokenStoreError)?.isMissingEntitlement != true {
                     hasPendingKeychainRecovery = true
@@ -337,5 +343,86 @@ extension AppStore {
             token: initialToken,
             hasPendingKeychainRecovery: hasPendingKeychainRecovery
         )
+    }
+}
+
+extension TailcatExperimentController {
+    struct StartupRoute {
+        let address: String
+        let enabled: Bool
+        let deferred: Bool
+    }
+
+    static func startupRoute(
+        appStore: AppStore, defaults: UserDefaults, tokenStore: TokenStore, available: Bool
+    ) -> StartupRoute {
+        let savedEnabled = defaults.bool(forKey: Self.enabledKey)
+        var profileRoute = appStore.activeConnectionProfile?.connectionRoute ?? .tailscale
+        let requested = profileRoute.usesTailcat || savedEnabled
+        let waiting = StartupRoute(
+            address: "", enabled: requested && (available || profileRoute.isManaged), deferred: requested
+        )
+        // 未解锁时不读写、迁移或清除任何地址。原内置线路先保持隔离。
+        if appStore.needsStartupCredentialRecovery { return waiting }
+        let profileAddress: String
+        var legacyAddress = ""
+        let canUseLegacy = appStore.connectionProfiles.count <= 1
+        do {
+            profileAddress = try appStore.activeConnectionProfileID.map { try tokenStore.loadTailcatAddress(profileID: $0) } ?? ""
+            if canUseLegacy && profileAddress.isEmpty {
+                legacyAddress = try tokenStore.loadTailcatExperimentAddress()
+            }
+        } catch {
+            // 读取失败不能当作地址缺失，否则可能用历史全局地址覆盖已有配对。
+            return waiting
+        }
+        if canUseLegacy, profileAddress.isEmpty, legacyAddress.isEmpty,
+           let legacyDefaultAddress = defaults.string(forKey: Self.legacyAddressKey),
+           !legacyDefaultAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            let migrated = legacyDefaultAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            do {
+                try tokenStore.saveTailcatExperimentAddress(migrated)
+            } catch {
+                return waiting
+            }
+            legacyAddress = migrated
+        }
+        if canUseLegacy { defaults.removeObject(forKey: Self.legacyAddressKey) }
+        var savedAddress = legacyAddress
+        if let profileID = appStore.activeConnectionProfileID {
+            var profileAddressReady = !profileAddress.isEmpty
+            if !profileAddress.isEmpty {
+                savedAddress = profileAddress
+            } else if appStore.connectionProfiles.count == 1, !legacyAddress.isEmpty {
+                do {
+                    try tokenStore.saveTailcatAddress(legacyAddress, profileID: profileID)
+                    let persisted = try tokenStore.loadTailcatAddress(profileID: profileID)
+                    if persisted == legacyAddress {
+                        savedAddress = persisted
+                        profileAddressReady = true
+                    }
+                } catch {}
+            }
+            // 旧全局开关只迁移自建线路，不能覆盖已保存的托管选择及其鉴权边界。
+            if savedEnabled, profileAddressReady, !savedAddress.isEmpty, !profileRoute.isManaged {
+                try? appStore.setActiveConnectionProfileRoute(.customTailcat)
+                profileRoute = .customTailcat
+            }
+            if profileAddressReady, appStore.connectionProfiles.count == 1 {
+                try? tokenStore.deleteTailcatExperimentAddress()
+                defaults.removeObject(forKey: Self.enabledKey)
+            }
+        }
+        let requestsTailcat = appStore.activeConnectionProfileID == nil
+            ? savedEnabled
+            : profileRoute.usesTailcat
+        // 托管档案即使无法启动 Tailcat，也要保持 loopback fail-closed。
+        // 只有用户明确选择临时线路后，才允许请求回到已保存的地址。
+        let initialEnabled = requestsTailcat && (available || profileRoute.isManaged)
+        if savedEnabled && !available {
+            defaults.set(false, forKey: Self.enabledKey)
+        }
+        return StartupRoute(address: savedAddress, enabled: initialEnabled, deferred: false)
     }
 }

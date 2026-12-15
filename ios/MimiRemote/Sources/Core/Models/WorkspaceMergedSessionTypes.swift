@@ -136,6 +136,31 @@ struct SessionListMeta: Equatable, Sendable {
         return isControlledGlobal ? .unverifiedGlobalDisposition : .advance
     }
 
+    /// 仅观测：计算单次分页响应对下一次请求 `pageIndex` 的增量（不改请求预算与游标控制）。
+    /// - `.samePageRetry`：即使网关签发指向原页的新 opaque cursor 也不递增（聚合结果保留此前已推进页数）；
+    /// - `.advance`：按聚合实际推进页数递增（原始单页回退 `+1`）；
+    /// - `.unverifiedGlobalDisposition`：兼容未带 `pageDisposition` 的旧服务端，仅游标推进时递增。
+    static func observedPageIndexDelta(
+        listMeta: SessionListMeta?,
+        previousCursor: String?,
+        nextCursor: String?,
+        hasMore: Bool,
+        isControlledGlobal: Bool,
+        observedAdvancedPageCount: Int? = nil
+    ) -> Int {
+        switch resolvedDisposition(from: listMeta, isControlledGlobal: isControlledGlobal) {
+        case .advance:
+            return observedAdvancedPageCount.map { max(0, $0) } ?? 1
+        case .samePageRetry:
+            return observedAdvancedPageCount.map { max(0, $0) } ?? 0
+        case .unverifiedGlobalDisposition:
+            if hasMore, let nextCursor, !nextCursor.isEmpty, nextCursor != previousCursor {
+                return observedAdvancedPageCount.map { max(0, $0) } ?? 1
+            }
+            return 0
+        }
+    }
+
     /// 解析本页健康可信度：
     /// - Agy（`agy`）显式输出 `complete`：缺 `listMeta` 或缺 `complete` 判 `.unverifiedHealth`；`complete == false` 判 `.degraded`；
     /// - 其他运行时若存在 `complete == false` 同样判 `.degraded`；

@@ -38,7 +38,7 @@ enum HostModuleID: String, CaseIterable, Identifiable, Sendable {
 
 enum HostModuleGroup: CaseIterable {
     case agents, connections
-    var title: String { self == .agents ? "AI 编程助手" : "连接方式" }
+    var title: String { self == .agents ? "AI 编程代理" : "连接方式" }
     var modules: [HostModuleID] {
         self == .agents ? [.codex, .claude, .agy, .deepseek] : [.tailscale, .lan, .tailcat]
     }

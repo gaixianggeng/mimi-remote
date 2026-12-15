@@ -36,7 +36,7 @@ final class WriterConflictCardSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 sourceIsRunning: true,
                 availability: .available(lastTurnID: "turn-terminal")
             ),
-            as: .image(precision: 0.98, layout: .fixed(width: 390, height: 164))
+            as: .image(drawHierarchyInKeyWindow: true, precision: 0.98, layout: .fixed(width: 390, height: 164))
         )
     }
 
@@ -62,7 +62,7 @@ final class WriterConflictCardSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 sourceIsRunning: true,
                 availability: .available(lastTurnID: "turn-terminal")
             ),
-            as: .image(precision: 0.98, layout: .fixed(width: 320, height: 196))
+            as: .image(drawHierarchyInKeyWindow: true, precision: 0.98, layout: .fixed(width: 320, height: 196))
         )
     }
 
@@ -98,7 +98,7 @@ final class WriterConflictCardSnapshotTests: SimplifiedChineseSnapshotTestCase {
                 availability: .failed,
                 errorMessage: "Could not verify the last completed turn because the shared App Server did not respond."
             ),
-            as: .image(precision: 0.98, layout: .fixed(width: 390, height: 256))
+            as: .image(drawHierarchyInKeyWindow: true, precision: 0.98, layout: .fixed(width: 390, height: 256))
         )
     }
 

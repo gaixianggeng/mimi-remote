@@ -36,6 +36,8 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
     private let interactionStore: HarnessInteractionStore?
     /// 只做恢复决策，不拥有传输或第二条 reader。
     private let recovery: HarnessRecoveryCoordinator?
+    /// 脱离 `@MainActor` 执行载体与 DTO 解码的后台 actor。
+    private let frameDecoder: HarnessFrameDecoder
     /// 发送前应用模型/档位选择。生产走原生 `session/selectModel`。
     private let selectModel: (@MainActor (String, String, String, String?) async throws -> Void)?
     /// 权威历史 opening snapshot 请求开始前登记宿主级读取上下文。
@@ -74,6 +76,8 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
 
     /// 本会话的原生 journal。`connect` 建立基线后非空。
     private(set) var journal: HarnessSessionJournal?
+    private var progressScan = HarnessProgressScan()
+    var reportProgress: ((SessionID, UInt64, [HarnessProgressFact]) -> Void)?
     /// assistant-stream 的结算 seq 与直播消息身份之间的唯一替换关系。
     private var settledAssistantMessageIDBySeq: [Int: MessageID] = [:]
     /// durable assistant 可能先于 end 到达；在 outcome.seq 明确前不能先造 h-seq 气泡。
@@ -119,7 +123,8 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
             (@MainActor (SessionID, HarnessAssistantAttemptObservation) -> [HarnessAssistantAttemptRetirement])? = nil,
         settleAssistantIdentity: (@MainActor (SessionID, Int, MessageID) -> MessageID)? = nil,
         coveredDurableSequence: (@MainActor (SessionID) -> Int?)? = nil,
-        reportCoveredDurableSequence: (@MainActor (SessionID, Int) -> Void)? = nil
+        reportCoveredDurableSequence: (@MainActor (SessionID, Int) -> Void)? = nil,
+        frameDecoder: HarnessFrameDecoder = HarnessFrameDecoder()
     ) {
         self.endpoint = endpoint
         self.token = token
@@ -137,6 +142,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         self.settleAssistantIdentity = settleAssistantIdentity
         self.coveredDurableSequence = coveredDurableSequence
         self.reportCoveredDurableSequence = reportCoveredDurableSequence
+        self.frameDecoder = frameDecoder
     }
 
     // MARK: - 连接
@@ -240,17 +246,37 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         restoreCurrentTurn(from: fresh, coveredThrough: appliedDurableSequence)
         // 所有记录仍要对账：断线期间的 user 回显负责解锁，assistant/tool 负责身份与终态。
         // UI 只补已应用前沿之后的缺口；同一观察重连时保留前沿，不因 fresh journal 全量重播。
-        for event in fresh.orderedRecords {
+        progressScan = HarnessProgressScan()
+        var coveredFacts: [HarnessProgressFact] = []
+        func restore(_ facts: [HarnessProgressFact]) {
+            guard let onEvent, !facts.isEmpty else { return }
+            var context = SessionContextSnapshot(sessionID: sessionID)
+            context.harnessFacts = facts
+            onEvent(.sessionContext(context, .init(seq: nil, sessionID: sessionID, turnID: nil,
+                itemID: nil, messageID: nil, clientMessageID: nil, revision: nil, createdAt: nil)))
+        }
+        let ordered = fresh.orderedRecords
+        let progressTurns = HarnessProgressScan.progressTurns(in: ordered)
+        for raw in ordered {
+            let event = progressScan.accept(raw, progressTurns: progressTurns)
             // 投影会同步调用 Store；它可能在回调中切页，剩余旧 snapshot 不能继续发布。
             guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
             let reconciliation = reconcile(event)
             publishAttemptRetirements(reconciliation.interruptedAttempts)
             if let seq = event.seq {
                 if appliedDurableSequence.map({ seq <= $0 }) == true {
+                    if let fact = HarnessProgressFact.event(
+                        event, parent: sessionID, turn: HarnessPresentationProjector.turnIdentity(from: event)
+                    ) { coveredFacts.append(fact) }
                     pendingAssistantDurableBySeq.removeValue(forKey: seq)
                     continue
                 }
                 if pendingAppliedEventCountsBySeq[seq] != nil { continue }
+            }
+            if !coveredFacts.isEmpty {
+                restore(coveredFacts)
+                coveredFacts.removeAll()
+                guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
             }
             if shouldDeferAssistantDurable(event, activeAttempt: fresh.activeAttempt), let seq = event.seq {
                 pendingAssistantDurableBySeq[seq] = event
@@ -259,6 +285,25 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
             if let seq = event.seq { pendingAssistantDurableBySeq.removeValue(forKey: seq) }
             publish(durableEvent: event, assistantMessageID: reconciliation.assistantMessageID)
         }
+        guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
+        progressScan.restoreActive(fresh.activeAttempt?.turn, through: fresh.snapshotCursor)
+        var baseline = HarnessProgressFact.baseline(snapshot, turn: progressScan.latest, ordered: ordered)
+        var teamHistory = HarnessTeamHistory(baseline: baseline)
+        if let location = teamHistory?.prepend(ordered, parent: sessionID) {
+            baseline.append(location)
+        } else if let unchangedAfter = teamHistory?.unchangedAfter {
+            baseline[baseline.count - 1].teamUnchangedAfter = unchangedAfter
+        }
+        reportProgress?(sessionID, snapshotContextID, baseline)
+        // A legacy, never-started session includes an empty catalog by default.
+        // Deliver authoritative clears to an existing observation, not an empty first page.
+        let hasScope = progressScan.latest != nil || snapshot.hasMore == true || appliedDurableSequence != nil
+        let publishBaseline = baseline.filter { fact in
+            if case .catalogSnapshot(let rows) = fact.payload, rows.isEmpty { return hasScope }
+            return true
+        }
+        // Restoring projections must never acknowledge a journal entry on behalf of the Store.
+        restore(coveredFacts + publishBaseline)
         guard isCurrentObservation(sessionID: sessionID, lease: generation) else { return false }
         if let attempt = fresh.activeAttempt,
            let event = HarnessPresentationProjector.liveTextEvent(
@@ -429,27 +474,24 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         sessionID: SessionID,
         lease: UInt64
     ) async throws -> HarnessSnapshot {
-        let frame = try await nextRuntimeFrame(
-            streamID: streamID,
-            runtimeGeneration: runtimeGeneration,
-            sessionID: sessionID,
-            lease: lease
-        )
-        switch frame {
-        case .value(let value) where value.type == HarnessWireFrame.snapshot:
-            return try Self.decode(HarnessSnapshot.self, from: value.raw, label: "opening snapshot")
-        case .value(let value):
-            throw HarnessTransportError.malformedResponse(
-                "session/follow first frame is \(value.type), expected snapshot"
-            )
-        case .carrierError(let remote):
-            throw HarnessTransportError.carrier(remote)
-        case .carrierEnd:
+        guard let runtime else { throw HarnessTransportError.notConnected }
+        try requireCurrentObservation(sessionID: sessionID, lease: lease)
+        switch try await runtime.nextFrame(streamID: streamID, expectedGeneration: runtimeGeneration) {
+        case .frame(let carrier):
+            try requireCurrentObservation(sessionID: sessionID, lease: lease)
+            let snapshot = try await frameDecoder.decodeOpeningSnapshot(carrier: carrier)
+            try requireCurrentObservation(sessionID: sessionID, lease: lease)
+            return snapshot
+        case .continuityLost:
+            throw HarnessTransportError.continuityLost("dropped frames on \(streamID)")
+        case .closed:
+            try requireCurrentObservation(sessionID: sessionID, lease: lease)
             throw HarnessTransportError.closed
         }
     }
 
-    /// 轮询的是 runtime 的有界邮箱；WebSocket 读取仍由 runtime 唯一 reader 完成。
+    /// 事件驱动地从 runtime 有界邮箱批量取帧，并在后台 actor 脱离主线程完成解码。
+    /// WebSocket 读取仍由 runtime 唯一 reader 完成。
     private func consumeRuntimeFrames(
         followStreamID: String,
         runtimeGeneration: UInt64,
@@ -458,92 +500,47 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
     ) async throws {
         guard let runtime else { throw HarnessTransportError.notConnected }
         while isCurrentObservation(sessionID: sessionID, lease: lease), !Task.isCancelled {
-            try await ensureNoDroppedFrames(streamIDs: [followStreamID], runtime: runtime)
-            try requireCurrentObservation(sessionID: sessionID, lease: lease)
-            var consumed = false
-            while let carrier = await runtime.pollFrame(streamID: followStreamID) {
-                // actor 读取是挂起点；旧任务醒来时不能把帧应用到新会话的 journal。
+            switch try await runtime.nextFrameBatch(
+                streamID: followStreamID,
+                expectedGeneration: runtimeGeneration
+            ) {
+            case .frames(let carriers):
                 try requireCurrentObservation(sessionID: sessionID, lease: lease)
-                consumed = true
-                let frame = try Self.decodeCarrier(carrier)
-                switch frame {
-                case .value(let value):
-                    try processFollowValue(value)
-                case .carrierError(let remote):
-                    throw HarnessTransportError.carrier(remote)
-                case .carrierEnd:
-                    throw HarnessTransportError.closed
+                let decodedItems = await frameDecoder.decodeFollowBatch(carriers: carriers)
+                for item in decodedItems {
+                    // 解码与回调均可能跨越挂起点；旧任务醒来时绝不能把帧应用到新会话的 journal。
+                    try requireCurrentObservation(sessionID: sessionID, lease: lease)
+                    switch item {
+                    case .failure(let error):
+                        throw error
+                    case .frame(.durableEvent(let event)):
+                        _ = apply(durableEvent: event)
+                    case .frame(.assistantStream(let frame)):
+                        if let rejection = apply(assistantStream: frame) {
+                            // revision 断档 / index 不连续：重开 follow 就拿到新基线，
+                            // 属于可恢复的连续性丢失（契约 §2.7「跳号即载体失败，必须重开 follow」）。
+                            throw HarnessTransportError.continuityLost(rejection.diagnosticSummary)
+                        }
+                        if frame.type == HarnessWireAssistantFrame.end {
+                            settleActiveAttempt()
+                        }
+                    case .frame(.carrierError(let remote)):
+                        throw HarnessTransportError.carrier(remote)
+                    case .frame(.carrierEnd):
+                        throw HarnessTransportError.closed
+                    }
                 }
-            }
-            guard await runtime.isConnectionCurrent(runtimeGeneration) else {
-                throw HarnessTransportError.closed
-            }
-            if !consumed {
-                try await Task.sleep(for: .milliseconds(10))
-            }
-        }
-        throw CancellationError()
-    }
-
-    private func nextRuntimeFrame(
-        streamID: String,
-        runtimeGeneration: UInt64,
-        sessionID: SessionID,
-        lease: UInt64
-    ) async throws -> HarnessStreamFrame {
-        guard let runtime else { throw HarnessTransportError.notConnected }
-        while isCurrentObservation(sessionID: sessionID, lease: lease), !Task.isCancelled {
-            try await ensureNoDroppedFrames(streamIDs: [streamID], runtime: runtime)
-            if let carrier = await runtime.pollFrame(streamID: streamID) {
+            case .continuityLost:
+                // 本地缓冲丢弃让这一段的原生顺序不再完整。重开 follow 会拿到新的
+                // opening snapshot 与 revision 基线，丢的那段由 snapshot + 历史补回，
+                // 因此归为**可恢复**的连续性丢失，而不是解析不了的协议错误。
+                throw HarnessTransportError.continuityLost("dropped frames on \(followStreamID)")
+            case .closed:
                 try requireCurrentObservation(sessionID: sessionID, lease: lease)
-                return try Self.decodeCarrier(carrier)
-            }
-            guard await runtime.isConnectionCurrent(runtimeGeneration) else {
                 throw HarnessTransportError.closed
             }
-            try await Task.sleep(for: .milliseconds(10))
         }
         throw CancellationError()
-    }
-
-    private func ensureNoDroppedFrames(
-        streamIDs: [String],
-        runtime: HarnessSessionRuntime
-    ) async throws {
-        for streamID in streamIDs where await runtime.droppedFrameCount(streamID: streamID) > 0 {
-            // 本地缓冲丢弃让这一段的原生顺序不再完整。重开 follow 会拿到新的
-            // opening snapshot 与 revision 基线，丢的那段由 snapshot + 历史补回，
-            // 因此归为**可恢复**的连续性丢失，而不是解析不了的协议错误。
-            throw HarnessTransportError.continuityLost("dropped frames on \(streamID)")
-        }
-    }
-
-    private func processFollowValue(_ value: HarnessStreamValue) throws {
-        switch value.type {
-        case HarnessWireFrame.durableEvent:
-            guard let event = value.raw["event"] else {
-                throw HarnessTransportError.malformedResponse("durable frame is missing event")
-            }
-            _ = apply(durableEvent: try Self.decode(
-                HarnessDurableEvent.self,
-                from: event,
-                label: "durable event"
-            ))
-        case HarnessWireFrame.assistantStream:
-            let frame = try HarnessAssistantStreamFrame.decode(from: value)
-            if let rejection = apply(assistantStream: frame) {
-                // revision 断档 / index 不连续：重开 follow 就拿到新基线，
-                // 属于可恢复的连续性丢失（契约 §2.7「跳号即载体失败，必须重开 follow」）。
-                throw HarnessTransportError.continuityLost(rejection.diagnosticSummary)
-            }
-            if frame.type == HarnessWireAssistantFrame.end {
-                settleActiveAttempt()
-            }
-        default:
-            throw HarnessTransportError.malformedResponse(
-                "unsupported session/follow value: \(value.type)"
-            )
-        }
     }
 
     /// 退订本页面的 follow。`$events` 不在这里——它归宿主。
@@ -563,25 +560,6 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         }
     }
 
-    private static func decodeCarrier(_ carrier: HarnessCarrierFrame) throws -> HarnessStreamFrame {
-        guard let decoded = try HarnessCarrierDecoder.decode(frame: carrier) else {
-            throw HarnessTransportError.malformedResponse("unattributable Harness carrier frame")
-        }
-        return decoded.frame
-    }
-
-    private static func decode<T: Decodable>(
-        _ type: T.Type,
-        from value: HarnessJSONValue,
-        label: String
-    ) throws -> T {
-        do {
-            return try JSONDecoder().decode(T.self, from: JSONEncoder().encode(value))
-        } catch {
-            throw HarnessTransportError.malformedResponse("\(label) is invalid: \(error)")
-        }
-    }
-
     // MARK: - 接收
 
     /// 应用一条 live durable 事件，投影成展示事件。
@@ -594,6 +572,8 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         let isNew = current.apply(durableEvent: event)
         journal = current
         guard isNew else { return false }
+        let event = progressScan.accept(event)
+        let refreshMembers = progressScan.deliveredMemberMessage
         let reconciliation = reconcile(event)
         publishAttemptRetirements(reconciliation.interruptedAttempts)
         if let seq = event.seq, let appliedDurableSequence, seq <= appliedDurableSequence {
@@ -604,7 +584,8 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
             pendingAssistantDurableBySeq[seq] = event
             return true
         }
-        publish(durableEvent: event, assistantMessageID: reconciliation.assistantMessageID)
+        publish(durableEvent: event, assistantMessageID: reconciliation.assistantMessageID,
+                refreshMembers: refreshMembers)
         if !reconciliation.interruptedAttempts.isEmpty {
             publishPendingAssistantDurables()
         }
@@ -623,7 +604,8 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
 
     private func publish(
         durableEvent event: HarnessDurableEvent,
-        assistantMessageID reconciledMessageID: MessageID? = nil
+        assistantMessageID reconciledMessageID: MessageID? = nil,
+        refreshMembers: Bool = false
     ) {
         guard let onEvent else { return }
         if let seq = event.seq {
@@ -632,11 +614,18 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
         }
         let messageID = reconciledMessageID
             ?? event.seq.flatMap { settledAssistantMessageIDBySeq[$0] }
-        let projectedEvents = HarnessPresentationProjector.project(
+        var projectedEvents = HarnessPresentationProjector.project(
             durableEvent: event,
             sessionID: sessionID,
             assistantMessageID: messageID
         )
+        // Keep a single delivery and acknowledgement for the existing tool
+        // result. A snapshot replay already refreshes the directory as a batch.
+        if refreshMembers, case let .processItemCompleted(message, nil, metadata) = projectedEvents.first {
+            var hint = SessionContextSnapshot(sessionID: sessionID)
+            hint.refreshHarnessDirectory = true
+            projectedEvents[0] = .processItemCompleted(message, hint, metadata)
+        }
         if let seq = event.seq, !projectedEvents.isEmpty {
             pendingAppliedEventCountsBySeq[seq] = projectedEvents.count
             if event.type == HarnessWireEventType.turnStart, let turn = event.data?["turn"]?.intValue {
@@ -1099,7 +1088,7 @@ final class HarnessSessionWebSocketClient: SessionWebSocketClient {
     func acknowledgeAppliedEvent(_ event: AgentEvent) {
         let metadata: AgentEventMetadata
         switch event {
-        case .turnStarted(let value), .turnCompleted(let value),
+        case .turnStarted(let value), .turnCompleted(let value), .sessionContext(_, let value),
              .messageCompleted(_, let value), .processItemCompleted(_, _, let value):
             metadata = value
         default:

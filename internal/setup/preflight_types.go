@@ -40,7 +40,17 @@ type PreflightObservation struct {
 	Available                                 *bool
 	Code, Source, DetectedVersion, MinVersion string
 	Candidates                                []PreflightCandidate
+	// A closed set of fixed hints keeps raw probe output out of the report.
+	codexAccountHint codexPreflightHint
 }
+
+type codexPreflightHint uint8
+
+const (
+	codexPreflightNoHint codexPreflightHint = iota
+	codexPreflightAPIKeyUnverified
+	codexPreflightLoginUnknown
+)
 
 type PreflightProbes struct {
 	Platform      string

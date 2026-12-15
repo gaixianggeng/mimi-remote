@@ -8,7 +8,111 @@ import XCTest
 /// fixture 只写入脱敏的本地历史，不连接真实 runtime，也不依赖某个滚动策略布尔函数。
 @MainActor
 final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
-    func testActiveProcessCollapsesWhenOnlySessionStatusChanges() async throws {
+    func testRuntimeErrorCardsRevealTechnicalDetailsWithoutHidingReadableReasons() async throws {
+        let technical = L10n.format("ui.run_error_value", "HTTP 503 from https://provider.example.invalid/run")
+        let readable = L10n.format("ui.run_error_value", "The context limit was exceeded. Start a new conversation.")
+        let messages = [technical, readable].map {
+            ConversationMessage(role: .system, kind: .error, content: $0)
+        }
+        let layout = ConversationLayout(containerWidth: 600, horizontalSizeClass: .regular)
+        let client = OrderedHistoryPageClient(projects: [], page: SessionsPage(sessions: []))
+        let store = SessionStore(
+            appStore: makeIsolatedAppStore(), conversationStore: ConversationStore(),
+            logStore: LogStore(), clientFactory: { client }
+        )
+        let suite = "RuntimeErrorCardTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let view = VStack(spacing: 12) {
+            ForEach(messages) { message in
+                MessageRow(
+                    message: message, themeVersion: 0, layout: layout,
+                    showsActiveDeliveryStatus: false, showsCrossSessionOrigin: false,
+                    skills: [], retry: { _ in }, stop: {}, previewFile: { _ in throw CancellationError() }
+                )
+            }
+        }
+        .frame(width: 600)
+        .environmentObject(store)
+        .environmentObject(ThemeStore(defaults: defaults))
+        .environment(\.accessibilityEnabled, true)
+        let host = UIHostingController(rootView: view)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+            defaults.removePersistentDomain(forName: suite)
+        }
+
+        let copyDetails = L10n.text("ui.copy_error_details")
+        let copiedDetails = L10n.text("ui.error_details_copied")
+        _ = try await waitForRuntimeErrorCardElement(readable, in: window)
+        XCTAssertNil(runtimeErrorCardElement(technical, in: window))
+        XCTAssertNil(runtimeErrorCardElement(copyDetails, in: window))
+        _ = try await waitForRuntimeErrorCardElement(L10n.text("ui.error_run_failed"), in: window)
+        let show = try await waitForRuntimeErrorCardElement(L10n.text("ui.show_details"), in: window)
+        XCTAssertTrue(show.accessibilityActivate())
+
+        // 展开的详情可以直接复制原文，无需依赖 SwiftUI 滚动容器如何暴露文字节点。
+        let copy = try await waitForRuntimeErrorCardElement(copyDetails, in: window)
+        let pasteboard = UIPasteboard.general
+        let previousItems = pasteboard.items
+        defer { pasteboard.items = previousItems }
+        pasteboard.string = "Runtime error details copy fixture"
+        XCTAssertTrue(copy.accessibilityActivate())
+        _ = try await waitForRuntimeErrorCardElement(copiedDetails, in: window)
+        let appVersion = L10n.format("ui.app_version_value", SessionLogExportBuilder.currentAppVersion())
+        XCTAssertTrue(pasteboard.string == "\(appVersion)\n\(technical)", "详情应复制完整的运行失败原文")
+        XCTAssertNotNil(runtimeErrorCardElement(readable, in: window))
+
+        let hide = try await waitForRuntimeErrorCardElement(L10n.text("ui.hide_details"), in: window)
+        XCTAssertTrue(hide.accessibilityActivate())
+        _ = try await waitForRuntimeErrorCardElement(L10n.text("ui.show_details"), in: window)
+        XCTAssertNil(runtimeErrorCardElement(technical, in: window))
+        XCTAssertNil(runtimeErrorCardElement(copyDetails, in: window))
+        XCTAssertNil(runtimeErrorCardElement(copiedDetails, in: window))
+    }
+
+    private func waitForRuntimeErrorCardElement(_ label: String, in window: UIWindow) async throws -> NSObject {
+        let deadline = ContinuousClock.now + .seconds(3)
+        repeat {
+            window.layoutIfNeeded()
+            if let element = runtimeErrorCardElement(label, in: window) {
+                return element
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        } while ContinuousClock.now < deadline
+        return try XCTUnwrap(runtimeErrorCardElement(label, in: window), "Missing accessibility label: \(label)")
+    }
+
+    private func runtimeErrorCardElement(_ label: String, in root: UIView) -> NSObject? {
+        var visited: Set<ObjectIdentifier> = []
+        func search(_ object: NSObject) -> NSObject? {
+            guard visited.insert(ObjectIdentifier(object)).inserted else { return nil }
+            if object.accessibilityLabel == label { return object }
+            for case let child as NSObject in object.accessibilityElements ?? [] {
+                if let match = search(child) { return match }
+            }
+            let count = object.accessibilityElementCount()
+            if count != NSNotFound && count > 0 {
+                for index in 0..<count {
+                    if let child = object.accessibilityElement(at: index) as? NSObject,
+                       let match = search(child) { return match }
+                }
+            }
+            for subview in (object as? UIView)?.subviews ?? [] {
+                if let match = search(subview) { return match }
+            }
+            return nil
+        }
+        return search(root)
+    }
+
+    func testActiveProcessCollapsesByDefaultWhileCommentaryStaysVisible() async throws {
         for provider in [TimelineRuntimeProviderFixture.codex, .claude, .deepseek] {
             let fixture = try makeFixture(provider: provider)
             defer {
@@ -16,55 +120,61 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
                 ConversationTimelineViewport.testingViewObserver = nil
             }
             _ = try await waitForFirstReadableTail(in: fixture.host.view, provider: provider)
-            let steps: [CodexHistoryMessage] = (0..<2).map { (index: Int) -> CodexHistoryMessage in
-                let timestamp = Date(timeIntervalSince1970: Double(2_000 + index))
-                let ordinal = Int64(2_000 + index)
-                return CodexHistoryMessage(
-                    id: "live-process-\(index)", role: "assistant", kind: .commentary,
-                    content: index == 0 ? "检查配置" : "读取代码",
-                    createdAt: timestamp, turnID: "live-turn",
-                    timelineOrdinal: ordinal, turnLifecycle: .inProgress
-                )
-            }
+            let steps: [CodexHistoryMessage] = [
+                CodexHistoryMessage(
+                    id: "live-cmd-0", role: "system", kind: .commandSummary, content: "检查配置",
+                    activityPayload: ConversationActivityPayload(
+                        category: .runCommand, displayTitle: "检查配置", status: "completed"
+                    ),
+                    createdAt: Date(timeIntervalSince1970: 2_000), turnID: "live-turn",
+                    timelineOrdinal: 2_000, turnLifecycle: .inProgress
+                ),
+                CodexHistoryMessage(
+                    id: "live-cmd-1", role: "system", kind: .commandSummary, content: "读取代码",
+                    activityPayload: ConversationActivityPayload(
+                        category: .runCommand, displayTitle: "读取代码", status: "inProgress"
+                    ),
+                    createdAt: Date(timeIntervalSince1970: 2_001), turnID: "live-turn",
+                    timelineOrdinal: 2_001, turnLifecycle: .inProgress
+                ),
+                CodexHistoryMessage(
+                    id: "live-commentary-0", role: "assistant", kind: .commentary, content: "正在核对关键模块并运行验证。",
+                    createdAt: Date(timeIntervalSince1970: 2_002), turnID: "live-turn",
+                    timelineOrdinal: 2_002, turnLifecycle: .inProgress
+                ),
+            ]
             fixture.sessionStore.sessions[0].status = "running"
             fixture.sessionStore.sessions[0].activeTurnID = "live-turn"
             fixture.conversationStore.setHistory(steps, sessionID: fixture.primarySessionID)
             let source = fixture.conversationStore.timelineSource(for: fixture.primarySessionID)
             let first = try XCTUnwrap(source.messages.first { $0.stableID == steps[0].id })
             let second = try XCTUnwrap(source.messages.first { $0.stableID == steps[1].id })
-            let expandedDeadline = Date().addingTimeInterval(5)
-            var hasSeparateRows = false
+            let commentary = try XCTUnwrap(source.messages.first { $0.stableID == steps[2].id })
+            let deadline = Date().addingTimeInterval(5)
+            var matchesCollapsedWithCommentary = false
             repeat {
                 fixture.host.view.layoutIfNeeded()
                 if let firstView = fixture.markerViews.object(forKey: first.id as NSUUID),
                    let secondView = fixture.markerViews.object(forKey: second.id as NSUUID),
-                   firstView.window != nil, secondView.window != nil {
-                    hasSeparateRows = firstView !== secondView
+                   let commentaryView = fixture.markerViews.object(forKey: commentary.id as NSUUID),
+                   firstView.window != nil, secondView.window != nil, commentaryView.window != nil {
+                    matchesCollapsedWithCommentary = firstView === secondView && commentaryView !== firstView
                 }
-                if hasSeparateRows { break }
+                if matchesCollapsedWithCommentary { break }
                 try await Task.sleep(for: .milliseconds(16))
-            } while Date() < expandedDeadline
-            XCTAssertTrue(hasSeparateRows, "\(provider.label) 当前轮的两个过程步骤应各自显示")
+            } while Date() < deadline
+            XCTAssertTrue(
+                matchesCollapsedWithCommentary,
+                "\(provider.label) 进行中过程步骤应默认收起在同一个过程总览内，阶段性 commentary 保持独立显示"
+            )
 
-            // 不写入新消息，专门验证会话从 running 变为 idle 能触发 UI 重投影。
+            // 会话从 running 变为 idle 后继续保持收起与贴底稳定。
             fixture.sessionStore.sessions[0].status = "idle"
-            let collapsedDeadline = Date().addingTimeInterval(5)
-            var hasSharedSummary = false
-            repeat {
-                fixture.host.view.layoutIfNeeded()
-                if let firstView = fixture.markerViews.object(forKey: first.id as NSUUID),
-                   let secondView = fixture.markerViews.object(forKey: second.id as NSUUID),
-                   firstView.window != nil, secondView.window != nil {
-                    hasSharedSummary = firstView === secondView
-                }
-                if hasSharedSummary { break }
-                try await Task.sleep(for: .milliseconds(16))
-            } while Date() < collapsedDeadline
-            XCTAssertTrue(hasSharedSummary, "\(provider.label) 结束后两个步骤只共享同一个过程总览")
+            try await Task.sleep(for: .milliseconds(100))
             XCTAssertEqual(fixture.conversationStore.timelineSource(for: fixture.primarySessionID).revision, source.revision)
             let scrollView = try XCTUnwrap(conversationTimelineScrollView(in: fixture.host.view))
             try await assertReadableFramesStayAtTail(in: fixture.host.view, frameCount: 8,
-                                                     provider: provider, context: "过程自动收起")
+                                                     provider: provider, context: "进行中过程默认收起")
             XCTAssertLessThanOrEqual(distanceFromBottom(scrollView), 4)
         }
     }
@@ -293,6 +403,11 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
                     break
                 }
             }
+            if selectedAnchor != nil {
+                let transition = scrollView.superview?.subviews.first { $0 is HistoryViewportTransition }
+                XCTAssertNotNil(transition, "重新挂载前不能显示与原文无关的历史页")
+                XCTAssertEqual(transition?.isUserInteractionEnabled, false)
+            }
             try await Task.sleep(for: .milliseconds(16))
         } while Date() < deadline
 
@@ -365,6 +480,8 @@ final class ConversationTimelineRuntimeRegressionTests: XCTestCase {
             )
             try await Task.sleep(for: .milliseconds(16))
         }
+        XCTAssertFalse(scrollView.superview?.subviews.contains { $0 is HistoryViewportTransition } == true)
+
         var anchorItemCountByInput: [Int: Int] = [:]
         for record in commandRecorder.records where record.scope.sessionID == fixture.primarySessionID {
             if case .anchorItem = record.target {

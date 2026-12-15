@@ -85,6 +85,13 @@ final class WorkspaceSuggestionsSnapshotTests: SimplifiedChineseSnapshotTestCase
 /// 候选项目的路径要隐去电脑上的用户名，Linux 与 Windows 电脑同样适用。
 @MainActor
 final class WorkspaceSuggestionPathTests: XCTestCase {
+    func testOpenFailureMessageHidesRequestDetails() {
+        XCTAssertEqual(
+            OpenWorkspaceSheetModel.userFacingOpenFailure("HTTP 500: Synthetic backend detail"),
+            L10n.text("ui.error_host_error")
+        )
+    }
+
     func testCompactPathHidesHomeDirectoryOnEveryHostPlatform() {
         let cases: [(String, String)] = [
             ("/Users/alice/code/repo", "~/code/repo"),

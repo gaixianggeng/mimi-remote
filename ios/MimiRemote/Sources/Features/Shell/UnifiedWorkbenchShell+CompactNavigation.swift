@@ -128,6 +128,7 @@ extension UnifiedWorkbenchShell {
                 tokens: tokens
             ) {
                 workspaces(layout: layout, bottomContentMargin: bottomContentMargin)
+                    .environment(\.compactWorkspaceWidth, layout.containerWidth)
             }
             .hidesSystemWorkbenchTabBar(usesTabletBottomTabBar)
             .tabItem { compactTabItem(.workspaces) }
@@ -397,7 +398,9 @@ struct SessionBottomTabBarModifier: ViewModifier {
                 }
                 .onDisappear { isKeyboardVisible = false }
         } else {
-            content.toolbar(shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
+            content
+                .environment(\.phoneConversationDetailIsActive, isActiveDetail)
+                .toolbar(shouldHideTabBar ? .hidden : .automatic, for: .tabBar)
         }
     }
 }

@@ -41,13 +41,24 @@ func runTailcat(args []string) error {
 }
 
 func runTailcatWithWriters(args []string, stdout io.Writer, stderr io.Writer) error {
+	const subcommands = "status、enable、disable、pair、reset、configure、enter-managed、exit-managed、relay set 或 relay-set"
 	if len(args) < 2 {
-		return invalidOnboardingRequest(errors.New("tailcat 需要子命令：status、enable、disable、pair、reset、configure、enter-managed、exit-managed 或 relay-set"))
+		return invalidOnboardingRequest(errors.New("tailcat 需要子命令：" + subcommands))
+	}
+	if len(args) == 2 && isCommandHelpFlag(args[1]) {
+		fmt.Fprintln(stdout, "用法：agentd tailcat <子命令> [选项]")
+		fmt.Fprintln(stdout, "可用子命令："+subcommands)
+		return nil
 	}
 	action := strings.ToLower(strings.TrimSpace(args[1]))
 	if action == "relay" {
+		const relayUsage = "用法：agentd tailcat relay set --choice default|custom|mimi [--derp-map-url <地址>] --json"
+		if len(args) == 3 && isCommandHelpFlag(args[2]) {
+			fmt.Fprintln(stdout, relayUsage)
+			return nil
+		}
 		if len(args) < 3 || args[2] != "set" {
-			return invalidOnboardingRequest(errors.New("用法：tailcat relay set --choice default|custom|mimi [--derp-map-url <地址>] --json"))
+			return invalidOnboardingRequest(errors.New(relayUsage))
 		}
 		// 对外使用分层命令；内部 HTTP action 与早期草稿别名保持兼容。
 		args = append([]string{args[0], "relay-set"}, args[3:]...)

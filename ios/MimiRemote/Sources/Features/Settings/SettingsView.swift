@@ -534,7 +534,10 @@ struct SettingsValueLabel: View {
     var body: some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        HStack(alignment: .center, spacing: SettingsLayoutMetrics.iconSpacing) {
+        HStack(
+            alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center,
+            spacing: SettingsLayoutMetrics.iconSpacing
+        ) {
             Image(systemName: systemImage)
                 .font(.system(size: symbolPointSize, weight: .regular))
                 .symbolRenderingMode(.hierarchical)
@@ -546,26 +549,29 @@ struct SettingsValueLabel: View {
                 .accessibilityHidden(true)
 
             if let value {
-                ViewThatFits(in: .horizontal) {
-                    if !dynamicTypeSize.isAccessibilitySize {
+                let stacked = VStack(alignment: .leading, spacing: 4) {
+                    titleText(tokens: tokens)
+                    valueText(value, tokens: tokens)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                if dynamicTypeSize.isAccessibilitySize {
+                    stacked
+                } else {
+                    ViewThatFits(in: .horizontal) {
                         HStack(spacing: 12) {
                             titleText(tokens: tokens).fixedSize()
                             Spacer(minLength: 12)
                             valueText(value, tokens: tokens).fixedSize()
                         }
+                        stacked
                     }
-                    VStack(alignment: .leading, spacing: 4) {
-                        titleText(tokens: tokens)
-                        valueText(value, tokens: tokens)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 10)
                 }
             } else {
                 titleText(tokens: tokens)
             }
         }
-        // 标准行只规定下限。翻译变长或字体变大时必须能增加高度。
+        // 单行仍由最小行高控制，多行标题和副标题都与分隔线保持间距。
+        .padding(.vertical, 10)
         .frame(maxWidth: .infinity, minHeight: rowHeight, alignment: .leading)
         .contentShape(Rectangle())
         // 卡片内的分隔线从标题文字起画，图标列不被线切开。
@@ -629,231 +635,193 @@ struct AccountTokenUsageCard: View {
             .accessibilityElement(children: .contain)
     }
 
-    /// 卡片内只保留多运行时配额环与图例；外层分组标题已标明「Token 使用量」，
-    /// 图形本身自解释，文字标签由 accessibilityLabel 承担。
     private func quotaPanel(tokens: ThemeTokens, ringDiameter: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if let onlyItem = singleUsageItem {
-                singleWindowBar(item: onlyItem, tokens: tokens)
-            } else if dynamicTypeSize.isAccessibilitySize {
-                VStack(alignment: .leading, spacing: 14) {
-                    usageRings(tokens: tokens, diameter: 92)
-                    usageLegend(tokens: tokens)
-                }
+        let items = usageItems
+        return VStack(alignment: .leading) {
+            if items.count == 1, let item = items.first {
+                singleWindowBar(item: item, tokens: tokens)
             } else {
-                HStack(alignment: .center, spacing: 16) {
-                    usageRings(tokens: tokens, diameter: ringDiameter)
-                    usageLegend(tokens: tokens)
+                let layout = dynamicTypeSize.isAccessibilitySize
+                    ? AnyLayout(VStackLayout(alignment: .leading, spacing: 14))
+                    : AnyLayout(HStackLayout(alignment: .center, spacing: 20))
+                layout {
+                    // 各环对应独立额度。环心留空，百分比与各自的窗口一起显示和朗读。
+                    CombinedUsageRingsGraphic(
+                        items: items,
+                        expectedRingCount: Self.ringCount(forItemCount: items.count),
+                        diameter: dynamicTypeSize.isAccessibilitySize ? 92 : ringDiameter,
+                        lineWidth: 6,
+                        ringSpacing: 6
+                    )
+                    usageLegend(items: items, tokens: tokens)
                 }
             }
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings.tokenUsage.quota")
     }
 
-    /// 只接了一个 runtime（例如没有 Claude 通道）时，三环退化成一条进度条。
-    private var singleUsageItem: CombinedUsageItem? {
-        let items = usageItems
-        return items.count == 1 ? items[0] : nil
-    }
-
-    /// 只有 2 个有效窗口时（例如仅启用 Gemini 或仅启用 Claude），画 2 环而非 3 环，
-    /// 避免最内侧永远留一条空灰轨；空态占位或 3 窗口时保持 3 环。
     static func ringCount(forItemCount itemCount: Int) -> Int {
         itemCount == 2 ? 2 : 3
     }
 
-    private func usageRings(tokens: ThemeTokens, diameter: CGFloat) -> some View {
-        let ringCount = Self.ringCount(forItemCount: usageItems.count)
-        return VStack(spacing: 6) {
-            ZStack {
-                CombinedUsageRingsGraphic(
-                    items: usageItems,
-                    expectedRingCount: ringCount,
-                    diameter: diameter,
-                    lineWidth: Self.ringLineWidth,
-                    ringSpacing: Self.ringSpacing
-                )
-
-                // 三个百分比平权并列时，用户看不出哪个窗口先耗尽。环心只放最紧张的那个，
-                // 明细仍由右侧图例给出。无障碍字号下环心装不下，改由图例独自承担。
-                //
-                // 环心不再重复写出窗口名：最短的那条弧本身就指明了是哪个窗口，
-                // 再写一遍 provider · window 会让同一条信息在卡片上出现第三次。
-                // 数字用正文色而不是该窗口的 tint——tint 是为环形轨道挑的，
-                // 放到浅色底上做文字达不到需要的对比度。
-                if !dynamicTypeSize.isAccessibilitySize, let tightestItem {
-                    Text(tightestItem.window.remainingPercentText ?? "—")
-                        .font(themeStore.uiFont(.footnote, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(tokens.primaryText)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.6)
-                        .frame(width: Self.ringInnerHoleDiameter(for: diameter, ringCount: ringCount))
-                }
-            }
-            .frame(width: diameter, height: diameter)
-        }
-        // 环形和环心数字是同一条信息，拆成两个元素读会让 VoiceOver 念出无意义的裸数字。
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(L10n.text("ui.current_remaining"))
-        .accessibilityValue(ringsAccessibilityValue)
-    }
-
-    private static let ringLineWidth: CGFloat = 6
-    // 环间距直接决定环心可用宽度：8pt 时 84 直径只剩 22pt，放不下「17%」会被截成「1...」。
-    private static let ringSpacing: CGFloat = 6
-
-    /// N 环由外到内每层缩小 (lineWidth + ringSpacing) * 2；环心可用宽度是最内环再去掉一个线宽。
-    private static func ringInnerHoleDiameter(for diameter: CGFloat, ringCount: Int = 3) -> CGFloat {
-        let step = (ringLineWidth + ringSpacing) * 2
-        let innerIndex = max(ringCount - 1, 0)
-        return max(diameter - step * CGFloat(innerIndex) - ringLineWidth, 24)
-    }
-
-    /// 剩余比例最低的窗口，也就是最先耗尽的那个。没有可用进度时不猜。
-    private var tightestItem: CombinedUsageItem? {
-        usageItems
-            .filter { $0.window.remainingProgress != nil }
-            .min { ($0.window.remainingProgress ?? 1) < ($1.window.remainingProgress ?? 1) }
-    }
-
-    private var ringsAccessibilityValue: String {
-        let items = usageItems
-        guard !items.isEmpty else {
-            return L10n.text("ui.token_activity_waiting")
-        }
-        return items
-            .map { "\($0.providerName) \($0.window.label) \($0.window.remainingPercentText ?? "—")" }
-            .joined(separator: ", ")
+    /// 即使本地化时间恰巧显示为同一分钟，也不能把不同时刻的重置合并。
+    private func sharedResetText(for items: [CombinedUsageItem]) -> String? {
+        guard let first = items.first?.window, !first.resetText.isEmpty,
+              items.dropFirst().allSatisfy({
+                  $0.window.resetDate == first.resetDate && $0.window.resetText == first.resetText
+              }) else { return nil }
+        return first.resetText
     }
 
     @ViewBuilder
-    private func usageLegend(tokens: ThemeTokens) -> some View {
-        let items = usageItems
-
+    private func usageLegend(items: [CombinedUsageItem], tokens: ThemeTokens) -> some View {
         if items.isEmpty {
-            VStack(alignment: .leading, spacing: 5) {
-                if includesCodex {
-                    Text(codexDisplay.creditText)
-                }
-                if includesClaude {
-                    Text(claudeDisplay.creditText)
-                }
-                if includesAgy {
-                    Text(agyDisplay.creditText)
+            VStack(alignment: .leading, spacing: 6) {
+                if includesCodex { Text(codexDisplay.creditText) }
+                if includesClaude { Text(claudeDisplay.creditText) }
+                if includesAgy { Text(agyDisplay.creditText) }
+                if !includesCodex && !includesClaude && !includesAgy {
+                    Text(L10n.text("ui.account_usage_has_not_been_obtained_yet"))
                 }
             }
-            .font(themeStore.uiFont(.caption))
-            .foregroundStyle(tokens.secondaryText)
+            .settingsCaptionStyle()
+            .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            // 一行还是两行必须整组一起决定。让每项各自 ViewThatFits 会出现
-            // 「第一项一行、第二项两行、第三项又一行」的锯齿，看着就是乱换行。
-            ViewThatFits(in: .horizontal) {
-                if !dynamicTypeSize.isAccessibilitySize {
-                    legendStack(items: items, tokens: tokens, usesSingleLine: true)
+            let sharedReset = sharedResetText(for: items)
+            VStack(alignment: .leading, spacing: 10) {
+                legendHeader(reset: sharedReset)
+                ViewThatFits(in: .horizontal) {
+                    if horizontalSizeClass == .regular && !dynamicTypeSize.isAccessibilitySize {
+                        // 宽屏把窗口和值放在同一列，避免跨过整个详情栏找对应数字。
+                        HStack(alignment: .top, spacing: 18) {
+                            ForEach(items) { item in
+                                legendItem(item, tokens: tokens, column: true, showsReset: sharedReset == nil)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                    }
+
+                    VStack(alignment: .leading, spacing: sharedReset == nil ? 10 : 7) {
+                        ForEach(items) { item in
+                            ViewThatFits(in: .horizontal) {
+                                legendItem(item, tokens: tokens, column: false, showsReset: sharedReset == nil)
+                                legendItem(item, tokens: tokens, column: true, showsReset: sharedReset == nil)
+                            }
+                        }
+                    }
                 }
-                legendStack(items: items, tokens: tokens, usesSingleLine: false)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
-    private func legendStack(
-        items: [CombinedUsageItem],
-        tokens: ThemeTokens,
-        usesSingleLine: Bool
-    ) -> some View {
-        VStack(alignment: .leading, spacing: usesSingleLine ? 7 : 10) {
-            ForEach(items) { item in
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(item.tint)
-                        .frame(width: 7, height: 7)
-                        .accessibilityHidden(true)
-
-                    legendItemContent(
-                        item: item,
-                        tokens: tokens,
-                        usesSingleLine: usesSingleLine
-                    )
+    private func legendHeader(reset: String?) -> some View {
+        let heading = Text(L10n.text("ui.current_remaining"))
+            .settingsSectionHeaderStyle()
+        return ViewThatFits(in: .horizontal) {
+            if let reset {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    heading
+                    Spacer(minLength: 0)
+                    resetLabel(reset)
                 }
-                .accessibilityElement(children: .combine)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                heading
+                if let reset { resetLabel(reset) }
             }
         }
+        .accessibilityElement(children: .combine)
     }
 
-    /// 窄列(iPhone 环形右侧只有约 240pt)放不下三段，就把重置时间落到第二行；
-    /// iPad 的图例列宽得多，一行就能同时给出窗口、重置时间和剩余比例。
-    /// 固定成两行会让 iPad 显得拥挤，固定成一行则会在 iPhone 上被压扁。
-    @ViewBuilder
-    private func legendItemContent(
-        item: CombinedUsageItem,
+    private func legendItem(
+        _ item: CombinedUsageItem,
         tokens: ThemeTokens,
-        usesSingleLine: Bool
+        column: Bool,
+        showsReset: Bool
     ) -> some View {
-        let name = Text("\(item.providerName) · \(item.window.label)")
-            .font(themeStore.uiFont(.caption, weight: .medium))
+        let layout = column
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Circle()
+                .fill(item.tint)
+                .frame(width: 7, height: 7)
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 3) {
+                layout {
+                    windowName(item, tokens: tokens)
+                    if !column { Spacer(minLength: 0) }
+                    Text(item.window.remainingPercentText ?? "—")
+                        .settingsTitleFont(weight: .semibold)
+                        .monospacedDigit()
+                        .foregroundStyle(item.window.remainingProgress == nil ? tokens.secondaryText : tokens.primaryText)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                if showsReset { resetLabel(item.window.resetText) }
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(item.window.accessibilityName)
+        .accessibilityValue(usageDescription(item))
+    }
+
+    private func windowName(_ item: CombinedUsageItem, tokens: ThemeTokens) -> some View {
+        Text("\(item.providerName) · \(item.window.label)")
+            .settingsDetailFont(weight: .medium)
             .foregroundStyle(tokens.primaryText)
-
-        // 只有「还剩多少」而没有「什么时候回血」，用户没法判断要不要现在省着用。
-        let reset = Text(item.window.resetText)
-            .font(themeStore.uiFont(.caption2))
-            .foregroundStyle(tokens.tertiaryText)
-
-        let percent = Text(item.window.remainingPercentText ?? "—")
-            .font(themeStore.uiFont(.caption, weight: .semibold))
-            .monospacedDigit()
-            .foregroundStyle(
-                item.window.remainingProgress == nil ? tokens.secondaryText : tokens.primaryText
-            )
-
-        if usesSingleLine {
-            HStack(spacing: 8) {
-                name.lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                reset.lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 8)
-                percent
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    name
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? 3 : 1)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 4)
-                    percent
-                }
-                reset.lineLimit(1).minimumScaleFactor(0.8)
-            }
-        }
+            .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// 只有一个窗口时三环里两条是空轨道，大半个圆是无意义的留白。
-    /// 单窗口改用一条占满宽度的进度条，同样的信息密度换来更少的空白。
+    private func resetLabel(_ text: String) -> some View {
+        Text(text)
+            .settingsCaptionStyle()
+            .monospacedDigit()
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func usageDescription(_ item: CombinedUsageItem) -> String {
+        L10n.format("ui.usage_window_accessibility_value", item.window.remainingText, item.window.resetText)
+    }
+
     private func singleWindowBar(item: CombinedUsageItem, tokens: ThemeTokens) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            // 窗口、重置时间和剩余比例挤在一行，配额区就只占两行；
-            // 原先标题、进度条、重置各占一行，把整张卡压得头重脚轻。
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("\(item.providerName) · \(item.window.label)")
-                    .font(themeStore.uiFont(.subheadline, weight: .medium))
-                    .foregroundStyle(tokens.primaryText)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+        let name = windowName(item, tokens: tokens)
+        let reset = resetLabel(item.window.resetText)
+        let remaining = Text(item.window.remainingText)
+            .settingsTitleFont(weight: .semibold)
+            .monospacedDigit()
+            .foregroundStyle(tokens.primaryText)
+            .fixedSize(horizontal: false, vertical: true)
 
-                Text(item.window.resetText)
-                    .font(themeStore.uiFont(.caption))
-                    .foregroundStyle(tokens.tokenActivityAxisText)
-                    .lineLimit(1)
+        return VStack(alignment: .leading, spacing: 9) {
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    name
+                    reset
+                    Spacer(minLength: 0)
+                    remaining
+                }
 
-                Spacer(minLength: 8)
-
-                Text(item.window.remainingPercentText ?? "—")
-                    // 单窗口时这是卡片里唯一的数字，但不该大到压过下方点格图。
-                    .font(themeStore.uiFont(.callout, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(tokens.primaryText)
+                VStack(alignment: .leading, spacing: 4) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            name
+                            Spacer(minLength: 0)
+                            remaining
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            name
+                            remaining
+                        }
+                    }
+                    reset
+                }
             }
 
             GeometryReader { proxy in
@@ -874,8 +842,8 @@ struct AccountTokenUsageCard: View {
             .frame(height: 6)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(L10n.text("ui.current_remaining"))
-        .accessibilityValue(ringsAccessibilityValue)
+        .accessibilityLabel(item.window.accessibilityName)
+        .accessibilityValue(usageDescription(item))
     }
 
     /// 服务端的 primary/secondary 槽位并不稳定，因此按真实时长选择而不是写死槽位。

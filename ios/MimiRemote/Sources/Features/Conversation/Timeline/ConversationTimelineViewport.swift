@@ -10,8 +10,21 @@ final class ConversationTimelineViewport {
 #endif
 
     struct Anchor {
-        let candidates: [(id: UUID, frame: CGRect)]
+        fileprivate(set) var candidates: [(id: UUID, frame: CGRect)]
+        fileprivate var paragraph: Paragraph?
     }
+
+    fileprivate struct Paragraph {
+        let messageID: UUID
+        weak var view: MessageTextView?
+        let revision: UInt
+        let minY: CGFloat
+    }
+
+    private weak var historyTransition: HistoryViewportTransition?
+
+    // 段落已保位后，若原生文本被回收，不能再用展开前的行顶把整段拉回。
+    private var compensatedRow: (id: UUID, minY: CGFloat)?
 
     private struct WeakView {
         weak var value: UIView?
@@ -37,6 +50,11 @@ final class ConversationTimelineViewport {
         )
     }
 
+    var mountedTailMetrics: ConversationTimelineScrollMetrics? {
+        guard scrollView?.window != nil, let metrics, metrics.contentHeight > 0 else { return nil }
+        return metrics
+    }
+
     var isUserScrolling: Bool {
         guard let scrollView else { return false }
         return scrollView.isTracking || scrollView.isDragging || scrollView.isDecelerating
@@ -51,7 +69,7 @@ final class ConversationTimelineViewport {
 
     @discardableResult
     func scrollToTail(animated: Bool) -> Bool {
-        guard let scrollView, let metrics else { return false }
+        guard let scrollView, let metrics = mountedTailMetrics else { return false }
         // 显式回底直接使用 List 的原生视口；尾部哨兵暂未布局也能到达实际最底部。
         scrollView.setContentOffset(
             CGPoint(x: scrollView.contentOffset.x, y: metrics.maximumOffsetY), animated: animated
@@ -63,6 +81,7 @@ final class ConversationTimelineViewport {
         // List 会复用同一个原生标记展示另一条消息。旧 UUID 不能继续读取这块
         // UIView 的新 frame；保留空注册，避免退回异步缓存的旧几何。
         // 折叠过程可能共享数百个消息 ID，逐项 Array.contains 会把一次绑定放大为平方级扫描。
+        (view as? ConversationHistoryAnchorView.MarkerView)?.messageIDs = messageIDs
         let currentIDs = Set(messageIDs)
         for (id, registered) in views where registered.value === view && !currentIDs.contains(id) {
             views[id] = WeakView(value: nil)
@@ -95,11 +114,28 @@ final class ConversationTimelineViewport {
         }
     }
 
-    func captureVisibleAnchor() -> Anchor? {
+    func captureVisibleAnchor(preferText: Bool = false) -> Anchor? {
         releaseAnchor()
         guard let scrollView else { return nil }
-        let visibleFrame = scrollView.convert(scrollView.bounds, to: nil)
-        let candidates = visibleIDs.compactMap { id -> (id: UUID, frame: CGRect)? in
+        let visibleFrame = scrollView.convert(scrollView.bounds.inset(by: scrollView.adjustedContentInset), to: nil)
+        // 刚停下时 SwiftUI 的可见性回调可能仍对应上一个屏幕。只从当前原生可见行补齐注册。
+        var ids = visibleIDs
+        if let list = scrollView as? UICollectionView {
+            var pending: [UIView] = list.visibleCells
+            while let view = pending.popLast() {
+                guard !view.isHidden, view.alpha > 0.01 else { continue }
+                if let marker = view as? ConversationHistoryAnchorView.MarkerView {
+                    for (index, id) in marker.messageIDs.enumerated() {
+                        views[id] = WeakView(value: marker)
+                        sharedFrameOrder[id] = index
+                        ids.insert(id)
+                    }
+                } else if !(view is UITextView) {
+                    pending.append(contentsOf: view.subviews)
+                }
+            }
+        }
+        let candidates = ids.compactMap { id -> (id: UUID, frame: CGRect)? in
             guard let frame = currentFrame(for: id), frame.intersects(visibleFrame) else { return nil }
             return (id, frame)
         }.sorted { lhs, rhs in
@@ -111,24 +147,96 @@ final class ConversationTimelineViewport {
             }
             return lhs.id.uuidString < rhs.id.uuidString
         }
-        guard let first = candidates.first else { return nil }
+        guard !candidates.isEmpty else { return nil }
+        var anchor = Anchor(candidates: candidates)
+        if preferText, let paragraph = visibleParagraph(in: visibleFrame, candidates: candidates) {
+            anchor.paragraph = paragraph
+            // 行被回收时按正文所属的消息定位，不能用屏幕上方仅剩一点的超长上一行。
+            if let index = anchor.candidates.firstIndex(where: { $0.id == paragraph.messageID }), index > 0 {
+                anchor.candidates.insert(anchor.candidates.remove(at: index), at: 0)
+            }
+        }
         // 补齐可能删除摘要或暂时把首个候选移出屏幕，保留其他可见消息作为退路。
         retainedIDs = Set(candidates.map(\.id))
 #if DEBUG
+        let first = anchor.candidates[0]
         Self.testingSelectionObserver?(first.id, first.frame)
 #endif
-        return Anchor(candidates: candidates)
+        return anchor
+    }
+
+    // 图片可能在一条跨屏回复的中间展开。只在建锚时检查屏内的原生行，不扫描历史。
+    private func visibleParagraph(
+        in area: CGRect,
+        candidates: [(id: UUID, frame: CGRect)]
+    ) -> Paragraph? {
+        // 避免只剩一行边缘的旧段落压过正在阅读的正文。
+        let readingY = area.minY + area.height / 3
+        var closest = CGFloat.infinity
+        var best: Paragraph?
+        var visited = Set<ObjectIdentifier>()
+        for candidate in candidates where candidate.frame.intersects(area) {
+            guard let marker = views[candidate.id]?.value,
+                  let cell = containingCell(of: marker),
+                  visited.insert(ObjectIdentifier(cell)).inserted else { continue }
+            var pending = [cell]
+            while let view = pending.popLast() {
+                guard !view.isHidden, view.alpha > 0.01 else { continue }
+                guard let text = view as? MessageTextView else {
+                    pending.append(contentsOf: view.subviews)
+                    continue
+                }
+                let frame = text.convert(text.bounds, to: nil)
+                let visible = frame.intersection(area)
+                guard !visible.isEmpty, frame.intersects(candidate.frame) else { continue }
+                let distance = max(visible.minY - readingY, readingY - visible.maxY, 0)
+                guard distance < closest else { continue }
+                closest = distance
+                best = Paragraph(messageID: candidate.id, view: text, revision: text.contentRevision, minY: frame.minY)
+            }
+            if closest == 0 { break }
+        }
+        return best
+    }
+
+    private func containingCell(of view: UIView) -> UIView? {
+        var node = view.superview
+        while let current = node, current !== scrollView {
+            if current is UICollectionViewCell || current is UITableViewCell { return current }
+            node = current.superview
+        }
+        return nil
     }
 
     func correctedOffset(for anchor: Anchor) -> CGFloat? {
-        guard let metrics,
-              let candidate = anchor.candidates.first(where: { currentFrame(for: $0.id) != nil }),
+        guard let metrics else { return nil }
+        if let paragraph = anchor.paragraph, let text = paragraph.view,
+           text.contentRevision == paragraph.revision, !text.isHidden, !text.bounds.isEmpty,
+           let marker = views[paragraph.messageID]?.value,
+           let cell = containingCell(of: marker), text.isDescendant(of: cell),
+           let row = currentFrame(for: paragraph.messageID) {
+            let frame = text.convert(text.bounds, to: nil)
+            if row.intersects(frame) {
+                compensatedRow = (paragraph.messageID, row.minY - (frame.minY - paragraph.minY))
+                return Self.preservedOffset(
+                    currentOffsetY: metrics.contentOffsetY,
+                    currentAnchorMinY: frame.minY,
+                    baselineAnchorMinY: paragraph.minY,
+                    minimumOffsetY: metrics.minimumOffsetY,
+                    maximumOffsetY: metrics.maximumOffsetY
+                )
+            }
+        }
+        let preferred = compensatedRow.flatMap { row in
+            anchor.candidates.first { $0.id == row.id && currentFrame(for: row.id) != nil }
+        }
+        guard let candidate = preferred ?? anchor.candidates.first(where: { currentFrame(for: $0.id) != nil }),
               let frame = currentFrame(for: candidate.id) else { return nil }
         // frame 与 offset 在同一 UIKit 时刻读取，不能再次补偿 List 已完成的自动保位。
         return Self.preservedOffset(
             currentOffsetY: metrics.contentOffsetY,
             currentAnchorMinY: frame.minY,
-            baselineAnchorMinY: candidate.frame.minY,
+            baselineAnchorMinY: compensatedRow.flatMap { $0.id == candidate.id ? $0.minY : nil } ?? candidate.frame.minY,
             minimumOffsetY: metrics.minimumOffsetY,
             maximumOffsetY: metrics.maximumOffsetY
         )
@@ -145,7 +253,47 @@ final class ConversationTimelineViewport {
         return min(max(minimumOffsetY, maximumOffsetY), max(minimumOffsetY, corrected))
     }
 
+    /// 仅在历史插入或补齐时短暂保留原正文的合成画面。List 继续布局、挂载和响应触摸，
+    /// 不依赖估算高度，也不让“旧行已回收、代理还未找回”的中间页出现在屏幕上。
+    func beginHistoryTransition(for anchor: Anchor, canvas: UIColor) {
+        guard let list = scrollView as? UICollectionView, list.window != nil, !isUserScrolling,
+              let parent = list.superview, !list.bounds.isEmpty, list.numberOfSections > 0 else { return }
+        let oldCount = list.numberOfItems(inSection: 0)
+        let oldHeight = list.contentSize.height
+        let started = CACurrentMediaTime()
+        let transition: HistoryViewportTransition
+        if let historyTransition {
+            transition = historyTransition
+        } else {
+            guard let content = list.snapshotView(afterScreenUpdates: false) else { return }
+            transition = HistoryViewportTransition(frame: list.convert(list.bounds, to: parent))
+            transition.backgroundColor = canvas
+            transition.isUserInteractionEnabled = false
+            transition.accessibilityElementsHidden = true
+            content.frame = transition.bounds
+            transition.addSubview(content)
+            parent.insertSubview(transition, aboveSubview: list)
+            historyTransition = transition
+        }
+        transition.waitForLayout { [weak self, weak list, weak transition] in
+            guard let self, let list, let transition, let parent = transition.superview,
+                  list === self.scrollView, list.superview === parent, list.window != nil,
+                  transition.frame == list.convert(list.bounds, to: parent),
+                  !self.isUserScrolling else { return .cancel }
+            // 同行数的历史替换可能只改变高度。不要把旧布局的零偏差当成新布局已就绪。
+            guard list.numberOfSections > 0,
+                  list.numberOfItems(inSection: 0) != oldCount || list.contentSize.height != oldHeight
+                    || CACurrentMediaTime() - started >= 0.06,
+                  let target = self.correctedOffset(for: anchor),
+                  abs(target - list.contentOffset.y) < 1 else { return .waiting }
+            return .settled
+        }
+    }
+
     func releaseAnchor() {
+        historyTransition?.finish()
+        historyTransition = nil
+        compensatedRow = nil
         for id in retainedIDs where !visibleIDs.contains(id) {
             frames.removeValue(forKey: id)
             sharedFrameOrder.removeValue(forKey: id)
@@ -155,6 +303,9 @@ final class ConversationTimelineViewport {
     }
 
     func reset() {
+        historyTransition?.finish()
+        historyTransition = nil
+        compensatedRow = nil
         scrollView = nil
         frames.removeAll()
         sharedFrameOrder.removeAll()
@@ -176,7 +327,49 @@ final class ConversationTimelineViewport {
             }
             return view.convert(view.bounds, to: nil)
         }
-        return frames[id]
+        // List 回收行后不能用上一屏的异步 frame 冒充实际位置，否则不会按行 ID 找回原文。
+        return scrollView is UICollectionView ? nil : frames[id]
+    }
+}
+
+/// 下一次触摸或会话切换立即结束，连续两帧稳定即可交还显示。
+@MainActor
+final class HistoryViewportTransition: UIView {
+    enum State { case waiting, settled, cancel }
+    private var check: (() -> State)?
+    private var link: CADisplayLink?
+    private var stableFrames = 0
+    private var deadline: CFTimeInterval = 0
+
+    func waitForLayout(_ check: @escaping () -> State) {
+        self.check = check
+        stableFrames = 0
+        guard link == nil else { return }
+        deadline = CACurrentMediaTime() + 0.25
+        let link = CADisplayLink(target: self, selector: #selector(checkFrame))
+        self.link = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    @objc private func checkFrame() {
+        guard window != nil, CACurrentMediaTime() < deadline, let check else {
+            finish()
+            return
+        }
+        switch check() {
+        case .waiting: stableFrames = 0
+        case .cancel: finish()
+        case .settled:
+            stableFrames += 1
+            if stableFrames == 2 { finish() }
+        }
+    }
+
+    func finish() {
+        link?.invalidate()
+        link = nil
+        check = nil
+        removeFromSuperview()
     }
 }
 

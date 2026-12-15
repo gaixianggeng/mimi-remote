@@ -22,7 +22,20 @@ extension ComposerView {
 
     @inline(never)
     func composerPresentationsBox(_ content: AnyView) -> AnyView {
-        AnyView(composerPresentations(content))
+        let presented = AnyView(composerPresentations(content))
+        return AnyView(
+            presented.alert(
+                L10n.text("ui.sending_failed"),
+                isPresented: Binding(
+                    get: { deepSeekPermissionAlertLease.map(sessionStore.isSelectionLeaseCurrent) == true },
+                    set: { if !$0 { deepSeekPermissionAlertLease = nil } }
+                )
+            ) {
+                Button(L10n.text("ui.got_it"), role: .cancel) {}
+            } message: {
+                Text(L10n.text("ui.deepseek_requires_full_access"))
+            }
+        )
     }
 
     @inline(never)
@@ -39,10 +52,7 @@ extension ComposerView {
 
     @inline(never)
     func phoneComposerCardBox(tokens: ThemeTokens) -> AnyView {
-        if phoneKeyboardVisible != nil {
-            return AnyView(integratedPhoneComposerCard(tokens: tokens))
-        }
-        return AnyView(phoneComposerCard(tokens: tokens))
+        AnyView(integratedPhoneComposerCard(tokens: tokens))
     }
 
     @inline(never)
@@ -61,14 +71,16 @@ extension ComposerView {
     }
 
     // MARK: 工具栏
-    // 宽档与紧凑档两条分支都在 `primaryComposerToolbar` 的组合类型里，
-    // 所以两边都只经下面的方法放控件。
+    // 每个分组独立擦除，重排时不把多个 Menu 的完整类型带回输入卡。
+    @inline(never)
+    func contextControlsBox() -> AnyView {
+        AnyView(composerContextControlsRow)
+    }
 
     @inline(never)
     func compactLeadingControlsBox(
         showsModelTitle: Bool,
-        includesAddContent: Bool,
-        includesModel: Bool = true
+        includesAddContent: Bool
     ) -> AnyView {
         // iPhone 运行态把投递方式收进设置菜单，避免第六个控件挤破 320–390pt 工具栏。
         // iPad 保留原有平铺入口。
@@ -80,34 +92,15 @@ extension ComposerView {
                 addControl: includesAddContent
                     ? addContentControlBox()
                     : AnyView(Color.clear.frame(width: 44, height: 44)),
-                modelControl: includesModel ? modelControlBox(showsTitle: showsModelTitle) : nil,
+                modelControl: modelControlBox(showsTitle: showsModelTitle),
                 deliveryControl: deliveryControl
             )
         )
     }
 
     @inline(never)
-    func phoneModelPillBox(tokens: ThemeTokens) -> AnyView {
-        guard composerTurnSettingsPolicy.allowsTurnSettingsEditing else {
-            return AnyView(unavailablePhoneModelPill(tokens: tokens))
-        }
-        return AnyView(phoneModelPillControl(tokens: tokens))
-    }
-
-    @inline(never)
-    func phoneComposerHeaderBox(tokens: ThemeTokens) -> AnyView {
-        if hasComposerStatusTrayContent {
-            return AnyView(
-                composerStatusTray(
-                    inlineAccessory: phoneModelPillBox(tokens: tokens)
-                )
-            )
-        }
-        return AnyView(
-            phoneModelPillBox(tokens: tokens)
-                .padding(.horizontal, 2)
-                .padding(.top, 2)
-        )
+    func composerStatusHeaderBox() -> AnyView {
+        AnyView(composerStatusTray)
     }
 
     @inline(never)

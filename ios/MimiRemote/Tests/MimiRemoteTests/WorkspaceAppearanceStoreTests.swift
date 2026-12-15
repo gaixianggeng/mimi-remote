@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import XCTest
 @testable import MimiRemote
 
@@ -922,5 +923,42 @@ final class WorkspaceAppearanceStoreTests: XCTestCase {
         )
         XCTAssertEqual(assignments[newID]?.id, "sun-wukong")
         XCTAssertEqual(assignments["second-project"]?.id, "tang-sanzang")
+    }
+
+    func testEmojiTintIndexMatchesSHA256AndUsesDictionaryCache() {
+        WorkspaceAppearanceStore.resetTintIndexCacheForTesting()
+        defer { WorkspaceAppearanceStore.resetTintIndexCacheForTesting() }
+
+        XCTAssertEqual(WorkspaceAppearanceStore.tintIndex(for: "🐱", count: 0), 0)
+        XCTAssertEqual(WorkspaceAppearanceStore.tintIndex(for: "🐱", count: -3), 0)
+        XCTAssertEqual(WorkspaceAppearanceStore.emojiTintHashComputeCountForTesting, 0)
+
+        let samples = ["🐱", "🤖", "🧑‍💻", "🌈"]
+        for (offset, emoji) in samples.enumerated() {
+            let expectedDigest = SHA256.hash(data: Data(emoji.utf8))
+            var expectedPrefix: UInt64 = 0
+            for byte in expectedDigest.prefix(8) {
+                expectedPrefix = (expectedPrefix << 8) | UInt64(byte)
+            }
+
+            XCTAssertEqual(
+                WorkspaceAppearanceStore.tintIndex(for: emoji, count: 7),
+                Int(expectedPrefix % 7)
+            )
+            XCTAssertEqual(WorkspaceAppearanceStore.emojiTintHashComputeCountForTesting, offset + 1)
+
+            // 同一个 Emoji 重复查表或换调色板长度均应命中缓存，不再重复算 SHA256。
+            for _ in 0..<5 {
+                XCTAssertEqual(
+                    WorkspaceAppearanceStore.tintIndex(for: emoji, count: 7),
+                    Int(expectedPrefix % 7)
+                )
+                XCTAssertEqual(
+                    WorkspaceAppearanceStore.tintIndex(for: emoji, count: 12),
+                    Int(expectedPrefix % 12)
+                )
+            }
+            XCTAssertEqual(WorkspaceAppearanceStore.emojiTintHashComputeCountForTesting, offset + 1)
+        }
     }
 }

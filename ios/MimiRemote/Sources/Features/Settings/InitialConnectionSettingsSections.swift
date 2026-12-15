@@ -188,6 +188,7 @@ struct InitialConnectionSettingsSections: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.layoutDirection) private var layoutDirection
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.deviceConnectionPhase) private var deviceConnectionPhase
     @Environment(\.settingsSheetDismiss) private var settingsSheetDismiss
     @Environment(\.enterWorkbenchFromInitialSetup) private var enterWorkbenchFromInitialSetup
@@ -384,9 +385,18 @@ struct InitialConnectionSettingsSections: View {
         DeviceRouteProbeState(appStore: appStore, presentation: devicePresentation)
     }
 
+    private var usesLANDeviceProbe: Bool { DeviceLANRouteProbeTarget(appStore) != nil }
+
+    private var automaticLANRouteProbeTarget: DeviceLANRouteProbeTarget? {
+        guard probesRouteAutomatically, scenePhase == .active, deviceConnectionPhase == .settled,
+              appStore.isConfigured, !automaticRouteProbeState.waitsForConnection else { return nil }
+        return DeviceLANRouteProbeTarget(appStore)
+    }
+
     /// 切到这台电脑就该直接看到延迟，不必先点刷新；30 秒内已有结果就不重复打扰网络。
     private func autoRefreshRouteProbeIfNeeded() async {
-        guard probesRouteAutomatically, mode == .deviceHome, appStore.isConfigured else { return }
+        guard probesRouteAutomatically, mode == .deviceHome, appStore.isConfigured,
+              !usesLANDeviceProbe else { return }
         // 新鲜度按电脑判断：上一台电脑 10 秒前测过，不等于这一台不用测。
         guard !automaticRouteProbeState.waitsForConnection else { return }
         if routeProbeBelongsToActiveProfile && !(appStore.connectionStatus.isConnected && routeProbeFailed) {
@@ -408,6 +418,10 @@ struct InitialConnectionSettingsSections: View {
 
         if let current = model.current {
             currentComputerSection(current, tokens: tokens)
+                .task(id: automaticLANRouteProbeTarget) {
+                    guard automaticLANRouteProbeTarget != nil else { return }
+                    await DeviceLANRouteProbeTarget.pollWhileVisible { await refreshRouteProbe() }
+                }
             otherComputersSection(model.others, ownsPresentation: false)
         } else if !model.others.isEmpty {
             // 忘记当前电脑后仍会留下已保存的其它电脑；此时由这一组承接确认弹窗。
@@ -491,7 +505,9 @@ struct InitialConnectionSettingsSections: View {
         RouteStatusRow(
             value: devicePresentation.pendingRouteTitle ?? routeProbeSummary,
             isFailed: !devicePresentation.isConnecting && routeProbeFailed,
-            isBusy: !devicePresentation.isConnecting && draft.isProbingRoute,
+            isBusy: !devicePresentation.isConnecting && (
+                usesLANDeviceProbe ? draft.isManuallyProbingRoute : draft.isProbingRoute
+            ),
             isEnabled: appStore.isConfigured && !devicePresentation.isConnecting
         ) {
             Task { await refreshRouteProbe(reconnectIfNeeded: true) }
@@ -500,7 +516,8 @@ struct InitialConnectionSettingsSections: View {
 
     /// 只承认为当前电脑探测出的结果；持久化的 Tailcat 历史和上一台电脑的结果都不算。
     private var routeProbeBelongsToActiveProfile: Bool {
-        draft.routeProbeProfileID != nil
+        if usesLANDeviceProbe { return currentLANRouteProbe != nil }
+        return draft.routeProbeProfileID != nil
             && draft.routeProbeProfileID == appStore.activeConnectionProfileID
             && draft.measuredRouteGeneration == appStore.connectionGeneration
             && !(appStore.connectionStatus.isConnected && measuredRouteFailed
@@ -538,41 +555,21 @@ struct InitialConnectionSettingsSections: View {
     /// Tailcat 走 disco-ping + health 计时（controller 持久化历史）；
     /// 回退线路走 tailscaleNetworkPath + 同样的 health 计时，两边口径一致。
     private func refreshRouteProbe(reconnectIfNeeded: Bool = false) async {
-        await draft.runRouteProbe(appStore: appStore, manual: reconnectIfNeeded) {
+        await draft.runRouteProbe(appStore: appStore, sessionStore: sessionStore, manual: reconnectIfNeeded) {
             if appStore.isTailcatExperimentModeEnabled {
                 return await tailcatController.refreshPathDiagnostic(
                     appStore: appStore,
                     reconnectIfNeeded: reconnectIfNeeded
                 ).map(DeviceRouteMeasurement.tailcat)
             }
-            return await measureFallbackRoute()
+            guard appStore.isConfigured, let client = try? appStore.client() else { return nil }
+            if usesLANDeviceProbe {
+                return await FallbackRouteProbe.measureLAN {
+                    _ = try await client.health(timeout: 5)
+                }.map(DeviceRouteMeasurement.fallback)
+            }
+            return await FallbackRouteProbe.measure(using: client, appStore: appStore).map(DeviceRouteMeasurement.fallback)
         }
-    }
-
-    private func measureFallbackRoute() async -> DeviceRouteMeasurement? {
-        guard appStore.isConfigured, let client = try? appStore.client() else { return nil }
-        let scope = ConnectionProbeScope(appStore)
-        let startedAt = Date()
-        var httpMillis: Int?
-        var succeeded = false
-        do {
-            _ = try await client.health()
-            httpMillis = max(0, Int((Date().timeIntervalSince(startedAt) * 1_000).rounded()))
-            succeeded = true
-        } catch is CancellationError {
-            return nil
-        } catch {
-            succeeded = false
-        }
-        guard !Task.isCancelled, scope == ConnectionProbeScope(appStore) else { return nil }
-        let path = try? await client.tailscaleNetworkPath()
-        return .fallback(FallbackRouteProbe(
-            checkedAt: Date(),
-            pathKind: path?.kind,
-            relayRegion: path?.relayRegion,
-            httpMillis: httpMillis,
-            succeeded: succeeded
-        ))
     }
 
     /// 其它电脑和添加电脑回答的是同一个问题：「还能连哪台」。合成一组：已保存的电脑在上，
@@ -629,11 +626,14 @@ struct InitialConnectionSettingsSections: View {
     private func currentComputerRow(_ item: ConnectionProfileSettingsItem) -> some View {
         let tokens = themeStore.tokens(for: colorScheme)
 
-        return HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+        return HStack(
+            alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center,
+            spacing: SettingsLayoutMetrics.iconSpacing
+        ) {
             computerGlyph(item)
 
-            VStack(alignment: .leading, spacing: 3) {
-                // 电脑行固定两行：名称一行、平台与状态一行，当前电脑与其他电脑同一种写法。
+            VStack(alignment: .leading, spacing: 5) {
+                // 名称和状态各占一行起点，窄屏或大字号下允许完整换行。
                 // 线路、连接方式、诊断都是它下面的单行功能行，不再挤进这一块（#575）。
                 computerNameText(item, tokens: tokens)
 
@@ -644,7 +644,7 @@ struct InitialConnectionSettingsSections: View {
                         stateTint: statusColor
                     )
                     .font(themeStore.uiFont(size: profileDetailPointSize))
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
 
                     if devicePresentation.isConnecting {
                         ProgressView()
@@ -656,7 +656,7 @@ struct InitialConnectionSettingsSections: View {
 
             profileMenu(item)
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 12)
         .frame(minHeight: SettingsLayoutMetrics.deviceRowHeight)
         .alignmentGuide(.listRowSeparatorLeading) { _ in SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing }
         .accessibilityElement(children: .contain)
@@ -671,10 +671,13 @@ struct InitialConnectionSettingsSections: View {
             : AnyLayout(HStackLayout(alignment: .center, spacing: 8))
 
         return layout {
-            HStack(spacing: SettingsLayoutMetrics.iconSpacing) {
+            HStack(
+                alignment: dynamicTypeSize.isAccessibilitySize ? .firstTextBaseline : .center,
+                spacing: SettingsLayoutMetrics.iconSpacing
+            ) {
                 computerGlyph(item)
 
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 5) {
                     computerNameText(item, tokens: tokens)
 
                     // 没有实际检测过就只能说「已保存」；没连接不等于确认离线。
@@ -713,7 +716,8 @@ struct InitialConnectionSettingsSections: View {
                             .font(themeStore.uiFont(size: profileDetailPointSize, weight: .medium))
                             .foregroundStyle(tokens.accent)
                             .padding(.horizontal, SettingsChoiceMetrics.capsuleHorizontalPadding)
-                            .frame(minHeight: 30)
+                            .padding(.vertical, 5)
+                            .frame(minHeight: 32)
                             .overlay(Capsule().strokeBorder(tokens.groupRule, lineWidth: 1))
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
@@ -729,15 +733,22 @@ struct InitialConnectionSettingsSections: View {
             .padding(.leading, dynamicTypeSize.isAccessibilitySize ? SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing : 0)
         }
         // 与当前电脑行同一行高，两组电脑行节奏一致。
-        .padding(.vertical, 8)
+        .padding(.vertical, 12)
         .frame(minHeight: SettingsLayoutMetrics.deviceRowHeight)
         .alignmentGuide(.listRowSeparatorLeading) { _ in SettingsLayoutMetrics.iconSlot + SettingsLayoutMetrics.iconSpacing }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("settings.profile.\(item.id)")
     }
 
+    private var currentLANRouteProbe: FallbackRouteProbe? {
+        draft.currentLANRouteProbe(appStore: appStore, sessionStore: sessionStore)
+    }
+
     private var devicePresentation: DeviceConnectionPresentation {
-        DeviceConnectionPresentation(appStore: appStore, sessionStore: sessionStore, phase: deviceConnectionPhase)
+        DeviceConnectionPresentation(
+            appStore: appStore, sessionStore: sessionStore, phase: deviceConnectionPhase,
+            lanRouteProbe: mode == .deviceHome ? currentLANRouteProbe : nil
+        )
     }
 
     private func computerGlyph(_ item: ConnectionProfileSettingsItem) -> some View {
@@ -749,6 +760,9 @@ struct InitialConnectionSettingsSections: View {
         )
         .foregroundStyle(themeStore.tokens(for: colorScheme).settingsIconTint)
         .frame(width: SettingsLayoutMetrics.iconSlot, height: SettingsLayoutMetrics.iconSlot)
+        .alignmentGuide(.firstTextBaseline) { [titleSize = profileTitlePointSize] dimensions in
+            dimensions.height / 2 + titleSize * 0.36
+        }
         .accessibilityHidden(true)
     }
 
@@ -769,7 +783,7 @@ struct InitialConnectionSettingsSections: View {
         stateTint: Color
     ) -> Text {
         let tokens = themeStore.tokens(for: colorScheme)
-        let stateText = Text(state).foregroundStyle(stateTint)
+        let stateText = Text(state).fontWeight(item.isCurrent ? .medium : .regular).foregroundStyle(stateTint)
         guard let platformName = item.profile.hostPlatform.displayName else {
             return stateText
         }
@@ -1086,6 +1100,7 @@ struct InitialConnectionSettingsSections: View {
             )
         } footer: {
             Text(L10n.text("ui.first_connection_codex_note"))
+                .lineSpacing(2)
                 .settingsSectionFooterStyle()
         }
         .settingsGroupRowStyle()
@@ -1093,6 +1108,7 @@ struct InitialConnectionSettingsSections: View {
         Section {
             Text(L10n.text("ui.first_connection_open_qr_detail"))
                 .settingsDetailFont()
+                .lineSpacing(3)
                 .foregroundStyle(tokens.primaryText)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 14)
@@ -1149,8 +1165,8 @@ struct InitialConnectionSettingsSections: View {
             }
 
             Text(L10n.text("ui.first_connection_paste_hint"))
-                .font(themeStore.uiFont(.footnote))
-                .foregroundStyle(tokens.secondaryText)
+                .settingsCaptionStyle()
+                .lineSpacing(2)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.bottom, 12)
                 .settingsRow()
@@ -1756,7 +1772,8 @@ struct InitialConnectionSettingsSections: View {
             ) else {
                 return
             }
-        } catch is CancellationError {
+        } catch let error where CodexAppServerConnection.isExplicitCancellation(error) {
+            // 握手可能用传输错误包装取消；只有明确取消才清除提示。
             setConnectionAttemptError(nil, route: nil, forAddComputer: errorBelongsToAddComputer)
         } catch {
             let message = ConnectionFailureGuidance.message(
@@ -1850,7 +1867,7 @@ struct InitialConnectionSettingsSections: View {
         } catch is CancellationError {
             isSavingConnection = false
             setConnectionAttemptError(nil, route: nil, forAddComputer: errorBelongsToAddComputer)
-            return .rejected(L10n.text("ui.the_code_scan_has_been_cancelled_please_scan"))
+            return .cancelled
         } catch let pairingError as PairingOnboardingAPIError {
             isSavingConnection = false
             let message = connectionAttemptMessage(
@@ -1931,7 +1948,9 @@ struct InitialConnectionSettingsSections: View {
         forAddComputer: Bool,
         switchRequestID: UUID? = nil
     ) async -> Bool {
-        let didLoad = await sessionStore.refreshAfterConnectionCommit(maxWait: maxWait)
+        let outcome = await sessionStore.refreshAfterConnectionCommitOutcome(maxWait: maxWait)
+        guard outcome != .cancelled, !Task.isCancelled else { return false }
+        let didLoad = outcome == .loaded
         draft.applyCommittedConnectionRefresh(
             didLoad: didLoad,
             route: route,

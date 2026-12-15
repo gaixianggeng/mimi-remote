@@ -5,15 +5,19 @@ import type { Turn } from "@mimi/appserver-kit/protocol/codex/v2/Turn.ts";
 import { RpcError } from "@mimi/appserver-kit/rpc/frames.ts";
 import { decodeCursor, encodeCursor, readDirection, readLimit, type Direction } from "@mimi/appserver-kit/util/cursor.ts";
 import type { AgyCatalog, AgyHistoryStore, AgyThreadListMeta, SessionRecord } from "../agy/catalog.ts";
+import type { TranscriptActivityInfo } from "../agy/transcript.ts";
 import { USER_AGENT } from "../version.ts";
 
 export type AdapterThread = Thread & {
   canAcceptDirectInput: boolean;
   cwdMissing?: boolean;
   claudeOwner?: Record<string, unknown>;
+  /** 仅用于 Go 网关全局搜索与适配器本地过滤对齐的内部字段，不透传给客户端。 */
+  searchPreview?: string;
 };
 
-export type AgyThreadListResponse = ThreadListResponse & {
+export type AgyThreadListResponse = Omit<ThreadListResponse, "data"> & {
+  data: AdapterThread[];
   listMeta: AgyThreadListMeta;
 };
 
@@ -25,12 +29,13 @@ export interface LiveState {
 }
 
 export function desktopOwnerSummary(mtimeMs: number, pid: number | null = null): Record<string, unknown> {
+  const statusUpdatedAt = Number.isFinite(mtimeMs) && mtimeMs > 0 ? Math.floor(mtimeMs) : null;
   return {
     entrypoint: "desktop",
     kind: "desktop",
     status: "busy",
     pid,
-    statusUpdatedAt: new Date(mtimeMs).toISOString(),
+    statusUpdatedAt,
     waitingKind: null,
   };
 }
@@ -39,6 +44,7 @@ export function toThread(
   record: SessionRecord,
   turns: Turn[] = [],
   live: LiveState = { canAcceptDirectInput: true },
+  searchPreview?: string,
 ): AdapterThread {
   return {
     id: record.id,
@@ -72,6 +78,7 @@ export function toThread(
     canAcceptDirectInput: record.cwdMissing ? false : live.canAcceptDirectInput,
     cwdMissing: Boolean(record.cwdMissing || live.cwdMissing),
     ...(live.claudeOwner ? { claudeOwner: live.claudeOwner } : {}),
+    ...(searchPreview !== undefined ? { searchPreview } : {}),
   };
 }
 
@@ -105,6 +112,7 @@ export interface LiveSource {
   activeTurnId(threadId: string): string | undefined;
   hasLiveProcess(threadId: string): boolean;
   loadedThreadIds(): string[];
+  onExternalActivity?(threadId: string, info: TranscriptActivityInfo): void;
 }
 
 export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistoryStore, liveSource?: LiveSource) {
@@ -117,6 +125,7 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
     }
     const ext = await catalog.externalActivity(threadId);
     if (ext?.externallyBusy) {
+      liveSource?.onExternalActivity?.(threadId, ext);
       return {
         live: {
           canAcceptDirectInput: false,
@@ -169,8 +178,16 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
 
       const data = await Promise.all(
         page.map(async (record) => {
-          const { live } = await liveStateOf(record.id);
-          return toThread(record, [], live);
+          const [{ live }, preview] = await Promise.all([
+            liveStateOf(record.id),
+            catalog.resolveListPreview(record),
+          ]);
+          return toThread(
+            preview === record.preview ? record : { ...record, preview },
+            [],
+            live,
+            record.preview,
+          );
         }),
       );
 
@@ -193,9 +210,12 @@ export function createThreadHandlers(catalog: AgyCatalog, history: AgyHistorySto
         throw RpcError.invalidParams(`找不到 Antigravity 会话 ${threadId}`);
       }
       const running = liveSource?.activeTurnId(threadId) !== undefined;
-      const { live, holderActive } = await liveStateOf(threadId);
+      const [{ live, holderActive }, preview] = await Promise.all([
+        liveStateOf(threadId),
+        catalog.resolveListPreview(record),
+      ]);
       const turns = params.includeTurns === true ? await history.turns(threadId, running, holderActive) : [];
-      return { thread: toThread(record, turns, live) };
+      return { thread: toThread(preview === record.preview ? record : { ...record, preview }, turns, live) };
     },
 
     loaded(): ThreadLoadedListResponse {

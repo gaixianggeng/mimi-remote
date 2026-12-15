@@ -115,18 +115,40 @@ struct WorkspaceBrowseSelectionState: Equatable {
     }
 }
 
+/// 非发布引用盒子：Shell 仅用它跨视图重建记住最后浏览的工作区，
+/// 切页写入不触发 `UnifiedWorkbenchShell.body` 失效，只在布局重建、进会话返回或切回时读取。
+@MainActor
+final class WorkspaceBrowseSelectionBox {
+    private var state: WorkspaceBrowseSelectionState
+
+    init(state: WorkspaceBrowseSelectionState = WorkspaceBrowseSelectionState()) {
+        self.state = state
+    }
+
+    var workspaceID: String? {
+        state.workspaceID
+    }
+
+    func record(_ workspaceID: String?) {
+        state.record(workspaceID)
+    }
+
+    func reset() {
+        state.reset()
+    }
+}
+
 struct WorkspaceWorkbenchRootView: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @EnvironmentObject private var workspaceAppearanceStore: WorkspaceAppearanceStore
 
     let usesCompactNavigation: Bool
-    let isPhone: Bool
     var bottomContentMargin: CGFloat? = nil
-    let onManageConnections: () -> Void
+    let onConnectComputer: () -> Void
     let onOpenSession: (AgentSession) -> Void
     @Binding var browseScope: WorkspaceSessionBrowseScope
     var preferredRuntime: WorkspaceSessionRuntimeChoice = .codex
-    @Binding var browseSelection: WorkspaceBrowseSelectionState
+    let browseSelection: WorkspaceBrowseSelectionBox
 
     var body: some View {
         WorkspaceRootView(
@@ -134,8 +156,7 @@ struct WorkspaceWorkbenchRootView: View {
             preferredRuntime: preferredRuntime,
             onStartSession: startSession,
             onOpenSession: onOpenSession,
-            manageConnections: manageConnections,
-            onConnectComputer: onManageConnections,
+            onConnectComputer: onConnectComputer,
             embedsNavigationStack: WorkspaceRootView.shouldEmbedNavigationStack(
                 usesCompactNavigation: usesCompactNavigation
             ),
@@ -161,16 +182,14 @@ struct WorkspaceWorkbenchRootView: View {
         )
     }
 
-    private var manageConnections: (() -> Void)? {
-        guard usesCompactNavigation, isPhone else { return nil }
-        return onManageConnections
-    }
-
     private func startSession(
         project: AgentProject,
         runtimeChoice: WorkspaceSessionRuntimeChoice
     ) {
+        let hostScope = sessionStore.appStore.activeHostScope
         Task {
+            guard sessionStore.appStore.activeHostScope == hostScope,
+                  sessionStore.confirmedRuntimeProviders.contains(runtimeChoice.runtimeProvider) else { return }
             await sessionStore.startNewSession(
                 in: project,
                 runtimeProvider: runtimeChoice.runtimeProvider

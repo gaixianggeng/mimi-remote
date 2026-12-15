@@ -265,7 +265,7 @@ enum PhotoLibraryPickerError: LocalizedError {
         case .unsupportedImage:
             return L10n.text("ui.the_selected_item_is_not_a_supported_image")
         case .unreadableImage:
-            return L10n.text("ui.unable_to_read_selected_image")
+            return L10n.text("ui.photo_picker_select_again")
         }
     }
 }

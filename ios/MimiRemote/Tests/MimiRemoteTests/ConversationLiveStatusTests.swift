@@ -107,6 +107,11 @@ final class ConversationLiveStatusTests: XCTestCase {
             message(role: .user, content: "下一轮")
         ]
         XCTAssertEqual(makeStatus(messages: messages)?.phase, .thinking)
+
+        var command = activity(.runCommand, status: "inProgress")
+        XCTAssertEqual(makeStatus(session: session(activeTurnID: "next"), messages: [command])?.phase, .thinking)
+        command.turnLifecycle = .completed
+        XCTAssertEqual(makeStatus(messages: [command])?.phase, .thinking)
     }
 
     func testUserWaitingStatesAndReplyingTakePriority() {

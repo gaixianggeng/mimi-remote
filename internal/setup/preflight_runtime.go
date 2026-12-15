@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -21,6 +22,10 @@ func knownAvailability(ok bool) *bool { return &ok }
 func unavailable(code string) PreflightObservation {
 	return PreflightObservation{Code: code, Available: knownAvailability(false)}
 }
+
+const preflightCodexAPIKeyDetail = "Codex API Key 已配置，尚未验证密钥是否有效。"
+
+const preflightCodexLoginUnknownDetail = "尚未确认 Codex 登录状态。请运行 codex login status 检查，未登录时运行 codex login，再重新检查。"
 
 func inspectPreflightRuntime(ctx context.Context, name string, cfg config.Config, override string, host PreflightHost) PreflightObservation {
 	if name == "deepseek" {
@@ -57,12 +62,16 @@ func inspectPreflightRuntime(ctx context.Context, name string, cfg config.Config
 	if name == "codex" && cfg.AppServer.Transport == "ssh" {
 		// Never start ssh for a poll. A remote runtime has its own executable and
 		// account; a locally installed CLI cannot provide evidence for either.
-		switch host.Accounts[name] {
-		case "connected", "signed_out":
+		account := host.Accounts[name]
+		switch account {
+		case "connected", "signed_out", PreflightCodexAPIKeyUnverified:
 			obs := PreflightObservation{Available: knownAvailability(true), Candidates: []PreflightCandidate{{Path: "<已连接的 SSH 主机>/codex", Outcome: "selected"}}}
-			if host.Accounts[name] == "signed_out" {
+			if account == "signed_out" {
 				obs.Available = knownAvailability(false)
 				obs.Code = "codex_signed_out"
+			}
+			if account == PreflightCodexAPIKeyUnverified {
+				obs.codexAccountHint = codexPreflightAPIKeyUnverified
 			}
 			return obs
 		}
@@ -71,6 +80,7 @@ func inspectPreflightRuntime(ctx context.Context, name string, cfg config.Config
 	req := CodexRuntime(cfg.Codex, cfg.AppServer.Transport)
 	req.MinimumVersion = appserver.MinimumCodexVersion
 	adapterCode := ""
+	d := NewRuntimeDiscovery()
 	if name == "codex" {
 		// Even --version and app-server --help create argument shims in CODEX_HOME.
 		// Point these two metadata commands at a known non-directory. Account
@@ -88,10 +98,9 @@ func inspectPreflightRuntime(ctx context.Context, name string, cfg config.Config
 		}
 		req.Environment = append(env, "CODEX_HOME="+executable)
 	} else {
-		req, adapterCode = preflightAdapter(ctx, name, cfg)
+		req, adapterCode = preflightAdapter(ctx, name, cfg, override, d.GOOS)
 	}
 	req.Override = override
-	d := NewRuntimeDiscovery()
 	if req.MinimumVersion != "" && publicRuntimeVersion(req.MinimumVersion) == "" {
 		return PreflightObservation{Code: "runtime_probe_failed"}
 	}
@@ -150,24 +159,37 @@ func inspectPreflightRuntime(ctx context.Context, name string, cfg config.Config
 			}
 		case "connected":
 			obs.Available = knownAvailability(true)
+		case PreflightCodexAPIKeyUnverified:
+			if name == "codex" {
+				obs.Available = knownAvailability(true)
+				obs.codexAccountHint = codexPreflightAPIKeyUnverified
+			} else {
+				obs.Code = "runtime_probe_failed"
+			}
 		case "signed_out":
 			obs.Code = name + "_signed_out"
 			obs.Available = knownAvailability(false)
 
 		default:
 			obs.Code = "runtime_probe_failed"
+			if name == "codex" {
+				obs.codexAccountHint = codexPreflightLoginUnknown
+			}
 		}
 	}
 	return obs
 }
 
-func preflightAdapter(parent context.Context, name string, cfg config.Config) (RuntimeRequest, string) {
+func preflightAdapter(parent context.Context, name string, cfg config.Config, override, platform string) (RuntimeRequest, string) {
 	ctx, stop := context.WithTimeout(parent, 4*time.Second)
 	defer stop()
 	if name == "agy" {
 		req := AgyRuntime(cfg.Agy, "", agybridge.BuildEnv(cfg.Agy.Env))
 		path, ok := agybridge.ResolveBinary(cfg.Agy.AdapterBin)
 		if !ok {
+			if missingOptionalLinuxAdapter(platform, override, cfg, req) {
+				return req, "runtime_unsupported_platform"
+			}
 			return req, "agy_adapter_missing"
 		}
 		caps, err := agybridge.ReadAdapterCapabilities(ctx, path, cfg.Agy.Args, req.Environment)
@@ -183,6 +205,9 @@ func preflightAdapter(parent context.Context, name string, cfg config.Config) (R
 	req := ClaudeRuntime(cfg.Claude, "", claudeCommandEnvironment(cfg.Claude.Env))
 	path, ok := claudebridge.ResolveBinary(cfg.Claude.BridgeBin, cfg.Claude.LegacyBridge)
 	if !ok {
+		if missingOptionalLinuxAdapter(platform, override, cfg, req) {
+			return req, "runtime_unsupported_platform"
+		}
 		return req, "claude_bridge_missing"
 	}
 	banner, err := cliinspect.Stdout(ctx, path, req.Environment, append(append([]string{}, cfg.Claude.Args...), "--version")...)
@@ -204,6 +229,52 @@ func preflightAdapter(parent context.Context, name string, cfg config.Config) (R
 		req.MinimumVersion = caps.ClaudeCode.MinimumVersion
 	}
 	return req, ""
+}
+
+// An unbundled Linux install can skip the optional adapters. Report an
+// existing but unusable candidate or an explicit configuration as a failure.
+func missingOptionalLinuxAdapter(platform, override string, cfg config.Config, req RuntimeRequest) bool {
+	override = strings.TrimSpace(override)
+	pin := strings.TrimSpace(req.Pin)
+	if platform != "linux" || override != "" && override != "auto" ||
+		override != "auto" && pin != "" && pin != req.Name {
+		return false
+	}
+	var configured, standard, cliEnv string
+	var siblingNames []string
+	switch req.Name {
+	case "agy":
+		configured, standard, cliEnv = cfg.Agy.AdapterBin, agybridge.AdapterName, agybridge.AgyBinaryEnvKey
+		siblingNames = []string{agybridge.AdapterBinaryName}
+	case "claude":
+		if cfg.Claude.LegacyBridge {
+			return false
+		}
+		configured, standard, cliEnv = cfg.Claude.BridgeBin, claudebridge.BinaryName, claudeBinaryEnvKey
+		siblingNames = []string{claudebridge.AdapterBinaryName, claudebridge.BinaryName}
+	}
+	configured = strings.TrimSpace(configured)
+	if standard == "" || configured != "" && configured != standard || strings.TrimSpace(os.Getenv(cliEnv)) != "" {
+		return false
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	if resolved, err := filepath.EvalSymlinks(executable); err == nil {
+		executable = resolved
+	}
+	for _, name := range siblingNames {
+		if _, err := os.Lstat(filepath.Join(filepath.Dir(executable), name)); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if _, err := os.Lstat(filepath.Join(dir, standard)); !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
 }
 
 // Banners and adapter capabilities are child output. Only the public numeric

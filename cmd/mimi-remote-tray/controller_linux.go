@@ -56,7 +56,7 @@ func newLinuxController(agentPath string) (*linuxController, error) {
 	}
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
-		return nil, errors.New("安装目录缺少可执行的 agentd，请重新安装 Linux 发布包")
+		return nil, errors.New(linuxText("安装目录缺少可执行的 agentd，请重新安装 Linux 发布包", "Cannot find an executable agentd. Reinstall the Linux package."))
 	}
 	c := &linuxController{agentPath: path}
 	c.runner = c.run
@@ -96,7 +96,7 @@ func (c *linuxController) runWithProgress(
 		return nil, newTrayUILocalError("command_timeout", trayActiveStepForArgs(args))
 	}
 	if stdoutTruncated {
-		return nil, errors.New("agentd 输出过大，请使用本机诊断工具检查")
+		return nil, errors.New(linuxText("agentd 输出过大，请使用本机诊断工具检查", "The agentd response is too large. Run diagnostics on the host."))
 	}
 	if err != nil {
 		if cliErr := decodeTrayCommandError(stdout, stderr, err, trayValidationContextForArgs("linux", args, c.isConfigured()), args...); cliErr != nil {
@@ -133,6 +133,9 @@ func (c *linuxController) status(ctx context.Context, refresh bool) (agentStatus
 	}
 	status, err := parseAgentStatus(payload)
 	if err != nil {
+		if linuxEnglish() {
+			return agentStatus{}, errors.New("Could not read the agentd status. Check the installed version.")
+		}
 		return agentStatus{}, err
 	}
 	c.setConfigured(true)
@@ -159,7 +162,7 @@ func (c *linuxController) action(ctx context.Context, action string) (string, er
 	case "tailcat-exit-managed":
 		args = []string{"tailcat", "exit-managed", "--json"}
 	default:
-		return "", errors.New("不支持的操作")
+		return "", errors.New(linuxText("不支持的操作", "Unsupported action"))
 	}
 	payload, err := c.runner(ctx, args...)
 	// Failed service commands may put a private error envelope on stdout.
@@ -200,7 +203,7 @@ func (c *linuxController) pairing(ctx context.Context, network string) (linuxPai
 	case "tailscale", "lan":
 		args = []string{"pair", "--network", network, "--qr-only", "--json"}
 	default:
-		return linuxPairingInfo{}, errors.New("请选择 Tailcat、Tailscale 或局域网配对")
+		return linuxPairingInfo{}, errors.New(linuxText("请选择 Tailcat、Tailscale 或局域网配对", "Choose Tailcat, Tailscale or LAN to pair."))
 	}
 	payload, err := c.runner(ctx, args...)
 	if err != nil {
@@ -209,18 +212,18 @@ func (c *linuxController) pairing(ctx context.Context, network string) (linuxPai
 	var keys map[string]json.RawMessage
 	var result linuxPairingInfo
 	if json.Unmarshal(payload, &keys) != nil || json.Unmarshal(payload, &result) != nil {
-		return linuxPairingInfo{}, errors.New("无法读取短期配对信息")
+		return linuxPairingInfo{}, errors.New(linuxText("无法读取短期配对信息", "Cannot read the temporary pairing code."))
 	}
 	if !supportedOnboardingSchema(keys) {
-		return linuxPairingInfo{}, errors.New("无法读取短期配对信息")
+		return linuxPairingInfo{}, errors.New(linuxText("无法读取短期配对信息", "Cannot read the temporary pairing code."))
 	}
 	if _, v1 := keys["ok"]; v1 {
 		receipt, err := decodeOnboardingPairingTicketReceipt(payload, true)
 		if err != nil {
-			return linuxPairingInfo{}, errors.New("无法读取短期配对信息")
+			return linuxPairingInfo{}, errors.New(linuxText("无法读取短期配对信息", "Cannot read the temporary pairing code."))
 		}
 		if receipt.Network != network {
-			return linuxPairingInfo{}, errors.New("配对网络与所选方式不一致")
+			return linuxPairingInfo{}, errors.New(linuxText("配对网络与所选方式不一致", "The pairing network differs from your selection."))
 		}
 	}
 	u, err := url.Parse(result.PairURL)
@@ -232,20 +235,20 @@ func (c *linuxController) pairing(ctx context.Context, network string) (linuxPai
 		u.Query().Get("pair_sig") == "" || u.Query().Get("token") != "" ||
 		u.Query().Get("issued_at") == "" ||
 		dateErr != nil || !expires.After(time.Now()) || len(result.PairURL) > 8192 {
-		return linuxPairingInfo{}, errors.New("配对票据无效或已过期，请重新生成")
+		return linuxPairingInfo{}, errors.New(linuxText("配对票据无效或已过期，请重新生成", "The pairing code is invalid or expired. Generate a new code."))
 	}
 	// agentd's outer timestamp has second precision, while its signed URL
 	// preserves nanoseconds. Compare instants at the documented outer precision.
 	ticketExpiry, ticketErr := time.Parse(time.RFC3339Nano, u.Query().Get("expires_at"))
 	if ticketErr != nil || !ticketExpiry.Truncate(time.Second).Equal(expires.Truncate(time.Second)) || !ticketExpiry.After(time.Now()) {
-		return linuxPairingInfo{}, errors.New("配对票据有效期不一致或已过期")
+		return linuxPairingInfo{}, errors.New(linuxText("配对票据有效期不一致或已过期", "The pairing code has expired or its expiry times disagree."))
 	}
 	result.PairExpiresAt = ticketExpiry.Format(time.RFC3339Nano)
 	if network == "tailcat" && (u.Query().Get("transport") != "tailcat" || u.Query().Get("tailcat_pair_address") == "") {
-		return linuxPairingInfo{}, errors.New("Tailcat 配对信息缺少内置连接地址")
+		return linuxPairingInfo{}, errors.New(linuxText("Tailcat 配对信息缺少内置连接地址", "The Tailcat pairing code has no connection address."))
 	}
 	if network != "tailcat" && u.Query().Get("transport") == "tailcat" {
-		return linuxPairingInfo{}, errors.New("配对网络与所选方式不一致")
+		return linuxPairingInfo{}, errors.New(linuxText("配对网络与所选方式不一致", "The pairing network differs from your selection."))
 	}
 	return result, nil
 }
@@ -267,7 +270,7 @@ func (c *linuxController) tailcatStatus(ctx context.Context) (linuxTailcatStatus
 	var result linuxTailcatStatus
 	var contract map[string]json.RawMessage
 	if json.Unmarshal(data, &result) != nil || json.Unmarshal(data, &contract) != nil || contract["enabled"] == nil || contract["running"] == nil {
-		return result, errors.New("agentd 未提供 Tailcat 状态，请更新 agentd")
+		return result, errors.New(linuxText("agentd 未提供 Tailcat 状态，请更新 agentd", "Update agentd to see Tailcat status."))
 	}
 	return result, nil
 }
@@ -279,10 +282,14 @@ func redactTrayText(text string) string {
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
 		if traySecretLine.MatchString(line) {
-			lines[i] = "[已隐藏包含凭据的内容]"
+			lines[i] = linuxText("[已隐藏包含凭据的内容]", "[Sensitive information hidden]")
 			continue
 		}
-		lines[i] = scrubTraySensitiveText(trayURLCredential.ReplaceAllString(line, "[已隐藏带凭据的地址]"))
+		lines[i] = scrubTraySensitiveText(trayURLCredential.ReplaceAllString(line, linuxText("[已隐藏带凭据的地址]", "[Private address hidden]")))
 	}
-	return strings.Join(lines, "\n")
+	text = strings.Join(lines, "\n")
+	if linuxEnglish() {
+		return linuxRedactionLabels.Replace(text)
+	}
+	return text
 }

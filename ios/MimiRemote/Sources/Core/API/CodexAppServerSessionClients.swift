@@ -441,6 +441,10 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
             .slashCommands(cwd: cwd, sandboxMode: sandboxMode, forceReload: forceReload)
     }
 
+    func refreshRuntimeConfiguration() async throws {
+        try await bundle.refreshConfiguration()
+    }
+
     func runtimeChannelAvailable(runtimeProvider: String) async throws -> Bool {
         if let native = bundle.nativeClient(for: runtimeProvider) {
             guard try await bundle.nativeHarnessConfigured() else { return false }
@@ -564,6 +568,9 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         consistency: SessionListConsistency
     ) async throws -> SessionsPage {
         if let native = bundle.nativeClient(for: runtimeProvider) {
+            guard try await bundle.nativeHarnessConfigured() else {
+                throw HarnessNativeUnavailableError.directoryNotConfigured
+            }
             let page = try await native.sessionsPage(
                 workspace: workspace,
                 cursor: cursor,
@@ -596,6 +603,9 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
         limit: Int?
     ) async throws -> SessionsPage {
         if let native = bundle.nativeClient(for: runtimeProvider) {
+            guard try await bundle.nativeHarnessConfigured() else {
+                throw HarnessNativeUnavailableError.directoryNotConfigured
+            }
             let page = try await native.controlledGlobalSessionsPage(cursor: cursor, limit: limit)
             bundle.routes.remember(page.sessions)
             return page
@@ -643,7 +653,7 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
                 let page: ThreadSearchPage
                 if let native = bundle.nativeClient(for: provider) {
                     // 原生通道与 Codex wire 完全无关：它失败只把自己记成 unavailable。
-                    guard try await native.channelAvailable() else { continue }
+                    guard try await runtimeChannelAvailable(runtimeProvider: provider) else { continue }
                     page = try await native.searchSessions(query: query, cursor: nil, limit: limit)
                 } else {
                     guard let runtime else { continue }
@@ -763,15 +773,13 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
                 // Harness 会话本身可继续使用；历史“继续”不能再创建一个同内容的新会话。
                 created = HarnessCreatedSession(sessionID: resumedID, agentPreset: nil)
             }
-            if let provider = payload.turnOptions.modelProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !provider.isEmpty,
-               let model = payload.turnOptions.model?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !model.isEmpty {
+            let selection = payload.turnOptions.harnessModelSelection
+            if let selection {
                 try await native.selectModel(
                     sessionID: created.sessionID,
-                    provider: provider,
-                    model: model,
-                    reasoningEffort: payload.turnOptions.reasoningEffort?.rawValue
+                    provider: selection.provider,
+                    model: selection.model,
+                    reasoningEffort: selection.reasoningEffort?.rawValue
                 )
             }
             let session = AgentSession(
@@ -783,6 +791,7 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
                 status: "running",
                 source: AppServerRuntimeBundle.nativeRuntimeProvider,
                 runtimeProvider: AppServerRuntimeBundle.nativeRuntimeProvider,
+                harnessModelSelection: selection,
                 // 刚创建或续聊后的会话也必须保留原生 ID，下一轮历史输入才能继续同一个会话。
                 resumeID: created.sessionID,
                 createdAt: nil,
@@ -923,7 +932,30 @@ final class CodexAppServerRuntimeRoutingSessionAPIClient: SessionStoreAPIClient 
 
 }
 
-final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
+/// 已经离开页面的 Codex thread 会退订。在读取恢复首屏前先重新监听，
+/// 读取期间的事件暂存到同一订阅，等页面采用快照后再确定回放边界。
+protocol HistoryRecoverySocket: SessionWebSocketClient {
+    func prepareForRecovery(sessionID: SessionID) async throws
+}
+
+protocol SubagentApprovalSocket: SessionWebSocketClient {
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool
+}
+
+final class MultiRuntimeSessionWebSocketClient: HistoryRecoverySocket, SubagentApprovalSocket {
+    private var preparedClient: (sessionID: SessionID, client: CodexAppServerSessionWebSocketClient)?
+
+    func prepareForRecovery(sessionID: SessionID) async throws {
+        guard bundle.nativeClient(forSessionID: sessionID) == nil else { return }
+        let client = try CodexAppServerSessionWebSocketClient(runtime: bundle.runtime(forSessionID: sessionID))
+        try await client.prepareForRecovery(sessionID: sessionID)
+        preparedClient = (sessionID, client)
+    }
+
+    var onWillReplayEvents: (@MainActor () -> Void)?
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?
     var onSendAccepted: ((ClientMessageID?) -> Void)?
@@ -961,7 +993,9 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
         observationGeneration &+= 1
         let generation = observationGeneration
         let client: any SessionWebSocketClient
-        if let native = bundle.nativeClient(forSessionID: sessionID) {
+        if let preparedClient, preparedClient.sessionID == sessionID {
+            client = preparedClient.client
+        } else if let native = bundle.nativeClient(forSessionID: sessionID) {
             client = native.makeEventClient(sessionID: sessionID)
         } else {
             let runtime: CodexAppServerSessionRuntime
@@ -975,6 +1009,7 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
             }
             client = CodexAppServerSessionWebSocketClient(runtime: runtime)
         }
+        preparedClient = nil
         // “单活”边界是当前 Mac，而不是 Runtime provider。同一台 Mac 上当前会话与后台
         // 排队会话可能分别属于 Codex/Claude；两者各复用一条共享连接，不能互相退役。
         // 切换 Mac、进入后台或凭据失效时仍由 AppServerRuntimeBundle 整体关闭。
@@ -990,6 +1025,7 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
     }
 
     func disconnect() {
+        preparedClient = nil
         observationGeneration &+= 1
         let previous = activeClient
         activeClient = nil
@@ -1054,6 +1090,10 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
     }
 
     private func wireHandlers(to client: any SessionWebSocketClient, generation: UInt64) {
+        client.onWillReplayEvents = { [weak self] in
+            guard let self, self.observationGeneration == generation else { return }
+            self.onWillReplayEvents?()
+        }
         client.onStatus = { [weak self] status in
             guard let self, self.observationGeneration == generation else { return }
             self.onStatus?(status)
@@ -1099,7 +1139,18 @@ final class MultiRuntimeSessionWebSocketClient: SessionWebSocketClient {
     }
 }
 
-final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
+final class CodexAppServerSessionWebSocketClient: HistoryRecoverySocket, SubagentApprovalSocket {
+    private var preparedAttachment: CodexAppServerDeferredEventAttachment?
+
+    func prepareForRecovery(sessionID: SessionID) async throws {
+        let attachment = await runtime.attachEventsDeferringStateReplay(sessionID: sessionID)
+        try await runtime.connectForEvents(sessionID: sessionID)
+        try Task.checkCancellation()
+        self.sessionID = sessionID
+        preparedAttachment = attachment
+    }
+
+    var onWillReplayEvents: (@MainActor () -> Void)?
     private(set) var turnDeliveryMode: TurnDeliveryMode = .direct
     var onEvent: (@MainActor (AgentEvent) -> Void)?
     var onStatus: ((WebSocketStatus) -> Void)?
@@ -1128,21 +1179,31 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
     }
 
     func connect(sessionID threadID: SessionID, replayBufferedEvents: Bool, afterSequence: EventSequence?, historyReplayBoundary: HistoryReplayBoundary?) {
+        let prepared = sessionID == threadID ? preparedAttachment : nil
+        preparedAttachment = nil
         sessionID = threadID
         onStatus?(.connecting)
         eventPumpTask?.cancel()
         let statusHandler = onStatus
+        let willReplay = onWillReplayEvents
         let eventHandler = onEvent
         let replayPolicy: CodexAppServerBufferedEventReplayPolicy = replayBufferedEvents ? .all : .stateOnly
         eventPumpTask = Task { [runtime] in
             guard !Task.isCancelled else { return }
             let deferredAttachment: CodexAppServerDeferredEventAttachment?
             let events: CodexAppServerEventStream
-            if replayPolicy == .stateOnly {
+            let needsConnection: Bool
+            if let prepared, await runtime.isDeferredStateReplay(sessionID: threadID, token: prepared.token) {
+                needsConnection = false
+                deferredAttachment = prepared
+                events = prepared.events
+            } else if replayPolicy == .stateOnly {
+                needsConnection = true
                 let attachment = await runtime.attachEventsDeferringStateReplay(sessionID: threadID, historyReplayBoundary: historyReplayBoundary)
                 deferredAttachment = attachment
                 events = attachment.events
             } else {
+                needsConnection = true
                 deferredAttachment = nil
                 events = await runtime.attachEvents(sessionID: threadID, replayPolicy: replayPolicy)
             }
@@ -1152,21 +1213,33 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
             }
             do {
                 try Task.checkCancellation()
-                try await runtime.connectForEvents(sessionID: threadID)
+                if needsConnection {
+                    try await runtime.connectForEvents(sessionID: threadID)
+                }
                 guard !Task.isCancelled else {
                     return
                 }
                 if let deferredAttachment {
                     await runtime.completeDeferredStateReplay(
                         sessionID: threadID,
-                        token: deferredAttachment.token
+                        token: deferredAttachment.token,
+                        replayPolicy: replayPolicy,
+                        historyReplayBoundary: needsConnection ? nil : historyReplayBoundary
                     )
                 }
                 guard !Task.isCancelled else {
                     return
                 }
+                // 切回会话时，把积压和 resume 期间的事件放入同一批。逐条跨 MainActor
+                // 会让一次恢复跨过多个 UI 刷新周期，已结束的中间步骤会被当成实时进展。
+                let openingEvents = events.takeOpeningEvents()
                 await MainActor.run {
+                    guard !Task.isCancelled else { return }
                     statusHandler?(.connected)
+                    if openingEvents.count > 1 { willReplay?() }
+                    for event in openingEvents {
+                        eventHandler?(event)
+                    }
                 }
                 for await event in events {
                     guard !Task.isCancelled else {
@@ -1198,6 +1271,7 @@ final class CodexAppServerSessionWebSocketClient: SessionWebSocketClient {
     }
 
     func disconnect() {
+        preparedAttachment = nil
         eventPumpTask?.cancel()
         eventPumpTask = nil
         onStatus?(.disconnected)
@@ -1615,6 +1689,33 @@ extension CodexAppServerSessionRuntime {
                 metadata(threadID: sessionID, turnID: expectedTurnID)
                     .withTurnLifecycle(.interrupted)
             ))
+        }
+        return true
+    }
+}
+
+extension MultiRuntimeSessionWebSocketClient {
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        guard let socket = activeClient as? any SubagentApprovalSocket else { return false }
+        return socket.sendSubagentApproval(parent: parent, ticket: ticket, decision: decision, onFailure: onFailure)
+    }
+}
+
+extension CodexAppServerSessionWebSocketClient {
+    func sendSubagentApproval(
+        parent: SessionID, ticket: SubagentApproval, decision: String,
+        onFailure: @escaping @MainActor (String) -> Void
+    ) -> Bool {
+        guard sessionID == parent, ticket.approval.parentSessionID == parent else { return false }
+        Task { [runtime] in
+            do {
+                try await runtime.respondToSubagentApproval(parent: parent, ticket: ticket, decision: decision)
+            } catch {
+                await onFailure(error.localizedDescription)
+            }
         }
         return true
     }

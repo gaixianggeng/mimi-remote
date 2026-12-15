@@ -113,6 +113,16 @@ func TestPreflightLocalCacheEndpoint(t *testing.T) {
 	if h := read(); h.Accounts["codex"] != "upstream_unavailable" || h.Accounts["agy"] != "connected" {
 		t.Fatal("cached upstream and quota observations lost")
 	}
+	cache.mu.Lock()
+	cache.snapshot.Runtimes = []runtimeAccountStatus{
+		{ID: "codex", State: runtimeStateAvailable, AuthMode: "api_key", Reason: setup.PreflightCodexAPIKeyUnverified},
+		{ID: "agy", State: runtimeStateAvailable, AuthMode: "api_key", Reason: setup.PreflightCodexAPIKeyUnverified},
+	}
+	cache.mu.Unlock()
+	if got := read().Accounts; !reflect.DeepEqual(got, map[string]string{"codex": setup.PreflightCodexAPIKeyUnverified}) {
+		t.Fatal("API key evidence was lost, claimed as connected, or projected for another runtime")
+	}
+
 	stale := now.Add(-time.Hour)
 
 	cache.mu.Lock()

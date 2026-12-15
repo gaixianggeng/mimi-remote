@@ -7,6 +7,7 @@ enum ConversationHistoryTimelineMutationKind: Equatable {
 
 @MainActor
 final class ConversationStore: ObservableObject {
+    weak var turnProgress: TurnProgressStore?
     @Published private(set) var activeProfileID = ""
     // 读取放开到模块内，写入仍限本文件：投递对账扩展只读快照，改写一律走
     // replaceMessagesWithoutEquivalenceCheck，避免绕过索引重建。
@@ -297,7 +298,8 @@ final class ConversationStore: ObservableObject {
     func replaceHistorySnapshot(
         _ history: [CodexHistoryMessage],
         sessionID: String,
-        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:]
+        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
+        resumesStreamingItems: Bool = false
     ) {
         let scopedSessionID = scopedSessionID(for: sessionID)
         _ = flushPendingAssistantDelta(sessionID: sessionID)
@@ -326,7 +328,8 @@ final class ConversationStore: ObservableObject {
             converted,
             with: messagesByScopedSessionID[scopedSessionID] ?? [],
             sessionID: sessionID,
-            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems
+            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
+            resumesStreamingItems: resumesStreamingItems
         )
         recordTurnLifecycles(from: snapshot, sessionID: sessionID)
         if let current = messagesByScopedSessionID[scopedSessionID], areMessagesEquivalent(current, snapshot) {
@@ -338,6 +341,50 @@ final class ConversationStore: ObservableObject {
         // 但保留尚未进入 thread/read 的本地发送、审批、补充信息等运行态消息。
         setMessages(snapshot, sessionID: sessionID, changeReasons: .historyReplacement)
         loadedHistorySessionIDs.insert(scopedSessionID)
+    }
+
+    /// 旁观态增量合并电脑端最新轮次：
+    /// - 不重置完整历史投影缓存，不删除已有更早轮次；
+    /// - 复用已有 UUID（保留用户已展开的过程与工具卡片）；
+    /// - 无变化时零发布；有变化时以 `.live` 原因发布，配合时间线智能吸底与上翻锚点保持。
+    @discardableResult
+    func mergeExternalLiveTurnSnapshot(
+        _ history: [CodexHistoryMessage],
+        sessionID: String,
+        authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:]
+    ) -> Bool {
+        guard !history.isEmpty else {
+            return false
+        }
+        let scopedSessionID = scopedSessionID(for: sessionID)
+        _ = flushPendingAssistantDelta(sessionID: sessionID)
+        let converted = projectedIncrementalHistoryMessages(history, sessionID: sessionID)
+        for message in converted {
+            if let stableID = message.stableID {
+                let key = stableCacheKey(stableID: stableID, sessionID: sessionID)
+                messageUUIDByStableMessageID[key] = message.id
+                if let revision = message.revision {
+                    revisionByStableMessageID[key] = max(revisionByStableMessageID[key] ?? revision, revision)
+                }
+            }
+        }
+        let current = messagesByScopedSessionID[scopedSessionID] ?? []
+        let merged = mergeHistory(
+            converted,
+            with: current,
+            sessionID: sessionID,
+            authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
+            snapshotOrdering: .incrementalFragments
+        )
+        recordTurnLifecycles(from: merged, sessionID: sessionID)
+        if areMessagesEquivalent(current, merged) {
+            loadedHistorySessionIDs.insert(scopedSessionID)
+            touchConversationSession(scopedSessionID)
+            return false
+        }
+        setMessages(merged, sessionID: sessionID, changeReasons: .live)
+        loadedHistorySessionIDs.insert(scopedSessionID)
+        return true
     }
 
     func appendUser(_ text: String, sessionID: String, createdAt: Date? = nil) {
@@ -359,6 +406,13 @@ final class ConversationStore: ObservableObject {
         if let clientMessageID,
            var list = messagesByScopedSessionID[scopedSessionID],
            let index = messageIndex(clientMessageID: clientMessageID, sessionID: sessionID) {
+            if list[index].sendStatus == .confirmed {
+                // 队列回显可能晚于服务端用户消息，只补回本地独有的附件。
+                guard list[index].turnPayload == nil, let retained = turnPayload?.retainedAfterAcceptedSend() else { return }
+                list[index].turnPayload = retained
+                replaceMessagesWithoutEquivalenceCheck(list, sessionID: sessionID, rebuildIndexes: false)
+                return
+            }
             let didChange = list[index].content != displayText ||
                 list[index].sendStatus != sendStatus ||
                 (turnPayload != nil && list[index].turnPayload != turnPayload)
@@ -506,9 +560,13 @@ final class ConversationStore: ObservableObject {
 
         var target = messagesByScopedSessionID[scopedTargetSessionID] ?? []
         if let targetIndex = messageIndex(clientMessageID: clientMessageID, sessionID: targetSessionID) {
-            target[targetIndex].content = message.content
-            target[targetIndex].sendStatus = message.sendStatus
-            target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload
+            if target[targetIndex].sendStatus == .confirmed {
+                target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload?.retainedAfterAcceptedSend()
+            } else {
+                target[targetIndex].content = message.content
+                target[targetIndex].sendStatus = message.sendStatus
+                target[targetIndex].turnPayload = target[targetIndex].turnPayload ?? message.turnPayload
+            }
             replaceMessagesWithoutEquivalenceCheck(
                 target,
                 sessionID: targetSessionID,
@@ -1120,7 +1178,7 @@ final class ConversationStore: ObservableObject {
     }
 
     @discardableResult
-    private func flushPendingAssistantDelta(sessionID: String) -> Bool {
+    func flushPendingAssistantDelta(sessionID: String) -> Bool {
         flushPendingAssistantDelta(scopedSessionID: scopedSessionID(for: sessionID))
     }
 
@@ -1418,6 +1476,7 @@ final class ConversationStore: ObservableObject {
     }
 
     private func clearConversationSessionState(scopedSessionID: ScopedSessionID, messages: [ConversationMessage]) {
+        turnProgress?.remove(scope: scopedSessionID)
         loadedHistorySessionIDs.remove(scopedSessionID)
         lastSeenSeqBySessionID.removeValue(forKey: scopedSessionID)
         messageIndexByStableIDBySessionID.removeValue(forKey: scopedSessionID)
@@ -1588,7 +1647,8 @@ final class ConversationStore: ObservableObject {
         with local: [ConversationMessage],
         sessionID: String,
         authoritativeCompletedTurnItems: [TurnID: Set<AgentItemID>] = [:],
-        snapshotOrdering: ConversationTimelineReducer.SnapshotOrdering = .authoritative
+        snapshotOrdering: ConversationTimelineReducer.SnapshotOrdering = .authoritative,
+        resumesStreamingItems: Bool = false
     ) -> [ConversationMessage] {
 #if DEBUG
         historyMergeInvocationCountForTesting += 1
@@ -1597,7 +1657,8 @@ final class ConversationStore: ObservableObject {
             snapshot: history,
             current: local,
             authoritativeCompletedTurnItems: authoritativeCompletedTurnItems,
-            snapshotOrdering: snapshotOrdering
+            snapshotOrdering: snapshotOrdering,
+            resumesStreamingItems: resumesStreamingItems
         )
         for (stableID, uuid) in result.stableIDAliases {
             messageUUIDByStableMessageID[stableCacheKey(stableID: stableID, sessionID: sessionID)] = uuid

@@ -1,7 +1,68 @@
+import UniformTypeIdentifiers
 import XCTest
 @testable import MimiRemote
 
 final class FileAttachmentModelsTests: XCTestCase {
+    @MainActor
+    func testPhotoPickerFailureDoesNotExposeProviderDetails() async {
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.image.identifier, visibility: .all) { finish in
+            finish(nil, NSError(
+                domain: "SyntheticPhotoProvider",
+                code: 17,
+                userInfo: [NSLocalizedDescriptionKey: "provider-internal-detail"]
+            ))
+            return nil
+        }
+
+        do {
+            _ = try await ComposerView.loadImageData(from: provider)
+            XCTFail("Expected an image read failure")
+        } catch {
+            XCTAssertEqual(error as? PhotoLibraryPickerError, .unreadableImage)
+            XCTAssertEqual(error.localizedDescription, L10n.text("ui.photo_picker_select_again"))
+        }
+    }
+
+    @MainActor
+    func testPhotoPickerKeepsImageDataAndDistinguishesUnsupportedItems() async throws {
+        let data = Data([1, 2, 3])
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.image.identifier, visibility: .all) { finish in
+            finish(data, nil)
+            return nil
+        }
+        let loaded = try await ComposerView.loadImageData(from: provider)
+        XCTAssertEqual(loaded, data)
+
+        do {
+            _ = try await ComposerView.loadImageData(from: NSItemProvider())
+            XCTFail("Expected an unsupported image")
+        } catch {
+            XCTAssertEqual(error as? PhotoLibraryPickerError, .unsupportedImage)
+        }
+    }
+
+    func testFilePickerFailureUsesActionableCopyWithoutProviderDetails() {
+        let error = NSError(
+            domain: "SyntheticFileProvider",
+            code: 17,
+            userInfo: [NSLocalizedDescriptionKey: "provider-internal-detail"]
+        )
+
+        XCTAssertEqual(
+            ComposerView.filePickerFailureMessage(error),
+            L10n.text("ui.file_picker_failed_select_again_or_check_access")
+        )
+        XCTAssertFalse(ComposerView.filePickerFailureMessage(error)?.contains("provider-internal-detail") ?? true)
+    }
+
+    func testFilePickerCancellationDoesNotShowFailure() {
+        let cancellation = NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError)
+
+        XCTAssertNil(ComposerView.filePickerFailureMessage(cancellation))
+    }
+
     func testFileImporterKeepsRequestUntilResultCallbackAfterDismissal() {
         let request = FileImporterRequest(
             targetScope: .session("session-1"),

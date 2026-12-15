@@ -201,6 +201,10 @@ uninstall_linux() {
     echo "Mimi Remote Linux uninstall 完成。"
   fi
 
+  # 旧版托盘卸载程序可能留下此目录。只移除空目录，保留用户文件。
+  rmdir -- "${XDG_DATA_HOME:-$HOME/.local/share}/mimi-remote/icons" 2>/dev/null || true
+  echo "卸载不会停止独立运行的 Codex App Server。它可能仍在后台运行。"
+  echo "已保留 installer.lock，用于防止后续安装、回滚或卸载同时运行。"
   echo "已保留配置和 Token：$config_dir"
   echo "如确认不再使用，可手动永久删除配对凭据："
   echo '  rm -rf -- "$HOME/.config/mimi-remote"'
@@ -279,6 +283,7 @@ main() {
 
   # A failed transaction may restore both live files and .previous backups.
   # Serialize all installations of this user, including uninstall and rollback.
+  # Keep the lock inode even after uninstall so another process cannot replace it.
   require_command flock
   mkdir -p "$HOME/.local/share/mimi-remote"
   exec 9>>"$HOME/.local/share/mimi-remote/installer.lock"

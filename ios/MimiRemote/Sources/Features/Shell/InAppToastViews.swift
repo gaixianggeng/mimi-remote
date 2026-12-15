@@ -701,7 +701,7 @@ private struct FeedbackStatusIcon: View {
     }
 }
 
-private struct TechnicalDetailToggle: View {
+struct TechnicalDetailToggle: View {
     @Binding var isExpanded: Bool
 
     var body: some View {
@@ -720,7 +720,7 @@ private struct TechnicalDetailToggle: View {
 }
 
 /// 展开后的技术详情：等宽、可选中、可一键复制（附 App 版本，方便与支持人员对齐）。
-private struct TechnicalDetailPanel: View {
+struct TechnicalDetailPanel: View {
     let detail: String
 
     @EnvironmentObject private var themeStore: ThemeStore

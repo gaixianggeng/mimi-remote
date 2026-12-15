@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 struct MarkdownBlockView: View {
+    @Environment(\.layoutDirection) private var layoutDirection
     @EnvironmentObject private var themeStore: ThemeStore
     let block: MarkdownBlock
     let style: MarkdownStyle
@@ -9,11 +10,9 @@ struct MarkdownBlockView: View {
     var blockPath: [Int] = []
 
     private enum ListMetrics {
-        // 缩短 marker 占位和 marker 到正文的间距，减少多层列表的 leading；
-        // 有序列表和 task list 保留原有 marker 宽度，避免多位序号或复选框被挤压。
+        // 有序列表另按最大序号测量宽度，与可选正文共用悬挂缩进。
         static let markerContentSpacing: CGFloat = 6
         static let bulletMarkerWidth: CGFloat = 16
-        static let orderedMarkerWidth: CGFloat = 30
         static let taskMarkerWidth: CGFloat = 20
     }
 
@@ -41,15 +40,20 @@ struct MarkdownBlockView: View {
                 }
             }
         case let .orderedList(start, items, tight):
+            // 序号使用等宽数字，最长的末项即可决定整列宽度。
+            let last = start + max(0, items.count - 1)
+            let markerWidth = textStyle.resolvedListMarkerWidth(markers: ["\(last)."], ordered: true)
+                - ListMetrics.markerContentSpacing
             listStack(items: items, tight: tight) { index, item in
                 if let checked = item.checkbox {
-                    taskCheckbox(checked, width: ListMetrics.orderedMarkerWidth)
+                    taskCheckbox(checked, width: markerWidth)
                 } else {
                     Text("\(start + index).")
                         .font(style.bodyFont)
                         .foregroundStyle(style.secondaryColor)
                         .monospacedDigit()
-                        .frame(width: ListMetrics.orderedMarkerWidth, alignment: .trailing)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .frame(minWidth: markerWidth, alignment: .trailing)
                 }
             }
         case let .taskList(items):
@@ -80,13 +84,21 @@ struct MarkdownBlockView: View {
     }
 
     @ViewBuilder
-    private func inlineText(_ inline: MarkdownInlineText, font: Font? = nil, expand: Bool = false, headingLevel: Int? = nil, bold: Bool = false) -> some View {
+    private func inlineText(
+        _ inline: MarkdownInlineText,
+        font: Font? = nil,
+        headingLevel: Int? = nil,
+        bold: Bool = false,
+        column: MarkdownColumnAlignment? = nil
+    ) -> some View {
         if selectable {
             let nativeFont = headingLevel.map { textStyle.headingFont(level: $0) } ?? textStyle.font(weight: bold ? .semibold : .regular)
             MessageSelectableText(
-                content: .attributed(textStyle.inline(inline, font: nativeFont)),
+                content: .attributed(textStyle.inline(
+                    inline, font: nativeFont, alignment: nativeAlignment(for: column)
+                )),
                 style: textStyle,
-                fillsWidth: expand
+                fillsWidth: column != nil
             )
         } else {
             let text = Text(styledInlineText(inline))
@@ -96,9 +108,14 @@ struct MarkdownBlockView: View {
                 .lineSpacing(style.textLineSpacing)
                 .fixedSize(horizontal: false, vertical: true)
 
-            if expand {
+            switch column {
+            case .trailing:
+                text.multilineTextAlignment(.trailing).frame(maxWidth: .infinity, alignment: .trailing)
+            case .center:
+                text.multilineTextAlignment(.center).frame(maxWidth: .infinity)
+            case .leading:
                 text.frame(maxWidth: .infinity, alignment: .leading)
-            } else {
+            case nil:
                 text
             }
         }
@@ -128,7 +145,7 @@ struct MarkdownBlockView: View {
         tight: Bool,
         @ViewBuilder marker: @escaping (Int, MarkdownListItem) -> Marker
     ) -> some View {
-        VStack(alignment: .leading, spacing: tight ? 4 : 8) {
+        VStack(alignment: .leading, spacing: tight ? style.textLineSpacing : style.blockSpacing) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 HStack(alignment: .top, spacing: ListMetrics.markerContentSpacing) {
                     marker(index, item)
@@ -148,7 +165,7 @@ struct MarkdownBlockView: View {
     }
 
     private func taskList(_ items: [MarkdownTaskListItem]) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: style.textLineSpacing) {
             ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                 HStack(alignment: .top, spacing: ListMetrics.markerContentSpacing) {
                     taskCheckbox(item.checked, width: ListMetrics.taskMarkerWidth)
@@ -176,11 +193,7 @@ struct MarkdownBlockView: View {
     }
 
     private func blockquote(_ blocks: [MarkdownBlock]) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                .fill(style.quoteBar)
-                .frame(width: 3)
-
+        Group {
             if selectable {
                 MessageMarkdownBody(blocks: blocks, style: style, blockPathPrefix: blockPath)
             } else {
@@ -191,7 +204,15 @@ struct MarkdownBlockView: View {
                 }
             }
         }
+        .padding(.leading, 14)
         .padding(.vertical, 2)
+        .overlay(alignment: .leading) {
+            Capsule()
+                .fill(style.quoteBar)
+                .frame(width: 2)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+        }
     }
 
     private func codeBlock(language: String?, code: String) -> some View {
@@ -274,46 +295,68 @@ struct MarkdownBlockView: View {
         rows: [[MarkdownInlineText]],
         alignments: [MarkdownColumnAlignment]
     ) -> some View {
-        ScrollView(.horizontal, showsIndicators: true) {
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+        let widths = tableColumnWidths(header: header, rows: rows)
+        return ScrollView(.horizontal, showsIndicators: true) {
+            Grid(alignment: .topLeading, horizontalSpacing: 16, verticalSpacing: 10) {
                 GridRow {
-                    ForEach(Array(header.enumerated()), id: \.offset) { index, cell in
-                        inlineText(cell, font: style.bodyFont.weight(.semibold), expand: true, bold: true)
-                            .frame(minWidth: 96, alignment: alignment(for: alignments, index: index))
+                    ForEach(header.indices, id: \.self) { index in
+                        inlineText(
+                            header[index], font: style.bodyFont.weight(.semibold), bold: true,
+                            column: index < alignments.count ? alignments[index] : .leading
+                        )
+                        .frame(width: widths[index])
                     }
                 }
 
                 Divider()
-                    .overlay(style.dividerColor)
-                    .gridCellColumns(max(header.count, 1))
+                    .overlay(style.textColor.opacity(0.14))
+                    .gridCellColumns(max(widths.count, 1))
 
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                     GridRow {
-                        ForEach(0..<max(header.count, row.count), id: \.self) { index in
-                            inlineText(index < row.count ? row[index] : .empty, expand: true)
-                                .frame(minWidth: 96, alignment: alignment(for: alignments, index: index))
+                        ForEach(widths.indices, id: \.self) { index in
+                            inlineText(
+                                index < row.count ? row[index] : .empty,
+                                column: index < alignments.count ? alignments[index] : .leading
+                            )
+                            .frame(width: widths[index])
                         }
                     }
                 }
             }
-            .padding(8)
-            .background(style.tableBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(style.tableBackground, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private func alignment(for alignments: [MarkdownColumnAlignment], index: Int) -> Alignment {
-        guard index < alignments.count else {
-            return .leading
+    // 三列短值在 284pt 正文宽度内即可读完。长说明先换行，宽表仍然可以横向滚动。
+    private func tableColumnWidths(header: [MarkdownInlineText], rows: [[MarkdownInlineText]]) -> [CGFloat] {
+        let count = rows.reduce(header.count) { max($0, $1.count) }
+        let limit = min(260, style.scaled(224))
+        var widths = Array(repeating: min(limit, style.scaled(76)), count: count)
+        func measure(_ row: [MarkdownInlineText], font: UIFont) {
+            for (index, cell) in row.enumerated() where widths[index] < limit {
+                // 极长的日志或 URL 必然换行，只测足以填满列宽的前缀。
+                let sample = String(cell.plain.prefix(64))
+                let width = (sample as NSString).size(withAttributes: [.font: font]).width
+                widths[index] = min(limit, max(widths[index], ceil(width)))
+            }
         }
+        measure(header, font: textStyle.font(weight: .semibold))
+        let font = textStyle.font()
+        for row in rows { measure(row, font: font) }
+        return widths
+    }
 
-        switch alignments[index] {
-        case .leading:
-            return .leading
-        case .center:
-            return .center
-        case .trailing:
-            return .trailing
+    // 可选择文字占满单元格，需要把对齐规则交给 TextKit 的段落样式。
+    private func nativeAlignment(for column: MarkdownColumnAlignment?) -> NSTextAlignment {
+        switch column {
+        case .leading: layoutDirection == .leftToRight ? .left : .right
+        case .trailing: layoutDirection == .leftToRight ? .right : .left
+        case .center: .center
+        case nil: .natural
         }
     }
 }
@@ -411,6 +454,11 @@ enum ConversationImageSource: Hashable, Identifiable {
 }
 
 struct ConversationImagePreview: View {
+    // 画廊单独加载大图。列表只解码一份适合 3x 屏幕的缩略图。
+    static let thumbnailPixels = 1_080
+    static let thumbnailHeight: CGFloat = 208
+    static let thumbnailWidth: CGFloat = 360
+
     @EnvironmentObject private var sessionStore: SessionStore
 
     let source: ConversationImageSource
@@ -474,13 +522,12 @@ struct ConversationImagePreview: View {
         )
         // Profile 改变时重建媒体叶子状态，旧 Mac 的 UIImage/预览状态不会闪现在新 Mac。
         .id(identity)
+        .id(sessionStore.appStore.activeHostScope)
     }
 }
 
 private struct ConversationImagePreviewContent: View {
     @EnvironmentObject private var sessionStore: SessionStore
-    @Environment(\.conversationTimelineIsScrolling) private var isTimelineScrolling
-    @Environment(\.conversationMediaLayoutWillChange) private var mediaLayoutWillChange
     @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
     @Environment(\.conversationImageGalleryContext) private var galleryContext
     @State private var embeddedImage: UIImage?
@@ -489,7 +536,6 @@ private struct ConversationImagePreviewContent: View {
     @State private var fallbackGalleryPresentation: ScopedImageGalleryPresentation?
     @State private var isLoadingLocalImage = false
     @State private var loadError: String?
-    @State private var pendingResult: ImageLoadResult?
     @State private var retryGeneration = 0
 
     private struct ImageLoadResult {
@@ -543,15 +589,17 @@ private struct ConversationImagePreviewContent: View {
             cachedImage = DataURLImageDecoder.cachedImage(
                 cacheKey: source.id,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
         case .remoteURL:
             cachedImage = RemoteURLImageLoader.cachedImage(
                 cacheKey: source.id,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
-        case .localPath, .historyMedia, .unsupported:
+        case .localPath, .historyMedia:
+            cachedImage = nil
+        case .unsupported:
             cachedImage = nil
         }
         _embeddedImage = State(initialValue: cachedImage)
@@ -560,8 +608,14 @@ private struct ConversationImagePreviewContent: View {
     }
 
     var body: some View {
+        let width = min(ConversationImagePreview.thumbnailWidth, contentSizedMaxWidth ?? .infinity)
+        let height = min(ConversationImagePreview.thumbnailHeight, maxHeight)
         VStack(alignment: .leading, spacing: 6) {
-            content
+            // 透明占位决定行高和图注宽度，缩略图按所在消息或文件网格的对齐方式显示。
+            Color.clear
+                .frame(minWidth: 0, maxWidth: fillsAvailableWidth ? .infinity : width)
+                .frame(height: height)
+                .overlay(alignment: contentAlignment) { content }
             if showsCaption, let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
                 Text(title)
                     .font(style.captionFont)
@@ -579,9 +633,6 @@ private struct ConversationImagePreviewContent: View {
         }
         .task(id: ImageLoadAttempt(media: mediaRequestIdentity, retry: retryGeneration)) {
             await loadSourceIfNeeded()
-        }
-        .onChange(of: isTimelineScrolling) { _, scrolling in
-            if !scrolling { publishPendingImage() }
         }
     }
 
@@ -628,7 +679,7 @@ private struct ConversationImagePreviewContent: View {
                 Button {
                     openImageGallery()
                 } label: {
-                    imageView(Image(uiImage: image), sourceSize: image.size)
+                    imageView(image)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.text("ui.preview_picture"))
@@ -642,7 +693,7 @@ private struct ConversationImagePreviewContent: View {
                 Button {
                     openImageGallery()
                 } label: {
-                    imageView(Image(uiImage: image), sourceSize: image.size)
+                    imageView(image)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(L10n.text("ui.preview_picture"))
@@ -665,13 +716,14 @@ private struct ConversationImagePreviewContent: View {
         let expectedSourceID = source.id
         switch source {
         case .dataURL(let value, _):
+            guard embeddedImage == nil else { return }
             loadError = nil
             if let cached = DataURLImageDecoder.cachedImage(
                 cacheKey: expectedSourceID,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             ) {
-                if embeddedImage == nil { acceptImageResult(ImageLoadResult(image: cached)) }
+                acceptImageResult(ImageLoadResult(image: cached))
                 return
             }
             HostSwitchSignpost.event("first_media_request")
@@ -679,7 +731,7 @@ private struct ConversationImagePreviewContent: View {
                 from: value,
                 cacheKey: expectedSourceID,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
             guard !Task.isCancelled,
                   source.id == expectedSourceID,
@@ -692,13 +744,14 @@ private struct ConversationImagePreviewContent: View {
                 HostSwitchSignpost.event("first_media_decoded")
             }
         case .remoteURL(let url):
+            guard embeddedImage == nil else { return }
             loadError = nil
             if let cached = RemoteURLImageLoader.cachedImage(
                 cacheKey: expectedSourceID,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             ) {
-                if embeddedImage == nil { acceptImageResult(ImageLoadResult(image: cached)) }
+                acceptImageResult(ImageLoadResult(image: cached))
                 return
             }
             HostSwitchSignpost.event("first_media_request")
@@ -706,7 +759,7 @@ private struct ConversationImagePreviewContent: View {
                 from: url,
                 cacheKey: expectedSourceID,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
             guard !Task.isCancelled,
                   source.id == expectedSourceID,
@@ -734,7 +787,7 @@ private struct ConversationImagePreviewContent: View {
                 Button {
                     openImageGallery()
                 } label: {
-                    imageView(Image(uiImage: localImage), sourceSize: localImage.size)
+                    imageView(localImage)
                 }
                 .buttonStyle(.plain)
                 .disabled(localFileURL == nil)
@@ -763,7 +816,7 @@ private struct ConversationImagePreviewContent: View {
                 Button {
                     openImageGallery()
                 } label: {
-                    imageView(Image(uiImage: localImage), sourceSize: localImage.size)
+                    imageView(localImage)
                 }
                 .buttonStyle(.plain)
                 .disabled(localFileURL == nil)
@@ -772,9 +825,7 @@ private struct ConversationImagePreviewContent: View {
                 loadingPlaceholder
             } else {
                 Button {
-                    Task {
-                        await loadFileImage()
-                    }
+                    retryGeneration += 1
                 } label: {
                     fallback(loadError == nil ? L10n.text("ui.historical_images_not_loaded") : L10n.text("ui.failed_to_load_historical_images"), detail: loadError ?? L10n.text("ui.click_to_load"))
                 }
@@ -784,65 +835,17 @@ private struct ConversationImagePreviewContent: View {
         }
     }
 
-    private func imageView(_ image: Image, sourceSize: CGSize? = nil) -> some View {
-        renderedImage(image, sourceSize: sourceSize)
-            // 单图与多图统一成中性媒体卡：4pt 内边距把图像从描边内缩，
-            // 白底截图不再顶死边框，圆角也能稳稳咬住内容，避免“图与框对不齐”。
-            .padding(4)
-            .background(
-                style.tableBackground,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(style.dividerColor, lineWidth: 1)
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-    }
-
-    @ViewBuilder
-    private func renderedImage(_ image: Image, sourceSize: CGSize?) -> some View {
-        if let fittedSize = contentSizedImageSize(for: sourceSize) {
-            // 单图必须先得到明确的渲染尺寸，再添加背景和描边。只用 scaledToFit 会让
-            // Image 的像素缩小、布局视图却继续占满父容器，最终留下整行灰色空白。
-            image
-                .resizable()
-                .scaledToFit()
-                .frame(width: fittedSize.width, height: fittedSize.height)
-        } else {
-            image
-                .resizable()
-                .scaledToFit()
-                // 普通 Markdown 图片保持原有布局；用户多图消息继续使用统一宽度画布。
-                .frame(
-                    maxWidth: fillsAvailableWidth ? .infinity : nil,
-                    maxHeight: maxHeight,
-                    alignment: fillsAvailableWidth ? .center : contentAlignment
-                )
-        }
-    }
-
-    private func contentSizedImageSize(for sourceSize: CGSize?) -> CGSize? {
-        guard let contentSizedMaxWidth,
-              let sourceSize,
-              sourceSize.width > 0,
-              sourceSize.height > 0
-        else {
-            return nil
-        }
-
-        // 8pt 是媒体卡左右各 4pt 的内边距；小图不放大，避免低清附件被无意义拉伸。
-        let maximumImageWidth = max(1, contentSizedMaxWidth - 8)
-        let scale = min(
-            1,
-            maximumImageWidth / sourceSize.width,
-            maxHeight / sourceSize.height
-        )
-        return CGSize(
-            width: sourceSize.width * scale,
-            height: sourceSize.height * scale
-        )
+    private func imageView(_ image: UIImage) -> some View {
+        let card = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let surface = statusStyle ?? style
+        return Image(uiImage: image)
+            .resizable()
+            .scaledToFit()
+            .background(surface.tableBackground)
+            .clipShape(card)
+            .overlay { card.strokeBorder(surface.dividerColor, lineWidth: 1).allowsHitTesting(false) }
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
     }
 
     private var loadingPlaceholder: some View {
@@ -854,16 +857,13 @@ private struct ConversationImagePreviewContent: View {
                 .font(style.captionFont)
         }
         .foregroundStyle(resolvedStatusStyle.secondaryColor)
-        .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, minHeight: 120)
-        .background(resolvedStatusStyle.tableBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(resolvedStatusStyle.dividerColor, lineWidth: 1)
-        }
+        .padding(10)
+        .background(resolvedStatusStyle.tableBackground, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private func fallback(_ title: String, detail: String, actionTitle: String? = nil) -> some View {
         let resolvedStatusStyle = statusStyle ?? style
+        let card = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return VStack(alignment: .leading, spacing: 6) {
             Label(title, systemImage: "photo")
                 .font(style.captionFont.weight(.semibold))
@@ -880,16 +880,15 @@ private struct ConversationImagePreviewContent: View {
             }
         }
         .padding(10)
-        .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, alignment: .leading)
-        .background(resolvedStatusStyle.tableBackground, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(resolvedStatusStyle.dividerColor, lineWidth: 1)
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .background(resolvedStatusStyle.tableBackground)
+        .clipShape(card)
+        .overlay { card.strokeBorder(resolvedStatusStyle.dividerColor, lineWidth: 1).allowsHitTesting(false) }
+        .contentShape(Rectangle())
     }
 
-    @MainActor
     private func loadFileImage() async {
+        let host = sessionStore.appStore.activeHostScope
         let isHistory: Bool
         let target: String
         switch source {
@@ -909,11 +908,7 @@ private struct ConversationImagePreviewContent: View {
             return
         }
         // 缩略图与画廊各自请求授权；同一路径可能在两次请求之间换成另一张图。
-        if localImage == nil {
-            mediaLayoutWillChange()
-            isLoadingLocalImage = true
-        }
-        loadError = nil
+        // 初次显示已有占位。重新校验时保留原卡片，避免错误和占位之间反复变高。
         ConversationScrollDiagnostics.shared.record("media_request", "history=\(isHistory) cached=\(localImage != nil)")
         do {
             HostSwitchSignpost.event("first_media_request")
@@ -923,16 +918,20 @@ private struct ConversationImagePreviewContent: View {
             } else {
                 url = try await sessionStore.previewImageFile(path: target, variant: .preview).url
             }
-            guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else {
+            guard !Task.isCancelled, sessionStore.appStore.activeHostScope == host,
+                  sessionStore.mediaProfileScope == profileID else {
                 return
             }
+            // 先由主机重新授权。落盘 URL 包含内容摘要，同图回到屏幕时无需再次解码和替换。
+            if localImage != nil, localFileURL == url { return }
             let image = await DataURLImageDecoder.image(
                 fromFileURL: url,
                 cacheKey: url.absoluteString,
                 profileID: profileID,
-                maxPixelSize: 1_600
+                maxPixelSize: ConversationImagePreview.thumbnailPixels
             )
-            guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else {
+            guard !Task.isCancelled, sessionStore.appStore.activeHostScope == host,
+                  sessionStore.mediaProfileScope == profileID else {
                 return
             }
             acceptImageResult(ImageLoadResult(
@@ -946,7 +945,8 @@ private struct ConversationImagePreviewContent: View {
         } catch is CancellationError {
             return
         } catch {
-            guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else { return }
+            guard !Task.isCancelled, sessionStore.appStore.activeHostScope == host,
+                  sessionStore.mediaProfileScope == profileID else { return }
             acceptImageResult(ImageLoadResult(
                 image: nil,
                 error: isHistory ? userFacingHistoryMediaError(error) : userFacingPreviewError(error)
@@ -955,19 +955,18 @@ private struct ConversationImagePreviewContent: View {
     }
 
     private func acceptImageResult(_ result: ImageLoadResult) {
-        pendingResult = result
-        ConversationScrollDiagnostics.shared.record("media_ready", "deferred=\(isTimelineScrolling) decoded=\(result.image != nil)")
-        publishPendingImage()
+        guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else { return }
+        if localImage == nil, embeddedImage == nil, !isLoadingLocalImage,
+           result.image == nil, loadError == result.error { return }
+        // 预览固定在同一画布内。就绪时只改一次叶子状态，松手时无需再批量换图或捕获锚点。
+        ConversationScrollDiagnostics.shared.record("media_ready", "decoded=\(result.image != nil)")
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        transaction.scrollContentOffsetAdjustmentBehavior = .disabled
+        withTransaction(transaction) { presentImage(result) }
     }
 
-    private func publishPendingImage() {
-        guard !isTimelineScrolling, let result = pendingResult,
-              sessionStore.mediaProfileScope == profileID else { return }
-        // 图片任务不受 List 投影冻结约束。将高度变化推迟到手势结束，并在改变状态前建锚。
-        let previousImage = localImage ?? embeddedImage
-        if previousImage == nil || previousImage?.size != result.image?.size {
-            mediaLayoutWillChange()
-        }
+    private func presentImage(_ result: ImageLoadResult) {
         switch source {
         case .localPath, .historyMedia:
             localImage = result.image
@@ -977,7 +976,6 @@ private struct ConversationImagePreviewContent: View {
         }
         isLoadingLocalImage = false
         loadError = result.error
-        pendingResult = nil
         ConversationScrollDiagnostics.shared.record("media_present", "width=\(Int(result.image?.size.width ?? 0)) height=\(Int(result.image?.size.height ?? 0))")
     }
 
