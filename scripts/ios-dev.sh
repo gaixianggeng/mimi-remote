@@ -527,6 +527,7 @@ open_simulator_ui() {
   fi
 }
 
+# development-cache 例外：设备选择函数从共享缓存派生各 UDID 的目录，显式覆盖只用于本次运行。
 run_xcodebuild() {
   local action="$1"
   shift
