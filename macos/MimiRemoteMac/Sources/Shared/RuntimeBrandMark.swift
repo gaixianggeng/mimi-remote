@@ -26,7 +26,9 @@ enum RuntimeBrandMark {
     var inkRatio: CGFloat {
         switch self {
         case .openAI: 969.0 / 1442.0
-        case .claude, .antigravity, .deepSeek: 1
+        // 官方 PNG 的彩色拱形宽 200px，画布宽 276px，仅补偿透明留白。
+        case .antigravity: 200.0 / 276.0
+        case .claude, .deepSeek: 1
         }
     }
 }
@@ -46,7 +48,7 @@ extension HostModuleID {
 
 /// 按可见墨迹对齐的品牌标记。外层固定布局盒保证行内间距和对齐与普通图标一致，
 /// 内层按墨迹占比放大，几个品牌因此读起来同样大；溢出的部分只是画布留白，
-/// 既不可见也不会盖住相邻内容。资源是矢量，放大不损失清晰度。
+/// 既不可见也不会盖住相邻内容。
 struct RuntimeBrandMarkIcon: View {
     let mark: RuntimeBrandMark
     let size: CGFloat

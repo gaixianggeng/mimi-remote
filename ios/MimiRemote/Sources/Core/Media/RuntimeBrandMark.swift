@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Runtime 的品牌标记。资源一律保持权利人发布的原件，不裁切、不改绘、不改色；
-/// 三个标记的画布留白不同，差异只在显示侧按实测比例抹平。
+/// 各标记的画布留白不同，差异只在显示侧按实测比例抹平。
 enum RuntimeBrandMark: Equatable {
     case openAI
     case claude
@@ -23,7 +23,7 @@ enum RuntimeBrandMark: Equatable {
         }
     }
 
-    /// 方形占位的放大系数：图标按 `size / inkRatio` 的占位渲染，用于让三个标记读起来一样大。
+    /// 方形占位的放大系数：图标按 `size / inkRatio` 的占位渲染，用于让各标记读起来一样大。
     ///
     /// OpenAI 官方 monoblossom 自带品牌规范要求的 clear space：721 画布里墨迹只有 67.2%
     /// （按 1442px 渲染实测 969/1442），不放大就会明显小一圈。这里补偿的是画布留白，
@@ -42,7 +42,10 @@ enum RuntimeBrandMark: Equatable {
         switch self {
         case .openAI:
             return 969.0 / 1442.0
-        case .claude, .antigravity:
+        case .antigravity:
+            // 官方 PNG 的彩色拱形宽 200px，画布宽 276px，仅补偿透明留白。
+            return 200.0 / 276.0
+        case .claude:
             return 1
         case .deepSeek:
             // 官方 viewBox 就是墨迹紧致包围盒（两轴实测 100% 占满），没有留白要补偿。
@@ -58,11 +61,10 @@ enum RuntimeBrandMark: Equatable {
 }
 
 /// 按可见墨迹对齐的品牌标记。外层固定布局盒保证行内间距和对齐与普通图标一致，
-/// 内层按墨迹占比放大，三个品牌因此读起来同样大。OpenAI 溢出的只是画布留白，
+/// 内层按墨迹占比放大，各品牌因此读起来同样大。OpenAI 溢出的只是画布留白，
 /// 既不可见也不会影响相邻内容；DeepSeek 按高度对齐后墨迹在横向会明显超出布局盒
 /// （每侧约 18%），吃掉一部分相邻间距——最紧的一处是会话行徽标（10pt 占位 + 3pt 间距），
 /// 仍留约 1.2pt，且各处都没有 `.clipped()`，不裁切也不会盖住相邻文字。
-/// 资源是矢量，放大不裁切、不损失清晰度。
 struct RuntimeBrandMarkIcon: View {
     let mark: RuntimeBrandMark
     let size: CGFloat
