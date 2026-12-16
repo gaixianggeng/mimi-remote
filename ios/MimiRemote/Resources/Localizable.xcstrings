@@ -14707,6 +14707,23 @@
         }
       }
     },
+    "ui.file_attachment_unsupported": {
+      "comment": "Shown when a user selects an unsupported mobile file type.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a text file, PDF, image, DOCX, XLSX, PPTX, OpenDocument file or ZIP."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择文本、PDF、图片、DOCX、XLSX、PPTX、OpenDocument 或 ZIP 文件。"
+          }
+        }
+      }
+    },
     "ui.file_cannot_be_empty": {
       "comment": "Shown when the selected file contains no data.",
       "localizations": {
@@ -15173,13 +15190,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your computer can't accept this file: the type isn't supported or the content is invalid. Choose a PDF, text, or source file."
+            "value": "Check the file or update Mimi Remote on your computer."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "电脑端无法接收这个文件：类型不支持或内容无效。请换成 PDF、文本或源码文件。"
+            "value": "电脑端无法读取此文件。请检查文件或更新电脑端 Mimi Remote。"
           }
         }
       }
@@ -17708,6 +17725,23 @@
           "stringUnit": {
             "state": "translated",
             "value": "图片数据无法解码"
+          }
+        }
+      }
+    },
+    "ui.image_expired": {
+      "comment": "Compact non-interactive label for an image that is no longer available in conversation history.",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Image unavailable"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "图片已失效"
           }
         }
       }
@@ -26228,23 +26262,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "只有服务端 dry-run 同时标记为 eligible 的路径可以选择；有 blocker 的 Worktree 不会提供删除。"
-          }
-        }
-      }
-    },
-    "ui.only_pdf_text_and_source_files_are_supported": {
-      "comment": "Shown when a user selects an unsupported mobile file type.",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Only PDF, text, and source-code files are supported."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "目前仅支持 PDF、文本和源代码文件。"
           }
         }
       }
@@ -42964,13 +42981,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Text and source-code files must use UTF-8 encoding."
+            "value": "Unsupported format. For text files, save as UTF-8."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "文本和源代码文件必须使用 UTF-8 编码。"
+            "value": "不支持此格式。如果是文本文件，请另存为 UTF-8。"
           }
         }
       }

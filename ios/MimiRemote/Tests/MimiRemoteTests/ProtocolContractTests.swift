@@ -3,6 +3,34 @@ import XCTest
 @testable import MimiRemote
 
 final class ProtocolContractTests: XCTestCase {
+    func testFileUploadPreviewIsOptionalAndUsedForOfficeAttachments() async throws {
+        let data = try fixtureData("file-upload-preview.json")
+        let response = try AgentAPIClient.decoder.decode(FileUploadResponse.self, from: data)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent(response.name)
+        // 客户端仅识别容器，预览 XML 的校验和解包由电脑端测试覆盖。
+        try Data([0x50, 0x4b, 0x03, 0x04] + Array(repeating: 0, count: 508)).write(to: url)
+        let prepared = try await FileAttachmentPreparer.prepare(selectedURL: url)
+        defer { prepared.removeStagingFiles() }
+        let attachment = try response.attachment(for: prepared)
+        XCTAssertEqual(attachment.extractedText, "第一段\n第二段")
+        let inputs = MimiFileContextCodec.expandedInputs(for: attachment)
+        XCTAssertEqual(inputs.count, 1)
+        XCTAssertTrue(inputs[0].previewText.contains("第一段"))
+        XCTAssertEqual(MimiFileContextCodec.collapsingExpandedInputs(inputs), [.uploadedFile(attachment)])
+
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        json.removeValue(forKey: "preview_text")
+        let legacy = try AgentAPIClient.decoder.decode(FileUploadResponse.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertNil(legacy.previewText)
+        XCTAssertThrowsError(try legacy.attachment(for: prepared))
+        json["preview_text"] = String(repeating: "x", count: FileAttachmentPreparer.maximumExtractedTextBytes + 1)
+        let oversized = try AgentAPIClient.decoder.decode(FileUploadResponse.self, from: JSONSerialization.data(withJSONObject: json))
+        XCTAssertThrowsError(try oversized.attachment(for: prepared))
+    }
+
     func testSharedServerFixturesCoverCurrentPreviousAndIncompatibleWindows() throws {
         let current = try decodeVersionFixture("version-current.json")
         XCTAssertEqual(current.protocolRevision, MimiProtocolContract.currentRevision)

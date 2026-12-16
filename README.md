@@ -59,6 +59,8 @@ Your agents, projects, and session history all stay on your own computer. Mimi R
 | **Antigravity** (experimental) | New sessions, live plans, subagent/swarm progress, and approvals. | Sign in to the Antigravity CLI (`agy`). On Linux, [install the optional adapter and enable the channel](bridges/agy-acp/README.md#linux). |
 | **DeepSeek Harness** | Text sessions, live checklists, team tasks, and read-only authorized member inspection. No attachments, Skills, goals, or archive. | Run Harness on the host, then connect it from Mimi Remote Mac. Harness manages its own execution permissions. |
 
+In chats that support attachments, use Files to add UTF-8 text (including extensionless files), PDF, DOCX, XLSX, PPTX, ODT, ODS, ODP, ZIP, and common images up to 20 MiB each. Your paired computer caches the original. The agent receives up to 128 KiB of text or an image preview. PDFs can include up to four page images. Animated images use the first frame. ZIP previews list file names and sizes only. Update both the app and the computer host to use the new formats.
+
 Technical details: [Claude adapter](bridges/claude-sdk/README.md) · [legacy Claude bridge](docs/claude-bridge-architecture.md) · [Antigravity adapter](bridges/agy-acp/README.md) · [DeepSeek Harness protocol](docs/deepseek-harness-protocol.md).
 
 ## Get started

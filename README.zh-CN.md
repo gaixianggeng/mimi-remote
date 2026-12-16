@@ -59,6 +59,8 @@ Agent、项目文件和会话记录全部留在你自己的电脑上。Mimi Remo
 | **Antigravity**（实验） | 新建会话、实时计划、子 Agent / swarm 进度与审批。 | 登录 Antigravity CLI（`agy`）。Linux 用户需[安装可选适配器并启用通道](bridges/agy-acp/README.md#linux)。 |
 | **DeepSeek Harness** | 文本会话、本轮清单、团队任务与按授权只读查看成员活动；不支持附件、Skills、目标和归档。 | 在宿主上运行 Harness，再从 Mimi Remote Mac 连接；执行权限由 Harness 自己管理。 |
 
+在支持附件的对话里，可通过「文件」添加 UTF-8 文本（包括无扩展名文件）、PDF、DOCX、XLSX、PPTX、ODT、ODS、ODP、ZIP 和常见图片。单个文件上限为 20 MiB。原件缓存在配对的电脑上，助手收到最多 128 KiB 的文字预览或缩略图。PDF 最多附 4 张页面图，动图只取首帧，ZIP 只提供文件名和大小。新格式需要同时更新移动端和电脑端。
+
 技术细节：[Claude 适配器](bridges/claude-sdk/README.md) · [旧 Claude bridge](docs/claude-bridge-architecture.md) · [Antigravity 适配器](bridges/agy-acp/README.md) · [DeepSeek Harness 接入协议](docs/deepseek-harness-protocol.md)。
 
 ## 快速开始

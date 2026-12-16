@@ -365,7 +365,7 @@ enum ConversationImageSource: Hashable, Identifiable {
     case dataURL(value: String, digest: String)
     case remoteURL(URL)
     case localPath(String)
-    case historyMedia(id: String)
+    case historyMedia(id: String, fallbackPath: String? = nil)
     case unsupported(String)
 
     var id: String {
@@ -376,8 +376,8 @@ enum ConversationImageSource: Hashable, Identifiable {
             return "remote:\(url.absoluteString)"
         case .localPath(let path):
             return "local:\(path)"
-        case .historyMedia(let id):
-            return "historyMedia:\(id)"
+        case .historyMedia(let id, let path):
+            return "historyMedia:\(id)" + (path.map { "#\($0)" } ?? "")
         case .unsupported(let value):
             return "unsupported:\(value)"
         }
@@ -407,8 +407,8 @@ enum ConversationImageSource: Hashable, Identifiable {
         if trimmed.range(of: "data:image/", options: [.anchored, .caseInsensitive]) != nil {
             return .dataURL(value: trimmed, digest: stableDigest(trimmed))
         }
-        if let id = historyMediaID(from: trimmed) {
-            return .historyMedia(id: id)
+        if let media = historyMediaSource(from: trimmed) {
+            return media
         }
         if let localPath = localFilePath(from: trimmed) {
             return .localPath(localPath)
@@ -434,13 +434,16 @@ enum ConversationImageSource: Hashable, Identifiable {
         return url.path
     }
 
-    private static func historyMediaID(from value: String) -> String? {
+    private static func historyMediaSource(from value: String) -> Self? {
         let prefix = "agentd-history-media://"
         guard value.hasPrefix(prefix) else {
             return nil
         }
-        let id = String(value.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        return id.isEmpty ? nil : id
+        let parts = String(value.dropFirst(prefix.count)).components(separatedBy: "#path=")
+        let id = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return nil }
+        let path = parts.count == 2 ? parts[1].removingPercentEncoding.flatMap(localFilePath) : nil
+        return .historyMedia(id: id, fallbackPath: path)
     }
 
     private static func stableDigest(_ value: String) -> String {
@@ -530,6 +533,9 @@ private struct ConversationImagePreviewContent: View {
     @EnvironmentObject private var sessionStore: SessionStore
     @Environment(\.presentConversationImageGallery) private var presentConversationImageGallery
     @Environment(\.conversationImageGalleryContext) private var galleryContext
+    @Environment(\.conversationMediaLayoutWillChange) private var willChangeLayout
+    @Environment(\.conversationTimelineIsScrolling) private var scrolling
+    @Environment(\.conversationDeferredMedia) private var deferLayout
     @State private var embeddedImage: UIImage?
     @State private var localImage: UIImage?
     @State private var localFileURL: URL?
@@ -537,11 +543,17 @@ private struct ConversationImagePreviewContent: View {
     @State private var isLoadingLocalImage = false
     @State private var loadError: String?
     @State private var retryGeneration = 0
+    @State private var missingLayout: MissingLayout?
+
+    private enum MissingLayout {
+        case pending, compact
+    }
 
     private struct ImageLoadResult {
         let image: UIImage?
         var fileURL: URL?
         var error: String?
+        var isUnavailable = false
     }
 
     let profileID: String
@@ -611,17 +623,35 @@ private struct ConversationImagePreviewContent: View {
         let width = min(ConversationImagePreview.thumbnailWidth, contentSizedMaxWidth ?? .infinity)
         let height = min(ConversationImagePreview.thumbnailHeight, maxHeight)
         VStack(alignment: .leading, spacing: 6) {
-            // 透明占位决定行高和图注宽度，缩略图按所在消息或文件网格的对齐方式显示。
-            Color.clear
-                .frame(minWidth: 0, maxWidth: fillsAvailableWidth ? .infinity : width)
-                .frame(height: height)
-                .overlay(alignment: contentAlignment) { content }
-            if showsCaption, let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-                Text(title)
-                    .font(style.captionFont)
-                    .foregroundStyle(style.secondaryColor)
-                    .lineLimit(2)
-                    .truncationMode(.middle)
+            if missingLayout == .compact {
+                unavailableImage
+            } else {
+                // 透明占位决定行高和图注宽度，缩略图按所在消息或文件网格的对齐方式显示。
+                Color.clear
+                    .frame(minWidth: 0, maxWidth: fillsAvailableWidth ? .infinity : width)
+                    .frame(height: height)
+                    .overlay(alignment: contentAlignment) {
+                        if missingLayout == .pending {
+                            unavailableImage
+                                .onChange(of: scrolling, initial: true) { _, active in
+                                    if active {
+                                        deferLayout()
+                                    } else {
+                                        willChangeLayout()
+                                        missingLayout = .compact
+                                    }
+                                }
+                        } else {
+                            content
+                        }
+                    }
+                if showsCaption, let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                    Text(title)
+                        .font(style.captionFont)
+                        .foregroundStyle(style.secondaryColor)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                }
             }
         }
         .frame(maxWidth: fillsAvailableWidth ? .infinity : nil, alignment: contentAlignment)
@@ -634,6 +664,30 @@ private struct ConversationImagePreviewContent: View {
         .task(id: ImageLoadAttempt(media: mediaRequestIdentity, retry: retryGeneration)) {
             await loadSourceIfNeeded()
         }
+    }
+
+    private var unavailableImage: some View {
+        let surface = statusStyle ?? style
+        let path: String? = switch source {
+        case .localPath(let value): value
+        case .historyMedia(_, let fallback): fallback
+        default: nil
+        }
+        return HStack(spacing: 6) {
+            Label(L10n.text("ui.image_expired"), systemImage: "photo.badge.exclamationmark")
+                .layoutPriority(1)
+            if let path {
+                Text(URL(fileURLWithPath: path).lastPathComponent)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+        .font(style.captionFont)
+        .foregroundStyle(surface.secondaryColor)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(surface.tableBackground, in: RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
     }
 
     private func openImageGallery() {
@@ -704,8 +758,8 @@ private struct ConversationImagePreviewContent: View {
             }
         case .localPath(let path):
             localImageContent(path: path)
-        case .historyMedia(let id):
-            historyMediaContent(id: id)
+        case .historyMedia:
+            historyMediaContent
         case .unsupported(let value):
             fallback(L10n.text("ui.this_image_address_is_not_supported_yet"), detail: compactSource(value))
         }
@@ -810,7 +864,7 @@ private struct ConversationImagePreviewContent: View {
         }
     }
 
-    private func historyMediaContent(id: String) -> some View {
+    private var historyMediaContent: some View {
         Group {
             if let localImage {
                 Button {
@@ -891,11 +945,13 @@ private struct ConversationImagePreviewContent: View {
         let host = sessionStore.appStore.activeHostScope
         let isHistory: Bool
         let target: String
+        var fallbackPath: String?
         switch source {
         case .localPath(let path):
             target = path.trimmingCharacters(in: .whitespacesAndNewlines)
             isHistory = false
-        case .historyMedia(let id):
+        case .historyMedia(let id, let path):
+            fallbackPath = path
             target = id.trimmingCharacters(in: .whitespacesAndNewlines)
             isHistory = true
         default:
@@ -914,7 +970,7 @@ private struct ConversationImagePreviewContent: View {
             HostSwitchSignpost.event("first_media_request")
             let url: URL
             if isHistory {
-                url = try await sessionStore.previewHistoryMedia(id: target)
+                url = try await sessionStore.previewHistoryMedia(id: target, fallbackPath: fallbackPath)
             } else {
                 url = try await sessionStore.previewImageFile(path: target, variant: .preview).url
             }
@@ -947,23 +1003,35 @@ private struct ConversationImagePreviewContent: View {
         } catch {
             guard !Task.isCancelled, sessionStore.appStore.activeHostScope == host,
                   sessionStore.mediaProfileScope == profileID else { return }
+            let missing: Bool
+            if case AgentAPIError.server(404, _) = error, isHistory, fallbackPath == nil {
+                missing = true
+            } else {
+                missing = (error as? FileAccessAPIError)?.code == .fileNotFound
+            }
             acceptImageResult(ImageLoadResult(
                 image: nil,
-                error: isHistory ? userFacingHistoryMediaError(error) : userFacingPreviewError(error)
+                error: isHistory ? userFacingHistoryMediaError(error) : userFacingPreviewError(error),
+                isUnavailable: missing
             ))
         }
     }
 
     private func acceptImageResult(_ result: ImageLoadResult) {
         guard !Task.isCancelled, sessionStore.mediaProfileScope == profileID else { return }
+        let missing = result.isUnavailable && !fillsAvailableWidth
         if localImage == nil, embeddedImage == nil, !isLoadingLocalImage,
-           result.image == nil, loadError == result.error { return }
-        // 预览固定在同一画布内。就绪时只改一次叶子状态，松手时无需再批量换图或捕获锚点。
+           result.image == nil, loadError == result.error, (missingLayout != nil) == missing { return }
+        // 等高预览就绪时照常显示。只有确实缺失的图片才在滚动结束后收起，避免改变阅读位置。
+        if missingLayout == .compact && !missing { willChangeLayout() }
         ConversationScrollDiagnostics.shared.record("media_ready", "decoded=\(result.image != nil)")
         var transaction = Transaction()
         transaction.disablesAnimations = true
         transaction.scrollContentOffsetAdjustmentBehavior = .disabled
-        withTransaction(transaction) { presentImage(result) }
+        withTransaction(transaction) {
+            missingLayout = missing ? (missingLayout ?? .pending) : nil
+            presentImage(result)
+        }
     }
 
     private func presentImage(_ result: ImageLoadResult) {

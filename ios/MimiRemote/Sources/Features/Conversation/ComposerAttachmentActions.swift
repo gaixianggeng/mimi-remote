@@ -213,7 +213,7 @@ extension ComposerView {
                 return
             }
             guard FileAttachmentPreparer.isSupportedFilename(url.lastPathComponent) else {
-                attachmentErrorMessage = L10n.text("ui.only_pdf_text_and_source_files_are_supported")
+                attachmentErrorMessage = L10n.text("ui.file_attachment_unsupported")
                 return
             }
             attachmentErrorMessage = nil

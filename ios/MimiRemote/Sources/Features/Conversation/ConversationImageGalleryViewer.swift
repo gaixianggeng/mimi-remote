@@ -646,12 +646,13 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                     profileID: profileID
                 )
 
-            case .historyMedia(let mediaID):
+            case .historyMedia(let mediaID, let fallbackPath):
                 return await loadFileBacked(
                     index: index,
                     id: id,
                     target: mediaID.trimmingCharacters(in: .whitespacesAndNewlines),
                     isHistory: true,
+                    fallbackPath: fallbackPath,
                     profileID: profileID
                 )
 
@@ -671,6 +672,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
             id: UUID,
             target: String,
             isHistory: Bool,
+            fallbackPath: String? = nil,
             original: Bool = false,
             profileID: String
         ) async -> PageState? {
@@ -691,7 +693,7 @@ struct ConversationImageGalleryPager: UIViewControllerRepresentable {
                 let url: URL
                 let retainsFile: Bool
                 if isHistory {
-                    url = try await parent.sessionStore.previewHistoryMedia(id: target)
+                    url = try await parent.sessionStore.previewHistoryMedia(id: target, fallbackPath: fallbackPath)
                     retainsFile = true
                 } else if original, let localOriginal = states[index]?.fileURL,
                           FileManager.default.isReadableFile(atPath: localOriginal.path) {
