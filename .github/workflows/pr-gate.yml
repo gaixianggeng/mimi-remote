@@ -6,6 +6,8 @@ on:
 
 permissions:
   contents: read
+  statuses: read
+  pull-requests: read
 
 concurrency:
   group: pr-gate-${{ github.event.pull_request.number || github.ref }}
@@ -73,27 +75,7 @@ jobs:
     name: Darwin Go
     needs: scope
     if: needs.scope.outputs.darwin_go == 'true'
-    runs-on: macos-26
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: go.mod
-      - name: Test affected macOS backend packages
-        shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            git diff --name-only -z --no-renames "$BASE_SHA...$HEAD_SHA" |
-              python3 scripts/test-darwin-go.py
-          else
-            python3 scripts/test-darwin-go.py --all
-          fi
+    uses: ./.github/workflows/darwin-go.yml
 
   ios:
     name: iOS

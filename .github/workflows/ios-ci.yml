@@ -78,6 +78,8 @@ on:
 
 permissions:
   contents: read
+  statuses: read
+  pull-requests: read
 
 concurrency:
   # 普通回归与签名发布使用不同组：新提交可以取消过时的 Simulator 回归，
@@ -88,7 +90,14 @@ concurrency:
     ${{ !(inputs.publish_internal_testflight || (github.event_name == 'workflow_dispatch' && inputs.publish_app_store)) }}
 
 jobs:
+  apple-route:
+    uses: ./.github/workflows/apple-route.yml
+    with:
+      lane: ios
+
   image-recovery-ui-regressions:
+    needs: apple-route
+    if: needs.apple-route.outputs.route == 'hosted'
     name: Image recovery UI regressions
     # 与 conversation-regressions 并行执行，避免 2 项真实图片卡点击 UI 回归串行拉长关键路径。
     runs-on: macos-26
@@ -220,6 +229,8 @@ jobs:
         run: go test ./... -count=1
 
   conversation-regressions:
+    needs: apple-route
+    if: needs.apple-route.outputs.route == 'hosted'
     # 使用稳定版 Xcode 26 / iOS 26 Simulator 运行回归；工程仍以 iOS 18 为 deployment target，
     # 因此编译阶段会检查所有 iOS 26+ API 是否具备有效 availability fallback。
     runs-on: macos-26
@@ -718,3 +729,24 @@ jobs:
           path: ${{ runner.temp }}/mimi-testflight-evidence/evidence.json
           if-no-files-found: error
           retention-days: 30
+
+  apple-verdict:
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    needs: [apple-route, conversation-regressions, image-recovery-ui-regressions]
+    steps:
+      - name: Require trusted evidence or all hosted tests
+        env:
+          ROUTE: ${{ needs.apple-route.outputs.route }}
+          VERIFIED: ${{ needs.apple-route.result }}
+          RESULTS: ${{ needs.conversation-regressions.result }} ${{ needs.image-recovery-ui-regressions.result }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERIFIED" == success ]] || exit 1
+          case "$ROUTE" in
+            hosted) [[ "$RESULTS" == "success success" ]] ;;
+            studio) [[ "$RESULTS" == "skipped skipped" ]] ;;
+            *) exit 1 ;;
+          esac

@@ -39,6 +39,9 @@ done
 bash ./scripts/test-verify-change.sh
 bash ./scripts/test-ios-test-inventory.sh
 python3 ./scripts/test-conversation-results.py
+for suite in scripts/test-ci-apple-*.py; do
+  python3 -B "$suite"
+done
 bash ./scripts/check-critical-regressions.sh
 bash ./scripts/check-nightly-release.sh
 bash ./scripts/check-release-source.sh --self-test
@@ -139,6 +142,8 @@ assert_scope tailcat_builder false true false false false scripts/build-tailcat-
 assert_scope tailcat_fixture false true false false false scripts/testdata/tailcat-mobile/fake-go.sh
 assert_scope docs_only false false false false true CONTRIBUTING.md
 assert_scope config_example false false false false true config.example.json
+assert_scope apple_control true true true true true scripts/ci-apple-proof.py
+assert_scope apple_tests true true true true true scripts/test-ci-apple-trial.py
 assert_scope workflow true true true true true .github/workflows/pr-gate.yml
 for case_name in go_only darwin_only go_testdata_only codex_snapshot_docs_with_go \
   file_reference_cases mimi_version_fixture mimi_matrix_fixture mimi_journey_fixture \
@@ -244,7 +249,8 @@ all_darwin_packages=(
   example.invalid/mimi/internal/httpapi
   example.invalid/mimi/internal/tailscaleinfo
 )
-for gate_path in .github/workflows/pr-gate.yml scripts/ci-pr-scope.sh; do
+for gate_path in .github/workflows/pr-gate.yml scripts/ci-pr-scope.sh \
+  scripts/ci-apple-proof.py scripts/test-ci-apple-trial.py; do
   assert_darwin_plan "${all_darwin_packages[*]}" "$gate_path"
 done
 
@@ -655,9 +661,10 @@ end
 
 final_gate = jobs.fetch("gate")
 darwin_job = jobs.fetch("darwin-go")
-unless darwin_job["runs-on"] == "macos-26" && darwin_job["needs"] == "scope" &&
+darwin_test = load_workflow(".github/workflows/darwin-go.yml").fetch("jobs").fetch("test")
+unless darwin_job["uses"] == "./.github/workflows/darwin-go.yml" && darwin_job["needs"] == "scope" &&
        darwin_job["if"] == "needs.scope.outputs.darwin_go == 'true'" &&
-       darwin_job.fetch("steps").any? { |step| step["run"].to_s.include?("python3 scripts/test-darwin-go.py") }
+       darwin_test.fetch("steps").any? { |step| step["run"].to_s.include?("python3 scripts/test-darwin-go.py") }
   check_fail("Darwin Go 必须按受影响路径在 macOS 上运行后端测试。")
 end
 check_fail("最终 check 名称必须为 PR Gate。") unless final_gate["name"] == "PR Gate"

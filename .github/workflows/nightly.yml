@@ -363,6 +363,11 @@ jobs:
     if: >-
       needs.plan.outputs.should_publish == 'true' &&
       needs.release-secrets-preflight.result == 'success'
+    # Match the reusable workflow's read-only token. Release always uses hosted tests.
+    permissions:
+      contents: read
+      statuses: read
+      pull-requests: read
     uses: ./.github/workflows/ios-ci.yml
     with:
       source_ref: ${{ needs.plan.outputs.source_sha }}
