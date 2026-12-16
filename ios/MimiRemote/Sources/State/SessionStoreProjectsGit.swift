@@ -168,9 +168,16 @@ extension SessionStore {
     }
 
     // 历史图片走 app-server gateway 的短期缓存 ID，不阻塞会话文字首屏；点按后再落到临时文件预览。
-    func previewHistoryMedia(id: String) async throws -> URL {
-        try await previewMedia { client in
-            try await client.readHistoryMedia(id: id)
+    func previewHistoryMedia(id: String, fallbackPath: String? = nil) async throws -> URL {
+        do {
+            return try await previewMedia { client in
+                try await client.readHistoryMedia(id: id)
+            }
+        } catch {
+            // 只有历史媒体确实已过期才重新向同一主机请求原件，权限拒绝和网络错误原样保留。
+            guard case AgentAPIError.server(404, _) = error, let fallbackPath else { throw error }
+            try Task.checkCancellation()
+            return try await previewImageFile(path: fallbackPath, variant: .original).url
         }
     }
 
